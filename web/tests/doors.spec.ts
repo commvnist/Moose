@@ -735,6 +735,31 @@ test("a webhook at a private server has the door in its address, and gets nowher
   await expect(log(ada).getByText("no door")).toHaveCount(0);
 });
 
+test("a file chosen while the server is away waits in the message, and goes with it once the server is back", async ({ browser }) => {
+  test.setTimeout(180_000);
+  open = await anew(open);
+  const ada = await (await browserOf(browser)).newPage();
+  await found(ada, await open.run({ door: FIRST, private: false }), "Night owls", "Ada");
+  await send(ada, "all here");
+  await expect(log(ada).locator(".message:not(.pending)", { hasText: "all here" })).toHaveCount(1, { timeout: 30_000 });
+
+  // Long enough for the page to have tried again, and more than once.
+  await open.stop();
+  const chips = ada.getByRole("list", { name: "Files to send" });
+  await ada.locator('form input[type="file"]').setInputFiles({ name: "minutes.txt", mimeType: "text/plain", buffer: Buffer.from("all agreed") });
+  await expect(chips).toContainText("minutes.txt");
+  await ada.waitForTimeout(12_000);
+  await expect(chips).toContainText("minutes.txt");
+  await expect(ada.getByText("Try again")).toHaveCount(0);
+
+  await open.run({ door: FIRST, private: false });
+  await expect(chips.getByRole("progressbar")).toHaveCount(0, { timeout: 60_000 });
+  await expect(chips).toContainText("minutes.txt");
+  await send(ada, "the minutes");
+  const message = log(ada).locator(".message:not(.pending)", { hasText: "the minutes" });
+  await expect(message).toContainText("minutes.txt", { timeout: 30_000 });
+});
+
 test("with the app closed, a push from a private server shows, and a click on it opens the place it names", async ({ browser }) => {
   test.setTimeout(240_000);
   hidden = await anew(hidden);

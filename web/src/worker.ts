@@ -3344,6 +3344,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         follow(event.old, event.new, memberName(screen.view, event.old, event.new));
         break;
       case "signedIn":
+        setTimeout(uploadWaiting, 0, c.host);
         if (!elsewhere && c.session) statuses.signedIn(c.session);
         void heardDoor(elsewhere ? c.community!.host : c.host, elsewhere ? c.community!.session : c.session);
         // Only signing in here, the community's wake is for the other server.
@@ -6934,11 +6935,17 @@ interface Upload {
   total: number;
   /// The PUT under way.
   put: (() => void) | null;
+  /// Whether it waits for the connection, on which it is asked for again.
+  waits?: boolean;
 }
 
+/// The connection was gone before the server made room for a file.
+class NotReached extends Problem {}
+
 const uploads = new Map<string, Upload>();
-/// Uploads waiting for the server's answer, by `${where}#${handle}`.
-const uploadWaits = new Map<string, (answer: { blob: string; token: string } | { message: string }) => void>();
+/// Uploads waiting for the server's answer, by `${where}#${handle}`; `lost`
+/// where none can come any more, as the connection is gone.
+const uploadWaits = new Map<string, (answer: { blob: string; token: string } | { message: string; lost: boolean }) => void>();
 let progressTimer: ReturnType<typeof setTimeout> | null = null;
 
 /// An upload as the page is told of it, before a message carries it.
@@ -6962,6 +6969,19 @@ function uploadsFor(where: string): UploadChip[] {
       clean: u.clean,
       ready: u.blob !== null && u.put === null && u.sent >= u.total,
     }));
+}
+
+/// Whether what the session of `where` asks for now gets to its server.
+function reaches(where: string): boolean {
+  const s = findSpace(where);
+  const c = s ? connOf(s) : conns.get(where);
+  return !!c?.signedIn && (!s || s.signedInOn === null || s.signedInOn === c.socket);
+}
+
+/// Asks again for the files that waited in a composer of `where`, signed in
+/// there again.
+function uploadWaiting(where: string) {
+  for (const u of uploads.values()) if (u.where === where && u.waits) void upload(u);
 }
 
 /// The session that sends for `where`, with what runs after a call on it.
@@ -6990,7 +7010,7 @@ function uploadAnswered(
   const key = `${where}#${event.handle}`;
   const answer = uploadWaits.get(key);
   uploadWaits.delete(key);
-  answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token } : { message: event.message });
+  answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token } : { message: event.message, lost: !reaches(where) });
 }
 
 function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"], clean = false, batch: string = crypto.randomUUID()): Upload {
@@ -7125,16 +7145,17 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
 /// Seals and uploads `u`; `gone` tells that it is no longer wanted.
 async function putUpload(u: Upload, gone = () => false): Promise<void> {
   const target = sessionOf(u.where);
-  if (!target) throw new Error("Not connected yet.");
+  // What is asked for now would get nowhere, and never be answered.
+  if (!target || !reaches(u.where)) throw new NotReached("Not connected yet.");
   const handle = target.session.create_upload(u.channel, u.total, u.readHash, Date.now());
-  const answered = new Promise<{ blob: string; token: string } | { message: string }>((resolve) =>
+  const answered = new Promise<{ blob: string; token: string } | { message: string; lost: boolean }>((resolve) =>
     uploadWaits.set(`${u.where}#${handle}`, resolve),
   );
   target.flush();
   // Sealed only once the server takes it, so a file over the limit is
   // refused before that work.
   const answer = await answered;
-  if ("message" in answer) throw new Error(answer.message);
+  if ("message" in answer) throw answer.lost ? new NotReached(answer.message) : new Error(answer.message);
   u.blob = answer.blob;
   // Removed while the server made room for it.
   if (gone()) return removeBlob(u);
@@ -7158,8 +7179,10 @@ async function upload(u: Upload) {
   // Removed, or uploaded again in another form.
   const gone = () => uploads.get(u.id) !== u;
   try {
-    // First, as the server makes room for the size that is sent.
-    if ((await prepare(u, gone)) && !gone()) {
+    // First, as the server makes room for the size that is sent. One that
+    // waited went through it before.
+    if ((u.waits || (await prepare(u, gone))) && !gone()) {
+      u.waits = false;
       if (tooLarge(u)) throw refused(u);
       await putUpload(u, gone);
     }
@@ -7167,6 +7190,12 @@ async function upload(u: Upload) {
   } catch (e) {
     u.put = null;
     if (gone()) return;
+    // It stays in the message, and is asked for once signed in again: a phone
+    // loses the connection while a second file is looked for.
+    if (e instanceof NotReached) {
+      u.waits = true;
+      return push();
+    }
     // A failed upload says why and leaves the composer.
     uploads.delete(u.id);
     if (u.blob) removeBlob(u);
@@ -7569,6 +7598,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         }
         s.opens = Math.max(0, s.opens - 1);
         s.signedInOn = c.socket;
+        setTimeout(uploadWaiting, 0, s.key);
         wakeAgain(s);
         changed = true;
         break;
