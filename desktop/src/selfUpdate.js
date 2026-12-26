@@ -167,7 +167,10 @@ export function selfUpdate(installs, on) {
     const other = !now && installs.busy;
     try {
       await installs.look(now);
-      if (!other) askedAt = Date.now();
+      if (!other) {
+        askedAt = Date.now();
+        full = null;
+      }
       return true;
     } catch (error) {
       console.error(`couldn't look for updates: ${error}`);

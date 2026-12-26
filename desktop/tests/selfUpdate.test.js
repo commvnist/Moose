@@ -179,6 +179,22 @@ test("room made since is seen when the person asks for the version", async () =>
   assert.deepEqual([shown, state.quit], [[], true]);
 });
 
+test("nor is it said later that there was none, once a look by itself went well", async () => {
+  const { updates, installs, state } = ready({ ready: null });
+  const { look } = installs;
+  installs.look = async () => {
+    throw new NoRoom("/full");
+  };
+  state.window = null;
+  await updates.check();
+  installs.look = look;
+  await updates.check();
+  state.window = {};
+  updates.tell();
+  await settled();
+  assert.deepEqual(shown, []);
+});
+
 test("a look while another is under way doesn't put off the next", async () => {
   const { updates, installs, looked } = ready({ ready: null });
   const io = Object.assign(installs, { busy: true });
