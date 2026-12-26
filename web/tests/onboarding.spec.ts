@@ -16509,30 +16509,49 @@ async function comesBack(browser: Browser, port: number, name: string) {
   return { ...home, round, end: async () => (await current?.close(), await home.end()) };
 }
 
-test("the way back goes on from wherever it stopped: opened again, cut off or refused", async ({ browser }) => {
-  test.setTimeout(420_000);
-  const c = await comesBack(browser, 162, "cb");
-  try {
-    // Asked to slow down, it does so by itself. First, as each round is a few
-    // sign-ins more from one network.
-    expect((await c.round("429", "1 POST /v1/account/password/change/start")).said).toEqual([]);
-    for (const [how, at, said] of [
-      // Not signed in yet; signed in; with the new password; the account is
-      // here; with a new recovery key; with new keys.
+// What each round disturbs, and what the page then says. Two tests, which can
+// run side by side.
+for (const [when, port, name, rounds] of [
+  [
+    "before the account has its new recovery key",
+    162,
+    "cb",
+    [
+      // Asked to slow down, it does so by itself. First, as each round is a
+      // few sign-ins more from one network.
+      ["429", "1 POST /v1/account/password/change/start", null],
+      // Not signed in yet; signed in; with the new password.
       ["reload", "1 POST /v1/account/recovery/login/start"],
       ["taken, reload", "1 POST /v1/account/recovery/login/finish"],
       ["taken, reload", "1 POST /v1/account/password/change/finish"],
+      ["503", "1 POST /v1/account/password/change/finish"],
+    ],
+  ],
+  [
+    "once the account is here",
+    239,
+    "cc",
+    [
+      // The account is here; with a new recovery key; with new keys.
       ["reload", "1 PUT /v1/account/session/proof", UNFINISHED],
       ["keys", "all", UNFINISHED],
       ["taken, reload", "1 POST /v1/account/rotate/finish"],
       ["taken", "1 POST /v1/account/rotate/finish"],
-      ["503", "1 POST /v1/account/password/change/finish"],
       ["down", "1 POST /v1/account/rotate/start", UNFINISHED],
-    ] as [Disturbed, string, string?][]) {
-      const round = await c.round(how, at);
-      if (said) expect(round.said.join(" "), `${how} at ${at}`).toContain(said);
+    ],
+  ],
+] as [string, number, string, [Disturbed, string, (string | null)?][]][]) {
+  test(`the way back goes on from wherever it stopped ${when}: opened again, cut off or refused`, async ({ browser }) => {
+    test.setTimeout(420_000);
+    const c = await comesBack(browser, port, name);
+    try {
+      for (const [how, at, said] of rounds) {
+        const round = await c.round(how, at);
+        if (said === null) expect(round.said).toEqual([]);
+        else if (said) expect(round.said.join(" "), `${how} at ${at}`).toContain(said);
+      }
+    } finally {
+      await c.end();
     }
-  } finally {
-    await c.end();
-  }
-});
+  });
+}
