@@ -723,8 +723,8 @@ message ClaimCommit {
 // The sending device can't read a commit of a group of text channels that
 // holds it, and may not commit there itself: asks those that may to take it
 // out and add it again (ToAddAnew). For a device that reads the group's
-// channels; a member's devices may ask 4 times an hour in each group
-// (RATE_LIMITED). Nothing is kept of it: a device nobody helped asks again.
+// channels; each may ask 4 times an hour in a group, and a member's devices
+// together 20 times (RATE_LIMITED). Nothing is kept of it: a device nobody helped asks again.
 // Servers up to 0.17.0 answer MALFORMED.
 message AddAnew {
   uint64 group = 1;

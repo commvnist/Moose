@@ -4796,7 +4796,10 @@ impl Meddler {
         let group = self.group.as_mut().unwrap();
         let epoch = group.epoch();
         let packages = |d: &PublicKey| (*d == victim).then(|| package.to_vec());
-        let renewed = [victim].into();
+        let renewed = moose_core::encryption::Renew {
+            regardless: [victim].into(),
+            ..Default::default()
+        };
         let commit = self
             .device
             .reconcile_renewing(group, &readers, &renewed, &packages, false)

@@ -1716,6 +1716,11 @@ pub struct Engine {
     names_key_put_off_by: BTreeSet<PublicKey>,
     /// The log's newest names key where this device lacks it.
     newest_missing: Option<lost::Missing>,
+    /// The names keys this device lacks that it saw as the log's newest, with
+    /// since when it waits for each (ms).
+    names_waited: BTreeMap<KeyId, u64>,
+    /// Since when (ms) it had no connection by which they could come.
+    names_away: Option<u64>,
     /// Since when this device has held no key of the names here, Unix ms.
     names_lacked_since: Option<u64>,
     /// The newest of them, where this device lacks it, and when it asks
@@ -1943,6 +1948,8 @@ impl Engine {
             names_key_due_after: None,
             names_key_put_off_by: BTreeSet::new(),
             newest_missing: None,
+            names_waited: BTreeMap::new(),
+            names_away: Some(0),
             names_lacked_since: None,
             names_ask: None,
             anew: Vec::new(),
@@ -3749,6 +3756,7 @@ impl Engine {
         // An announcement may have been missed while away.
         self.unclaimable.clear();
         self.signed_in = false;
+        self.names_away.get_or_insert(self.now_ms);
         self.door.clear();
         self.online.clear();
         self.voice.clear();
@@ -5620,6 +5628,7 @@ impl Engine {
                 s.sent_commit = None;
                 s.unordered = false;
                 s.busy = false;
+                self.added_anew(slot);
                 self.moved_on(slot);
                 self.keep(Keep::Now);
                 self.sync_slot(slot);
@@ -6479,6 +6488,7 @@ impl Engine {
     /// Goes on signing in, once nothing of the groups held is needed.
     fn ready_on(&mut self, ready: pb::Ready) {
         self.signed_in = true;
+        self.names_keys_may_come();
         self.hub_clears = ready.message_timer;
         self.max_file = ready.max_file;
         self.door = ready.door;
@@ -8133,6 +8143,7 @@ impl Engine {
                 if sent == commit.commit {
                     group.merge_own_commit(&self.device)?;
                     moved = true;
+                    self.added_anew(slot);
                     came.extend(self.hand_on_left(slot));
                     self.keep(Keep::Now);
                     continue;
@@ -8246,6 +8257,7 @@ impl Engine {
                 self.unready(slot);
                 break;
             }
+            self.added_anew(slot);
             came.extend(self.hand_on_left(slot));
         }
         // Before a commit of this device's own, too.
@@ -8317,9 +8329,9 @@ impl Engine {
     /// is made only under the server's claim on it, so no two devices
     /// compute it; adding a device that has since published packages moves
     /// no head and needs none. A group's replacement after a commit every
-    /// device refuses doesn't come here: it is made at once, since the
+    /// device refuses doesn't come here ([`Engine::replace_in_turn`]): the
     /// claim is keyed by log head, which the refused commit already covers.
-    /// An orphaned group's start has a claim of its own
+    /// It and an orphaned group's start have a claim of their own
     /// ([`Engine::claim_restart`]).
     ///
     /// The only device that reads there waits for nobody and claims nothing:
@@ -9008,8 +9020,10 @@ impl Engine {
             .unwrap_or_else(|| self.lead(slot));
         let request_group = self.request_group(slot);
         let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
-        let mut renew = group.map(|g| self.returned(g, readers)).unwrap_or_default();
-        let anew = group.map(|g| self.asked_anew(slot, g)).unwrap_or_default();
+        let renew = group.map(|g| moose_core::encryption::Renew {
+            regardless: self.returned(g, readers),
+            if_added: self.asked_anew(slot, g),
+        });
         let names_key = self.names_key_carried(slot, Some(readers.head));
         let names_key = names_key.and_then(|id| self.names_keys.get(&id));
         // A group that ended while an answer was out commits nothing.
@@ -9020,12 +9034,16 @@ impl Engine {
         let group = s.group.as_mut().expect("checked above");
         let epoch = group.epoch();
         let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
-        // Not taken out before it can be added again.
-        renew.extend(anew.into_iter().filter(|d| packages(d).is_some()));
         // A group started here is committed even alone, so the server
         // orders it.
         self.device.carry_newest_names_key(names_key);
-        let made = (self.device).reconcile_renewing(group, readers, &renew, &packages, s.unordered);
+        let made = (self.device).reconcile_renewing(
+            group,
+            readers,
+            &renew.unwrap_or_default(),
+            &packages,
+            s.unordered,
+        );
         self.device.carry_newest_names_key(None);
         let made = match made {
             Ok(made) => made,

@@ -4218,8 +4218,48 @@ async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
     }
     let err = peers[0].request(ask(channel)).await.unwrap_err();
     assert_eq!(code(&err), ErrorCode::RateLimited);
-    // Another's count is their own.
+    // Another's count is their own, and so is each device's, up to what a
+    // member's devices may together.
     peers[1].request(ask(channel)).await.unwrap();
+    let together = moose_server::delivery::ADD_ANEW_ASKS_PER_MEMBER as usize;
+    let more = (0..together / asks).map(|_| Person {
+        identity: SigningKey::from_seed(&reader.identity.to_seed()),
+        device: SigningKey::generate(),
+        recovery: RecoveryKey::generate(),
+    });
+    let more: Vec<Person> = more.collect();
+    let document = sign_document(
+        &reader.identity,
+        &DocumentContent {
+            recovery: reader.recovery.public(),
+            address: Address::parse("someone@home.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: [&reader]
+                .into_iter()
+                .chain(&more)
+                .map(|p| issue_device_certificate(&reader.identity, p.device.public(), "Laptop", 1))
+                .collect(),
+            revoked: vec![],
+            version: 2,
+        },
+    );
+    let update = Change::UpdateIdentity(pb::UpdateIdentity {
+        document: Some(document.clone()),
+    });
+    let entry = peers[0].entry(&reader.identity, update).await;
+    peers[0].submit(entry).await.unwrap();
+    let mut taken = asks;
+    for laptop in &more {
+        let (mut laptop, ready) = Client::login_with(&server, laptop, document.clone()).await;
+        ready.unwrap();
+        for _ in 0..asks {
+            match laptop.request(ask(channel)).await {
+                Ok(_) => taken += 1,
+                Err(e) => assert_eq!(code(&e), ErrorCode::RateLimited),
+            }
+        }
+    }
+    assert_eq!(taken, together);
     for peer in &mut peers {
         peer.request(Request::GetHead(pb::GetHead::default()))
             .await
