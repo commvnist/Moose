@@ -103,6 +103,15 @@ test.describe("under a finger", () => {
     await withinReach(page);
   });
 
+  test("a hint too long for the message field ends with dots", async ({ page }) => {
+    await open(page, { atHome: true }, talk(3, LONG));
+    const hint = await page.locator(".composer textarea").evaluate((e) => {
+      const { overflowX, textOverflow, whiteSpace } = getComputedStyle(e, "::placeholder");
+      return { overflowX, textOverflow, whiteSpace };
+    });
+    expect(hint).toEqual({ overflowX: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" });
+  });
+
   test("a friend's name has the row's width, over the buttons where they don't fit beside it", async ({ page }) => {
     await open(page, { atHome: true });
     for (const width of [360, 768]) {

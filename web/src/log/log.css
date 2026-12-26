@@ -979,6 +979,12 @@ div.replied {
   text-overflow: ellipsis;
 }
 
+/* The hint is a box of its own, and takes neither from the field. */
+.composer textarea::placeholder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .composer textarea:disabled {
   cursor: not-allowed;
 }
