@@ -103,7 +103,9 @@ http://127.0.0.1:${port + 10} {
     return execFileSync("../target/debug/moosed", ["claim-link"], { env }).toString().match(/https:\S+claim#\S+/)![0];
   }
   async stop() {
-    await Promise.all(this.running.map((p) => new Promise<void>((done) => { p.once("exit", () => done()); p.kill(); })));
+    // One that ended by itself, such as a Caddy that couldn't take its port, sends no other "exit".
+    const run = this.running.filter((p) => p.exitCode === null && p.signalCode === null);
+    await Promise.all(run.map((p) => new Promise<void>((done) => { p.once("exit", () => done()); p.kill(); })));
     this.running = [];
   }
 }
