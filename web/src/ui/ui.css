@@ -415,7 +415,7 @@ button.surface-item.active:hover:not(:disabled) {
     margin-left: calc(-1 * var(--space-12));
   }
 
-  .channel-header .icon-button + :is(.icon-button, .call-start:has(> .icon-button)) {
+  .channel-header .icon-button + .icon-button {
     margin-left: calc(-1 * var(--space-8));
   }
 
