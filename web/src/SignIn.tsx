@@ -164,8 +164,8 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
       <form className="stack" onSubmit={(e) => void submit(e)}>
         {first && (
           <p>
-            You sign in with a passkey, which works only in a browser. A password also signs you in to the desktop and Android
-            apps. Your passkey goes on working.
+            You sign in with a passkey, which the desktop app and some Android phones can't use. A password also signs you in
+            there. Your passkey goes on working.
           </p>
         )}
         {/* So a password manager knows whose password it replaces. */}
