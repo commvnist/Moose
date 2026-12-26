@@ -19,6 +19,21 @@ export const LIVEKIT_PORT = PORT + 100;
 /// (scripts/e2e-livekit-api.mjs).
 export const LIVEKIT_API_PORT = LIVEKIT_PORT + 3;
 
+/// The browser the tests drive: another than Chromium with E2E_ENGINE.
+export const ENGINE = (process.env.E2E_ENGINE ?? "chromium") as "chromium" | "firefox" | "webkit";
+/// Firefox's settings: a fake microphone and camera, allowed without a
+/// prompt, sound without a click, and a clipboard a test may read.
+export const PREFERENCES = {
+  "media.navigator.streams.fake": true,
+  "media.navigator.permission.disabled": true,
+  "media.autoplay.default": 0,
+  "media.autoplay.blocking_policy": 0,
+  "dom.events.testing.asyncClipboard": true,
+  // A server that a test starts has a certificate of its own, which Firefox
+  // takes over TCP alone: a request that it moves to HTTP/3 fails.
+  "network.http.http3.enable": false,
+};
+
 export default defineConfig({
   testDir: "tests",
   timeout: 300_000,
@@ -30,10 +45,12 @@ export default defineConfig({
     // The app's service worker would answer requests before a test's
     // routes see them; the test of opening offline allows it for itself.
     serviceWorkers: "block",
+    browserName: ENGINE,
     // A fake microphone and camera, allowed without a prompt; decoded
     // call audio plays without a click.
     launchOptions: {
-      args: [
+      firefoxUserPrefs: PREFERENCES,
+      args: ENGINE !== "chromium" ? [] : [
         "--use-fake-ui-for-media-stream",
         "--use-fake-device-for-media-stream",
         "--autoplay-policy=no-user-gesture-required",

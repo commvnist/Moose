@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import { snapshotOf, type Part } from "./fake/engine";
 import { watchConsole } from "./console";
+import { FIREFOX, saidIn } from "./engine";
 
 watchConsole();
 
@@ -408,6 +409,7 @@ test("messages that stay are shown once all those after them have gone, with a s
 });
 
 test("a place that a reply needs shows once it is known, without a server too", async ({ context }) => {
+  test.skip(FIREFOX, "an import() from a test's own code in a worker crashes the page in Firefox; the app's worker has none");
   await device(context);
   const one = await tab(context);
   await kept(one, [
@@ -1550,6 +1552,8 @@ test("an edit still on its way as its tab closes is there to save again in anoth
   // One reached the server, which told the other tab.
   const [sent] = await one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts.map((t: any) => t.ref), ROOM);
   await says(two, HOME, { space: "7", events: [message(4, "better 1", { sender: "me", ref: sent, targetRef: "r1", edit: { target: 1 } })] });
+  // Closed sooner, as Firefox may still be writing, it leaves only the draft.
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   await one.page.close();
   await expect.poll(() => unsaved(two)).toEqual([null, "better 2", "better 3", null]);
   expect(await notice(two, ROOM)).toBe("Your edit wasn't sent. Save it again, or cancel.");
@@ -1780,7 +1784,7 @@ test("a message received is shown though what follows it goes wrong", async ({ c
   });
   const app = await tab(context);
   const errors: string[] = [];
-  app.worker.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  app.worker.on("console", async (m) => m.type() === "error" && errors.push(await saidIn(m)));
   await ask(app, { op: "home", conversation: ROOM });
   const posted = () => app.page.evaluate(() => ((globalThis as any).posted ?? []).join("\n") as string);
   await expect.poll(posted).toContain('"type":"screen"');
@@ -3013,13 +3017,15 @@ test("signing out again after its deletion failed deletes the account", async ({
   const one = await tab(context);
   await one.worker.evaluate(() => {
     const { delete: remove } = IDBObjectStore.prototype;
+    // All of them: which comes first isn't the same in every browser.
     IDBObjectStore.prototype.delete = function () {
-      IDBObjectStore.prototype.delete = remove;
       throw new DOMException("The disk is busy.", "UnknownError");
     };
+    Object.assign(globalThis, { heal: () => (IDBObjectStore.prototype.delete = remove) });
   });
   const out = { op: "signOutHere", anyway: true };
   await expect(ask(one, out)).rejects.toThrow();
+  await one.worker.evaluate(() => void (globalThis as any).heal());
   await ask(one, out);
   await one.page.close();
   const next = await loaded(context);

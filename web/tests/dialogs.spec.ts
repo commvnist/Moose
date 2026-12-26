@@ -4,6 +4,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import type { Channel, LockState, Member, Screen } from "../src/protocol";
 import { watchConsole } from "./console";
+import { readsClipboard, WEBKIT } from "./engine";
 import { baseScreen } from "./fake/screen";
 
 watchConsole();
@@ -523,6 +524,7 @@ test("a conversation opens by a press on it though the list is sorted anew meanw
 });
 
 test("someone whose scanned code didn't match can't be marked as verified", async ({ page }) => {
+  test.skip(WEBKIT, "WebKit built for Linux has no camera");
   await page.addInitScript(() => {
     (globalThis as any).BarcodeDetector = class {
       detect = async () => [{ rawValue: "another person's" }];
@@ -629,7 +631,7 @@ test("people without a name yet are told apart in every list, and are someone ne
 });
 
 test("the text of a message that wasn't sent can be copied, as it reads", async ({ page, context }) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await readsClipboard(context);
   const failed = { key: "k1", channel: 1, text: `can <@${me}> read this?`, files: [], failed: true, at: 1_700_000_000 };
   await open(page, {
     loaded: { 1: [] },

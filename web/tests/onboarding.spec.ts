@@ -1,6 +1,6 @@
 // One self-hosted community, from the setup link to people chatting,
-// driven through the app as people use it. Passkeys come from Chromium's
-// virtual authenticator.
+// driven through the app as people use it. Passkeys come from a virtual
+// authenticator.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -14,6 +14,7 @@ import { Encryption_Type, SignalRequest, SignalResponse, type ParticipantInfo } 
 import { DOMAIN_B, LIVEKIT_PORT, PEERS, PORT, PORT_B, originsOf } from "../playwright.config";
 import { P } from "../src/permissions";
 import { watchConsole } from "./console";
+import { CALLS, CHROMIUM, deleteStorage, FIREFOX, MOBILE, passkeys, putsOffWebKitsNotice, sendOn, WEBKIT } from "./engine";
 
 watchConsole();
 
@@ -24,7 +25,7 @@ const DB = process.env.E2E_DB ?? "moose_e2e";
 /// A browser profile with a platform passkey authenticator, with or
 /// without the PRF extension.
 async function person(browser: Browser, prf = true, phone = false): Promise<{ context: BrowserContext; page: Page }> {
-  const context = await browser.newContext(phone ? { viewport: { width: 1280, height: 720 }, isMobile: true, hasTouch: true } : {});
+  const context = await browser.newContext(phone ? { viewport: { width: 1280, height: 720 }, isMobile: MOBILE, hasTouch: true } : {});
   const page = await context.newPage();
   // Where the app is just going back in the history, as a dialog closes
   // (src/ui/back.ts), that calls a reload off, and nothing ever loads.
@@ -35,20 +36,7 @@ async function person(browser: Browser, prf = true, phone = false): Promise<{ co
       console.log("the reload was called off; reloading again");
       return reload();
     });
-  const cdp = await context.newCDPSession(page);
-  await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", {
-    options: {
-      protocol: "ctap2",
-      ctap2Version: "ctap2_1",
-      transport: "internal",
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-      hasPrf: prf,
-    },
-  });
+  await passkeys(page, prf);
   return { context, page };
 }
 
@@ -258,6 +246,8 @@ function box(page: Page) {
 }
 
 async function send(page: Page, text: string) {
+  // Playwright's Firefox fills nothing in a window that never had the focus.
+  if (FIREFOX) await box(page).click();
   await box(page).fill(text);
   await box(page).press("Enter");
 }
@@ -341,9 +331,10 @@ async function phones(page: Page, part: Locator, name: string) {
     await expect(part).toBeVisible();
     const wide = await part.evaluate((root) =>
       [root, ...root.querySelectorAll("*")]
+        // Firefox still tells the old place of what a closed <details> hides.
         .filter((e) => {
           const box = e.getBoundingClientRect();
-          return box.left < -0.5 || box.right > innerWidth + 0.5 || (e.matches("button") && e.scrollWidth > e.clientWidth);
+          return e.checkVisibility() && (box.left < -0.5 || box.right > innerWidth + 0.5 || (e.matches("button") && e.scrollWidth > e.clientWidth));
         })
         .map((e) => `${e.tagName} ${e.textContent?.slice(0, 60)}`),
     );
@@ -637,7 +628,7 @@ const GATEWAY_CUT = `(() => {
     constructor(url, protocols) {
       const gateway = String(url).endsWith("/v1/gateway");
       const away = (self.__away || []).some((a) => String(url).includes(a));
-      super(gateway && (self.__gateway.offline || away) ? "ws://127.0.0.1:9/v1/gateway" : url, protocols);
+      super(gateway && (self.__gateway.offline || away) ? "ws://127.0.0.1:65535/v1/gateway" : url, protocols);
       if (!gateway) return;
       sockets.add(this);
       this.addEventListener("close", () => sockets.delete(this));
@@ -686,6 +677,9 @@ async function browserOfBea(browser: Browser, prepare?: (page: Page) => Promise<
   return { context, page };
 }
 
+// What such a stand-in answers isn't to be kept: WebKit would run it again
+// once the route is gone.
+
 /// Serves `page` the app's engine worker with GATEWAY_CUT before it, and
 /// `away` as the servers it never reaches.
 async function cuttable(page: Page | BrowserContext, away: string[] = []) {
@@ -695,6 +689,7 @@ async function cuttable(page: Page | BrowserContext, away: string[] = []) {
     const headers = { ...response.headers() };
     delete headers["content-encoding"];
     delete headers["content-length"];
+    headers["cache-control"] = "no-store";
     await route.fulfill({
       status: response.status(),
       headers,
@@ -1008,7 +1003,9 @@ test.describe.serial("a community from its setup link", () => {
 
     // "Later" puts what is left to do off for a week, across visits.
     const setup = owner.getByRole("region", { name: "Finish setting up" });
-    await expect(setup).toContainText("1 of 3");
+    // WebKit isn't asked to keep what is stored: it says what it deletes.
+    const steps = WEBKIT ? 2 : 3;
+    await expect(setup).toContainText(`1 of ${steps}`);
     await setup.getByRole("button", { name: "Later" }).click();
     await expect(setup).toHaveCount(0);
     await owner.reload();
@@ -1019,35 +1016,44 @@ test.describe.serial("a community from its setup link", () => {
       localStorage.setItem("moose.setup", JSON.stringify({ ...kept, until: Date.now() - 1 }));
     });
     await owner.reload();
-    await expect(setup).toContainText("1 of 3", { timeout: 30_000 });
+    await expect(setup).toContainText(`1 of ${steps}`, { timeout: 30_000 });
     ownerRecovery = await savesKey(owner);
 
-    // The owner checks that calls reach the server, with no microphone.
-    // Closing it part way tests nothing and leaves no call behind.
     const check = owner.getByRole("dialog", { name: "Test a call" });
-    await mediaBlocked(true);
-    await setup.getByRole("button", { name: "Test a call" }).click();
-    await check.getByRole("button", { name: "Test a call" }).click();
-    await check.getByRole("button", { name: "Close" }).click();
-    await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
-    await setup.getByRole("button", { name: "Test a call" }).click();
-    await expect(check.getByRole("alert")).toHaveCount(0);
-    // The call server is down: the owner is told it doesn't answer.
-    signalBlocked = true;
-    await check.getByRole("button", { name: "Test a call" }).click();
-    await expect(check.getByRole("alert")).toContainText("The call server doesn't answer", { timeout: 30_000 });
-    signalBlocked = false;
-    // Its media ports are blocked: the owner is told which to open.
-    await check.getByRole("button", { name: "Try again" }).click();
-    await expect(check.getByRole("alert")).toContainText("Allow TCP port 7881 and UDP port 7882", { timeout: 30_000 });
-    await mediaBlocked(false);
-    await check.getByRole("button", { name: "Try again" }).click();
-    await expect(check.getByRole("status")).toHaveText("Calls work on this server.", { timeout: 30_000 });
-    await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
-    await check.getByRole("button", { name: "Done" }).click();
+    if (WEBKIT) {
+      // No call goes through here.
+      await setup.getByRole("button", { name: "Test a call" }).click();
+      await check.getByRole("button", { name: "Test a call" }).click();
+      await check.getByRole("button", { name: "Skip", exact: true }).click({ timeout: 60_000 });
+    } else {
+      // The owner checks that calls reach the server, with no microphone.
+      // Closing it part way tests nothing and leaves no call behind.
+      await mediaBlocked(true);
+      await setup.getByRole("button", { name: "Test a call" }).click();
+      await check.getByRole("button", { name: "Test a call" }).click();
+      await check.getByRole("button", { name: "Close" }).click();
+      await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
+      await setup.getByRole("button", { name: "Test a call" }).click();
+      await expect(check.getByRole("alert")).toHaveCount(0);
+      // The call server is down: the owner is told it doesn't answer.
+      signalBlocked = true;
+      await check.getByRole("button", { name: "Test a call" }).click();
+      await expect(check.getByRole("alert")).toContainText("The call server doesn't answer", { timeout: 30_000 });
+      signalBlocked = false;
+      // Its media ports are blocked: the owner is told which to open.
+      await check.getByRole("button", { name: "Try again" }).click();
+      await expect(check.getByRole("alert")).toContainText("Allow TCP port 7881 and UDP port 7882", { timeout: 30_000 });
+      await mediaBlocked(false);
+      await check.getByRole("button", { name: "Try again" }).click();
+      await expect(check.getByRole("status")).toHaveText("Calls work on this server.", { timeout: 30_000 });
+      await expect(owner.getByRole("button", { name: "Leave call" })).toHaveCount(0);
+      await check.getByRole("button", { name: "Done" }).click();
+    }
     // This browser didn't agree to keep what is stored.
-    await expect(setup).toContainText("2 of 3");
-    await setup.getByRole("button", { name: "Hide" }).click();
+    if (!WEBKIT) {
+      await expect(setup).toContainText("2 of 3");
+      await setup.getByRole("button", { name: "Hide" }).click();
+    }
     // What is left until someone joins.
     await expect(setup).toContainText("Nobody else is here yet");
     await dialogGone(owner);
@@ -2000,11 +2006,10 @@ test.describe.serial("a community from its setup link", () => {
     // at its domain alone; here it has a port.
     await owner.route(
       (url) => url.host === "localhost",
-      (route) =>
-        route.fulfill({
-          status: 302,
-          headers: { location: route.request().url().replace("http://localhost", ORIGIN), "access-control-allow-origin": "*" },
-        }),
+      (route) => {
+        const to = route.request().url().replace("http://localhost", ORIGIN);
+        return route.request().isNavigationRequest() ? sendOn(route, to) : route.continue({ url: to });
+      },
     );
     await owner.goto(goInvite);
     await expect(owner.getByRole("heading", { name: "Go club" })).toBeVisible();
@@ -2897,6 +2902,7 @@ test.describe.serial("friends at home on two servers", () => {
   });
 
   test("a call in a group rings friends on another server, who join it from wherever they are", async () => {
+    test.skip(WEBKIT, CALLS);
     const home = async (page: Page) => {
       await page.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Home/ }).click();
     };
@@ -3248,6 +3254,7 @@ test.describe.serial("friends at home on two servers", () => {
         const headers = { ...request.headers() };
         delete headers.host;
         delete headers["content-length"];
+        headers["cache-control"] = "no-store";
         first = { url, headers, body: request.postData() ?? "" };
         return route.fulfill({ status: 502, body: "" });
       }
@@ -3314,6 +3321,7 @@ test.describe.serial("friends at home on two servers", () => {
 });
 
 test.describe.serial("a call in a community's voice channel", () => {
+  test.skip(WEBKIT, CALLS);
   // A server and a LiveKit of their own, so this runs beside the chains
   // above, with the stand-in for its room service (scripts/e2e-livekit-api.mjs).
   const liveKit = LIVEKIT_PORT + 140;
@@ -3429,7 +3437,7 @@ test.describe.serial("a call in a community's voice channel", () => {
     // the browser's memory cleanup leaves the call's audio meters running.
     for (let i = 0; i < 35; i++) {
       await owner.waitForTimeout(200);
-      for (const page of [owner, erin])
+      for (const page of CHROMIUM ? [owner, erin] : [])
         await page.evaluate(() => {
           const gc = (globalThis as { gc?: () => void }).gc;
           if (!gc) throw new Error("Run Chromium with --js-flags=--expose-gc.");
@@ -3562,6 +3570,12 @@ test.describe.serial("a call in a community's voice channel", () => {
     expect(await audible()).toBe(1);
     const share = owner.getByRole("button", { name: "Share screen" });
     await share.click();
+    if (FIREFOX) {
+      // No screen to share where the tests run, and no stand-in for one; what
+      // follows compares what Chromium shares.
+      await expect(ownerBar).toContainText("Your screen couldn't be shared.");
+      return;
+    }
     await expect(share).toHaveAttribute("aria-pressed", "true");
     await expect(owner.getByRole("region", { name: "Video" }).getByText("Your screen")).toBeVisible({ timeout: 30_000 });
     const adaScreen = erin.getByRole("region", { name: "Video" }).locator("figure", { hasText: "Ada's screen" }).locator("video");
@@ -4358,6 +4372,7 @@ test("friends reach an account that moved home, its group on the gone home start
 test("the app opens with no network from what the device kept, and a new release takes over when it can", async ({
   browser,
 }) => {
+  test.skip(WEBKIT, "WebKit's Playwright can't reload a page without a network");
   test.setTimeout(240_000);
   // Bea's community, on a server with its own copy of the app: a release
   // changes its files below, which no other server serves.
@@ -4479,6 +4494,9 @@ test("the app opens with no network from what the device kept, and a new release
     await expect(club).toBeVisible({ timeout: 30_000 });
     await context.unroute(isPage);
 
+    // From here on the test answers what the service worker asks, which only
+    // Chromium lets it do.
+    if (!CHROMIUM) return;
     // A page the server changes within a release (its markup or headers)
     // reaches the opens that fall back to the kept page.
     await context.route(isPage, async (route) => {
@@ -4776,6 +4794,7 @@ test("a community whose engine breaks goes on from what the device saved, and ke
       const headers = { ...response.headers() };
       delete headers["content-encoding"];
       delete headers["content-length"];
+      headers["cache-control"] = "no-store";
       await route.fulfill({ status: response.status(), headers, body: BREAKABLE_ENGINE + (await response.text()) });
     });
     await page.goto(setupLink(dbF, domainF, originF));
@@ -4981,6 +5000,7 @@ async function liveKitRooms(port: number): Promise<Record<string, number>> {
 }
 
 test("a conversation's call runs on the server nearest its callers, which admits each by the host's ticket", async ({ browser }) => {
+  test.skip(WEBKIT, CALLS);
   // Two servers and two LiveKits of its own, and two accounts.
   test.setTimeout(300_000);
   // Hana's home hosts their conversation; Vera's home, which also hosts a
@@ -5025,7 +5045,7 @@ test("a conversation's call runs on the server nearest its callers, which admits
           (route) => {
             const to = route.request().url().replace(`http://${domain}/`, `${origin}/`);
             return route.request().isNavigationRequest()
-              ? route.fulfill({ status: 302, headers: { location: to } })
+              ? sendOn(route, to)
               : route.continue({ url: to });
           },
         );
@@ -5667,7 +5687,11 @@ test("a community moves to a server keeping its copy, its members follow it, and
       for (const s of [x, y]) {
         await context.route(
           (url) => url.host === s.domain,
-          (route) => route.continue({ url: route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`) }),
+          (route) => {
+            const to = route.request().url().replace(`http://${s.domain}/`, `${origin(s)}/`);
+            // Elsewhere than in Chromium a page sent on so loses what follows its #.
+            return route.request().isNavigationRequest() && !CHROMIUM ? sendOn(route, to) : route.continue({ url: to });
+          },
         );
       }
       // A server the device knows only by its domain (as the log names
@@ -5677,6 +5701,7 @@ test("a community moves to a server keeping its copy, its members follow it, and
         const headers = { ...response.headers() };
         delete headers["content-encoding"];
         delete headers["content-length"];
+        headers["cache-control"] = "no-store";
         const body = socketsAtPorts({ [x.domain]: x.port, [y.domain]: y.port }) + (await response.text());
         await route.fulfill({ status: response.status(), headers, body });
       });
@@ -5783,10 +5808,10 @@ test("a community moves to a server keeping its copy, its members follow it, and
     expect(await newInvite(alice, hubOrigin)).toMatch(new RegExp(`^${hubOrigin}/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+\\.[\\w-]{43}$`));
     const carol = await browserFor();
     await carol.goto(oldInvite);
-    await expect(carol).toHaveURL(new RegExp(`^${hubOrigin}/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+\\.[\\w-]{43}$`), { timeout: 30_000 });
+    await expect(carol).toHaveURL(new RegExp(`^${hubOrigin}(:\\d+)?/invite#[\\w-]+\\.[\\w-]{43}\\.\\d+\\.[\\w-]{43}$`), { timeout: 30_000 });
     // Opened again at its port, which a page here can't do without (the
     // routes above carry requests, not a page's own origin).
-    await joinByInvite(carol, carol.url().replace(hubOrigin, origin(y)), "Carol");
+    await joinByInvite(carol, carol.url().replace(new RegExp(`^${hubOrigin}(:\\d+)?`), origin(y)), "Carol");
     await expect(log(carol).getByText("before the move")).toBeVisible({ timeout: 60_000 });
     await send(carol, "carol joined at the new server");
     await expect(log(alice).getByText("carol joined at the new server")).toBeVisible({ timeout: 60_000 });
@@ -5874,6 +5899,7 @@ test("a member reads a community from its network's copy while its server is sto
         const headers = { ...response.headers() };
         delete headers["content-encoding"];
         delete headers["content-length"];
+        headers["cache-control"] = "no-store";
         const body = socketsAtPorts({ [x.domain]: x.port, [y.domain]: y.port, [z.domain]: z.port }) + (await response.text());
         await route.fulfill({ status: response.status(), headers, body });
       });
@@ -6091,6 +6117,7 @@ test("an admin's app fails a community over to its network's copy while its serv
         const headers = { ...response.headers() };
         delete headers["content-encoding"];
         delete headers["content-length"];
+        headers["cache-control"] = "no-store";
         const ports = socketsAtPorts({ [x.domain]: x.port, [y.domain]: y.port, [z.domain]: z.port });
         await route.fulfill({ status: response.status(), headers, body: SHIFTED_CLOCK + ports + (await response.text()) });
       });
@@ -6267,6 +6294,7 @@ test("a member whose home keeps no copy reads a conversation from its server's n
         const headers = { ...response.headers() };
         delete headers["content-encoding"];
         delete headers["content-length"];
+        headers["cache-control"] = "no-store";
         const body = socketsAtPorts({ [z.domain]: z.port, [w.domain]: w.port }) + (await response.text());
         await route.fulfill({ status: response.status(), headers, body });
       });
@@ -6421,6 +6449,7 @@ test("a conversation moves by itself to the server its members have reached far 
         const headers = { ...response.headers() };
         delete headers["content-encoding"];
         delete headers["content-length"];
+        headers["cache-control"] = "no-store";
         await route.fulfill({ status: response.status(), headers, body: SHIFTED_CLOCK + (await response.text()) });
       });
       return context.newPage();
@@ -6662,7 +6691,7 @@ test("someone makes an account by open sign-up with a password, a friend sees th
     await savesKey(bob);
     await closeSettings(bob);
     // Only what this browser may delete is left of it.
-    await bob.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Hide" }).click();
+    if (!WEBKIT) await bob.getByRole("region", { name: "Finish setting up" }).getByRole("button", { name: "Hide" }).click();
     await expect(bob.getByRole("region", { name: "Finish setting up" })).toHaveCount(0);
 
     // Now it asks for the current key, and the replaced one opens nothing.
@@ -7079,7 +7108,7 @@ test("a moved account's page, closed over and over as it starts its conversation
       await open.goto(origins[1]);
     }
     // Else nothing was cut off.
-    expect(cuts).toBeGreaterThan(1);
+    expect(cuts).toBeGreaterThan(CHROMIUM ? 1 : 0);
     await expect.poll(serves, { timeout: 60_000 }).toBe(there);
     await goesTo(open, /^Home/);
     const listed = (on: Page, name: string, replaced: boolean) =>
@@ -7841,6 +7870,7 @@ test("a device of the person's that a refusal signed out keeps its messages, ask
 });
 
 test("the browser is asked to keep what the app stores once an account is here, and the settings say where it didn't agree", async ({ browser }) => {
+  test.skip(WEBKIT, "WebKit isn't asked: the app says what it deletes, as the tests of Safari's pages show");
   test.setTimeout(120_000);
   const { origin, end } = await oneHome(browser, 81, "kp");
   const others: BrowserContext[] = [];
@@ -7865,7 +7895,7 @@ test("the browser is asked to keep what the app stores once an account is here, 
     const asked = (p: Page) => p.evaluate(() => Number(sessionStorage.getItem("asked")));
     const risk = (p: Page) => p.getByText("your browser may delete everything Moose stored here", { exact: false });
     const ask = (p: Page) => p.getByRole("button", { name: "Ask my browser to keep this device's data" });
-    for (const firefox of [false, true]) {
+    for (const firefox of FIREFOX ? [true] : [false, true]) {
       const { context, page: other } = await person(browser);
       others.push(context);
       await counted(context, firefox);
@@ -7960,7 +7990,12 @@ test("once the device is locked and message text is off, no name is kept for a p
     let key = 0;
     await page.context().route("**/v1/push/key", (route) => (key < 0 ? route.abort() : key ? route.fulfill({ status: key, json: {} }) : route.fallback()));
     const shown = settings.getByRole("checkbox", { name: /Show notifications/ });
-    await shown.check();
+    // The box may change only once the choice is kept, later than check() allows.
+    const turned = async (on: boolean) => {
+      await shown.click();
+      await expect(shown).toBeChecked({ checked: on, timeout: 30_000 });
+    };
+    await turned(true);
     await expect(settings.getByText("Your server finds no public address for ntfy's server, so it can't send there.")).toBeVisible({ timeout: 30_000 });
     const back = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     status = 503;
@@ -7994,15 +8029,15 @@ test("once the device is locked and message text is off, no name is kept for a p
       await expect(settings.getByText("closed too, through ntfy.")).toBeVisible({ timeout: 30_000 });
     }
     // Turned off while the home still takes it, nothing stays there.
-    await shown.uncheck();
+    await turned(false);
     slow = 1_500;
-    await shown.check();
+    await turned(true);
     await page.waitForTimeout(700);
-    await shown.uncheck();
+    await turned(false);
     did.length = 0;
     await expect.poll(() => did.join(" "), { timeout: 10_000 }).toMatch(/PUT DELETE$/);
     slow = 0;
-    await shown.check();
+    await turned(true);
     await expect(settings.getByText("closed too, through ntfy.")).toBeVisible({ timeout: 30_000 });
     await expect.poll(inApp, { timeout: 30_000 }).toContain("Quilting");
     await table({ id: "AAAAAAAAAAA", name: "Knitting", place: "away.example", conversation: false, until: null });
@@ -8127,6 +8162,7 @@ test("a server only named as the account's next home makes no device delete what
 });
 
 test("a device whose storage the browser deleted says so at the start and leads back in, and one signed out doesn't", async ({ browser }) => {
+  test.skip(WEBKIT, "WebKit takes no Secure cookie from a page without TLS, not even at localhost");
   test.setTimeout(180_000);
   const { page, origin, end } = await oneHome(browser, 82, "gn");
   try {
@@ -8135,9 +8171,7 @@ test("a device whose storage the browser deleted says so at the start and leads 
     const quilting = page.getByRole("heading", { name: "Quilting" });
     const erase = async () => {
       await page.goto("about:blank");
-      const cdp = await page.context().newCDPSession(page);
-      await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "indexeddb,cache_storage,service_workers,file_systems" });
-      await cdp.detach();
+      await deleteStorage(page, origin, true);
     };
     const signIn = async () => {
       await page.getByLabel("Your name here").fill("quinn");
@@ -8229,6 +8263,7 @@ test("a device whose storage the browser deleted says so at the start and leads 
 });
 
 test("a page open while the browser deletes what it stored says so, and what is typed stays to be copied", async ({ browser }) => {
+  test.skip(!CHROMIUM, "only Chromium's own tools delete under an open page as the browser does");
   test.setTimeout(180_000);
   const { page, origin, end } = await oneHome(browser, 104, "rg");
   try {
@@ -8236,8 +8271,7 @@ test("a page open while the browser deletes what it stored says so, and what is 
     await expect(log(page).locator(".message:not(.pending)", { hasText: "from before" })).toBeVisible({ timeout: 60_000 });
     await box(page).fill("half a thought");
     await page.waitForTimeout(1_000);
-    const cdp = await page.context().newCDPSession(page);
-    await cdp.send("Storage.clearDataForOrigin", { origin, storageTypes: "indexeddb" });
+    await deleteStorage(page, origin);
     await expect(page.getByText("What the app stored on this device was deleted, so nothing is sent or received.", { exact: false })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText("You're offline.", { exact: false })).toHaveCount(0);
     await expect(box(page)).toHaveValue("half a thought");
@@ -8291,6 +8325,8 @@ test("Safari's step comes before an account does, and outlives another card's �
     await expect(step).toContainText("after 7 days without a visit");
     await joining.evaluate(() => localStorage.setItem("moose.setup", JSON.stringify({ until: Date.now() + 6 * 86_400_000, last: 0, steps: ["recovery"] })));
     await send(joining, "here from Safari");
+    // Sent, so also kept: a reload before that may lose it.
+    await expect(log(joining).locator(".message:not(.pending)", { hasText: "here from Safari" })).toHaveCount(1, { timeout: 30_000 });
     await joining.reload();
     await expect(step).toBeVisible({ timeout: 30_000 });
     await expect(keyNotice(joining)).toHaveCount(0);
@@ -8336,6 +8372,7 @@ test("the app from a Home Screen takes the invite someone was sent", async ({ br
 });
 
 test("a browser that deletes what isn't visited says so, and whoever isn't asked is told once", async ({ browser }) => {
+  test.skip(WEBKIT, "the other browser in it is one that isn't WebKit");
   test.setTimeout(180_000);
   const { page, origin, end } = await oneHome(browser, 105, "rh");
   const safari = await browser.newContext({ userAgent: SAFARI });
@@ -9205,7 +9242,7 @@ test("an owner makes someone an administrator once others have joined, and who j
     await check.getByRole("button", { name: "Test a call" }).click();
     await check.getByRole("button", { name: /^(Done|Skip)$/ }).click({ timeout: 60_000 });
     await expect(async () => {
-      if (!(await setup.textContent())?.includes("Administrator")) await setup.getByRole("button", { name: "Hide" }).click({ timeout: 1000 });
+      if ((await setup.textContent({ timeout: 1000 }))?.includes("may delete")) await setup.getByRole("button", { name: "Hide" }).click({ timeout: 1000 });
       await expect(setup).toContainText("Give someone you trust the Administrator role", { timeout: 1000 });
     }).toPass({ timeout: 30_000 });
     await screen(page, "87-administrator");
@@ -9251,7 +9288,7 @@ test("who becomes an administrator is who the owner pressed for, whatever the co
     await check.getByRole("button", { name: "Test a call" }).click();
     await check.getByRole("button", { name: /^(Done|Skip)$/ }).click({ timeout: 60_000 });
     await expect(async () => {
-      if (!(await setup.textContent())?.includes("Administrator")) await setup.getByRole("button", { name: "Hide" }).click({ timeout: 1000 });
+      if ((await setup.textContent({ timeout: 1000 }))?.includes("may delete")) await setup.getByRole("button", { name: "Hide" }).click({ timeout: 1000 });
       await expect(setup).toContainText("Give someone you trust the Administrator role", { timeout: 1000 });
     }).toPass({ timeout: 30_000 });
     await setup.getByRole("button", { name: "Choose…" }).click();
@@ -9427,6 +9464,7 @@ test("a recovery key is asked for after the first message, ever more seldom but 
   try {
     const { context, page: rey } = await person(browser);
     contexts.push(context);
+    await putsOffWebKitsNotice(context);
     await rey.goto(await inviteFrom(page));
     await rey.getByLabel("What should people call you?").fill("Rey");
     await rey.getByLabel("Choose a password").fill("a ninth horse battery");
@@ -9511,7 +9549,7 @@ test("a recovery key is asked for after the first message, ever more seldom but 
 
 test("a recovery key nobody saved is asked about in its last days, and then only the password opens a copy of it, through every change of the password", async ({ browser }) => {
   test.setTimeout(300_000);
-  const { page, signIn, end } = await oneHome(browser, 112, "rc");
+  const { page, signIn, end } = await oneHome(browser, 112, "rc", putsOffWebKitsNotice);
   const first = "correct horse battery";
   try {
     const key = (await keptAccount(page)).recovery as string;
@@ -10517,13 +10555,13 @@ test("a page opened with a new device's link says what it waits for, and says so
   const other = await person(browser);
   /// `page`'s requests of the relay that `path` fits are never answered.
   const unanswered = async (page: Page, method: string, path: RegExp) => {
-    let asked = 0;
+    const held = { asked: 0, over: false };
     await page.route("**/v1/link/**", (route) => {
       const r = route.request();
-      if (r.method() !== method || !path.test(r.url())) return route.fallback();
-      asked++;
+      if (held.over || r.method() !== method || !path.test(r.url())) return route.fallback();
+      held.asked++;
     });
-    return () => asked;
+    return held;
   };
   const lost = "Can't reach your server. Check your connection and try again.";
   try {
@@ -10581,9 +10619,9 @@ test("a page opened with a new device's link says what it waits for, and says so
     await expect(other.page.getByRole("button", { name: "Opening…" })).toBeVisible({ timeout: 30_000 });
     await expect(dialog.getByRole("alert")).toHaveText(lost, { timeout: 45_000 });
     await expect(other.page.getByRole("alert")).toHaveText(lost, { timeout: 45_000 });
-    expect([accepts(), opens()]).toEqual([1, 1]);
-    await laptop.unrouteAll();
-    await other.page.unrouteAll();
+    expect([accepts.asked, opens.asked]).toEqual([1, 1]);
+    // Not by taking the routes away: Firefox then sends what they held.
+    accepts.over = opens.over = true;
     const typed = other.page.getByLabel("The code the app shows");
     await expect(typed).toBeDisabled();
     await other.page.getByRole("button", { name: "Try again" }).click();
@@ -10600,7 +10638,7 @@ test("a page opened with a new device's link says what it waits for, and says so
     await dialog.getByRole("button", { name: "Continue" }).click();
     await expect(phone.locator(".link-code")).toHaveText(/^\d{6}$/, { timeout: 30_000 });
     await expect(phone.getByRole("alert")).toHaveText(lost, { timeout: 60_000 });
-    expect(waits()).toBe(1);
+    expect(waits.asked).toBe(1);
     await expect(phone.getByRole("button", { name: "Show a new link" })).toBeVisible();
   } finally {
     await context.close();
@@ -11009,6 +11047,7 @@ async function overheard(page: Page) {
     const headers = { ...response.headers() };
     delete headers["content-encoding"];
     delete headers["content-length"];
+    headers["cache-control"] = "no-store";
     await route.fulfill({ status: response.status(), headers, body: keep + (await response.text()) });
   });
 }
@@ -11593,6 +11632,7 @@ async function homeToChangeKeys(browser: Browser, port: number, name: string, be
     const headers = { ...response.headers() };
     delete headers["content-encoding"];
     delete headers["content-length"];
+    headers["cache-control"] = "no-store";
     await route.fulfill({ status: response.status(), headers, body: GATEWAY_CUT + SAVES_FAIL + before + (await response.text()) });
   });
   const recovery = (await keptAccount(page)).recovery as string;
@@ -12309,6 +12349,7 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
       const headers = { ...response.headers() };
       delete headers["content-encoding"];
       delete headers["content-length"];
+      headers["cache-control"] = "no-store";
       await route.fulfill({
         status: response.status(),
         headers,
@@ -12468,6 +12509,7 @@ test("a device's lock changes or turns off only with its current PIN, and what i
       const headers = { ...response.headers() };
       delete headers["content-encoding"];
       delete headers["content-length"];
+      headers["cache-control"] = "no-store";
       await route.fulfill({ status: response.status(), headers, body: REKEY_CRASH + (await response.text()) });
     });
     const page = await context.newPage();
@@ -12630,6 +12672,7 @@ for (const action of ["turn off", "idle"]) test(`a tab that missed a PIN change 
       const headers = { ...response.headers() };
       delete headers["content-encoding"];
       delete headers["content-length"];
+      headers["cache-control"] = "no-store";
       // The first tab's worker hears no broadcast, as when one hasn't arrived yet.
       const prefix = (fetched++ === 0 ? NO_BROADCAST : "") + REKEY_CRASH;
       await route.fulfill({ status: response.status(), headers, body: prefix + (await response.text()) });
@@ -13179,6 +13222,7 @@ test("a PIN changed while its proof wasn't kept never gives the home the old PIN
       const headers = { ...response.headers() };
       delete headers["content-encoding"];
       delete headers["content-length"];
+      headers["cache-control"] = "no-store";
       await route.fulfill({ status: response.status(), headers, body: AUTHS_CRASH + (await response.text()) });
     });
     await page.goto(setupLink(db, domain, origin));
@@ -13273,12 +13317,15 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     // A webhook asked for offline waits for the connection; its form can
     // still be put away, and the webhook is made once back online.
     await page.getByRole("button", { name: "Webhooks", exact: true }).click();
-    await context.setOffline(true);
+    // Playwright's Firefox and WebKit leave an open WebSocket connected.
+    if (CHROMIUM) await context.setOffline(true);
     await page.getByRole("button", { name: "New webhook…" }).click();
     await page.getByLabel("Webhook name").fill("Nightly");
     await page.getByRole("button", { name: "Create webhook" }).click();
-    await expect(page.getByRole("button", { name: "Creating…" })).toBeVisible();
-    await page.getByRole("button", { name: "Cancel" }).click();
+    if (CHROMIUM) {
+      await expect(page.getByRole("button", { name: "Creating…" })).toBeVisible();
+      await page.getByRole("button", { name: "Cancel" }).click();
+    }
     await expect(page.getByLabel("Webhook name")).toHaveCount(0);
     await context.setOffline(false);
     await expect(page.getByLabel("URL of Nightly")).toBeVisible({ timeout: 30_000 });
@@ -14559,7 +14606,7 @@ test("a device moves its key to the system's key store, or gets a lock, only wit
       const failing = `{ let left = ${times}; const { open } = IDBFactory.prototype; IDBFactory.prototype.open = function (...a) { if (a[0] === "moose" && left-- > 0) throw new DOMException("Connection is closing.", "UnknownError"); return open.apply(this, a); }; }`;
       await page.context().route(ENGINE_WORKER, async (route) => {
         const response = await route.fetch({ url: route.request().url().replace(new URL(home.origin).hostname, "127.0.0.1") });
-        await route.fulfill({ response, body: `${failing}\n${await response.text()}` });
+        await route.fulfill({ response, headers: { ...response.headers(), "cache-control": "no-store" }, body: `${failing}\n${await response.text()}` });
       });
       await startAgain(page, store);
       await expect(page.getByText(text, { exact: true })).toBeVisible({ timeout: 30_000 });
@@ -14857,9 +14904,10 @@ test("a message that can't be stored is said not to be sent, with why, and the a
       await expect(log(page).getByText(text, { exact: true })).toHaveCount(1, { timeout: 30_000 });
     }
 
-    // Deleted by the browser: said, and not made anew behind the person.
-    const cdp = await page.context().newCDPSession(page);
-    await cdp.send("Storage.clearDataForOrigin", { origin: home.origin, storageTypes: "indexeddb" });
+    // Deleted by the browser, which only Chromium's own tools do under an open
+    // page: said, and not made anew behind the person.
+    if (!CHROMIUM) return;
+    await deleteStorage(page, home.origin);
     await send(page, "after it was deleted");
     await expect(page.getByText("What the app stored on this device was deleted, so nothing is sent or received.", { exact: false })).toBeVisible({ timeout: 30_000 });
     await expect(notSent("after it was deleted")).toContainText("Not sent");
@@ -15647,6 +15695,7 @@ test("the first invite ends after 7 days, and a channel made private is never se
 });
 
 test("in channels a server let someone open, words wait and a call is left, until the person goes on or takes them out", async ({ browser }) => {
+  test.skip(WEBKIT, CALLS);
   test.setTimeout(240_000);
   const livekit = LIVEKIT_PORT + 43;
   const calls = await startLiveKit(livekit, PORT + 142);

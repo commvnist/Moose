@@ -7,6 +7,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { createServer as createVite, type ViteDevServer } from "vite";
+import { CHROMIUM } from "./engine";
 
 const read = (p: string) => readFileSync(new URL(p, import.meta.url), "utf8");
 const NOW = read("../sw/sw.js");
@@ -64,7 +65,9 @@ async function release(page: Page, name: string, worker: string) {
         if (!worker) return done([]);
         worker.postMessage("assets", [channel.port2]);
       });
-    while (!(await inCharge()).some((a) => a.includes(`-${name}.`))) {
+    // The worker before is asked nothing while another waits, as each question
+    // may have Chromium forget that the other asked to be let in (sw/sw.js).
+    while (registration.installing || registration.waiting || !(await inCharge()).some((a) => a.includes(`-${name}.`))) {
       // As the app does: one that asked while the other was busy may wait on.
       registration.waiting?.postMessage("enter");
       await new Promise((done) => setTimeout(done, 200));
@@ -133,6 +136,7 @@ test("files for calls that never arrive don't keep the next release out", async 
 });
 
 test("a new release that wasn't let in at its install asks once more, of a worker that runs", async ({ browser }) => {
+  test.skip(!CHROMIUM, "only Chromium forgets that a worker asked, and what it does is played here");
   const context = await browser.newContext({ serviceWorkers: "allow" });
   const page = await context.newPage();
   await release(page, "before", `${NOW}\naddEventListener("message", (event) => { if (event.data === "assets") event.waitUntil(caches.open("runs")); });`);

@@ -10,8 +10,11 @@ import { tmpdir } from "node:os";
 import { expect as expects, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import config, { PORT } from "../playwright.config";
 import { watchConsole } from "./console";
+import { CHROMIUM, passkeys } from "./engine";
 
 watchConsole();
+
+test.skip(!CHROMIUM, "only Chromium can be told at which port each server's name is");
 
 // What goes from server to server may take some seconds.
 const expect = expects.configure({ timeout: 30_000 });
@@ -125,11 +128,7 @@ async function person(browser: Browser, who: string, contexts: BrowserContext[])
   contexts.push(context);
   context.setDefaultTimeout(60_000);
   const page = await context.newPage();
-  const cdp = await context.newCDPSession(page);
-  await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", {
-    options: { ...{ protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal" }, hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true },
-  });
+  await passkeys(page);
   page.on("pageerror", (e) => troubles.push(`${who} uncaught ${e.message}`));
   page.on("console", (m) => {
     if (m.type() === "error" || m.type() === "warning") troubles.push(`${who} ${m.type()} ${m.text()} ${m.text().startsWith("Failed to load") ? m.location().url : ""}`);

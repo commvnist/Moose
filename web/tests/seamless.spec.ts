@@ -7,6 +7,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, r
 import { tmpdir } from "node:os";
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
+import { MOBILE, NAMED } from "./engine";
 
 const PASSWORD = "purple kettle runs north";
 const DAY = 24 * 3600 * 1000;
@@ -138,7 +139,7 @@ class Server {
 
   async person(who: string, { phone = false, lies = false } = {}): Promise<Page> {
     const context = await this.world.browser.newContext(
-      phone ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, userAgent: ANDROID } : { viewport: { width: 1280, height: 800 } },
+      phone ? { viewport: { width: 390, height: 844 }, isMobile: MOBILE, hasTouch: true, userAgent: ANDROID } : { viewport: { width: 1280, height: 800 }, ...NAMED },
     );
     this.contexts.push(context);
     for (const s of this.world.servers) {
@@ -483,7 +484,7 @@ test("a quiet month in a group across two servers brings no security notice but 
           there.map(async (who) => {
             await people[who].goto(who === "Ben" ? b.origin : a.origin);
             await place.open(people[who], who);
-            await expect(box(people[who], place.box(who))).toBeVisible();
+            await expect(box(people[who], place.box(who))).toBeVisible({ timeout: 30_000 });
           }),
         );
         for (const n of [1, 2]) {

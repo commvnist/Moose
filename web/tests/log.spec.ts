@@ -9,6 +9,7 @@ import type { KeptUnsent, Saved } from "../src/store";
 import type { Fake } from "./fake/client";
 import { shippedPolicy } from "./fake/policy";
 import { watchConsole } from "./console";
+import { FIREFOX, MOBILE } from "./engine";
 
 watchConsole();
 
@@ -213,7 +214,7 @@ test("what is being read stays where it is", async ({ page }) => {
 });
 
 test("under a finger a message's tools open below it, cover no words and move nothing above", async ({ browser }) => {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: MOBILE });
   const page = await context.newPage();
   await open(page);
   const tools = page.getByRole("toolbar", { name: "Message actions" });
@@ -249,7 +250,7 @@ test("under a finger a message's tools open below it, cover no words and move no
 });
 
 test("on a narrow phone all seven tools of a message stand on one line, and what edits it is in sight whole", async ({ browser }) => {
-  const context = await browser.newContext({ viewport: { width: 360, height: 740 }, hasTouch: true, isMobile: true });
+  const context = await browser.newContext({ viewport: { width: 360, height: 740 }, hasTouch: true, isMobile: MOBILE });
   const page = await context.newPage();
   await open(page, "n=300&kind=plain");
   await tell(page, (fake) => {
@@ -275,7 +276,7 @@ test("on a narrow phone all seven tools of a message stand on one line, and what
 });
 
 test("on a phone a warning about the account counts as seen once it is in sight, not behind a dialog or a graver notice", async ({ browser }) => {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: MOBILE });
   const page = await context.newPage();
   await page.goto(`${origin}?n=10`);
   await page.waitForFunction(() => "fake" in window);
@@ -404,7 +405,7 @@ test("a connection lost for a second isn't shown, and one lost for five is", asy
 });
 
 test("on a phone the first tap on Try again counts, also below a message whose tools show", async ({ browser }) => {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: MOBILE });
   const page = await context.newPage();
   await open(page, "n=200");
   await tell(page, (fake) => fake.refuse("The app is busy."));
@@ -622,10 +623,12 @@ test("the keyboard reaches and scrolls the list in every state", async ({ page }
     expect(await log.evaluate((el) => el.scrollHeight > el.clientHeight), `${state}: it scrolls`).toBe(true);
     await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
     const inside = () => log.evaluate((el) => el.contains(document.activeElement));
-    for (let i = 0; i < 40 && !(await inside()); i++) await page.keyboard.press("Tab");
+    const stop = () => page.evaluate(() => (document.activeElement as HTMLElement).tabIndex);
+    // Chromium and Firefox may stop at a scrolling list by themselves; WebKit
+    // doesn't, so the app has a stop of its own in it.
+    for (let i = 0; i < 40 && !((await inside()) && (await stop()) === 0); i++) await page.keyboard.press("Tab");
     expect(await inside(), `${state}: the Tab key reaches it`).toBe(true);
-    // Chromium also stops at a scrolling list by itself; others don't.
-    expect(await page.evaluate(() => (document.activeElement as HTMLElement).tabIndex), `${state}: in every browser`).toBe(0);
+    expect(await stop(), `${state}: in every browser`).toBe(0);
     const was = await log.evaluate((el) => el.scrollTop);
     await page.keyboard.press(was > 0 ? "PageUp" : "PageDown");
     await expect.poll(() => log.evaluate((el, was) => Math.abs(el.scrollTop - was), was), state).toBeGreaterThan(100);
@@ -707,6 +710,7 @@ test("a picture open over the window is put away, and not kept, once its message
 });
 
 test("a sound plays in place", async ({ page }) => {
+  test.skip(FIREFOX, "Firefox plays nothing on a machine without a sound device");
   await open(page, "n=24");
   const row = page.locator("[data-message]", { hasText: "voice-22.mp3" });
   await row.getByRole("button", { name: "Play", exact: true }).click();

@@ -3,6 +3,7 @@
 // Each spec calls `watchConsole()` once, at its top level.
 
 import { test, type Browser, type BrowserContext, type Page } from "@playwright/test";
+import { FIREFOX, saidIn } from "./engine";
 
 /// What a test may see, by its title, each with why.
 const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
@@ -46,6 +47,20 @@ const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
     seen: /^uncaught Error: crashed (while re-keying|after the lock changed)|^uncaught AbortError: Uncaught exception in event handler|^uncaught .*This device's lock.* changed in another tab/,
     why: "the test crashes a write mid-lock, as a tab closed then would, which aborts its transaction, and a second tab finds the lock changed",
   },
+  {
+    test: /founds the community with one passkey prompt|makes someone an administrator|who becomes an administrator/,
+    seen: /^uncaught .*DeviceUnsupportedError/,
+    why: "WebKit built for Linux can't encrypt a call, which LiveKit says; every other browser the app runs in can",
+  },
+  ...(FIREFOX
+    ? [
+        {
+          test: /holds everything wherever its move stopped|writes and deletes nothing|a request the browser's storage fails/,
+          seen: /^uncaught .*(the app ended|crashed while writing|on a closed database)/,
+          why: "Firefox reports an error thrown under a lock of navigator.locks as caught by nobody, though what asked for the lock catches it",
+        },
+      ]
+    : []),
 ];
 
 /// What counts: an uncaught error on a page, and "Something went wrong"
@@ -74,13 +89,14 @@ function watchShown() {
 }
 
 let seen: string[] = [];
+let reading: Promise<void>[] = [];
 
 function watchPage(page: Page) {
   page.on("pageerror", (error) => seen.push(`uncaught ${error.stack || `${error.name}: ${error.message}`}`));
   page.on("console", (message) => {
     const text = message.text();
     if (text.startsWith(SHOWN)) seen.push(`shown ${text.slice(SHOWN.length)}`);
-    else if (message.type() === "error" && WRONG.test(text)) seen.push(`logged ${text}`);
+    else if (message.type() === "error" && WRONG.test(text)) reading.push(saidIn(message).then((said) => void seen.push(`logged ${said}`)));
   });
 }
 
@@ -115,10 +131,12 @@ function watchBrowser(browser: Browser) {
 export function watchConsole() {
   test.beforeEach(async ({ browser, context }) => {
     seen = [];
+    reading = [];
     watchBrowser(browser);
     await watchContext(context);
   });
   test.afterEach(async ({}, info) => {
+    await Promise.all(reading);
     const title = info.titlePath.slice(1).join(" › ");
     const allowed = EXPECTED.filter((e) => e.test.test(title));
     const unexpected = [...new Set(seen)].filter((line) => !allowed.some((e) => e.seen.test(line)));

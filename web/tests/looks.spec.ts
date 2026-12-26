@@ -4,6 +4,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { Channel, ConversationTab, ConversationScreen, LockState, Member, Screen, View } from "../src/protocol";
 import { watchConsole } from "./console";
+import { FIREFOX, MOBILE } from "./engine";
 import { baseScreen } from "./fake/screen";
 import { permissionsOf } from "./fake/permissions";
 
@@ -105,18 +106,22 @@ const lines = (page: Page) =>
   });
 
 test.describe("under a finger", () => {
-  test.use({ hasTouch: true, isMobile: true, viewport: { width: 360, height: 740 } });
+  test.use({ hasTouch: true, isMobile: MOBILE, viewport: { width: 360, height: 740 } });
 
   for (const [state, call] of [["to call", null], ["to join a call", CALL]] as const)
     test(`a phone shows whom a conversation is with, beside every button and at every text size: ${state}`, async ({ page }) => {
-      await open(page, { atHome: true }, talk(2, "Maren Holt"), call);
+      // A notice stands over it all, which takes room too.
+      await open(page, { atHome: true, recoveryState: "plain" }, talk(2, "Maren Holt"), call);
       await expect(page.locator(".call-start button")).toHaveAccessibleName(call ? "Join the call" : "Call");
       for (const width of [360, 390])
         for (const size of SIZES) {
           await page.setViewportSize({ width, height: 740 });
+          await page.locator(".composer textarea").blur();
           await textSize(page, size);
+          await expect(page.locator(".banner")).toBeVisible();
           await whole(page, `${size} at ${width}`);
           // As the keyboard opens, nothing in the bar moves.
+          await page.locator(".composer textarea").focus();
           const high = await page.locator(".channel-header").evaluate((e) => e.getBoundingClientRect().height);
           await page.setViewportSize({ width, height: 440 });
           await whole(page, `${size} at ${width}, over the keyboard`);
@@ -152,7 +157,9 @@ test.describe("under a finger", () => {
       const { overflowX, textOverflow, whiteSpace } = getComputedStyle(e, "::placeholder");
       return { overflowX, textOverflow, whiteSpace };
     });
-    expect(hint).toEqual({ overflowX: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" });
+    // Firefox cuts the hint of a field with several lines and draws no dots,
+    // whatever it is told.
+    expect(hint).toEqual({ overflowX: FIREFOX ? "visible" : "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" });
   });
 
   test("a friend's name has the row's width, over the buttons where they don't fit beside it", async ({ page }) => {
@@ -247,7 +254,7 @@ const sweep = async (page: Page) => {
 
 for (const hasTouch of [false, true])
   test.describe(hasTouch ? "at every width, under a finger" : "at every width", () => {
-    test.use({ hasTouch, isMobile: hasTouch });
+    test.use({ hasTouch, isMobile: hasTouch && MOBILE });
 
     test("the bar shows a channel's whole name beside its bots and pins", async ({ page }) => {
       await open(page, busy());

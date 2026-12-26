@@ -6,6 +6,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
+import { MOBILE, passkeys } from "./engine";
 import type { StrictChoice } from "../src/strict";
 
 const PASSWORD = "purple kettle runs north";
@@ -87,7 +88,7 @@ int clock_gettime(clockid_t id, struct timespec *t) { int r = syscall(SYS_clock_
 
   async person(phone = false): Promise<Page> {
     const context = await this.browser.newContext(
-      phone ? { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true } : { viewport: { width: 1280, height: 800 } },
+      phone ? { viewport: { width: 390, height: 844 }, isMobile: MOBILE, hasTouch: true } : { viewport: { width: 1280, height: 800 } },
     );
     this.contexts.push(context);
     for (const s of this.others) {
@@ -701,15 +702,6 @@ async function moveHome(dialog: Locator): Promise<Page> {
   return moving;
 }
 
-/// Gives `page` a passkey of the browser's own to make and use.
-async function withPasskey(page: Page) {
-  const cdp = await page.context().newCDPSession(page);
-  await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", {
-    options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true },
-  });
-}
-
 const changed = (page: Page) => page.getByRole("status").filter({ hasText: "Ada's safety number changed" });
 
 test("someone verified who changes keys twice is asked about each time, also where the app was closed meanwhile", async ({ browser }) => {
@@ -728,12 +720,14 @@ test("someone verified who changes keys twice is asked about each time, also whe
       await cardOf(page, /Ada/);
       await page.getByRole("button", { name: "Verify…" }).click();
       await page.getByRole("dialog", { name: "Verify Ada" }).getByRole("button", { name: "Mark as verified" }).click();
+      // Shown once it is kept, which a reload mustn't come before.
+      await expect(page.getByText("You verified Ada.")).toBeVisible();
       await page.reload();
       await expect(box(page)).toBeVisible({ timeout: 60_000 });
     }
     await cleo.goto("about:blank");
 
-    await withPasskey(ada);
+    await passkeys(ada);
     const recovery = await recoveryOf(ada);
     for (const [i, word] of ["first", "second"].entries()) {
       await changesKeys(ada, recovery, `staple horse battery ${i}`);
@@ -775,7 +769,7 @@ test("a friend who moved home and then changed keys while the app was closed is 
     await moving.getByRole("button", { name: "Move here" }).click();
     await expect(moving.getByRole("heading", { name: "Bens place" })).toBeVisible({ timeout: 60_000 });
     await expect(ada.getByRole("dialog", { name: "Move home" }).getByRole("status")).toContainText(`It's ada@${b.host} now.`, { timeout: 30_000 });
-    await withPasskey(moving);
+    await passkeys(moving);
     await changesKeys(moving, recovery, "staple horse battery");
     await opens(moving, "Bens place");
     await says(moving, "moved, with new keys");
@@ -887,7 +881,7 @@ test("a friend's changed keys hold messages back only for whoever chose so for e
     }
     await chooses(ben, "anyKeyChange");
 
-    await withPasskey(ada);
+    await passkeys(ada);
     await changesKeys(ada, await recoveryOf(ada), "staple horse battery");
 
     await expect(changed(ben)).toBeVisible({ timeout: 60_000 });

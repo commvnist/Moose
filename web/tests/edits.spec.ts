@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { test, expect, type Browser, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
 import { watchConsole } from "./console";
+import { passkeys } from "./engine";
 
 watchConsole();
 
@@ -66,14 +67,7 @@ async function person(browser: Browser): Promise<Page> {
     await route.fulfill({ status: response.status(), headers, body: CUT + (await response.text()) });
   });
   const page = await context.newPage();
-  const cdp = await context.newCDPSession(page);
-  await cdp.send("WebAuthn.enable");
-  await cdp.send("WebAuthn.addVirtualAuthenticator", {
-    options: {
-      ...{ protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true },
-      ...{ hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true },
-    },
-  });
+  await passkeys(page);
   return page;
 }
 
@@ -106,7 +100,7 @@ const CUT = `(() => {
   };
   self.WebSocket = class extends Original {
     constructor(url, protocols) {
-      super(offline ? "ws://127.0.0.1:9/" : url, protocols);
+      super(offline ? "ws://127.0.0.1:65535/" : url, protocols);
       sockets.add(this);
       this.addEventListener("close", () => sockets.delete(this));
     }

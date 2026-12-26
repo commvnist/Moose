@@ -5,6 +5,7 @@ import { test, expect, type Page } from "@playwright/test";
 import { deflateSync, inflateSync } from "node:zlib";
 import { lookInto, Uncleanable, withoutHidden } from "../src/hidden";
 import { watchConsole } from "./console";
+import { CHROMIUM } from "./engine";
 
 watchConsole();
 
@@ -428,6 +429,7 @@ const COLOURED: Record<string, { put: (plain: Buffer, icc: Buffer) => Buffer; ge
 };
 
 test("a colour profile keeps the numbers its picture is drawn by, and nobody's monitor, name or day", async ({ page }) => {
+  test.skip(!CHROMIUM, "without a screen Firefox draws no picture by its colour profile, and WebKit built for Linux few");
   for (const [type, { put, get }] of Object.entries(COLOURED)) {
     const plain = await soft(page, type);
     for (const version of [2, 4]) {
