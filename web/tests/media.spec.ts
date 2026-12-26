@@ -148,7 +148,7 @@ function film(picture: Buffer, { far = false, sizes = "stsz" } = {}) {
     );
   const coder = Buffer.alloc(32);
   coder.set(text(`\x14${SECRET}`));
-  const av01 = box("av01", Buffer.alloc(6), u16(1), Buffer.alloc(4), text("GoPr"), Buffer.alloc(8), u16(64), u16(64), u32(0x480000), u32(0x480000), u32(0), u16(1), coder, u16(24), u16(0xffff), box("av1C", Buffer.from([0x81, 0, 0x0c, 0])));
+  const av01 = box("av01", Buffer.alloc(6), u16(1), Buffer.alloc(4), text("GoPr"), Buffer.alloc(8), u16(64), u16(64), u32(0x480000), u32(0x480000), u32(0), u16(1), coder, u16(24), u16(0xffff), box("av1C", Buffer.from([0x81, 0, 0x0c, 0])), box("colr", text("prof"), text(SECRET)));
   const build = (start: number) =>
     box(
       "moov",

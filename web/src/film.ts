@@ -4,6 +4,7 @@
 // is compressed anew.
 
 import { ascii, type Box, boxes, type Bytes, bytesOf, clearTimes, Damaged, MOST_NUMBERS, need, overwriteBetween, viewOf } from "./bytes";
+import { clearCoder, onlyColoursOf } from "./profile";
 import { emptyFlac, emptyNotesOf } from "./sound";
 
 // -- MP4 and MOV, also with sound alone ---------------------------------------------
@@ -209,7 +210,7 @@ function chunksOf(b: Uint8Array, { table, one }: Track, most: number): [number, 
   return out;
 }
 
-function cleanTrack(b: Uint8Array, track: Box, left: Set<number>) {
+function cleanTrack(b: Bytes, track: Box, left: Set<number>) {
   const v = viewOf(b);
   for (const part of boxes(b, track.from, track.end)) {
     if (!TRAK_KEPT.includes(part.kind)) empty(b, part);
@@ -236,10 +237,13 @@ function cleanTrack(b: Uint8Array, track: Box, left: Set<number>) {
     if (part.kind !== "stsd") continue;
     const film = ascii(b, within(b, media, "hdlr").from + 8, 4) === "vide";
     for (const entry of boxes(b, part.from + 8, part.end)) {
-      // Whose coder made it, and that one's name.
+      // Whose coder made it.
       if (entry.end - entry.from >= 16) b.fill(0, entry.from + 12, entry.from + 16);
       if (entry.kind === "fLaC") for (const part of boxes(b, entry.from + 28, entry.end)) if (part.kind === "dfLa") emptyFlac(b, part.from + 4, part.end);
-      if (film && entry.end - entry.from >= 78) b.fill(0, entry.from + 42, entry.from + 74);
+      if (film && entry.end - entry.from >= 78) {
+        clearCoder(b, entry);
+        onlyColoursOf(b, entry);
+      }
     }
   }
 }
