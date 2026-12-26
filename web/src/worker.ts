@@ -13880,13 +13880,18 @@ async function relayPut(link: Linking, slot: number, data: string) {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ data }),
+      ...limitOf("/v1/link"),
     });
   } catch {
-    throw new Problem("Can't reach your server. Check your connection and try again.");
+    throw new Problem(NOT_REACHED);
   }
   if (response.status === 404 || response.status === 409) throw new Problem(LINK_GONE, LINK_GONE_CODE);
   if (!response.ok) throw new Problem(noAnswer("Your server", response.status, "Start again on the new device."));
 }
+
+/// How long the relay is given to answer: it says after 30 seconds that
+/// nothing came.
+const RELAY_TIMEOUT_MS = 45_000;
 
 /// Waits for relay message `slot`, asking again each time the relay's
 /// 30-second wait ends with nothing.
@@ -13894,16 +13899,18 @@ async function relayGet(link: Linking, slot: number): Promise<string> {
   for (;;) {
     linkEnded(link);
     let response: Response;
+    let body: string;
     try {
-      response = await fetch(`/v1/link/${link.id}/${slot}`, { cache: "no-store" });
+      response = await fetch(`/v1/link/${link.id}/${slot}`, { cache: "no-store", signal: AbortSignal.timeout(RELAY_TIMEOUT_MS) });
+      body = await response.text();
     } catch {
-      throw new Problem("Can't reach your server. Check your connection and try again.");
+      throw new Problem(NOT_REACHED);
     }
     linkEnded(link);
     if (response.status === 204) continue;
     if (response.status === 404) throw new Problem(LINK_GONE);
     if (!response.ok) throw new Problem(noAnswer("Your server", response.status, "Start again on the new device."));
-    return ((await response.json()) as { data: string }).data;
+    return (JSON.parse(body) as { data: string }).data;
   }
 }
 
@@ -14104,7 +14111,7 @@ async function linkAccept(text: string): Promise<{ address: string }> {
 /// can't use passkeys, to sign it in with one here.
 async function linkOpen(text: string) {
   const parsed = parseLink(text);
-  if (!parsed || parsed.host !== location.host) throw new Problem(LINK_GONE);
+  if (!parsed || parsed.host !== location.host) throw new Problem(LINK_GONE, LINK_GONE_CODE);
   if (linking) linking.ended = true;
   const key = JSON.parse(link_key()) as { secret: string; public: string };
   const link: Linking = { role: "signedIn", id: parsed.id, shown: parsed.shown, peer: null, secret: key.secret, public: key.public, tries: 0, ended: false };
