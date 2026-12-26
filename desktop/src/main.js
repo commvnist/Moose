@@ -800,7 +800,6 @@ ipcMain.handle("moose:restartable", (event, /** @type {unknown} */ can, /** @typ
   if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
   restartable = can === true ? event.sender : null;
   busy = isBusy === true ? event.sender : null;
-  if (!busy) updates?.free();
 });
 
 /// The updates that install themselves (selfUpdate.js), where they can.
@@ -940,7 +939,11 @@ if (!app.requestSingleInstanceLock()) {
       show: false,
       webPreferences: PAGE,
     });
-    win.on("show", () => (updates ? updates.tell() : tellUpdate()));
+    win.on("show", () => {
+      if (!updates) return tellUpdate();
+      updates.opened();
+      updates.tell();
+    });
     // One that ended twice while hidden (`pageEnded`) isn't waited for any longer.
     win.on("show", () => win?.webContents.isCrashed() && win.webContents.reload());
     win.webContents.on("render-process-gone", (_event, { reason }) => pageEnded(reason));

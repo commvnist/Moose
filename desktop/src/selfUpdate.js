@@ -16,6 +16,8 @@ import { APP } from "./name.js";
 
 const DAY_MS = 24 * 3600_000;
 const HIDDEN_MS = 10 * 60_000;
+/// How often it looks whether a call has ended, for what waits for that.
+const FREE_MS = 1_000;
 /// How long the app's start waits for the word that a version is still offered.
 const START_MS = 5_000;
 const WINDOWS = process.platform === "win32";
@@ -43,14 +45,32 @@ export function selfUpdate(installs, on) {
   /// The version that couldn't be installed, until the person was told.
   /** @type {string | null} */
   let failed = null;
-  /// The folder without room for the update, until the person was told.
-  /** @type {string | null} */
+  /// The folder without room for the update, until the person was told; `kept`: for the one that is ready, not for a download.
+  /** @type {{ folder: string, kept: boolean } | null} */
   let full = null;
   let toldFull = false;
   /// The version the person asked for that came during a call, until they were asked again.
   /** @type {string | null} */
   let wanted = null;
   let unseenSince = Date.now();
+  /// What waits for the end of a call: nothing comes over one.
+  const held = /** @type {Set<() => void>} */ (new Set());
+  let watching = false;
+
+  /// Does it now, or once there is no call and nothing is heard any more: the
+  /// page's own word comes while its last sound still plays.
+  function whenFree(/** @type {() => void} */ then) {
+    held.add(then);
+    if (!watching) release();
+  }
+
+  function release() {
+    watching = on.busy();
+    if (watching) return void setTimeout(release, FREE_MS).unref();
+    const now = [...held];
+    held.clear();
+    for (const then of now) then();
+  }
 
   /// Puts the version that is ready in place and ends the app, which opens
   /// again as the new one. False where it isn't offered as it was, or not
@@ -60,7 +80,8 @@ export function selfUpdate(installs, on) {
     leaving = true;
     try {
       const own = process.env.APPIMAGE ?? "";
-      full = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own)], ROOM_GB * 1e9);
+      const folder = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own)], ROOM_GB * 1e9);
+      full = folder ? { folder, kept: true } : null;
       const file = full ? null : await installs.take(hidden, within, still, asked);
       if (!file) {
         leaving = false;
@@ -90,8 +111,17 @@ export function selfUpdate(installs, on) {
     return true;
   }
 
-  /// The same at the person's word.
-  const applyNow = () => apply(() => false, undefined, undefined, true);
+  /// The same at the person's word; `otherwise` says why it couldn't be. A call
+  /// that begins meanwhile isn't ended for it: they are asked again after that.
+  async function applyNow(/** @type {string} */ version, /** @type {() => void} */ otherwise) {
+    const free = !on.busy();
+    const still = () => !free || !on.busy();
+    if (await apply(() => false, undefined, still, true)) return;
+    on.changed();
+    if (still() || installs.kept.ready?.version !== version) return otherwise();
+    wanted = version;
+    whenFree(tell);
+  }
 
   const noRoom = (/** @type {string} */ where) => ({
     message: `Not enough room to update ${APP}`,
@@ -101,7 +131,7 @@ export function selfUpdate(installs, on) {
   /// To the person who asked for the version, also from the tray.
   function sayFull() {
     if (!full) return;
-    const { message, detail } = noRoom(full);
+    const { message, detail } = noRoom(full.folder);
     full = null;
     notNow(message, detail);
     void answered("offered", null);
@@ -112,7 +142,7 @@ export function selfUpdate(installs, on) {
     const over = on.window();
     if (!over || asking || leaving || on.busy()) return;
     if (full) {
-      const where = full;
+      const where = full.folder;
       full = null;
       return ask(over, {
         type: "warning",
@@ -187,14 +217,14 @@ export function selfUpdate(installs, on) {
       await installs.look(now);
       if (!other) {
         askedAt = Date.now();
-        full = null;
+        if (!full?.kept) full = null;
       }
       return true;
     } catch (error) {
       console.error(`couldn't look for updates: ${error}`);
       // By itself it tries again each hour, and says so once.
       if (error instanceof NoRoom && (now || !toldFull)) {
-        full = error.folder;
+        full = { folder: error.folder, kept: false };
         toldFull = true;
       }
       return false;
@@ -206,10 +236,10 @@ export function selfUpdate(installs, on) {
   /// The version that is ready, and no other: one that came since hasn't waited.
   async function restart() {
     const version = installs.kept.ready?.version;
-    if (version && !(await applyNow())) {
-      on.changed();
-      notNow(`${APP} ${version} wasn't installed`, installs.kept.ready ? "Check your connection and try again later." : "It isn't offered any more. Nothing was changed.");
-    }
+    if (!version) return;
+    await applyNow(version, () =>
+      notNow(`${APP} ${version} wasn't installed`, installs.kept.ready ? "Check your connection and try again later." : "It isn't offered any more. Nothing was changed."),
+    );
   }
 
   /// The version the menu named, without the wait.
@@ -224,15 +254,20 @@ export function selfUpdate(installs, on) {
     // The one that was ready was chosen meanwhile.
     if (leaving) return;
     if (full) return sayFull();
+    const without = () => notNow(`${APP} couldn't get version ${version}`, "Check your connection and try again later.");
+    if (installs.kept.ready?.version !== version) return without();
     // It can have taken hours, and a call may have begun since.
-    if (installs.kept.ready?.version === version && on.busy()) return void (wanted = version);
-    if (installs.kept.ready?.version !== version || !(await applyNow())) notNow(`${APP} couldn't get version ${version}`, "Check your connection and try again later.");
+    if (!on.busy()) return applyNow(version, without);
+    wanted = version;
+    whenFree(tell);
   }
 
   function notNow(/** @type {string} */ message, /** @type {string} */ detail) {
-    const over = on.window();
-    const options = { type: /** @type {const} */ ("info"), message, detail };
-    void (over ? dialog.showMessageBox(over, options) : dialog.showMessageBox(options));
+    whenFree(() => {
+      const over = on.window();
+      const options = { type: /** @type {const} */ ("info"), message, detail };
+      void (over ? dialog.showMessageBox(over, options) : dialog.showMessageBox(options));
+    });
   }
 
   return {
@@ -272,10 +307,6 @@ export function selfUpdate(installs, on) {
     tell,
     /** The person opened the app again, also while it ends for an update. */
     opened: () => void installs.opened().catch((error) => console.error(`couldn't keep that the app was opened: ${error}`)),
-    /** The page is in no call any more, and sends nothing. */
-    free() {
-      if (wanted) tell();
-    },
     /** @returns {import("electron").MenuItemConstructorOptions[]} */
     items() {
       const { ready, waiting, auto } = installs.kept;

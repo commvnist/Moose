@@ -4,7 +4,8 @@
 
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import files from "node:fs/promises";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
@@ -47,6 +48,8 @@ after(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 const settled = () => new Promise((done) => setTimeout(done, 50));
+/** Long enough for the app to see that a call has ended. */
+const calmed = () => new Promise((done) => setTimeout(done, 1_200));
 
 /** The app with 1.1.0 fetched and `more` kept; `offered`: whether it still is. */
 function ready(more = {}, offered = true) {
@@ -152,13 +155,66 @@ test("a version that was asked for and came during a call waits for its end, and
     state.busy = true;
     await settled();
     assert.deepEqual([state.quit, shown], [false, []]);
-    state.busy = false;
     answers.push(0);
-    updates.free();
-    await settled();
+    state.busy = false;
+    await calmed();
     assert.deepEqual([shown.length, shown[0].message, shown[0].buttons], [1, "Moose 1.2.0 is ready", ["Install Now", second]]);
     assert.equal(state.quit, true);
   }
+});
+
+test("a call that begins while an update is about to install goes on, and it asks after that", async () => {
+  for (const which of ["ready", "waits"]) {
+    const { updates, installs, kept, state } = ready(which === "ready" ? {} : { ready: null });
+    installs.look = async (now) => void (kept.ready = { version: /** @type {string} */ (now) });
+    Object.assign(installs, {
+      take: async (/** @type {unknown} */ _hidden, /** @type {unknown} */ _within, /** @type {() => boolean} */ still) => {
+        state.busy = true;
+        return still() ? "/none" : null;
+      },
+    });
+    /** @type {any} */ (updates.items()[0]).click();
+    await calmed();
+    assert.deepEqual([state.quit, shown], [false, []], which);
+    state.busy = false;
+    await calmed();
+    assert.deepEqual(shown.map(({ message }) => message), [`Moose ${which === "ready" ? "1.1.0" : "1.2.0"} is ready`]);
+  }
+});
+
+test("why a version asked for didn't come is said after a call, not over it", async () => {
+  for (const [error, message] of /** @type {const} */ ([[new NoRoom("/full"), "Not enough room to update Moose"], [new Error("away"), "Moose couldn't get version 1.2.0"]])) {
+    const { updates, installs, state } = ready({ ready: null });
+    installs.look = async () => {
+      state.busy = true;
+      throw error;
+    };
+    /** @type {any} */ (updates.items()[0]).click();
+    await calmed();
+    assert.deepEqual(shown, []);
+    state.busy = false;
+    await calmed();
+    assert.deepEqual(shown.map((one) => one.message), [message]);
+  }
+});
+
+test("a look that goes well doesn't hide that there was no room to install", async () => {
+  const { statfs } = files;
+  const { updates, state, kept } = ready({ offered: "1.1.0" });
+  state.window = null;
+  files.statfs = /** @type {any} */ (async () => ({ bavail: 0, bsize: 4096 }));
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await updates.start(() => true, () => false)).leaving, false);
+  } finally {
+    files.statfs = statfs;
+    syncBuiltinESMExports();
+  }
+  await updates.check();
+  state.window = {};
+  updates.tell();
+  await settled();
+  assert.deepEqual([shown.map(({ message }) => message), kept.offered], [["Not enough room to update Moose"], null]);
 });
 
 test("room made since is seen when the person asks for the version", async () => {
