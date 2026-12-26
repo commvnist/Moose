@@ -2767,8 +2767,13 @@ async fn slow_mode(
         .map(|d| d.as_bytes().to_vec())
         .collect();
     let last: Option<i64> = sqlx::query_scalar(
-        "SELECT max(server_time) FROM messages
-         WHERE space = $1 AND channel = $2 AND sender_device = ANY($3) AND NOT control AND NOT pins",
+        // One device at a time, each found at once by its index: asked for
+        // all together, PostgreSQL may read the whole channel instead.
+        "SELECT max(newest.server_time) FROM unnest($3) AS device, LATERAL (
+             SELECT server_time FROM messages
+             WHERE space = $1 AND channel = $2 AND sender_device = device
+               AND NOT control AND NOT pins
+             ORDER BY server_time DESC LIMIT 1) AS newest",
     )
     .bind(sp(community))
     .bind(i(channel))
