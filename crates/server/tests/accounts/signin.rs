@@ -832,6 +832,8 @@ async fn sign_ins_of_an_older_server_carry_over() {
         "DROP TABLE password_requests, server_alive, moves_allowed;
          ALTER TABLE account_notices DROP COLUMN asked;
          ALTER TABLE home_accounts DROP COLUMN device_removed_at;
+         ALTER TABLE removed_devices DROP COLUMN at;
+         ALTER TABLE signed_out_devices DROP COLUMN at;
          ALTER TABLE account_sessions DROP COLUMN linked_by, DROP COLUMN signed_in_at;
          ALTER TABLE push_subscriptions DROP CONSTRAINT push_subscriptions_session_fkey,
              ADD CONSTRAINT push_subscriptions_session_fkey
@@ -959,6 +961,132 @@ async fn a_renewed_sign_in_holds_on_the_version_before() {
     )
     .await;
     assert_eq!(renew(&a.http, &a.phone_key).await.status, 200);
+}
+
+/// Gone back to, 0.15.2 changes a password, signs in and takes devices off
+/// without knowing what each does to a password that waits. Each statement is
+/// as 0.15.2 writes it.
+#[tokio::test]
+async fn what_the_version_before_did_counts_for_a_password_that_waits() {
+    let signed_in = "INSERT INTO account_sessions (token_hash, name, expires_at, device_key)
+                     VALUES (sha256('t'), 'owner', now() + interval '30 days', NULL)";
+    let linked =
+        "UPDATE account_sessions SET linked_by = '\\x01' WHERE token_hash = sha256('t')";
+    for (done, waits) in [
+        (vec![], true),
+        (vec!["UPDATE home_accounts SET opaque_record = '\\x01' WHERE name = 'owner'"], false),
+        (vec![signed_in], false),
+        // As this version does it.
+        (vec![signed_in, linked], true),
+    ] {
+        let mut a = Settled::new().await;
+        assert_eq!(a.asks().await.status, 200);
+        for sql in &done {
+            a.sql(sql).await;
+        }
+        a.server = a.server.restart_with(|_| {}).await;
+        assert_eq!(a.waits().await, waits, "{done:?}");
+        let told = notices(&a.http, &a.laptop, "password").await.len();
+        assert_eq!(told, usize::from(waits), "{done:?}");
+    }
+
+    for table in ["removed_devices", "signed_out_devices"] {
+        let mut a = Settled::new().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {table} (identity_key, device_key)
+             SELECT identity_key, '\\x02' FROM home_accounts ON CONFLICT DO NOTHING"
+        )))
+        .execute(&a.server.pool)
+        .await
+        .unwrap();
+        a.server = a.server.restart_with(|_| {}).await;
+        assert_eq!(a.asks().await.status, 403, "{table}");
+    }
+}
+
+/// Whatever waits is still there, to the row, after two ordinary starts, and
+/// nobody is told of anything again.
+#[tokio::test]
+async fn an_ordinary_start_changes_nothing_that_waits() {
+    let mut a = Settled::new().await;
+    assert_eq!(a.asks().await.status, 200);
+    let rows = "SELECT concat_ws(E'\\n',
+        (SELECT string_agg(r::text, E'\\n' ORDER BY r::text) FROM password_requests r),
+        (SELECT string_agg(n::text, E'\\n' ORDER BY n::text) FROM account_notices n),
+        (SELECT string_agg(h::text, E'\\n' ORDER BY h::text) FROM home_accounts h))";
+    let before = a.read::<String>(rows).await;
+    for _ in 0..2 {
+        a.server = a.server.restart_with(|_| {}).await;
+        assert_eq!(a.read::<String>(rows).await, before);
+    }
+}
+
+/// Where that can't be done, the server says why instead of starting, and
+/// nothing of it is done until the next start.
+#[tokio::test]
+async fn a_start_makes_good_for_all_of_it_or_none() {
+    let a = Settled::new().await;
+    assert_eq!(a.asks().await.status, 200);
+    a.sql("UPDATE home_accounts SET opaque_record = '\\x01' WHERE name = 'owner'")
+        .await;
+    a.sql("INSERT INTO removed_devices (identity_key, device_key) SELECT identity_key, '\\x02' FROM home_accounts")
+        .await;
+    // What comes last fails.
+    a.sql("ALTER TABLE home_accounts ADD CONSTRAINT no_date CHECK (device_removed_at IS NULL)")
+        .await;
+    let start = async || {
+        moose_server::start_with_pool(a.server.app.config.clone(), a.server.pool.clone()).await
+    };
+    let refused = start().await.err().expect("it doesn't start").to_string();
+    assert!(refused.contains("no_date"), "{refused}");
+    assert!(a.waits().await);
+    a.sql("ALTER TABLE home_accounts DROP CONSTRAINT no_date")
+        .await;
+    assert!(start().await.is_ok());
+    assert!(!a.waits().await);
+}
+
+/// A copy put in place after ten days: the wait goes on where it was, and
+/// what 0.15.2 changed in it before counts.
+#[tokio::test]
+async fn a_backup_put_back_later_holds_to_the_same() {
+    for (changed, waits) in [(false, true), (true, false)] {
+        let a = Settled::new().await;
+        assert_eq!(a.asks().await.status, 200);
+        if changed {
+            a.sql("UPDATE home_accounts SET opaque_record = '\\x01' WHERE name = 'owner'")
+                .await;
+        }
+        a.sql("UPDATE password_requests SET asked_at = asked_at - interval '10 days', due_at = due_at - interval '10 days'")
+            .await;
+        a.sql("INSERT INTO server_alive (id, at) VALUES (1, now() - interval '10 days')
+               ON CONFLICT (id) DO UPDATE SET at = excluded.at")
+            .await;
+        a.sql("UPDATE account_sessions SET signed_in_at = signed_in_at - interval '10 days'")
+            .await;
+        // Another table of settings, as a restored database has.
+        a.sql("UPDATE server_settings SET value = '\\x30' WHERE name = 'database_seen'")
+            .await;
+        let server = a.server.restart_with(|_| {}).await;
+        let noted = "SELECT at > now() - interval '1 minute' FROM server_alive";
+        while !sqlx::query_scalar::<_, bool>(noted)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let left: Option<f64> = sqlx::query_scalar(
+            "SELECT extract(epoch FROM due_at - now())::float8 FROM password_requests",
+        )
+        .fetch_optional(&server.pool)
+        .await
+        .unwrap();
+        assert_eq!(left.is_some(), waits);
+        if let Some(left) = left {
+            assert!((2.9 * 86_400.0..=3.0 * 86_400.0).contains(&left), "{left}");
+        }
+    }
 }
 
 /// A device that comes back after months hears what was done meanwhile.

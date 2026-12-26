@@ -1282,6 +1282,23 @@ pub(crate) async fn replaced(tx: &mut PgConnection, name: &str) -> Result<(), Se
     Ok(())
 }
 
+/// Tells again that a device was given the account, where a version up to
+/// 0.15.2 deleted that with other notices.
+pub(crate) async fn warn_again(tx: &mut PgConnection, name: &str) -> Result<(), ServerError> {
+    let untold: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM helper_given WHERE name = $1)
+            AND NOT EXISTS (SELECT 1 FROM account_notices WHERE name = $1 AND kind = $2)",
+    )
+    .bind(name)
+    .bind(GIVEN)
+    .fetch_one(&mut *tx)
+    .await?;
+    if untold {
+        note(tx, name, GIVEN, &[]).await?;
+    }
+    Ok(())
+}
+
 /// Tells the account's sessions but `session`, once however often it
 /// happens before they answer.
 async fn note(
