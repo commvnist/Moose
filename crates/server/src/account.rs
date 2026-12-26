@@ -89,8 +89,10 @@ const WRONG_PASSWORDS_PER_SITE: f64 = 20.0;
 /// what a person uses, while guesses past `WRONG_PASSWORDS_PER_NAME` stay
 /// within these many sites' shares.
 const PLACES_KEPT: i64 = 10;
-/// How long one is remembered after its last sign-in or renewal there: longer
-/// than the 90 days after which a device may be made to sign in again.
+/// How long one is remembered after its last sign-in or renewal there. A
+/// device that comes back by its key needs none, however long it was away:
+/// only whoever types the password does, while others guess at it. So it is
+/// kept no longer than before, as it says where somebody was.
 const PLACE_DAYS: i32 = 100;
 
 pub struct Accounts {

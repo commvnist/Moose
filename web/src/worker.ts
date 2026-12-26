@@ -8786,8 +8786,16 @@ function confirmedNow(address: string, identity: string): boolean {
 /// only trusted once it does. A home that can't be reached, or answers
 /// otherwise, confirms nothing, and is asked again only after a while, so
 /// the item waits for a later look.
-async function verified(address: string, identity: string): Promise<boolean> {
+function verified(address: string, identity: string): Promise<boolean> {
   const key = `${identity} ${address}`;
+  // One question at a time, however many wait for its answer.
+  const asking = askingHomes.get(key) ?? askHome(key, address, identity).finally(() => askingHomes.delete(key));
+  askingHomes.set(key, asking);
+  return asking;
+}
+const askingHomes = new Map<string, Promise<boolean>>();
+
+async function askHome(key: string, address: string, identity: string): Promise<boolean> {
   if (confirmed.has(key)) return true;
   // A home that couldn't be reached is asked about no one for a while.
   const domain = domainOf(address) ?? "";
@@ -10813,32 +10821,40 @@ async function inboxOnce() {
     if (changed) await persist();
     for (const id of done) await account("DELETE", `/v1/inbox/${id}`);
   }
-  // Shown only once the sender's home confirms the address it claims;
-  // until then it waits, unseen. The homes are asked all at once, so
-  // slow ones cost one lookup's bound however many there are.
-  const shown = await Promise.all(strangers.map(({ opened }) => verified(opened.address, opened.sender)));
-  const waiting: FriendRequest[] = [];
-  const hosts = new Map<number, boolean>();
-  strangers.forEach(({ id, opened }, i) => {
-    if (!shown[i]) return;
-    waiting.push({ id, identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name, sentAt: opened.sentAt });
-    hosts.set(id, opened.kind.dmsAtHome === true);
-  });
-  // Swapped in together, so an answer never reads one without the other.
-  requests = waiting;
-  requestHosts = hosts;
-  // Items left for a home that didn't confirm are looked at again once
-  // it may be asked again.
-  const left = items.length - done.length - waiting.length;
-  if (inboxTimer) clearTimeout(inboxTimer);
-  inboxTimer = null;
-  const again = Math.min(...[...unconfirmed.values()].filter((t) => t > Date.now()));
-  if (left > 0 && Number.isFinite(again)) {
-    inboxTimer = setTimeout(() => void syncInbox(), again - Date.now() + 100);
-  }
+  const here = (inboxStrangers = new Set(strangers.map(({ id }) => id)));
+  requests = requests.filter((r) => here.has(r.id));
+  requestHosts = new Map(strangers.map(({ id, opened }) => [id, opened.kind.dmsAtHome === true]));
   push();
+  // Shown only once the sender's home confirms the address it claims; until
+  // then it waits, unseen. Each is asked about by itself, and nothing waits
+  // for all of them: a home that never answers holds only its own people up.
+  const asked = strangers.map(async ({ id, opened }) => {
+    if (!(await verified(opened.address, opened.sender))) return false;
+    // Answered, or gone from the inbox, meanwhile; or shown already.
+    if (inboxStrangers.has(id) && !requests.some((r) => r.id === id)) {
+      const request = { id, identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name, sentAt: opened.sentAt };
+      requests = [...requests, request].sort((a, b) => a.id - b.id);
+      push();
+    }
+    return true;
+  });
+  // Items left for a home that didn't confirm are looked at again once
+  // it may be asked again. A later pass sees to its own.
+  void Promise.all(asked).then((shown) => {
+    if (inboxStrangers !== here) return;
+    const left = items.length - done.length - shown.filter(Boolean).length;
+    if (inboxTimer) clearTimeout(inboxTimer);
+    inboxTimer = null;
+    const again = Math.min(...[...unconfirmed.values()].filter((t) => t > Date.now()));
+    if (left > 0 && Number.isFinite(again)) {
+      inboxTimer = setTimeout(() => void syncInbox(), again - Date.now() + 100);
+    }
+  });
 }
 
+/// The strangers' requests that the inbox held when last read, by its ids,
+/// without those answered since.
+let inboxStrangers = new Set<number>();
 let inboxTimer: ReturnType<typeof setTimeout> | null = null;
 
 // -- The outbox -----------------------------------------------------------------
@@ -17014,7 +17030,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       }
       await persist();
       await account("DELETE", `/v1/inbox/${request_.id}`);
-      requests = requests.filter((r) => r !== request_);
+      inboxStrangers.delete(request_.id);
+      requests = requests.filter((r) => r.id !== request_.id);
       push();
       return null;
     }

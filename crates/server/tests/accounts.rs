@@ -5489,6 +5489,10 @@ async fn a_deleted_account_leaves_its_keys_nowhere_else() {
             .await
             .unwrap();
     assert_eq!(lasting, 0, "for good");
+    // A device may come back within 180 days, and still hears it.
+    gone_by(&server, "removed_devices", 179).await;
+    assert!(word(&http, &before, &phone).await.removed);
+    assert!(word(&http, &bob, &stolen).await.removed);
     for key in [cy.id(), cy.device.public()] {
         let held = tables_holding(&server.pool, &key).await;
         assert_eq!(held, ["governance_log", "identities"]);
@@ -5609,8 +5613,24 @@ async fn deleting_an_account_left_behind_leaves_its_person_a_member() {
     assert!(ready.unwrap().member);
     // A device that was off opens what it keeps, and hears where he went.
     assert_eq!(lock_open(&http, 1, 7).await.status, 200);
+    gone_by(&server, "announced_moves", 179).await;
     let said = word(&http, &bob, &bob.device.public()).await;
     assert_eq!(said.moved_to.as_deref(), Some("bob@elsewhere.example"));
+    gone_by(&server, "announced_moves", 2).await;
+    let said = word(&http, &bob, &bob.device.public()).await;
+    assert_eq!(said.moved_to, None);
+}
+
+/// As if `days` went by for what `table` keeps for a time.
+async fn gone_by(server: &TestServer, table: &str, days: i32) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {table} SET lapses_at = lapses_at - make_interval(days => $1)"
+    )))
+    .bind(days)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    moose_server::account::expire(&server.pool).await.unwrap();
 }
 
 /// Changes the password of the account `token` signs in, proving

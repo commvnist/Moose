@@ -173,8 +173,8 @@ pub(crate) async fn owns(community: &CommunityService, keys: &[Vec<u8>]) -> bool
 }
 
 /// How long what was said to a deleted account's devices can still be heard:
-/// as long as a session can last.
-const WORD_DAYS: i32 = 90;
+/// as long as a device may stay away and come back.
+const WORD_DAYS: i32 = crate::account::signin::RETURN_DAYS;
 
 /// The keys by which `name` takes part here: its identity key, first, and
 /// the member keys it showed when it made this server its home. None for a
