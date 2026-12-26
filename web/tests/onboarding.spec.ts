@@ -4486,7 +4486,12 @@ test("the app opens with no network from what the device kept, and a new release
       const html = (await response.text()).replace("<head>", '<head><meta name="moose-test-page" content="changed">');
       await route.fulfill({ response, body: html });
     });
-    await page.reload();
+    // A page that takes over 0.8 seconds is given up for the one kept, so it
+    // is opened until the server's came.
+    await expect(async () => {
+      await page.reload();
+      await expect(page.locator('meta[name="moose-test-page"]')).toHaveCount(1, { timeout: 2_000 });
+    }).toPass({ timeout: 60_000 });
     await expect(club).toBeVisible({ timeout: 30_000 });
     await context.unroute(isPage);
     await context.setOffline(true);
