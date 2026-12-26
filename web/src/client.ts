@@ -5,7 +5,7 @@ import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request,
 import { NOT_LOADED, NOT_WHOLE, type Given } from "./given";
 import { readCommon } from "./password";
 import { askKeyStore, inPhoneApp } from "./system";
-import { say } from "./ui/Notice";
+import { quietly, say } from "./ui/Notice";
 import engineUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { sayMaking } from "./phoneMove";
 
@@ -68,7 +68,7 @@ export class Client {
           sayMaking("making");
         } else if (data.type === "system") {
           const { id, call, bytes } = data;
-          void askKeyStore(call, bytes).then((answer) => this.request({ op: "systemAnswer", id, answer }));
+          quietly(askKeyStore(call, bytes).then((answer) => this.request({ op: "systemAnswer", id, answer })));
         } else if (data.type === "removed") {
           for (const listener of this.removedListeners) listener(data.keysChanged);
         } else if (data.type === "profiles") {

@@ -31,6 +31,7 @@ import { LevelMeter } from "./micLevel";
 import { NoiseFilter } from "./noise";
 import { loadFailed, replaced } from "./offline";
 import type { CallEvent } from "./protocol";
+import { quietly } from "./ui/Notice";
 import { AUDIO_BITRATE, onVoiceSettings, TALK_RELEASE_MS, voiceSettings, type ScreenQuality, type VoiceSettings } from "./voice";
 
 /// Each screen sharing choice (voice.ts): its size and frame rate, the
@@ -1134,7 +1135,7 @@ export class Calls {
     const report = () => {
       if (this.live !== live) return;
       const devices = [room.localParticipant.identity, ...room.remoteParticipants.keys()];
-      void this.client.request({ op: "callRoom", where: live.state.where, channel: live.state.channel, devices });
+      quietly(this.client.request({ op: "callRoom", where: live.state.where, channel: live.state.channel, devices }));
       void this.suit(live, SAVING_AFTER_MS);
       this.roster(live);
     };
@@ -1204,7 +1205,7 @@ export class Calls {
       return;
     }
     if (this.live !== live) {
-      await room.disconnect();
+      await room.disconnect().catch(() => {});
       return;
     }
     live.state.status = "connected";

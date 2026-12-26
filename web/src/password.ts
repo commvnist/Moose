@@ -1,3 +1,5 @@
+import { NOT_LOADED } from "./given";
+
 /// The fewest characters (Unicode code points) a new password may have.
 /// The password guards the account's keys against its own server, which
 /// can guess at it offline, so it must be long (OWASP ASVS 5.0 6.2.1).
@@ -20,7 +22,11 @@ export function giveCommon(text: Promise<string>) {
 /// The 10,000 most common passwords (src/passwords/README.md), loaded once,
 /// when first needed.
 function commonPasswords(): Promise<Set<string>> {
-  common ??= readCommon().then(listOf);
+  common ??= readCommon().then(listOf, () => {
+    // The next time tries again.
+    common = null;
+    throw new Error(NOT_LOADED);
+  });
   return common;
 }
 

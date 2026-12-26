@@ -6,6 +6,7 @@
 import { createContext } from "react";
 import type { Client } from "./client";
 import type { Channel } from "./protocol";
+import { orSay } from "./ui/Notice";
 
 /// The community around a call's bar, for what the bar says of its channels.
 /// `access` opens who sees a channel, for those who may set that, and
@@ -127,7 +128,7 @@ export function OpenedNotice({
           {remedy.does}
         </button>
       )}
-      <button type="button" onClick={() => void goOnAnyway(client, channel)}>
+      <button type="button" onClick={() => orSay(goOnAnyway(client, channel))}>
         Send anyway
       </button>
     </div>

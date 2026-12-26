@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { passwordProblem } from "./password";
+import { wordsOf } from "./ui/Notice";
 
 /// Says, under a new password as it is typed, whether it will do and if
 /// not why; `names` are the account's own names, which it mustn't hold.
@@ -12,9 +13,14 @@ export function PasswordHint({ id, password, names }: { id: string; password: st
       return;
     }
     let current = true;
-    void passwordProblem(password, names).then((problem) => {
-      if (current) setHint(problem ? { ok: false, text: problem } : { ok: true, text: "Strong enough: long, and not a common password." });
-    });
+    passwordProblem(password, names).then(
+      (problem) => {
+        if (current) setHint(problem ? { ok: false, text: problem } : { ok: true, text: "Strong enough: long, and not a common password." });
+      },
+      (e: unknown) => {
+        if (current) setHint({ ok: false, text: wordsOf(e) });
+      },
+    );
     return () => {
       current = false;
     };

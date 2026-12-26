@@ -298,6 +298,8 @@ let held: (() => void)[] | null = null;
 let failing = false;
 /// Why the worker takes nothing to send.
 let refused = "";
+/// The requests that come to no answer, each with what is said of it.
+let lost: Partial<Record<Request["op"], string>> = {};
 const again = new Map<string, () => void>();
 function arrive(m: Partial<Kept>) {
   const id = last() + 1;
@@ -463,6 +465,8 @@ export class Client {
     this.requests.push(request);
     if (request.op === "sendAgain") fake.again.push(request.key);
     if (request.op === "warningSeen") fake.warned.push(request.warning);
+    const why = lost[request.op];
+    if (why) return Promise.reject(new WorkerError(why));
     return serve(request) as Promise<T>;
   }
   onScreen(listener: (s: Screen) => void) {
@@ -527,6 +531,8 @@ const fake = {
   fail: (is: boolean) => void (failing = is),
   /// Why the worker takes nothing the person sends from here on; "" to take it again.
   refuse: (why: string) => void (refused = why),
+  /// The requests that fail from here on, each with why.
+  lose: (which: typeof lost) => void (lost = which),
   held: () => screen.messages[1].length,
 };
 export type Fake = typeof fake;

@@ -5,7 +5,7 @@
 // only if the member's permissions allow it, so these screens offer what
 // the member can do but enforce nothing themselves.
 
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { time } from "./dates";
 import { Client } from "./client";
 import { Access } from "./Access";
@@ -24,7 +24,7 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
-import { Notice, Told } from "./ui/Notice";
+import { Notice, say, Told, wordsOf } from "./ui/Notice";
 import { originOf } from "./links";
 import { awayLately } from "./OwnerAway";
 import { useStateOf } from "./Status";
@@ -63,18 +63,35 @@ export function memberWith(community: Community, id: string | null): Member | un
   return id === null ? undefined : community.members.find((m) => m.id === id || m.earlier?.includes(id));
 }
 
-/// Whether it was taken: if not, the screen's notice says why.
-export function act(client: Client, action: Action & { anew?: true }) {
-  return client.request<boolean>({ op: "act", action });
+/// How many acts came to no answer: `useLocal` then drops what it shows.
+let unanswered = 0;
+const waiting = new Set<() => void>();
+const onUnanswered = (listener: () => void) => {
+  waiting.add(listener);
+  return () => void waiting.delete(listener);
+};
+
+/// Whether it was taken: if not, the screen's notice says why, or, where it
+/// never came as far, `say`. Never throws.
+export async function act(client: Client, action: Action & { anew?: true }): Promise<boolean> {
+  try {
+    return await client.request<boolean>({ op: "act", action });
+  } catch (error) {
+    say(wordsOf(error));
+    unanswered++;
+    for (const listener of waiting) listener();
+    return false;
+  }
 }
 
 /// A value shown before the change that sets it has come back: starts as
 /// `value` and follows it whenever it changes, so that several quick
 /// edits each build on the one before instead of on what was last applied.
-/// A refused change (`failures` grows) drops what was shown back to
-/// `value`.
+/// A change refused (`failures` grows) or never answered drops what was
+/// shown back to `value`.
 export function useLocal<T>(value: T, failures: number): [T, (next: T) => void] {
-  const seen = JSON.stringify([value, failures]);
+  const lost = useSyncExternalStore(onUnanswered, () => unanswered);
+  const seen = JSON.stringify([value, failures, lost]);
   const [state, setState] = useState({ value, seen });
   if (state.seen !== seen) {
     setState({ value, seen });
