@@ -323,14 +323,18 @@ async fn nobody_waits_for_tokens_that_never_come() {
         });
         texts.collect::<Vec<_>>()
     };
+    let mut round = 0;
     let mut app = loop {
+        round += 1;
         let mut app = App::joining(&server, &Person::new()).await;
-        say(&mut owner_app, general, "hello", [&mut app]).await;
+        say(&mut owner_app, general, &format!("hello {round}"), [&mut app]).await;
         app.engine.set_sealed_sending(true);
         app.sent.clear();
-        // As many as one request for tokens pays for.
+        // As many as one request for tokens pays for. Texts of this round
+        // alone, as those of the one before were heard already.
         for text in ["one", "two", "three", "four"] {
-            say(&mut app, general, text, [&mut owner_app]).await;
+            let text = format!("{text} {round}");
+            say(&mut app, general, &text, [&mut owner_app]).await;
         }
         assert_eq!(sealed(&app), [true; 4]);
         // At a random moment within minutes each app asks for some to spare:
@@ -355,7 +359,7 @@ async fn nobody_waits_for_tokens_that_never_come() {
     .await;
 
     let one = app.events.iter().find_map(|e| match e {
-        Event::Message(m) if m.text == "one" => Some((m.id, m.reference)),
+        Event::Message(m) if m.text == format!("one {round}") => Some((m.id, m.reference)),
         _ => None,
     });
     let now = app.clock();

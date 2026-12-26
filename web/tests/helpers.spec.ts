@@ -30,10 +30,13 @@ interface Given {
   /// Null: some of them are lost.
   settled?: boolean | null;
 }
+/// What `alone` runs, one after the other.
+let turn: Promise<unknown> = Promise.resolve();
 function account(list: HelperEntry[], held: object, given: Given = {}, more: Partial<HelpersHost> = {}) {
   const posted: string[] = [];
   const written: string[] = [];
   const lookedSince: number[] = [];
+  let request: unknown = null;
   const host: HelpersHost = {
     me: () => ({ seed: "", identity: "me", address: "me@home.example" }),
     list: () => list,
@@ -71,8 +74,9 @@ function account(list: HelperEntry[], held: object, given: Given = {}, more: Par
     },
     notices: () => [],
     homeTime: async () => Math.floor(Date.now() / 1000),
-    loadRequest: async () => null,
-    saveRequest: async () => {},
+    loadRequest: async () => request,
+    saveRequest: async (r) => void (request = r),
+    alone: (change) => (turn = turn.then(change, change)) as ReturnType<typeof change>,
     nameHere: (typed) => typed,
     signIn: async () => {},
     isOtherKey: (error) => (error as Error).message === "another key",
@@ -372,7 +376,7 @@ interface Made {
 test("a friend whose keys changed since is followed at once, not minutes later", async () => {
   const { address, identity, seeds, made } = mira();
   const kept: Made[] = [];
-  await account([], {}, {}, { post: async () => Response.json({}), saveRequest: async (r) => void kept.push(r as Made) }).helpers.handle({ do: "ask", name: "mira" });
+  await account([], {}, {}, { post: async () => Response.json({}), loadRequest: async () => kept.at(-1) ?? null, saveRequest: async (r) => void kept.push(r as Made) }).helpers.handle({ do: "ask", name: "mira" });
   const { token, key, code, asked } = kept[0];
   const id = createHash("sha256").update("moose.v1 helper-request").update(Buffer.from(token, "base64url")).digest("base64url");
   const old = public_key_of(seedOf(8));
@@ -462,6 +466,7 @@ async function asksFor(asked: number, given: Given = {}, shows: (real: Shown) =>
   await account([], {}, {}, {
     post: async () => Response.json({}),
     homeTime: async () => Math.floor(asked / 1000),
+    loadRequest: async () => kept.at(-1) ?? null,
     saveRequest: async (r) => void kept.push(r as Made),
   }).helpers.handle({ do: "ask", name: "mira" });
   const { token, key, code } = kept[0];
@@ -585,6 +590,40 @@ test("nothing the home gets is made of the code's word, and what isn't from frie
     gives(...real);
     expect(await asks()).toMatchObject({ given: false, ended: true });
   }
+  // Tabs open at once count together, whichever is asked, and also where both
+  // are told something at the same time.
+  const words = (n: number) => [0, 1, 2].map((slot) => wrong(slot, 10 * n + slot));
+  for (const atOnce of [false, true]) {
+    kept = start;
+    const tabs = [device(), device()];
+    given = null;
+    for (const tab of tabs) expect(await tab.handle({ do: "asking" })).toMatchObject({ ended: false });
+    const told = [0, 1].map((n) => {
+      gives(...words(n + 1));
+      return given;
+    });
+    if (atOnce) {
+      let n = 0;
+      const both = tabs.map((tab) => tab.handle({ do: "asking" }));
+      given = { toJSON: () => told[n++] };
+      await Promise.all(both);
+      expect(n).toBe(2);
+    } else {
+      for (const [n, tab] of tabs.entries()) {
+        given = told[n];
+        await tab.handle({ do: "asking" });
+      }
+    }
+    given = null;
+    for (const tab of tabs) expect(await tab.handle({ do: "asking" }), `at once: ${atOnce}`).toMatchObject({ isFalse: true, ended: true });
+  }
+  // One that stops it stops it for the other.
+  kept = start;
+  const [one, other] = [device(), device()];
+  await other.handle({ do: "asking" });
+  await one.handle({ do: "forget" });
+  expect(await other.handle({ do: "asking" })).toBeNull();
+  expect(kept).toBeNull();
 
   // The device's words, which are drawn before the code is made; none of it
   // changes whether a word was right.
@@ -635,6 +674,7 @@ test("a request stands while the home doesn't answer, and is gone once the accou
   mira();
   let kept: string | null = null;
   let status = 503;
+  const clock = Date.now;
   const device = (me = false) =>
     account([], {}, {}, {
       ...(me ? {} : { me: () => null }),
@@ -642,6 +682,7 @@ test("a request stands while the home doesn't answer, and is gone once the accou
       refusal: async (response) => {
         if (!response.ok) throw new Error(`refused ${response.status}`);
       },
+      homeTime: async () => Math.floor(clock() / 1000),
       loadRequest: async () => (kept === null ? null : (JSON.parse(kept) as unknown)),
       saveRequest: async (request) => void (kept = request === null ? null : JSON.stringify(request)),
     }).helpers;
@@ -673,6 +714,17 @@ test("a request stands while the home doesn't answer, and is gone once the accou
   }
   await device(true).read();
   expect(kept).toBeNull();
+  // Made while this device's clock was 40 days behind, which is set right
+  // later: it isn't over then.
+  try {
+    Date.now = () => now() - 40 * DAY;
+    const behind = device();
+    await behind.handle({ do: "ask", name: "mira" });
+    Date.now = now;
+    expect(await behind.handle({ do: "asking" })).toMatchObject({ ended: false });
+  } finally {
+    Date.now = now;
+  }
 });
 
 test("neither the home nor whoever asks makes a request younger than the yes", async () => {

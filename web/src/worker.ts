@@ -11141,6 +11141,7 @@ const helpers = new Helpers({
     if (!store) throw new Problem("This browser can't save anything for this site. Allow site data and try again.");
     await store.saveAsking(request);
   },
+  alone: (change) => navigator.locks.request("moose-asking", change),
   nameHere: (typed) => namesHere(typed)[0] ?? "",
   signIn: (name, recovery, password, identity) => signInRecovery(name, recovery, password, undefined, identity),
   isOtherKey: (error) => error instanceof Problem && error.code === NO_MATCH,

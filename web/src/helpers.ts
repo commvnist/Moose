@@ -210,7 +210,7 @@ interface Request {
   short?: { bad: number; differ: boolean };
   /// Every part it was given that doesn't fit the code, once.
   falseParts?: string[];
-  /// By this device's clock (Unix ms).
+  /// When its 30 days began (Unix ms).
   madeAt: number;
   ended?: true;
 }
@@ -281,6 +281,8 @@ export interface HelpersHost {
   homeTime(): Promise<number>;
   loadRequest(): Promise<unknown>;
   saveRequest(request: unknown): Promise<void>;
+  /// Runs `change` while no other tab changes the request.
+  alone<T>(change: () => Promise<T>): Promise<T>;
   nameHere(typed: string): string;
   /// Fails where the account isn't the one of `identity`.
   signIn(name: string, recovery: string, password: string, identity: string): Promise<void>;
@@ -789,14 +791,15 @@ export class Helpers {
 
   // -- A device that asks ---------------------------------------------------------
 
+  /// As it is kept by now: another tab may have changed or stopped it.
   private async asked(): Promise<Request | null> {
-    if (this.request === undefined) this.request = ((await this.host.loadRequest()) as Request | null) ?? null;
+    this.request = ((await this.host.loadRequest()) as Request | null) ?? null;
     return this.request;
   }
 
   private async forget() {
     this.request = null;
-    await this.host.saveRequest(null);
+    await this.host.alone(() => this.host.saveRequest(null));
   }
 
   private async ask(typed: string): Promise<Asking> {
@@ -808,9 +811,12 @@ export class Helpers {
     // none too old and none from the future: this device's may be wrong.
     const asked = await this.host.homeTime();
     const made = JSON.parse(helper_request(address, asked)) as Pick<Request, "token" | "secret" | "key" | "code" | "tie">;
-    const request: Request = { name, address, ...made, asked, madeAt: Date.now() };
-    await this.host.saveRequest(request);
-    this.request = request;
+    // This device's clock may be behind, and be set right before the 30 days
+    // are over.
+    const request: Request = { name, address, ...made, asked, madeAt: Math.max(Date.now(), asked * 1000) };
+    await this.host.alone(async () => {
+      if (!(await this.asked())) await this.host.saveRequest(request);
+    });
     const asking = (await this.asking())!;
     if (asking.trouble === null) return asking;
     await this.forget();
@@ -821,14 +827,14 @@ export class Helpers {
   /// forget it; null where it has made none. It stands though the home
   /// doesn't answer (`trouble`).
   private async asking(): Promise<Asking | null> {
-    const request = await this.asked();
+    let request = await this.asked();
     if (!request) return null;
     const { address, code, name, token, key, asked } = request;
-    const isFalse = () => (request.falseParts?.length ?? 0) > MOST_FALSE;
-    let said: Asked = { ended: !!request.ended || isFalse(), yes: 0, needed: null, ready_at: null, given: null };
-    let trouble: string | null = null;
+    const isFalse = (r: Request) => (r.falseParts?.length ?? 0) > MOST_FALSE;
     // The home may not say that it is over.
-    if (!request.given && Date.now() > request.madeAt + REQUEST_MS) said.ended = request.ended = true;
+    const isOver = (r: Request) => !r.given && (!!r.ended || isFalse(r) || Date.now() > r.madeAt + REQUEST_MS);
+    let said: Asked = { ended: isOver(request), yes: 0, needed: null, ready_at: null, given: null };
+    let trouble: string | null = null;
     if (!request.given && !said.ended) {
       try {
         const response = await this.host.post(null, "/v1/helpers/ask", { name, token, key, asked });
@@ -838,24 +844,37 @@ export class Helpers {
       } catch (error) {
         trouble = (error as Error).message;
       }
-      const { given } = said;
-      if (said.ended) request.ended = true;
-      else if (given && !isSame(given, request.failed)) {
-        // Looked at before the person is asked for anything.
-        const back = opened(request, given);
-        if ("recovery" in back) request.given = given;
-        else {
-          request.failed = given;
-          const bad = given.shares.filter(([slot]) => !back.opened.includes(slot));
-          request.short = { bad: bad.length, differ: back.differ };
-          request.falseParts = [...new Set([...(request.falseParts ?? []), ...bad.map(String)])];
-        }
-        await this.host.saveRequest(request);
-      }
-      if (said.ended) await this.host.saveRequest(request);
+      // Every tab counts the parts that don't fit together with the others:
+      // each would give the home as many guesses again.
+      const now = await this.host.alone(async () => {
+        const now = await this.asked();
+        if (now?.token === token) await this.heard(now, said, isOver);
+        return now;
+      });
+      if (now?.token !== token) return this.asking();
+      request = now;
+      said.ended = isOver(request);
     }
     const { bad, differ } = request.short ?? { bad: 0, differ: false };
-    return { address, code, yes: said.yes, needed: said.needed, readyAt: ms(said.ready_at), given: !!request.given, failed: !!request.failed, bad, differ, isFalse: isFalse(), ended: said.ended || isFalse(), trouble };
+    return { address, code, yes: said.yes, needed: said.needed, readyAt: ms(said.ready_at), given: !!request.given, failed: !!request.failed, bad, differ, isFalse: isFalse(request), ended: said.ended, trouble };
+  }
+
+  /// Notes in `request` what the home said of it.
+  private async heard(request: Request, { ended, given }: Asked, isOver: (r: Request) => boolean) {
+    if (request.given || isOver(request)) return;
+    if (ended) request.ended = true;
+    else if (given && !isSame(given, request.failed)) {
+      // Looked at before the person is asked for anything.
+      const back = opened(request, given);
+      if ("recovery" in back) request.given = given;
+      else {
+        request.failed = given;
+        const bad = given.shares.filter(([slot]) => !back.opened.includes(slot));
+        request.short = { bad: bad.length, differ: back.differ };
+        request.falseParts = [...new Set([...(request.falseParts ?? []), ...bad.map(String)])];
+      }
+    } else return;
+    await this.host.saveRequest(request);
   }
 
   /// Answers whether all of it is done, or that what the friends passed on
@@ -872,10 +891,14 @@ export class Helpers {
       if (!host.isOtherKey(error)) throw error;
       // Replaced since, or never the account's: the home is asked again, so
       // that another friend can help.
-      request.failed = given;
-      delete request.short;
-      delete request.given;
-      await host.saveRequest(request);
+      await host.alone(async () => {
+        const now = await this.asked();
+        if (now?.token !== request.token) return;
+        now.failed = given;
+        delete now.short;
+        delete now.given;
+        await host.saveRequest(now);
+      });
       return { done: false, left: null, failed: true };
     }
     await this.forget();
