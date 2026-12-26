@@ -1230,7 +1230,8 @@ test("a message removed in one tab isn't sent by another tab's account, opened a
   await save(one);
   await one.page.close();
   await two.page.close();
-  await expect.poll(() => rows(third)).toEqual([["taken back", "not sent"]]);
+  // The browser ends a closed tab's worker, and its lock, in its own time.
+  await expect.poll(() => rows(third), { timeout: 20_000 }).toEqual([["taken back", "not sent"]]);
   await ask(third, { op: "discard", key: "taken back" });
   await third.page.close();
   const next = await tab(context);

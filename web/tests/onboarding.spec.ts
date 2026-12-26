@@ -4643,6 +4643,8 @@ test("the app opens with no network from what the device kept, and a new release
             const mine = new URL(document.querySelector<HTMLScriptElement>("script[type=module]")!.src).pathname.slice(1);
             const channel = new MessageChannel();
             channel.port1.onmessage = (event: MessageEvent<string[]>) => done(event.data.includes(mine));
+            // One that gives way meanwhile may never answer.
+            setTimeout(() => done(false), 1_000);
             worker.postMessage("assets", [channel.port2]);
           }),
       );
