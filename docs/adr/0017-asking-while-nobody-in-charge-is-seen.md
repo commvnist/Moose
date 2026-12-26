@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-25
-decision-makers: Nick (project owner)
+decision-makers: project owner
 ---
 
 # Asking, instead of pausing, while nobody in charge is seen

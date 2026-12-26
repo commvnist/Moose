@@ -993,6 +993,7 @@ function LinkHere({
           <p className="muted" role="status">
             Waiting for your other device…
           </p>
+          {!byPasskey && <p className="muted">If it doesn't work, update {APP} on the other device first.</p>}
         </>
       ) : shown && byPasskey ? (
         <>

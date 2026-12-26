@@ -26,10 +26,10 @@ const plain = (text: string) =>
     .replace(/O/g, "0")
     .replace(/[IL]/g, "1");
 
-/// Whether `typed` ends as `key` does, by its last four characters or more.
+/// Whether `typed` ends as `key` does, by the group after its last dash or more.
 export function endsAlike(typed: string, key: string): boolean {
   const end = plain(typed);
-  return end.length >= 4 && plain(key).endsWith(end);
+  return end.length >= key.length - key.lastIndexOf("-") - 1 && plain(key).endsWith(end);
 }
 
 /// What the file holds, and the paper: enough to use it years on.

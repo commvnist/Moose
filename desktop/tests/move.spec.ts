@@ -208,7 +208,7 @@ test.beforeAll(async () => {
   await page.getByRole("region", { name: "Recovery key", exact: true }).getByRole("button", { name: "Show key" }).click();
   const key = (await page.locator("code.recovery-key").textContent())!;
   await page.getByRole("button", { name: "I've saved it" }).click();
-  await page.getByLabel("Last four characters").fill(key.replaceAll("-", "").slice(-4));
+  await page.getByLabel("Last group of your key").fill(key.split("-").at(-1)!);
   await page.getByRole("button", { name: "Done" }).click();
   const store = await page.evaluate(() => (globalThis as unknown as { mooseDesktop: { keyStore(): Promise<{ kind: string }> } }).mooseDesktop.keyStore());
   expect(store.kind).toBe("keyring");

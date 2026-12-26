@@ -499,6 +499,9 @@ test("a friend whose checked keys changed hears the link again only once that is
   const changed = ada.getByText("Eve's safety number changed.");
   await expect(changed).toBeVisible({ timeout: 90_000 });
   // Her app follows the new keys at once, and tells the link at each start.
+  // The place is kept just after it shows: a reload sooner than anyone
+  // could make it would find the one before.
+  await ada.waitForTimeout(1_000);
   sent.length = 0;
   await ada.reload();
   await expect(changed).toBeVisible({ timeout: 60_000 });
@@ -746,6 +749,31 @@ test("a webhook at a private server has the door in its address, and gets nowher
   expect(post(url, "Deploy finished")).toBe("204");
   await expect(log(ada).locator(".message", { hasText: "Deploy finished" })).toContainText("Deploys", { timeout: 60_000 });
   await expect(log(ada).getByText("no door")).toHaveCount(0);
+});
+
+test("a file chosen while the server is away waits in the message, and goes with it once the server is back", async ({ browser }) => {
+  test.setTimeout(180_000);
+  open = await anew(open);
+  const ada = await (await browserOf(browser)).newPage();
+  await found(ada, await open.run({ door: FIRST, private: false }), "Night owls", "Ada");
+  await send(ada, "all here");
+  await expect(log(ada).locator(".message:not(.pending)", { hasText: "all here" })).toHaveCount(1, { timeout: 30_000 });
+
+  // Long enough for the page to have tried again, and more than once.
+  await open.stop();
+  const chips = ada.getByRole("list", { name: "Files to send" });
+  await ada.locator('form input[type="file"]').setInputFiles({ name: "minutes.txt", mimeType: "text/plain", buffer: Buffer.from("all agreed") });
+  await expect(chips).toContainText("minutes.txt");
+  await ada.waitForTimeout(12_000);
+  await expect(chips).toContainText("minutes.txt");
+  await expect(ada.getByText("Try again")).toHaveCount(0);
+
+  await open.run({ door: FIRST, private: false });
+  await expect(chips.getByRole("progressbar")).toHaveCount(0, { timeout: 60_000 });
+  await expect(chips).toContainText("minutes.txt");
+  await send(ada, "the minutes");
+  const message = log(ada).locator(".message:not(.pending)", { hasText: "the minutes" });
+  await expect(message).toContainText("minutes.txt", { timeout: 30_000 });
 });
 
 test("with the app closed, a push from a private server shows, and a click on it opens the place it names", async ({ browser }) => {

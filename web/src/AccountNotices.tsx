@@ -230,6 +230,7 @@ export function PasskeysChanged({ home }: { home: HomeScreen }) {
               By the device that calls itself "<bdi>{change.device}</bdi>".{" "}
             </>
           )}
+          {added && "“No” gives your account new keys. You can also only remove the passkey, in Settings › Privacy and security. "}
           Was this you?
         </span>
       ),

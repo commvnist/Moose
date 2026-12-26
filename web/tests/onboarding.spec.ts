@@ -270,7 +270,7 @@ async function savesKey(page: Page): Promise<string> {
   if (opened) await (await settingsOf(page, "Recovery")).getByRole("button", { name: "Save recovery key…" }).click({ timeout: 30_000 });
   const key = (await shown.locator("code.recovery-key").textContent({ timeout: 30_000 }))!;
   await shown.getByRole("button", { name: "I've saved it" }).click();
-  await shown.getByLabel("Last four characters").fill(key.replaceAll("-", "").slice(-4));
+  await shown.getByLabel("Last group of your key").fill(key.split("-").at(-1)!);
   await shown.getByRole("button", { name: "Done" }).click();
   await expect(shown).toHaveCount(0, { timeout: 30_000 });
   if (opened) await closeSettings(page);
@@ -9269,13 +9269,13 @@ test("a recovery key is asked for after the first message, ever more seldom but 
     await expect(rey.locator(".print-sheet")).toHaveCount(0);
 
     await shown.getByRole("button", { name: "I've saved it" }).click();
-    const last = shown.getByLabel("Last four characters");
+    const last = shown.getByLabel("Last group of your key");
     await last.fill("zzzz");
     await shown.getByRole("button", { name: "Done" }).click();
     await expect(shown.getByRole("alert")).toContainText("The key doesn't end like that.");
     await screen(rey, "81-key-typed");
     await expect(shown.locator("code.recovery-key")).toHaveCount(0);
-    await last.fill(key.replaceAll("-", "").slice(-4).toLowerCase());
+    await last.fill(key.slice(key.lastIndexOf("-")).toLowerCase());
     await shown.getByRole("button", { name: "Done" }).click();
     await expect(shown).toHaveCount(0, { timeout: 30_000 });
     await expect(asks).toHaveCount(0);
@@ -10367,7 +10367,7 @@ test("a page opened with a new device's link says what it waits for, and says so
     await expect(typed).toBeEnabled({ timeout: 30_000 });
     // Another link opened in the same tab takes the place of the first.
     await other.page.goto(never.link);
-    await expect(other.page.getByRole("alert")).toHaveText("This link has expired or was used. Start again on the new device.", { timeout: 30_000 });
+    await expect(other.page.getByRole("alert")).toContainText("This link has expired or was used. Start again on the new device.", { timeout: 30_000 });
     await expect(other.page.getByRole("button", { name: "Try again" })).toHaveCount(0);
     await other.page.goto(next.link);
     await expect(typed).toBeEnabled({ timeout: 30_000 });
@@ -10382,6 +10382,42 @@ test("a page opened with a new device's link says what it waits for, and says so
   } finally {
     await context.close();
     await other.context.close();
+    await end();
+  }
+});
+
+test("a second link opened in a tab that shows an earlier one takes its place, on every page a link opens", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page: quinn, origin, end } = await oneHome(browser, 230, "sl");
+  const { context, page } = await person(browser);
+  /// Opens `first` and then `second` over it, as from the address bar:
+  /// `says` shows only with the second.
+  const over = async (first: string, second: string, says: Locator) => {
+    await page.goto("about:blank");
+    await page.goto(first);
+    await expect(page.getByRole("heading").first()).toBeVisible({ timeout: 30_000 });
+    await expect(says).toHaveCount(0);
+    await page.goto(second);
+    await expect.soft(says, second).toBeVisible({ timeout: 15_000 });
+  };
+  try {
+    const invite = await inviteFrom(quinn);
+    const wrong = `${origin}/invite#${"A".repeat(22)}`;
+    await over(wrong, invite, page.getByLabel("What should people call you?"));
+    await over(invite, wrong, page.getByRole("heading", { name: "This invite doesn't work" }));
+    const friend = (name: string) => `${origin}/friend#${name}.${"A".repeat(43)}`;
+    await over(friend("ada"), friend("bea"), page.getByText("bea@sl.localhost").first());
+    // Both pages look the same: that it started again tells.
+    for (const link of [(n: string) => `${origin}/claim#not-the-token-${n}`, (n: string) => `${origin}/join?server=other.localhost#${n.repeat(22)}`]) {
+      await page.goto("about:blank");
+      await page.goto(link("A"));
+      await expect(page.getByRole("heading").first()).toBeVisible({ timeout: 30_000 });
+      await page.evaluate(() => void ((globalThis as { earlier?: boolean }).earlier = true));
+      await page.goto(link("B"));
+      await expect.poll(() => page.evaluate(() => (globalThis as { earlier?: boolean }).earlier ?? false).catch(() => true), { message: link("B"), timeout: 15_000 }).toBe(false);
+    }
+  } finally {
+    await context.close();
     await end();
   }
 });

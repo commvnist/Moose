@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-25
-decision-makers: Nick (project owner)
+decision-makers: project owner
 ---
 
 # Finding swapped keys without comparing numbers

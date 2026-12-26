@@ -8,6 +8,191 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-26
+
+Moose now asks for less and protects more. To update a server from 0.9.0 or
+later, run `sudo moose update`. Before you update:
+
+- **Update the server and the apps.** The website comes with the server. Apps up
+  to 0.15.2 go on working, but ask for your password within 30 days of the
+  server's update, and can't link another device or move your account. An app of 0.16 on an older server lacks what
+  the server has to do as well: staying signed in, a forgotten password, friends
+  who get you back in, managing passkeys, one answer for all your devices, and
+  the Android app's own notifications and passkeys.
+- **Verify again the people you verified on their card in a community.** Those
+  numbers never matched between two people, so the marks are gone. Friends you
+  verified under Friends keep theirs.
+- **A forgotten password can't be set anew from a signed-in device for the
+  first 30 days** if your account ever had a device removed or signed out. Your
+  recovery key works meanwhile.
+- **Your server keeps its settings.** New versions at night and calls on port
+  443 stay off on servers you already have, unless you turned them on.
+- **After a `rollback` to 0.15.2,** devices that weren't opened for 30 days have
+  to sign in again.
+
+### Added
+
+#### Getting back in
+
+- **Forgot your password?** A device that has been signed in for 30 days can set
+  a new one, which counts after three days. All your devices are told, and any
+  can cancel it.
+- **Friends can get you back in** when you have lost your password, your devices
+  and your recovery key. Under **Settings › Privacy and security** you choose 4
+  or 5 friends whose safety number you checked, or 3 if the server is yours
+  alone. If most of them agree, on a call or in person, you get your account
+  back after 7 days. All your devices are told, and any of them can stop it in
+  that time. Most of these friends together with whoever runs your server could
+  also take your account, so choose nobody who runs it.
+- **"Suggest a password"** fills in a few random words.
+- **Passkeys** can be added and removed in Settings. In the Android app you sign
+  in with one from Android 14 on, unless your server is private. There, on older
+  phones and in the desktop app, your browser signs you in with it.
+
+#### Privacy and security
+
+- **Settings have a page "Privacy and security".** Its first line says that
+  you're protected, or names the one thing to do. Below it stand the ways back
+  in, this device, where you're signed in, who can reach you and what others
+  learn. "Devices", "Blocked" and "Messages" are part of it now.
+- **"Make this stricter"** lists what people at higher risk can hold tighter,
+  each choice with its cost: hide text and sender in notifications, take no
+  friend requests from strangers, lock Moose when you're away, strip songs
+  completely, start new direct chats with disappearing messages, hold messages
+  after any friend's key change, or while nobody in charge is around, and more.
+  They hold on all your devices.
+- **Friend links.** Under Friends, "Your friend link" holds your key: whoever
+  adds you by it gets you, and nobody posing as you, as long as nobody changed
+  the link on its way.
+- **Swapped keys are found.** Apps hold the key a server gives for someone
+  against what your friends, direct chats and communities show already, all on
+  your device. You are asked only about a difference that the person's own
+  recovery key doesn't explain.
+
+#### Apps and calls
+
+- **The Android app brings notifications by itself** while it is closed, with
+  nothing else to install. Turn them on in Settings. Android then shows a
+  notification for the connection, which you can hide. It uses some battery, and
+  your server sees the phone's network address all day, and so roughly where it
+  is. If you use ntfy, it stays, and you can switch.
+- **Open the locked Android app with your fingerprint or face.** Your PIN or
+  password works beside it.
+- **The apps can get their own updates,** if you say yes, once a version has
+  been out for three days. The Android app and the AppImage install them while
+  you aren't using Moose. On Windows, Moose downloads them and asks you when to
+  install. The .deb and the macOS app only tell you, as before.
+- **Calls work on networks that allow only web pages,** as in some offices and
+  hotels: where nothing else connects, a call goes through port 443. New servers
+  have this on. On one that you run already, type
+  `sudo moose set MOOSE_CALLS_ON_443=yes`
+  ([more](docs/self-hosting.md#calls-on-restricted-networks)). With it on, an
+  update refuses connections for about half a second.
+- **"Less data" for calls,** in Settings, Voice and video: your voice then takes
+  others about 19 MB an hour instead of 60, once everyone in the call has 0.16.
+
+#### For whoever runs a server
+
+- **"Your server" in Settings** shows how the machine stands: the last backup,
+  where backups are, calls, the disk, the version and what comes next, each with
+  the command that changes it.
+- **Two buttons there** have the server back up now, or install the waiting
+  version tonight. `sudo systemctl disable --now moose-asked.timer` turns both
+  off.
+- **New servers install new versions at night by themselves,** unless you say no
+  when you install. A version waits 3 days from when your server first saw it,
+  or 1 day if it is urgent, and is installed only if it is still offered
+  unchanged. Newer ones no longer start that wait again. Calls put it off for 3 nights at most.
+- **Choose** when backups are made, how long they are kept and how long new
+  versions wait: `sudo moose set MOOSE_BACKUP_TIME=05:00`,
+  `MOOSE_BACKUP_WEEKS=12`, `MOOSE_UPDATE_DAYS=7`.
+- **Your server can tell an address of yours,** such as an ntfy topic, when
+  something is wrong with it: `sudo moose set MOOSE_NOTICE_URL=https://…`. After
+  a week of trouble, the other administrators are told that you are needed.
+
+### Changed
+
+- **A device you use stays signed in,** without asking for your password every
+  90 days. One you don't open for 180 days, or remove, is signed out.
+- **One notice at a time,** the most serious first. The others wait on the page
+  "Privacy and security". An owner who was away for a day, or where a chat is
+  hosted, no longer stands over your messages: "Conversation details", where the
+  hourglass was, and Settings say it.
+- **"Was this you?"** about a new sign-in is answered once for all your devices,
+  with two answers. "No" signs the stranger out and leads on to new keys, or
+  says plainly what is left to do without your recovery key.
+- **Removing a device** asks whether you still have it, and offers new keys
+  where you don't. It can also remove the devices that one signed in.
+- **Moving your account** to another server asks for your password, passkey or
+  recovery key first, and the code for linking a device has six digits.
+- **The recovery key is asked for after your first message,** not before it. You
+  can copy it, save it as a file or print it, and type its last group,
+  after the last dash, to show that you have it. "Later" puts it off, longer each
+  time, and never for good.
+- **A group or a private channel goes on without its owner.** When neither the
+  owner nor two other moderators were seen for a week, you are asked whether to
+  send anyway, instead of having to wait, and again after each further week.
+- **Inviting is safe by default.** "Invite people" offers a link that works for
+  7 days. The one that never expires is under **Options**.
+- **"Create channel" has a Private switch.** Nobody but you, the owner and
+  administrators sees the channel until you add them.
+- **The invite page offers the app** for the visitor's system, and opens the
+  invite in it. Invites to servers in private mode open in the apps too.
+- **Notifications are offered once,** when you have a first conversation.
+- **Each file decides for itself.** A photo, video or recording whose hidden
+  data can't be removed has "Send as it is" and "Remove" on its own chip. Every
+  other file in the message is still cleaned.
+- **Songs keep their names.** An MP3 or FLAC with both a title and an artist
+  keeps its title, artist, album, track number and cover. Everything else in its
+  notes still goes.
+- **In Safari, Moose says first** to add it to your Home Screen or Dock, as
+  Safari otherwise deletes everything after 7 days without a visit.
+- **On Android and Linux the system keeps the key to what Moose stores** sooner:
+  once the app has seen that your password opens it too, no longer only after you
+  saved the recovery key. A copy of the app's files then opens nothing.
+- **A call that your network blocks says so,** and what to try. People you
+  verified carry their mark in a call too.
+- **Someone from another server who hasn't written yet** shows as "New here, no
+  name yet", with a short mark of their key.
+- **A server that seems to hide changes** is named, with what that may mean and
+  what to do. Messages that weren't sent have a **Copy** button.
+- "Approval" says that newcomers can already read every channel that isn't
+  private.
+- The hardest texts are rewritten in plain words, and waiting says what to do.
+
+### Fixed
+
+- Verifying someone on their card in a community and as a friend compares the
+  same number, and a check made in one place counts in the other.
+- A file sent again after its message failed keeps the plain name it was first
+  sent under. A recording that isn't a song no longer keeps its own file name
+  when hidden data is removed.
+- Photos lose the words in their colour profile, which could name a screen.
+- A file larger than the server takes is refused at once, and several are named
+  together.
+- On a phone, the first tap on "Try again" counts.
+- One server that never answers no longer keeps back other people's friend
+  requests.
+- Linking a device says so when the server stops answering. Before, both devices
+  could wait without end.
+- An app's sign-in link that didn't open in the browser can be tried again.
+- An invite, setup, friend or device link opened in a tab that shows an earlier
+  one takes its place. Before, nothing happened.
+- If the connection breaks as you turn on your microphone in a call, it comes back
+  by itself. Before, you stayed muted, as if the microphone were broken. A screen
+  or camera stopped like this has "Share again".
+- A file you chose stays in its message while the connection is away, and goes
+  once it is back.
+- If a server can't look for new versions for 3 days, its owner is told.
+
+### Security
+
+- **Sign-ins end when they should.**
+- **Your voice in a call leaves at a steady beat.** Before, the moment each packet
+  left differed slightly with sound and silence, by less than a tenth of a
+  millisecond on average ([what was measured](SECURITY.md#known-limits)). It adds
+  at most 20 ms.
+
 ## [0.15.2] - 2026-12-25
 
 ### Fixed
@@ -2825,6 +3010,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.16.0]: https://github.com/commvnist/Moose/releases/tag/v0.16.0
 [0.15.2]: https://github.com/commvnist/Moose/releases/tag/v0.15.2
 [0.15.1]: https://github.com/commvnist/Moose/releases/tag/v0.15.1
 [0.15.0]: https://github.com/commvnist/Moose/releases/tag/v0.15.0
