@@ -4995,7 +4995,7 @@ function Conversation({
               editing={editing}
               empty={
                 <div className="empty">
-                  {nothingHere(`This is the start of ${here}. Say hello!`)}
+                  {nothingHere(`This is the start of ${peer ? `your conversation with ${here}` : here}. Say hello!`)}
                 </div>
               }
               onAsk={ask}

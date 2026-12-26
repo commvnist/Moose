@@ -698,6 +698,32 @@ test("someone verified carries the mark in a call, by the key they have everywhe
   await expect(mark, "gone with a change of their key").toHaveCount(0);
 });
 
+test.describe("under a finger", () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 360, height: 740 } });
+
+  test("the middle of a small picture makes it large, and its name opens what is there for them", async ({ page }) => {
+    const app = await open(page, screen, PLACE, { [ANA]: { name: "Ana Featherstone", address: "ana@here.example", identity: ANA } });
+    await talking(app);
+    await app.lk((lk) => {
+      const canvas = document.createElement("canvas");
+      canvas.getContext("2d")!.fillRect(0, 0, 300, 150);
+      const track = { mediaStreamTrack: canvas.captureStream().getVideoTracks()[0] };
+      lk.room.remoteParticipants.get("ana").trackPublications.set("screen_share", { track, isEncrypted: true, isMuted: false, isSubscribed: true, setEnabled() {}, setVideoDimensions() {} });
+      lk.room.handlers.ParticipantConnected();
+    });
+    const tile = page.locator(".tiles > .tile", { hasText: "Ana" });
+    await expect(tile).toBeVisible();
+    expect((await tile.boundingBox())!.width).toBeCloseTo(104, 0);
+    const middle = await tile.evaluate((e) => {
+      const { x, y, width, height } = e.getBoundingClientRect();
+      return document.elementFromPoint(x + width / 2, y + height / 2)?.className;
+    });
+    expect(middle).toBe("tile-cover");
+    await tile.locator(".person-name").tap();
+    await expect(page.locator(".person-panel")).toBeVisible();
+  });
+});
+
 /// Chooses "Less data", and keeps what the worker is told of how to send.
 async function savesData(page: Page) {
   await page.addInitScript(() => {

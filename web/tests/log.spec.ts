@@ -232,6 +232,32 @@ test("under a finger a message's tools open below it, cover no words and move no
   await context.close();
 });
 
+test("on a narrow phone all seven tools of a message stand on one line, and what edits it is in sight whole", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 360, height: 740 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  await open(page, "n=300&kind=plain");
+  await tell(page, (fake) => {
+    fake.arrive({ text: "from someone else" });
+    fake.arrive({ sender: fake.screen.view!.me, text: "a typo hree" });
+  });
+  const tap = async (text: string) => {
+    await page.locator("[data-message]", { hasText: text }).locator(".said").tap();
+    await settled(page);
+  };
+  await tap("from someone else");
+  const tools = page.getByRole("toolbar", { name: "Message actions" }).getByRole("button");
+  await expect(tools).toHaveCount(7);
+  const places = await tools.evaluateAll((all) => all.map((e) => e.getBoundingClientRect()).map((r) => ({ top: r.top, in: r.left >= 0 && r.right <= innerWidth })));
+  expect(places).toEqual(places.map(() => ({ top: places[0].top, in: true })));
+  await tap("a typo hree");
+  await page.getByRole("button", { name: "Edit message" }).tap();
+  await settled(page);
+  const box = (await page.locator(".edit-box").boundingBox())!;
+  const list = (await page.locator(".messages").boundingBox())!;
+  expect(box.y + box.height).toBeLessThanOrEqual(list.y + list.height + 0.5);
+  await context.close();
+});
+
 test("on a phone a warning about the account counts as seen once it is in sight, not behind a dialog or a graver notice", async ({ browser }) => {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const page = await context.newPage();

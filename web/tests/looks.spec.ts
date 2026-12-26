@@ -39,7 +39,7 @@ const talk = (n: number, name: string) =>
     ...{ joining: null, invited: [], people: {}, host: "here.example", moveTo: [], homes: [], keptAtHome: true, network: [], reading: null, keyChange: null, readFrom: null },
   }) as unknown as ConversationScreen;
 
-async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeof talk> | null = null) {
+async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeof talk> | null = null, call: object | null = null) {
   const friends = [member(2, "Maren Holt"), member(3, LONG), member(4, "أميرة حداد")];
   const screen: Screen = {
     ...baseScreen(),
@@ -50,7 +50,7 @@ async function open(page: Page, more: Partial<Screen>, talking: ReturnType<typeo
     contacts: { verified: [who(2), who(3)], changed: [] },
     home: {
       friends: friends.map((f, i) => ({ identity: f.identity, hex: f.id, address: f.address, name: f.name, conversation: `c${i + 2}`, waiting: false })),
-      ...{ requests: [], asked: [], conversations: friends.map((f, i) => tab(i + 2, f.name)), conversation: talking, dmsAtHome: false, devices: [] },
+      ...{ requests: [], asked: [], conversations: friends.map((f, i) => ({ ...tab(i + 2, f.name), call })), conversation: talking, dmsAtHome: false, devices: [] },
       ...{ address: "ada@here.example", displayName: "Ada", moved: null, notice: null, passwordChanged: null, newSignIns: null, heardMove: null, heardKeys: false },
       ...{ listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [] },
     } as unknown as Screen["home"],
@@ -79,28 +79,71 @@ const room = (page: Page, selector: string) =>
     all.selectNodeContents(e);
     return { shown: e.getBoundingClientRect().width, whole: all.getBoundingClientRect().width };
   });
-/// The buttons of the bar over a conversation, all within the window.
-async function withinReach(page: Page) {
-  const width = page.viewportSize()!.width;
-  for (const button of await page.locator(".channel-header button:visible").all()) {
-    const box = (await button.boundingBox())!;
-    expect(box.x, await button.getAttribute("aria-label") ?? "").toBeGreaterThanOrEqual(0);
-    expect(box.x + box.width, await button.getAttribute("aria-label") ?? "").toBeLessThanOrEqual(width);
-  }
+const SIZES = ["small", "standard", "large", "largest"];
+/// A call that someone else is in.
+const CALL = { channel: 1, names: ["Maren Holt"], mine: false, startedAt: 0, canConnect: true };
+/// The name in the bar over a conversation is whole, and each of its buttons
+/// is in the window and hit in its middle.
+async function whole(page: Page, what: string) {
+  const name = await room(page, ".channel-header .channel-name");
+  expect(name.shown, `${what}: the name`).toBeGreaterThanOrEqual(name.whole - 0.1);
+  const missed = await page.locator(".channel-header button:visible").evaluateAll((buttons) =>
+    buttons
+      .filter((b) => {
+        const { x, y, width, height } = b.getBoundingClientRect();
+        return x < 0 || x + width > innerWidth || !b.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+      })
+      .map((b) => b.ariaLabel ?? b.textContent),
+  );
+  expect(missed, `${what}: buttons out of reach`).toEqual([]);
 }
+/// How many lines the bar takes, by the middles of what it holds.
+const lines = (page: Page) =>
+  page.locator(".channel-header").evaluate((bar) => {
+    const middles = [...bar.children].map((c) => c.getBoundingClientRect()).filter((r) => r.width > 1).map((r) => r.y + r.height / 2);
+    return middles.sort((a, b) => a - b).filter((m, i) => i === 0 || m - middles[i - 1] > 12).length;
+  });
 
 test.describe("under a finger", () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 360, height: 740 } });
 
-  test("a phone shows whom a conversation is with, beside every button and at every text size", async ({ page }) => {
+  for (const [state, call] of [["to call", null], ["to join a call", CALL]] as const)
+    test(`a phone shows whom a conversation is with, beside every button and at every text size: ${state}`, async ({ page }) => {
+      await open(page, { atHome: true }, talk(2, "Maren Holt"), call);
+      await expect(page.locator(".call-start button")).toHaveAccessibleName(call ? "Join the call" : "Call");
+      for (const width of [360, 390])
+        for (const size of SIZES) {
+          await page.setViewportSize({ width, height: 740 });
+          await textSize(page, size);
+          await whole(page, `${size} at ${width}`);
+          // As the keyboard opens, nothing in the bar moves.
+          const high = await page.locator(".channel-header").evaluate((e) => e.getBoundingClientRect().height);
+          await page.setViewportSize({ width, height: 440 });
+          await whole(page, `${size} at ${width}, over the keyboard`);
+          expect(await page.locator(".channel-header").evaluate((e) => e.getBoundingClientRect().height), `${size} at ${width}: its height`).toBe(high);
+        }
+    });
+
+  test("a phone on its side keeps the bar on one line", async ({ page }) => {
+    await page.setViewportSize({ width: 740, height: 360 });
     await open(page, { atHome: true }, talk(2, "Maren Holt"));
-    const name = await room(page, ".channel-header .channel-name");
-    expect(name.shown).toBeGreaterThanOrEqual(name.whole - 1);
-    await withinReach(page);
     await textSize(page, "largest");
-    const large = await room(page, ".channel-header .channel-name");
-    expect(large.shown).toBeGreaterThanOrEqual(large.whole - 1);
-    await withinReach(page);
+    expect(await lines(page)).toBe(1);
+  });
+
+  test("a finger beside the bell's middle doesn't start a call", async ({ page }) => {
+    await open(page, { atHome: true }, talk(2, "Maren Holt"));
+    const bell = page.locator(".channel-header .icon-button:has(+ .call-start), .channel-header :has(+ .call-start) .icon-button").last();
+    const hit = await bell.evaluate((e) => {
+      const { x, y, width, height } = e.getBoundingClientRect();
+      return [-14, 0, 14, 21].map((by) => e.contains(document.elementFromPoint(x + width / 2 + by, y + height / 2)));
+    });
+    expect(hit).toEqual([true, true, true, true]);
+  });
+
+  test("an empty conversation says with whom it is", async ({ page }) => {
+    await open(page, { atHome: true }, talk(2, "Maren Holt"));
+    await expect(page.locator(".messages .empty")).toHaveText("This is the start of your conversation with Maren Holt. Say hello!");
   });
 
   test("a hint too long for the message field ends with dots", async ({ page }) => {
@@ -133,13 +176,34 @@ test.describe("under a finger", () => {
 });
 
 test("a channel's name is whole before its topic, bots or words take room", async ({ page }) => {
-  await page.setViewportSize({ width: 768, height: 800 });
   await open(page, {});
-  const name = await room(page, ".channel-header .channel-name");
-  expect(name.shown).toBeGreaterThanOrEqual(name.whole - 1);
-  await expect(page.locator(".channel-bots")).toBeVisible();
-  await textSize(page, "largest");
-  const large = await room(page, ".channel-header .channel-name");
-  expect(large.shown).toBeGreaterThanOrEqual(large.whole - 1);
-  await withinReach(page);
+  for (const width of [601, 650, 700, 768, 1024, 1280])
+    for (const size of SIZES) {
+      await page.setViewportSize({ width, height: 800 });
+      await textSize(page, size);
+      await whole(page, `${size} at ${width}`);
+      await expect(page.locator(".channel-bots")).toBeVisible();
+      expect(await lines(page), `${size} at ${width}: lines`).toBeLessThanOrEqual(size.startsWith("large") ? 2 : 1);
+    }
+});
+
+test("beside a list the bar shows whom a conversation is with, and wraps only where it must", async ({ page }) => {
+  await open(page, { atHome: true }, talk(2, "Maren Holt"));
+  for (const width of [601, 650, 700, 768, 901, 1024, 1280])
+    for (const size of SIZES) {
+      await page.setViewportSize({ width, height: 800 });
+      await textSize(page, size);
+      await whole(page, `${size} at ${width}`);
+      expect(await lines(page), `${size} at ${width}: lines`).toBeLessThanOrEqual(size.startsWith("large") || width === 601 ? 2 : 1);
+    }
+});
+
+test("beside a list a call to join leaves the name whole", async ({ page }) => {
+  await open(page, { atHome: true }, talk(2, "Maren Holt"), CALL);
+  for (const width of [601, 650, 700, 768, 901, 1024, 1280])
+    for (const size of SIZES) {
+      await page.setViewportSize({ width, height: 800 });
+      await textSize(page, size);
+      await whole(page, `${size} at ${width}`);
+    }
 });
