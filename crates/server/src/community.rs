@@ -1533,11 +1533,15 @@ impl CommunityService {
         if ended {
             return Ok(true);
         }
-        // No shorter entry holds that many keys.
+        // No shorter entry holds that many keys. Read back from the newest one
+        // to the first from before: no index goes by time.
         let least = i32::try_from(REVOKED_KEPT * 32).expect("a few thousand");
         let entries: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT entry FROM governance_log
-             WHERE space = $1 AND appended_at >= to_timestamp($2) AND length(entry) > $3",
+             WHERE space = $1 AND length(entry) > $3 AND appended_at >= to_timestamp($2)
+               AND sequence > coalesce((SELECT sequence FROM governance_log
+                 WHERE space = $1 AND appended_at < to_timestamp($2)
+                 ORDER BY sequence DESC LIMIT 1), -1)",
         )
         .bind(self.sql_space())
         .bind(since)
