@@ -1929,6 +1929,36 @@ async fn a_member_cannot_list_a_device_that_is_signed_in_to_anothers_account_her
         let taken = community.submit(&id, &phone, &entry, "", None, None, None, at);
         taken.await.unwrap();
     }
+
+    // Given back by another it is refused as well, but for what a server put
+    // back to a backup may have taken before: the log goes on by it.
+    let root = entry_hash(&client.entries().await.unwrap()[0]).to_vec();
+    for (version, restored) in [(3, false), (4, true)] {
+        if restored {
+            sqlx::query("INSERT INTO server_settings (name, value) VALUES ('restored', $1)")
+                .bind(format!(r#"{{"went_back":true,"at":{}}}"#, now()).into_bytes())
+                .execute(&server.pool)
+                .await
+                .unwrap();
+        }
+        let taking = listing(&mallory, version, &[own, alice.device.public()]);
+        let entry = client.entry(&mallory.identity, lists(taking)).await;
+        let attestation = pb::Attestation {
+            root_hash: root.clone(),
+            head_sequence: client.head().await.sequence + 1,
+            head_hash: entry_hash(&entry).to_vec(),
+            created_at: now(),
+        };
+        let attestation = attestation.encode_to_vec();
+        let vouched = pb::Relay {
+            attester: owner.id().to_vec(),
+            attestation: Some(owner.identity.sign(Purpose::Vouch, attestation)),
+        };
+        let taken = owner_client.relay(entry, vouched).await;
+        let refused = taken.err().map(|e| code(&e));
+        let expected = (!restored).then_some(ErrorCode::RateLimited);
+        assert_eq!(refused, expected);
+    }
 }
 
 #[tokio::test]

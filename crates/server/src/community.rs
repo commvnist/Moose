@@ -2678,7 +2678,9 @@ impl CommunityService {
     /// it holds the device's key decides: members who join their home's
     /// community do so with the keys others may know from elsewhere. A device
     /// with neither is taken as listed, and stays with whoever that lists it
-    /// for until they are out.
+    /// for until they are out. For a week after a backup was restored, no
+    /// session stops an entry given back: a server from before this rule may
+    /// have taken it, and the log can't go on without it.
     ///
     /// The device's own word also counts: `session`, the identity and the
     /// device that submit the entry, may list itself.
@@ -2732,6 +2734,13 @@ impl CommunityService {
             let owner = package.and_then(|p| moose_core::encryption::key_package_owner(&p));
             let anothers = match owner {
                 Some((owner, signer)) => signer == *device && owner != *was && owner != *is,
+                None if given_back.is_some()
+                    && crate::db::went_back_lately(&self.pool)
+                        .await
+                        .map_err(ServerError::from)? =>
+                {
+                    false
+                }
                 None => crate::operator::signed_in_to_another(&self.pool, device, &[*was, *is])
                     .await
                     .map_err(ServerError::from)?,
