@@ -192,12 +192,15 @@ async fn a_clock_that_jumps_ahead_deletes_nothing_at_first() {
     };
     let id = sent(&mut a, &text).await.unwrap().id;
     sent(&mut a, &text).await.unwrap();
+    // One that sweeps by this test's clock alone, never by its own.
+    let (config, pool) = (server.app.config.clone(), server.pool.clone());
+    let started = moose_server::start_with_pool(config, pool).await.unwrap();
     let ahead = now_seconds() + 2 * u64::from(DAY);
     for later in [0, 60, 3_599] {
-        expiry::sweep(&server.app, ahead + later).await.unwrap();
+        expiry::sweep(&started.app, ahead + later).await.unwrap();
         assert!(!stored(&server, id).await.unwrap().1, "deleted by it");
     }
-    expiry::sweep(&server.app, ahead + 3_600).await.unwrap();
+    expiry::sweep(&started.app, ahead + 3_600).await.unwrap();
     assert_eq!(stored(&server, id).await, None);
 }
 
@@ -209,7 +212,7 @@ async fn a_clock_that_is_ahead_at_start_deletes_nothing_at_first() {
     let looked = |ago: u64| format!(r#"{{"at":{}}}"#, now_seconds() - ago);
     // Never looked at, off for a week, and an hour ahead.
     for kept in [String::new(), looked(7 * 86_400), looked(3_610)] {
-        let (mut server, _, mut a, channel, epoch) = chat(true).await;
+        let (server, _, mut a, channel, epoch) = chat(true).await;
         let text = pb::SendMessage {
             channel,
             epoch,
@@ -219,17 +222,23 @@ async fn a_clock_that_is_ahead_at_start_deletes_nothing_at_first() {
         };
         let id = sent(&mut a, &text).await.unwrap().id;
         sent(&mut a, &text).await.unwrap();
+        // While it runs, it deletes what is due and keeps its own look.
+        let pool = server.pool.clone();
+        server.stop().await;
         sqlx::query("UPDATE messages SET expires_at = 1")
-            .execute(&server.pool)
+            .execute(&pool)
             .await
             .unwrap();
-        moose_server::db::set_setting(&server.pool, expiry::CLOCK, kept.as_bytes())
+        moose_server::db::set_setting(&pool, expiry::CLOCK, kept.as_bytes())
             .await
             .unwrap();
+        let mut server = TestServer::start_on(pool).await;
         let mut now = 0;
         // The second is a start within the hour.
         for start in 1..=2 {
-            server = server.restart().await;
+            if start == 2 {
+                server = server.restart().await;
+            }
             now = now_seconds();
             expiry::sweep(&server.app, now).await.unwrap();
             assert!(!stored(&server, id).await.unwrap().1, "{kept} {start}");

@@ -172,6 +172,21 @@ async fn a_week_on(server: &TestServer) {
     ] {
         sqlx::query(sql).execute(&server.pool).await.unwrap();
     }
+    // A round that began before still tells what it took: this one, to no
+    // server's name, goes in the first that began since.
+    sqlx::query("INSERT INTO failover_notices (space, domain) SELECT min(id), '-' FROM spaces")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    until("a round that began since", || async {
+        let left = "SELECT count(*) FROM failover_notices WHERE domain = '-'";
+        let left: i64 = sqlx::query_scalar(left)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        left == 0
+    })
+    .await;
 }
 
 /// Looks for old hubs now, as each hour: whether `domain` was seen back, if

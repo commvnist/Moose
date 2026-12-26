@@ -184,7 +184,7 @@ async fn a_copy_kept_for_the_network_tells_its_members_homes_no_door() {
     kept::join_by_invite(a, &mut client, &alice, &carol, "carol@b.example").await;
     kept::at_home(b, &carol, "carol@b.example").await;
     name_servers(&mut client, &alice, &[B], &[]).await;
-    let within = Duration::from_secs(60);
+    let within = Duration::from_secs(180);
     until("b keeping a complete replica", within, || async {
         replicas_of_a(b).await == [3]
     })

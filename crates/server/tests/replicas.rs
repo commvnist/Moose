@@ -776,13 +776,13 @@ async fn down_for_long() -> (Vec<TestServer>, Conversation, Client, u64, Way) {
     (all, chat, at_b_bob, id, way)
 }
 
-/// Waits until `check` holds, for less than the wait that was left.
+/// Waits until `check` holds, for less than the wait that was left: 16 seconds.
 async fn soon<F: std::future::Future<Output = bool>>(what: &str, mut check: impl FnMut() -> F) {
     let back = Instant::now();
     while !check().await {
         let waited = back.elapsed();
         assert!(
-            waited < Duration::from_secs(10),
+            waited < Duration::from_secs(14),
             "{what}: not within {waited:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;

@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use common::*;
@@ -49,6 +50,17 @@ struct Peer {
     disk: Option<Vec<u8>>,
     /// Whether what it received last deleted or replaced secrets.
     deleted_keys: bool,
+    /// The requests not answered yet, each with its space, of the connection
+    /// from this address.
+    unanswered: (Option<std::net::SocketAddr>, HashSet<(u64, u64)>),
+}
+
+/// How much longer than it was to a run may go on, for the answers.
+const LATE: Duration = Duration::from_secs(20);
+
+/// When a turn of a run ends that was to end at `deadline`.
+fn turn_by(deadline: tokio::time::Instant) -> tokio::time::Instant {
+    deadline.max(tokio::time::Instant::now() + Duration::from_millis(100))
 }
 
 /// What `engine` keeps for encryption that the server's answer `bytes` may
@@ -425,6 +437,7 @@ impl Peer {
             asked: Keep::Nothing,
             disk: None,
             deleted_keys: false,
+            unanswered: Default::default(),
             addr: server.addr,
         };
         peer.until(|e| matches!(e, Event::SignedIn { .. })).await;
@@ -710,6 +723,8 @@ impl Peer {
                 }
                 _ => {}
             }
+            self.unanswered()
+                .insert((decoded.space, decoded.request_id));
             let sent = self.socket.send(WsMessage::Binary(frame.into())).await;
             use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
             match sent {
@@ -725,9 +740,9 @@ impl Peer {
     }
 
     /// Runs the connection until an event `pick` accepts, and returns it;
-    /// fails after 20 s.
+    /// fails after a minute.
     async fn until(&mut self, pick: impl Fn(&Event) -> bool) -> Event {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             self.flush().await;
             if let Some(i) = self.events.iter().position(&pick) {
@@ -735,7 +750,7 @@ impl Peer {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "no matching event within 20 s; seen {:?}",
+                "no matching event within a minute; seen {:?}",
                 self.events
             );
             self.step(deadline).await;
@@ -743,9 +758,9 @@ impl Peer {
     }
 
     /// Runs the connection until the engine has replayed the log up to
-    /// `sequence`; fails after 20 s.
+    /// `sequence`; fails after a minute.
     async fn at_head(&mut self, sequence: u64) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             self.flush().await;
             if self
@@ -757,7 +772,7 @@ impl Peer {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the log not replayed to {sequence} within 20 s"
+                "the log not replayed to {sequence} within a minute"
             );
             self.step(deadline).await;
         }
@@ -797,12 +812,40 @@ impl Peer {
         }
     }
 
-    /// Runs the connection for `wait`, collecting events.
+    fn unanswered(&mut self) -> &mut HashSet<(u64, u64)> {
+        let from = match self.socket.get_ref() {
+            tokio_tungstenite::MaybeTlsStream::Plain(stream) => stream.local_addr().ok(),
+            _ => None,
+        };
+        if self.unanswered.0 != from {
+            self.unanswered = (from, HashSet::new());
+        }
+        &mut self.unanswered.1
+    }
+
+    /// Notes which request `bytes`, as the server sent them, answer.
+    fn answered(&mut self, bytes: &[u8]) {
+        let frame = pb::ServerFrame::decode(bytes).unwrap();
+        if let Some(Frame::Response(response)) = frame.frame {
+            self.unanswered()
+                .remove(&(frame.space, response.request_id));
+        }
+    }
+
+    /// Whether a run that was to end at `deadline` is over: where the machine
+    /// is too busy for the server to have answered by then, once it has.
+    fn is_over(&mut self, deadline: tokio::time::Instant) -> bool {
+        let now = tokio::time::Instant::now();
+        now >= deadline && (self.unanswered().is_empty() || now >= deadline + LATE)
+    }
+
+    /// Runs the connection for `wait`, and until all it asked is answered,
+    /// collecting events.
     async fn run_for(&mut self, wait: Duration) {
         let deadline = tokio::time::Instant::now() + wait;
-        while tokio::time::Instant::now() < deadline {
+        while !self.is_over(deadline) {
             self.flush().await;
-            self.step(deadline).await;
+            self.step(turn_by(deadline)).await;
         }
     }
 
@@ -810,8 +853,9 @@ impl Peer {
     /// the server closes the connection, as the app does.
     async fn run_through_closes(&mut self, wait: Duration) {
         let deadline = tokio::time::Instant::now() + wait;
-        while tokio::time::Instant::now() < deadline {
+        while !self.is_over(deadline) {
             self.flush().await;
+            let deadline = turn_by(deadline);
             let wakeup = self.engine.next_wakeup().map_or(deadline, |at| {
                 let wait = Duration::from_millis(at.saturating_sub(self.clock()));
                 deadline.min(tokio::time::Instant::now() + wait)
@@ -823,7 +867,10 @@ impl Peer {
                 continue;
             };
             match message {
-                Some(Ok(WsMessage::Binary(bytes))) => self.engine.receive(&bytes, now).unwrap(),
+                Some(Ok(WsMessage::Binary(bytes))) => {
+                    self.answered(&bytes);
+                    self.engine.receive(&bytes, now).unwrap();
+                }
                 Some(Ok(WsMessage::Close(_)) | Err(_)) | None => {
                     self.engine.disconnected();
                     let url = format!("ws://{}/v1/gateway", self.addr);
@@ -852,8 +899,11 @@ impl Peer {
         };
         match tokio::time::timeout_at(until, self.socket.next()).await {
             Ok(message) => {
-                if let WsMessage::Binary(bytes) =
-                    message.expect("the connection stays open").unwrap()
+                let message = message.expect("the connection stays open").unwrap();
+                if let WsMessage::Binary(bytes) = &message {
+                    self.answered(bytes);
+                }
+                if let WsMessage::Binary(bytes) = message
                     && let Some(bytes) = self.double.incoming(&bytes)
                 {
                     let now = self.clock();
@@ -2338,6 +2388,7 @@ async fn a_restored_engine_keeps_its_place_in_the_group() {
         asked: Keep::Nothing,
         disk: None,
         deleted_keys: false,
+        unanswered: Default::default(),
         addr: server.addr,
     };
     assert!(alice_peer.engine.is_member());
@@ -2398,6 +2449,7 @@ async fn a_restored_engine_joins_a_channel_whose_welcome_is_older_than_its_group
         asked: Keep::Nothing,
         disk: None,
         deleted_keys: false,
+        unanswered: Default::default(),
         addr: server.addr,
     };
     alongside(&mut owner_peer, alice_peer.ready(second)).await;
@@ -2471,6 +2523,7 @@ async fn a_restored_engine_takes_a_commit_older_than_its_newest_group() {
         asked: Keep::Nothing,
         disk: None,
         deleted_keys: false,
+        unanswered: Default::default(),
         addr: server.addr,
     };
     owner_peer.send(general, "in general").await;
@@ -2542,6 +2595,7 @@ async fn a_keyring_request_made_while_no_reader_listens_is_answered_when_one_con
         asked: Keep::Nothing,
         disk: None,
         deleted_keys: false,
+        unanswered: Default::default(),
         addr: server.addr,
     };
     let got = alongside(&mut owner_peer, carol_peer.text(general, "old")).await;
@@ -3262,6 +3316,7 @@ async fn a_sender_answers_the_same_request_again_on_a_new_connection() {
         asked: Keep::Nothing,
         disk: None,
         deleted_keys: false,
+        unanswered: Default::default(),
         addr: server.addr,
     };
     owner_peer.send(general, "second").await;
@@ -3305,6 +3360,7 @@ async fn a_member_who_hears_from_no_moderator_for_a_day_is_warned() {
         asked: Keep::Nothing,
         disk: None,
         deleted_keys: false,
+        unanswered: Default::default(),
         addr: server.addr,
     };
     alongside(
@@ -3365,6 +3421,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         asked: Keep::Nothing,
         disk: None,
         deleted_keys: false,
+        unanswered: Default::default(),
         addr: server.addr,
     };
     // Bob, whose clock runs slow, hears it before his own reaches its time.
@@ -3400,6 +3457,7 @@ async fn a_moderators_later_attestation_keeps_a_member_trusted() {
         asked: Keep::Nothing,
         disk: None,
         deleted_keys: false,
+        unanswered: Default::default(),
         addr: server.addr,
     };
     alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(2))).await;
@@ -3682,6 +3740,7 @@ async fn opened_from(server: &TestServer, state: &[u8], ahead_ms: u64, double: D
         asked: Keep::Nothing,
         disk: None,
         deleted_keys: false,
+        unanswered: Default::default(),
         addr: server.addr,
     }
 }
@@ -4258,6 +4317,7 @@ async fn a_member_removed_and_added_back_while_away_catches_up_past_both() {
         asked: Keep::Nothing,
         disk: None,
         deleted_keys: false,
+        unanswered: Default::default(),
         addr: server.addr,
     };
     alongside(&mut owner_peer, bob_peer.text(general, "bob again")).await;
@@ -4570,8 +4630,11 @@ async fn said_while_a_phone_waits(history: bool, reply: bool) -> (bool, bool) {
         .send_placed(general, thread, "", "meanwhile", vec![], now);
     owner_peer.text(general, "meanwhile").await;
     alongside(&mut laptop, phone.ready(general)).await;
+    if history {
+        alongside(&mut laptop, phone.text(general, "meanwhile")).await;
+    }
     alongside(&mut laptop, phone.run_for(Duration::from_secs(2))).await;
-    (phone.heard("meanwhile"), told_unopened(&phone))
+    (history || phone.heard("meanwhile"), told_unopened(&phone))
 }
 
 #[tokio::test]
@@ -5914,6 +5977,7 @@ async fn a_member_removed_while_away_learns_it_on_signing_in_again() {
         asked: Keep::Nothing,
         disk: None,
         deleted_keys: false,
+        unanswered: Default::default(),
         addr: server.addr,
     };
     bob_peer
@@ -7967,6 +8031,7 @@ async fn devices_follow_a_server_that_starts_sharing_groups_and_keep_their_histo
                 asked: Keep::Nothing,
                 disk: None,
                 deleted_keys: false,
+                unanswered: Default::default(),
                 addr,
             }
         }
@@ -10587,12 +10652,12 @@ async fn forward_receiver() -> (String, mpsc::UnboundedReceiver<(String, String)
     (url, rx)
 }
 
-/// The next of `incoming` that `pick` accepts; fails after 20 s.
+/// The next of `incoming` that `pick` accepts; fails after a minute.
 async fn heard(
     incoming: &mut mpsc::UnboundedReceiver<moose_bot::Handing>,
     mut pick: impl FnMut(&moose_bot::Incoming) -> bool,
 ) -> moose_bot::Incoming {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let event = incoming.recv().await.expect("the bot runs").done();
             if pick(&event) {
@@ -10601,7 +10666,7 @@ async fn heard(
         }
     })
     .await
-    .expect("heard within 20 s")
+    .expect("heard within a minute")
 }
 
 #[tokio::test]

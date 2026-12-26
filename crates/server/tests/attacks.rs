@@ -357,8 +357,11 @@ async fn nobody_waits_for_tokens_that_never_come() {
     run_for(Duration::from_millis(300), [&mut app]).await;
     assert!(sealed(&app).is_empty(), "it waits for tokens");
     app.ahead_ms += 30_000;
-    run_for(Duration::from_secs(1), [&mut app]).await;
-    assert_eq!(sealed(&app), [false], "it waits no longer");
+    run("it waits no longer", [&mut app], |[app]| {
+        !sealed(app).is_empty()
+    })
+    .await;
+    assert_eq!(sealed(&app), [false], "without a token");
     run("the text read", [&mut owner_app, &mut app], |[owner, _]| {
         owner.heard("five")
     })

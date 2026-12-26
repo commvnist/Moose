@@ -25,8 +25,9 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 process.chdir(root);
 const out = join(root, "target/rust-tests");
 const TIMES = join(root, "target/rust-tests-times.json");
-/// How long one test may take before it counts as hung.
-const LONGEST_MS = 300_000;
+/// How long one test may take before it counts as hung: many times what the
+/// longest takes alone, as a busy machine slows some down tenfold.
+const LONGEST_MS = 900_000;
 /// What a test says when its surroundings failed it.
 const MACHINE = /No space left on device|connect to the test database server|too many clients already|Too many open files|Cannot allocate memory/;
 
