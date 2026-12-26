@@ -1133,6 +1133,8 @@ if (!app.requestSingleInstanceLock()) {
     const link = linkIn(argv.slice(1));
     if (link) take(link);
     else if (ready) reveal();
+    // Opened by the person while it still starts at login.
+    else hidden = false;
   });
   // macOS hands moose:// links over here, before or after start.
   app.on("open-url", (event, url) => {

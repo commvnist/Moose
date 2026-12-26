@@ -1,6 +1,7 @@
 // The app's window itself: where it opens, and what the person does and sees
 // around the page.
 
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -129,5 +130,19 @@ test("the number of unread messages goes with the page that counted them", async
   await expect.poll(last).toBe(3);
   await app.evaluate(({ BrowserWindow }) => void BrowserWindow.getAllWindows()[0].loadURL("moose-app://setup/index.html"));
   await expect.poll(last).toBe(0);
+  await app.close();
+});
+
+test("opened by the person while it starts at login, it shows its window", async () => {
+  const dir = home();
+  const args = ["-r", "./tests/slow-start.cjs"];
+  const env = { ...process.env, XDG_CONFIG_HOME: dir } as Record<string, string>;
+  const cwd = path.resolve(import.meta.dirname, "..");
+  const starting = electron.launch({ args: [...args, ".", "--hidden"], cwd, env });
+  await new Promise((later) => setTimeout(later, 1500));
+  spawnSync(path.join(cwd, "node_modules/electron/dist/electron"), ["--no-sandbox", "."], { cwd, env, timeout: 10_000 });
+  const app = await starting;
+  await app.firstWindow();
+  await expect.poll(() => seen(app)).toBe(true);
   await app.close();
 });
