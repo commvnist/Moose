@@ -399,7 +399,7 @@ button.surface-item.active:hover:not(:disabled) {
     flex-basis: var(--height-44);
   }
 
-  .to-app {
+  .offer-app > .to-app {
     display: inline-flex;
     align-items: center;
     min-height: var(--height-44);
