@@ -71,7 +71,17 @@ forget_moose() {
     done
 }
 trap cleanup EXIT
-check() { if (eval "$2"); then echo "ok   $1"; else echo "FAIL $1"; exit 1; fi; }
+# Each step says how long it took, with what was done for it since the one before.
+# In a file, as some steps run in a subshell.
+now() { date +%s%N; }
+now > "$WORK/step-began"
+check() { # check <step> <command that shows it>
+    if (eval "$2"); then
+        ended="$(now)" tenths=$(((ended - $(cat "$WORK/step-began")) / 100000000))
+        echo "ok   $1  [$((tenths / 10)).$((tenths % 10)) s]"
+        echo "$ended" > "$WORK/step-began"
+    else echo "FAIL $1"; exit 1; fi
+}
 
 # MOOSE_TEST_IMAGE names an image to test (the release build, say);
 # without it, the host's release binary is put in one.
