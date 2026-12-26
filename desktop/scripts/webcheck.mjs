@@ -42,8 +42,21 @@ export async function get(
   request.on("error", () => {}); // The body's reader below is told too.
   const encoding = response.headers["content-encoding"] ?? "identity";
   const unpacked = encoding === "identity" ? new PassThrough() : UNPACK[encoding]();
-  await pipeline(response, unpacked, async (/** @type {AsyncIterable<Buffer>} */ parts) => {
-    for await (const part of parts) take(part);
+  /** @type {unknown[]} */
+  const refused = [];
+  const reading = pipeline(response, unpacked, async (/** @type {AsyncIterable<Buffer>} */ parts) => {
+    for await (const part of parts) {
+      try {
+        take(part);
+      } catch (error) {
+        refused.push(error);
+        throw error;
+      }
+    }
+  });
+  // Why it was broken off, which Node 22 tells only as an answer cut short.
+  await reading.catch((error) => {
+    throw refused.length ? refused[0] : error;
   });
   const raw = response.rawHeaders;
   return {
