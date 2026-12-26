@@ -2363,12 +2363,7 @@ test.describe.serial("a community from its setup link", () => {
     // isn't shown, and a home that never answers holds nothing else up;
     // once the home confirms it, it is shown.
     const unconfirmed = (url: URL) => /\/id\/erin\d{4}$/.test(url.pathname);
-    await bea.context().route(unconfirmed, async (route) => {
-      // Her own home, asked for it, gives up after a while (elsewhere.rs).
-      if (!new URL(route.request().url()).pathname.startsWith("/v1/account/elsewhere/")) return new Promise<void>(() => {});
-      await new Promise((later) => setTimeout(later, 8_000));
-      await route.fulfill({ status: 502, json: { code: "UNAVAILABLE", message: "That server can't be reached." } }).catch(() => undefined);
-    });
+    await bea.context().route(unconfirmed, () => new Promise<void>(() => {}));
     await sam.context().route(
       (url) => url.host === DOMAIN_B,
       (route) => route.continue({ url: route.request().url().replace(`http://${DOMAIN_B}/`, `${ORIGIN_B}/`) }),
