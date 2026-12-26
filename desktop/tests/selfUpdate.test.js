@@ -198,6 +198,36 @@ test("why a version asked for didn't come is said after a call, not over it", as
   }
 });
 
+test("what meets a call waits for its end, said once and one thing after the other", async () => {
+  // Asked for three times in a call, where nothing seems to happen.
+  const away = ready({}, false);
+  away.state.busy = true;
+  for (let i = 0; i < 3; i++) /** @type {any} */ (away.updates.items()[0]).click();
+  await calmed();
+  assert.deepEqual(shown, []);
+  away.state.busy = false;
+  await calmed();
+  assert.deepEqual(shown.map(({ message }) => message).filter((m) => m.includes("wasn't")), ["Moose 1.1.0 wasn't installed"]);
+
+  // It came during a call that ended in the tray, and the window opens in the next one.
+  const { updates, installs, kept, state } = ready({ ready: null });
+  installs.look = async (now) => void (kept.ready = { version: /** @type {string} */ (now) });
+  state.busy = true;
+  /** @type {any} */ (updates.items()[0]).click();
+  await settled();
+  state.window = null;
+  state.busy = false;
+  await calmed();
+  state.busy = true;
+  state.window = {};
+  updates.tell();
+  await calmed();
+  assert.deepEqual(shown, []);
+  state.busy = false;
+  await calmed();
+  assert.deepEqual(shown.map(({ message }) => message), ["Moose 1.2.0 is ready"]);
+});
+
 test("a look that goes well doesn't hide that there was no room to install", async () => {
   const { statfs } = files;
   const { updates, state, kept } = ready({ offered: "1.1.0" });

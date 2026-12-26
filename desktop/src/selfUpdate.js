@@ -53,23 +53,20 @@ export function selfUpdate(installs, on) {
   /** @type {string | null} */
   let wanted = null;
   let unseenSince = Date.now();
-  /// What waits for the end of a call: nothing comes over one.
-  const held = /** @type {Set<() => void>} */ (new Set());
-  let watching = false;
+  /// Why what the person asked for couldn't be, until they were told.
+  /** @type {{ message: string, detail: string } | null} */
+  let notice = null;
+  let waiting = false;
 
-  /// Does it now, or once there is no call and nothing is heard any more: the
-  /// page's own word comes while its last sound still plays.
-  function whenFree(/** @type {() => void} */ then) {
-    held.add(then);
-    if (!watching) release();
-  }
-
-  function release() {
-    watching = on.busy();
-    if (watching) return void setTimeout(release, FREE_MS).unref();
-    const now = [...held];
-    held.clear();
-    for (const then of now) then();
+  /// Tells once there is no call and nothing is heard any more: the page's own
+  /// word that a call ended comes while its last sound still plays.
+  function tellOnceFree() {
+    if (waiting) return;
+    waiting = true;
+    setTimeout(() => {
+      waiting = false;
+      tell();
+    }, FREE_MS).unref();
   }
 
   /// Puts the version that is ready in place and ends the app, which opens
@@ -120,7 +117,7 @@ export function selfUpdate(installs, on) {
     on.changed();
     if (still() || installs.kept.ready?.version !== version) return otherwise();
     wanted = version;
-    whenFree(tell);
+    tell();
   }
 
   const noRoom = (/** @type {string} */ where) => ({
@@ -137,10 +134,19 @@ export function selfUpdate(installs, on) {
     void answered("offered", null);
   }
 
-  /// Over the window, only while the person has it open, and never in a call.
+  /// All that is said comes from here, one thing after the other: never in a
+  /// call, and over the window, only while the person has it open. The answer
+  /// to what they asked for comes also from the tray.
   function tell() {
+    if (asking || leaving) return;
+    if (on.busy()) return tellOnceFree();
     const over = on.window();
-    if (!over || asking || leaving || on.busy()) return;
+    if (notice) {
+      const say = notice;
+      notice = null;
+      return ask(over, { type: "info", buttons: ["OK"], ...say }, () => {});
+    }
+    if (!over) return;
     if (full) {
       const where = full.folder;
       full = null;
@@ -190,13 +196,15 @@ export function selfUpdate(installs, on) {
   }
 
   /// It can come while the person types, so Enter and Escape are the last button, which does the least.
-  function ask(/** @type {BrowserWindow} */ over, /** @type {import("electron").MessageBoxOptions & { buttons: string[] }} */ options, /** @type {(answer: number) => unknown} */ then) {
+  function ask(/** @type {BrowserWindow | null} */ over, /** @type {import("electron").MessageBoxOptions & { buttons: string[] }} */ options, /** @type {(answer: number) => unknown} */ then) {
     asking = true;
     const last = options.buttons.length - 1;
-    void dialog
-      .showMessageBox(over, { ...options, defaultId: last, cancelId: last, noLink: true })
+    const all = { ...options, defaultId: last, cancelId: last, noLink: true };
+    void (over ? dialog.showMessageBox(over, all) : dialog.showMessageBox(all))
       .finally(() => (asking = false))
       .then(({ response }) => then(response))
+      // What came meanwhile; anything else has its time at the next look.
+      .then(() => void ((notice || wanted || failed || full) && tell()))
       .catch((error) => console.error(`couldn't go on with updates: ${error}`));
   }
 
@@ -259,15 +267,12 @@ export function selfUpdate(installs, on) {
     // It can have taken hours, and a call may have begun since.
     if (!on.busy()) return applyNow(version, without);
     wanted = version;
-    whenFree(tell);
+    tell();
   }
 
   function notNow(/** @type {string} */ message, /** @type {string} */ detail) {
-    whenFree(() => {
-      const over = on.window();
-      const options = { type: /** @type {const} */ ("info"), message, detail };
-      void (over ? dialog.showMessageBox(over, options) : dialog.showMessageBox(options));
-    });
+    notice = { message, detail };
+    tell();
   }
 
   return {

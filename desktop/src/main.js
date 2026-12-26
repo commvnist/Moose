@@ -1033,12 +1033,15 @@ if (!app.requestSingleInstanceLock()) {
     }
     tellUpdate();
   };
+  /// Whether that is on the screen, unanswered: each hour looks again.
+  let telling = false;
   /// Tells the person once of a newer version, over the window and only
   /// while they have it open, and offers the page to get it from.
   const tellUpdate = () => {
-    if (!newer || newer === toldVersion || !win?.isVisible()) return;
+    if (telling || !newer || newer === toldVersion || !win?.isVisible()) return;
     const version = newer;
     newer = null;
+    telling = true;
     dialog
       .showMessageBox(win, {
         type: "info",
@@ -1050,6 +1053,7 @@ if (!app.requestSingleInstanceLock()) {
         message: `${APP} ${version} is available`,
         detail: `You have ${app.getVersion()}. The download page opens in your browser.`,
       })
+      .finally(() => (telling = false))
       .then(({ response }) => {
         toldVersion = version;
         saveState();
