@@ -495,19 +495,24 @@ export class Helpers {
       case "forget":
         return this.forget();
       case "take":
-        return this.take(request.password);
+        return this.whileReplacing(() => this.take(request.password));
       case "finish":
-        return this.replaceKeys(request.password);
+        return this.whileReplacing(() => this.replaceKeys(request.password));
     }
   }
 
   private async replaceKeys(password: string): Promise<string | null> {
+    const left = await this.host.replaceKeys(password);
+    await this.forgetGave();
+    return left;
+  }
+
+  /// Runs `work`, during which nobody is asked to finish what goes on already.
+  private async whileReplacing<T>(work: () => Promise<T>): Promise<T> {
     if (this.replacing) throw this.host.problem("That's under way. Wait a moment.");
     this.replacing = true;
     try {
-      const left = await this.host.replaceKeys(password);
-      await this.forgetGave();
-      return left;
+      return await work();
     } finally {
       this.replacing = false;
       this.host.push();
@@ -886,8 +891,10 @@ export class Helpers {
     await this.host.saveRequest(request);
   }
 
-  /// Answers whether all of it is done, or that what the friends passed on
-  /// isn't the account's (`failed`); what is left goes on in the app.
+  /// Signs in and replaces the keys, as one: from the sign-in on, the account
+  /// counts as unfinished. Answers whether all of it is done, or that what the
+  /// friends passed on isn't the account's (`failed`); what is left goes on in
+  /// the app.
   private async take(password: string): Promise<{ done: boolean; left: string | null; failed?: true }> {
     const { host } = this;
     const request = await this.asked();
