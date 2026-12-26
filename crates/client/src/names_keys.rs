@@ -402,6 +402,44 @@ fn rows_that_show_nothing_cost_no_pages_or_only_once() {
     assert_eq!(r.e.channels[&r.channel].empty, noted);
 }
 
+/// A device whose key package can't be used is asked for one now and then,
+/// as one with none is, and not again with every message.
+#[test]
+fn a_device_with_an_unusable_key_package_is_not_asked_for_one_at_every_turn() {
+    let mut r = Read::owned();
+    let owner = r.owner_key();
+    let document = Some(two_devices(&r.e, 2));
+    let listed = Change::UpdateIdentity(pb::UpdateIdentity { document });
+    r.write(&owner, listed, None);
+    let head = Head {
+        sequence: r.log().head_sequence,
+        hash: r.log().head_hash,
+    };
+    let group = r.e.device.create_group(r.channel, 0, head).unwrap();
+    let slot = r.e.slots.entry(r.channel).or_default();
+    (slot.group, slot.lease) = (Some(group), Some(head.sequence));
+    let turn = |r: &mut Read| {
+        r.e.slots.get_mut(&r.channel).unwrap().busy = true;
+        r.e.follow_log(r.channel).unwrap();
+        r.e.pump();
+        let claims = |(_, asked): &(u64, Request)| matches!(asked, Request::ClaimKeyPackage(_));
+        let asked = r.requests().iter().filter(|a| claims(a)).count();
+        if asked > 0 {
+            let package = pb::KeyPackage {
+                package: vec![1, 2, 3],
+            };
+            let claim = |p: &Pending| matches!(p, Pending::Claim { .. });
+            r.answer(claim, Reply::KeyPackage(package));
+        }
+        asked
+    };
+    assert_eq!([turn(&mut r), turn(&mut r), turn(&mut r)], [1, 0, 0]);
+    let later = r.e.now_ms + UNCLAIMABLE_WAIT_MS;
+    r.e.set_time(later);
+    r.e.slots.get_mut(&r.channel).unwrap().lease = Some(head.sequence);
+    assert_eq!([turn(&mut r), turn(&mut r)], [1, 0]);
+}
+
 /// The group is gone, as after a server went back, while pages come.
 #[test]
 fn rows_read_without_a_group_are_read_again_once_there_is_one() {

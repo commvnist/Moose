@@ -9013,9 +9013,14 @@ impl Engine {
                 Ok(())
             }
             // Nothing changes: the devices to add have no packages (a
-            // listed device that never connected here); they are added
-            // once they publish some.
-            None => self.in_step(slot),
+            // listed device that never connected here), or none that can be
+            // used; they are asked for again later, not with every message.
+            None => {
+                let now = self.now_ms;
+                let asked = claims.into_keys().map(|device| (device, now));
+                self.unclaimable.extend(asked);
+                self.in_step(slot)
+            }
         }
     }
 
