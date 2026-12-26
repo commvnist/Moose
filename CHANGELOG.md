@@ -49,6 +49,8 @@ doesn't exist.
   tap on Send sends.
 - **On a phone,** a conversation's buttons stay within reach while you type below
   a notice.
+- **When the browser deletes or closes what the app stored,** the app says so,
+  even if it was only reading at that moment.
 - **The conversation you press opens,** though a new message moves the list at
   that moment.
 - **A server's copy of a community** lets members in as soon as it is complete.
