@@ -27,6 +27,11 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   line-height: var(--line-xs);
 }
 
+:where(small) {
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
 /* Read by screen readers, not shown. */
 .visually-hidden {
   position: absolute;
