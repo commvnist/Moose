@@ -115,3 +115,19 @@ test("the window goes with the theme chosen in the page, also from its next star
   await expect.poll(() => again.app.evaluate(({ nativeTheme }) => nativeTheme.themeSource)).toBe("system");
   await again.app.close();
 });
+
+test("the number of unread messages goes with the page that counted them", async () => {
+  const dir = home();
+  const { app, page } = await launch(dir);
+  await app.evaluate(({ app }) => {
+    const counts: number[] = [];
+    Object.assign(globalThis, { counts });
+    app.setBadgeCount = (count) => counts.push(count!) > 0;
+  });
+  const last = () => app.evaluate(() => (globalThis as unknown as { counts: number[] }).counts.at(-1));
+  await page.evaluate(() => (window as unknown as { mooseDesktop: { setBadge(n: number): void } }).mooseDesktop.setBadge(3));
+  await expect.poll(last).toBe(3);
+  await app.evaluate(({ BrowserWindow }) => void BrowserWindow.getAllWindows()[0].loadURL("moose-app://setup/index.html"));
+  await expect.poll(last).toBe(0);
+  await app.close();
+});

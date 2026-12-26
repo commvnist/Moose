@@ -719,10 +719,14 @@ ipcMain.handle("moose:badge", (event, /** @type {unknown} */ count) => {
   const origin = event.senderFrame?.origin;
   if (!origin || !appOrigins.has(origin) || event.senderFrame !== event.sender.mainFrame) return false;
   if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return false;
+  return showUnread(count);
+});
+
+function showUnread(/** @type {number} */ count) {
   unread = count;
   tray?.setToolTip(count > 0 ? `${APP}: ${count} unread` : APP);
   return process.platform === "win32" || app.setBadgeCount(count);
-});
+}
 
 /** @type {Tray | null} */
 let tray = null;
@@ -956,6 +960,8 @@ if (!app.requestSingleInstanceLock()) {
     win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
       if (isMainFrame && !isSameDocument) restartable = busy = null;
     });
+    // The page counted them, and another starts anew: one of another server, or the setup page, which has none.
+    win.webContents.on("did-navigate", () => showUnread(0));
     const stayHidden = hidden;
     hidden = false;
     if (maximized) win.once("show", () => win?.maximize());
