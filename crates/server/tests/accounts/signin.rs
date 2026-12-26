@@ -430,6 +430,39 @@ async fn a_device_taken_off_by_any_route_does_not_come_back() {
     }
 }
 
+/// Somebody else may have held the phone that asked, for a moment.
+#[tokio::test]
+async fn the_phone_that_asked_for_a_password_is_woken_as_well() {
+    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    let a = Settled::new().await;
+    let secret = p256::SecretKey::random(&mut rand_core::OsRng);
+    let point = secret.public_key().to_encoded_point(false);
+    let subscription = json!({
+        "endpoint": format!("moose-line:{}", "0f".repeat(32)),
+        "p256dh": B64.encode(point.as_bytes()),
+        "auth": B64.encode([7; 16]),
+    });
+    let path = "/v1/push/subscription";
+    let put = a.http.put_as(path, &a.phone, subscription).await;
+    assert_eq!(put.status, 204, "{:?}", put.body);
+    assert_eq!(a.asks().await.status, 200);
+    let mut woken = 0i64;
+    for _ in 0..50 {
+        woken = sqlx::query_scalar(
+            "SELECT count(*) FROM push_waiting WHERE session = $1 AND kind = 'account'",
+        )
+        .bind(session_of(&a.phone))
+        .fetch_one(&a.server.pool)
+        .await
+        .unwrap();
+        if woken > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(woken, 1);
+}
+
 /// A copied token ends itself, and nothing else of its device.
 #[tokio::test]
 async fn a_token_alone_signs_only_itself_out() {

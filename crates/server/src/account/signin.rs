@@ -821,9 +821,9 @@ pub(crate) async fn document_brought(
     Ok(true)
 }
 
-/// Notes that this server runs. Where it didn't for a while, a password that
-/// waits waits so much longer: nobody could object meanwhile.
-/// It is noted each `every`.
+/// Notes that this server runs. Where it didn't for a while, what waits for
+/// somebody to object waits so much longer, as nobody could meanwhile: a
+/// password, and what friends were asked for. It is noted each `every`.
 async fn alive(pool: &PgPool, every: Duration) -> Result<(), ServerError> {
     let mut tx = pool.begin().await?;
     // Locked, so that of two at once only one counts the time.
@@ -837,6 +837,7 @@ async fn alive(pool: &PgPool, every: Duration) -> Result<(), ServerError> {
     .bind((every * MISSED).as_secs_f64())
     .execute(&mut *tx)
     .await?;
+    crate::helpers::wait_longer(&mut tx, every * MISSED).await?;
     sqlx::query(
         "INSERT INTO server_alive (id, at) VALUES (1, now())
          ON CONFLICT (id) DO UPDATE SET at = GREATEST(server_alive.at, now())",
@@ -844,6 +845,21 @@ async fn alive(pool: &PgPool, every: Duration) -> Result<(), ServerError> {
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// As `alive`, where that wasn't noted for a while: before something is done
+/// because its time came.
+pub(crate) async fn alive_now(pool: &PgPool) -> Result<(), ServerError> {
+    let missed: Option<bool> = sqlx::query_scalar(
+        "SELECT now() - at > make_interval(secs => $1) FROM server_alive WHERE id = 1",
+    )
+    .bind((ALIVE_EVERY * MISSED).as_secs_f64())
+    .fetch_optional(pool)
+    .await?;
+    if missed == Some(true) {
+        alive(pool, ALIVE_EVERY).await?;
+    }
     Ok(())
 }
 

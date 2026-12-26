@@ -162,6 +162,7 @@ pub fn texts() -> Seeds {
         ("name", text("Ada Lovelace \u{e9}\u{4e2d}")),
         ("account name", text("ada.l-1")),
         ("recovery key", text(&people()[0].recovery.to_display())),
+        ("friends' code", text("0abc-DEFG hijk-Lmno")),
         ("safety code", text(&verification_code(&a, &b))),
         (
             "mentions",

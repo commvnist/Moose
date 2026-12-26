@@ -1,5 +1,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use moose_core::helpers::{BOX_BYTES, SEALED_BYTES as SEALED, SET_ID_BYTES};
 use moose_core::status::SEALED_BYTES;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
@@ -78,6 +79,22 @@ pub fn requests() -> Seeds {
     let signed = r#"{"id":"AAAA","rawId":"AAAA","response":{"authenticatorData":"AAAA","clientDataJSON":"AAAA","signature":"AAAA"},"type":"public-key"}"#;
     let proof = r#"{"document":"AAAA","signature":"AAAA","time":5}"#;
     let one = |tag: u8, bytes: Vec<u8>| input(&[], &[(tag, bytes)]);
+    let zeros = |n: usize| B64.encode(vec![0; n]);
+    let slot = |n: usize| {
+        let (token, sealed) = (B64.encode(people()[n].id()), zeros(SEALED));
+        format!(
+            r#"{{"token":"{token}","answer_hash":"{key}","answer":"{sealed}","share":"{sealed}"}}"#
+        )
+    };
+    // Three friends have three pairs.
+    let chosen = format!(
+        r#"{{"set":"{}","slots":[{},{},{}],"boxes":"{}","order":"AAAA"}}"#,
+        zeros(SET_ID_BYTES),
+        slot(1),
+        slot(2),
+        slot(3),
+        zeros(3 * BOX_BYTES)
+    );
     vec![
         ("ticket", one(TICKET, redeem.encode_to_vec())),
         ("sign-in", one(SIGN_IN, auth.encode_to_vec())),
@@ -170,6 +187,19 @@ pub fn requests() -> Seeds {
                 VAULT,
                 br#"[{"item":"wrap/password","ciphertext":"AAAA"},{"item":"a","ciphertext":""}]"#
                     .to_vec(),
+            ),
+        ),
+        (
+            "friends",
+            bodies(
+                30,
+                &[
+                    chosen,
+                    r#"{"set":"AAAA","slot":1,"order":"AAAA"}"#.into(),
+                    r#"{"name":"ada","token":"AAAA","key":"AAAA","proof":"AAAA","asked":5}"#.into(),
+                    r#"{"name":"ada","token":"AAAA"}"#.into(),
+                    r#"{"name":"ada","request":"AAAA","answer":"AAAA","sealed":"AAAA"}"#.into(),
+                ],
             ),
         ),
         ("inbox", one(ITEM, item.encode_to_vec())),
