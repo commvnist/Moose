@@ -59,6 +59,7 @@ public class MainActivity extends BridgeActivity {
         client = new AppWebViewClient(bridge, this, servers, new PushPhone(this, questions), new FingerPhone(this));
         bridge.setWebViewClient(client);
         call = new InCall(this, bridge.getWebView(), questions, () -> room.left(), () -> room.restart());
+        getOnBackPressedDispatcher().addCallback(this, client.back());
         home = new HomeNetwork(this, bridge.getWebView(), questions);
         move = new MoveWindow(this, bridge.getWebView(), client, servers, home);
         client.setMove(move);
