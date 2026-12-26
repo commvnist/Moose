@@ -138,7 +138,7 @@ final class RoomWatch {
                     end(activity, MainActivity.unfinished(Routes.linkToOpen(page.getUrl())), room);
                     return;
                 }
-                if (CallService.runs()) CallService.sayEnded(activity);
+                if (CallService.runs()) CallService.sayEnded(activity, R.string.call_ended_why);
                 endProcess(room);
             }, SAVED_MS);
         } else if (!room.within(Room.WARN)) {
@@ -197,6 +197,8 @@ final class RoomWatch {
     boolean pageEnded() {
         SharedPreferences kept = activity.getSharedPreferences("moose", Context.MODE_PRIVATE);
         long now = System.currentTimeMillis();
+        // Either way the process ends, and the call with it.
+        if (!ending && !shown && CallService.runs()) CallService.sayEnded(activity, R.string.call_ended_page);
         if (!ending && Room.againSoon(kept.getLong(PAGE_ENDED, 0), now)) return false;
         // At once: the process ends right after.
         kept.edit().putLong(PAGE_ENDED, now).commit();
@@ -285,7 +287,7 @@ final class RoomWatch {
             if (!calls && app.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) return;
             if (!Room.now(context).within(calls ? Room.STOP : intent.getLongExtra(MARGIN, Room.LEAVE))) return;
             Process.killProcess(app.pid);
-            if (calls) CallService.sayEnded(context);
+            if (calls) CallService.sayEnded(context, R.string.call_ended_why);
         }
     }
 }

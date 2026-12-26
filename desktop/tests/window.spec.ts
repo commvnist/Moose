@@ -1,4 +1,4 @@
-// The app's window itself: where it opens, and what the person does and sees
+// The app's window itself: what the person does and sees
 // around the page.
 
 import { spawnSync } from "node:child_process";
@@ -35,20 +35,6 @@ async function launch(dir: string, args: string[] = []): Promise<{ app: Electron
 }
 
 const seen = (app: ElectronApplication) => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible());
-
-test("the window opens where it was, and as large", async () => {
-  const dir = home();
-  const first = await launch(dir);
-  await expect.poll(() => seen(first.app)).toBe(true);
-  const box = { x: 60, y: 40, width: 700, height: 600 };
-  await first.app.evaluate(({ BrowserWindow }, to) => BrowserWindow.getAllWindows()[0].setBounds(to), box);
-  await first.page.waitForTimeout(1000);
-  await first.app.close();
-
-  const again = await launch(dir);
-  expect(await again.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getBounds())).toEqual(box);
-  await again.app.close();
-});
 
 test("a page that asks for the front, as when a notification is clicked, comes back from the tray", async () => {
   const { app, page } = await launch(home({ closeToTray: true }));
@@ -97,6 +83,25 @@ test("a page whose process ended is loaded anew, and asked about when it goes on
   await app.close();
 });
 
+test("a page that ended twice in the tray is there again once the window is opened", async () => {
+  const { app } = await launch(home({ closeToTray: true }));
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+  const page = () =>
+    app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      return contents.isCrashed() ? 0 : contents.getOSProcessId();
+    });
+  const first = await page();
+  await app.evaluate((_electron, id) => void process.kill(id, "SIGKILL"), first);
+  await expect.poll(async () => ![0, first].includes(await page())).toBe(true);
+  await app.evaluate((_electron, id) => void process.kill(id, "SIGKILL"), await page());
+  await expect.poll(page).toBe(0);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].show());
+  await expect.poll(page).not.toBe(0);
+  await app.close();
+});
+
 test("the window goes with the theme chosen in the page, also from its next start on", async () => {
   const dir = home();
   const first = await launch(dir);
@@ -133,16 +138,23 @@ test("the number of unread messages goes with the page that counted them", async
   await app.close();
 });
 
-test("opened by the person while it starts at login, it shows its window", async () => {
-  const dir = home();
-  const args = ["-r", "./tests/slow-start.cjs"];
-  const env = { ...process.env, XDG_CONFIG_HOME: dir } as Record<string, string>;
-  const cwd = path.resolve(import.meta.dirname, "..");
-  const starting = electron.launch({ args: [...args, ".", "--hidden"], cwd, env });
-  await new Promise((later) => setTimeout(later, 1500));
-  spawnSync(path.join(cwd, "node_modules/electron/dist/electron"), ["--no-sandbox", "."], { cwd, env, timeout: 10_000 });
-  const app = await starting;
-  await app.firstWindow();
-  await expect.poll(() => seen(app)).toBe(true);
-  await app.close();
-});
+for (const [when, more, arg] of [
+  ["at login", [], "--hidden"],
+  ["again in the tray after an update", ["-r", "./tests/updated-start.cjs"], "--updated"],
+] as const) {
+  test(`opened by the person while it starts ${when}, it shows its window`, async () => {
+    const dir = home();
+    mkdirSync(path.join(dir, "Moose", "updates"));
+    writeFileSync(path.join(dir, "Moose", "updates", "updates.json"), JSON.stringify({ auto: true, hidden: true }));
+    const args = ["-r", "./tests/slow-start.cjs", ...more];
+    const env = { ...process.env, XDG_CONFIG_HOME: dir } as Record<string, string>;
+    const cwd = path.resolve(import.meta.dirname, "..");
+    const starting = electron.launch({ args: [...args, ".", arg], cwd, env });
+    await new Promise((later) => setTimeout(later, 1500));
+    spawnSync(path.join(cwd, "node_modules/electron/dist/electron"), ["--no-sandbox", "."], { cwd, env, timeout: 10_000 });
+    const app = await starting;
+    await app.firstWindow();
+    await expect.poll(() => seen(app)).toBe(true);
+    await app.close();
+  });
+}

@@ -144,6 +144,34 @@ test("without room to download one, it names the folder: each time it was asked 
   assert.deepEqual(shown.map(({ message }) => message), ["Not enough room to update Moose", "Not enough room to update Moose"]);
 });
 
+test("room made since is seen when the person asks for the version", async () => {
+  const { updates, installs, kept, state } = ready({ ready: null });
+  const { look } = installs;
+  installs.look = async () => {
+    throw new NoRoom("/full");
+  };
+  state.window = null;
+  await updates.check();
+  state.window = {};
+  installs.look = async (now) => {
+    kept.ready = { version: /** @type {string} */ (now) };
+    return look(now);
+  };
+  /** @type {any} */ (updates.items()[0]).click();
+  await settled();
+  assert.deepEqual([shown, state.quit], [[], true]);
+});
+
+test("a look while another is under way doesn't put off the next", async () => {
+  const { updates, installs, looked } = ready({ ready: null });
+  const io = Object.assign(installs, { busy: true });
+  await updates.check();
+  io.busy = false;
+  await updates.check();
+  await updates.check();
+  assert.deepEqual(looked, [null, null], "the second counts, and the third is for tomorrow");
+});
+
 test("told only: each version once by the app's own notice, and nothing in a call", async () => {
   const { updates, state } = ready({ auto: false });
   state.busy = true;

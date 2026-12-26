@@ -154,6 +154,32 @@ test("asked for while the app looks by itself, it comes after that", async () =>
   assert.equal(installs.kept.ready?.version, "1.1.0");
 });
 
+test("the one that is ready is installed at the person's word, though a newer one is on its way", async () => {
+  const page = { "1.1.0": offered("1.1.0") };
+  const before = app(page);
+  await before.installs.open();
+  await before.installs.look("1.1.0");
+  const { installs, dir } = app({ "1.2.0": offered("1.2.0"), ...page }, before.dir);
+  await installs.open();
+  const { get } = installs.io;
+  let begun = () => {};
+  const coming = new Promise((resolve) => (begun = () => resolve(null)));
+  // The newer one's first bytes come, and then nothing for hours.
+  installs.io.get = async (version, file, take, ended) => {
+    if (version !== "1.2.0" || file !== "app.exe") return get(version, file, take, ended);
+    take(Buffer.from("inst"));
+    begun();
+    return new Promise((_, reject) => ended.addEventListener("abort", () => reject(new Error("ended"))));
+  };
+  const slow = installs.look("1.2.0").catch(() => "ended");
+  await coming;
+  assert.equal(await installs.take(true), null, "by itself it waits");
+  const taken = await installs.take(false, 1000, () => true, true);
+  assert.equal(readFileSync(/** @type {string} */ (taken), "utf8"), "installer of 1.1.0");
+  assert.equal(await slow, "ended");
+  assert.deepEqual(files(dir), ["1.1.0-app.exe"]);
+});
+
 test("without room for it, it isn't fetched, and that is said", async () => {
   const { installs, dir } = app({ "1.1.0": offered("1.1.0") });
   installs.io.room = async (folder) => folder;
