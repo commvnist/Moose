@@ -217,7 +217,10 @@ pub async fn take(
     let accepted = conversation
         .take_failover(entry, author, app.config.failover_after, &notify)
         .await?;
-    app.spaces.land(conversation.space()).await?;
+    // Taken, whatever comes next: the member who asked is told so.
+    if let Err(e) = app.spaces.land(conversation.space()).await {
+        tracing::warn!(error = %e, space = conversation.space(), "a conversation that failed over here couldn't be read again just after; read at the next change");
+    }
     tracing::info!(
         space = conversation.space(),
         told = notify.len(),

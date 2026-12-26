@@ -58,11 +58,21 @@ pub fn media_dir() -> std::path::PathBuf {
     dir
 }
 
+/// How long tests wait for a connection to the database.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// A new database with the schema: a copy of one that was migrated once, which
 /// takes a hundredth of the time all migrations do.
 pub async fn fresh_database() -> PgPool {
     let url = new_database(Some(&migrated_template().await)).await;
-    moose_server::db::connect(&url).await.unwrap()
+    // As many connections as a server has, but waited for longer than its 5
+    // seconds: a busy machine isn't what a test is about.
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(20)
+        .acquire_timeout(PATIENCE)
+        .connect(&url)
+        .await
+        .unwrap()
 }
 
 /// The URL of a new database without a schema.
@@ -75,6 +85,7 @@ async fn test_databases() -> (String, PgPool) {
         .expect("set MOOSE_TEST_DATABASE_URL to a PostgreSQL URL that may create databases (scripts/test-db.sh)");
     let admin = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
+        .acquire_timeout(PATIENCE)
         .connect(&url)
         .await
         .expect("connect to the test database server");
@@ -187,9 +198,8 @@ impl TestServer {
     async fn swept(&self) {
         let mut swept = self.app.swept.subscribe();
         let over = swept.wait_for(|swept| *swept);
-        let within = std::time::Duration::from_secs(30);
-        let over = tokio::time::timeout(within, over).await;
-        over.expect("the upkeep at start ends within 30 seconds")
+        let over = tokio::time::timeout(PATIENCE, over).await;
+        over.expect("the upkeep at start ends within 2 minutes")
             .unwrap();
     }
 

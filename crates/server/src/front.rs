@@ -276,12 +276,28 @@ async fn pass_on(from: &mut TcpStream, to: &mut TcpStream, held: &Held) -> io::R
     let (mut from_read, mut from_write) = from.split();
     let (mut to_read, mut to_write) = to.split();
     let there = async {
-        copy(&mut from_read, &mut to_write, held, &held.there).await?;
-        to_write.shutdown().await
+        match copy(&mut from_read, &mut to_write, held, &held.there).await {
+            Ok(()) => {
+                // One that is gone may have answered before.
+                let _ = to_write.shutdown().await;
+                Ok(())
+            }
+            Err(Broke::Reading(e)) => Err(e),
+            // The server takes no more. What it said before is still passed
+            // on, and what is said to it is read all the same: closing a
+            // connection with something unread in it drops what is on its
+            // way back.
+            Err(Broke::Writing(_)) => {
+                held.there.store(NOT, Ordering::Relaxed);
+                ignore(&mut from_read).await
+            }
+        }
     };
     let back = async {
-        copy(&mut to_read, &mut from_write, held, &held.back).await?;
-        from_write.shutdown().await
+        match copy(&mut to_read, &mut from_write, held, &held.back).await {
+            Err(Broke::Writing(e)) => Err(e),
+            Ok(()) | Err(Broke::Reading(_)) => from_write.shutdown().await,
+        }
     };
     tokio::pin!(there, back);
     tokio::select! {
@@ -296,6 +312,26 @@ async fn pass_on(from: &mut TcpStream, to: &mut TcpStream, held: &Held) -> io::R
     }
 }
 
+/// Which side of a [`copy`] failed.
+enum Broke {
+    Reading(io::Error),
+    Writing(io::Error),
+}
+
+/// Reads what `from` says until it ends, for nobody.
+async fn ignore(from: &mut ReadHalf<'_>) -> io::Result<()> {
+    loop {
+        from.readable().await?;
+        let mut part = [0; 1024];
+        match from.try_read(&mut part) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Passes on what `from` says until it ends. What it is read into is there
 /// only while there is something to read: most connections are silent. `waits`
 /// says since when `to` has taken in nothing.
@@ -304,9 +340,9 @@ async fn copy(
     to: &mut WriteHalf<'_>,
     held: &Held,
     waits: &AtomicU64,
-) -> io::Result<()> {
+) -> Result<(), Broke> {
     loop {
-        from.readable().await?;
+        from.readable().await.map_err(Broke::Reading)?;
         let mut part = vec![0; PART];
         loop {
             match from.try_read(&mut part) {
@@ -315,13 +351,13 @@ async fn copy(
                     let mut rest = &part[..n];
                     while !rest.is_empty() {
                         waits.store(held.now(), Ordering::Relaxed);
-                        rest = &rest[to.write(rest).await?..];
+                        rest = &rest[to.write(rest).await.map_err(Broke::Writing)?..];
                     }
                     waits.store(NOT, Ordering::Relaxed);
                     held.moved.store(held.now(), Ordering::Relaxed);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
+                Err(e) => return Err(Broke::Reading(e)),
             }
         }
     }
@@ -754,6 +790,20 @@ mod tests {
         let _ = stream.write_all(b"more").await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(stream.write_all(b"more").await.is_err(), "still open");
+    }
+
+    /// As an app that goes on talking on a connection its server closed.
+    #[tokio::test]
+    async fn an_answer_comes_whole_though_more_was_said_after_its_server_closed() {
+        let size = 1_000_000;
+        let mut stream = asks(sends(size, false).await).await;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = stream.write_all(b"more").await;
+        }
+        let mut answer = Vec::new();
+        let ended = stream.read_to_end(&mut answer).await;
+        assert_eq!(answer.len(), size, "{ended:?}");
     }
 
     #[tokio::test]
