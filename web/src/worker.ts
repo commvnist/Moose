@@ -2523,12 +2523,14 @@ function push() {
 /// How long a received message or a choice may wait to be shown for its
 /// write; past it, it is shown, and the next save takes it.
 const SHOWN_WRITTEN_MS = 2_000;
+const lateWrites = new WeakSet<Promise<void>>();
 
 /// Resolves once what was received so far (`Store.onDisk`) or chosen here is
 /// on the disk, so that what is shown is there at the next start, whenever
-/// the app ends; null when it is.
+/// the app ends; null when it is. A write that was late once is waited for no
+/// more: with one that hangs, everything asked would take that long.
 function onDisk(): Promise<void> | null {
-  const waits = () => store?.onDisk() ?? choosing;
+  const waits = () => [store?.onDisk(), choosing].find((writing) => writing && !lateWrites.has(writing));
   if (!waits()) return null;
   return (async () => {
     const until = performance.now() + SHOWN_WRITTEN_MS;
@@ -2538,6 +2540,7 @@ function onDisk(): Promise<void> | null {
       // A choice that couldn't be kept shows beside why (`notStored`).
       const written = () => "written";
       if ((await Promise.race([writing.then(written, written), late.then(() => "late")])) === "late") {
+        lateWrites.add(writing);
         console.error(`moose: received messages or a choice are shown before they are on the disk, which took over ${SHOWN_WRITTEN_MS} ms`);
         break;
       }

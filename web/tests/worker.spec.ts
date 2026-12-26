@@ -760,6 +760,24 @@ test("what a person chose shows, and is answered, only once it is kept", async (
   }
 });
 
+test("a write that hangs holds up what is asked only once", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const took = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    g.inside.saved().keyNotices = [{ old: "an old key", next: "A".repeat(43), name: "Bea", at: Date.now(), seen: false }];
+    g.inside.store().save = () => new Promise(() => {});
+    const asks = async (request: object) => {
+      const from = performance.now();
+      await g.onmessage({ data: { id: 9_999, request } });
+      return performance.now() - from;
+    };
+    return [await asks({ op: "keyChangeSeen", identity: "00".repeat(32) }), await asks({ op: "canTellHome" }), await asks({ op: "canTellHome" })];
+  });
+  expect(took[0]).toBeGreaterThan(1_900);
+  expect(took[1]! + took[2]!).toBeLessThan(1_500);
+});
+
 /// Files chosen in `ROOM`, and what the engine is told of those sent.
 async function choosing(one: Tab) {
   await one.worker.evaluate((room) => {
