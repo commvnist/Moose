@@ -2,7 +2,8 @@
 
 import { apply } from "./changes";
 import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
-import { NOT_LOADED, NOT_WHOLE, type Given } from "./given";
+import { NO_PART, NOT_LOADED, NOT_WHOLE, type Given } from "./given";
+import { replaced } from "./offline";
 import { readCommon } from "./password";
 import { askKeyStore, inPhoneApp } from "./system";
 import { quietly, say } from "./ui/Notice";
@@ -22,10 +23,35 @@ export class WorkerError extends Error {
   }
 }
 
-/// The waits before the worker's script is loaded again where it didn't load,
+/// The waits before a part of the app is loaded again where it didn't load,
 /// as while the connection drops or the computer is busy.
 const LOAD_AGAIN_MS = [500, 2_500];
-const CANT_START = inPhoneApp ? NOT_WHOLE : NOT_LOADED;
+/// The first and the longest wait before the app starts again by itself
+/// where that wasn't enough. It starts at once when the connection is back.
+const START_AGAIN_MS = 5_000;
+const START_AGAIN_MOST_MS = 60_000;
+const CANT = { ok: false, message: inPhoneApp ? NOT_WHOLE : NOT_LOADED, code: NO_PART } as const;
+
+/// Opens the page again, but not a second time in this tab before the app
+/// has opened: where the old page comes back each time, that wouldn't help.
+function reloadOnce(): boolean {
+  try {
+    if (sessionStorage.getItem(RELOADED)) return false;
+    sessionStorage.setItem(RELOADED, "1");
+  } catch {
+    return false;
+  }
+  location.reload();
+  return true;
+}
+const RELOADED = "moose.reloaded";
+const opened = () => {
+  try {
+    sessionStorage.removeItem(RELOADED);
+  } catch {
+    // Nothing was kept there either.
+  }
+};
 
 export class Client {
   private worker!: Worker;
@@ -115,25 +141,61 @@ export class Client {
     for (const [id, asked] of [...this.waiting]) {
       if (!which(asked)) continue;
       this.waiting.delete(id);
-      asked.answer({ ok: false, message: CANT_START });
+      asked.answer(CANT);
     }
   }
 
   /// Hands `worker` its files. It holds every request until then.
   private async give(worker: Worker) {
     let given: Given = { missing: true };
-    try {
-      const read = async () => {
-        const response = await fetch(engineUrl, { cache: "no-store" });
-        if (!response.ok) throw new Error(`${engineUrl}: ${response.status}`);
-        return response.arrayBuffer();
-      };
-      const [engine, common] = await Promise.all([read(), readCommon()]);
-      given = { engine, common };
-    } catch (error) {
-      console.error("moose: the app's own files:", error);
+    const read = async () => {
+      const response = await fetch(engineUrl, { cache: "no-store" });
+      if (!response.ok) throw new Error(`${engineUrl}: ${response.status}`);
+      return response.arrayBuffer();
+    };
+    for (const wait of [...LOAD_AGAIN_MS, null]) {
+      try {
+        const [engine, common] = await Promise.all([read(), readCommon()]);
+        given = { engine, common };
+        break;
+      } catch (error) {
+        console.warn("moose: the app's own files:", error);
+        if (wait !== null) await new Promise((done) => setTimeout(done, wait));
+      }
     }
     worker.postMessage(given, "engine" in given ? [given.engine] : []);
+  }
+
+  /// Starts the app with `request`, for as long as a part of it isn't there:
+  /// `onMissing` is told each time, and a worker started anew tries again. A
+  /// part gone with its release comes with the page of the next one.
+  async open<T>(request: Request, onMissing: (error: Error) => void): Promise<T> {
+    for (let wait = START_AGAIN_MS; ; wait = Math.min(2 * wait, START_AGAIN_MOST_MS)) {
+      try {
+        const reply = await this.request<T>(request);
+        opened();
+        return reply;
+      } catch (error) {
+        if (!(error instanceof WorkerError) || error.code !== NO_PART) throw error;
+        if ((await replaced()) && reloadOnce()) return new Promise(() => {});
+        onMissing(error);
+      }
+      await new Promise<void>((done) => {
+        const go = () => {
+          clearTimeout(timer);
+          removeEventListener("online", go);
+          done();
+        };
+        const timer = setTimeout(go, wait);
+        addEventListener("online", go);
+      });
+      this.worker.terminate();
+      this.giveUp(() => true);
+      this.failed = 0;
+      this.heard = false;
+      this.last = null;
+      this.start();
+    }
   }
 
   /// Sends `request`, handing the worker `transfer` (a message port).
@@ -148,7 +210,7 @@ export class Client {
           reject(new WorkerError(reply.message, reply.code, reply.identity));
         }
       };
-      if (!this.heard && this.failed > LOAD_AGAIN_MS.length) return answer({ ok: false, message: CANT_START });
+      if (!this.heard && this.failed > LOAD_AGAIN_MS.length) return answer(CANT);
       this.waiting.set(envelope.id, { answer, again: transfer.length > 0 ? null : envelope });
       this.worker.postMessage(envelope, transfer);
     });

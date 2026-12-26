@@ -469,6 +469,7 @@ export class Client {
     if (why) return Promise.reject(new WorkerError(why));
     return serve(request) as Promise<T>;
   }
+  open = <T,>(request: Request) => this.request<T>(request);
   onScreen(listener: (s: Screen) => void) {
     listeners.add(listener);
     return () => void listeners.delete(listener);

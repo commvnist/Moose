@@ -3581,6 +3581,50 @@ test("a part of the app that never loads is told in plain words, with what to do
   server.moduleGraph.invalidateAll();
 });
 
+test("the app opens by itself once a part of it that didn't load can be had", async ({ context }) => {
+  await device(context);
+  for (const parts of [{ script: 99, engine: 0 }, { script: 0, engine: 99 }]) {
+    server.moduleGraph.invalidateAll();
+    cut = { ...parts };
+    const page = await context.newPage();
+    await page.goto(origin);
+    await page.evaluate(async (client) => {
+      const { Client } = await import(client);
+      const g = globalThis as any;
+      g.told = [];
+      const made = new Client();
+      made.open({ op: "init" }, (e: Error) => g.told.push(e.message)).then((r: { account?: boolean }) => g.told.push(r.account));
+    }, "/src/client.ts");
+    const told = () => page.evaluate(() => (globalThis as any).told);
+    const missing = "Part of the app didn't load. Check your connection, then reload the page.";
+    await expect.poll(told, { message: JSON.stringify(parts), timeout: 30_000 }).toEqual([missing]);
+    // Still gone at the next try, and then back.
+    await expect.poll(told, { timeout: 30_000 }).toEqual([missing, missing]);
+    server.moduleGraph.invalidateAll();
+    cut = { script: 0, engine: 0 };
+    await page.evaluate(() => void dispatchEvent(new Event("online")));
+    await expect.poll(told, { timeout: 5_000 }).toEqual([missing, missing, true]);
+    await page.close();
+  }
+});
+
+test("an engine that didn't load is loaded again for the next one who needs it", async ({ context }) => {
+  server.moduleGraph.invalidateAll();
+  cut = { script: 0, engine: 3 };
+  const app = await loaded(context);
+  const asks = () =>
+    app.worker.evaluate(() =>
+      (globalThis as any).inside.serve({ op: "remember", step: "s", place: { home: null } }).then(
+        () => "done",
+        (e: Error) => e.message,
+      ),
+    );
+  expect(await asks()).toBe("Part of the app didn't load. Check your connection, then reload the page.");
+  expect(await asks()).toBe("done");
+  cut = { script: 0, engine: 0 };
+  server.moduleGraph.invalidateAll();
+});
+
 test("one job that fails as the app starts isn't taken for the app not starting", async ({ context }) => {
   await device(context);
   const holder = await context.newPage();

@@ -302,8 +302,9 @@ export function App() {
       setScreen(null);
     });
     client
-      .request<InitReply>({ op: "init", step: stepAtStart() })
+      .open<InitReply>({ op: "init", step: stepAtStart() }, setFailure)
       .then((r) => {
+        setFailure(null);
         if ("locked" in r) {
           setLocked(r.locked);
           return;
