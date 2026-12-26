@@ -42,8 +42,10 @@ later, run `sudo moose update`. Before you update:
   or 5 friends whose safety number you checked, or 3 if the server is yours
   alone. If most of them agree, on a call or in person, you get your account
   back after 7 days. All your devices are told, and any of them can stop it in
-  that time. Most of these friends together with whoever runs your server could
-  also take your account, so choose nobody who runs it.
+  that time. Most of these friends could also take your account: after 7 days
+  if you don't stop it, or at once together with whoever runs your server. So
+  choose nobody who runs it. If you need your account back, ask from the app
+  for a computer or Android: a website can show you a false code.
 - **"Suggest a password"** fills in a few random words.
 - **Passkeys** can be added and removed in Settings. In the Android app you sign
   in with one from Android 14 on, unless your server is private. There, on older
