@@ -141,7 +141,8 @@ function runOne({ name, test, program }, done) {
     const ms = Date.now() - at;
     if (code === 0 && said.includes("test result: ok. 1 passed")) {
       passed++;
-      times[name] = ms;
+      // A busy machine makes a test look slow: a longer time counts only bit by bit.
+      times[name] = Math.min(ms, (times[name] ?? ms) * 1.2);
     } else {
       const log = join(out, `${name.replace(/[^\w.-]+/g, "_")}.log`);
       writeFileSync(log, said);
