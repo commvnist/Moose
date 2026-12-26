@@ -11097,6 +11097,14 @@ const helpers = new Helpers({
     return !!chatWith(identity) && !waits();
   },
   notices: (kind) => accountNotices.filter((n) => n.kind === kind && !answeredNotices.has(n.id)).map((n) => n.id),
+  async homeTime() {
+    const response = await fetch("/.well-known/moose/server", { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) }).catch(() => null);
+    if (!response) throw new Problem("Can't reach your server. Check your connection and try again.");
+    await refusal(response);
+    const said = Date.parse(response.headers.get("date") ?? "");
+    // It may be a second behind.
+    return Math.floor((said || Date.now()) / 1000) + 1;
+  },
   loadRequest: async () => store?.loadAsking(),
   async saveRequest(request) {
     if (!store) throw new Problem("This browser can't save anything for this site. Allow site data and try again.");
@@ -13768,7 +13776,7 @@ async function sentAs(token: string, method: string, path: string, body: unknown
   try {
     // Bytes go as they are; anything else as JSON.
     const raw = body instanceof Uint8Array;
-    return await fetch(path, {
+    const response = await fetch(path, {
       method,
       headers: {
         authorization: `Bearer ${token}`,
@@ -13779,6 +13787,9 @@ async function sentAs(token: string, method: string, path: string, body: unknown
       // Pictures take as long as the connection needs.
       ...(raw ? {} : limitOf(path)),
     });
+    // A server from before this question was one answers it with the app's page.
+    const page = response.ok && (response.headers.get("content-type") ?? "").startsWith("text/html");
+    return page ? new Response(null, { status: 404 }) : response;
   } catch (error) {
     throw new Problem(error instanceof ShutOut ? error.message : NOT_REACHED);
   }

@@ -189,7 +189,8 @@ test("on a phone a warning about the account counts as seen once it is in sight,
   const text = "Some drafts couldn't be opened.";
   const line = page.locator(".banner", { hasText: text });
 
-  await set({ atHome: true, home: { ...home, heardKeys: true }, warning: text });
+  const status = { choice: "online", until: null, away: false, line: null, ownText: false, old: [], withheld: [], homeOld: false };
+  await set({ atHome: true, home: { ...home, heardKeys: true }, warning: text, status });
   await expect(page.getByRole("region", { name: "Did you change your keys?" })).toBeInViewport();
   await expect(line).toHaveCount(0);
   await unseen();

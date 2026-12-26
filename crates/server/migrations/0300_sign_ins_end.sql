@@ -28,10 +28,17 @@ UPDATE home_accounts a SET device_removed_at = now()
 WHERE EXISTS (SELECT 1 FROM removed_devices r WHERE r.identity_key = a.identity_key)
    OR EXISTS (SELECT 1 FROM signed_out_devices s WHERE s.identity_key = a.identity_key);
 
+-- When, also for what a version up to 0.15.2, gone back to, takes off.
+ALTER TABLE removed_devices ADD COLUMN at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE signed_out_devices ADD COLUMN at TIMESTAMPTZ NOT NULL DEFAULT now();
+
 -- A new password that a signed-in device asked for, without the old one. It
 -- counts from `due_at`, unless anyone with a way in objects before.
 CREATE TABLE password_requests (
     name TEXT PRIMARY KEY REFERENCES home_accounts ON DELETE CASCADE ON UPDATE CASCADE,
+    -- SHA-256 of the keys and the password the account had, which a version
+    -- up to 0.15.2, gone back to, changes without ending this (came_back.rs).
+    instead_of BYTEA NOT NULL,
     device_key BYTEA NOT NULL,
     record BYTEA NOT NULL,
     wrapped BYTEA NOT NULL,
