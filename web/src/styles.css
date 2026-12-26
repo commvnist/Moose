@@ -184,8 +184,8 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 
 .server .dot {
   position: absolute;
-  right: -2px;
-  top: -2px;
+  right: 0;
+  top: 0;
   width: 0.75rem;
   height: 0.75rem;
   border-radius: 50%;
@@ -1349,6 +1349,11 @@ button.primary.danger {
   gap: var(--space-4);
 }
 
+/* Rows with buttons that may stand under the words: a row's own are nearer. */
+.plain:has(> .spread) {
+  gap: var(--space-16);
+}
+
 fieldset {
   min-width: 0;
   border: none;
@@ -2031,6 +2036,7 @@ blockquote.reported button.link {
   padding: 0;
   min-height: 0;
   color: inherit;
+  text-align: start;
 }
 
 /* One line each: who, and what it said. */
