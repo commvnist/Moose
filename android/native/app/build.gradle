@@ -36,8 +36,8 @@ android {
         buildConfigField 'String', 'RELEASE_SIGNERS', groovy.json.JsonOutput.toJson(rootProject.file('../../deploy/release-signers').text)
         applicationId "io.github.commvnist.moose"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 23
-        versionName "0.15.2"
+        versionCode 24
+        versionName "0.16.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

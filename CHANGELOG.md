@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-26
+
 Moose now asks for less and protects more. To update a server from 0.9.0 or
 later, run `sudo moose update`. Before you update:
 
@@ -3008,6 +3010,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.16.0]: https://github.com/commvnist/Moose/releases/tag/v0.16.0
 [0.15.2]: https://github.com/commvnist/Moose/releases/tag/v0.15.2
 [0.15.1]: https://github.com/commvnist/Moose/releases/tag/v0.15.1
 [0.15.0]: https://github.com/commvnist/Moose/releases/tag/v0.15.0
