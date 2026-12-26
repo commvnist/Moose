@@ -2186,12 +2186,13 @@ button.link.start {
 
 .add-friend {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-8);
   align-items: flex-end;
 }
 
 .add-friend label {
-  flex: 1;
+  flex: 1 1 10rem;
   min-width: 0;
 }
 
@@ -2227,6 +2228,20 @@ button.link.start {
   min-width: 6rem;
 }
 
+/* A friend's buttons go under the name together where the row is narrower
+   than 32rem: the name then asks for more than the row has, up to its line. */
+.people li:has(> .icon-button) {
+  flex-wrap: wrap;
+}
+
+.people li:has(> .icon-button) > .who {
+  flex-basis: clamp(0px, (32rem - 100%) * 999, 100% - var(--space-32) - var(--space-8));
+}
+
+.people li:has(> .icon-button) > .who + button {
+  margin-left: auto;
+}
+
 /* A request's answers go under it where they would cut its address short. */
 .people .asks {
   flex-wrap: wrap;
@@ -2237,6 +2252,7 @@ button.link.start {
 }
 
 .people .asks .row {
+  justify-content: flex-end;
   margin-left: auto;
 }
 
