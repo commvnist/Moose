@@ -30,8 +30,8 @@ contextBridge.exposeInMainWorld("mooseDesktop", {
   openKey: (blob) => ipcRenderer.invoke("moose:open-key", blob),
   /** The room on the disk that holds this data (space.js). */
   freeSpace: () => ipcRenderer.invoke("moose:free-space"),
-  /** Whether the app may end and open again by itself, for an update (install.js), and whether it is in a call or sends something. @param {boolean} can @param {boolean} busy */
-  restartable: (can, busy) => void ipcRenderer.invoke("moose:restartable", can === true, busy === true),
+  /** Whether the app may end and open again by itself, for an update (install.js), whether it is in a call or sends something, and whether in a call: a page that doesn't say may be. @param {boolean} can @param {boolean} busy @param {boolean} [call] */
+  restartable: (can, busy, call = busy) => void ipcRenderer.invoke("moose:restartable", can === true, busy === true, call === true),
   servers: {
     signedIn: () => void ipcRenderer.invoke("moose:signed-in"),
     /** @param {string} server filled in on the setup page */
@@ -39,6 +39,27 @@ contextBridge.exposeInMainWorld("mooseDesktop", {
     /** For the setup page alone. @param {string} origin taken off the list */
     forget: (origin) => void ipcRenderer.invoke("moose:forget-server", String(origin)),
   },
+});
+
+// The app is about to end for an update (main.js `hold`): from its answer on
+// nothing pressed here counts, so nobody can begin a call, and what was begun
+// before was told before it. Where the update waits after all, the page goes on.
+let held = false;
+for (const kind of ["pointerdown", "mousedown", "click", "keydown", "submit"]) {
+  addEventListener(
+    kind,
+    (event) => {
+      if (!held) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    },
+    true,
+  );
+}
+ipcRenderer.on("moose:hold", (_event, /** @type {boolean} */ now) => {
+  held = now;
+  // After what the last press set off in the page, which may ask the server first.
+  if (now) setTimeout(() => void ipcRenderer.invoke("moose:held"), 1_000);
 });
 
 // `window.focus()` in the page brings its window back from the tray too.

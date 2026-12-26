@@ -121,6 +121,17 @@ for (const [what, answer] of Object.entries(ANSWERS)) {
     await devices.getByLabel("Again").fill("password12345");
     await devices.getByRole("button", { name: "Lock", exact: true }).click();
     await expect(devices.getByRole("alert")).toContainText("most common passwords", { timeout: 30_000 });
+
+    // A photo is cleaned in a worker that the page starts.
+    await page.keyboard.press("Escape");
+    await expect(settings).toHaveCount(0);
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+    await page.locator('form input[type="file"]').setInputFiles({ name: "trip.png", mimeType: "image/png", buffer: Buffer.concat([png, Buffer.from("GPS 52.3702N")]) });
+    const chosen = page.getByRole("list", { name: "Files to send" });
+    await expect(chosen.getByText("photo.png")).toBeVisible();
+    await expect(chosen.getByRole("progressbar")).toHaveCount(0, { timeout: 30_000 });
+    await expect(chosen.getByText("Hidden data can't be removed")).toHaveCount(0);
+
     const worker = page.workers().find((w) => /\/worker-/.test(w.url()))!;
     expect(await worker.evaluate(() => "theServers" in globalThis)).toBe(false);
     expect(asked).toEqual([]);

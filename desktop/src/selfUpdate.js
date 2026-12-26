@@ -33,9 +33,9 @@ const ROOM_GB = WINDOWS ? 1 : 0.5;
 const seen = () => BrowserWindow.getAllWindows().some((one) => one.isVisible());
 
 /**
- * `window`: the app's, while the person has it open; `busy`: whether it is in a call or sends something; `tell`: says once that a version is out.
+ * `window`: the app's, while the person has it open; `busy`: whether it is in a call or has something on its way, as a message that failed is until the person looks after it; `inCall`: whether in a call; `hold`: has its pages begin nothing new, a call least of all, and tell first what they began, until what it answers is called; `tell`: says once that a version is out.
  * @param {import("./install.js").Installs} installs
- * @param {{ window: () => BrowserWindow | null, busy: () => boolean, restartable: () => boolean, changed: () => void, tell: (version: string) => void, download: () => void, quit: () => void }} on
+ * @param {{ window: () => BrowserWindow | null, busy: () => boolean, inCall: () => boolean, restartable: () => boolean, changed: () => void, hold: () => Promise<() => void>, tell: (version: string) => void, download: () => void, quit: () => void }} on
  */
 export function selfUpdate(installs, on) {
   let askedAt = 0;
@@ -75,6 +75,12 @@ export function selfUpdate(installs, on) {
   async function apply(/** @type {() => boolean} */ hidden, within = 30_000, still = () => true, asked = false) {
     if (leaving) return true;
     leaving = true;
+    let release = () => {};
+    /// Asked at the last moment: from its true on until the app ends no page can begin a call.
+    const goes = async () => {
+      release = await on.hold();
+      return still();
+    };
     try {
       const own = process.env.APPIMAGE ?? "";
       const folder = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own)], ROOM_GB * 1e9);
@@ -87,17 +93,28 @@ export function selfUpdate(installs, on) {
         else if (none) tell();
         return none;
       }
+      let gone;
       if (WINDOWS) {
+        gone = await goes();
         // The app's own installer: it waits for the app's end, installs for this person alone, and opens it again.
-        const running = spawn(file, [UPDATED_ARG, ...(SILENT_ON_WINDOWS ? ["/S"] : []), "--force-run"], { detached: true, stdio: "ignore" });
-        await once(running, "spawn");
-        running.unref();
+        if (gone) {
+          const running = spawn(file, [UPDATED_ARG, ...(SILENT_ON_WINDOWS ? ["/S"] : []), "--force-run"], { detached: true, stdio: "ignore" });
+          await once(running, "spawn");
+          running.unref();
+        }
       } else {
-        await replaceAppImage(file, own);
-        app.relaunch({ execPath: own, args: argsAgain(process.argv) });
+        gone = await replaceAppImage(file, own, goes);
+        if (gone) app.relaunch({ execPath: own, args: argsAgain(process.argv) });
       }
-      on.quit();
+      if (gone) on.quit();
+      else {
+        release();
+        await installs.putOff().catch((error) => console.error(`couldn't keep that the update waits: ${error}`));
+        leaving = false;
+        return false;
+      }
     } catch (error) {
+      release();
       console.error(`couldn't install the update: ${error}`);
       failed = installs.kept.trying;
       await installs.failed().catch(() => {});
@@ -109,13 +126,15 @@ export function selfUpdate(installs, on) {
   }
 
   /// The same at the person's word; `otherwise` says why it couldn't be. A call
-  /// that begins meanwhile isn't ended for it: they are asked again after that.
+  /// isn't ended for it, nor one that begins meanwhile: they are asked again after that.
+  /// What was on its way as they asked doesn't hold it back: a message that failed always is.
   async function applyNow(/** @type {string} */ version, /** @type {() => void} */ otherwise) {
-    const free = !on.busy();
-    const still = () => !free || !on.busy();
-    if (await apply(() => false, undefined, still, true)) return;
+    let met = false;
+    const before = on.busy();
+    const still = () => !(met ||= on.inCall() || (!before && on.busy()));
+    if (still() && (await apply(() => false, undefined, still, true))) return;
     on.changed();
-    if (still() || installs.kept.ready?.version !== version) return otherwise();
+    if (!met || installs.kept.ready?.version !== version) return otherwise();
     wanted = version;
     tell();
   }
@@ -136,10 +155,11 @@ export function selfUpdate(installs, on) {
 
   /// All that is said comes from here, one thing after the other: never in a
   /// call, and over the window, only while the person has it open. The answer
-  /// to what they asked for comes also from the tray.
+  /// to what they asked for comes also from the tray, and while something is on
+  /// its way.
   function tell() {
     if (asking || leaving) return;
-    if (on.busy()) return tellOnceFree();
+    if (notice || wanted || failed ? on.inCall() : on.busy()) return tellOnceFree();
     const over = on.window();
     if (notice) {
       const say = notice;

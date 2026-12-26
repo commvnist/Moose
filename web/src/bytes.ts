@@ -63,6 +63,20 @@ export function* boxes(b: Uint8Array, from: number, end: number): Generator<Box>
   }
 }
 
+/// The same where a few bytes that are no box may stand at the end: they go.
+export function* boxesAndRest(b: Uint8Array, from: number, end: number): Generator<Box> {
+  let at = from;
+  try {
+    for (const box of boxes(b, from, end)) {
+      at = box.end;
+      yield box;
+    }
+  } catch (e) {
+    if (!(e instanceof Damaged) || at === from || end - at >= 8) throw e;
+    b.fill(0, at, end);
+  }
+}
+
 /// What lies in `room`, in the file's order, and isn't `drawn` goes: notes an
 /// app no longer names.
 export function overwriteBetween(b: Uint8Array, room: Box[], drawn: [number, number][]) {

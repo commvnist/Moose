@@ -67,13 +67,20 @@ function ready(more = {}, offered = true) {
     take: async () => (offered ? installer : null),
     answered: async (/** @type {"asked" | "offered"} */ what, /** @type {string | null} */ version) => void (kept[what] = /** @type {any} */ (version)),
     failed: async () => {},
+    putOff: async () => void (state.putOff += 1),
   };
-  const state = { quit: false, window: /** @type {any} */ ({}), busy: false, told: /** @type {string[]} */ ([]) };
+  const state = { quit: false, putOff: 0, held: false, hold: () => {}, window: /** @type {any} */ ({}), busy: false, call: /** @type {boolean | null} */ (null), told: /** @type {string[]} */ ([]) };
   const updates = selfUpdate(/** @type {any} */ (installs), {
     window: () => state.window,
     busy: () => state.busy,
+    inCall: () => state.call ?? state.busy,
     restartable: () => true,
     changed: () => {},
+    hold: async () => {
+      state.held = true;
+      state.hold();
+      return () => void (state.held = false);
+    },
     tell: (version) => void state.told.push(version),
     download: () => {},
     quit: () => void (state.quit = true),
@@ -182,6 +189,23 @@ test("a call that begins while an update is about to install goes on, and it ask
   }
 });
 
+test("a call that begins at the last moment before the installer runs goes on", async () => {
+  const { updates, state, started } = ready();
+  // Told by the page as it is asked to hold still.
+  state.hold = () => (state.busy = true);
+  /** @type {any} */ (updates.items()[0]).click();
+  await settled();
+  assert.deepEqual([state.quit, state.held, state.putOff, existsSync(started)], [false, false, 1, false]);
+  // Then nothing begins: the page is held until the app has ended.
+  state.hold = () => {};
+  state.busy = false;
+  answers.push(0);
+  await calmed();
+  await settled();
+  assert.deepEqual(shown.map(({ message }) => message), ["Moose 1.1.0 is ready"]);
+  assert.deepEqual([state.quit, state.held, existsSync(started)], [true, true, true]);
+});
+
 test("why a version asked for didn't come is said after a call, not over it", async () => {
   for (const [error, message] of /** @type {const} */ ([[new NoRoom("/full"), "Not enough room to update Moose"], [new Error("away"), "Moose couldn't get version 1.2.0"]])) {
     const { updates, installs, state } = ready({ ready: null });
@@ -199,15 +223,15 @@ test("why a version asked for didn't come is said after a call, not over it", as
 });
 
 test("what meets a call waits for its end, said once and one thing after the other", async () => {
-  // Asked for three times in a call, where nothing seems to happen.
-  const away = ready({}, false);
+  // Asked for three times in a call, which goes on: it is asked again after that, once.
+  const away = ready();
   away.state.busy = true;
   for (let i = 0; i < 3; i++) /** @type {any} */ (away.updates.items()[0]).click();
   await calmed();
-  assert.equal(shown.length, 0);
+  assert.deepEqual([shown.length, away.state.quit], [0, false]);
   away.state.busy = false;
   await calmed();
-  assert.deepEqual(shown.map(({ message }) => message).filter((m) => m.includes("wasn't")), ["Moose 1.1.0 wasn't installed"]);
+  assert.deepEqual([shown.map(({ message }) => message), away.state.quit], [["Moose 1.1.0 is ready"], false]);
 
   // It came during a call that ended in the tray, and the window opens in the next one.
   const { updates, installs, kept, state } = ready({ ready: null });
@@ -226,6 +250,38 @@ test("what meets a call waits for its end, said once and one thing after the oth
   state.busy = false;
   await calmed();
   assert.deepEqual(shown.map(({ message }) => message), ["Moose 1.2.0 is ready"]);
+});
+
+test("a message that failed or a file that waits holds nothing back that the person asked for", async () => {
+  // Only a call does: these can lie there for good.
+  const now = ready();
+  Object.assign(now.state, { busy: true, call: false });
+  /** @type {any} */ (now.updates.items()[0]).click();
+  await settled();
+  assert.deepEqual([now.state.quit, shown], [true, []]);
+
+  // It came later, or something is sent just then: they are asked, and it goes ahead.
+  for (const more of [{ ready: null }, {}]) {
+    const { updates, installs, kept, state } = ready(more);
+    installs.look = async (version) => void (kept.ready = { version: /** @type {string} */ (version) });
+    state.call = false;
+    if (kept.ready) state.hold = () => (state.busy = true);
+    else state.busy = true;
+    answers.push(0);
+    /** @type {any} */ (updates.items()[0]).click();
+    await calmed();
+    assert.deepEqual([shown.map(({ buttons }) => buttons[0]), state.quit], [["Install Now"], true]);
+  }
+
+  // Why it couldn't be is said too; what nobody asked for waits.
+  const { updates, state } = ready({}, false);
+  Object.assign(state, { busy: true, call: false });
+  updates.tell();
+  await calmed();
+  assert.deepEqual(shown, []);
+  /** @type {any} */ (updates.items()[0]).click();
+  await settled();
+  assert.deepEqual([shown.map(({ message }) => message), state.quit], [["Moose 1.1.0 wasn't installed"], false]);
 });
 
 test("a look that goes well doesn't hide that there was no room to install", async () => {

@@ -148,7 +148,7 @@ function film(picture: Buffer, { far = false, sizes = "stsz" } = {}) {
     );
   const coder = Buffer.alloc(32);
   coder.set(text(`\x14${SECRET}`));
-  const av01 = box("av01", Buffer.alloc(6), u16(1), Buffer.alloc(4), text("GoPr"), Buffer.alloc(8), u16(64), u16(64), u32(0x480000), u32(0x480000), u32(0), u16(1), coder, u16(24), u16(0xffff), box("av1C", Buffer.from([0x81, 0, 0x0c, 0])));
+  const av01 = box("av01", Buffer.alloc(6), u16(1), Buffer.alloc(4), text("GoPr"), Buffer.alloc(8), u16(64), u16(64), u32(0x480000), u32(0x480000), u32(0), u16(1), coder, u16(24), u16(0xffff), box("av1C", Buffer.from([0x81, 0, 0x0c, 0])), box("colr", text("prof"), text(SECRET)));
   const build = (start: number) =>
     box(
       "moov",
@@ -356,7 +356,8 @@ function summed(head: number[], body: Buffer) {
 
 test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around it", async () => {
   // What a frame says of itself is all that is looked at, so these hold no real sound.
-  const mp3 = cat(Buffer.from([0xff, 0xfb, 0x90, 0]), Buffer.alloc(413, 7));
+  // An MP3's say that each is full of it.
+  const mp3 = mp3Frame(0, 381, 7);
   const aac = cat(Buffer.from([0xff, 0xf1, 0x50, 0x80, 400 >> 3, ((400 & 7) << 5) | 31, 0xfc]), Buffer.alloc(393, 7));
   const three = (one: Buffer) => cat(one, one, one);
   // The last one's place, silent.
@@ -382,7 +383,7 @@ test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around
     expect((await clean(whole, type)).equals(sound)).toBe(true);
     await expect(clean(one, type)).rejects.toBeInstanceOf(Uncleanable);
     // With the sum of what it held, which its silence hasn't.
-    const checked = cat(Buffer.from([one[0], one[1] & 0xfe]), one.subarray(2));
+    const checked = cat(Buffer.from([one[0], one[1] & 0xfe]), one.subarray(2, 4), ...(one === mp3 ? [Buffer.alloc(2, 7), mp3Frame(0, 379).subarray(4, 36), one.subarray(38)] : [one.subarray(4)]));
     expect((await clean(three(checked), type)).equals(cat(checked, checked, quiet(one)))).toBe(true);
     expect((await clean(cat(id3, id3, Buffer.alloc(9), headed, whole), type)).equals(sound)).toBe(true);
     for (const room of [0, 1, 36, 126, 5000])
@@ -456,6 +457,93 @@ test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around
     for (const made of [heads, Buffer.alloc(330_000, Buffer.from([1, 0x80, 5]))]) await expect(clean(cat(whole, made), "audio/flac")).rejects.toBeInstanceOf(Uncleanable);
     for (const more of [whole, cat(v1, whole), cat(text(SECRET), flacFrame(3)), cat(text("fLaC"), block(0x80, info), ...other), cat(...other), cat(...mono)]) await expect(clean(cat(whole, more), "audio/flac")).rejects.toBeInstanceOf(Uncleanable);
   }
+});
+
+/// A frame of an MP3 whose sound starts `back` bytes before it and takes
+/// `bytes`: noise, as its sound is to every program that doesn't play it, or
+/// `sound` over and over.
+let seed = 1;
+function mp3Frame(back: number, bytes: number, sound?: number) {
+  const b = Buffer.alloc(417);
+  b.set([0xff, 0xfb, 0x90, 0]);
+  for (let i = 4; i < Math.min(36 + bytes - back, 417); i++) b[i] = i < 36 ? 0 : (sound ?? (seed = (seed * 48_271) % 0x7fffffff) % 255);
+  // Nine bits of where it starts, eleven of other things, then the length in
+  // bits of each half of each channel, 59 apart.
+  b[4] = back >> 1;
+  b[5] = (back & 1) << 7;
+  for (let i = 0; i < 4; i++)
+    for (let bit = 0; bit < 12; bit++) if ((bytes * 2) & (0x800 >> bit)) b[4 + ((20 + 59 * i + bit) >> 3)] |= 0x80 >> ((20 + 59 * i + bit) & 7);
+  return b;
+}
+
+test("nothing is left in the frame before the place where another MP3 was joined on", async () => {
+  const sound = () => [mp3Frame(0, 300), mp3Frame(81, 400), mp3Frame(62, 440), mp3Frame(3, 370)];
+  const info = mp3Frame(0, 0);
+  info.write("Info\0\0\0\x07", 36, "latin1");
+  // Where in the file each hundredth of it is: rising numbers, letters among them.
+  for (let i = 0; i < 100; i++) info[52 + i] = Math.round(i * 2.55);
+  info.write("LAME3.100", 156, "latin1");
+  const cut = (note: Buffer, frame = mp3Frame(14, 390)) => cat(frame.subarray(0, 417 - note.length), note);
+  const quiet = cat(Buffer.from([0xff, 0xfb, 0x90, 0]), Buffer.alloc(413));
+  // Of no kind that is known: by numbers alone, in letters, and in wide ones.
+  const numbers = Buffer.from([1, 9, ...Array.from({ length: 58 }, (_, i) => (i * 37) | 0x80)]);
+  const words = text(`\x05made by Anna, ${SECRET}\x01`);
+  const wide = Buffer.from(`Anna's phone, ${SECRET}`, "utf16le");
+  const last = (made: Buffer) => cat(made.subarray(0, -417), quiet);
+  const silenced = async (...parts: Buffer[]) => clean(cat(...parts), "audio/mpeg");
+
+  // Before one that says how long it is, whatever it was.
+  for (const note of [numbers, words, wide]) {
+    const [one, two] = [sound(), sound()];
+    const left = await silenced(...one, cut(note), info, ...two);
+    expect(left.equals(last(cat(...one, quiet, info, ...two)))).toBe(true);
+  }
+  // Before one that doesn't, where the one that was cut had left room for the next, as most do.
+  const script = Buffer.from("Запись сделала Анна Петрова");
+  for (const note of [numbers, words, wide, script]) {
+    const [one, two] = [sound(), sound()];
+    expect((await silenced(...one, cut(note), ...two)).equals(last(cat(...one, quiet, ...two)))).toBe(true);
+  }
+  // And where it hadn't: words still go.
+  for (const note of [words, wide, script, text("Anna Visser 0612345678")]) {
+    const [one, two] = [sound(), sound()];
+    expect((await silenced(...one, cut(note, mp3Frame(14, 395)), ...two)).equals(last(cat(...one, quiet, ...two)))).toBe(true);
+  }
+  // Of so many that not all could be told, none goes with words in it.
+  const joined = (n: number, note: Buffer) => Array.from({ length: n }, () => [...sound(), cut(note, mp3Frame(14, 395))]).flat();
+  expect((await silenced(...joined(20, words), ...sound())).includes(SECRET)).toBe(false);
+  await expect(silenced(...joined(21, words), ...sound())).rejects.toBeInstanceOf(Uncleanable);
+  // Room that reaches back over more than one frame is emptied in each.
+  const reach = [mp3Frame(0, 100), mp3Frame(281, 20)];
+  for (const [i, from] of [[0, 136], [1, 36]]) reach[i].fill(0xa5, from);
+  // The second one's sound is in the first; what lies after it, up to where the third one's starts, is nobody's.
+  const [one, two] = [sound(), sound()];
+  const emptied = await silenced(...one.slice(0, 1), reach[0], reach[1], mp3Frame(300, 681), ...two);
+  const at = 417;
+  expect(emptied.subarray(at + 136, at + 156).every((n) => n === 0xa5)).toBe(true);
+  expect(emptied.subarray(at + 156, at + 417).every((n) => n === 0)).toBe(true);
+  expect(emptied.subarray(at + 417 + 36, at + 417 + 117).every((n) => n === 0)).toBe(true);
+  expect(emptied.subarray(at + 417 + 117, at + 834).every((n) => n === 0xa5)).toBe(true);
+  // One whose sound would go on into the next, which starts anew.
+  expect((await silenced(...one, mp3Frame(14, 420), ...two)).equals(last(cat(...one, quiet, ...two)))).toBe(true);
+
+  // Alone, all of its sound stays, and what says how long it is.
+  const long = Array.from({ length: 30 }, sound).flat();
+  expect((await silenced(info, ...long)).equals(last(cat(info, ...long)))).toBe(true);
+  // As in LAME's: silence uses none of the room before it, and its name fills room up that is only
+  // known to be nobody's a frame later. Nothing but the name goes.
+  const reached = [mp3Frame(0, 100).fill(0x5a, 287), mp3Frame(281, 0).fill(0x5a, 36)];
+  const paused = cat(...long, mp3Frame(0, 100), mp3Frame(0, 0), ...long, ...reached, mp3Frame(511, 700), ...long);
+  const [named, bare] = [Buffer.from(paused), Buffer.from(paused)];
+  for (const [frame, from, end] of [[long.length, 136, 417], [2 * long.length + 2, 136, 287]]) {
+    named.fill("LAME3.100" + "U".repeat(300), frame * 417 + from, frame * 417 + end, "latin1");
+    bare.fill(0, frame * 417 + from, frame * 417 + end);
+  }
+  expect((await silenced(named)).equals(last(bare))).toBe(true);
+  // So it does in one that starts each frame anew, and fills it up with its coder's name.
+  const filled = () => mp3Frame(0, 340).fill("LAME3.100UUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUUU", 376, 417, "latin1");
+  const each = Array.from({ length: 30 }, filled);
+  expect((await silenced(...each)).equals(last(cat(...each.map((f) => Buffer.from(f).fill(0, 376)))))).toBe(true);
 });
 
 /// The sound in a WebM of Opus: its head, and each packet.

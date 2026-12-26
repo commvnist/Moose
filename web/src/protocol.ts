@@ -4,6 +4,7 @@
 // and which it hands straight to the worker.
 
 import type { Change } from "./changes";
+import type { CleanAnswer, CleanCall } from "./cleaning";
 import type { HelperEntry, HelpersRequest, HelpersScreen } from "./helpers";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
@@ -82,6 +83,8 @@ export type Request =
   | { op: "unlockedAsIs" }
   /// The system's key store's answer to the worker's call `id` (`Push`).
   | { op: "systemAnswer"; id: number; answer: KeyStoreAnswer }
+  /// How cleaning a file went (`CleanCall`).
+  | { op: "cleanAnswer"; id: string; answer: CleanAnswer }
   | { op: "lockState" }
   /// Minutes without input after which a locked device locks again, or
   /// null for only when the app closes.
@@ -1943,7 +1946,10 @@ export type Push =
   | { type: "making" }
   /// Asks the page to call the system's key store, and answer by
   /// `systemAnswer`.
-  | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array };
+  | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array }
+  /// Has the page start or end a worker that cleans a file (cleaning.ts),
+  /// and answer by `cleanAnswer`.
+  | CleanCall;
 
 /// What `init` answers: whether an account is kept here, or how to
 /// unlock the device that keeps it.

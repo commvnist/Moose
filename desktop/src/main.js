@@ -788,19 +788,54 @@ ipcMain.handle("moose:to-front", (event) => {
 const idle = idleClock(powerMonitor, { wayland: process.platform === "linux" && (process.env.XDG_SESSION_TYPE === "wayland" || !!process.env.WAYLAND_DISPLAY) });
 ipcMain.handle("moose:system-idle", (event) => (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null ? null : idle.seconds()));
 
-/// Whether the page can be ended and opened again with nobody noticing: no
-/// call, nothing on its way, and no PIN to type (web/src/restart.ts). Only
-/// for the page it was said by.
-/** @type {Electron.WebContents | null} */
-let restartable = null;
-/// The page in a call, or with something on its way: no question comes over it.
-/** @type {Electron.WebContents | null} */
-let busy = null;
-ipcMain.handle("moose:restartable", (event, /** @type {unknown} */ can, /** @type {unknown} */ isBusy) => {
+/// What the page of each window last said of itself, until it is gone (web/src/restart.ts):
+/// `can`: it can be ended and opened again with nobody noticing: no
+/// call, nothing on its way, and no PIN to type. `busy`: it is in a call, or has
+/// something on its way: no question comes over it by itself. `call`: it is in a call.
+/** @type {Map<Electron.WebContents, { can: boolean, busy: boolean, call: boolean }>} */
+const pages = new Map();
+ipcMain.handle("moose:restartable", (event, /** @type {unknown} */ can, /** @type {unknown} */ busy, /** @type {unknown} */ call) => {
   if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
-  restartable = can === true ? event.sender : null;
-  busy = isBusy === true ? event.sender : null;
+  pages.set(event.sender, { can: can === true, busy: busy === true, call: call === true });
 });
+app.on("web-contents-created", (_event, contents) => {
+  const gone = () => pages.delete(contents);
+  // Not as the next page is asked for: until it comes, a call here goes on.
+  contents.on("did-navigate", gone);
+  contents.on("did-fail-load", (_event, code, _what, _url, isMainFrame) => isMainFrame && code !== ABORTED && gone());
+  contents.on("render-process-gone", gone);
+  contents.on("destroyed", gone);
+});
+/// How long a page may take to answer that it holds still. One that doesn't is stuck, and is
+/// taken at its last word.
+const HOLD_MS = 3_000;
+/// Those waited for, each with what goes on once it answered.
+/** @type {Map<Electron.WebContents, () => void>} */
+const holding = new Map();
+ipcMain.handle("moose:held", (event) => {
+  if (event.senderFrame === event.sender.mainFrame) holding.get(event.sender)?.();
+});
+/// Has every page begin nothing new; what this answers lets them go on.
+async function hold() {
+  const all = [...pages.keys()].filter((one) => !one.isDestroyed());
+  await Promise.all(
+    all.map(
+      (one) =>
+        new Promise((/** @type {(value?: undefined) => void} */ done) => {
+          const late = setTimeout(done, HOLD_MS);
+          holding.set(one, () => (clearTimeout(late), done()));
+          one.once("destroyed", () => done());
+          one.send("moose:hold", true);
+        }),
+    ),
+  );
+  holding.clear();
+  return () => all.forEach((one) => one.isDestroyed() || one.send("moose:hold", false));
+}
+
+/// Whether a call is in any window, also in that an account moves in; or that or something on its way.
+const anyBusy = () => anyCall() || [...pages.values()].some(({ busy }) => busy);
+const anyCall = () => [...pages.values()].some(({ call }) => call) || BrowserWindow.getAllWindows().some((one) => one.webContents.isCurrentlyAudible());
 
 /// The updates that install themselves (selfUpdate.js), where they can.
 /** @type {ReturnType<typeof selfUpdate> | null} */
@@ -947,9 +982,6 @@ if (!app.requestSingleInstanceLock()) {
     // One that ended twice while hidden (`pageEnded`) isn't waited for any longer.
     win.on("show", () => win?.webContents.isCrashed() && win.webContents.reload());
     win.webContents.on("render-process-gone", (_event, { reason }) => pageEnded(reason));
-    win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
-      if (isMainFrame && !isSameDocument) restartable = busy = null;
-    });
     // The page counted them, and another starts anew: one of another server, or the setup page, which has none.
     win.webContents.on("did-navigate", () => showUnread(0));
     const stayHidden = hidden && !opened;
@@ -1165,9 +1197,10 @@ if (!app.requestSingleInstanceLock()) {
       if (own) {
         updates = selfUpdate(own, {
           window: () => (win?.isVisible() ? win : null),
-          restartable: () => !!win && restartable === win.webContents,
-          // A page from before 0.16 doesn't say; a call is mostly heard.
-          busy: () => !!win && (busy === win.webContents || win.webContents.isCurrentlyAudible()),
+          restartable: () => !!win && pages.get(win.webContents)?.can === true && !anyBusy(),
+          busy: anyBusy,
+          inCall: anyCall,
+          hold,
           changed: menu,
           tell: (version) => {
             newer = version;
