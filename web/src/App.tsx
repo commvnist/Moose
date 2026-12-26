@@ -449,6 +449,13 @@ export function App() {
       </SignedOut>
     );
   }
+  if (account && !screen) {
+    return (
+      <Centered>
+        <p className="muted">Loading…</p>
+      </Centered>
+    );
+  }
   const linked = arrived && (here.page === "claim" || here.page === "invite");
   if (linked && before === null) {
     return (
