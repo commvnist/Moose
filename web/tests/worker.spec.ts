@@ -3064,6 +3064,64 @@ test("a save that fails and that nobody waits for is no error that nothing catch
   expect(lost).toEqual([]);
 });
 
+test("what nobody waits for as the storage fails is no error that nothing catches, and the person is told", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await app.worker.evaluate(() => {
+    const g = globalThis as any;
+    g.lost = [];
+    // After the app's own, which may have taken it.
+    g.addEventListener("unhandledrejection", (e: PromiseRejectionEvent) => e.defaultPrevented || g.lost.push(String(e.reason)));
+  });
+  const failed = () => app.worker.evaluate(() => [(globalThis as any).lost, (globalThis as any).inside.accountWarning()]);
+  const [, before] = await failed();
+  const unawaited = () =>
+    app.worker.evaluate((where) => {
+      const { kept } = (globalThis as any).inside;
+      void (async () => {
+        await kept().count({ where, root: "root" }, 1, 9);
+      })();
+    }, ROOM);
+  // Only a read fails: the app goes on, as storing works.
+  await app.worker.evaluate(async () => {
+    const { kept, saver } = (globalThis as any).inside;
+    kept().count = () => Promise.reject(new DOMException("closing", "UnknownError"));
+    void (async () => {
+      await kept().count();
+    })();
+    await new Promise((over) => setTimeout(over, 500));
+    await saver.settled();
+    delete kept().count;
+  });
+  expect(await failed()).toEqual([[], before]);
+  // What was aborted while storing works isn't the storage's: it isn't hidden.
+  // Counted, as each engine words it otherwise.
+  await app.worker.evaluate(() => {
+    const g = globalThis as any;
+    g.wrong = 0;
+    g.addEventListener("error", (e: ErrorEvent) => {
+      e.preventDefault();
+      g.wrong++;
+    });
+    void Promise.reject(new DOMException("given up", "AbortError"));
+  });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).wrong)).toBe(1);
+  // The browser deleted it all, and a read is the first to find out.
+  await app.worker.evaluate(() => {
+    const { transaction } = IDBDatabase.prototype;
+    IDBDatabase.prototype.transaction = function (...args) {
+      this.close();
+      return transaction.apply(this, args);
+    };
+    const { open } = IDBFactory.prototype;
+    IDBFactory.prototype.open = function (name, version) {
+      return open.call(this, `no longer ${name}`, version);
+    };
+  });
+  await unawaited();
+  await expect.poll(failed).toEqual([[], expect.stringContaining("What the app stored on this device was deleted, so nothing is sent or received.")]);
+});
+
 test("signing out again after its deletion failed deletes the account", async ({ context }) => {
   await device(context);
   const one = await tab(context);
