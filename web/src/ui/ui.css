@@ -382,6 +382,29 @@ button.surface-item.active:hover:not(:disabled) {
     padding-block: var(--space-12);
   }
 
+  /* Choices one under the other: each as high as a row, its first line in
+     that height's middle, and nothing between them that does nothing. */
+  .dialog fieldset.stack > label:has(> input[type="radio"]),
+  .dialog fieldset.stack > label:not(.toggle):has(> input[type="checkbox"]),
+  .status-panel fieldset > div > label {
+    margin-top: 0;
+    padding-block: calc((var(--height-44) - var(--line-md)) / 2);
+  }
+
+  .dialog fieldset.choice.stack {
+    gap: 0;
+  }
+
+  .row > input[type="color"] {
+    flex-basis: var(--height-44);
+  }
+
+  .to-app {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--height-44);
+  }
+
   .channel-header {
     gap: 0;
     padding-block: var(--space-2);
@@ -435,6 +458,7 @@ button.surface-item.active:hover:not(:disabled) {
   .message .replies,
   .message .plain-button,
   .call-details-toggle,
+  .stage-button,
   .person-name {
     position: relative;
     min-height: 0;
@@ -469,7 +493,7 @@ button.surface-item.active:hover:not(:disabled) {
     padding-top: var(--space-8);
   }
 
-  :is(.reaction, .message .replies, .jump-present button, .call-details-toggle)::after {
+  :is(.reaction, .message .replies, .jump-present button, .call-details-toggle, .stage-button, .tile .person-name)::after {
     content: "";
     position: absolute;
     inset: 50% 0 auto;
