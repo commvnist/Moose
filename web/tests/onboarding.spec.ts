@@ -2727,7 +2727,8 @@ test.describe.serial("a community from its setup link", () => {
     await expect(linkField).not.toHaveValue(firstLink, { timeout: 30_000 });
     const link = await linkField.inputValue();
     await bea.goto(link);
-    await expect(bea).toHaveURL(`${ORIGIN_B}/`);
+    // As long as the app takes to open there: "Loading…" shows meanwhile.
+    await expect(bea).toHaveURL(`${ORIGIN_B}/`, { timeout: 30_000 });
     dialog = bea.getByRole("dialog", { name: "Link a device" });
     await expect(dialog.getByRole("note")).toContainText(`bea@${DOMAIN_B}:${PORT_B}`, { timeout: 30_000 });
     await expect(shown).toHaveText(/^\d{6}$/, { timeout: 30_000 });
