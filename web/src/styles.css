@@ -659,14 +659,71 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   align-items: center;
 }
 
-/* The name and the topic, in the room the buttons leave. */
+/* The name and the buttons alone decide whether both fit on one line: all else
+   asks for no width of its own, and shares what is left. */
+.channel-header:has(> .channel-tools) {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+.channel-lead,
+.channel-tools {
+  display: flex;
+  gap: var(--space-4);
+  align-items: center;
+}
+
+.channel-lead {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.channel-tools {
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+/* A phone on its side is too low for a second line. */
+@media (orientation: landscape) and (width > 37.5em) and (max-height: 31.25em) {
+  .channel-header:has(> .channel-tools) {
+    flex-wrap: nowrap;
+  }
+}
+
 .channel-title {
   flex: 1;
   display: flex;
-  gap: var(--space-12);
   align-items: center;
   min-width: 0;
   margin-right: var(--space-8);
+  padding-block: var(--space-4);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+}
+
+.channel-title > .muted {
+  flex: 1 1 auto;
+  width: 0;
+}
+
+/* Their distance is inside them, or it would ask for room as well. */
+.channel-title > :not(h1, .lock) {
+  text-indent: var(--space-12);
+}
+
+/* What is left goes to whom it is about first, then to the lock, then to the
+   topic. */
+.channel-title > :is(.peer-status, .channel-bots) {
+  flex-grow: 1000000;
+  max-width: max-content;
+}
+
+.channel-title > :nth-last-child(2) {
+  margin-right: auto;
 }
 
 .channel-header h1 {
@@ -680,26 +737,39 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 }
 
 .channel-header .muted {
-  flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+/* Its word, then its icon, falls to a second line that isn't shown where it
+   doesn't fit. */
 .lock {
-  margin-right: var(--space-4);
+  flex: 1000 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-4);
+  align-content: flex-start;
+  align-items: center;
+  width: 0;
+  max-width: max-content;
+  height: 1.25rem;
+  overflow: hidden;
   font-size: var(--text-xs);
   line-height: var(--line-xs);
   font-weight: var(--medium);
   color: var(--muted);
-  padding: var(--space-4) var(--space-8);
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-4);
   white-space: nowrap;
 }
 
+.lock::before {
+  content: "";
+  height: 1.25rem;
+}
+
 .lock .icon {
+  flex: none;
+  margin-left: var(--space-8);
   vertical-align: 0;
 }
 
@@ -2250,6 +2320,7 @@ button.link.start {
    than 32rem: the name then asks for more than the row has, up to its line. */
 .people li:has(> .icon-button) {
   flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .people li:has(> .icon-button) > .who {
@@ -2546,12 +2617,14 @@ button.link.start {
 
 .channel-bots .badge {
   margin-right: var(--space-4);
+  text-indent: 0;
 }
 
 /* Gives way before the channel's name does; whole in its tooltip. */
 .channel-bots {
-  flex: 0 99999 auto;
-  min-width: 2.5rem;
+  flex: 1 1000000 auto;
+  width: 3.25rem;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: var(--text-xs);
@@ -2632,7 +2705,18 @@ button.link.start {
   .channel-title {
     flex-direction: column;
     align-items: stretch;
-    gap: 0;
+    margin-right: 0;
+    padding-block: 0;
+  }
+
+  /* Under the name, in its width. */
+  .channel-header .channel-title > :not(h1) {
+    contain: inline-size;
+    flex: none;
+    width: auto;
+    max-width: none;
+    margin-right: 0;
+    text-indent: 0;
   }
 
   .channel-title .muted {
@@ -2640,15 +2724,8 @@ button.link.start {
     line-height: var(--line-xs);
   }
 
-  .lock {
-    margin-right: 0;
-    padding: 0 var(--space-8);
-    background: none;
-  }
-
-  .lock .icon {
-    width: var(--icon-16);
-    height: var(--icon-16);
+  .channel-title > .lock {
+    display: none;
   }
 }
 

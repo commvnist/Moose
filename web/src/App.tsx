@@ -4824,107 +4824,116 @@ function Conversation({
   const here = title ?? (isUnread(channel.name) ? "this channel" : `#${channel.name}`);
   const pinCommon = { ...common, maySend: false, canDelete: false, takesBack: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined, blocked: undefined };
 
+  const lock = (
+    <span className="lock" title="End-to-end encrypted">
+      <LockIcon size={16} />
+      <span className="header-word">Encrypted</span>
+    </span>
+  );
+
   return (
     <>
       <header className="channel-header">
-        {root ? (
-          <>
-            <button
-              type="button"
-              className="icon-button back"
-              onClick={() => community?.onThread(null)}
-              aria-label={`Back to #${channel.name}`}
-              title={`Back to #${channel.name}`}
-            >
-              <ChevronLeftIcon size={20} />
-            </button>
-            <div className="channel-title">
-              <h1>
-                <span className="sigil" aria-hidden="true">
-                  <ThreadIcon size={20} />
-                </span>
-                <span className="channel-name">
-                  {blocked.has(root.sender) && root.webhook == null ? "Blocked post" : messages[0]?.held && !channel.canManageMessages ? "Hidden post" : root.title || "Thread"}
-                </span>
-              </h1>
-              <p className="muted">in #{channel.name}</p>
-            </div>
-          </>
-        ) : (
-          <>
-            <BackButton label={backLabel} onClick={onBack} />
-            <div className="channel-title">
-              <h1>
-                {!title && (
+        <div className="channel-lead">
+          {root ? (
+            <>
+              <button
+                type="button"
+                className="icon-button back"
+                onClick={() => community?.onThread(null)}
+                aria-label={`Back to #${channel.name}`}
+                title={`Back to #${channel.name}`}
+              >
+                <ChevronLeftIcon size={20} />
+              </button>
+              <div className="channel-title">
+                <h1>
                   <span className="sigil" aria-hidden="true">
-                    {channel.forum ? <ForumIcon size={20} /> : <HashIcon size={20} />}
+                    <ThreadIcon size={20} />
+                  </span>
+                  <span className="channel-name">
+                    {blocked.has(root.sender) && root.webhook == null ? "Blocked post" : messages[0]?.held && !channel.canManageMessages ? "Hidden post" : root.title || "Thread"}
+                  </span>
+                </h1>
+                <p className="muted">in #{channel.name}</p>
+                {lock}
+              </div>
+            </>
+          ) : (
+            <>
+              <BackButton label={backLabel} onClick={onBack} />
+              <div className="channel-title">
+                <h1>
+                  {!title && (
+                    <span className="sigil" aria-hidden="true">
+                      {channel.forum ? <ForumIcon size={20} /> : <HashIcon size={20} />}
+                    </span>
+                  )}
+                  <span className="channel-name">
+                    <NameHere name={title ?? channel.name} />
+                  </span>
+                  {peer && <VerifiedBadge identity={peer.identity} contacts={peer.contacts} />}
+                </h1>
+                {peer && <PeerStatus member={peer.member} known={peer.known} />}
+                {channel.topic && <p className="muted">{channel.topic}</p>}
+                {bots.length > 0 && (
+                  <span className="channel-bots" title="Bots that can read this channel">
+                    <span className="badge">Bot</span>
+                    {bots.map((b) => label(b)).join(", ")}
                   </span>
                 )}
-                <span className="channel-name">
-                  <NameHere name={title ?? channel.name} />
-                </span>
-                {peer && <VerifiedBadge identity={peer.identity} contacts={peer.contacts} />}
-              </h1>
-              {peer && <PeerStatus member={peer.member} known={peer.known} />}
-              {channel.topic && <p className="muted">{channel.topic}</p>}
-              {bots.length > 0 && (
-                <span className="channel-bots" title="Bots that can read this channel">
-                  <span className="badge">Bot</span>
-                  {bots.map((b) => label(b)).join(", ")}
-                </span>
-              )}
-            </div>
-          </>
-        )}
-        <span className="lock" title="End-to-end encrypted">
-          <LockIcon size={16} />
-          <span className="header-word">Encrypted</span>
-        </span>
-        {community && !root && (
-          <button
-            type="button"
-            className="icon-button"
-            onClick={() => setShowPins(true)}
-            title="Pinned messages"
-          >
-            <PinIcon size={20} />
-            <span className="visually-hidden">Pinned messages </span>
-            {pins.length > 0 && <span className="count">{pins.length}</span>}
-          </button>
-        )}
-        {onSearch && (
-          <button className="icon-button" onClick={onSearch} aria-label="Search messages" title="Search messages">
-            <SearchIcon size={20} />
-          </button>
-        )}
-        {peer && (
-          <button
-            type="button"
-            className="icon-button"
-            onClick={() => setVerifying(true)}
-            aria-label="Verify"
-            title={`Check that this is really ${peer.name}`}
-          >
-            <ShieldCheckIcon size={20} />
-          </button>
-        )}
-        {onDetails && (
-          <button className="icon-button" onClick={onDetails} aria-label="Group details" title="Group details">
-            <UsersIcon size={20} />
-          </button>
-        )}
-        {onTimer && (
-          <button className="icon-button" onClick={onTimer} aria-label="Conversation details" title="Conversation details">
-            <EllipsisIcon size={20} />
-          </button>
-        )}
-        {bell && <PlaceBell target={bell} />}
-        {conversation && readOnly !== "removed" && readOnly !== "waiting" && readOnly !== "refused" && readOnly !== "blocked" && <CallButton place={callPlace} where={conversation} channel={channel.id} call={call ?? null} />}
-        {onMembers && (
-          <button className="icon-button narrow-only" onClick={onMembers} aria-label="Members" title="Members">
-            <UsersIcon size={20} />
-          </button>
-        )}
+                {lock}
+              </div>
+            </>
+          )}
+        </div>
+        <div className="channel-tools">
+          {community && !root && (
+            <button
+              type="button"
+              className="icon-button"
+              onClick={() => setShowPins(true)}
+              title="Pinned messages"
+            >
+              <PinIcon size={20} />
+              <span className="visually-hidden">Pinned messages </span>
+              {pins.length > 0 && <span className="count">{pins.length}</span>}
+            </button>
+          )}
+          {onSearch && (
+            <button className="icon-button" onClick={onSearch} aria-label="Search messages" title="Search messages">
+              <SearchIcon size={20} />
+            </button>
+          )}
+          {peer && (
+            <button
+              type="button"
+              className="icon-button"
+              onClick={() => setVerifying(true)}
+              aria-label="Verify"
+              title={`Check that this is really ${peer.name}`}
+            >
+              <ShieldCheckIcon size={20} />
+            </button>
+          )}
+          {onDetails && (
+            <button className="icon-button" onClick={onDetails} aria-label="Group details" title="Group details">
+              <UsersIcon size={20} />
+            </button>
+          )}
+          {onTimer && (
+            <button className="icon-button" onClick={onTimer} aria-label="Conversation details" title="Conversation details">
+              <EllipsisIcon size={20} />
+            </button>
+          )}
+          {bell && <PlaceBell target={bell} />}
+          {conversation && readOnly !== "removed" && readOnly !== "waiting" && readOnly !== "refused" && readOnly !== "blocked" && <CallButton place={callPlace} where={conversation} channel={channel.id} call={call ?? null} />}
+          {onMembers && (
+            <button className="icon-button narrow-only" onClick={onMembers} aria-label="Members" title="Members">
+              <UsersIcon size={20} />
+            </button>
+          )}
+        </div>
       </header>
       {banners}
       {forum && community ? (

@@ -100,7 +100,7 @@ async function whole(page: Page, what: string) {
 /// How many lines the bar takes, by the middles of what it holds.
 const lines = (page: Page) =>
   page.locator(".channel-header").evaluate((bar) => {
-    const middles = [...bar.children].map((c) => c.getBoundingClientRect()).filter((r) => r.width > 1).map((r) => r.y + r.height / 2);
+    const middles = [...bar.querySelectorAll("h1, button")].map((c) => c.getBoundingClientRect()).filter((r) => r.width > 1).map((r) => r.y + r.height / 2);
     return middles.sort((a, b) => a - b).filter((m, i) => i === 0 || m - middles[i - 1] > 12).length;
   });
 
@@ -133,7 +133,7 @@ test.describe("under a finger", () => {
 
   test("a finger beside the bell's middle doesn't start a call", async ({ page }) => {
     await open(page, { atHome: true }, talk(2, "Maren Holt"));
-    const bell = page.locator(".channel-header .icon-button:has(+ .call-start), .channel-header :has(+ .call-start) .icon-button").last();
+    const bell = page.locator(".channel-tools > :has(+ .call-start)");
     const hit = await bell.evaluate((e) => {
       const { x, y, width, height } = e.getBoundingClientRect();
       return [-14, 0, 14, 21].map((by) => e.contains(document.elementFromPoint(x + width / 2 + by, y + height / 2)));
@@ -167,6 +167,24 @@ test.describe("under a finger", () => {
     }
   });
 
+  test("a friend's buttons end at the row's end on every line they take", async ({ page }) => {
+    await open(page, { atHome: true });
+    await page.locator(".channel", { hasText: "Friends" }).click();
+    for (const size of SIZES) {
+      await textSize(page, size);
+      const ends = await page.locator(".people li").first().evaluate((row) => {
+        const lines = new Map<number, number>();
+        for (const b of row.querySelectorAll("button")) {
+          const { top, height, right } = b.getBoundingClientRect();
+          const middle = Math.round(top + height / 2);
+          lines.set(middle, Math.max(lines.get(middle) ?? 0, right));
+        }
+        return [...lines.values()].map((right) => row.getBoundingClientRect().right - right);
+      });
+      expect(Math.max(...ends), size).toBeLessThan(16);
+    }
+  });
+
   test("the field for a friend's address keeps its width beside large text", async ({ page }) => {
     await open(page, { atHome: true });
     await page.locator(".channel", { hasText: "Friends" }).click();
@@ -175,35 +193,85 @@ test.describe("under a finger", () => {
   });
 });
 
-test("a channel's name is whole before its topic, bots or words take room", async ({ page }) => {
-  await open(page, {});
-  for (const width of [601, 650, 700, 768, 1024, 1280])
-    for (const size of SIZES) {
+/// A channel with bots that read it and a message pinned, and a thread in it.
+const CHANNEL = "announcements";
+const busy = (): Partial<Screen> => {
+  const bots = [5, 6].map((n) => member(n, n === 5 ? "Weather bot" : "Library bot", { bot: { commands: [], grants: [], reads: [1] } }));
+  const post = { id: 1, channel: 1, sender: who(2), sentAt: 0, serverTime: 1, text: "The room is booked.", title: "", hash: "h1", attachments: [], ref: "r1" };
+  return {
+    view: view("Book club", [channel(1, CHANNEL, "What we read this month, and where we meet to talk about it")], [ada, member(2, "Maren Holt"), ...bots]),
+    messages: { 1: [post] },
+    pins: { 1: [1] },
+  } as unknown as Partial<Screen>;
+};
+
+/// What is wrong with the bar at every 12th width, at each text size.
+const sweep = async (page: Page) => {
+  const wrong: string[] = [];
+  for (const size of SIZES) {
+    await textSize(page, size);
+    for (let width = 320; width <= 1300; width += 12) {
       await page.setViewportSize({ width, height: 800 });
-      await textSize(page, size);
-      await whole(page, `${size} at ${width}`);
+      const said = await page.locator(".channel-header").evaluate((bar) => {
+        const box = (e: Element | Range) => e.getBoundingClientRect();
+        const { paddingLeft, paddingRight } = getComputedStyle(bar);
+        const line = bar.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight);
+        const [lead, title, name, tools] = ["lead", "title", "name", "tools"].map((c) => bar.querySelector(`.channel-${c}`)!);
+        const rem = parseFloat(getComputedStyle(document.documentElement).fontSize);
+        const text = document.createRange();
+        text.selectNodeContents(name);
+        const whole = box(text).width;
+        // The way back and the marks of the name, which stand beside it.
+        const beside = box(title).left - box(lead).left + box(name.parentElement!).width - box(name).width;
+        const out: string[] = [];
+        if (box(name).width < Math.min(whole, line - beside - rem / 2 - 1) - 0.1) out.push(`the name has ${box(name).width} of ${whole}`);
+        // Below the name, what a phone says there has its width.
+        const second = title.querySelector("h1 + *")!;
+        if (innerWidth <= 600 && getComputedStyle(second).display !== "none" && box(second).width < box(title).width - 1) out.push(`the line under the name has ${box(second).width}`);
+        const buttons = [...tools.querySelectorAll("button")].filter((b) => box(b).width > 1);
+        for (const b of bar.querySelectorAll("button")) if (box(b).width > 1 && (box(b).left < box(bar).left || box(b).right > innerWidth)) out.push(`${b.ariaLabel ?? b.textContent} is outside`);
+        const under = box(tools).top > box(name).bottom - 1;
+        const lines = new Set(buttons.map((b) => Math.round(box(b).top + box(b).height / 2))).size;
+        // One line of them, unless a line can't hold them.
+        const all = buttons.reduce((sum, b) => sum + box(b).width + rem / 4, 0);
+        if (lines > 1 && all < line) out.push(`the buttons take ${lines} lines`);
+        // Under the name only where they don't fit beside it.
+        if (under && beside + whole + box(tools).width + 4 * rem < line) out.push(`two lines for ${beside + whole + box(tools).width} of ${line}`);
+        return out;
+      });
+      wrong.push(...said.map((what) => `${size} at ${width}: ${what}`));
+    }
+  }
+  return wrong;
+};
+
+for (const hasTouch of [false, true])
+  test.describe(hasTouch ? "at every width, under a finger" : "at every width", () => {
+    test.use({ hasTouch, isMobile: hasTouch });
+
+    test("the bar shows a channel's whole name beside its bots and pins", async ({ page }) => {
+      await open(page, busy());
       await expect(page.locator(".channel-bots")).toBeVisible();
-      expect(await lines(page), `${size} at ${width}: lines`).toBeLessThanOrEqual(size.startsWith("large") ? 2 : 1);
-    }
-});
+      expect(await sweep(page)).toEqual([]);
+    });
 
-test("beside a list the bar shows whom a conversation is with, and wraps only where it must", async ({ page }) => {
-  await open(page, { atHome: true }, talk(2, "Maren Holt"));
-  for (const width of [601, 650, 700, 768, 901, 1024, 1280])
-    for (const size of SIZES) {
-      await page.setViewportSize({ width, height: 800 });
-      await textSize(page, size);
-      await whole(page, `${size} at ${width}`);
-      expect(await lines(page), `${size} at ${width}: lines`).toBeLessThanOrEqual(size.startsWith("large") || width === 601 ? 2 : 1);
-    }
-});
+    test("the bar shows a thread's name beside the way back", async ({ page }) => {
+      await open(page, busy());
+      await page.locator(".message").hover();
+      await page.keyboard.press("Escape");
+      await page.locator(".message").focus();
+      await page.keyboard.press("t");
+      await expect(page.locator(".channel-header .channel-name")).toHaveText("Thread");
+      expect(await sweep(page)).toEqual([]);
+    });
 
-test("beside a list a call to join leaves the name whole", async ({ page }) => {
-  await open(page, { atHome: true }, talk(2, "Maren Holt"), CALL);
-  for (const width of [601, 650, 700, 768, 901, 1024, 1280])
-    for (const size of SIZES) {
-      await page.setViewportSize({ width, height: 800 });
-      await textSize(page, size);
-      await whole(page, `${size} at ${width}`);
-    }
-});
+    test("the bar shows whom a conversation is with", async ({ page }) => {
+      await open(page, { atHome: true }, talk(2, "Maren Holt"));
+      expect(await sweep(page)).toEqual([]);
+    });
+
+    test("the bar shows whom a call to join is with", async ({ page }) => {
+      await open(page, { atHome: true }, talk(2, "Maren Holt"), CALL);
+      expect(await sweep(page)).toEqual([]);
+    });
+  });
