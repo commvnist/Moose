@@ -122,6 +122,8 @@ export class Installs {
   /** @type {Kept} */
   kept = nothingKept();
   #busy = false;
+  /// Ends with what is under way.
+  #done = Promise.resolve();
 
   /** @param {{
    *   dir: string, name: string, current: string,
@@ -218,12 +220,15 @@ export class Installs {
 
   /** Looks for newer releases, and with the person's yes fetches the one that
    * is due; `now` is the version the person asked for in the menu, which is
-   * fetched without the wait, and no other in its place. Whether one is
-   * ready. Throws where the releases page can't be asked.
+   * fetched without the wait, and no other in its place; a look under way is
+   * waited for then. Whether one is ready. Throws where the releases page can't be asked.
    */
   async look(/** @type {string | null} */ now = null) {
-    if (this.#busy) return this.kept.ready !== null;
-    this.#busy = true;
+    while (this.#busy) {
+      if (!now) return this.kept.ready !== null;
+      await this.#done;
+    }
+    const done = this.#begin();
     try {
       const newest = await this.io.newest();
       if (!newest) throw new Error("the releases page names no version");
@@ -239,8 +244,18 @@ export class Installs {
       await this.#clear();
       return this.kept.ready !== null;
     } finally {
-      this.#busy = false;
+      done();
     }
+  }
+
+  #begin() {
+    let over = () => {};
+    this.#busy = true;
+    this.#done = new Promise((resolve) => (over = resolve));
+    return () => {
+      this.#busy = false;
+      over();
+    };
   }
 
   async #fetch(/** @type {Waiting} */ { version, sums }) {
@@ -281,7 +296,7 @@ export class Installs {
   async take(hidden, within = 60_000, still = () => true) {
     const { ready } = this.kept;
     if (!ready || this.#busy) return null;
-    this.#busy = true;
+    const done = this.#begin();
     try {
       const said = await Promise.race([this.#ask(ready.version), new Promise((late) => setTimeout(late, within, null).unref())]);
       if (!said) return null;
@@ -298,7 +313,7 @@ export class Installs {
       await this.#save();
       return at;
     } finally {
-      this.#busy = false;
+      done();
     }
   }
 

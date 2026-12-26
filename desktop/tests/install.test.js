@@ -144,6 +144,16 @@ test("asked for in the menu, that version comes without the wait", async () => {
   assert.equal(await gone.installs.look("1.1.0"), false);
 });
 
+test("asked for while the app looks by itself, it comes after that", async () => {
+  const { installs } = app({ "1.1.0": offered("1.1.0") });
+  await installs.open();
+  const byItself = installs.look();
+  const askedFor = installs.look("1.1.0");
+  assert.equal(await installs.look(), false, "one that nobody asked for doesn't wait");
+  assert.deepEqual([await byItself, await askedFor], [false, true]);
+  assert.equal(installs.kept.ready?.version, "1.1.0");
+});
+
 test("nothing but what was signed for that version is taken", async () => {
   const good = offered("1.1.0");
   /** @type {Record<string, Record<string, string>>} */
