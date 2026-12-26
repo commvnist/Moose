@@ -644,6 +644,48 @@ test("a photo goes without its hidden data unless that is unticked, and one that
   expect(went.notice).toBe(null);
 });
 
+test("a file lost on its way to the server stays in the message and is sent again, a few times", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const later = g.setTimeout;
+    // Five seconds pass in a moment.
+    g.setTimeout = (run: any, ms: number, ...rest: unknown[]) => later(run, ms === 5_000 ? 50 : ms, ...rest);
+    g.puts = 0;
+    g.losing = 1;
+    g.XMLHttpRequest = class {
+      upload = {};
+      status = 204;
+      open() {}
+      setRequestHeader() {}
+      send(this: any) {
+        g.puts++;
+        later(() => (g.losing-- > 0 ? this.onerror() : this.onload()));
+      }
+    };
+    g.attach = () => g.inside.serve({ op: "attach", conversation: room, channel: 1, file: new File(["words"], "a.txt", { type: "text/plain" }) });
+    await g.attach();
+  }, ROOM);
+  const stands = () =>
+    one.worker.evaluate((room) => {
+      const g = globalThis as any;
+      return { puts: g.puts, files: g.inside.uploadsFor(room).map((u: any) => u.ready), notice: g.inside.sessionOf(room).screen.notice };
+    }, ROOM);
+  await expect.poll(stands).toEqual({ puts: 2, files: [true], notice: null });
+  await one.worker.evaluate(() => {
+    const g = globalThis as any;
+    Object.assign(g, { puts: 0, losing: 100 });
+    return g.attach();
+  });
+  await expect.poll(stands).toEqual({
+    puts: 5,
+    files: [true],
+    notice: "a.txt: Can't reach the server. Check your connection and attach the file again.",
+  });
+});
+
 /// Files chosen in `ROOM`, and what the engine is told of those sent.
 async function choosing(one: Tab) {
   await one.worker.evaluate((room) => {

@@ -63,6 +63,9 @@ export function uploadFailure(status: number, body: string): string {
   return refusalIn(body, "The server", status, "Attach the file again in a moment.");
 }
 
+/// The connection was lost on the way: nothing says the file can't be sent.
+export class PutLost extends Error {}
+
 export interface Put {
   done: Promise<void>;
   abort(): void;
@@ -78,7 +81,7 @@ export function putSealed(url: string, token: string, body: Blob, progress: (sen
     xhr.upload.onprogress = (e) => progress(e.loaded);
     xhr.onload = () =>
       xhr.status === 204 ? resolve() : reject(new Error(uploadFailure(xhr.status, xhr.responseText)));
-    xhr.onerror = () => reject(new Error("Can't reach the server. Check your connection and attach the file again."));
+    xhr.onerror = () => reject(new PutLost("Can't reach the server. Check your connection and attach the file again."));
     xhr.onabort = () => reject(new Error("removed"));
   });
   xhr.send(body);

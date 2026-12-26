@@ -83,7 +83,7 @@ import init, {
   wrap_for_password,
 } from "./wasm/moose_wasm.js";
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
-import { UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
+import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
 import { plain } from "./markdown";
@@ -6981,7 +6981,14 @@ interface Upload {
   put: (() => void) | null;
   /// Whether it waits for the connection, on which it is asked for again.
   waits?: boolean;
+  /// How often it was lost on its way while the connection seemed to stay.
+  lost?: number;
 }
+
+/// How long a file lost on its way waits, and how often it is sent again,
+/// where no new sign-in comes first.
+const PUT_AGAIN_MS = 5_000;
+const PUT_TRIES = 5;
 
 /// The connection was gone before the server made room for a file.
 class NotReached extends Problem {}
@@ -7238,6 +7245,14 @@ async function upload(u: Upload) {
     // loses the connection while a second file is looked for.
     if (e instanceof NotReached) {
       u.waits = true;
+      return push();
+    }
+    // So does one lost on its way. The server may answer here all the while,
+    // when no sign-in would send it again.
+    if (e instanceof PutLost && (u.lost = (u.lost ?? 0) + (reaches(u.where) ? 1 : 0)) < PUT_TRIES) {
+      removeBlob(u);
+      Object.assign(u, { blob: null, sent: 0, waits: true });
+      setTimeout(() => !gone() && u.waits && reaches(u.where) && void upload(u), PUT_AGAIN_MS);
       return push();
     }
     // A failed upload says why and leaves the composer.
