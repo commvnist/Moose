@@ -70,7 +70,7 @@ A mark belongs to the word before it, so "verified" follows a name, never "Onlin
 
 A row whose effect isn't plain from its name says what will happen in the line under it ("Its messages go with it.").
 
-Names people chose can be long. In a list, a header or a button they are cut with "…", and the whole name is in a tooltip or one press away; in a title or a question they wrap. A count, a mark or a button beside a name never gives way to it. In the bar over a conversation everything else gives way first: the topic, the names of bots, the word "Encrypted", and then the lock, which is always so. Where the name and the buttons still don't fit, the buttons go on a line of their own, together. No layout rests on the length of a word, the app's name included, which the code takes from `name.ts` (`name.js` in the desktop app).
+Names people chose can be long. In a list, a header or a button they are cut with "…", and the whole name is in a tooltip or one press away; in a title or a question they wrap. A count, a mark or a button beside a name never gives way to it. In the bar over a conversation everything else gives way first: the topic, the word "Encrypted", the lock, which is always so, and then the names of bots or how someone is. Where the name and the buttons alone don't fit beside each other, the buttons go on a line of their own, together. No layout rests on the length of a word, the app's name included, which the code takes from `name.ts` (`name.js` in the desktop app).
 
 ## Type
 

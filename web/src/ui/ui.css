@@ -411,6 +411,11 @@ button.surface-item.active:hover:not(:disabled) {
     padding-right: var(--space-8);
   }
 
+  .channel-lead,
+  .channel-tools {
+    gap: 0;
+  }
+
   .channel-header .back {
     margin-left: calc(-1 * var(--space-12));
   }
@@ -537,72 +542,11 @@ button.surface-item.active:hover:not(:disabled) {
   }
 }
 
-/* -- The bar over a conversation where it is narrow ---------------------------- */
-
-/* Where it is narrower than --both, as with large text, the name has a line of
-   its own and the buttons the next; the lock, which is always so, makes way
-   well before. A phone on its side is too low to spare a line. */
-@media not ((orientation: landscape) and (width > 37.5em) and (max-height: 31.25em)) {
-  .channel-header:has(> .channel-title) {
-    --both: 19rem;
-    /* Far above nothing where it is narrower, far below where not. */
-    --wraps: calc((var(--both) - 100%) * 999);
-    --locks: calc((100% - var(--both) - 7rem) * 999);
-    flex-wrap: wrap;
-    justify-content: flex-end;
-  }
-
-  .channel-header:has(.call-start > .primary) {
-    --both: 27.5rem;
-  }
-
-  .channel-title {
-    flex-basis: clamp(0px, var(--wraps), 100%);
-    padding-top: max(0px, min(var(--space-4), var(--wraps)));
-  }
-
-  .channel-header > .lock {
-    flex-shrink: 0;
-    max-width: clamp(0px, var(--locks), 100%);
-    padding-inline: max(0px, min(var(--space-8), var(--locks)));
-    overflow: hidden;
-  }
-}
-
-/* "Join" stands without the words before it. */
-@media (max-width: 56.25em) {
-  .channel-header:has(.call-start > .primary) {
-    --both: 22rem;
-  }
-}
-
-@media (max-width: 37.5em) {
-  .channel-header:has(> .channel-title) {
-    --both: 20rem;
-  }
-
-  .channel-header:has(.call-start > .primary) {
-    --both: 24rem;
-  }
-
-  /* The way back stands on the name's line. */
-  .channel-title {
-    max-width: calc(100% - var(--space-32));
-    margin-right: 0;
-    padding-top: 0;
-  }
-
-  .channel-header > .lock {
-    display: none;
-  }
-}
-
 /* -- Very large text on a phone -------------------------------------------- */
 
 /* Names and words get the width: things stack, and what only repeats what
    is known makes way. */
 @media (max-width: 17em) {
-  .lock,
   .channel-title > .muted,
   .channel-title .sigil {
     display: none;
