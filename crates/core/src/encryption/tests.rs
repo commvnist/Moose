@@ -5019,6 +5019,70 @@ fn key_package_with_leaf_key(person: &Person, key: &[u8]) -> KeyPackage {
 }
 
 #[test]
+fn a_key_package_no_commit_can_add_keeps_nobody_else_out() {
+    let (owner, carol, bob, mallory) = (Person::new(), Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    for person in [&carol, &bob, &mallory] {
+        log.admit(&owner, person);
+    }
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let sent = |package: KeyPackage| MlsMessageOut::from(package).to_bytes().unwrap();
+    let carols = |group: &Group| {
+        let mut members = group.mls.members();
+        let leaf = members.find(|m| m.signature_key == carol.device_key().as_bytes());
+        leaf.unwrap().encryption_key
+    };
+    // Built as `able` says, by the device itself.
+    let built = |able: Capabilities| {
+        let device = mallory.device();
+        let package = KeyPackage::builder().leaf_node_capabilities(able).build(
+            CIPHERSUITE,
+            &device.provider,
+            &DeviceSigner(&device.key),
+            device.credential(),
+        );
+        sent(package.unwrap().key_package().clone())
+    };
+    let bobs = bob.device().key_package().unwrap();
+    type Bad<'a> = &'a dyn Fn(&Group) -> Vec<u8>;
+    let bad: [Bad; 3] = [
+        // With the key of a leaf there, or of another package.
+        &|group| sent(key_package_with_leaf_key(&mallory, &carols(group))),
+        &|_| {
+            let bobs = verify_key_package(&Provider::default(), &bobs).unwrap();
+            let key = leaf_key(bobs.leaf_node()).unwrap();
+            sent(key_package_with_leaf_key(&mallory, &key))
+        },
+        // Of an app that knows of no heads.
+        &|_| {
+            built(
+                Capabilities::builder()
+                    .ciphersuites(vec![CIPHERSUITE])
+                    .build(),
+            )
+        },
+    ];
+    for (n, bad) in bad.iter().enumerate() {
+        let (owner_device, mut group, _) = group_of(&owner, &[&carol], &readers);
+        let bad = bad(&group);
+        let packages = |d: &PublicKey| match *d {
+            d if d == bob.device_key() => Some(bobs.clone()),
+            d if d == mallory.device_key() => Some(bad.clone()),
+            _ => None,
+        };
+        let made = owner_device.reconcile(&mut group, &readers, &packages, false);
+        assert!(made.unwrap().is_some(), "{n}");
+        group.merge_own_commit(&owner_device).unwrap();
+        let inside: BTreeSet<_> = group.members().into_iter().map(|(who, _)| who).collect();
+        assert!(inside.is_superset(&[owner.id(), carol.id()].into()));
+        // Of two packages with one key, the first is added.
+        assert_eq!(inside.len(), 3, "{n}");
+        assert!(n == 1 || inside.contains(&bob.id()), "{n}");
+    }
+}
+
+#[test]
 fn a_tree_holding_a_key_not_of_the_suites_length_is_refused_by_joiners_and_members() {
     let (owner, carol, bob, mallory) = (Person::new(), Person::new(), Person::new(), Person::new());
     let mut log = Log::found(&owner);

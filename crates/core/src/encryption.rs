@@ -1110,6 +1110,7 @@ impl Device {
     ) -> Result<Option<Commit>, EncryptionError> {
         let mut present = BTreeSet::new();
         let mut removals = Vec::new();
+        let mut used = BTreeSet::new();
         for member in group.mls.members() {
             match self
                 .verified
@@ -1120,6 +1121,7 @@ impl Device {
                         && (device == self.device_key() || !renew.contains(&device)) =>
                 {
                     present.insert(device);
+                    used.insert(member.encryption_key);
                 }
                 _ => removals.push(member.index),
             }
@@ -1141,7 +1143,7 @@ impl Device {
             ) else {
                 continue;
             };
-            if key == *device && owner == *identity {
+            if key == *device && owner == *identity && fits_beside(&package, &mut used) {
                 adds.push(package);
             }
         }
@@ -1720,6 +1722,40 @@ fn verify_key_package(provider: &Provider, bytes: &[u8]) -> Result<KeyPackage, E
         return Err(EncryptionError::Malformed);
     }
     Ok(package)
+}
+
+/// A leaf's encryption key, which OpenMLS gives only encoded.
+fn leaf_key(leaf: &LeafNode) -> Option<Vec<u8>> {
+    let encoded = leaf.encryption_key().tls_serialize_detached().ok()?;
+    let key = HpkePublicKey::tls_deserialize_exact(encoded).ok()?;
+    Some(key.as_slice().to_vec())
+}
+
+/// Whether a commit can add `package` beside leaves and packages with the
+/// keys in `used`, which gets its own if so. MLS refuses a whole commit for
+/// one package that can't be added, so such a package is left out.
+fn fits_beside(package: &KeyPackage, used: &mut BTreeSet<Vec<u8>>) -> bool {
+    let leaf = package.leaf_node();
+    let able = leaf.capabilities();
+    let knows = |e: ExtensionType| able.extensions().contains(&e);
+    let Some(leaf_key) = leaf_key(leaf) else {
+        return false;
+    };
+    let own = [leaf_key, package.hpke_init_key().as_slice().to_vec()];
+    let fits = package.ciphersuite() == CIPHERSUITE
+        && able.versions().contains(&ProtocolVersion::Mls10)
+        && able.ciphersuites().contains(&CIPHERSUITE.into())
+        && able.credentials().contains(&CredentialType::Basic)
+        && knows(ExtensionType::Unknown(HEAD_EXTENSION))
+        && leaf
+            .extensions()
+            .iter()
+            .all(|e| matches!(e, Extension::Unknown(..)) && knows(e.extension_type()))
+        && own.iter().all(|key| !used.contains(key));
+    if fits {
+        used.extend(own);
+    }
+    fits
 }
 
 /// A commit to send, and the welcome for the devices it adds with the
