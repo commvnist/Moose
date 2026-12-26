@@ -13862,7 +13862,12 @@ async function authed(token: string, method: string, path: string, body?: unknow
     void readNotices();
     void helpers.read();
   }
-  if (response.status !== 401 || own !== saved?.token) return response;
+  if (response.status !== 401) return response;
+  if (own !== saved?.token) {
+    // Renewed while this was on its way, which ended the one it went with.
+    const since = signInsHere.current(own);
+    return since !== own && since === saved?.token ? sentAs(since, method, path, body, headers) : response;
+  }
   const said = (await response.clone().json().catch(() => null)) as { code?: string } | null;
   // Any other says that a proof was wrong.
   if (said?.code && said.code !== "NOT_AUTHENTICATED") return response;

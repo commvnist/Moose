@@ -695,6 +695,27 @@ test("the recovery key used to get back in isn't kept once the account has new k
   expect(await kept()).toBeNull();
 });
 
+test("a request that went as another tab renewed the sign-in goes again with the new one", async ({ context }) => {
+  await device(context, false, { token: "the old", vaultKey: null });
+  const app = await tab(context);
+  const answer = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const went: string[] = [];
+    g.fetch = async (path: string, how: any) => {
+      if (path !== "/v1/push/key") throw new TypeError("offline");
+      const by = how.headers.authorization;
+      went.push(by);
+      if (by !== "Bearer the old") return Response.json({ key: "a key" });
+      new BroadcastChannel("moose-sign-in").postMessage({ was: "the old", kept: { token: "the new", at: Date.now(), renewed: Date.now() } });
+      while (g.inside.saved().token === "the old") await new Promise((done) => setTimeout(done, 20));
+      return Response.json({ code: "NOT_AUTHENTICATED", message: "You're signed out. Sign in again." }, { status: 401 });
+    };
+    const key = await g.inside.serve({ op: "pushKey" }).catch((e: Error) => e.message);
+    return { key, went };
+  });
+  expect(answer).toEqual({ key: "a key", went: ["Bearer the old", "Bearer the new"] });
+});
+
 /// Files chosen in `ROOM`, and what the engine is told of those sent.
 async function choosing(one: Tab) {
   await one.worker.evaluate((room) => {
