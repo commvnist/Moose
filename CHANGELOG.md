@@ -19,8 +19,9 @@ doesn't exist.
 - **Someone who may only read a channel gets back in by themselves** when their
   device couldn't follow a change of its encryption. The server and somebody
   who may write there need this version.
-- **Names and statuses are held up for an hour at most** by a member who makes
-  keys and tells nobody, and new names after a lost key only once per member.
+- **Names and statuses are held up for an hour at most at a time** by a member
+  who makes keys and tells nobody, and new names after a lost key only once per
+  member.
 - **A suspended account can send for about an hour at most,** no longer two. The
   same goes for a device removed from an account with very many removed.
 - **Nobody can list a device that is signed in to somebody else's account** on

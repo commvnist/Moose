@@ -159,8 +159,8 @@ server sees is under [Security model](README.md#security-model).
 - **Anyone with an account** can learn from the refusal of a push address
   whether a name exists in the server's own network, for a few names a minute.
 - **A member with a changed app** can hold up names or statuses for others for
-  up to an hour, or new names for up to three days where nobody has the key to
-  the old ones. They can have a channel's encryption start anew several times an
+  up to an hour at a time, or new names for up to three days where nobody has the
+  key to the old ones. They can have a channel's encryption start anew several times an
   hour. They can also claim another person's device as theirs, so that it isn't
   let in, but only one that the server hasn't seen that person use, such as that
   of somebody invited to a conversation from another server. They read nothing by
