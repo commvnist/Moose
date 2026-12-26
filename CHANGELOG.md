@@ -16,8 +16,8 @@ computers and Android have fixes of their own.
 ### Changed
 
 - **Large communities are much quicker.** With hundreds of members and channels,
-  a message, a key press or an upload no longer has the app draw every row
-  again, and the app opens sooner where there are many channels.
+  a message, a reaction, a status or an upload no longer has the app draw every
+  row again, which takes it a third to a half of the time.
 - **Whom you're talking to stays readable on a phone.** The name at the top of a
   conversation comes first, at every text size. The rest gives way, and the
   lock that said the same in every conversation isn't shown on phones.
