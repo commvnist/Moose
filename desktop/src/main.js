@@ -833,9 +833,10 @@ async function hold() {
   return () => all.forEach((one) => one.isDestroyed() || one.send("moose:hold", false));
 }
 
-/// Whether a call is in any window, also in that an account moves in; or that or something on its way.
-const anyBusy = () => anyCall() || [...pages.values()].some(({ busy }) => busy);
-const anyCall = () => [...pages.values()].some(({ call }) => call) || BrowserWindow.getAllWindows().some((one) => one.webContents.isCurrentlyAudible());
+/// Whether a call is in any window, also in that an account moves in.
+const anyCall = () => [...pages.values()].some(({ call }) => call);
+/// Or something on its way, or heard: a call's last sound, a song.
+const anyBusy = () => anyCall() || [...pages.values()].some(({ busy }) => busy) || BrowserWindow.getAllWindows().some((one) => one.webContents.isCurrentlyAudible());
 
 /// The updates that install themselves (selfUpdate.js), where they can.
 /** @type {ReturnType<typeof selfUpdate> | null} */

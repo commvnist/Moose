@@ -6,7 +6,7 @@
 // listed what goes.
 
 import { clearCoder, onlyColours, onlyColoursIn, onlyColoursOf, packed, unpacked } from "./profile";
-import { ascii, type Box, boxes, boxesAndRest, type Bytes, bytesOf, clearTimes, Damaged, keep, MOST_NUMBERS, MOST_PIECES, need, overwriteBetween, viewOf } from "./bytes";
+import { ascii, type Box, boxes, boxesAndRest, type Bytes, bytesOf, clearName, clearTimes, Damaged, keep, MOST_NUMBERS, MOST_PIECES, need, overwriteBetween, viewOf } from "./bytes";
 
 // -- Which way up -------------------------------------------------------------------
 
@@ -369,6 +369,7 @@ function overwriteNotes(b: Bytes, within: Box) {
         onlyColoursOf(b, entry);
       }
     }
+    else if (box.kind === "hdlr") clearName(b, box);
     else if (box.kind === "mvhd" || box.kind === "tkhd" || box.kind === "mdhd") clearTimes(b, box);
     else if (box.kind === "udta" || box.kind === "meta" || box.kind === "uuid") {
       b.set(bytesOf("free"), box.at + 4);
@@ -392,6 +393,7 @@ function overwriteItems(b: Bytes, meta: Box): [number, number][] {
   need(!!named && !!placed);
   for (const part of parts) {
     if (!META_KEPT.includes(part.kind)) b.fill(0, part.from, part.end);
+    if (part.kind === "hdlr") clearName(b, part);
     if (part.kind !== "iprp") continue;
     const inside = [...boxes(b, part.from, part.end)];
     for (const list of inside) {

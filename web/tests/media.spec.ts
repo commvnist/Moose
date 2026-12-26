@@ -175,6 +175,13 @@ test("a film loses its places, times, maker and names, where they stand, and pla
     expect(left.includes(picture)).toBe(true);
     expect(await seen(page, left, "video/mp4")).toBe(before);
   }
+  // So does a track of pictures that isn't the film itself: how much shows through, or a cover.
+  for (const kind of ["auxv", "pict"]) {
+    const other = film(picture);
+    other.write(kind, other.indexOf("vide"), "latin1");
+    const left = await clean(other, "video/mp4");
+    for (const gone of [SECRET, "GoPr", "appl"]) expect(left.includes(gone), `${kind} ${gone}`).toBe(false);
+  }
   const whole = film(picture);
   // What stands after the film in no box is cut off; a film cut short is refused.
   expect((await clean(cat(whole, text(`${SECRET}SEFT`)), "video/mp4")).equals(await clean(whole, "video/mp4"))).toBe(true);

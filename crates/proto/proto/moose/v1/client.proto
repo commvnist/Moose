@@ -115,6 +115,9 @@ message ClientState {
 message GroupLeft {
   uint64 group = 1;
   uint64 epoch = 2;
+  // SHA-256 of the commit at that epoch. Where the server holds another one
+  // there, it was put back to an older backup.
+  bytes commit_hash = 3;
 }
 
 // Holds until the owner or two moderators are seen later than `since`; to

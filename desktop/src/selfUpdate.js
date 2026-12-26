@@ -53,13 +53,27 @@ export function selfUpdate(installs, on) {
   /** @type {string | null} */
   let wanted = null;
   let unseenSince = Date.now();
+  /// The person asked for a version, and has no answer yet: it comes also from the tray.
+  let theirs = false;
+  /// What they asked for while the app was about to end, for where it doesn't.
+  /** @type {(() => void) | null} */
+  let later = null;
   /// Why what the person asked for couldn't be, until they were told.
   /** @type {{ message: string, detail: string } | null} */
   let notice = null;
   let waiting = false;
 
-  /// Tells once there is no call and nothing is heard any more: the page's own
-  /// word that a call ended comes while its last sound still plays.
+  /// The app stays: what was asked for meanwhile has its turn.
+  function stays() {
+    leaving = false;
+    const next = later;
+    later = null;
+    next?.();
+  }
+
+  /// Tells once what it waits for is over. By itself also not before nothing is
+  /// heard any more: the page's own word that a call ended comes while its last
+  /// sound still plays.
   function tellOnceFree() {
     if (waiting) return;
     waiting = true;
@@ -78,6 +92,8 @@ export function selfUpdate(installs, on) {
     let release = () => {};
     /// Asked at the last moment: from its true on until the app ends no page can begin a call.
     const goes = async () => {
+      // A call that began meanwhile isn't made deaf to its buttons first.
+      if (!still()) return false;
       release = await on.hold();
       return still();
     };
@@ -87,7 +103,7 @@ export function selfUpdate(installs, on) {
       full = folder ? { folder, kept: true } : null;
       const file = full ? null : await installs.take(hidden, within, still, asked);
       if (!file) {
-        leaving = false;
+        stays();
         const none = full !== null;
         if (asked) sayFull();
         else if (none) tell();
@@ -110,7 +126,7 @@ export function selfUpdate(installs, on) {
       else {
         release();
         await installs.putOff().catch((error) => console.error(`couldn't keep that the update waits: ${error}`));
-        leaving = false;
+        stays();
         return false;
       }
     } catch (error) {
@@ -119,7 +135,7 @@ export function selfUpdate(installs, on) {
       failed = installs.kept.trying;
       await installs.failed().catch(() => {});
       on.changed();
-      leaving = false;
+      stays();
       tell();
     }
     return true;
@@ -129,6 +145,8 @@ export function selfUpdate(installs, on) {
   /// isn't ended for it, nor one that begins meanwhile: they are asked again after that.
   /// What was on its way as they asked doesn't hold it back: a message that failed always is.
   async function applyNow(/** @type {string} */ version, /** @type {() => void} */ otherwise) {
+    // By itself it may yet give way, as to a window that was opened.
+    if (leaving) return void (later = () => void applyNow(version, otherwise));
     let met = false;
     const before = on.busy();
     const still = () => !(met ||= on.inCall() || (!before && on.busy()));
@@ -159,15 +177,15 @@ export function selfUpdate(installs, on) {
   /// its way.
   function tell() {
     if (asking || leaving) return;
-    if (notice || wanted || failed ? on.inCall() : on.busy()) return tellOnceFree();
+    if (theirs || notice || wanted || failed ? on.inCall() : on.busy()) return tellOnceFree();
     const over = on.window();
     if (notice) {
       const say = notice;
       notice = null;
       return ask(over, { type: "info", buttons: ["OK"], ...say }, () => {});
     }
-    if (!over) return;
-    if (full) {
+    if (!over && !theirs) return;
+    if (over && full) {
       const where = full.folder;
       full = null;
       return ask(over, {
@@ -179,6 +197,7 @@ export function selfUpdate(installs, on) {
     const say = wanted && !failed && installs.kept.ready?.version === wanted ? { what: "ready", version: wanted } : toSay(installs.kept, { failed, asks: ASKS });
     if (!say) return;
     const { what, version } = say;
+    if (!over && what !== "failed" && version !== wanted) return;
     if (what === "tell") return on.tell(version);
     if (what === "failed") {
       return ask(over, {
@@ -218,6 +237,8 @@ export function selfUpdate(installs, on) {
   /// It can come while the person types, so Enter and Escape are the last button, which does the least.
   function ask(/** @type {BrowserWindow | null} */ over, /** @type {import("electron").MessageBoxOptions & { buttons: string[] }} */ options, /** @type {(answer: number) => unknown} */ then) {
     asking = true;
+    // What is still being fetched for them has its answer yet to come.
+    theirs &&= fetching;
     const last = options.buttons.length - 1;
     const all = { ...options, defaultId: last, cancelId: last, noLink: true };
     void (over ? dialog.showMessageBox(over, all) : dialog.showMessageBox(all))
@@ -266,6 +287,7 @@ export function selfUpdate(installs, on) {
     const version = installs.kept.ready?.version;
     if (!version) return;
     notice = null;
+    theirs = true;
     await applyNow(version, () =>
       notNow(`${APP} ${version} wasn't installed`, installs.kept.ready ? "Check your connection and try again later." : "It isn't offered any more. Nothing was changed."),
     );
@@ -273,20 +295,21 @@ export function selfUpdate(installs, on) {
 
   /// The version the menu named, without the wait.
   async function now(/** @type {string} */ version) {
-    fetching = true;
+    fetching = theirs = true;
+    const before = on.busy();
     // Of an earlier try: it may go well by now.
     full = notice = null;
     on.changed();
     await look(version);
     fetching = false;
     on.changed();
-    // The one that was ready was chosen meanwhile.
-    if (leaving) return;
+    // The one that was ready is being installed: this one, if that comes to nothing.
+    if (leaving) return void (later = () => void now(version));
     if (full) return sayFull();
     const without = () => notNow(`${APP} couldn't get version ${version}`, "Check your connection and try again later.");
     if (installs.kept.ready?.version !== version) return without();
-    // It can have taken hours, and a call may have begun since.
-    if (!on.busy()) return applyNow(version, without);
+    // It can have taken hours, and a call may have begun since, or something been sent.
+    if (!on.inCall() && (before || !on.busy())) return applyNow(version, without);
     wanted = version;
     tell();
   }
