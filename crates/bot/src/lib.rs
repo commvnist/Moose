@@ -408,7 +408,7 @@ fn unreached(server: &str, url: &str, error: &str) -> String {
     let path = url.splitn(4, '/').nth(3).unwrap_or_default();
     let mut error = error.replace(url, server);
     if !path.is_empty() {
-        error = error.replace(path, "â€¦");
+        error = error.replace(path, "…");
     }
     error
 }
@@ -782,6 +782,8 @@ impl Session<'_> {
         pause: &mut Duration,
     ) -> Ended {
         let mut save = tokio::time::interval(SAVE_EVERY);
+        // Not made up for: after a quiet night each change would be saved.
+        save.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ping =
             tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
         let mut heard_at = tokio::time::Instant::now();
@@ -1121,6 +1123,46 @@ mod tests {
         let (came, [early, late]) = connections("quiet", Fate::Quiet).await;
         assert_eq!(came, 1);
         assert_eq!(early, late, "the state was written though nothing changed");
+    }
+
+    /// Ten changes in half a second, after five quiet seconds.
+    #[tokio::test]
+    async fn a_bot_quiet_then_busy_saves_its_state_once_in_a_while() {
+        let dir = std::env::temp_dir().join(format!("moose-bot-busy-{}", std::process::id()));
+        State::init(&dir, "Weather").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            server: "chat.example".into(),
+            gateway: Some(format!("ws://{}/", listener.local_addr().unwrap())),
+            forward: None,
+        };
+        let (incoming, _heard) = mpsc::unbounded_channel();
+        let (outgoing, asked) = mpsc::unbounded_channel();
+        let answering = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(_)) = socket.next().await {}
+            panic!("the bot hung up");
+        };
+        let changing = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let mut written = std::collections::BTreeSet::new();
+            for _ in 0..10 {
+                let text = "hello".to_owned();
+                outgoing.send(Outgoing::Send { channel: 1, text }).unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let file = std::fs::metadata(dir.join(STATE_FILE)).unwrap();
+                written.insert(file.modified().unwrap());
+            }
+            written.len()
+        };
+        let written = tokio::select! {
+            ended = run(&dir, config, incoming, asked) => panic!("the bot ended: {ended:?}"),
+            () = answering => unreachable!(),
+            written = changing => written,
+        };
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(written <= 3, "the state was written {written} times");
     }
 
     const DOOR: &str = "0123456789abcdef0123456789abcdef";
