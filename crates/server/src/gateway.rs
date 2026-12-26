@@ -9,6 +9,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request, response::Result as Reply};
@@ -820,6 +821,27 @@ struct Unsigned {
     allowance: Arc<crate::metered::Allowance>,
 }
 
+/// A connection's way to its client. One that stops reading, as an app its
+/// phone put to sleep, is closed, and gives back what is held for it: each
+/// frame has an allowance and the time its size takes on the slowest link.
+struct ToClient {
+    socket: SplitSink<WebSocket, WsMessage>,
+    allowance: Duration,
+    slowest_link: u64,
+}
+
+impl ToClient {
+    async fn send(&mut self, message: WsMessage) -> Result<(), &'static str> {
+        let size = reply_len(&message) as u64;
+        let bound = self.allowance + Duration::from_secs(size / self.slowest_link);
+        match tokio::time::timeout(bound, self.socket.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("send failed"),
+            Err(_) => Err("not taken in time"),
+        }
+    }
+}
+
 async fn run(
     app: Arc<App>,
     socket: WebSocket,
@@ -834,15 +856,19 @@ async fn run(
         mut place,
         allowance,
     } = unsigned;
-    let (mut tx, mut rx) = socket.split();
+    let (tx, mut rx) = socket.split();
+    let mut tx = ToClient {
+        socket: tx,
+        allowance: app.config.large_reply_timeout,
+        slowest_link: app.config.slowest_link_bytes_per_second.max(1),
+    };
     let nonce: [u8; 32] = random_bytes();
     let challenge = pb::Challenge {
         nonce: nonce.to_vec(),
         server_name: app.config.domain.to_string(),
     };
     tx.send(frame(0, pb::server_frame::Frame::Challenge(challenge)))
-        .await
-        .map_err(|_| "send failed")?;
+        .await?;
 
     // Authentication.
     let first = tokio::select! {
@@ -995,8 +1021,7 @@ async fn run(
         tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
     }
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
-        .await
-        .map_err(|_| "send failed")?;
+        .await?;
 
     // Requests and events. Any frame from the client, a ping included,
     // keeps the connection open for another idle timeout (120 seconds;
@@ -1044,7 +1069,7 @@ async fn run(
                                     tx.send(WsMessage::Binary(out.frame.clone())).await?;
                                 }
                             }
-                            Ok::<_, axum::Error>(())
+                            Ok::<_, &str>(())
                         };
                         let _ = tokio::time::timeout(Duration::from_secs(1), told).await;
                         let _ = tx.send(try_again(5, OPEN_FROM_NETWORK)).await;
@@ -1061,13 +1086,13 @@ async fn run(
                 // it names or whether that space exists.
                 if let Err(wait) = limit.take(tokio::time::Instant::now().into_std()) {
                     let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again {}.", wait::after(wait)));
-                    tx.send(to.error(request.request_id, &e, "request rate")).await.map_err(|_| "send failed")?;
+                    tx.send(to.error(request.request_id, &e, "request rate")).await?;
                     continue;
                 }
                 // For a conversation's hub, through the replica kept here.
                 if let Some(Request::ToHub(t)) = request.request {
                     if let Some(reply) = relays.take(request.space, request.request_id, t).await {
-                        tx.send(reply).await.map_err(|_| "send failed")?;
+                        tx.send(reply).await?;
                     }
                     continue;
                 }
@@ -1077,17 +1102,17 @@ async fn run(
                     let now = tokio::time::Instant::now().into_std();
                     if let Err(wait) = idle_limit.take(now) {
                         let e = ApiError::new(ErrorCode::RateLimited, format!("Slow down. Try again {}.", wait::after(wait)));
-                        tx.send(to.error(request.request_id, &e, "set idle rate")).await.map_err(|_| "send failed")?;
+                        tx.send(to.error(request.request_id, &e, "set idle rate")).await?;
                         continue;
                     }
-                    tx.send(to.reply(request.request_id, Reply::Ok(pb::Empty {}))).await.map_err(|_| "send failed")?;
+                    tx.send(to.reply(request.request_id, Reply::Ok(pb::Empty {}))).await?;
                     if let Some(in_use) = &mut in_use {
                         in_use.set(!set.idle);
                         // One that just came hears how it is, not only of
                         // changes.
                         let used = crate::bus::is_used(&app, &session.identity).await;
                         let out = crate::presence::use_event(session.identity, used);
-                        tx.send(WsMessage::Binary(out.frame.clone())).await.map_err(|_| "send failed")?;
+                        tx.send(WsMessage::Binary(out.frame.clone())).await?;
                     }
                     continue;
                 }
@@ -1100,7 +1125,7 @@ async fn run(
                     && app.community.is_banned(&session.identity).await
                     && app.community.community_moved().await.is_none()
                 {
-                    tx.send(to.error(request.request_id, &ApiError::banned(), "banned")).await.map_err(|_| "send failed")?;
+                    tx.send(to.error(request.request_id, &ApiError::banned(), "banned")).await?;
                     continue;
                 }
                 let opening = matches!(request.request, Some(Request::OpenSpace(_)));
@@ -1115,24 +1140,24 @@ async fn run(
                                 tracing::warn!(error = %e, space = request.space, "resuming a conversation's copy failed");
                             }
                             let e = ApiError::landing();
-                            tx.send(to.error(request.request_id, &e, "space landing")).await.map_err(|_| "send failed")?;
+                            tx.send(to.error(request.request_id, &e, "space landing")).await?;
                             continue;
                         }
                         Ok(Lookup::Missing) => {
-                            tx.send(to.error(request.request_id, &not_open(), "no such space")).await.map_err(|_| "send failed")?;
+                            tx.send(to.error(request.request_id, &not_open(), "no such space")).await?;
                             continue;
                         }
                         Err(e @ crate::error::ServerError::SetAside(_)) => {
-                            tx.send(to.error(request.request_id, &ApiError::set_aside(), &e.to_string())).await.map_err(|_| "send failed")?;
+                            tx.send(to.error(request.request_id, &ApiError::set_aside(), &e.to_string())).await?;
                             continue;
                         }
                         Err(e) => {
-                            tx.send(to.error(request.request_id, &ApiError::internal(), &e.to_string())).await.map_err(|_| "send failed")?;
+                            tx.send(to.error(request.request_id, &ApiError::internal(), &e.to_string())).await?;
                             continue;
                         }
                     }
                 } else {
-                    tx.send(to.error(request.request_id, &not_open(), "space not opened")).await.map_err(|_| "send failed")?;
+                    tx.send(to.error(request.request_id, &not_open(), "space not opened")).await?;
                     continue;
                 };
                 let community: &CommunityService = space.as_deref().unwrap_or(&app.community);
@@ -1144,13 +1169,13 @@ async fn run(
                     {
                         assembly = None;
                         let reply = to.error(request.request_id, &ApiError::not_a_member(), "commit part");
-                        tx.send(reply).await.map_err(|_| "send failed")?;
+                        tx.send(reply).await?;
                         continue;
                     }
                     Some(Request::SubmitCommitPart(part)) => {
                         match take_part(&app, session.identity, &mut assembly, to, request.request_id, part) {
                             Part::Answer(reply) => {
-                                tx.send(reply).await.map_err(|_| "send failed")?;
+                                tx.send(reply).await?;
                                 continue;
                             }
                             Part::Whole(commit) => pb::ClientFrame {
@@ -1182,7 +1207,7 @@ async fn run(
                                 .await;
                         to.reply(request.request_id, Reply::Ready(ready))
                     };
-                    tx.send(response).await.map_err(|_| "send failed")?;
+                    tx.send(response).await?;
                     continue;
                 }
                 // Replies that can reach the frame limit wait their turn, so
@@ -1203,7 +1228,7 @@ async fn run(
                                     "Too many downloads at once. The app will try again in a moment.",
                                 );
                                 let reply = to.error(request.request_id, &busy, "large replies per member");
-                                tx.send(reply).await.map_err(|_| "send failed")?;
+                                tx.send(reply).await?;
                                 continue;
                             }
                         }
@@ -1230,44 +1255,19 @@ async fn run(
                 } else {
                     response
                 };
-                if large.is_some() {
-                    // A connection that stops reading gives back its share
-                    // of the allowance by being closed.
-                    // The bound grows with the reply's size on the slowest link.
-                    let bound = app.config.large_reply_timeout
-                        + Duration::from_secs(
-                            reply_len(&response) as u64
-                                / app.config.slowest_link_bytes_per_second.max(1),
-                        );
-                    tokio::time::timeout(bound, tx.send(response))
-                        .await
-                        .map_err(|_| "large reply not taken in time")?
-                        .map_err(|_| "send failed")?;
-                } else {
-                    tx.send(response).await.map_err(|_| "send failed")?;
-                }
+                tx.send(response).await?;
                 drop(large);
             }
             Some(relayed) = from_relays.recv() => {
                 let crate::relay::ToDevice { frame, held } = relayed;
-                // As for a large reply: a connection that stops reading
-                // gives back what is held for it by being closed.
-                let bound = app.config.large_reply_timeout
-                    + Duration::from_secs(
-                        reply_len(&frame) as u64
-                            / app.config.slowest_link_bytes_per_second.max(1),
-                    );
-                tokio::time::timeout(bound, tx.send(frame))
-                    .await
-                    .map_err(|_| "relayed frame not taken in time")?
-                    .map_err(|_| "send failed")?;
+                tx.send(frame).await?;
                 drop(held);
             }
             event = events.recv() => {
                 match event {
                     Ok(out) => {
                         if opened.contains(&out.space) && out.reaches(&session.identity, &session.device) {
-                            tx.send(WsMessage::Binary(out.frame.clone())).await.map_err(|_| "send failed")?;
+                            tx.send(WsMessage::Binary(out.frame.clone())).await?;
                         }
                     }
                     // A client that fell behind reconnects and catches up from the log.
@@ -1318,7 +1318,7 @@ async fn run(
                 return Err("fan-out interrupted");
             }
             response = held.due() => {
-                tx.send(response).await.map_err(|_| "send failed")?;
+                tx.send(response).await?;
             }
             () = async {
                 match &in_use {
@@ -1341,7 +1341,7 @@ async fn run(
             }
             // Behind the event it is to follow.
             () = line.due(), if events.is_empty() => {
-                tx.send(WsMessage::Ping(line.ask())).await.map_err(|_| "send failed")?;
+                tx.send(WsMessage::Ping(line.ask())).await?;
             }
             () = &mut idle => {
                 line.end = crate::missed::End::Idle;

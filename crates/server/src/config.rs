@@ -27,13 +27,12 @@ pub struct Config {
     /// counts as missed, and to come back after its connection ended
     /// (missed.rs). Not read from the environment.
     pub answer_within: std::time::Duration,
-    /// How long a reply that may approach the frame limit (commits, a
-    /// welcome) may take to send, beyond the time its size needs on the
-    /// slowest link, before the connection is closed. Not read from the
+    /// How long a frame may take to send, beyond the time its size needs on
+    /// the slowest link, before the connection is closed. Not read from the
     /// environment.
     pub large_reply_timeout: std::time::Duration,
-    /// The slowest link a large reply is given time for, in bytes a
-    /// second (1 Mbit/s): its bound grows by its size at this rate.
+    /// The slowest link a frame is given time for, in bytes a second
+    /// (1 Mbit/s): its bound grows by its size at this rate.
     pub slowest_link_bytes_per_second: u64,
     /// The size of every part of a commit sent in parts but the last,
     /// which may be smaller (`COMMIT_PART_BYTES`, 8 MiB). Not read from

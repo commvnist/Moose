@@ -2029,3 +2029,35 @@ async fn only_the_owner_is_told_how_the_machine_is_doing() {
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// An app put to sleep by its phone answers for its connection and takes in
+/// nothing: it is let go, and no longer shown as here.
+#[tokio::test]
+async fn a_connection_that_takes_in_no_events_is_let_go() {
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.large_reply_timeout = std::time::Duration::from_secs(1);
+    })
+    .await;
+    let (asleep, awake) = (Person::new(), Person::new());
+    let (_sleeping, _) = Client::login(&server, &asleep).await;
+    let (mut reading, _) = Client::login(&server, &awake).await;
+    // More than the system keeps for a connection.
+    for _ in 0..200 {
+        for person in [&asleep, &awake] {
+            let event = pb::event::Event::Message(pb::StoredMessage {
+                envelope: vec![7; 64 * 1024],
+                ..Default::default()
+            });
+            (server.app.events).send_here(moose_server::Outgoing::to_identity(person.id(), event));
+        }
+        reading.event().await;
+    }
+    let here = |p: &Person| server.app.presence.lock().unwrap().contains_key(&p.id());
+    let started = std::time::Instant::now();
+    while here(&asleep) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // One that takes them in stays.
+    assert!(here(&awake));
+}
