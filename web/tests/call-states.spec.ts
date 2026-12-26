@@ -97,6 +97,7 @@ const livekit = `
     getTrackPublication(source) { return this.trackPublications.get(source); }
     async publishTrack(track, { source, audioPreset }) { if (lk.refuses) throw new Error("insufficient permissions"); lk.publishing += 1; lk.bitrates.push(audioPreset?.maxBitrate); await lk.again; await lk.fails; lk.published += 1; this.trackPublications.set(source, { track, isEncrypted: true, get isMuted() { return track.isMuted; } }); }
     async unpublishTrack(track) { for (const [source, p] of this.trackPublications) if (p.track === track) this.trackPublications.delete(source); }
+    async setCameraEnabled() { await lk.fails; }
     async setMicrophoneEnabled(on) { await lk.again; const track = this.getTrackPublication("microphone")?.track; await (on ? track?.unmute() : track?.mute()); }
   }
   export class Room {
@@ -326,6 +327,22 @@ test("a microphone whose connection broke as it was published is heard once that
   await expect(mute).toHaveAttribute("aria-pressed", "true");
   await page.clock.runFor(60_000);
   expect(await counts()).toEqual([2, 0]);
+});
+
+test("a camera whose connection broke as it was turned on is said to be off for that, and comes on by a press", async ({ page }) => {
+  const app = await open(page);
+  await talking(app);
+  await app.lk((lk) => {
+    lk.fails = new Promise((_, no) => (lk.no = () => no(new Error("cancelled"))));
+    lk.fails.catch(() => {});
+  });
+  await app.bar.getByRole("button", { name: "Camera" }).click();
+  await app.lk((lk) => { lk.room.handlers.SignalReconnecting(); lk.no(); });
+  await app.lk((lk) => { lk.fails = null; lk.room.handlers.Reconnected(); });
+  await expect(app.bar).toContainText("The call dropped, so your camera is off.");
+  await expect(app.bar.getByRole("alert")).toHaveCount(0);
+  await app.bar.getByRole("button", { name: "Turn camera on" }).click();
+  await expect(app.bar).not.toContainText("The call dropped");
 });
 
 test("with push to talk a microphone published again after a break stays silent until the key is held", async ({ page }) => {

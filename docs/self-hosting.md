@@ -668,6 +668,8 @@ the server. Taking the restore back opens it again. Tell people not to erase
 such a device or clear its data before: it may hold the only copy of their
 account.
 
+Whoever was getting their account back through friends has to ask them again.
+
 **What can be refused:** the server takes the changes back in order. It
 refuses one that lists a device belonging to another member, and no later
 change comes back past it. Its log then says "refused a change that
@@ -1030,6 +1032,9 @@ which it prepared before; removing the person from the community ends that at
 once. The same goes for a device removed from an account that has had more
 than 100 devices removed.
 
+What the person's friends were asked for, to get the account back, ends, and
+nothing new is taken while the account is suspended. The friends stay chosen.
+
 Changes to a community or conversation that the person signs while suspended
 aren't taken from other members' apps either. Those apps keep offering them,
 so one may still go in after `resume`. The server goes by the date in the
@@ -1069,7 +1074,7 @@ others too:
   goes on holding the part it needs to open that, without a name or a key,
   for good: nobody can tell when the device is done with it. Ten wrong PINs
   delete it, as before;
-- for 90 days, an order to erase a device that the person had given before,
+- for 180 days, an order to erase a device that the person had given before,
   with that device's public key, so that a stolen phone still gets it the next
   time it's online; and for someone who moved, where they went, so that a
   device that was off can follow.
@@ -1081,7 +1086,7 @@ backup back](#putting-a-backup-back) says why).
 Members can delete their own account under Settings › Account, with their
 recovery key. The app then leaves their communities and groups first, and
 their devices delete what they kept, also those from before a change of keys.
-For that the server remembers the public keys of those devices for 90 days,
+For that the server remembers the public keys of those devices for 180 days,
 and it deletes what devices with remote wipe on need to open what they kept.
 Someone who moved to another server and deletes what they left here tells
 their devices nothing by it. Someone who owns a community with other

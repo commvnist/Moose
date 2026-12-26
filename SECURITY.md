@@ -105,7 +105,8 @@ server sees is under [Security model](README.md#security-model).
 - **Friends who can give an account back** can take it, if most of them work
   with whoever runs its server. Whoever runs the server can do so alone where
   most of these friends use its website or have weak passwords there. A server
-  that also keeps their chats can hide it. Whoever runs the server and one
+  that also keeps their chats can hide it. Any server can keep friends from
+  helping. Whoever runs the server and one
   friend who was told the code can give the returning person a false account;
   comparing safety numbers with another friend shows it. A stolen device that
   is still signed in can stop such a request, and remove the friends after 7 days if

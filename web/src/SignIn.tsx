@@ -171,26 +171,29 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
         {/* So a password manager knows whose password it replaces. */}
         <input type="text" autoComplete="username" value={home.address} readOnly hidden />
         {byPasskey ? (
-          <p>
-            You're asked for your passkey next. Can't use it?{" "}
-            <button
-              type="button"
-              className="link"
-              disabled={busy}
-              onClick={() => {
-                setError(null);
-                setRecovery("");
-                setByPasskey(false);
-              }}
-            >
-              Use your recovery key
-            </button>
-            , or{" "}
-            <button type="button" className="link" disabled={busy} onClick={() => setAsking(true)}>
-              set a password with this device
-            </button>
-            , which takes three days.
-          </p>
+          <div className="stack">
+            <p>You're asked for your passkey next.</p>
+            <p className="fine">
+              Can't use it?{" "}
+              <button
+                type="button"
+                className="link"
+                disabled={busy}
+                onClick={() => {
+                  setError(null);
+                  setRecovery("");
+                  setByPasskey(false);
+                }}
+              >
+                Use your recovery key
+              </button>
+              , or{" "}
+              <button type="button" className="link" disabled={busy} onClick={() => setAsking(true)}>
+                set a password with this device
+              </button>
+              , which takes three days.
+            </p>
+          </div>
         ) : recovery === null ? (
           <div className="stack">
             <label>

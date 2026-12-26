@@ -42,8 +42,11 @@ const WAIT_DAYS: i32 = 7;
 const REQUEST_DAYS: i32 = 30;
 /// How long one that no friend said yes to is kept, unless put again.
 const UNANSWERED_HOURS: i32 = 48;
-/// Of those, how many an account has at once, one site's and one wide
-/// network's.
+/// How far ahead of this server's clock a request may say it was made: the
+/// device takes the time from this server.
+const AHEAD_SECONDS: i64 = 60;
+/// Of those nobody answered, how many an account has at once, one site's and
+/// one wide network's.
 const UNANSWERED: i64 = 50;
 const UNANSWERED_OF_SITE: i64 = 5;
 const UNANSWERED_OF_WIDE: i64 = 10;
@@ -120,8 +123,9 @@ pub async fn put(
     check_order(&app, &mut tx, &name, order, &body.order, &session).await?;
     forget(&mut tx, &name).await?;
     sqlx::query(
-        "INSERT INTO helper_sets (name, set_id, needed, boxes, identity_key, recovery_key)
-         SELECT name, $2, $3, $4, identity_key, recovery_key
+        "INSERT INTO helper_sets
+             (name, set_id, needed, boxes, identity_key, recovery_key, address)
+         SELECT name, $2, $3, $4, identity_key, recovery_key, address
          FROM home_accounts JOIN identities USING (identity_key) WHERE name = $1",
     )
     .bind(&name)
@@ -427,15 +431,18 @@ pub async fn ask(
         tx.commit().await?;
         return Ok(Json(answer));
     }
-    app.helper_inbox.put(Arrived {
-        name,
-        id,
-        key,
-        proof,
-        // An earlier time only has a friend's app look back further.
-        asked: body.asked.min(now),
-        ip: client_ip(app.config.behind_proxy, peer, &headers),
-    });
+    // The proof holds the time as the device says it, so it isn't corrected.
+    // One from the future could be put again after it was stopped.
+    if body.asked <= now + AHEAD_SECONDS {
+        app.helper_inbox.put(Arrived {
+            name,
+            id,
+            key,
+            proof,
+            asked: body.asked,
+            ip: client_ip(app.config.behind_proxy, peer, &headers),
+        });
+    }
     Ok(Json(Asked::default()))
 }
 
@@ -932,8 +939,10 @@ pub async fn pass(
     }
     if given || of.state == State::Given {
         sqlx::query(
-            "INSERT INTO helper_given (name, request, set_id, slots)
-             SELECT name, id, set_id, $3 FROM helper_requests WHERE name = $1 AND id = $2
+            "INSERT INTO helper_given (name, request, set_id, slots, recovery_key)
+             SELECT r.name, r.id, r.set_id, $3, s.recovery_key
+             FROM helper_requests r JOIN helper_sets s USING (name)
+             WHERE r.name = $1 AND r.id = $2
              ON CONFLICT (name, request) DO UPDATE SET slots = ARRAY(
                  SELECT DISTINCT unnest(helper_given.slots || EXCLUDED.slots) ORDER BY 1)",
         )
@@ -1039,6 +1048,17 @@ impl State {
     }
 }
 
+/// Whether the person of the account `$1` can be told of what friends are
+/// asked for, and stop it: it is the account that the set was made for, whose
+/// home this is, and it may be used here. Nothing goes on without this,
+/// whatever else happens to an account. That no device is signed in doesn't
+/// count: the person may have lost them all, and the friends tell them too.
+const HEARD: &str = "EXISTS (
+    SELECT 1 FROM helper_sets s JOIN home_accounts a USING (name)
+                  JOIN identities i ON i.identity_key = a.identity_key
+    WHERE s.name = $1 AND a.suspended_at IS NULL AND s.identity_key = i.identity_key
+      AND s.recovery_key = i.recovery_key AND s.address = i.address)";
+
 async fn state_of(
     tx: &mut PgConnection,
     name: &str,
@@ -1067,15 +1087,16 @@ async fn step(
     if !from.is_some_and(|from| STEPS.contains(&(from, to))) {
         return Err(refused());
     }
-    let done = sqlx::query(
+    let done = sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE helper_requests r SET state = $3,
              waits_from = CASE WHEN $3 <> 'asked' THEN coalesce(waits_from, now()) END,
              put_at = CASE WHEN $3 = 'asked' THEN now() ELSE put_at END
          WHERE name = $1 AND id = $2
            -- Whoever calls this for another reason is mistaken.
            AND ($3 = 'ended' OR set_id = (SELECT set_id FROM helper_sets WHERE name = r.name))
-           AND ($3 <> 'given' OR waits_from + make_interval(days => $4) <= now())",
-    )
+           AND ($3 NOT IN ('waiting', 'given') OR {HEARD})
+           AND ($3 <> 'given' OR waits_from + make_interval(days => $4) <= now())"
+    )))
     .bind(name)
     .bind(id.as_slice())
     .bind(to.word())
@@ -1200,7 +1221,7 @@ const CHANGED: &str = "friends-changed";
 /// Each transaction here begins so. What waits for the account's devices to
 /// stop it waits longer where the server didn't run, and that is made up for
 /// before anything is taken as due.
-async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres>, ServerError> {
+pub(crate) async fn begin(pool: &PgPool) -> Result<Transaction<'static, Postgres>, ServerError> {
     signin::alive_now(pool).await?;
     Ok(pool.begin().await?)
 }
@@ -1249,27 +1270,110 @@ struct Set {
     needed: i16,
 }
 
-/// The set of `name`, locked, without what had its time. The account's row
-/// comes first, as in whatever ends a set with it.
+/// A database put back from a backup has what was stopped or undone since as
+/// if it hadn't been: each request ends, and each removal begins anew.
+pub(crate) async fn put_back(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    // `end_requests` in one, for all, before anything else runs.
+    for sql in [
+        "UPDATE helper_sets SET asks_from = clock_timestamp()",
+        "DELETE FROM helper_answers",
+        "DELETE FROM helper_requests WHERE state = 'asked'",
+        "UPDATE helper_requests SET state = 'ended'",
+    ] {
+        sqlx::query(sql).execute(&mut *conn).await?;
+    }
+    sqlx::query("DELETE FROM account_notices WHERE kind = $1")
+        .bind(ASKED)
+        .execute(&mut *conn)
+        .await?;
+    for sql in [
+        "UPDATE helper_sets SET drops_at = now() + make_interval(days => $1)
+         WHERE drops_at IS NOT NULL",
+        "UPDATE helper_slots SET drops_at = now() + make_interval(days => $1)
+         WHERE drops_at IS NOT NULL",
+    ] {
+        sqlx::query(sql).bind(WAIT_DAYS).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
+/// Has what friends can do for `name` follow from what the account is by now:
+/// for who suspends it or lets it in again.
+pub(crate) async fn settle(tx: &mut PgConnection, name: &str) -> Result<(), ServerError> {
+    settled(tx, name).await.map(|_| ())
+}
+
+/// While `name` is suspended nobody can stop anything: its requests end, and
+/// the removal of friends waits until then and as long as it still had to.
+/// Returns whether it is. It goes by the account alone, as an older version
+/// may have suspended it or let it in again.
+async fn paused(tx: &mut PgConnection, name: &str) -> Result<bool, ServerError> {
+    let (suspended, noted, asked): (bool, bool, bool) = sqlx::query_as(
+        "SELECT a.suspended_at IS NOT NULL, s.paused_at IS NOT NULL,
+                EXISTS (SELECT 1 FROM helper_requests r
+                        WHERE r.name = a.name AND r.state <> 'ended')
+         FROM home_accounts a JOIN helper_sets s USING (name) WHERE name = $1",
+    )
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
+    if suspended != noted || suspended && asked {
+        end_requests(tx, name).await?;
+    }
+    if suspended && !noted {
+        sqlx::query(
+            "UPDATE helper_sets s SET paused_at = a.suspended_at
+             FROM home_accounts a WHERE a.name = s.name AND s.name = $1",
+        )
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    }
+    if noted && !suspended {
+        for sql in [
+            "UPDATE helper_slots f SET drops_at = f.drops_at
+                 + (now() - GREATEST(s.paused_at, f.drops_at - make_interval(days => $2)))
+             FROM helper_sets s WHERE s.name = f.name AND f.name = $1 AND f.drops_at IS NOT NULL",
+            "UPDATE helper_sets SET paused_at = NULL, drops_at = drops_at
+                 + (now() - GREATEST(paused_at, drops_at - make_interval(days => $2)))
+             WHERE name = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(name)
+                .bind(WAIT_DAYS)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    Ok(suspended)
+}
+
+/// The set of `name`, locked, without what had its time; none while nobody
+/// can stop anything. The account's row comes first, as in whatever ends a
+/// set with it.
 async fn settled(tx: &mut PgConnection, name: &str) -> Result<Option<Set>, ServerError> {
     sqlx::query("SELECT 1 FROM home_accounts WHERE name = $1 FOR KEY SHARE")
         .bind(name)
         .execute(&mut *tx)
         .await?;
-    let set: Option<(Vec<u8>, i16, bool)> = sqlx::query_as(
-        "SELECT s.set_id, s.needed,
-                coalesce(s.drops_at <= now(), false)
-                    OR s.identity_key <> a.identity_key OR s.recovery_key <> i.recovery_key
-         FROM helper_sets s JOIN home_accounts a USING (name)
-              JOIN identities i ON i.identity_key = a.identity_key
-         WHERE s.name = $1 FOR UPDATE OF s",
-    )
-    .bind(name)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((id, needed, mut over)) = set else {
+    let set: Option<(Vec<u8>, i16)> =
+        sqlx::query_as("SELECT set_id, needed FROM helper_sets WHERE name = $1 FOR UPDATE")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((id, needed)) = set else {
         return Ok(None);
     };
+    if paused(tx, name).await? {
+        return Ok(None);
+    }
+    let mut over: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT NOT {HEARD}
+             OR (SELECT coalesce(drops_at <= now(), false) FROM helper_sets WHERE name = $1)"
+    )))
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
     let left: Vec<bool> = sqlx::query_scalar(
         "SELECT coalesce(drops_at <= now(), false) FROM helper_slots WHERE name = $1",
     )
@@ -1332,6 +1436,23 @@ pub(crate) async fn replaced(tx: &mut PgConnection, name: &str) -> Result<(), Se
     Ok(())
 }
 
+/// Tells again that a device was given the account, where a version up to
+/// 0.15.2 deleted that with other notices.
+pub(crate) async fn warn_again(tx: &mut PgConnection, name: &str) -> Result<(), ServerError> {
+    let untold: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM helper_given WHERE name = $1)
+            AND NOT EXISTS (SELECT 1 FROM account_notices WHERE name = $1 AND kind = $2)",
+    )
+    .bind(name)
+    .bind(GIVEN)
+    .fetch_one(&mut *tx)
+    .await?;
+    if untold {
+        note(tx, name, GIVEN, &[]).await?;
+    }
+    Ok(())
+}
+
 /// Tells the account's sessions but `session`, once however often it
 /// happens before they answer.
 async fn note(
@@ -1363,10 +1484,12 @@ pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
     let names: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM helper_requests
          WHERE state <> 'ended' AND asked_at <= now() - make_interval(days => $1)
+            OR state = 'asked' AND put_at < now() - make_interval(hours => $2)
          UNION SELECT name FROM helper_sets WHERE drops_at <= now()
          UNION SELECT name FROM helper_slots WHERE drops_at <= now()",
     )
     .bind(REQUEST_DAYS)
+    .bind(UNANSWERED_HOURS)
     .fetch_all(pool)
     .await?;
     for name in names {

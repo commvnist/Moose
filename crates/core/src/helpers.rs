@@ -221,13 +221,16 @@ pub fn new_code() -> String {
 }
 
 /// What the code `typed` ties to the `request` with this `key` for the
-/// account at `address`; None for what is no code. Case, spaces and dashes
-/// don't matter, and I, L and O are read as 1, 1 and 0.
+/// account at `address`, which its device says it `asked` for then (Unix
+/// seconds): the home can't have it be older or younger. None for what is no
+/// code. Case, spaces and dashes don't matter, and I, L and O are read as 1,
+/// 1 and 0.
 pub fn tie(
     typed: &str,
     address: &Address,
     request: &[u8; 32],
     key: &[u8; 32],
+    asked: i64,
 ) -> Option<Zeroizing<[u8; 32]>> {
     let mut code = Zeroizing::new(Vec::with_capacity(CODE_CHARS));
     for c in typed.chars().filter(|c| !matches!(c, '-' | ' ')) {
@@ -244,12 +247,13 @@ pub fn tie(
     let mut info = CODE.to_vec();
     info.extend_from_slice(request);
     info.extend_from_slice(key);
+    info.extend_from_slice(&asked.to_be_bytes());
     info.extend_from_slice(address.to_string().as_bytes());
     Some(expand(&code, &info))
 }
 
 /// What a request shows the helpers beside its key: who has the code sees
-/// that the home put no other key in its place.
+/// that the home put no other key or time in its place.
 pub fn proof(tie: &[u8; 32]) -> [u8; 32] {
     *expand(tie, PROOF)
 }
@@ -644,25 +648,25 @@ mod tests {
     }
 
     #[test]
-    fn a_code_ties_one_account_request_and_key_and_forgives_how_it_is_typed() {
+    fn a_code_ties_one_account_request_key_and_time_and_forgives_how_it_is_typed() {
         let address = Address::parse("ada@home.example").unwrap();
         let code = new_code();
         assert_eq!(code.len(), 19);
         assert_ne!(code, new_code());
         // HKDF-SHA256 of the 16 values of these letters, without salt, with
-        // "moose.v1 helper-code" || [1; 32] || [2; 32] || "ada@home.example",
-        // and of that with "moose.v1 helper-proof", worked out apart from
+        // "moose.v1 helper-code" || [1; 32] || [2; 32] || 7 in 8 bytes ||
+        // "ada@home.example", and of that with "moose.v1 helper-proof", worked out apart from
         // this code (Python hmac).
         let shown = "DXW7-K277-AZ18-BW3N";
-        let of = |typed: &str| tie(typed, &address, &[1; 32], &[2; 32]);
+        let of = |typed: &str| tie(typed, &address, &[1; 32], &[2; 32], 7);
         let tied = of(shown).unwrap();
         assert_eq!(
             hex(tied.as_ref()),
-            "493ab2079ece89f92c311d509dd1c7e569cd8d84eda81f0602617aec61eb6cd1"
+            "514e7002d56eafbac80071eabcebad39e0229dcdc334bb5ca4bd013c1be634b6"
         );
         assert_eq!(
             hex(&proof(&tied)),
-            "85eea18ed6351fec3fec5c8aa6ff944fc41f4be3c8adc907bce2c4a6981284e4"
+            "cd67127f2600bc94c8309a2d6505813ead4d20618bd50cb2cefe20da226a81ba"
         );
         assert_eq!(of(&shown.to_lowercase().replace('-', " ")).unwrap(), tied);
         assert_eq!(of(&shown.replace('1', "l")).unwrap(), tied);
@@ -677,9 +681,10 @@ mod tests {
         assert_ne!(of("DXW7-K277-AZ18-BW3P").unwrap(), tied);
         let elsewhere = Address::parse("ada@other.example").unwrap();
         for other in [
-            tie(shown, &elsewhere, &[1; 32], &[2; 32]),
-            tie(shown, &address, &[3; 32], &[2; 32]),
-            tie(shown, &address, &[1; 32], &[3; 32]),
+            tie(shown, &elsewhere, &[1; 32], &[2; 32], 7),
+            tie(shown, &address, &[3; 32], &[2; 32], 7),
+            tie(shown, &address, &[1; 32], &[3; 32], 7),
+            tie(shown, &address, &[1; 32], &[2; 32], 8),
         ] {
             assert_ne!(other.unwrap(), tied);
         }

@@ -2681,6 +2681,7 @@ function connect(c: Conn) {
   const ended = (closed: CloseEvent) => {
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
+    if (wasSignedIn && c.via === null && c.host === saved?.home) noticesDue = true;
     doubt(c.host);
     c.socket = null;
     c.signedIn = false;
@@ -8786,8 +8787,16 @@ function confirmedNow(address: string, identity: string): boolean {
 /// only trusted once it does. A home that can't be reached, or answers
 /// otherwise, confirms nothing, and is asked again only after a while, so
 /// the item waits for a later look.
-async function verified(address: string, identity: string): Promise<boolean> {
+function verified(address: string, identity: string): Promise<boolean> {
   const key = `${identity} ${address}`;
+  // One question at a time, however many wait for its answer.
+  const asking = askingHomes.get(key) ?? askHome(key, address, identity).finally(() => askingHomes.delete(key));
+  askingHomes.set(key, asking);
+  return asking;
+}
+const askingHomes = new Map<string, Promise<boolean>>();
+
+async function askHome(key: string, address: string, identity: string): Promise<boolean> {
   if (confirmed.has(key)) return true;
   // A home that couldn't be reached is asked about no one for a while.
   const domain = domainOf(address) ?? "";
@@ -10813,32 +10822,40 @@ async function inboxOnce() {
     if (changed) await persist();
     for (const id of done) await account("DELETE", `/v1/inbox/${id}`);
   }
-  // Shown only once the sender's home confirms the address it claims;
-  // until then it waits, unseen. The homes are asked all at once, so
-  // slow ones cost one lookup's bound however many there are.
-  const shown = await Promise.all(strangers.map(({ opened }) => verified(opened.address, opened.sender)));
-  const waiting: FriendRequest[] = [];
-  const hosts = new Map<number, boolean>();
-  strangers.forEach(({ id, opened }, i) => {
-    if (!shown[i]) return;
-    waiting.push({ id, identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name, sentAt: opened.sentAt });
-    hosts.set(id, opened.kind.dmsAtHome === true);
-  });
-  // Swapped in together, so an answer never reads one without the other.
-  requests = waiting;
-  requestHosts = hosts;
-  // Items left for a home that didn't confirm are looked at again once
-  // it may be asked again.
-  const left = items.length - done.length - waiting.length;
-  if (inboxTimer) clearTimeout(inboxTimer);
-  inboxTimer = null;
-  const again = Math.min(...[...unconfirmed.values()].filter((t) => t > Date.now()));
-  if (left > 0 && Number.isFinite(again)) {
-    inboxTimer = setTimeout(() => void syncInbox(), again - Date.now() + 100);
-  }
+  const here = (inboxStrangers = new Set(strangers.map(({ id }) => id)));
+  requests = requests.filter((r) => here.has(r.id));
+  requestHosts = new Map(strangers.map(({ id, opened }) => [id, opened.kind.dmsAtHome === true]));
   push();
+  // Shown only once the sender's home confirms the address it claims; until
+  // then it waits, unseen. Each is asked about by itself, and nothing waits
+  // for all of them: a home that never answers holds only its own people up.
+  const asked = strangers.map(async ({ id, opened }) => {
+    if (!(await verified(opened.address, opened.sender))) return false;
+    // Answered, or gone from the inbox, meanwhile; or shown already.
+    if (inboxStrangers.has(id) && !requests.some((r) => r.id === id)) {
+      const request = { id, identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name, sentAt: opened.sentAt };
+      requests = [...requests, request].sort((a, b) => a.id - b.id);
+      push();
+    }
+    return true;
+  });
+  // Items left for a home that didn't confirm are looked at again once
+  // it may be asked again. A later pass sees to its own.
+  void Promise.all(asked).then((shown) => {
+    if (inboxStrangers !== here) return;
+    const left = items.length - done.length - shown.filter(Boolean).length;
+    if (inboxTimer) clearTimeout(inboxTimer);
+    inboxTimer = null;
+    const again = Math.min(...[...unconfirmed.values()].filter((t) => t > Date.now()));
+    if (left > 0 && Number.isFinite(again)) {
+      inboxTimer = setTimeout(() => void syncInbox(), again - Date.now() + 100);
+    }
+  });
 }
 
+/// The strangers' requests that the inbox held when last read, by its ids,
+/// without those answered since.
+let inboxStrangers = new Set<number>();
 let inboxTimer: ReturnType<typeof setTimeout> | null = null;
 
 // -- The outbox -----------------------------------------------------------------
@@ -11081,6 +11098,14 @@ const helpers = new Helpers({
     return !!chatWith(identity) && !waits();
   },
   notices: (kind) => accountNotices.filter((n) => n.kind === kind && !answeredNotices.has(n.id)).map((n) => n.id),
+  async homeTime() {
+    const response = await fetch("/.well-known/moose/server", { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) }).catch(() => null);
+    if (!response) throw new Problem("Can't reach your server. Check your connection and try again.");
+    await refusal(response);
+    const said = Date.parse(response.headers.get("date") ?? "");
+    // It may be a second behind.
+    return Math.floor((said || Date.now()) / 1000) + 1;
+  },
   loadRequest: async () => store?.loadAsking(),
   async saveRequest(request) {
     if (!store) throw new Problem("This browser can't save anything for this site. Allow site data and try again.");
@@ -12652,6 +12677,18 @@ async function changePassword(
   }
 }
 
+/// What `ask` is answered once the server that has it slow down lets it: tried
+/// again a few times after as long as it says. Given up at once, a sign-in
+/// that asks for this next would begin anew, and be out of turns here again.
+async function inTurn(ask: () => Promise<Response>): Promise<Response> {
+  for (let tries = 1; ; tries++) {
+    const response = await ask();
+    const wait = Number(response.headers.get("retry-after"));
+    if (response.status !== 429 || !(wait > 0 && wait <= 15) || tries >= 5) return response;
+    await new Promise((done) => setTimeout(done, wait * 1000));
+  }
+}
+
 /// Puts the password `next` in place of the account's, with the vault key
 /// wrapped under it, by what `proof` makes of the password's upload. A copy
 /// of the recovery key (`kept`, where it isn't here plain) is there before
@@ -12659,7 +12696,7 @@ async function changePassword(
 async function setPassword(token: string, vaultKey: string, next: string, proof: (upload: string) => object, kept?: string) {
   const registration = new PasswordRegistration(next);
   try {
-    const response = await authed(token, "POST", "/v1/account/password/change/start", { request: registration.request });
+    const response = await inTurn(() => authed(token, "POST", "/v1/account/password/change/start", { request: registration.request }));
     if (response.status === 404 || response.status === 405) {
       throw new Problem("Your home server can't change passwords yet. Whoever runs it needs to update it.");
     }
@@ -12838,9 +12875,14 @@ let accountNotices: AccountNotice[] = [];
 /// Answered here, so a reading on its way then doesn't bring them back.
 const answeredNotices = new Set<number>();
 
+/// Since the home's connection ended: its next answer to anything has them
+/// read, as that connection may take a while to be tried again.
+let noticesDue = false;
+
 /// Reads them: at each sign-in, and when the home says something of the
 /// account's changed. A home of an older version has none to tell.
 async function readNotices() {
+  noticesDue = false;
   if (!saved?.token || movedTo()) return;
   try {
     const response = await account("GET", "/v1/account/notices");
@@ -13679,6 +13721,10 @@ async function dropPendingUnlessFor(name: string) {
 async function authed(token: string, method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Response> {
   const own = signInsHere.current(token);
   const response = await sentAs(own, method, path, body, headers);
+  if (noticesDue && response.ok && own === saved?.token) {
+    void readNotices();
+    void helpers.read();
+  }
   if (response.status !== 401 || own !== saved?.token) return response;
   const said = (await response.clone().json().catch(() => null)) as { code?: string } | null;
   // Any other says that a proof was wrong.
@@ -13752,7 +13798,7 @@ async function sentAs(token: string, method: string, path: string, body: unknown
   try {
     // Bytes go as they are; anything else as JSON.
     const raw = body instanceof Uint8Array;
-    return await fetch(path, {
+    const response = await fetch(path, {
       method,
       headers: {
         authorization: `Bearer ${token}`,
@@ -13763,6 +13809,9 @@ async function sentAs(token: string, method: string, path: string, body: unknown
       // Pictures take as long as the connection needs.
       ...(raw ? {} : limitOf(path)),
     });
+    // A server from before this question was one answers it with the app's page.
+    const page = response.ok && (response.headers.get("content-type") ?? "").startsWith("text/html");
+    return page ? new Response(null, { status: 404 }) : response;
   } catch (error) {
     throw new Problem(error instanceof ShutOut ? error.message : NOT_REACHED);
   }
@@ -17011,7 +17060,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       }
       await persist();
       await account("DELETE", `/v1/inbox/${request_.id}`);
-      requests = requests.filter((r) => r !== request_);
+      inboxStrangers.delete(request_.id);
+      requests = requests.filter((r) => r.id !== request_.id);
       push();
       return null;
     }

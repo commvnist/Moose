@@ -928,8 +928,8 @@ test("the Android app's own line brings its pushes at once through Caddy, also o
   listening.stop();
 });
 
-test("a friend whose app is 0.9.2 and someone on a private server write each other", async ({ browser }) => {
-  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.9.2");
+test("a friend whose app is 0.15.2 and someone on a private server write each other", async ({ browser }) => {
+  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.15.2");
   test.setTimeout(240_000);
   hidden = await anew(hidden);
   open = await anew(open);

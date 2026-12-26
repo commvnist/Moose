@@ -514,8 +514,10 @@ pub async fn password_request(
         ));
     }
     let (at, due): (i64, i64) = sqlx::query_as(
-        "INSERT INTO password_requests (name, device_key, record, wrapped, due_at)
-         VALUES ($1, $2, $3, $4, now() + make_interval(days => $5))
+        "INSERT INTO password_requests (name, instead_of, device_key, record, wrapped, due_at)
+         SELECT name, sha256(a.identity_key || coalesce(a.opaque_record, '')),
+                $2, $3, $4, now() + make_interval(days => $5)
+         FROM home_accounts a WHERE name = $1
          RETURNING extract(epoch FROM asked_at)::bigint, extract(epoch FROM due_at)::bigint",
     )
     .bind(&name)
@@ -815,7 +817,11 @@ pub(crate) async fn document_brought(
             .execute(&mut *conn)
             .await?;
     }
+    if before.recovery != after.recovery || before.address != after.address {
+        crate::helpers::forget(conn, &name).await?;
+    }
     if before.recovery != after.recovery {
+        crate::helpers::replaced(conn, &name).await?;
         way_in_shown(conn, &name).await?;
     }
     Ok(true)

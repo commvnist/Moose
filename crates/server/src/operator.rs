@@ -81,7 +81,7 @@ pub async fn list(pool: &PgPool, domain: &Host) -> Result<Vec<Account>, ServerEr
 /// Signs `name` out here and lets none of its devices in here until
 /// [`resume`]. Its data stays, and people elsewhere still see it.
 pub async fn suspend(pool: &PgPool, name: &str) -> Result<(), Refusal> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::helpers::begin(pool).await?;
     // The account's row is locked, so a sign-in under way ends first and
     // its session goes too, or comes after and is refused.
     sqlx::query(
@@ -100,6 +100,7 @@ pub async fn suspend(pool: &PgPool, name: &str) -> Result<(), Refusal> {
         .execute(&mut *tx)
         .await?;
     crate::account::signin::drop_password(&mut tx, name).await?;
+    crate::helpers::settle(&mut tx, name).await?;
     ended(&mut tx, &keys).await?;
     tx.commit().await?;
     Ok(())
@@ -107,14 +108,17 @@ pub async fn suspend(pool: &PgPool, name: &str) -> Result<(), Refusal> {
 
 /// Lets a suspended account sign in again.
 pub async fn resume(pool: &PgPool, name: &str) -> Result<(), Refusal> {
+    let mut tx = crate::helpers::begin(pool).await?;
     let changed = sqlx::query("UPDATE home_accounts SET suspended_at = NULL WHERE name = $1")
         .bind(name)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
     if changed == 0 {
         return Err(Refusal::Unknown(name.into()));
     }
+    crate::helpers::settle(&mut tx, name).await?;
+    tx.commit().await?;
     Ok(())
 }
 
@@ -173,8 +177,8 @@ pub(crate) async fn owns(community: &CommunityService, keys: &[Vec<u8>]) -> bool
 }
 
 /// How long what was said to a deleted account's devices can still be heard:
-/// as long as a session can last.
-const WORD_DAYS: i32 = 90;
+/// as long as a device may stay away and come back.
+const WORD_DAYS: i32 = crate::account::signin::RETURN_DAYS;
 
 /// The keys by which `name` takes part here: its identity key, first, and
 /// the member keys it showed when it made this server its home. None for a

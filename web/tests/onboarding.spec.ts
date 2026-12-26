@@ -2430,7 +2430,8 @@ test.describe.serial("a community from its setup link", () => {
     await beaChats.getByRole("button", { name: "Friends" }).click();
     await expect(bea.getByRole("region", { name: "Your friends" })).toContainText("Erin");
     const pending = bea.getByRole("region", { name: "Friend requests" });
-    await expect(pending).toContainText("Finn", { timeout: 30_000 });
+    // Well before the app gives up on Sam's home, 30 seconds after it asked.
+    await expect(pending).toContainText("Finn", { timeout: 15_000 });
     await expect(pending).not.toContainText(/erin\d{4}@localhost/);
     await bea.context().unroute(unconfirmed);
     await bea.reload();
@@ -7246,6 +7247,10 @@ interface Core {
   with_address(seed: string, document: string, address: string): string;
   without_device(seed: string, document: string, device: string): string;
   new_recovery_key(): string;
+  recovery_public(recovery: string): string;
+  helper_set(seed: string, address: string, friends: string, recovery: string): string;
+  helper_tie(typed: string, address: string, id: string, key: string, proof: string, asked: number): string | undefined;
+  helper_pass(seed: string, owner: string, address: string, set: string, slot: number, sealed: string, tie: string, key: string): string;
   vault_open(key: string, item: string, sealed: string): Uint8Array;
   vault_seal(key: string, item: string, text: Uint8Array): string;
 }
@@ -7532,38 +7537,6 @@ test("messages disappear where someone who may turns it on, all there see it, an
     await rita.getByRole("button", { name: "Group details" }).click();
     await expect(rita.getByRole("dialog").getByLabel("Disappearing messages")).toBeDisabled();
     await expect(rita.getByRole("dialog").getByText("Only the group's owner can change this.")).toBeVisible();
-  } finally {
-    for (const context of contexts) await context.close();
-    await end();
-  }
-});
-
-// E2E_OLD_APP: the web app of 0.9.2, built.
-test("someone whose app knows no timers reads on where messages disappear, and what they write there is kept as not sent", async ({ browser }) => {
-  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.9.2");
-  test.setTimeout(240_000);
-  const { page: quinn, end } = await oneHome(browser, 75, "ot");
-  const contexts: BrowserContext[] = [];
-  try {
-    const made = await joinsQuilting(browser, quinn, "Pete", process.env.E2E_OLD_APP);
-    contexts.push(made.context);
-    const pete = made.page;
-    await send(pete, "written before");
-    await expect(log(quinn).getByText("written before")).toBeVisible({ timeout: 30_000 });
-    await setCommunityTimer(quinn, "1 day");
-    await send(quinn, "read by all");
-    await expect(log(pete).getByText("read by all")).toBeVisible({ timeout: 30_000 });
-    await send(pete, "not taken");
-    await expect(pete.getByText("Not sent", { exact: false }).first()).toBeVisible({ timeout: 30_000 });
-    await expect(pete.getByText("Update Moose to write here", { exact: false }).first()).toBeVisible();
-    await expect(log(pete).getByText("not taken")).toBeVisible();
-    await expect(log(quinn).getByText("not taken")).toHaveCount(0);
-    // It goes on, also after a new start.
-    await pete.reload();
-    await expect(log(pete).getByText("read by all")).toBeVisible({ timeout: 30_000 });
-    await expect(log(pete).getByText("not taken")).toBeVisible({ timeout: 30_000 });
-    await send(quinn, "and this");
-    await expect(log(pete).getByText("and this")).toBeVisible({ timeout: 30_000 });
   } finally {
     for (const context of contexts) await context.close();
     await end();
@@ -10032,7 +10005,7 @@ test("a recovery key saved in one tab is gone from the others", async ({ browser
 });
 
 test("an account goes back to the app before and forward again with its recovery key's copy, and one signed out there leaves none for the next person", async ({ browser }) => {
-  test.skip(!process.env.E2E_OLD_APP, "needs an older web app");
+  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.15.2");
   test.setTimeout(240_000);
   const { page, origin, end } = await oneHome(browser, 114, "bk");
   const { context } = { context: page.context() };
@@ -10045,8 +10018,7 @@ test("an account goes back to the app before and forward again with its recovery
     const invite = await page.getByLabel("Community invite link").inputValue();
     await page.getByRole("button", { name: "Close" }).click();
 
-    // Accounts made by the older app, which calls José "jos" and Mary-Jane
-    // "mary.jane".
+    // Accounts made by the older app.
     const older = async (name: string) => {
       const made = await person(browser);
       contexts.push(made.context);
@@ -10058,14 +10030,6 @@ test("an account goes back to the app before and forward again with its recovery
       await expect(made.page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
       return made;
     };
-    await older("Mary-Jane");
-    const mary = await person(browser);
-    contexts.push(mary.context);
-    await mary.page.goto(origin);
-    await mary.page.getByLabel("Your name here").fill("Mary-Jane");
-    await mary.page.getByLabel("Password").fill("correct horse battery");
-    await mary.page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(mary.page.getByText(/^mary\.jane@/)).toBeVisible({ timeout: 60_000 });
     const jose = await older("José");
     // The names of channels come to his other device with a message.
     await says(jose.page, "said by the older app");
@@ -10093,22 +10057,13 @@ test("an account goes back to the app before and forward again with its recovery
     await page.reload();
     expect(await keyBy(page, "correct horse battery")).toBe(key);
 
-    // Signed out by the older app; the next person's app deletes the copy.
+    // Signed out by the older app, nothing of it stays for the next person.
     await servesApp(context, origin, app);
     await page.reload();
     await (await settingsOf(page, "Account")).getByRole("button", { name: "Sign out of this device…" }).click();
     await page.getByRole("dialog", { name: "Sign out of this device?" }).getByRole("button", { name: "Sign out", exact: true }).click();
     await expect(page.getByLabel("Your name here")).toBeVisible({ timeout: 30_000 });
-    expect(await keptCopies(page)).not.toBeNull();
-    await context.unrouteAll();
-    await page.goto(origin);
-    await page.getByLabel("Your name here").fill("jos");
-    await page.getByLabel("Password").fill("correct horse battery");
-    await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
-    await page.reload();
-    await expect.poll(() => keptCopies(page), { timeout: 30_000 }).toBeNull();
-    await expect((await settingsOf(page, "Recovery")).getByText("This device doesn't know whether you saved it.")).toBeVisible({ timeout: 30_000 });
+    expect(await keptCopies(page)).toBeNull();
   } finally {
     for (const context of contexts) await context.close();
     await end();
@@ -10632,15 +10587,14 @@ test("a vault from an app that knew no counters gets them at the first start, an
 
 /// Quinn's home, and another server, at `rooks`, with the community Rook club:
 /// `joined` takes a page of Quinn's into it, and `shown` finds it in the rail.
-/// With `old`, that server is of another version, with its web app; with
-/// `peers`, the two reach each other.
-async function homeAndRooks(browser: Browser, port: number, name: string, old?: { program: string; app: string }, peers = false) {
+/// With `peers`, the two reach each other.
+async function homeAndRooks(browser: Browser, port: number, name: string, peers = false) {
   const s = { port: PORT + port + 1, domain: `${name}b.localhost`, db: `${DB}_${name}b` };
   const env: Record<string, string> = peers ? { MOOSE_PEER_ORIGINS: originsOf([{ domain: `${name}.localhost`, port: PORT + port }, s]) } : {};
   const home = await oneHome(browser, port, name, undefined, env);
   const origin = `http://${s.domain}:${s.port}`;
   freshDatabase(s.db);
-  const server = await startServer(s.db, s.domain, s.port, old ? { MOOSE_WEB_DIR: old.app } : env, old?.program);
+  const server = await startServer(s.db, s.domain, s.port, env);
   const contexts: BrowserContext[] = [];
   const end = async () => {
     for (const context of contexts) await context.close();
@@ -10650,7 +10604,7 @@ async function homeAndRooks(browser: Browser, port: number, name: string, old?: 
   try {
     const { context, page } = await person(browser);
     contexts.push(context);
-    await page.goto(setupLink(s.db, s.domain, origin, old?.program));
+    await page.goto(setupLink(s.db, s.domain, origin));
     await page.getByLabel("Community name").fill("Rook club");
     await page.getByLabel("What should people call you?").fill("Ruth");
     await page.getByLabel("Choose a password").fill("correct horse battery");
@@ -15026,98 +14980,57 @@ test("someone blocked sees no status in a shared community and offline in their 
   }
 });
 
-// -- Beside 0.9.2 -------------------------------------------------------------------
+// -- Beside 0.15.2 (rollback.spec.ts has the rest) ---------------------------------
 
-// MOOSE_OLD_SERVER: the server of 0.9.2.
-test("at a server of 0.9.2 people write as before, and the panel says that a status isn't shown there", async ({ browser }) => {
-  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.9.2");
+// E2E_OLD_APP: the web app of 0.15.2, built. MOOSE_OLD_SERVER: its server.
+test("a server of 0.15.2 is updated with a device closed, which reads all that was said before, during and after", async ({ browser }) => {
+  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.15.2");
   test.setTimeout(240_000);
-  const { page, ruth, joined, end } = await homeAndRooks(browser, 136, "so", { program: process.env.MOOSE_OLD_SERVER!, app: process.env.E2E_OLD_APP! });
+  const s = { port: PORT + 143, domain: "uc.localhost", db: `${DB}_uc` };
+  const origin = `http://${s.domain}:${s.port}`;
+  freshDatabase(s.db);
+  let server = await startServer(s.db, s.domain, s.port, { MOOSE_WEB_DIR: process.env.E2E_OLD_APP! }, process.env.MOOSE_OLD_SERVER!);
+  const contexts: BrowserContext[] = [];
   try {
-    await ruth.getByRole("button", { name: "Close" }).click();
-    await joined(page);
-    await send(page, "hello from a new app");
-    await expect(log(ruth).getByText("hello from a new app")).toBeVisible({ timeout: 60_000 });
-    await send(ruth, "hello from an old one");
-    await expect(log(page).getByText("hello from an old one")).toBeVisible({ timeout: 30_000 });
-    await choosesStatus(page, /^Do not disturb/);
-    await inStatusPanel(page, async (panel) => {
-      await expect(panel.getByText("Not shown in Rook club: its server needs an update.")).toBeVisible({ timeout: 30_000 });
-      await panel.getByRole("radio", { name: /^Appear offline/ }).check();
-      await expect(panel.getByText(/^sob\.localhost.* still shows you as online: it needs an update\.$/)).toBeVisible({ timeout: 30_000 });
-    });
-    await page.reload();
-    await goesTo(page, /^Rook club/);
-    await send(page, "still writing");
-    await expect(log(ruth).getByText("still writing")).toBeVisible({ timeout: 60_000 });
-    await expect(log(page).locator(".message.pending")).toHaveCount(0, { timeout: 30_000 });
-    await ownMark(page, "offline");
+    const { context, page } = await person(browser);
+    contexts.push(context);
+    await page.goto(setupLink(s.db, s.domain, origin, process.env.MOOSE_OLD_SERVER!));
+    await page.getByLabel("Community name").fill("Quilting");
+    await page.getByLabel("What should people call you?").fill("Quinn");
+    await page.getByLabel("Choose a password").fill("correct horse battery");
+    await page.getByRole("button", { name: "Create community" }).click();
+    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    const ruth = await joinsQuilting(browser, page, "Ruth", process.env.E2E_OLD_APP);
+    contexts.push(ruth.context);
+    await says(ruth.page, "first of all");
+    await says(page, "from before the update");
+    await page.goto("about:blank");
+    await says(ruth.page, "just before");
+
+    await stop(server);
+    server = await startServer(s.db, s.domain, s.port);
+    await ruth.context.unrouteAll();
+    await ruth.page.reload();
+    await goesTo(ruth.page, /^Quilting/);
+    await says(ruth.page, "during");
+    await ruth.page.goto("about:blank");
+    await page.goto(origin);
+    await goesTo(page, /^Quilting/);
+    for (const text of ["first of all", "from before the update", "just before", "during"]) await arrived(page, text);
+    await says(page, "from after the update");
+    await ruth.page.goto(origin);
+    await goesTo(ruth.page, /^Quilting/);
+    await arrived(ruth.page, "from after the update");
+    await says(ruth.page, "at last");
+    await arrived(page, "at last");
   } finally {
-    await end();
+    for (const context of contexts) await context.close();
+    await stop(server);
   }
 });
 
-for (const open of [true, false]) {
-  test(`a server of 0.9.2 is updated with a device ${open ? "open" : "closed"}, which reads all that was said before, during and after`, async ({ browser }) => {
-    test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.9.2");
-    test.setTimeout(240_000);
-    const name = open ? "uo" : "uc";
-    const s = { port: PORT + (open ? 142 : 143), domain: `${name}.localhost`, db: `${DB}_${name}` };
-    const origin = `http://${s.domain}:${s.port}`;
-    const migrations = () => Number(execFileSync("psql", [databaseUrl(s.db), "-tAc", "SELECT count(*) FROM _sqlx_migrations"]));
-    freshDatabase(s.db);
-    let server = await startServer(s.db, s.domain, s.port, { MOOSE_WEB_DIR: process.env.E2E_OLD_APP! }, process.env.MOOSE_OLD_SERVER!);
-    const contexts: BrowserContext[] = [];
-    try {
-      const { context, page } = await person(browser);
-      contexts.push(context);
-      await page.goto(setupLink(s.db, s.domain, origin, process.env.MOOSE_OLD_SERVER!));
-      await page.getByLabel("Community name").fill("Quilting");
-      await page.getByLabel("What should people call you?").fill("Quinn");
-      await page.getByLabel("Choose a password").fill("correct horse battery");
-      await page.getByRole("button", { name: "Create community" }).click();
-      await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
-      const ruth = await joinsQuilting(browser, page, "Ruth", process.env.E2E_OLD_APP);
-      contexts.push(ruth.context);
-      await says(ruth.page, "first of all");
-      await says(page, "from before the update");
-      if (!open) await page.goto("about:blank");
-      await says(ruth.page, "just before");
-
-      const before = migrations();
-      await stop(server);
-      server = await startServer(s.db, s.domain, s.port);
-      expect(migrations()).toBeGreaterThan(before);
-      await ruth.context.unrouteAll();
-      await ruth.page.reload();
-      await goesTo(ruth.page, /^Quilting/);
-      await says(ruth.page, "during");
-      if (open) {
-        for (const text of ["just before", "during"]) await arrived(page, text);
-        await page.reload();
-      } else {
-        await ruth.page.goto("about:blank");
-        await page.goto(origin);
-      }
-      await goesTo(page, /^Quilting/);
-      for (const text of ["first of all", "from before the update", "just before", "during"]) await arrived(page, text);
-      await says(page, "from after the update");
-      if (!open) {
-        await ruth.page.goto(origin);
-        await goesTo(ruth.page, /^Quilting/);
-      }
-      await arrived(ruth.page, "from after the update");
-      await says(ruth.page, "at last");
-      await arrived(page, "at last");
-    } finally {
-      for (const context of contexts) await context.close();
-      await stop(server);
-    }
-  });
-}
-
-test("the web app of 0.9.2 opens an account whose saved lists this version wrote, and neither loses anything of the other's", async ({ browser }) => {
-  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.9.2");
+test("the web app of 0.15.2 opens an account whose saved lists this version wrote, and neither loses anything of the other's", async ({ browser }) => {
+  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.15.2");
   test.setTimeout(300_000);
   let app: string | null = null;
   const { page, origin, sql, signIn, end } = await oneHome(browser, 138, "ov", async (context) => {
@@ -15153,7 +15066,7 @@ test("the web app of 0.9.2 opens an account whose saved lists this version wrote
 
     app = process.env.E2E_OLD_APP!;
     const old = await signIn();
-    expect(await old.locator(".me-open").count()).toBe(0);
+    await ownMark(old, "dnd");
     await expect(log(old).getByText("from before")).toBeVisible({ timeout: 60_000 });
     await expect(memberAt(old, at("pete")).getByText("blocked")).toBeVisible({ timeout: 30_000 });
     await blocks(old, "rosa");
@@ -15575,7 +15488,7 @@ async function verifiedFriends(page: Page, address: string, others: Record<strin
 
 test("most of the friends someone chose give their account back after 7 days, and nobody else can take it so", async ({ browser }) => {
   test.setTimeout(900_000);
-  const home = await homeAndRooks(browser, 150, "fr", undefined, true);
+  const home = await homeAndRooks(browser, 150, "fr", true);
   const { page: quinn, origin, ruth, sql, restart } = home;
   const domain = new URL(origin).hostname;
   const contexts: BrowserContext[] = [];
@@ -15824,7 +15737,8 @@ test("most of the friends someone chose give their account back after 7 days, an
     await expect(fresh.getByRole("button", { name: "Stop asking" })).toBeVisible({ timeout: 30_000 });
     await expect(fresh.getByRole("button", { name: "Sign in another way" })).toBeVisible();
     const known = mira.getByRole("region", { name: "Your recovery key may be known" });
-    await expect(known.getByRole("button", { name: "Make a new key" })).toBeVisible({ timeout: 30_000 });
+    // It may still wait before it tries that server again.
+    await expect(known.getByRole("button", { name: "Make a new key" })).toBeVisible({ timeout: 90_000 });
     await expect(asked).toHaveCount(0);
     await expect(known.getByText("Ann, Ben, and Ruth said yes to a new device")).toBeVisible({ timeout: 30_000 });
     await screen(mira, "161-key-may-be-known");
@@ -16021,5 +15935,243 @@ test("a stricter choice holds on every device: strangers can't ask to be friends
   } finally {
     await other.context.close();
     await end();
+  }
+});
+
+test("the person is told when too few of the friends who can get them back in are left", async ({ browser }) => {
+  const { page, end } = await oneHome(browser, 160, "tf");
+  try {
+    const friends = await page.evaluate(() => [1, 2, 3, 4].map((n) => btoa(String.fromCharCode(...new Uint8Array(32).fill(n))).replace(/=+$/, "")));
+    const all = friends.map((identity, i) => ({ identity, name: ["Ann", "Ben", "Cho", "Dan"][i], address: `f${i}@far.localhost` }));
+    await page.context().route("**/v1/account/helpers", (route) =>
+      route.fulfill({ json: { set: "S", needed: 3, slots: [0, 1, 2, 3].map((slot) => [slot, null]), drops_at: null, gives_at: null, given: [] } }),
+    );
+    const told = page.getByRole("region", { name: "Who can get you back in" });
+    const left = async (n: number, addedAt: number) => {
+      const on = all.map((f, i) => ({ ...f, addedAt, ...(i < n ? {} : { removedAt: addedAt + 1 }) }));
+      await changeKept(page, {
+        set: { friends: on, verified: all.map(({ identity }) => ({ identity, addedAt })), helpers: [{ id: "set", addedAt, set: "S", friends: all }] },
+      });
+      await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    };
+    const at = Date.now();
+    await left(3, at);
+    await expect(told).toContainText("3 of the 4 friends who can get you back in can still help.", { timeout: 30_000 });
+    await expect(told).not.toContainText("too few");
+    await left(2, at + 10);
+    await expect(told).toContainText("2 of the 4 friends who can get you back in can still help. That's too few: 3 must agree. Choose again.", { timeout: 30_000 });
+    await screen(page, "165-too-few-friends");
+    await left(4, at + 20);
+    await expect(told).toHaveCount(0, { timeout: 30_000 });
+  } finally {
+    await end();
+  }
+});
+
+test("what happened to the account is told by the home's first answer, though its connection isn't back", async ({ browser }) => {
+  const { page, origin, sql, restart, end } = await oneHome(browser, 178, "nd", cuttable);
+  try {
+    await page.goto(origin);
+    await expect(page.getByRole("heading", { name: "Quilting", exact: true })).toBeVisible({ timeout: 30_000 });
+    // The first look also shows the home this device's key, after which the
+    // app asks what happened anyway.
+    const looks = async () => {
+      await expect((await settingsOf(page, "Devices")).getByText("· This device")).toBeVisible();
+      await page.keyboard.press("Escape");
+    };
+    await looks();
+    await gatewayOf(page).evaluate(() => void ((self as unknown as { __gateway: { offline: boolean } }).__gateway.offline = true));
+    await restart(() => void sql("INSERT INTO account_notices (name, kind, session) SELECT name, 'passkey-added', '' FROM home_accounts"));
+    // Asks the home for the account's sign-ins, if nothing else did.
+    await looks();
+    await expect(page.getByRole("region", { name: "New passkey" })).toBeVisible({ timeout: 10_000 });
+  } finally {
+    await end();
+  }
+});
+
+/// How the last part of getting an account back is disturbed at one of its
+/// requests: the page is opened again before the server has it, or after,
+/// with the answer lost; that alone; the server refuses it; or nothing gets
+/// through from there on. "keys": no request for new keys does, until the page
+/// is opened again.
+type Disturbed = "reload" | "taken, reload" | "taken" | "cut" | "503" | "429" | "down" | "keys";
+const UNFINISHED = "Finish getting back in";
+
+/// Rounds of an account that friends give back to a new device, without the
+/// friends: the test passes on what their apps would. `round` disturbs the
+/// device's `at`th request from the new password on, and then goes on as a
+/// person would, by what the page shows, and gives what that said.
+async function comesBack(browser: Browser, port: number, name: string) {
+  const home = await oneHome(browser, port, name);
+  const { origin, here, sql } = home;
+  const wasm = await core();
+  // An account's old keys keep a document of their own.
+  const document = () => Buffer.from(sql("SELECT encode(document, 'hex') FROM identities JOIN home_accounts USING (identity_key) WHERE name = 'quinn'"), "hex").toString("base64url");
+  const seedOf = (n: number) => Buffer.alloc(32, n).toString("base64url");
+  let identitySeed = (await home.keys(home.page)).identitySeed;
+  let recovery = await savesKey(home.page);
+  let current: BrowserContext | null = null;
+  let nth = 0;
+  const round = async (how: Disturbed, at: string) => {
+    const password = `staple battery horse ${++nth}`;
+    const { context, page } = await person(browser);
+    const before = JSON.parse(wasm.document_info(document())) as { identity: string; recovery: string };
+    let given: object | null = null;
+    let asked: { token: string; key: string; proof: string; asked: number } | null = null;
+    await context.route("**/v1/helpers/ask", (route) => {
+      asked = route.request().postDataJSON() as typeof asked;
+      return route.fulfill({ json: { ended: false, yes: given ? 3 : 0, needed: 3, ready_at: 1, given } });
+    });
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Forgot your password?" }).click({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Ask your friends" }).click();
+    await page.getByLabel("Your name here").fill("quinn");
+    await page.getByRole("button", { name: "Ask your friends" }).click();
+    const code = (await page.getByLabel("Your code").textContent({ timeout: 30_000 }))!.trim();
+    const { token, key, proof } = asked!;
+    const id = createHash("sha256").update("moose.v1 helper-request").update(Buffer.from(token, "base64url")).digest("base64url");
+    const seeds = [2, 3, 4, 5].map(seedOf);
+    const made = JSON.parse(wasm.helper_set(identitySeed, here, JSON.stringify(seeds.map(wasm.public_key_of)), recovery)) as { set: string; slots: { share: string }[]; boxes: string };
+    const tie = wasm.helper_tie(code, here, id, key, proof, asked!.asked)!;
+    const shares = [0, 1, 2].map((i) => [i, wasm.helper_pass(seeds[i], before.identity, here, made.set, i, made.slots[i].share, tie, key)]);
+    given = { set: made.set, shares, boxes: made.boxes };
+    await page.reload();
+    const chosen = page.getByLabel("New password");
+    await expect(chosen).toBeVisible({ timeout: 30_000 });
+
+    let away = false;
+    let reloads = false;
+    const paths: string[] = [];
+    const counted = (url: URL) => /^\/(v1|\.well-known)\//.test(url.pathname) && !/helpers\/ask|gateway|\/client-config/.test(url.pathname);
+    await context.route(counted, async (route) => {
+      const request = route.request();
+      const kind = `${request.method()} ${new URL(request.url()).pathname.replace(/\/word\/.*/, "/word")}`;
+      paths.push(kind);
+      const n = `${paths.filter((p) => p === kind).length} ${kind}`;
+      if (away && how === "down") return route.abort();
+      if (how === "keys" && at && /rotate/.test(kind)) return route.abort();
+      if (n !== at) return route.fallback();
+      if (how === "503") return route.fulfill({ status: 503, body: "" });
+      if (how === "429") return route.fulfill({ status: 429, headers: { "retry-after": "1" }, json: { code: "RATE_LIMITED", message: "Too many tries. Wait a moment." } });
+      if (how === "down") away = true;
+      if (how === "taken" || how === "taken, reload") await route.fetch({ url: request.url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") }).catch(() => undefined);
+      if (how === "reload" || how === "taken, reload") return void (reloads = true);
+      return route.abort();
+    });
+    const said: string[] = [];
+    const says = (what: string) => {
+      if (said.at(-1) !== what) said.push(what);
+    };
+    const unfinished = page.getByRole("region", { name: UNFINISHED });
+    const finishing = page.getByRole("dialog", { name: UNFINISHED });
+    const shown = page.getByRole("dialog", { name: "Save your recovery key" });
+    const heading = page.getByRole("heading", { name: "Quilting", exact: true });
+    const isNew = () => (JSON.parse(wasm.document_info(document())) as { identity: string }).identity !== before.identity;
+    const press = async (field: Locator, button: Locator) => {
+      if (!(await button.isEnabled({ timeout: 2_000 }).catch(() => false)) && (await field.inputValue({ timeout: 2_000 }).catch(() => password)) === password) return;
+      await field.fill(password, { timeout: 2_000 });
+      await button.click({ timeout: 2_000 });
+    };
+    const until = Date.now() + 150_000;
+    let since = 0;
+    for (;;) {
+      if (Date.now() > until) {
+        const text = await page.locator("body").innerText();
+        throw new Error(`stuck after ${how} at ${at} : ${said.join(" | ")}\n${paths.join("\n")}\n${text.slice(0, 1500)}`);
+      }
+      if (reloads) {
+        reloads = false;
+        says("(opened again)");
+        await page.reload();
+      }
+      const alerts = (await page.getByRole("alert").allInnerTexts()).join(" ");
+      if (alerts) says(alerts);
+      // As told, or as someone would.
+      if (/Slow down|Too many/.test(alerts)) await page.waitForTimeout(Number(/in (\d+) second/.exec(alerts)?.[1] ?? 3) * 1000 + 1500);
+      if (away && (said.length > 0 || Date.now() - (since ||= Date.now()) > 15_000)) {
+        // Nothing gets through any more; the page is opened again like that.
+        await page.reload();
+        await page.waitForTimeout(3_000);
+        says(`(away) ${(await page.locator("body").innerText()).replace(/\s+/g, " ").slice(0, 160)}`);
+        away = false;
+        at = "";
+        continue;
+      }
+      if (how === "keys" && at && (await unfinished.isVisible())) {
+        at = "";
+        await page.reload();
+        await unfinished.waitFor({ timeout: 60_000 }).catch(async () => {
+          throw new Error(`not asked to finish: ${await page.locator("body").innerText()}`);
+        });
+      }
+      if (await shown.isVisible()) break;
+      if (await finishing.isVisible()) await press(finishing.getByLabel("Password"), finishing.getByRole("button", { name: "Finish" })).catch(() => undefined);
+      else if (await unfinished.isVisible()) {
+        says(UNFINISHED);
+        await unfinished.getByRole("button", { name: "Finish" }).click({ timeout: 2_000 }).catch(() => undefined);
+      } else if (await chosen.isVisible()) await press(chosen, page.getByRole("button", { name: "Get my account back" })).catch(() => undefined);
+      else if ((await heading.isVisible()) && isNew()) break;
+      await page.waitForTimeout(500);
+    }
+    await context.unroute(counted);
+    const next = await savesKey(page);
+    const after = JSON.parse(wasm.document_info(document())) as { identity: string; recovery: string };
+    expect(after.identity, `${how} at ${at}`).not.toBe(before.identity);
+    expect(after.recovery).toBe(wasm.recovery_public(next));
+    expect(after.recovery).not.toBe(before.recovery);
+    await expect(unfinished).toHaveCount(0);
+    // Nothing is left of what friends passed on.
+    await page.reload();
+    await expect(heading).toBeVisible({ timeout: 30_000 });
+    await expect(unfinished).toHaveCount(0);
+    expect(sql("SELECT count(*) FROM account_sessions")).toBe("1");
+    expect(
+      await page.evaluate(
+        () =>
+          new Promise<number>((resolve) => {
+            const opening = indexedDB.open("moose");
+            opening.onsuccess = () => {
+              const asking = opening.result.transaction("kv").objectStore("kv").count("asking");
+              asking.onsuccess = () => (opening.result.close(), resolve(asking.result));
+            };
+          }),
+      ),
+      `${how} at ${at}: what friends passed on is still kept`,
+    ).toBe(0);
+    identitySeed = (await home.keys(page)).identitySeed;
+    recovery = next;
+    await current?.close();
+    current = context;
+    return { said };
+  };
+  return { ...home, round, end: async () => (await current?.close(), await home.end()) };
+}
+
+test("the way back goes on from wherever it stopped: opened again, cut off or refused", async ({ browser }) => {
+  test.setTimeout(420_000);
+  const c = await comesBack(browser, 162, "cb");
+  try {
+    // Asked to slow down, it does so by itself. First, as each round is a few
+    // sign-ins more from one network.
+    expect((await c.round("429", "1 POST /v1/account/password/change/start")).said).toEqual([]);
+    for (const [how, at, said] of [
+      // Not signed in yet; signed in; with the new password; the account is
+      // here; with a new recovery key; with new keys.
+      ["reload", "1 POST /v1/account/recovery/login/start"],
+      ["taken, reload", "1 POST /v1/account/recovery/login/finish"],
+      ["taken, reload", "1 POST /v1/account/password/change/finish"],
+      ["reload", "1 PUT /v1/account/session/proof", UNFINISHED],
+      ["keys", "all", UNFINISHED],
+      ["taken, reload", "1 POST /v1/account/rotate/finish"],
+      ["taken", "1 POST /v1/account/rotate/finish"],
+      ["503", "1 POST /v1/account/password/change/finish"],
+      ["down", "1 POST /v1/account/rotate/start", UNFINISHED],
+    ] as [Disturbed, string, string?][]) {
+      const round = await c.round(how, at);
+      if (said) expect(round.said.join(" "), `${how} at ${at}`).toContain(said);
+    }
+  } finally {
+    await c.end();
   }
 });

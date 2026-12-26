@@ -14,7 +14,7 @@ const used = {
   clientExtensionResults: { prf: { results: { first: PRF } } },
 };
 
-async function open(page: Page, { says = {} as object, links = 200 }) {
+async function open(page: Page, { says = {} as object, links = 200, type = "application/json" }) {
   await page.addInitScript((says) => {
     const calls: { call: string; options: Record<string, any> }[] = [];
     const bridge = {
@@ -31,7 +31,7 @@ async function open(page: Page, { says = {} as object, links = 200 }) {
   }, says);
   await page.route("**/.well-known/assetlinks.json", (route) => {
     expect(route.request().headers().cookie).toBeUndefined();
-    return route.fulfill({ status: links, contentType: "application/json", body: "[]" });
+    return route.fulfill({ status: links, contentType: type, body: "[]" });
   });
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
@@ -74,8 +74,9 @@ test("dismissed, that is said; without a passkey there, the password is named", 
   if (process.env.E2E_SHOTS) await page.screenshot({ path: `${process.env.E2E_SHOTS}/phone-passkey-none.png` });
 });
 
-test("where the server doesn't name the app, no passkey is offered", async ({ page }) => {
-  await open(page, { links: 404 });
+// A server of 0.15.2 answers what it doesn't know with the app's page.
+for (const answer of [{ links: 404 }, { type: "text/html" }]) test(`where the server doesn't name the app (${Object.values(answer)}), no passkey is offered`, async ({ page }) => {
+  await open(page, answer);
   await expect(page.getByRole("button", { name: /^sign in/i }).first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Use your passkey in the browser" })).toBeVisible();
   await expect(page.getByRole("button", { name: /with (a|your) passkey/i })).toHaveCount(0);
