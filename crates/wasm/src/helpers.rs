@@ -2,7 +2,7 @@
 //! are unpadded base64url, slots plain numbers.
 
 use moose_core::address::Address;
-use moose_core::helpers::{self, HelperError, HelperSet, SetId};
+use moose_core::helpers::{self, HelperSet, SetId};
 use moose_core::identity::RecoveryKey;
 use moose_core::keys::{PublicKey, random_bytes};
 use serde_json::json;
@@ -152,11 +152,11 @@ pub fn helper_pass(
     Ok(b64(&passed.map_err(err)?))
 }
 
-/// "differ" where friends who were told the code know the account by different
-/// keys; else JSON `{recovery, identity}`: the recovery key, as shown to people, and the
+/// JSON `{recovery, identity}`: the recovery key, as shown to people, and the
 /// identity key of the account it is of, from the `shares` (JSON, `[slot,
 /// sealed]` each) passed on to the request with the `tie`, whose `secret`
-/// this is.
+/// this is. Where they don't give it, `{opened, differ}`: how many of them
+/// open, and whether those are for different accounts.
 #[wasm_bindgen]
 pub fn helper_give_back(
     tie: &str,
@@ -175,10 +175,11 @@ pub fn helper_give_back(
     let tie = key32(tie)?;
     let (secret, set, boxes) = (key32(secret)?, set_id(set)?, unb64(boxes)?);
     let back = helpers::give_back(&secret, &address, &set, &tie, &shares, &boxes);
-    if let Err(HelperError::Differ) = back {
-        return Ok("\"differ\"".into());
-    }
-    let (recovery, identity) = back.map_err(err)?;
-    let back = json!({ "recovery": recovery.to_display(), "identity": b64(identity.as_bytes()) });
-    Ok(back.to_string())
+    let said = match back {
+        Ok((recovery, identity)) => {
+            json!({ "recovery": recovery.to_display(), "identity": b64(identity.as_bytes()) })
+        }
+        Err(short) => json!({ "opened": short.opened, "differ": short.differ }),
+    };
+    Ok(said.to_string())
 }

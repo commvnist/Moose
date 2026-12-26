@@ -6,6 +6,7 @@
 
 import { helper_answer, helper_drop_digest, helper_give_back, helper_is_code, helper_pass, helper_request, helper_set, helper_tie, helper_token } from "./wasm/moose_wasm.js";
 import { date, full } from "./dates";
+import { majorityOf } from "./majority";
 import type { FriendEntry } from "./store";
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -22,8 +23,8 @@ const AHEAD_MS = 10 * 60_000;
 /// first: each takes time, and the home says how many there are. An honest
 /// one has no more than 55.
 const LOOKED_THROUGH = 64;
-/// How often what is passed on may turn out to be no friend's. Friends who
-/// each pass on something wrong get to three.
+/// How often what the home gives as passed on may hold nothing at all from
+/// who was told the code.
 const MOST_FALSE = 5;
 /// How soon a chat that couldn't be read is tried again, and how long before
 /// the friend is asked instead.
@@ -32,8 +33,6 @@ const READ_WITHIN_MS = 60_000;
 
 /// When the friend is told by whichever device is there, if they weren't.
 const TELL_AGAIN_MS = 60_000;
-
-export const enough = (friends: number) => Math.floor(friends / 2) + 1;
 
 /// What the account's devices share of this, as the vault item `helpers`: an
 /// entry stands while `addedAt` is later than `removedAt` (Unix ms).
@@ -150,6 +149,8 @@ export interface Asking {
   given: boolean;
   /// What enough of them passed on didn't open the account.
   failed: boolean;
+  /// How many of them sent something that doesn't fit the code.
+  bad: number;
   /// Those who were told the code know this person by different keys.
   differ: boolean;
   /// It came from the server and not from friends too often: over.
@@ -203,10 +204,11 @@ interface Request {
   /// What was given and didn't open the account: not to be tried again until
   /// another friend adds theirs.
   failed?: Given;
-  /// Those who were told the code don't name the same account.
-  differ?: true;
-  /// How often what was given didn't open: all of it counts, so that the
-  /// home can't tell by when this device stops how near it came.
+  /// Why: how many of its parts don't fit the code, and whether the others
+  /// are for different accounts.
+  short?: { bad: number; differ: boolean };
+  /// How often none of what was given fitted the code. Friends don't get
+  /// there: one of them who sends something wrong leaves the others' parts.
   falseGiven?: number;
   ended?: true;
 }
@@ -305,6 +307,17 @@ const isOver = async (response: Response) =>
 const isSame = (one: Given, other: Given | undefined) => JSON.stringify(one) === JSON.stringify(other);
 const ms = (seconds: number | null) => (seconds === null ? null : seconds * 1000);
 
+/// What the home gave as passed on: the account's recovery key and identity
+/// key, or how many of the parts fit the request's code.
+function opened({ tie, secret, address }: Request, { set, shares, boxes }: Given): { recovery: string; identity: string } | { opened: number; differ: boolean } {
+  try {
+    return JSON.parse(helper_give_back(tie, secret, address, set, JSON.stringify(shares), boxes)) as ReturnType<typeof opened>;
+  } catch {
+    // Not in the form of what friends pass on.
+    return { opened: 0, differ: false };
+  }
+}
+
 export class Helpers {
   private readonly host: HelpersHost;
   /// What the home last said; null before.
@@ -398,7 +411,7 @@ export class Helpers {
         : null,
       // Not before the home said so.
       ended: !!held && !live && !!last,
-      lapsed: live && (chosen ? enough(chosen.friends.length) : held.needed) === 2 && ownServer === false,
+      lapsed: live && (chosen ? majorityOf(chosen.friends.length) : held.needed) === 2 && ownServer === false,
       givesAt: ms(held?.gives_at ?? null),
       changed: host.notices("friends-changed"),
       // Not of this device itself, which was given the account just now.
@@ -809,8 +822,8 @@ export class Helpers {
     const request = await this.asked();
     if (!request) return null;
     const { address, code, name, token, key, asked } = request;
-    const isFalse = (request.falseGiven ?? 0) >= MOST_FALSE;
-    let said: Asked = { ended: !!request.ended || isFalse, yes: 0, needed: null, ready_at: null, given: null };
+    const isFalse = () => (request.falseGiven ?? 0) >= MOST_FALSE;
+    let said: Asked = { ended: !!request.ended || isFalse(), yes: 0, needed: null, ready_at: null, given: null };
     let trouble: string | null = null;
     if (!request.given && !said.ended) {
       try {
@@ -823,47 +836,41 @@ export class Helpers {
       }
       const { given } = said;
       if (said.ended) request.ended = true;
-      else if (given && !isSame(given, request.failed)) request.given = given;
-      if (request.ended || request.given) await this.host.saveRequest(request);
+      else if (given && !isSame(given, request.failed)) {
+        // Looked at before the person is asked for anything.
+        const back = opened(request, given);
+        if ("recovery" in back) request.given = given;
+        else {
+          request.failed = given;
+          request.short = { bad: given.shares.length - back.opened, differ: back.differ };
+          if (back.opened === 0) request.falseGiven = (request.falseGiven ?? 0) + 1;
+        }
+        await this.host.saveRequest(request);
+      }
+      if (said.ended) await this.host.saveRequest(request);
     }
-    return { address, code, yes: said.yes, needed: said.needed, readyAt: ms(said.ready_at), given: !!request.given, failed: !!request.failed, differ: !!request.differ, isFalse, ended: said.ended, trouble };
-  }
-
-  /// What friends passed on doesn't open the account: the home is asked again,
-  /// so that another of them can help. `why`: it doesn't open with the code,
-  /// or those who know the code don't mean the same account.
-  private async dropGiven(request: Request, why?: "false" | "differ") {
-    request.failed = request.given;
-    delete request.differ;
-    if (why === "differ") request.differ = true;
-    if (why) request.falseGiven = (request.falseGiven ?? 0) + 1;
-    delete request.given;
-    await this.host.saveRequest(request);
+    const { bad, differ } = request.short ?? { bad: 0, differ: false };
+    return { address, code, yes: said.yes, needed: said.needed, readyAt: ms(said.ready_at), given: !!request.given, failed: !!request.failed, bad, differ, isFalse: isFalse(), ended: said.ended || isFalse(), trouble };
   }
 
   /// Answers whether all of it is done, or that what the friends passed on
-  /// opens nothing (`failed`); what is left goes on in the app.
+  /// isn't the account's (`failed`); what is left goes on in the app.
   private async take(password: string): Promise<{ done: boolean; left: string | null; failed?: true }> {
     const { request, host } = this;
     if (!request?.given) throw host.problem("Your friends haven't given enough yet.");
-    const { tie, secret, address, name, given } = request;
-    type Back = { recovery: string; identity: string } | "differ";
-    let back: Back | null = null;
-    try {
-      back = JSON.parse(helper_give_back(tie, secret, address, given.set, JSON.stringify(given.shares), given.boxes)) as Back;
-    } catch {
-      // Not what friends pass on.
-    }
-    if (back === null || back === "differ") {
-      await this.dropGiven(request, back ?? "false");
-      return { done: false, left: null, failed: true };
-    }
+    const { name, given } = request;
+    const back = opened(request, given);
+    if (!("recovery" in back)) throw host.problem("Your friends haven't given enough yet.");
     try {
       await host.signIn(name, back.recovery, password, back.identity);
     } catch (error) {
       if (!host.isOtherKey(error)) throw error;
-      // Replaced since, or never the account's.
-      await this.dropGiven(request);
+      // Replaced since, or never the account's: the home is asked again, so
+      // that another friend can help.
+      request.failed = given;
+      delete request.short;
+      delete request.given;
+      await host.saveRequest(request);
       return { done: false, left: null, failed: true };
     }
     await this.forget();

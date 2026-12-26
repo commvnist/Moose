@@ -182,10 +182,11 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   and take the account.
 - **Friends who can get you back in** can also take your account, if most of
   them agree: after 7 days if you don't stop it, or at once together with
-  whoever runs your server. So can whoever runs that server alone, if most of
-  these friends use its website or have a password there that can be guessed.
-  Choose nobody who runs it. You choose them under Settings › Privacy and
-  security, and only if you want to.
+  whoever runs your server. Whoever runs that server can do so alone if
+  you ask for your account on its website, or if most of these friends use its
+  website or have a password there that can be guessed. So choose nobody who
+  runs it, and ask from the app for a computer or Android. You choose these
+  friends under Settings › Privacy and security, and only if you want to.
 - **A stolen phone that is still signed in** can stop your friends from
   helping. It can remove them after 7 days if you're signed in nowhere else.
 - **A removed device still knows your account's keys** until you use "Change

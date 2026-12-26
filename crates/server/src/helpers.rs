@@ -429,17 +429,19 @@ pub async fn ask(
         return Ok(Json(answer));
     }
     // Its code is made of the time as the device says it, so that isn't
-    // corrected.
-    // One from the future could be put again after it was stopped.
-    if body.asked <= now + AHEAD_SECONDS {
-        app.helper_inbox.put(Arrived {
-            name,
-            id,
-            key,
-            asked: body.asked,
-            ip: client_ip(app.config.behind_proxy, peer, &headers),
-        });
+    // corrected. One from the future could be put again after it was stopped.
+    if body.asked > now + AHEAD_SECONDS {
+        return Err(Failure::bad_request(
+            "This device's clock is ahead of the server's. Set the right time, then ask again.",
+        ));
     }
+    app.helper_inbox.put(Arrived {
+        name,
+        id,
+        key,
+        asked: body.asked,
+        ip: client_ip(app.config.behind_proxy, peer, &headers),
+    });
     Ok(Json(Asked::default()))
 }
 
@@ -559,7 +561,8 @@ pub async fn take_requests(app: Arc<App>) {
 }
 
 /// Keeps a request until a friend looks for it, if the account has helpers
-/// and it wasn't made before they were the ones it is for.
+/// and it wasn't made before they were the ones it is for. One that is kept
+/// already is the newest again.
 async fn keep(app: &App, request: &Arrived) -> Result<(), Failure> {
     let Arrived { name, id, .. } = request;
     let mut tx = begin(&app.pool).await?;
@@ -568,6 +571,16 @@ async fn keep(app: &App, request: &Arrived) -> Result<(), Failure> {
         .execute(&mut *tx)
         .await?;
     let set = settled(&mut tx, name).await?;
+    let known = sqlx::query(
+        "UPDATE helper_requests SET put_at = now()
+         WHERE name = $1 AND id = $2 AND state = 'asked'",
+    )
+    .bind(name)
+    .bind(id.as_slice())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
     let takes: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM helper_sets
                         WHERE name = $1 AND floor(extract(epoch FROM asks_from)) <= $3)
@@ -578,7 +591,7 @@ async fn keep(app: &App, request: &Arrived) -> Result<(), Failure> {
     .bind(request.asked)
     .fetch_one(&mut *tx)
     .await?;
-    if let Some(set) = set.filter(|_| takes) {
+    if let Some(set) = set.filter(|_| takes && !known) {
         let site = format!("helpers {}", community::site(request.ip));
         let wide = format!("helpers {}", community::wide(request.ip));
         let (site, wide) = (
@@ -604,30 +617,42 @@ async fn keep(app: &App, request: &Arrived) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Has room for one more request nobody answered: the oldest of its site, of
-/// its wide network or of all goes, whose device puts it back.
+/// Has room for one more request nobody answered, in its site, in its wide
+/// network and in all. Who holds the most of the places gives one up: the
+/// oldest of the site with the most in the wide network with the most, the
+/// new one counted. So a crowd from a few networks takes the places of its
+/// own. A device whose request goes puts it back.
 async fn make_room(
     tx: &mut PgConnection,
     name: &str,
     site: &[u8],
     wide: &[u8],
 ) -> Result<(), Failure> {
-    for (network, of, most) in [
-        ("site = $2", site, UNANSWERED_OF_SITE),
-        ("wide = $2", wide, UNANSWERED_OF_WIDE),
-        ("$2 IS NOT NULL", site, UNANSWERED),
+    for (within, most) in [
+        ("site = $2", UNANSWERED_OF_SITE),
+        ("wide = $3", UNANSWERED_OF_WIDE),
+        ("TRUE", UNANSWERED),
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM helper_requests WHERE name = $1 AND id IN (
-                 SELECT id FROM helper_requests
-                 WHERE name = $1 AND state = 'asked' AND {network}
-                 ORDER BY put_at DESC, id OFFSET $3)"
-        )))
-        .bind(name)
-        .bind(of)
-        .bind(most - 1)
-        .execute(&mut *tx)
-        .await?;
+        let one_goes = format!(
+            "DELETE FROM helper_requests WHERE name = $1 AND id = (
+                 SELECT id FROM (
+                     SELECT id, put_at, count(*) OVER () AS held,
+                            count(*) OVER (PARTITION BY wide) + (wide = $3)::int AS of_wide,
+                            count(*) OVER (PARTITION BY wide, site) + (site = $2)::int AS of_site
+                     FROM helper_requests WHERE name = $1 AND state = 'asked' AND {within}
+                 ) r
+                 WHERE held >= $4 ORDER BY of_wide DESC, of_site DESC, put_at, id LIMIT 1)"
+        );
+        while sqlx::query(sqlx::AssertSqlSafe(one_goes.clone()))
+            .bind(name)
+            .bind(site)
+            .bind(wide)
+            .bind(most)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0
+        {}
     }
     Ok(())
 }
@@ -803,7 +828,8 @@ async fn answering(
 
 /// `POST /v1/helpers/yes`: the helper says that the request is the person's.
 /// It takes back what they said of another. From the first one on the
-/// account's devices are told, and wait.
+/// account's devices are told, and wait. Who passed on their share and took
+/// it back can't begin again: they could send something else each time.
 pub async fn yes(
     extract::State(app): extract::State<Arc<App>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -818,6 +844,23 @@ pub async fn yes(
         request,
         ..
     } = of;
+    let spent: bool = sqlx::query_scalar(
+        "SELECT $3 = ANY (passed_by) AND NOT EXISTS (
+             SELECT 1 FROM helper_answers WHERE name = $1 AND request = $2 AND slot = $3)
+         FROM helper_requests WHERE name = $1 AND id = $2",
+    )
+    .bind(&name)
+    .bind(request.as_slice())
+    .bind(slot)
+    .fetch_one(&mut *tx)
+    .await?;
+    if spent {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "You helped with this code before and took it back. They need to start again and read you a new code.",
+        ));
+    }
     sqlx::query("DELETE FROM helper_answers WHERE name = $1 AND slot = $2 AND request <> $3")
         .bind(&name)
         .bind(slot)
@@ -900,6 +943,8 @@ pub async fn share(
 }
 
 /// `POST /v1/helpers/pass`: the helper's share, sealed to the request's key.
+/// The first one counts: another changes nothing, and is answered alike, as
+/// the first answer may have been lost.
 /// With enough of them it is given, and the account's devices are told before
 /// the new device can have any.
 pub async fn pass(
@@ -912,12 +957,31 @@ pub async fn pass(
     let sealed: [u8; PASSED_BYTES] = bytes(body.sealed.as_deref().unwrap_or_default())?;
     let (mut tx, of) = answering(&app, &body).await?;
     may_give(&mut tx, &of).await?;
-    sqlx::query("UPDATE helper_answers SET passed = $3 WHERE name = $1 AND slot = $2")
-        .bind(&of.name)
-        .bind(of.slot)
-        .bind(sealed.as_slice())
-        .execute(&mut *tx)
-        .await?;
+    let first = sqlx::query(
+        "UPDATE helper_answers SET passed = $3
+         WHERE name = $1 AND slot = $2 AND request = $4 AND passed IS NULL",
+    )
+    .bind(&of.name)
+    .bind(of.slot)
+    .bind(sealed.as_slice())
+    .bind(of.request.as_slice())
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+    if !first {
+        tx.commit().await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    sqlx::query(
+        "UPDATE helper_requests SET passed_by = array_append(passed_by, $3)
+         WHERE name = $1 AND id = $2",
+    )
+    .bind(&of.name)
+    .bind(of.request.as_slice())
+    .bind(of.slot)
+    .execute(&mut *tx)
+    .await?;
     let slots: Vec<i16> = sqlx::query_scalar(
         "SELECT slot FROM helper_answers
          WHERE name = $1 AND request = $2 AND passed IS NOT NULL ORDER BY slot",

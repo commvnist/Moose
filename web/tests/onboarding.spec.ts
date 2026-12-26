@@ -15634,6 +15634,7 @@ test("most of the friends someone chose give their account back after 7 days, an
     await expect(choosing.getByRole("button", { name: "Choose", exact: true })).toBeDisabled();
     await choosing.getByRole("checkbox", { name: /^Ruth/ }).check();
     await expect(choosing.getByText("3 of these 4 must agree.")).toBeVisible();
+    await expect(choosing.getByText(`Most of them use ${domain}.`)).toBeVisible();
     await screen(mira, "150-choose-friends");
     await phones(mira, choosing, "150-choose-friends");
     await choose(null);

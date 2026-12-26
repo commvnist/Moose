@@ -5,6 +5,7 @@ import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react
 import { date } from "./dates";
 import type { Asking, HelpDoubt, HelpersRequest, HelpersScreen } from "./helpers";
 import { Setting } from "./Manage";
+import { majorityOf, sharedHome } from "./majority";
 import { useNotice } from "./notices";
 import { KeepsAsking } from "./HomeScreen";
 import { PasswordHint } from "./PasswordHint";
@@ -14,6 +15,7 @@ import { client } from "./session";
 import { NewRecoveryKey } from "./profiles";
 import { ChangeKeys, openSettings } from "./Settings";
 import { SaveRecoveryKey } from "./Setup";
+import { inApp } from "./system";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
@@ -71,9 +73,6 @@ const NONE: HelpersScreen = {
 };
 const helpersOf = (home: HomeScreen) => home.helpers ?? NONE;
 
-/// How many must agree, of `friends` (as in helpers.ts, which the page
-/// doesn't load).
-const enough = (friends: number) => Math.floor(friends / 2) + 1;
 const able = (set: NonNullable<HelpersScreen["set"]>) => set.friends.filter((f) => f.trouble !== "gone" && f.trouble !== "changed").length;
 const TROUBLE = {
   unverified: "Not verified",
@@ -162,6 +161,7 @@ export function ChooseHelpers({ screen, home, recovery: given = "", onClose }: {
   const least = ownServer && alone ? 3 : 4;
   const keyHere = screen.recoveryState === "plain";
   const able = candidates.filter((f) => !f.trouble).length;
+  const shared = chosen.length < least ? null : sharedHome(candidates.filter((f) => chosen.includes(f.identity)).map((f) => f.address));
   const toggle = (identity: string, on: boolean) => setChosen(on ? [...chosen, identity] : chosen.filter((c) => c !== identity));
   return (
     <Dialog title="Friends who can get you back in" onClose={onClose} start="dialog">
@@ -178,16 +178,28 @@ export function ChooseHelpers({ screen, home, recovery: given = "", onClose }: {
       >
         <p>If you lose everything, call them. When most of them agree, you get your account back after 7 days.</p>
         <Notice kind="warning" still>
-          Most of these friends can take your account and read what it can read: at once together with whoever runs {host}, else after 7
-          days if you don't stop it. So can whoever runs {host} alone, if most of these friends use its website or have a password there
-          that can be guessed.{" "}
+          Most of these friends together can take your account and read what it can read, if you don't stop it in those 7 days.{" "}
           <strong>Don't choose anyone who runs {host}.</strong>
         </Notice>
-        <p className="muted">Friends whose app or server has a version before 0.16 can't help until it is updated.</p>
-        <p className="muted">
-          A stolen phone that is still signed in can stop your friends from helping. It can also remove them after 7 days, if you're signed
-          in nowhere else.
-        </p>
+        <details>
+          <summary>More about the risks</summary>
+          <ul>
+            <li>Together with whoever runs {host}, most of these friends can take your account at once.</li>
+            <li>
+              If you ask for your account on the website of {host}, whoever runs it can take it with a false page. Ask from the Moose app for
+              a computer or Android if you can.
+            </li>
+            <li>
+              Whoever runs a server that most of these friends use can act for them, if they use its website or have a password there that can
+              be guessed.
+            </li>
+            <li>
+              A stolen phone that is still signed in can stop your friends from helping. It can also remove them after 7 days, if you're
+              signed in nowhere else.
+            </li>
+            <li>Friends whose app or server has a version before 0.16 can't help until it is updated.</li>
+          </ul>
+        </details>
         {ownServer && (
           <label className="toggle">
             <input type="checkbox" checked={alone} disabled={busy} onChange={(e) => setAlone(e.target.checked)} />
@@ -197,7 +209,7 @@ export function ChooseHelpers({ screen, home, recovery: given = "", onClose }: {
             </span>
           </label>
         )}
-        {able < least && <p>You need {least} friends you verified. Open a friend's profile and choose “Verify”, together with them.</p>}
+        {able < least && <p>You need {least} friends you verified. Open a friend's profile and choose “Verify…”, together with them.</p>}
         {candidates.length > 0 && (
           <fieldset className="switches">
             <legend>{least === 3 ? "Choose 3 to 5" : "Choose 4 or 5"}</legend>
@@ -223,8 +235,13 @@ export function ChooseHelpers({ screen, home, recovery: given = "", onClose }: {
         )}
         {chosen.length >= least && (
           <p role="status">
-            {enough(chosen.length)} of these {chosen.length} must agree.
+            {majorityOf(chosen.length)} of these {chosen.length} must agree.
           </p>
+        )}
+        {shared && (
+          <Notice kind="warning">
+            Most of them use {shared}. Whoever runs it may be able to act for them. Friends on other servers make this safer, if you have any.
+          </Notice>
         )}
         {!keyHere && <KeyField value={recovery} onChange={setRecovery} disabled={busy} />}
         {error && <Notice kind="error">{error}</Notice>}
@@ -346,7 +363,9 @@ export function HelpThem({ friend, home, onClose }: { friend: Friend; home: Home
             </Notice>
           )}
           {!told && <p>The app couldn't write to {name} yet, so tell them some other way that somebody asked.</p>}
-          <p className="muted">If you have any doubt until then, take it back.</p>
+          <p className="muted">
+            If you have any doubt until then, take it back. To be sure, also call {name}, or tell the other friends who may be helping.
+          </p>
           {step !== "done" && (
             <button type="button" className="link" disabled={busy} onClick={() => setAnew(true)}>
               {name} has a new code
@@ -500,6 +519,12 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
         }}
       >
         <p>If you chose friends for this before, they can give you your account back. It takes at least 7 days.</p>
+        {!inApp && (
+          <p>
+            Do you have the Moose app for a computer or Android? Then ask from there. On a website, whoever runs it could show you a false
+            code and take your account.
+          </p>
+        )}
         <KeepsAsking />
         <label>
           <span>Your name here</span>
@@ -525,7 +550,7 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
       <div className="stack sign-in">
         <Notice kind="warning" still>
           {asking.isFalse
-            ? `The app stopped this: again and again, what ${location.hostname} passed on wasn't what friends you told the code would send. Whoever runs it, or one of your friends, may be trying to give you a false account. Tell your friends that.`
+            ? `The app stopped this: again and again, what ${location.hostname} passed on wasn't from friends you told the code. Whoever runs it may be trying to give you a false account. Tell your friends that.`
             : "This has ended: one of your devices stopped it, somebody signed in, or 30 days went by."}
         </Notice>
         {error && <Notice kind="error">{error}</Notice>}
@@ -577,7 +602,9 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
     <div className="stack sign-in">
       {asking.failed && (
         <Notice kind="warning" still>
-          {asking.differ
+          {asking.bad > 0
+            ? `What ${asking.bad === 1 ? "one of your friends" : `${asking.bad} of your friends`} sent doesn't fit your code, and what the others sent isn't enough. Ask one more friend.`
+            : asking.differ
             ? "Your friends know you by different keys, so the app can't tell which account is yours. Ask one more of them, and have them compare your safety number with each other."
             : "What your friends passed on doesn't open your account. Ask one more of them, or start again: press “Stop asking” and read all of them the new code."}
         </Notice>
@@ -594,6 +621,8 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
           ? `${asking.trouble} Your request goes on, and the code stays the same.`
           : asking.yes === 0
             ? "Nobody has said yes yet."
+            : asking.failed
+              ? `${asking.yes} ${asking.yes === 1 ? "friend" : "friends"} said yes so far.`
             : `${asking.yes} of the ${asking.needed} you need said yes.${asking.readyAt ? ` You get your account on ${day(asking.readyAt)} at the soonest.` : ""}`}
       </p>
       {asking.yes === 0 && asking.trouble === null && (
@@ -653,13 +682,13 @@ function NewKeys({ screen, canAsk, onClose }: { screen: Screen; canAsk: boolean;
           </p>
           {canAsk ? (
             <p>
-              If it's gone, ask your friends yourself. On a device where you aren't signed in, choose “Lost everything? Ask your friends” and
+              If it's gone, ask your friends yourself. On a device where you aren't signed in, choose “Forgot your password?”, then “Ask your friends”, and
               call them. After 7 days you get your account back there, and the app makes a new recovery key and new keys at once.
             </p>
           ) : (
             <p>If it's gone, make a new account, and tell your friends and communities that this one may not be yours alone.</p>
           )}
-          <p className="muted">Meanwhile, look under Settings › Devices and remove every device you don't know.</p>
+          <p className="muted">Meanwhile, look under Settings › Privacy and security and remove every device you don't know.</p>
           <FormEnd action="OK" onAction={onClose} />
         </div>
       </Dialog>

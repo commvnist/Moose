@@ -406,7 +406,87 @@ async fn an_answer_takes_the_helpers_own_key_which_no_device_of_the_account_has(
 }
 
 #[tokio::test]
-async fn a_flood_of_requests_keeps_out_no_real_one() {
+async fn who_asks_from_a_few_networks_pushes_out_nobody_elses_request() {
+    let mut case = case(4).await;
+    let real = B64.encode(case.request());
+    let began = now() - 3600;
+    case.later("2 hours").await;
+    let mut asks_from = async |address: String, token: [u8; 32]| {
+        case.http.forwarded_for = Some(address);
+        assert_eq!(case.asks_as("owner", token, began).await.status, 200);
+        case.open().await
+    };
+    let token = |n: u8| {
+        let mut token = [100; 32];
+        token[0] = n;
+        token
+    };
+    let open = asks_from("10.1.0.1".into(), [5; 32]).await;
+    assert!(open.contains(&real));
+    // Ten addresses in five networks fill every place, and ask on.
+    for n in 0..120 {
+        let from = format!("10.{}.{}.1", 2 + n % 5, n / 5 % 2);
+        let open = asks_from(from, token(n)).await;
+        assert!(open.contains(&real), "{n}");
+        assert!(open.len() <= 50);
+    }
+    assert_eq!(asks_from("10.1.0.1".into(), [5; 32]).await.len(), 50);
+}
+
+/// Its device asks again each minute, which keeps its place among as many
+/// networks as there are places.
+#[tokio::test]
+async fn a_request_whose_device_asks_again_isnt_the_oldest() {
+    let mut case = case(4).await;
+    let real = B64.encode(case.request());
+    let mut asks_from = async |n: u8, token: [u8; 32]| {
+        case.http.forwarded_for = Some(format!("10.{n}.0.1"));
+        assert_eq!(case.asks_as("owner", token, now()).await.status, 200);
+        case.open().await
+    };
+    asks_from(200, [5; 32]).await;
+    for n in 1..50 {
+        asks_from(n, [100 + n; 32]).await;
+    }
+    asks_from(200, [5; 32]).await;
+    for n in 50..99 {
+        let open = asks_from(n, [100 + n; 32]).await;
+        assert_eq!(open.len(), 50);
+        assert!(open.contains(&real), "{n}");
+    }
+}
+
+/// One friend can't have a device try one thing after the other.
+#[tokio::test]
+async fn a_friend_passes_on_once_for_a_request_also_after_taking_it_back() {
+    let case = case(4).await;
+    case.has_all_passed_on().await;
+    let given = case.asks().await["given"].clone();
+    assert_eq!(given["shares"].as_array().unwrap().len(), 3);
+    let other = json!({ "sealed": B64.encode([1; helpers::PASSED_BYTES]) });
+    assert_eq!(case.answers(2, "pass", other.clone()).await.status, 204);
+    assert_eq!(case.asks().await["given"], given);
+    // The yes again is the one there is.
+    assert_eq!(case.says(2, "yes").await, 200);
+    assert_eq!(case.asks().await["given"], given);
+    assert_eq!(case.says(2, "no").await, 204);
+    assert_eq!(case.says(2, "yes").await, 403);
+    assert_eq!(case.answers(2, "pass", other.clone()).await.status, 403);
+    // Nor by way of another request.
+    let asked = json!({ "request": B64.encode(helpers::request_id(&[9; 32])) });
+    case.asks_as("owner", [9; 32], now()).await;
+    assert_eq!(case.answers(2, "yes", asked).await.status, 200);
+    assert_eq!(case.says(2, "yes").await, 403);
+    // Another friend still can.
+    assert_eq!(case.says(3, "yes").await, 200);
+    assert_eq!(case.passes(3).await, 204);
+    let shares = case.asks().await["given"]["shares"].clone();
+    let slots: Vec<_> = shares.as_array().unwrap().iter().map(|s| &s[0]).collect();
+    assert_eq!(slots, [0, 1, 3]);
+}
+
+#[tokio::test]
+async fn requests_from_many_networks_push_one_out_until_its_device_asks_again() {
     let mut case = case(4).await;
     let real = B64.encode(case.request());
     let began = now() - 3600;
@@ -479,8 +559,6 @@ async fn no_time_a_request_can_say_tells_who_has_helpers() {
         (now - 31 * day, true),
         (now - 29 * day, false),
         (now + 30, false),
-        (now + 400 * day, false),
-        (i64::MAX, false),
     ]
     .into_iter()
     .enumerate()
@@ -492,6 +570,18 @@ async fn no_time_a_request_can_say_tells_who_has_helpers() {
                 "ended": ended, "yes": 0, "needed": null, "ready_at": null, "given": null
             });
             assert_eq!(reply.body, expected, "{name} {asked}");
+        }
+    }
+    // One of a clock that is ahead is told so, whoever it is for.
+    for (nth, asked) in [now + 90, now + 400 * day, i64::MAX]
+        .into_iter()
+        .enumerate()
+    {
+        for (case, name) in [(&case, "owner"), (&without, "owner"), (&case, "nobody")] {
+            let reply = case.asks_as(name, [80 + nth as u8; 32], asked).await;
+            assert_eq!(reply.status, 400, "{name} {asked}");
+            let said = reply.body.to_string();
+            assert!(said.contains("clock is ahead"), "{said}");
         }
     }
 }
@@ -528,10 +618,14 @@ async fn whatever_is_asked_and_when_the_answer_is_the_same_without_a_yes() {
         for (case, name) in [(&case, "owner"), (&without, "owner"), (&case, "nobody")] {
             let began = std::time::Instant::now();
             let reply = case.asks_as(name, [whose; 32], now - ago).await;
-            assert_eq!(reply.status, 200);
+            assert_eq!(reply.status, if ago < 0 { 400 } else { 200 });
             // Nor does how busy the server is.
             assert!(began.elapsed().as_millis() >= 100, "{:?}", began.elapsed());
             answers.push(reply.body);
+        }
+        if ago < 0 {
+            assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+            continue;
         }
         let expected = json!({
             "ended": ago >= 30 * day, "yes": 0, "needed": null, "ready_at": null, "given": null
@@ -1304,7 +1398,7 @@ async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request(
             260..268 => devices[which] = (moose_server::random_bytes(), clock),
             268..600 => {
                 let status = case.says(slot, "yes").await;
-                assert!([200, 404].contains(&status), "step {nth}: {status}");
+                assert!([200, 403, 404].contains(&status), "step {nth}: {status}");
                 if status == 200 {
                     yes[slot] = which;
                 }

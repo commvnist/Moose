@@ -46,6 +46,7 @@ const CODE_CHARS: usize = 24;
 /// Bytes of its two parts (`new_code`).
 const DEVICE_BYTES: usize = 10;
 const WORD_BYTES: usize = 5;
+const MOST_HELPERS: u8 = 5;
 /// What each guess at another request with the same code costs: Argon2id, one
 /// pass over this much memory, in one lane. A friend's app works it out once
 /// for each request it is shown.
@@ -61,8 +62,6 @@ pub enum HelperError {
     BadKey,
     #[error("the sealed data doesn't open: it is another's, or was changed")]
     Unopened,
-    #[error("the friends know the account by different keys")]
-    Differ,
 }
 
 pub type SetId = [u8; SET_ID_BYTES];
@@ -365,14 +364,22 @@ pub fn pass_on(
     Ok(sealed_box::seal(&label, key, plain.as_ref()))
 }
 
+/// Why what was passed on gives no account back.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Short {
+    /// How many of the parts open: they come from who knows the code's word.
+    pub opened: usize,
+    /// Those who sent them know the account by different keys.
+    pub differ: bool,
+}
+
 /// The recovery key and the identity key of its account, from the shares
 /// `passed` on to the request of which this device has the `secret` and the
 /// `tie`, by slot. Those of a majority must name the same account: the home
 /// alone could have made up another. One that was changed or isn't the
 /// helper's is no matter where a majority of the others is there. The first
-/// of each slot counts alone, so whoever doesn't know the code's word has one
-/// guess each time. [`HelperError::Differ`] where helpers who were told the
-/// code name different accounts.
+/// of each slot counts alone, and there are five at most, so whoever doesn't
+/// know the code's word can't try many at once.
 pub fn give_back(
     secret: &[u8; 32],
     address: &Address,
@@ -380,12 +387,12 @@ pub fn give_back(
     tie: &[u8; 32],
     passed: &[(u8, Vec<u8>)],
     boxes: &[u8],
-) -> Result<(RecoveryKey, PublicKey), HelperError> {
+) -> Result<(RecoveryKey, PublicKey), Short> {
     let secret = x25519_dalek::StaticSecret::from(*secret);
     let mut accounts: BTreeMap<[u8; 32], BTreeMap<u8, Zeroizing<[u8; 32]>>> = BTreeMap::new();
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<u8> = BTreeSet::new();
     for (slot, sealed) in passed {
-        if !seen.insert(*slot) {
+        if *slot >= MOST_HELPERS || !seen.insert(*slot) {
             continue;
         }
         let label = passing(address, id, *slot, tie);
@@ -404,7 +411,7 @@ pub fn give_back(
     let majorities = (3..=5)
         .filter_map(majorities)
         .find(|m| m.len() * BOX_BYTES == boxes.len())
-        .ok_or(HelperError::Unopened)?;
+        .unwrap_or_default();
     for (owner, shares) in &accounts {
         let Ok(owner) = PublicKey::from_bytes(owner) else {
             continue;
@@ -425,10 +432,9 @@ pub fn give_back(
             }
         }
     }
-    Err(if accounts.len() > 1 {
-        HelperError::Differ
-    } else {
-        HelperError::Unopened
+    Err(Short {
+        opened: accounts.values().map(BTreeMap::len).sum(),
+        differ: accounts.len() > 1,
     })
 }
 
@@ -586,7 +592,12 @@ mod tests {
                     assert_eq!(owner, case.owner.public());
                     assert_eq!(back.to_display(), case.recovery.to_display());
                 } else {
-                    assert_eq!(back.err(), Some(HelperError::Unopened), "{chosen:b}");
+                    let opened = passed.len();
+                    let short = Short {
+                        opened,
+                        differ: false,
+                    };
+                    assert_eq!(back.err(), Some(short), "{chosen:b}");
                 }
             }
         }
@@ -722,7 +733,11 @@ mod tests {
         split.pop();
         assert!(back(&split).is_none());
         let differ = give_back(&secret, &real.address, &set.id, &tie, &split, &set.boxes);
-        assert_eq!(differ.err(), Some(HelperError::Differ));
+        let short = Short {
+            opened: 2,
+            differ: true,
+        };
+        assert_eq!(differ.err(), Some(short));
     }
 
     /// Worked out apart from this code (Python's hashlib and hmac, OpenSSL's
@@ -803,11 +818,23 @@ mod tests {
         let (wrong, right) = ([6; 32], [7; 32]);
         let of = |tie: &[u8; 32]| [0, 1].map(|s| (s, case.passes(s, tie, &key)));
         let set = &case.set;
-        let back = |passed: &[_]| {
-            give_back(&secret, &case.address, &set.id, &right, passed, &set.boxes).is_ok()
-        };
-        assert!(back(&of(&right)));
-        assert!(!back(&[of(&wrong), of(&right)].concat()));
+        let back =
+            |passed: &[_]| give_back(&secret, &case.address, &set.id, &right, passed, &set.boxes);
+        let none = Some(Short {
+            opened: 0,
+            differ: false,
+        });
+        assert!(back(&of(&right)).is_ok());
+        assert_eq!(back(&[of(&wrong), of(&right)].concat()).err(), none);
+        // Nor in places that no friend has.
+        let beyond = [5, 6, 255].map(|s| {
+            let label = passing(&case.address, &set.id, s, &right);
+            (s, sealed_box::seal(&label, &key, &[1; 64]))
+        });
+        assert_eq!(back(&beyond).err(), none);
+        // One that doesn't open is told from the others.
+        let mixed = [of(&right)[0].clone(), of(&wrong)[1].clone()];
+        assert_eq!(back(&mixed).err().unwrap().opened, 1);
     }
 
     fn hex(bytes: &[u8]) -> String {

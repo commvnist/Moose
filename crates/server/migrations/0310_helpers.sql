@@ -54,6 +54,9 @@ CREATE TABLE helper_requests (
     asked_at TIMESTAMPTZ NOT NULL,
     put_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     waits_from TIMESTAMPTZ,
+    -- The friends who passed on their share for it, also where they took
+    -- their yes back since: each does so once.
+    passed_by SMALLINT[] NOT NULL DEFAULT '{}',
     PRIMARY KEY (name, id),
     CHECK ((state = 'asked') = (waits_from IS NULL))
 );

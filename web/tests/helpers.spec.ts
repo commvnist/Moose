@@ -6,6 +6,7 @@ import { expect, test } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Helpers, HELP_WAIT_MS, type ChosenEntry, type HelperEntry, type HelpersHost, type HelperTrouble, type HelpingEntry } from "../src/helpers";
+import { sharedHome } from "../src/majority";
 import type { FriendEntry } from "../src/store";
 import { helper_answer, helper_pass, helper_set, helper_token, initSync, new_recovery_key, public_key_of } from "../src/wasm/moose_wasm.js";
 
@@ -113,6 +114,16 @@ test("a set that ended is told of only once the home says so, and who left it is
   const newer = account([set(NAMES)], { set: "T", needed: 3, slots: slots(4) });
   await newer.helpers.read();
   expect(newer.helpers.screen()).toMatchObject({ ended: false, set: { needed: 3 } });
+});
+
+test("a server that a majority of those chosen use is named, and no other", () => {
+  const at = (...homes: string[]) => sharedHome(homes.map((home, n) => `f${n}@${home}`));
+  expect(at("a.example", "b.example", "a.example", "a.example")).toBe("a.example");
+  expect(at("b.example", "a.example", "a.example")).toBe("a.example");
+  // Two of four aren't enough to give an account back.
+  expect(at("a.example", "a.example", "b.example", "b.example")).toBeNull();
+  expect(at("a.example", "a.example", "b.example", "c.example", "d.example")).toBeNull();
+  expect(at()).toBeNull();
 });
 
 test("nobody runs the server, is unverified or one of three among those chosen", async () => {
@@ -413,10 +424,10 @@ test("one bad share, or a recovery key replaced since, leaves room for another f
   const bad = [share(0), share(1), share(2, seedOf(9))];
   said = given(...bad);
   const first = device();
-  expect(await first.handle({ do: "asking" })).toMatchObject({ given: true, failed: false });
-  expect(await take(first)).toMatchObject({ done: false, failed: true });
-  // Not the same again, here or after a reload.
-  for (const on of [first, device()]) expect(await on.handle({ do: "asking" })).toMatchObject({ given: false, failed: true, ended: false, yes: 3 });
+  // The person isn't asked for a password for that, and is told whose fault
+  // it isn't; nor by the same again, here or after a reload.
+  for (const on of [first, device()]) expect(await on.handle({ do: "asking" })).toMatchObject({ given: false, failed: true, bad: 1, ended: false, yes: 3 });
+  await expect(take(first)).rejects.toThrow("haven't given enough");
   // The fourth adds theirs.
   said = given(...bad, share(3));
   const later = device();
@@ -541,25 +552,25 @@ test("nothing the home gets is made of the code's word, and what isn't from frie
   const { tie, key } = JSON.parse(kept!) as Made;
   const share = (slot: number, by: string, whose = identity) => [slot, helper_pass(seeds[slot], whose, address, made.set, slot, made.slots[slot].share, by, key)];
   const gives = (...shares: unknown[]) => (given = { set: made.set, shares, boxes: made.boxes });
+  const asks = () => device().handle({ do: "asking" });
   // Three who were told the code, of whom one knows Mira by another key.
   gives(share(0, tie), share(1, tie), share(2, tie, public_key_of(seedOf(8))));
-  const takes = async () => {
-    const on = device();
-    const asking = await on.handle({ do: "asking" });
-    if ((asking as { given: boolean }).given) await on.handle({ do: "take", password: "p" });
-    return on.handle({ do: "asking" });
-  };
-  expect(await takes()).toMatchObject({ differ: true, failed: true, ended: false, isFalse: false });
+  expect(await asks()).toMatchObject({ differ: true, bad: 0, failed: true, given: false, ended: false });
+  // One friend who wasn't told it sends something else each time: that ends
+  // nothing, as the others' parts fit.
+  for (let n = 1; n <= 9; n++) {
+    gives(share(0, tie), share(1, tie), share(2, seedOf(50 + n)));
+    expect(await asks(), `${n}`).toMatchObject({ differ: false, bad: 1, failed: true, given: false, ended: false });
+  }
   // The home tries words of its own. The same once more isn't tried again.
-  // The one above counts too.
-  for (let n = 2; n <= 5; n++) {
+  for (let n = 1; n <= 5; n++) {
     gives(...[0, 1, 2].map((slot) => share(slot, seedOf(100 + n))));
-    expect(await takes(), `${n}`).toMatchObject({ differ: false, failed: true, ended: n === 5, isFalse: n === 5 });
-    expect(await takes()).toMatchObject({ ended: n === 5 });
+    expect(await asks(), `${n}`).toMatchObject({ bad: 3, failed: true, given: false, ended: n === 5, isFalse: n === 5 });
+    expect(await asks()).toMatchObject({ ended: n === 5 });
   }
   // The right ones come too late.
   gives(share(0, tie), share(1, tie), share(2, tie));
-  expect(await takes()).toMatchObject({ given: false, ended: true });
+  expect(await asks()).toMatchObject({ given: false, ended: true });
 
   // The device's words, which are drawn before the code is made; none of it
   // changes whether a word was right.
