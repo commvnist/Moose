@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-26
+
 This version adds nothing new. It mends what broke, stalled or got lost on the
 way, and makes large communities quick. To update a server from 0.9.0 or later,
 run `sudo moose update`. The website comes with the server; the apps for
@@ -3094,6 +3096,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.17.0]: https://github.com/commvnist/Moose/releases/tag/v0.17.0
 [0.16.0]: https://github.com/commvnist/Moose/releases/tag/v0.16.0
 [0.15.2]: https://github.com/commvnist/Moose/releases/tag/v0.15.2
 [0.15.1]: https://github.com/commvnist/Moose/releases/tag/v0.15.1
