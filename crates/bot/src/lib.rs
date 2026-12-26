@@ -40,7 +40,9 @@ const RECONNECT_MOST: Duration = Duration::from_secs(30);
 /// How often the engine's state is saved while connected.
 const SAVE_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How often the server is pinged, which closes a connection silent for 120
-/// seconds; one that says nothing at all for twice as long is gone.
+/// seconds; one that says nothing at all for four times as long is gone. No
+/// less: nothing is heard until a frame is whole, and the server gives its
+/// largest (16 MiB) up to 158 seconds on a slow line.
 const PING_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 40 });
 /// How long connecting may take.
 const CONNECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
@@ -408,7 +410,7 @@ fn unreached(server: &str, url: &str, error: &str) -> String {
     let path = url.splitn(4, '/').nth(3).unwrap_or_default();
     let mut error = error.replace(url, server);
     if !path.is_empty() {
-        error = error.replace(path, "…");
+        error = error.replace(path, "â€¦");
     }
     error
 }
@@ -853,7 +855,7 @@ impl Session<'_> {
                     }
                 }
                 _ = ping.tick() => {
-                    if heard_at.elapsed() > 2 * PING_EVERY
+                    if heard_at.elapsed() > 4 * PING_EVERY
                         || socket.send(WsMessage::Ping(Default::default())).await.is_err()
                     {
                         return Ended::Dropped;
@@ -1020,6 +1022,7 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt as _;
 
     #[test]
     fn a_bot_goes_on_from_the_newest_id_an_earlier_version_kept() {
@@ -1056,11 +1059,17 @@ mod tests {
         Dead,
         /// Open and quiet, as in a channel where nobody writes.
         Quiet,
+        /// Open, with a frame that takes three pings to arrive.
+        Slow,
     }
 
-    /// How many connections a bot makes in six seconds where each meets
+    /// How many connections a bot makes in `seconds` where each meets
     /// `fate`, and when its state file was written after two and at the end.
-    async fn connections(name: &str, fate: Fate) -> (usize, [std::time::SystemTime; 2]) {
+    async fn connections(
+        name: &str,
+        fate: Fate,
+        seconds: u64,
+    ) -> (usize, [std::time::SystemTime; 2]) {
         let dir = std::env::temp_dir().join(format!("moose-bot-{name}-{}", std::process::id()));
         State::init(&dir, "Weather").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1085,6 +1094,18 @@ mod tests {
                     if matches!(fate, Fate::Dead) {
                         std::future::pending::<()>().await;
                     }
+                    if matches!(fate, Fate::Slow) {
+                        // One text of 300 bytes, ten at a time.
+                        let mut frame = vec![0x81, 126, 1, 44];
+                        frame.resize(4 + 300, b'a');
+                        let mut step = tokio::time::interval(Duration::from_millis(100));
+                        for part in frame.chunks(10) {
+                            step.tick().await;
+                            if socket.get_mut().write_all(part).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
                     while let Some(Ok(_)) = socket.next().await {}
                 });
             }
@@ -1096,7 +1117,7 @@ mod tests {
         let watching = async {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let early = written();
-            tokio::time::sleep(Duration::from_secs(4)).await;
+            tokio::time::sleep(Duration::from_secs(seconds - 2)).await;
             [early, written()]
         };
         let written = tokio::select! {
@@ -1111,8 +1132,8 @@ mod tests {
     #[tokio::test]
     async fn a_connection_that_went_dead_is_made_again() {
         let (unanswered, dead) = tokio::join!(
-            connections("unanswered", Fate::Unanswered),
-            connections("dead", Fate::Dead)
+            connections("unanswered", Fate::Unanswered, 6),
+            connections("dead", Fate::Dead, 10)
         );
         assert!(unanswered.0 >= 2, "waits on a server that never answers");
         assert!(dead.0 >= 2, "waits on a connection nothing comes from");
@@ -1120,9 +1141,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_quiet_connection_stays_and_writes_nothing() {
-        let (came, [early, late]) = connections("quiet", Fate::Quiet).await;
+        let (came, [early, late]) = connections("quiet", Fate::Quiet, 6).await;
         assert_eq!(came, 1);
         assert_eq!(early, late, "the state was written though nothing changed");
+    }
+
+    #[tokio::test]
+    async fn a_frame_that_arrives_slowly_is_not_cut_off() {
+        let (came, _) = connections("slow", Fate::Slow, 6).await;
+        assert_eq!(came, 1, "cut off in the middle of a frame");
     }
 
     /// Ten changes in half a second, after five quiet seconds.
