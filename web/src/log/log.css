@@ -405,8 +405,9 @@
 }
 
 /* Under a finger they are as wide as the words, so they stand below them, in
-   the row: the first on the text's own edge, and within reach where the
-   message goes on past the window. */
+   the row, and within reach where the message goes on past the window. The
+   first is on the text's own edge, or further out where all seven would not
+   stand in one line. */
 @media (pointer: coarse) {
   .message:has(> .message-actions) {
     flex-wrap: wrap;
