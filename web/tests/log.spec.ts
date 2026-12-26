@@ -152,7 +152,8 @@ test("in a large community only what changed is drawn again, and the browser goe
 
   // Others come and go: whoever goes through the list by the keyboard stays where they are.
   const row = list.getByRole("region", { name: /^Offline/ }).locator(".member").nth(40);
-  const name = await row.locator(".member-name").innerText();
+  const name = (await row.locator(".member-name").textContent())!;
+  expect(name.length).toBeGreaterThan(0);
   await row.focus();
   for (let i = 0; i < 3; i++) {
     await tell(page, (fake) => {
@@ -162,7 +163,7 @@ test("in a large community only what changed is drawn again, and the browser goe
       fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m) => (m === next ? { ...m, online: true } : m)) } } });
     });
     await settled(page);
-    expect(await page.evaluate(() => document.activeElement?.querySelector(".member-name")?.textContent)).toContain(name);
+    expect(await page.evaluate(() => document.activeElement?.closest(".member")?.querySelector(".member-name")?.textContent)).toBe(name);
   }
 });
 
