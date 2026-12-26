@@ -696,10 +696,10 @@ test("the recovery key used to get back in isn't kept once the account has new k
   expect(await kept()).toBeNull();
 });
 
-test("a request that went as another tab renewed the sign-in goes again with the new one", async ({ context }) => {
+for (const [code, again] of [["NOT_AUTHENTICATED", true], ["BAD_SIGNATURE", false]] as const) test(`a request that went as another tab renewed the sign-in goes ${again ? "again with the new one" : "once where its proof was refused"}`, async ({ context }) => {
   await device(context, false, { token: "the old", vaultKey: null });
   const app = await tab(context);
-  const answer = await app.worker.evaluate(async () => {
+  const answer = await app.worker.evaluate(async (code) => {
     const g = globalThis as any;
     const went: string[] = [];
     g.fetch = async (path: string, how: any) => {
@@ -709,12 +709,13 @@ test("a request that went as another tab renewed the sign-in goes again with the
       if (by !== "Bearer the old") return Response.json({ key: "a key" });
       new BroadcastChannel("moose-sign-in").postMessage({ was: "the old", kept: { token: "the new", at: Date.now(), renewed: Date.now() } });
       while (g.inside.saved().token === "the old") await new Promise((done) => setTimeout(done, 20));
-      return Response.json({ code: "NOT_AUTHENTICATED", message: "You're signed out. Sign in again." }, { status: 401 });
+      return Response.json({ code, message: "Refused." }, { status: 401 });
     };
     const key = await g.inside.serve({ op: "pushKey" }).catch((e: Error) => e.message);
     return { key, went };
-  });
-  expect(answer).toEqual({ key: "a key", went: ["Bearer the old", "Bearer the new"] });
+  }, code);
+  if (again) expect(answer).toEqual({ key: "a key", went: ["Bearer the old", "Bearer the new"] });
+  else expect(answer.went).toEqual(["Bearer the old"]);
 });
 
 test("what a person chose shows, and is answered, only once it is kept", async ({ context }) => {

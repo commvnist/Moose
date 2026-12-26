@@ -13896,14 +13896,17 @@ async function authed(token: string, method: string, path: string, body?: unknow
     void helpers.read();
   }
   if (response.status !== 401) return response;
-  if (own !== saved?.token) {
-    // Renewed while this was on its way, which ended the one it went with.
-    const since = signInsHere.current(own);
-    return since !== own && since === saved?.token ? sentAs(since, method, path, body, headers) : response;
-  }
   const said = (await response.clone().json().catch(() => null)) as { code?: string } | null;
   // Any other says that a proof was wrong.
   if (said?.code && said.code !== "NOT_AUTHENTICATED") return response;
+  // A renewal shows this device's key.
+  const again = async (next: string) =>
+    path === PROOF_PATH ? new Response(null, { status: 204 }) : sentAs(next, method, path, body, headers);
+  if (own !== saved?.token) {
+    // Renewed while this was on its way, which ended the one it went with.
+    const since = signInsHere.current(own);
+    return since !== own && since === saved?.token ? again(since) : response;
+  }
   const next = await signInsHere.renew(own);
   if (!next) {
     if (signInsHere.unsure(own)) {
@@ -13917,9 +13920,7 @@ async function authed(token: string, method: string, path: string, body?: unknow
     return response;
   }
   void syncList();
-  // The renewal showed this device's key.
-  if (path === PROOF_PATH) return new Response(null, { status: 204 });
-  return sentAs(next, method, path, body, headers);
+  return again(next);
 }
 
 /// Has the sign-in with `own` renewed in a while, where the home gave no
