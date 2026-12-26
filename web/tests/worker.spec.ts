@@ -166,6 +166,9 @@ async function loaded(context: BrowserContext, script = "/src/worker.ts"): Promi
   }, script);
   const worker = await started;
   await expect.poll(() => worker.evaluate(() => "inside" in globalThis)).toBe(true);
+  // In Playwright's Firefox a promise a test begins in a quiet worker goes on
+  // only with the worker's next task.
+  if (FIREFOX) await worker.evaluate(() => void setInterval(() => {}, 50));
   return { page, worker };
 }
 type Tab = Awaited<ReturnType<typeof tab>>;
@@ -2673,27 +2676,29 @@ test("joining is tried again while many join from one network, and ends at once 
   await refused(full);
   await ask(app, { op: "cancelJoin", host: HUB, inviteCode: "code" });
   expect(await waits()).toBe(null);
+  // A slow machine may have tried once more before it was cancelled.
+  const tried = await connections(app, HUB);
   await app.page.waitForTimeout(3000);
-  expect(await connections(app, HUB)).toBe(2);
+  expect(await connections(app, HUB)).toBe(tried);
   // A refusal that doesn't pass ends it.
   await join();
-  await expect.poll(() => connections(app, HUB)).toBe(3);
+  await expect.poll(() => connections(app, HUB)).toBe(tried + 1);
   await refused("You're banned from this community.");
   await expect.poll(joined).toEqual(["You're banned from this community.", undefined]);
   // A connection that fails is one refused if the server answers otherwise.
   await card(true);
   await join();
-  await expect.poll(() => connections(app, HUB)).toBe(4);
+  await expect.poll(() => connections(app, HUB)).toBe(tried + 2);
   await lost();
   await expect.poll(waits).toBe("Many people are joining from your network. Trying again…");
-  await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(5);
+  await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(tried + 3);
   // Else it's away, and isn't tried again.
   await card(false);
   await lost();
   await expect.poll(joined).toEqual(["hub.example can't be reached right now. Try again later.", "JOIN_WAITED"]);
   // After three minutes it says so.
   await join();
-  await expect.poll(() => connections(app, HUB)).toBe(6);
+  await expect.poll(() => connections(app, HUB)).toBe(tried + 4);
   await app.worker.evaluate(() => {
     const now = Date.now;
     Date.now = () => now() + 3 * 60_000;

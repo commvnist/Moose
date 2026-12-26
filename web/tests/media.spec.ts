@@ -221,7 +221,8 @@ test("what a car's camera hides after sound that isn't compressed goes, or the f
 
 test("a browser's own recordings are cleaned and play the same", async ({ page }) => {
   test.skip(WEBKIT, RECORDS);
-  for (const type of ["video/webm", "video/mp4"]) {
+  // Firefox built for Linux records no MP4.
+  for (const type of FIREFOX ? ["video/webm"] : ["video/webm", "video/mp4"]) {
     const plain = await recorded(page, type);
     const left = await clean(plain, type);
     expect(left.length, type).toBeGreaterThan(plain.length / 2);

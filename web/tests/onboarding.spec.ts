@@ -323,6 +323,8 @@ async function screen(page: Page, name: string) {
 /// of the page fits them: nothing sticks out of the screen, and no button
 /// cuts its words.
 async function phones(page: Page, part: Locator, name: string) {
+  // Playwright's Firefox gives a tab behind another no new size.
+  if (FIREFOX) await page.bringToFront();
   for (const [width, height] of [
     [360, 740],
     [412, 915],
@@ -3488,7 +3490,8 @@ test.describe.serial("a call in a community's voice channel", () => {
       expect(new Set(sent.rates.filter((r) => r.packets > 0).map((r) => r.size)).size, JSON.stringify(sent.rates)).toBe(1);
       expect(sum("packets") / (sum("ms") / 20), JSON.stringify(sent.rates)).toBeGreaterThan(0.5);
       expect(sent.told).toBe(0);
-      expect(sent.asked.length).toBeGreaterThan(0);
+      // Firefox's description names neither, whatever it was given.
+      if (!FIREFOX) expect(sent.asked.length).toBeGreaterThan(0);
       for (const line of sent.asked) expect(line.split(/[ ;]/)).toEqual(expect.arrayContaining(["usedtx=0", "cbr=1"]));
     }
 
@@ -3521,7 +3524,8 @@ test.describe.serial("a call in a community's voice channel", () => {
       await closeSettings(erin);
     };
     await saves("Less data");
-    await expect.poll(async () => (await sound()).size, { timeout: 30_000 }).toBeLessThan(200);
+    // Firefox counts more to a packet: some 415 to 445 bytes before.
+    await expect.poll(async () => (await sound()).size, { timeout: 30_000 }).toBeLessThan(FIREFOX ? 250 : 200);
     const saved: Awaited<ReturnType<typeof sound>>[] = [];
     for (let i = 0; i < 4; i++) saved.push(await sound());
     const each = saved.reduce((ms, s) => ms + s.ms, 0) / saved.reduce((packets, s) => packets + s.packets, 0);
@@ -3734,9 +3738,11 @@ test.describe.serial("a call in a community's voice channel", () => {
     await voiceSettings.getByRole("button", { name: "Choose devices…" }).click();
     await expect(voiceSettings.getByLabel("Microphone", { exact: true })).toBeVisible();
     await voiceSettings.getByRole("button", { name: "Test microphone" }).click();
-    await expect
-      .poll(() => voiceSettings.getByRole("meter", { name: "Microphone level" }).getAttribute("aria-valuenow"), { timeout: 10_000 })
-      .not.toBe("0");
+    // Without a sound device Firefox's AudioContext, which measures it, never starts.
+    if (!FIREFOX)
+      await expect
+        .poll(() => voiceSettings.getByRole("meter", { name: "Microphone level" }).getAttribute("aria-valuenow"), { timeout: 10_000 })
+        .not.toBe("0");
     await screen(erin, "14b-voice-settings");
     await voiceSettings.getByRole("button", { name: "Stop test" }).click();
 

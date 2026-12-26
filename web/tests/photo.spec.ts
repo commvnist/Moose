@@ -525,7 +525,8 @@ test("the colour profile of an AVIF or HEIC is written anew where it stands", as
   const plain = await seen(page, await avif(page), type);
   for (const version of [2, 4]) {
     const dirty = await avif(page, "avif", monitor([], version));
-    expect(await seen(page, dirty, type), "it is used").not.toBe(plain);
+    // As above, only Chromium draws by it here.
+    if (CHROMIUM) expect(await seen(page, dirty, type), "it is used").not.toBe(plain);
     const left = await cleans(page, dirty, type);
     expect([left.length, left.includes("GPS"), left.indexOf("ipma")]).toEqual([dirty.length, false, dirty.indexOf("ipma")]);
     const icc = room(left);
