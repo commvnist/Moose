@@ -601,6 +601,8 @@ test("a call that reaches the server but can't get through names the network, by
   await token(app);
   await keys(app, ["mine", ME]);
   await expect(app.state).toHaveText("Calling…");
+  // It says so before it is connected; what is sent goes out once it is.
+  await expect.poll(() => app.lk((lk) => lk.publishing)).toBe(1);
   await app.lk((lk) => { lk.room.handlers.Disconnected(9); });
   for (let i = 1; i <= 5; i++) {
     await expect(app.state).toContainText(`try ${i}`);
