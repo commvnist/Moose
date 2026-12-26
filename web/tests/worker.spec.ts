@@ -686,6 +686,15 @@ test("a file lost on its way to the server stays in the message and is sent agai
   });
 });
 
+test("the recovery key used to get back in isn't kept once the account has new keys", async ({ context }) => {
+  await device(context, false, { cameBack: { recovery: "the old key", identity: "" } });
+  const app = await tab(context);
+  const kept = () => app.worker.evaluate(() => (globalThis as any).inside.saved().cameBack ?? null);
+  expect(await kept()).not.toBeNull();
+  await app.worker.evaluate(() => (globalThis as any).inside.takeNewKeys({ identity: JSON.stringify({ document: btoa("new keys") }), vaultKey: null }));
+  expect(await kept()).toBeNull();
+});
+
 /// Files chosen in `ROOM`, and what the engine is told of those sent.
 async function choosing(one: Tab) {
   await one.worker.evaluate((room) => {

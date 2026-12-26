@@ -13744,6 +13744,8 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
   s.vaultKey = change.vaultKey;
   s.keysChangedAt = Date.now();
   delete s.keyChange;
+  // These are the keys the way back in was to end with.
+  delete s.cameBack;
   const was = me?.identity;
   whoAmI(s);
   confirmed.clear();
