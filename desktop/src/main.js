@@ -41,7 +41,7 @@ import { freeSpace } from "./space.js";
 import { boxFor, LEAST, readPlace } from "./place.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
-import { Installs, ownFile, UPDATED_ARG } from "./install.js";
+import { FILE_MS, Installs, ownFile, UPDATED_ARG } from "./install.js";
 import { selfUpdate } from "./selfUpdate.js";
 import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
 import { visit } from "./visitor.js";
@@ -413,7 +413,7 @@ const installs = () => {
     current: app.getVersion(),
     signers: () => readFile(signersPath(), "utf8"),
     newest: async () => versionAt(await newestRelease()),
-    get: (version, file, take) => releaseGet(version, file, take, AbortSignal.timeout(WHOLE_MS)),
+    get: (version, file, take) => releaseGet(version, file, take, AbortSignal.timeout(file === name ? FILE_MS : WHOLE_MS)),
   });
 };
 

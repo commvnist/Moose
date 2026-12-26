@@ -21,6 +21,9 @@ const EARLY_MS = 2 * 3600_000;
 const KEPT = 20;
 /// Far more than an installer has (about 110 MB), and room to grow.
 const LARGEST = 400_000_000;
+/// How long it may take to come, on a slow line too: 110 MB at 5 kB a second.
+/// One that stands still is given up long before (main.js `askFor`).
+export const FILE_MS = 6 * 3600_000;
 
 /** A release that waits: the SHA-256 of its list of files, and how long it was seen there, last at `at`.
  * @typedef {{ version: string, sums: string, urgent: boolean, waited: number, at: number }} Waiting */
