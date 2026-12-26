@@ -138,10 +138,8 @@ install() {
     sh scripts/install-test-refusal.sh
     sh scripts/install-test-nights.sh
     [ -n "${MOOSE_TEST_IMAGE:-}" ] || cargo build --release --locked -p moose-server
-    for test in install-test install-test-care; do
-        if [ "$(id -u)" = 0 ]; then sh "scripts/$test.sh"
-        else sudo env "PATH=$PATH" "HOME=$HOME" "MOOSE_TEST_IMAGE=${MOOSE_TEST_IMAGE:-}" sh "scripts/$test.sh"; fi
-    done
+    if [ "$(id -u)" = 0 ]; then sh scripts/install-test.sh
+    else sudo env "PATH=$PATH" "HOME=$HOME" "MOOSE_TEST_IMAGE=${MOOSE_TEST_IMAGE:-}" sh scripts/install-test.sh; fi
 }
 
 # Changed input for everything that reads what others send (fuzz/), each target

@@ -36,7 +36,7 @@ fi
 
 DOMAIN=chat.moose.test
 WORK="$(mktemp -d)"
-# A user who stands for one on another machine (install-test-care.sh).
+# A user who stands for one on another machine (install-test-copies.sh).
 OTHER="moose-other-$$"
 cleanup() {
     [ ! -f "$WORK/sshd.pid" ] || kill "$(cat "$WORK/sshd.pid")" 2>/dev/null || true
@@ -80,7 +80,17 @@ check() { # check <step> <command that shows it>
         ended="$(now)" tenths=$(((ended - $(cat "$WORK/step-began")) / 100000000))
         echo "ok   $1  [$((tenths / 10)).$((tenths % 10)) s]"
         echo "$ended" > "$WORK/step-began"
+        echo "$1" >> "$WORK/steps"
     else echo "FAIL $1"; exit 1; fi
+}
+
+# The last line of a part. One that lost steps, as in a loop with nothing to go
+# through, doesn't pass for a whole one.
+ends_well() { # ends_well <part> <how many steps it has at least> [<how many where systemd runs>]
+    steps="$(grep -c . "$WORK/steps")" least="$2"
+    [ ! -d /run/systemd/system ] || least="${3:-$2}"
+    [ "$steps" -ge "$least" ] || { echo "FAIL only $steps of the $least steps of $1 ran"; exit 1; }
+    echo "install test, $1: $steps steps passed"
 }
 
 # MOOSE_TEST_IMAGE names an image to test (the release build, say);
@@ -135,4 +145,110 @@ EOF
     docker rmi "moose-release:$version" >/dev/null
     (cd "$folder" && sizes="$(stat -c 'size %s %n' -- *)" && printf 'Moose v%s\ncommit 0\ndate %s\n%s\n' "$version" "${released:-2026-01-02}" "$sizes" > RELEASE && sums="$(sha256sum -- *)" && printf '%s\n' "$sums" > SHA256SUMS)
     ssh-keygen -Y sign -q -f "$signer" -n moose-release "$folder/SHA256SUMS" 2>/dev/null
+}
+
+# ---- What several parts use ----
+
+newest() { ls -d "$WORK/stack/backups"/*Z | tail -n 1; }
+runs() { docker inspect -f '{{.Image}}' "$(cd "$WORK/stack" && docker compose ps -q moosed | head -n 1)"; }
+query() { docker exec "$(cd "$WORK/stack" && docker compose ps -q postgres)" psql -U moose -d moose -Atqc "$1"; }
+note() { query "INSERT INTO server_settings VALUES ('note', '$1') ON CONFLICT (name) DO UPDATE SET value = excluded.value"; }
+of_note() { query "SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'"; }
+does_here() { moose_here "$@" > "$WORK/outv" 2>&1 || { hide "$WORK/outv"; exit 1; }; }
+moose_here() { MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$@"; }
+hide() { sed 's/[0-9a-f]\{32\}/(a door)/g' "$1"; }
+# Two images that aren't the one under test: one that is only another, and one
+# that passes every check and then doesn't start.
+next_image() { printf 'FROM %s\nLABEL moose.test=next\n' "$IMAGE" | docker build --quiet -t moose:test-next - >/dev/null; }
+broken_image() {
+    cat > "$WORK/moosed" <<'EOF'
+#!/bin/sh
+case "${1:-}" in
+    version) echo "moosed 9.9.9" ;;
+    check-config) ;;
+    *) echo "moosed: error: broken on purpose" >&2; exit 1 ;;
+esac
+EOF
+    printf 'FROM %s\nCOPY --chmod=0755 moosed /usr/local/bin/moosed\n' "$IMAGE" | docker build --quiet -t moose:test-broken -f - "$WORK" >/dev/null
+}
+
+# The server that the parts after the first begin with: installed, with two
+# processes and the limits an owner may set.
+has_server() {
+    echo "127.0.0.1 $DOMAIN" >> /etc/hosts
+    MOOSE_DIR="$WORK/stack" sh deploy/install.sh "$DOMAIN" > "$WORK/out2" 2>&1 || { cat "$WORK/out2"; exit 1; }
+    sed -i '/^MOOSE_MEDIA_MAX_GB=/d' "$WORK/stack/.env"
+    printf '%s\n' MOOSE_PROCESSES=2 MOOSE_MEDIA_MAX_GB=3 MOOSE_MAX_FILE_MB=50 MOOSE_BOTS=yes "$@" >> "$WORK/stack/.env"
+}
+
+# What is typed at a terminal of its own: `asks` waits until the script asks
+# there, and `types` answers then. Ctrl-C works there, which
+# a shell has its background ignore.
+at_terminal() { # at_terminal <command of moose>
+    rm -f "$WORK/typed" && mkfifo "$WORK/typed" && : > "$WORK/screen" && seen=1
+    MOOSE_DIR="$WORK/stack" env --default-signal=INT,QUIT script -qefc "exec sh '$WORK/stack/install.sh' $1" "$WORK/screen" < "$WORK/typed" > /dev/null 2>&1 &
+    terminal=$!
+    exec 7> "$WORK/typed"
+}
+# What it showed, without a key.
+show_screen() { sed 's/AGE-SECRET-KEY-[0-9A-Za-z-]*/(a key)/g' "$WORK/screen"; }
+asks() { # asks <what>
+    i=0
+    until tail -c "+$seen" "$WORK/screen" | grep -aqF "$1"; do
+        i=$((i + 1))
+        [ "$i" -lt 2400 ] && kill -0 "$terminal" 2>/dev/null || { show_screen; echo "FAIL the terminal wasn't asked: $1"; exit 1; }
+        sleep 0.05
+    done
+}
+types() { # types <what it asks> <answer>
+    asks "$1"
+    seen=$(($(stat -c %s "$WORK/screen") + 1))
+    printf '%s\n' "$2" >&7
+}
+shown_key() { grep -ao 'AGE-SECRET-KEY-PQ-1[0-9A-Z]*' "$WORK/screen" | head -n 1; }
+ends() { exec 7>&-; wait "$terminal"; }
+bad_key=AGE-SECRET-KEY-PQ-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ
+# Has the backups encrypted, with $key.
+gets_key() {
+    at_terminal backup-key
+    types "Press Enter" ""
+    key="$(shown_key)"
+    types "Paste the key back" "$key"
+    ends || { show_screen; echo "FAIL a key given back wasn't set"; exit 1; }
+    cp "$WORK/stack/backup-recipient" "$WORK/recipient"
+    printf '%s\n' "$key" > "$WORK/keyfile"
+}
+
+repo() { git -c safe.directory="$PWD" "$@"; }
+# A backup by the script of 0.9.2, which is to be read and encrypted too.
+last_readable=d9411af3a47c0674763e0d7f11bef61ef9765841e4b9462681f0bc3637790dd8
+backs_up_as_092() {
+    repo cat-file -e "$last_readable" 2>/dev/null || repo fetch -q --depth=1 https://github.com/commvnist/Moose "$last_readable"
+    repo show "$last_readable:deploy/install.sh" > "$WORK/readable.sh"
+    note findme-092
+    MOOSE_DIR="$WORK/stack" sh "$WORK/readable.sh" backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+    by_092="$(newest)"
+    cp -a "$by_092" "$WORK/by-092"
+}
+
+# A server set up in a folder of its own, by nobody at a terminal.
+new_here() { MOOSE_DIR="$WORK/new" setsid -w sh "$@" > "$WORK/outv" 2>&1 < /dev/null; }
+gone() { (cd "$WORK/new" && docker compose down -v >/dev/null 2>&1) || true; rm -rf "$WORK/new"; }
+
+# Signed releases, with keys of this test's own in place of the real one:
+# `signed` runs a command on the folder of one, by the server's own script or
+# the one $script names.
+signed() { # signed <folder> <command>...
+    from="$1"
+    shift
+    env -u MOOSE_SOURCE -u MOOSE_PULL MOOSE_RELEASE="$from" MOOSE_DIR="$WORK/stack" sh "${script:-$WORK/stack/install.sh}" "$@"
+}
+does() { # does <folder> <command>...
+    signed "$@" > "$WORK/outs" 2>&1 || { cat "$WORK/outs"; exit 1; }
+}
+runs_version() { docker exec "$(cd "$WORK/stack" && docker compose ps -q moosed | head -n 1)" moosed version | grep -qx "moosed $1"; }
+clear_server() {
+    docker compose -p moose down -v >/dev/null 2>&1 || true
+    docker volume ls -q | grep '^moose_' | xargs -r docker volume rm >/dev/null
+    rm -rf "$WORK/stack"
 }

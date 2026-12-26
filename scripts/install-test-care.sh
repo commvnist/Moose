@@ -1,39 +1,12 @@
 #!/bin/sh
-# Installs Moose on this machine, as install-test.sh does and under the same
-# conditions, and tries what a server does with nobody there: whether it is
-# whole after a power cut, and what its nights are like.
+# A part of install-test.sh, on its own or among the others: what a server does
+# with nobody there. Whether it is whole after a power cut or on a full
+# disk, and which versions it installs at night.
 set -eu
 cd "$(dirname "$0")/.."
 
 . scripts/install-test-setup.sh
-
-# The server runs signed releases, and MOOSE_RELEASE stands for the page they are on.
-unset MOOSE_SOURCE MOOSE_IMAGE MOOSE_PULL
-ready_to_release
-release "$WORK/r1" 99.1.0 "$WORK/key" "$WORK/key"
-export MOOSE_RELEASE="$WORK/r1"
-# The page releases are on, for a server that names none: page/v<version>.
-mkdir "$WORK/page" "$WORK/page-bin"
-cat > "$WORK/page-bin/curl" <<EOF
-#!/bin/sh
-case "\$*" in *https://github.com/commvnist/Moose/releases/*) ;; *) exec "$(command -v curl)" "\$@" ;; esac
-while [ "\$#" -gt 0 ]; do case "\$1" in -o) to="\$2"; shift ;; https://*) url="\$1" ;; esac; shift; done
-at="\${url%/*}"
-case "\$at" in */latest/download) at="\$(cat "$WORK/page/latest")" ;; *) at="\${at##*/}" ;; esac
-[ ! -f "$WORK/page/\$at/\${url##*/}" ] || exec cp "$WORK/page/\$at/\${url##*/}" "\$to"
-echo 'curl: (22) The requested URL returned error: 404' >&2
-exit 22
-EOF
-chmod +x "$WORK/page-bin/curl"
-offer() { ln -sfn "$1" "$WORK/page/v$2" && echo "v$2" > "$WORK/page/latest"; } # offer <release> <version>
-
-moose_here() { MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$@"; }
-does_here() { moose_here "$@" > "$WORK/out" 2>&1 < /dev/null || { cat "$WORK/out"; echo "FAIL moose $1"; exit 1; }; }
-doctor_says() { moose_here doctor > "$WORK/out" 2>&1 < /dev/null || true; grep -q "$1" "$WORK/out" || { cat "$WORK/out"; return 1; }; } # doctor_says <pattern>
-of_env() { sed -n "s/^MOOSE_$1=//p" "${2:-$WORK/stack}/.env"; } # of_env <setting without MOOSE_> [<folder>]
-newest() { ls -d "$WORK/stack/backups"/*Z | tail -n 1; }
-docker="$(command -v docker)"
-mkdir "$WORK/stand-in"
+. scripts/install-test-setup-care.sh
 
 # The server's folder is on a disk of its own, on which nothing is written for
 # 10 minutes but what a program insists on. So a copy of that disk is what a
@@ -53,7 +26,6 @@ lose_power() {
 in_use "$WORK/disk"
 rmdir "$WORK/stack/lost+found"
 
-echo "127.0.0.1 $DOMAIN" >> /etc/hosts
 # Before anyone sets up a name for it.
 mkdir "$WORK/arm"
 printf '#!/bin/sh\necho aarch64\n' > "$WORK/arm/uname"
@@ -128,12 +100,8 @@ check "doctor misses that" "doctor_says \"the server won't go back by itself\""
 does_here update
 check "an update sets it up, and doctor has nothing to say of it" "recovers && grep -q 'Set up going back by itself after a power cut' '$WORK/out' && ! doctor_says \"won't go back by itself\" >/dev/null"
 
-# What the server is told for its owner, as its container has it.
-told() { docker exec moose-moosed-1 cat /var/lib/moose/host/state | sed -n "s/^$1: //p"; } # told <name>
 check "the server hears from the machine when the last backup was and what runs" "[ \"\$(docker exec moose-moosed-1 head -n 1 /var/lib/moose/host/state)\" = 'format: 1' ] && [ \"\$(told runs)\" = 99.1.0 ] && [ \"\$(told newer)\" = no ] && [ \"\$(told backup | tr -d ':-')\" = '$(basename "$(newest)")' ] && [ \$((\$(date +%s) - \$(date -d \"\$(told written)\" +%s))) -lt 60 ]"
 check "it can't change that" "! docker exec -u 0 moose-moosed-1 sh -c 'echo x > /var/lib/moose/host/state' 2>/dev/null"
-# What it can ask the machine for, as whoever took over its program would try.
-in_asked() { docker exec moose-moosed-1 sh -c "cd /var/lib/moose/asked && $1" >/dev/null 2>&1; }
 check "it has two files to ask in, and can make, rename or delete none" "[ \"\$(cd '$WORK/stack' && stat -c '%n %a %u' asked asked/* | tr '\n' ' ')\" = 'asked 755 0 asked/backup 600 10001 asked/update 600 10001 ' ] && ! in_asked 'echo x > other' && ! in_asked 'ln -s /etc/passwd new' && ! in_asked 'mv backup b' && ! in_asked 'rm -f backup' && ! in_asked 'ln -sf /etc/passwd backup' && in_asked 'echo x > backup' && [ \"\$(told buttons)\" = on ]"
 minute() { # what the machine does each minute
     if [ -d /run/systemd/system ]; then systemctl start moose-asked.service; else sh -c "$(sed -n 's/^\* \* \* \* \* root //p' /etc/cron.d/moose-asked)"; fi
@@ -163,7 +131,6 @@ fill() {
     fallocate -l "$(df --output=avail -B1 "$WORK/stack" | tail -n 1)" "$WORK/stack/filler" 2>/dev/null || true
     cat /dev/zero >> "$WORK/stack/filler" 2>/dev/null || true
 }
-fails_here() { if moose_here "$@" > "$WORK/out" 2>&1 < /dev/null; then cat "$WORK/out"; echo "FAIL moose $1 should have failed"; exit 1; fi; }
 last="$(told backup)"
 echo damaged > "$WORK/stack/backup-recipient"
 fails_here backup --nightly
@@ -308,12 +275,7 @@ check "one that can't even be fetched is said, and isn't noted as one that faile
 docker exec moose-valkey-1 valkey-cli hset rooms a b >/dev/null
 night
 check "a third night in a call puts it off too" "runs 99.2.0 && [ \"\$(told call-nights)\" = 3 ]"
-# Whoever took over the server's program runs a file it can ask in, so that it can't be written to.
-in_use() {
-    in_asked "cat /bin/sleep > $1 && chmod 700 $1" && docker exec -d moose-moosed-1 "/var/lib/moose/asked/$1" 900 && sleep 1
-    if (: > "$WORK/stack/asked/$1") 2>/dev/null; then echo "FAIL $1 can be written to while it runs"; exit 1; fi
-}
-in_use update
+keeps_running update
 night
 check "then it is installed, call or not, and the server hears of it" "runs 99.3.0 && told updated | grep -q 'Z 99.2.0 99.3.0\$' && [ -z \"\$(told call-nights)\$(told update-stuck)\$(told offer)\" ]"
 docker exec moose-valkey-1 valkey-cli del rooms >/dev/null
@@ -353,166 +315,7 @@ offer "$WORK/r7" 99.7.0
 night; passes 864000; night
 check "after a rollback it stays where it is at night too" "runs 99.4.0 && [ \"\$(told newer)\" = yes ]"
 
-# A backup that came by another account's hands isn't the server's own.
-in_files() { docker exec moose-moosed-1 sh -c "echo '$2' > /var/lib/moose/media/$1"; } # in_files <name> <what is in it>
-in_files m0 zero
-does_here backup
-mkdir "$WORK/away" && cp -r "$(newest)" "$WORK/away/b"
-chown -R 0:0 "$WORK/away"
-chmod -R go-rwx "$WORK/away"
-does_here restore "$WORK/away/b" --yes
-check "a backup copied by another account is put back, and the server can write files" "docker exec moose-moosed-1 cat /var/lib/moose/media/m0 | grep -qx zero && in_files m0 zero"
-
-# Copies on another machine, for which a user of this one stands.
-[ -x /usr/sbin/sshd ] || { apt-get update -q && apt-get install -y -q openssh-server; } > "$WORK/out" 2>&1 || { cat "$WORK/out"; exit 1; }
-ssh-keygen -A >/dev/null
-useradd -m -s /bin/sh "$OTHER"
-mkdir -p /run/sshd
-printf 'Port 2222\nPidFile %s\nPasswordAuthentication no\nUsePAM yes\nHostKey /etc/ssh/ssh_host_ed25519_key\n' "$WORK/sshd.pid" > "$WORK/sshd_config"
-/usr/sbin/sshd -f "$WORK/sshd_config"
-there="/home/$OTHER/kept"
-in_files m1 one
-does_here backup
-fails_here backup-copy "$OTHER@127.0.0.1:kept" --port 2222
-check "a copy that others could read isn't set up unless asked for" "grep -q 'moose backup-key' '$WORK/out' && [ ! -e '$WORK/stack/copies' ]"
-for bad in 'kept' "$OTHER@127.0.0.1:" "$OTHER@127.0.0.1:../x" "-oProxyCommand=x@h:k" "$OTHER@127.0.0.1:a;b" "$OTHER@127.0.0.1:a b" "$OTHER@127.0.0.1:." "$OTHER@127.0.0.1:.ssh" "$OTHER@127.0.0.1:x/.config"; do fails_here backup-copy "$bad" --readable; done
-# What stood in the file with the keys, without an end to its last line.
-su - "$OTHER" -c 'mkdir -m 700 .ssh && printf "ssh-ed25519 AAAA mine" > .ssh/authorized_keys'
-paste_line() { su - "$OTHER" -c "$(grep '^mkdir -p ~/.ssh' "$WORK/said")"; }
-set_up() { does_here backup-copy "$OTHER@127.0.0.1:$1" --port 2222 --readable && cp "$WORK/out" "$WORK/said"; } # set_up <folder>
-set_up "/home/$OTHER"
-check "the line refuses the home folder" "paste_line | grep -q 'Not into the home folder' && ! grep -q restrict '/home/$OTHER/.ssh/authorized_keys'"
-set_up kept
-fails_here backup-copy now
-check "until the other machine lets it in, it says so" "grep -q 'let this server in' '$WORK/out' && told copy-failed | grep -q 'Z refused\$' && [ -z \"\$(told copied)\" ]"
-paste_line > "$WORK/pasted"
-paste_line >> "$WORK/pasted"
-check "the line for it shows the fingerprint that is to be compared, and adds itself once" "grep -qF \"\$(tail -n 1 '$WORK/pasted' | cut -d ' ' -f 2)\" '$WORK/said' && [ \"\$(grep -c '^restrict,' /home/$OTHER/.ssh/authorized_keys)\" = 1 ] && grep -qx 'ssh-ed25519 AAAA mine' '/home/$OTHER/.ssh/authorized_keys'"
-does_here backup-copy now
-whole_there() { (cd "$there/$1" && sha256sum -c --quiet SHA256SUMS && while read -r size f; do [ "$(stat -c %s "../files/$f")" = "$size" ] || exit 1; done < files.list); } # whole_there <backup>
-check "then all backups are there, with members' files once" "for b in \$(ls '$WORK/stack/backups'); do whole_there \"\$b\" || exit 1; done && [ \"\$(cat '$there/files/m1')\" = one ] && [ -z \"\$(find '$there' -name '*.part' -o -perm /077 ! -path '$there' ! -path '$there/files')\" ] && [ -n \"\$(told copied)\" ] && [ -z \"\$(told copy-failed)\" ]"
-in_files m2 two
-in_use update
-does_here backup --nightly
-docker restart moose-moosed-1 >/dev/null
-for i in $(seq 60); do ! curl -fsSk "https://$DOMAIN/healthz" >/dev/null 2>&1 || break; sleep 1; done
-: > "$WORK/stack/asked/update"
-check "each night the new one is added" "whole_there '$(basename "$(newest)")' && [ \"\$(cat '$there/files/m2')\" = two ] && doctor_says 'They were last copied to another machine on'"
-
-# Whoever takes over this server has the key.
-with_key() { ssh -F none -i "$WORK/stack/copies/key" -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$@"; }
-mkdir -p "$WORK/evil/files" && echo changed > "$WORK/evil/files/m1" && ln -s "/home/$OTHER/.ssh" "$WORK/evil/way"
-old="$(ls "$there" | grep 'Z$' | head -n 1)" was="$(stat -c %Y "$there/$(ls "$there" | grep 'Z$' | head -n 1)")"
-mkdir "$WORK/evil/$old" && touch -d 2020-01-01 "$WORK/evil/$old"
-before="$(cd "$there" && find . -type f -exec sha256sum {} + | sort)"
-no_harm() {
-    with_key "$OTHER@127.0.0.1" cat kept/files/m1 < /dev/null > "$WORK/got" 2>&1 || true
-    ! grep -q one "$WORK/got" || return 1
-    with_key -W 127.0.0.1:2222 "$OTHER@127.0.0.1" < /dev/null > "$WORK/got" 2>&1 || true
-    ! grep -q SSH- "$WORK/got" || return 1
-    for how in "-rt" "-rI" "-r --delete" "-rl --inplace" "-r --append" "-rl --remove-source-files --backup"; do
-        timeout 20 rsync $how --timeout=5 -e "ssh -F none -i $WORK/stack/copies/key -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" "$WORK/evil/" "$OTHER@127.0.0.1:kept/" >/dev/null 2>&1 || true
-        mkdir -p "$WORK/evil/files" && echo changed > "$WORK/evil/files/m1"
-    done
-    timeout 20 rsync -r --timeout=5 -e "ssh -F none -i $WORK/stack/copies/key -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR" "$OTHER@127.0.0.1:kept/files/" "$WORK/pulled" >/dev/null 2>&1 || true
-    [ ! -e "$WORK/pulled/m1" ] && [ ! -L "$there/way" ] && [ "$(cd "$there" && find . -type f -exec sha256sum {} + | sort)" = "$before" ] && [ "$(grep -c '^restrict,' "/home/$OTHER/.ssh/authorized_keys")" = 1 ] && [ "$(stat -c %Y "$there/$old")" = "$was" ]
-}
-check "the key can't read, change or delete what is there, run anything or go further" no_harm
-
-mkdir "$WORK/back" && cp -r "$there/$(basename "$(newest)")" "$there/files" "$WORK/back"
-in_files m3 three
-# It lost its own files here to save room, and the copy was cut short.
-back="$WORK/back/$(basename "$(newest)")"
-mv "$WORK/back/files/m2" "$WORK/m2"
-fails_here restore "$back" --yes
-check "a copy that lacks a file isn't put back" "grep -q 'some of members. files are missing' '$WORK/out'"
-mv "$WORK/m2" "$WORK/back/files/m2"
-date > "$back/files-not-kept"
-does_here restore "$back" --yes
-check "a backup is put back from there, with members' files" "grep -q 'The backup is whole' '$WORK/out' && docker exec moose-moosed-1 cat /var/lib/moose/media/m2 | grep -qx two"
-
-# The lines of the guide that clear out old ones.
-clear_old() {
-    sed -n '/^($/,/^)$/p' docs/self-hosting.md > "$WORK/clear"
-    [ -s "$WORK/clear" ] || return 1
-    before="$(cd "$there" && find 2*Z files -type f | sort)"
-    mkdir "$there/20200101T000000Z" && echo '4 gone' > "$there/20200101T000000Z/files.list" && echo abc > "$there/files/gone"
-    # A name that reads as two, of which one isn't among the copies.
-    mkdir -p "$there/precious" "$there/files/x
-precious" && echo a > "$there/precious/m" && echo a > "$there/files/x
-precious/m"
-    (cd "$there" && sh "$WORK/clear") || return 1
-    # Where no new ones came for long, or this machine can't tell the date.
-    mkdir -p "$WORK/stopped/20200101T000000Z" "$WORK/stopped/files" && echo a > "$WORK/stopped/files/m" && echo '2 m' > "$WORK/stopped/20200101T000000Z/files.list"
-    ! (cd "$WORK/stopped" && sh "$WORK/clear") || return 1
-    printf '#!/bin/sh\n[ "$*" = +%%s ] && exec /bin/date +%%s\nexit 1\n' > "$WORK/stand-in/date" && chmod +x "$WORK/stand-in/date"
-    mkdir "$WORK/stopped/20990101T000000Z"
-    ! (cd "$WORK/stopped" && PATH="$WORK/stand-in:$PATH" sh "$WORK/clear") || return 1
-    rm "$WORK/stand-in/date"
-    [ -e "$WORK/stopped/files/m" ] && [ -e "$WORK/stopped/20200101T000000Z/files.list" ] || return 1
-    [ -e "$there/precious/m" ] && rm -r "$there/precious" "$there/files/x
-precious" && [ "$(cd "$there" && find 2*Z files -type f | sort)" = "$before" ]
-}
-check "the guide's lines delete old copies there and what only they name, and no more" clear_old
-
-# Another set-up, or another fingerprint: what is there goes on until its owner
-# has compared the two at a terminal and pressed Enter.
-confirm() { # confirm <folder>
-    rm -f "$WORK/typed" && mkfifo "$WORK/typed" && : > "$WORK/screen"
-    MOOSE_DIR="$WORK/stack" script -qefc "exec sh '$WORK/stack/install.sh' backup-copy '$OTHER@127.0.0.1:$1' --port 2222 --readable" "$WORK/screen" < "$WORK/typed" > /dev/null 2>&1 &
-    terminal=$!
-    exec 7> "$WORK/typed"
-    until grep -aq 'press Enter within' "$WORK/screen"; do kill -0 "$terminal" 2>/dev/null || { cat "$WORK/screen"; echo "FAIL it didn't ask"; exit 1; }; sleep 0.2; done
-    tr -d '\r' < "$WORK/screen" > "$WORK/said"
-    paste_line > /dev/null
-    # An update isn't kept waiting by it.
-    does_here backup
-    echo >&7
-    wait "$terminal" || { cat "$WORK/screen"; echo "FAIL backup-copy at a terminal"; exit 1; }
-    exec 7>&-
-}
-ssh-keygen -q -t ed25519 -N '' -f "$WORK/another"
-echo "[127.0.0.1]:2222 $(cut -d ' ' -f 1,2 "$WORK/another.pub")" > "$WORK/stack/copies/known"
-set_up kept
-check "another fingerprint than before is said" "grep -q 'show the fingerprint it had before' '$WORK/out' && grep -q 'all stays as it was: copies go on to .*:kept\.' '$WORK/out'"
-fails_here backup-copy now
-check "and nothing goes there until its owner has said that it's right" "told copy-failed | grep -q 'Z refused\$' && grep -q 'To set it up again: sudo moose backup-copy .*:kept --port 2222' '$WORK/out'"
-confirm kept
-check "then it does, with the key from before" "[ -z \"\$(told copy-failed)\" ] && [ \"\$(grep -c '^restrict,' /home/$OTHER/.ssh/authorized_keys)\" = 1 ] && [ ! -e '$WORK/stack/copies.new' ]"
-set_up kept2
-does_here backup-copy now
-check "a set-up that isn't finished changes nothing" "grep -q 'The backups are at .*:kept,' '$WORK/out' && [ ! -e '/home/$OTHER/kept2' ]"
-confirm kept2
-check "another folder gets a key of its own, and the copies" "[ -d '/home/$OTHER/kept2/$(basename "$(newest)")' ] && [ \"\$(grep -c '^restrict,' /home/$OTHER/.ssh/authorized_keys)\" = 2 ]"
-: > "$WORK/stack/backup-recipient"
-fails_here backup-copy now
-check "with a key set, one that is still readable isn't sent" "grep -q 'is still readable, so it isn.t copied' '$WORK/out' && told copy-failed | grep -q 'Z other\$'"
-rm "$WORK/stack/backup-recipient"
-
-kill "$(cat "$WORK/sshd.pid")"
-sleep 1
-fails_here backup --nightly
-check "a copy that doesn't get there leaves the backup, and is said" "told copy-failed | grep -q 'Z unreachable\$' && [ -z \"\$(told backup-failed)\" ] && doctor_says 'The last try to copy the backups to another machine, on .*, failed'"
-flock "$WORK/stack/.copy-lock" sleep 8 &
-sleep 1
-all_wait() { fails_here uninstall; for c in "off" "now" "$OTHER@127.0.0.1:kept3 --port 2222 --readable"; do fails_here backup-copy $c; grep -q 'under way, or being set up' "$WORK/out" && [ -d "$WORK/stack/copies" ] || return 1; done; }
-check "while a copy is under way nothing about copies is changed" all_wait
-wait $!
-# The nightly run waits for a copy without keeping others from the server.
-flock "$WORK/stack/.copy-lock" sleep 25 & other=$!
-sleep 1
-(moose_here backup --nightly > "$WORK/nightly" 2>&1 < /dev/null) & nightly_run=$!
-sleep 15
-check "nor does the nightly one keep other commands waiting for it" "kill -0 $nightly_run && moose_here backup > '$WORK/out' 2>&1 < /dev/null"
-wait "$other" "$nightly_run" || true # nothing answers there any more
-mkdir "$WORK/stack/backups/.out"
-does_here backup-copy off
-check "turned off, nothing of it stays here" "[ ! -e '$WORK/stack/backups/.out' ] && [ ! -e '$WORK/stack/copies' ] && [ -z \"\$(told copy-failed)\$(told copied)\" ] && [ -d '$there/files' ]"
-
-does_here backup-copy off
-check "also when it is off already" "grep -q 'copied to another machine' '$WORK/out'"
-
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-echo "install test of what a server does by itself passed"
+ends_well care 62 63
