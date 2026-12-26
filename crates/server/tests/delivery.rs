@@ -4167,6 +4167,68 @@ async fn a_reply_sent_while_its_root_is_being_deleted_waits_and_is_refused() {
     assert_eq!(replies, 0);
 }
 
+/// Only those that may commit hear of it, and it is bounded.
+#[tokio::test]
+async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let entry = client.entry(&owner.identity, invite(b"welcome")).await;
+    client.submit(entry).await.unwrap();
+    let (reader, other) = (Person::new(), Person::new());
+    let mut peers = vec![];
+    for person in [&reader, &other] {
+        let (mut peer, _) = Client::login(&server, person).await;
+        let entry = peer.entry(&person.identity, join(person, b"welcome")).await;
+        peer.submit(entry).await.unwrap();
+        let deny = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(pb::set_overwrite::Subject::Member(person.id().to_vec())),
+            allow: 0,
+            deny: moose_core::permissions::Permissions::SEND_MESSAGES.0,
+        });
+        client.submit_change(&owner.identity, deny).await;
+        peers.push(peer);
+    }
+    let ask = |group| Request::AddAnew(pb::AddAnew { group });
+    let (mut stranger, _) = Client::login(&server, &Person::new()).await;
+    for (who, group, refused) in [
+        (&mut stranger, channel, ErrorCode::NotPermitted),
+        (&mut peers[0], channel + 1000, ErrorCode::NotFound),
+    ] {
+        let err = who.request(ask(group)).await.unwrap_err();
+        assert_eq!(code(&err), refused);
+    }
+    let asks = moose_server::delivery::ADD_ANEW_ASKS as usize;
+    for _ in 0..asks {
+        peers[0].request(ask(channel)).await.unwrap();
+        let told = client
+            .event_where(|e| match e {
+                pb::event::Event::ToAddAnew(a) => Some(a),
+                _ => None,
+            })
+            .await;
+        assert_eq!(
+            (told.group, told.device, told.ranked),
+            (
+                channel,
+                reader.device.public().to_vec(),
+                vec![owner.device.public().to_vec()]
+            )
+        );
+    }
+    let err = peers[0].request(ask(channel)).await.unwrap_err();
+    assert_eq!(code(&err), ErrorCode::RateLimited);
+    // Another's count is their own.
+    peers[1].request(ask(channel)).await.unwrap();
+    for peer in &mut peers {
+        peer.request(Request::GetHead(pb::GetHead::default()))
+            .await
+            .unwrap();
+        let told = |e: &pb::Event| matches!(e.event, Some(pb::event::Event::ToAddAnew(_)));
+        assert!(!peer.events.iter().any(told));
+    }
+}
+
 // -- Sealed sending (decision record 0006) -----------------------------------
 
 use moose_core::tokens::{Blinded, Class, Token};

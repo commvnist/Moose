@@ -1037,6 +1037,41 @@ impl CommunityService {
         }
     }
 
+    /// Tells the devices that may commit to `group`, and nobody else, that
+    /// `device`, which reads there, asks to be added anew.
+    pub async fn announce_to_add_anew(&self, group: Id, device: &PublicKey) {
+        let guard = self.state.read().await;
+        let Some(state) = guard.as_ref() else { return };
+        let now = now_seconds();
+        let views = self.views.read().expect("views lock");
+        let readers = views.groups.readers(&views.tracker, group);
+        let Some((g, readers)) = views.groups.group(group).zip(readers) else {
+            return;
+        };
+        let mut others = readers.clone();
+        others.devices.remove(device);
+        others.devices.retain(|_, owner| {
+            g.channels.iter().any(|&c| {
+                state
+                    .channel_permissions(owner, c, now)
+                    .contains(moose_core::permissions::Permissions::SEND_MESSAGES)
+            })
+        });
+        let none = Default::default();
+        let waiting = views.waiting.get(&group).unwrap_or(&none);
+        let ranked = self.rank(state, group, &g.channels, &others, None, waiting, now);
+        self.events.send(Outgoing::to_readers(
+            self.space,
+            &others,
+            pb::event::Event::ToAddAnew(pb::ToAddAnew {
+                group,
+                device: device.to_vec(),
+                head_sequence: g.newest,
+                ranked,
+            }),
+        ));
+    }
+
     /// Sends `event` to every member now, wherever they are connected.
     pub async fn announce(&self, event: pb::event::Event) {
         self.tell_members(event, |out| self.events.send(out)).await;
