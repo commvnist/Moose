@@ -5046,7 +5046,9 @@ fn a_key_package_no_commit_can_add_keeps_nobody_else_out() {
     };
     let bobs = bob.device().key_package().unwrap();
     type Bad<'a> = &'a dyn Fn(&Group) -> Vec<u8>;
-    let bad: [Bad; 3] = [
+    // As long as a key, and none.
+    let no_key = [0xff; HPKE_PUBLIC_KEY_BYTES];
+    let bad: [Bad; 5] = [
         // With the key of a leaf there, or of another package.
         &|group| sent(key_package_with_leaf_key(&mallory, &carols(group))),
         &|_| {
@@ -5062,6 +5064,8 @@ fn a_key_package_no_commit_can_add_keeps_nobody_else_out() {
                     .build(),
             )
         },
+        &|_| key_package_with_init_key(&mallory, &no_key),
+        &|_| sent(key_package_with_leaf_key(&mallory, &no_key)),
     ];
     for (n, bad) in bad.iter().enumerate() {
         let (owner_device, mut group, _) = group_of(&owner, &[&carol], &readers);

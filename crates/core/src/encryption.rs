@@ -1143,7 +1143,10 @@ impl Device {
             ) else {
                 continue;
             };
-            if key == *device && owner == *identity && fits_beside(&package, &mut used) {
+            if key == *device
+                && owner == *identity
+                && fits_beside(&self.provider, &package, &mut used)
+            {
                 adds.push(package);
             }
         }
@@ -1731,10 +1734,18 @@ fn leaf_key(leaf: &LeafNode) -> Option<Vec<u8>> {
     Some(key.as_slice().to_vec())
 }
 
+/// Whether something can be sealed to `key`: one of the right length may
+/// still be none.
+fn seals_to(provider: &Provider, key: &[u8]) -> bool {
+    let config = CIPHERSUITE.hpke_config();
+    let sealed = provider.crypto().hpke_seal(config, key, &[], &[], &[]);
+    sealed.is_ok()
+}
+
 /// Whether a commit can add `package` beside leaves and packages with the
 /// keys in `used`, which gets its own if so. MLS refuses a whole commit for
 /// one package that can't be added, so such a package is left out.
-fn fits_beside(package: &KeyPackage, used: &mut BTreeSet<Vec<u8>>) -> bool {
+fn fits_beside(provider: &Provider, package: &KeyPackage, used: &mut BTreeSet<Vec<u8>>) -> bool {
     let leaf = package.leaf_node();
     let able = leaf.capabilities();
     let knows = |e: ExtensionType| able.extensions().contains(&e);
@@ -1751,7 +1762,9 @@ fn fits_beside(package: &KeyPackage, used: &mut BTreeSet<Vec<u8>>) -> bool {
             .extensions()
             .iter()
             .all(|e| matches!(e, Extension::Unknown(..)) && knows(e.extension_type()))
-        && own.iter().all(|key| !used.contains(key));
+        && own
+            .iter()
+            .all(|key| !used.contains(key) && seals_to(provider, key));
     if fits {
         used.extend(own);
     }
