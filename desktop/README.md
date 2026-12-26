@@ -26,7 +26,7 @@ It takes another server or link, and takes a server off the list, which deletes
 nothing. File lists every server the app holds an account on, to switch between
 them. Web links open in the browser.
 
-Servers' pages show in one window. Only an account that moves home gets a second, for the
+Servers' pages show in one window, which opens where it was and as large as it was. Only an account that moves home gets a second, for the
 two servers' pages to talk (`src/setup/routes.js` `mayMove`).
 
 Links of the form `moose://chat.example/invite#…` (or `…/claim#…`)
