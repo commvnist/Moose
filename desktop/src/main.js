@@ -1110,6 +1110,7 @@ if (!app.requestSingleInstanceLock()) {
     });
   });
   app.on("second-instance", (_event, argv) => {
+    updates?.opened();
     const link = linkIn(argv.slice(1));
     if (link) take(link);
     else if (ready) reveal();
@@ -1171,7 +1172,7 @@ if (!app.requestSingleInstanceLock()) {
             app.quit();
           },
         });
-        const { hidden: wasHidden, leaving } = await updates.start(() => !pending, hidden && !opened);
+        const { hidden: wasHidden, leaving } = await updates.start(() => !pending, () => hidden && !opened);
         if (leaving) return;
         if (process.argv.includes(UPDATED_ARG)) hidden = TRAY && wasHidden;
       }

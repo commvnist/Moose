@@ -171,10 +171,23 @@ export class Installs {
     return failed;
   }
 
-  async #save() {
-    await mkdir(this.io.dir, { recursive: true });
-    await writeFile(`${this.#state}.tmp`, JSON.stringify(this.kept));
-    await rename(`${this.#state}.tmp`, this.#state);
+  /// One after another, as each writes the same file first.
+  #saving = Promise.resolve();
+  #save() {
+    const saved = this.#saving.then(async () => {
+      await mkdir(this.io.dir, { recursive: true });
+      await writeFile(`${this.#state}.tmp`, JSON.stringify(this.kept));
+      await rename(`${this.#state}.tmp`, this.#state);
+    });
+    this.#saving = saved.catch(() => {});
+    return saved;
+  }
+
+  /** The person opened the app while a version is put in place: it comes back with its window. */
+  async opened() {
+    if (this.kept.trying === null || !this.kept.hidden) return;
+    this.kept.hidden = false;
+    await this.#save();
   }
 
   /** Removes every file but the one that is ready. */
@@ -309,7 +322,7 @@ export class Installs {
   /** The file to put in place now, or null. It must still be offered as it
    * was, and be the file that was fetched. It is marked as tried first, so
    * that one that fails isn't tried at each start.
-   * @param {boolean} hidden whether the app is in the tray, to come back there
+   * @param {() => boolean} hidden whether the app is in the tray, to come back there
    * @param {number} within how long to wait for the page's answer
    * @param {() => boolean} still whether it may still be done after that
    * @param {boolean} first whether the person asked for it: a look or a download under way, which can take hours, is ended for it
@@ -334,7 +347,7 @@ export class Installs {
       }
       if (!still()) return null;
       this.kept.trying = ready.version;
-      this.kept.hidden = hidden;
+      this.kept.hidden = hidden();
       await this.#save();
       return at;
     } finally {

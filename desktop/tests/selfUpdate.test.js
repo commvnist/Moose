@@ -80,7 +80,7 @@ function ready(more = {}, offered = true) {
 
 test("on Windows the installer runs in sight, and only at the start the person chose", async () => {
   const first = ready();
-  assert.deepEqual(await first.updates.start(() => true, false), { hidden: false, leaving: false });
+  assert.deepEqual(await first.updates.start(() => true, () => false), { hidden: false, leaving: false });
   first.updates.tell();
   await settled();
   assert.deepEqual([shown.length, shown[0].message, shown[0].buttons], [1, "Moose 1.1.0 is ready", ["Install Now", "At the Next Start"]]);
@@ -90,7 +90,7 @@ test("on Windows the installer runs in sight, and only at the start the person c
   assert.equal(first.state.quit, false);
 
   const next = ready({ offered: "1.1.0" });
-  assert.equal((await next.updates.start(() => true, false)).leaving, true);
+  assert.equal((await next.updates.start(() => true, () => false)).leaving, true);
   await settled();
   assert.equal(next.state.quit, true);
   assert.equal(readFileSync(next.started, "utf8").trim(), "--updated --force-run", "with its window");
@@ -99,7 +99,7 @@ test("on Windows the installer runs in sight, and only at the start the person c
 test("opened at login, it asks again once somebody is there", async () => {
   const { updates, kept, state, started } = ready({ offered: "1.1.0" });
   state.window = null;
-  assert.equal((await updates.start(() => true, true)).leaving, false);
+  assert.equal((await updates.start(() => true, () => true)).leaving, false);
   assert.equal(kept.offered, null);
   assert.equal(existsSync(started), false);
   state.window = {};

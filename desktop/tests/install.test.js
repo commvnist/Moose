@@ -107,7 +107,7 @@ test("with the person's yes it is fetched when due, and taken once", async () =>
   assert.deepEqual(files(dir), [], "without a yes nothing is fetched");
   await installs.setAuto(true);
   assert.equal(await installs.look(), true);
-  const taken = await installs.take(true);
+  const taken = await installs.take(() => true);
   assert.equal(readFileSync(/** @type {string} */ (taken), "utf8"), "installer of 1.1.0");
 
   // The old version starts again: it failed, and isn't tried by itself again.
@@ -115,7 +115,7 @@ test("with the person's yes it is fetched when due, and taken once", async () =>
   assert.equal(await again.installs.open(), true);
   again.at.now = at.now + DAY;
   assert.equal(await again.installs.look(), false);
-  assert.equal(await again.installs.take(false), null);
+  assert.equal(await again.installs.take(() => false), null);
   // The person can ask for it, and the next one comes by itself.
   assert.equal(await again.installs.look("1.1.0"), true);
 
@@ -173,8 +173,8 @@ test("the one that is ready is installed at the person's word, though a newer on
   };
   const slow = installs.look("1.2.0").catch(() => "ended");
   await coming;
-  assert.equal(await installs.take(true), null, "by itself it waits");
-  const taken = await installs.take(false, 1000, () => true, true);
+  assert.equal(await installs.take(() => true), null, "by itself it waits");
+  const taken = await installs.take(() => false, 1000, () => true, true);
   assert.equal(readFileSync(/** @type {string} */ (taken), "utf8"), "installer of 1.1.0");
   assert.equal(await slow, "ended");
   assert.deepEqual(files(dir), ["1.1.0-app.exe"]);
@@ -207,7 +207,7 @@ test("nothing but what was signed for that version is taken", async () => {
     const { installs, dir } = app({ "1.1.0": files_ });
     await installs.open();
     assert.equal(await installs.look("1.1.0").catch(() => false), false, what);
-    assert.equal(await installs.take(false), null, what);
+    assert.equal(await installs.take(() => false), null, what);
     assert.deepEqual(files(dir), [], what);
   }
 });
@@ -218,15 +218,15 @@ test("what is ready isn't put in place once taken back, changed here, or without
   await installs.open();
   await installs.look("1.1.0");
   at.status = 503;
-  assert.equal(await installs.take(false), null);
+  assert.equal(await installs.take(() => false), null);
   at.status = 0;
   assert.ok(installs.kept.ready, "it waits for an answer");
   writeFileSync(path.join(dir, files(dir)[0]), "something else");
-  assert.equal(await installs.take(false), null);
+  assert.equal(await installs.take(() => false), null);
   assert.equal(installs.kept.ready, null);
   await installs.look("1.1.0");
   delete page["1.1.0"];
-  assert.equal(await installs.take(false), null);
+  assert.equal(await installs.take(() => false), null);
   assert.equal(installs.kept.trying, null);
 });
 
@@ -243,7 +243,7 @@ test("a folder that can't be written to never keeps the app from opening, and is
   const { installs, dir } = app(page);
   await installs.open();
   await installs.look("1.1.0");
-  assert.ok(await installs.take(false));
+  assert.ok(await installs.take(() => false));
   // Nothing can be written there any more, as on a full disk.
   mkdirSync(path.join(dir, "updates.json.tmp"));
   writeFileSync(path.join(dir, "updates.json.tmp", "x"), "");
@@ -254,7 +254,7 @@ test("a folder that can't be written to never keeps the app from opening, and is
   const file = path.join(folder(), "file");
   writeFileSync(file, "");
   await cleared.look("1.1.0");
-  assert.ok(await cleared.take(false));
+  assert.ok(await cleared.take(() => false));
   const full = app(page, dir).installs;
   full.io.dir = path.join(file, "updates");
   assert.equal(await full.open(), true);
@@ -263,16 +263,35 @@ test("a folder that can't be written to never keeps the app from opening, and is
   const none = app(page, path.join(file, "updates")).installs;
   assert.equal(await none.open(), false);
   await assert.rejects(none.look("1.1.0"));
-  assert.equal(await none.take(false), null);
+  assert.equal(await none.take(() => false), null);
 });
 
 test("nothing is put in place once the app is looked at meanwhile", async () => {
   const { installs, dir } = app({ "1.1.0": offered("1.1.0") });
   await installs.open();
   await installs.look("1.1.0");
-  assert.equal(await installs.take(true, 1000, () => false), null);
+  assert.equal(await installs.take(() => true, 1000, () => false), null);
   assert.equal(JSON.parse(readFileSync(path.join(dir, "updates.json"), "utf8")).trying, null);
-  assert.ok(await installs.take(true, 1000, () => true), "later it is");
+  assert.ok(await installs.take(() => true, 1000, () => true), "later it is");
+});
+
+test("opened by the person while it is put in place, the app comes back with its window", async () => {
+  const page = { "1.1.0": offered("1.1.0") };
+  const { installs, dir } = app(page);
+  await installs.open();
+  await installs.look("1.1.0");
+  const kept = () => JSON.parse(readFileSync(path.join(dir, "updates.json"), "utf8"));
+  // While the page is asked whether it is still offered.
+  let hidden = true;
+  const { get } = installs.io;
+  installs.io.get = async (...asked) => ((hidden = false), get(...asked));
+  assert.ok(await installs.take(() => hidden));
+  assert.deepEqual([kept().trying, kept().hidden], ["1.1.0", false]);
+  // And after that.
+  assert.ok(await installs.take(() => true));
+  assert.equal(kept().hidden, true);
+  await installs.opened();
+  assert.deepEqual([kept().trying, kept().hidden], ["1.1.0", false]);
 });
 
 test("each thing about a version is said once", async () => {
