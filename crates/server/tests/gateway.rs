@@ -1865,6 +1865,72 @@ async fn devices_a_member_listed_first_still_join_with_their_owner() {
     client.submit(entry).await.unwrap();
 }
 
+/// `person`'s account here, with a session of their device, which showed that
+/// it holds its key (`proved`).
+async fn account_with_session(server: &TestServer, name: &str, person: &Person, proved: bool) {
+    make_strangers_account(server, person, name).await;
+    let device = person.device.public().to_vec();
+    sqlx::query(
+        "INSERT INTO account_sessions (token_hash, name, expires_at, device_key, proved_device)
+         VALUES ($1, $2, now() + interval '1 day', $1, CASE WHEN $3 THEN $1 END)",
+    )
+    .bind(device)
+    .bind(name)
+    .bind(proved)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+}
+
+/// Someone with an account here who hasn't joined yet has no key packages in
+/// the community, but their device signed in to the account.
+#[tokio::test]
+async fn a_member_cannot_list_a_device_that_is_signed_in_to_anothers_account_here() {
+    let (server, owner, mut owner_client) = founded().await;
+    let entry = owner_client
+        .entry(&owner.identity, invite(b"welcome"))
+        .await;
+    owner_client.submit(entry).await.unwrap();
+    let (alice, erin, mallory) = (Person::new(), Person::new(), Person::new());
+    account_with_session(&server, "alice", &alice, true).await;
+    account_with_session(&server, "erin", &erin, false).await;
+    let mut client = member_with_packages(&server, &mallory).await;
+    let own = mallory.device.public();
+
+    let taking = lists(listing(&mallory, 2, &[own, alice.device.public()]));
+    let entry = client.entry(&mallory.identity, taking).await;
+    let refused = client.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::NotPermitted);
+    // A session that only names a device says nothing of whose it is.
+    let naming = lists(listing(&mallory, 2, &[own, erin.device.public()]));
+    let entry = client.entry(&mallory.identity, naming).await;
+    client.submit(entry).await.unwrap();
+
+    // Its owner's other device lists it, also under a key they had before.
+    let earlier = Person::new();
+    let statement =
+        moose_core::identity::sign_rotation(&earlier.recovery, earlier.id(), alice.id(), now());
+    sqlx::query("INSERT INTO identity_rotations (old_identity_key, statement) VALUES ($1, $2)")
+        .bind(earlier.id().to_vec())
+        .bind(statement.encode_to_vec())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    for person in [&alice, &earlier] {
+        let phone = SigningKey::generate().public();
+        let joining = Change::Join(pb::Join {
+            invite_code: b"welcome".to_vec(),
+            identity_document: Some(listing(person, 1, &[phone, alice.device.public()])),
+            ..Default::default()
+        });
+        let entry = client.entry(&person.identity, joining).await;
+        let community = &server.app.community;
+        let (id, at) = (person.id(), now());
+        let taken = community.submit(&id, &phone, &entry, "", None, None, None, at);
+        taken.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_device_lists_itself_though_its_packages_name_who_had_it_before() {
     let (server, owner, mut owner_client) = founded().await;

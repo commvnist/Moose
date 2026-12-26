@@ -2639,8 +2639,11 @@ impl CommunityService {
     /// everyone. So what can be known here is asked before: a device signs
     /// its key packages, and they name the member it belongs to. They decide
     /// for someone who left too, or their devices could be taken while they
-    /// are out. A device with none here is taken as listed, and stays with
-    /// whoever that lists it for until they are out.
+    /// are out. Where it has none here, the account whose session showed that
+    /// it holds the device's key decides: members who join their home's
+    /// community do so with the keys others may know from elsewhere. A device
+    /// with neither is taken as listed, and stays with whoever that lists it
+    /// for until they are out.
     ///
     /// The device's own word also counts: `session`, the identity and the
     /// device that submit the entry, may list itself.
@@ -2692,10 +2695,13 @@ impl CommunityService {
             .await
             .map_err(ServerError::from)?;
             let owner = package.and_then(|p| moose_core::encryption::key_package_owner(&p));
-            let Some((owner, signer)) = owner else {
-                continue;
+            let anothers = match owner {
+                Some((owner, signer)) => signer == *device && owner != *was && owner != *is,
+                None => crate::operator::signed_in_to_another(&self.pool, device, &[*was, *is])
+                    .await
+                    .map_err(ServerError::from)?,
             };
-            if signer != *device || owner == *was || owner == *is {
+            if !anothers {
                 continue;
             }
             tracing::warn!(
