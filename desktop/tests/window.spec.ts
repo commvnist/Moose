@@ -138,16 +138,23 @@ test("the number of unread messages goes with the page that counted them", async
   await app.close();
 });
 
-test("opened by the person while it starts at login, it shows its window", async () => {
-  const dir = home();
-  const args = ["-r", "./tests/slow-start.cjs"];
-  const env = { ...process.env, XDG_CONFIG_HOME: dir } as Record<string, string>;
-  const cwd = path.resolve(import.meta.dirname, "..");
-  const starting = electron.launch({ args: [...args, ".", "--hidden"], cwd, env });
-  await new Promise((later) => setTimeout(later, 1500));
-  spawnSync(path.join(cwd, "node_modules/electron/dist/electron"), ["--no-sandbox", "."], { cwd, env, timeout: 10_000 });
-  const app = await starting;
-  await app.firstWindow();
-  await expect.poll(() => seen(app)).toBe(true);
-  await app.close();
-});
+for (const [when, more, arg] of [
+  ["at login", [], "--hidden"],
+  ["again in the tray after an update", ["-r", "./tests/updated-start.cjs"], "--updated"],
+] as const) {
+  test(`opened by the person while it starts ${when}, it shows its window`, async () => {
+    const dir = home();
+    mkdirSync(path.join(dir, "Moose", "updates"));
+    writeFileSync(path.join(dir, "Moose", "updates", "updates.json"), JSON.stringify({ auto: true, hidden: true }));
+    const args = ["-r", "./tests/slow-start.cjs", ...more];
+    const env = { ...process.env, XDG_CONFIG_HOME: dir } as Record<string, string>;
+    const cwd = path.resolve(import.meta.dirname, "..");
+    const starting = electron.launch({ args: [...args, ".", arg], cwd, env });
+    await new Promise((later) => setTimeout(later, 1500));
+    spawnSync(path.join(cwd, "node_modules/electron/dist/electron"), ["--no-sandbox", "."], { cwd, env, timeout: 10_000 });
+    const app = await starting;
+    await app.firstWindow();
+    await expect.poll(() => seen(app)).toBe(true);
+    await app.close();
+  });
+}

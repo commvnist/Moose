@@ -927,6 +927,8 @@ if (!app.requestSingleInstanceLock()) {
   let pending = linkIn(process.argv.slice(1));
   // Started at login: in the tray only, until the person opens it.
   let hidden = TRAY && process.argv.includes(LOGIN_ARG);
+  /// Whether the person opened it since, while it still starts.
+  let opened = false;
   let ready = false;
   const open = (/** @type {string} */ url) => {
     win = new BrowserWindow({
@@ -946,7 +948,7 @@ if (!app.requestSingleInstanceLock()) {
     });
     // The page counted them, and another starts anew: one of another server, or the setup page, which has none.
     win.webContents.on("did-navigate", () => showUnread(0));
-    const stayHidden = hidden;
+    const stayHidden = hidden && !opened;
     hidden = false;
     win.once("ready-to-show", () => stayHidden || win?.show());
     // Closing hides the window into the tray, unless the app is quitting
@@ -1110,8 +1112,7 @@ if (!app.requestSingleInstanceLock()) {
     const link = linkIn(argv.slice(1));
     if (link) take(link);
     else if (ready) reveal();
-    // Opened by the person while it still starts at login.
-    else hidden = false;
+    else opened = true;
   });
   // macOS hands moose:// links over here, before or after start.
   app.on("open-url", (event, url) => {
@@ -1169,7 +1170,7 @@ if (!app.requestSingleInstanceLock()) {
             app.quit();
           },
         });
-        const { hidden: wasHidden, leaving } = await updates.start(() => !pending, hidden);
+        const { hidden: wasHidden, leaving } = await updates.start(() => !pending, hidden && !opened);
         if (leaving) return;
         if (process.argv.includes(UPDATED_ARG)) hidden = TRAY && wasHidden;
       }
