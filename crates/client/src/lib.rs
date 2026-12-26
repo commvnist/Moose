@@ -47,8 +47,8 @@ pub use moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
 use opened::Openings;
 pub use opened::{HOLDS_OPENED, Opening};
+use place::{Anew, Outside, Restarts, Rounds};
 pub use place::{Awaits, Place};
-use place::{Outside, Restarts};
 pub use restored::Restored;
 use restored::Restoring;
 use trust::{Attestations, AwayAnswers};
@@ -945,6 +945,8 @@ enum Pending {
         slot: Id,
         head: u64,
     },
+    /// Asking to be added anew to a slot's group.
+    AddAnew,
     /// Taking the slot's group to start it again.
     RestartLease {
         slot: Id,
@@ -1437,6 +1439,7 @@ fn kept_for(request: &Request) -> Keep {
         | Request::PreviewInvite(_)
         | Request::ClaimKeyPackage(_)
         | Request::ClaimCommit(_)
+        | Request::AddAnew(_)
         | Request::ClaimKeyringRequest(_)
         | Request::CallPresence(_)
         | Request::SendMessage(_) => Keep::Soon,
@@ -1543,6 +1546,10 @@ struct Slot {
     outside: Outside,
     /// How often this device started the group again lately.
     restarts: Restarts,
+    /// How often the group was replaced lately, by whomever.
+    rounds: Rounds,
+    /// The devices that asked to be added anew.
+    anew: BTreeMap<PublicKey, Anew>,
     /// Sends and commits refused in a row as behind, with nothing new from
     /// the server since the first ([`REFUSED_WAITS_MS`]).
     refusals: usize,
@@ -5787,7 +5794,7 @@ impl Engine {
                 });
             }
             (Pending::RemoveUpload, Reply::Ok(_)) => {}
-            (Pending::SetWake, Reply::Ok(_)) => {}
+            (Pending::SetWake | Pending::AddAnew, Reply::Ok(_)) => {}
             (Pending::ReportKey, Reply::Ok(_)) => {}
             (Pending::Reports, Reply::Reports(r)) => self.reports(r.reports),
             (Pending::CloseReport, Reply::Ok(_)) => self.fetch_reports(true),
@@ -5937,6 +5944,9 @@ impl Engine {
             }
             // The sweep deletes it either way.
             Pending::RemoveUpload => {}
+            // Asked again later, also of an older server, which may be a
+            // newer one by then.
+            Pending::AddAnew => {}
             // A server that doesn't take it (an older one) gives this
             // device no wakes until it connects again.
             Pending::SetWake => self.events.push(Event::WakeRefused {
@@ -7524,6 +7534,9 @@ impl Engine {
             }
         };
         self.log.push(entry.clone());
+        if matches!(decoded.change, Some(Change::Kick(_) | Change::Ban(_))) {
+            self.rounds_forgotten();
+        }
         let settled = self.openings_after(&decoded, &effect, opened);
         self.telling_after(&blind);
         self.statuses_after(&decoded);
@@ -7776,6 +7789,7 @@ impl Engine {
                 }
                 self.sync_group(b.group, b.channel);
             }
+            Some(E::ToAddAnew(a)) => self.asked_to_add_anew(&a),
             Some(E::Commit(c)) if c.call => self.sync_call(c.channel),
             Some(E::Commit(c)) => {
                 if let Some(slot) = self.named_slot(c.group, c.channel) {
@@ -7791,6 +7805,9 @@ impl Engine {
                         self.online.remove(&who)
                     };
                     if changed {
+                        if p.online {
+                            self.somebody_may_add_anew();
+                        }
                         self.online_changed();
                         self.events.push(Event::CommunityChanged);
                     }
@@ -8192,13 +8209,21 @@ impl Engine {
                         return self.group_replaced(slot, later);
                     }
                     if self.may_commit(slot) {
-                        return self.replace_group(slot, page.epoch);
+                        return self.replace_in_turn(slot, page.epoch);
                     }
-                    self.idle(slot);
                     self.fail(
                         Some(self.lead(slot)),
                         format!("A change to this channel's encryption was refused ({e})."),
                     );
+                    if self.is_reading() || self.log_differs() {
+                        self.idle(slot);
+                        return Ok(());
+                    }
+                    // It opens nothing more here: out of the group, it asks
+                    // to be added anew.
+                    let candidates = Candidate::among(&page.commits);
+                    self.let_go(slot)?;
+                    self.try_welcomes(slot, candidates);
                     return Ok(());
                 }
             };
@@ -8468,7 +8493,9 @@ impl Engine {
     /// leaves its group, keeps its keys, and joins the new one by that
     /// commit's welcome (or waits to be added).
     fn group_replaced(&mut self, slot: Id, commit: &pb::GroupCommit) -> Result<(), ClientError> {
+        let now = self.now_ms;
         let s = self.slots.get_mut(&slot).expect("synced slot");
+        s.rounds.over(now);
         if let Some(group) = s.group.take() {
             Self::keep_keys(&mut self.channels, &group);
             group.delete(&self.device)?;
@@ -8609,7 +8636,8 @@ impl Engine {
             return Ok(());
         };
         let members: BTreeSet<PublicKey> = group.members().into_iter().map(|(_, d)| d).collect();
-        let returned = self.returned(group, &readers);
+        let mut returned = self.returned(group, &readers);
+        returned.extend(self.asked_anew(slot, group));
         let now_ms = self.now_ms;
         let unclaimable = &self.unclaimable;
         let missing: Vec<PublicKey> = readers
@@ -8979,12 +9007,9 @@ impl Engine {
             .find(|&c| self.may_send(c))
             .unwrap_or_else(|| self.lead(slot));
         let request_group = self.request_group(slot);
-        let returned = self
-            .slots
-            .get(&slot)
-            .and_then(|s| s.group.as_ref())
-            .map(|g| self.returned(g, readers))
-            .unwrap_or_default();
+        let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
+        let mut renew = group.map(|g| self.returned(g, readers)).unwrap_or_default();
+        let anew = group.map(|g| self.asked_anew(slot, g)).unwrap_or_default();
         let names_key = self.names_key_carried(slot, Some(readers.head));
         let names_key = names_key.and_then(|id| self.names_keys.get(&id));
         // A group that ended while an answer was out commits nothing.
@@ -8995,17 +9020,18 @@ impl Engine {
         let group = s.group.as_mut().expect("checked above");
         let epoch = group.epoch();
         let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
+        // Not taken out before it can be added again.
+        renew.extend(anew.into_iter().filter(|d| packages(d).is_some()));
         // A group started here is committed even alone, so the server
         // orders it.
         self.device.carry_newest_names_key(names_key);
-        let made =
-            (self.device).reconcile_renewing(group, readers, &returned, &packages, s.unordered);
+        let made = (self.device).reconcile_renewing(group, readers, &renew, &packages, s.unordered);
         self.device.carry_newest_names_key(None);
         let made = match made {
             Ok(made) => made,
             // What a member's own commit put into the group keeps anyone from
             // changing it: another takes its place.
-            Err(_) if !s.unordered => return self.replace_group(slot, epoch),
+            Err(_) if !s.unordered => return self.replace_in_turn(slot, epoch),
             Err(e) => {
                 self.drop_unordered(slot)?;
                 self.idle(slot);

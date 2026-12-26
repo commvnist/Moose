@@ -2670,6 +2670,17 @@ impl Group {
             .collect()
     }
 
+    /// What tells `device`'s place in the group from any it had there before:
+    /// the key its leaf holds.
+    pub fn place_of(&self, device: &PublicKey) -> Option<Vec<u8>> {
+        let mut members = self.mls.members();
+        let holds = |m: &openmls::prelude::Member| {
+            let owner = self.verified.leaf_owner(&m.credential, &m.signature_key);
+            owner.is_ok_and(|(_, held)| held == *device)
+        };
+        members.find(holds).map(|m| m.encryption_key)
+    }
+
     /// The keys of the channel the group is named by: for a group of one
     /// channel.
     pub fn epoch_keys(&self) -> Vec<HeldKey> {
