@@ -719,13 +719,14 @@ test("a request that went as another tab renewed the sign-in goes again with the
 test("what a person chose shows, and is answered, only once it is kept", async ({ context }) => {
   await device(context);
   const app = await tab(context);
-  const order = await app.worker.evaluate(async () => {
+  const orders = await app.worker.evaluate(async () => {
     const g = globalThis as any;
+    g.marks = true;
     const next = "A".repeat(43);
     g.inside.saved().keyNotices = [{ old: "an old key", next, name: "Bea", at: Date.now(), seen: false }];
     g.inside.push();
     await new Promise((done) => setTimeout(done, 200));
-    const seen: string[] = [];
+    let seen: string[] = [];
     const at = g.inside.store();
     const save = at.save.bind(at);
     at.save = async (...all: unknown[]) => {
@@ -739,11 +740,24 @@ test("what a person chose shows, and is answered, only once it is kept", async (
       else if (said.type === "screen" || said.type === "changes") seen.push("shown");
       tell(said);
     };
-    await g.onmessage({ data: { id: 9_999, request: { op: "keyChangeSeen", identity: "00".repeat(32) } } });
-    return seen;
+    const orders: Record<string, string[]> = {};
+    for (const request of [
+      { op: "keyChangeSeen", identity: "00".repeat(32) },
+      { op: "block", identity: "ab".repeat(32), name: "Mal" },
+      { op: "unblock", identity: "ab".repeat(32) },
+    ]) {
+      seen = [];
+      await g.onmessage({ data: { id: 9_999, request } });
+      orders[request.op] = seen;
+      await new Promise((done) => setTimeout(done, 500));
+    }
+    return orders;
   });
-  expect(order[0]).toBe("kept");
-  expect(order.at(-1)).toBe("answered");
+  for (const [op, order] of Object.entries(orders)) {
+    expect(order[0], op).toBe("kept");
+    expect(order, op).toContain("shown");
+    expect(order, op).toContain("answered");
+  }
 });
 
 /// Files chosen in `ROOM`, and what the engine is told of those sent.

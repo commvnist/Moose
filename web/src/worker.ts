@@ -5437,7 +5437,7 @@ function forget(host: string) {
   delete saved.servers[host];
   waiting.delete(host);
   saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now(), undefined)) as ListEntry[];
-  keepChoice();
+  void keepChoice();
   void syncList();
   push();
 }
@@ -5727,7 +5727,7 @@ function addToList(host: string, root?: string) {
   const member = !!root && present(saved.members ?? []).some((m) => m.root === root);
   const extra = JSON.stringify(root ? { root, member } : {});
   saved.list = JSON.parse(mark_entry(JSON.stringify(saved.list), "server", host, true, Date.now(), extra)) as ListEntry[];
-  keepChoice();
+  void keepChoice();
   void syncList();
 }
 
@@ -5737,7 +5737,7 @@ function markLeft(host: string, root?: string) {
   if (!saved) return;
   const extra = JSON.stringify({ ...(root ? { root } : {}), left: true });
   saved.list = JSON.parse(mark_entry(JSON.stringify(saved.list), "server", host, true, Date.now(), extra)) as ListEntry[];
-  keepChoice();
+  void keepChoice();
   void syncList();
 }
 
@@ -5753,12 +5753,13 @@ let choosing: Promise<void> | null = null;
 
 /// Keeps what a person chose before it shows, so that whoever closes the app
 /// once they see it finds it at the next start.
-function keepChoice() {
+function keepChoice(): Promise<void> {
   const kept = persist();
   choosing = kept;
   void kept.finally(() => {
     if (choosing === kept) choosing = null;
   });
+  return kept;
 }
 
 /// What changes of what is written here (store.ts `Written`), set by a
@@ -6265,7 +6266,7 @@ const statuses = new Statuses({
   mark(kind, on, fields) {
     if (!saved) return;
     saved.status = JSON.parse(mark_entry(JSON.stringify(saved.status ?? []), "kind", kind, on, Date.now(), JSON.stringify(fields))) as StatusEntry[];
-    keepChoice();
+    void keepChoice();
     void syncVault("status");
   },
   act(at, act) {
@@ -6341,7 +6342,7 @@ function chooseStrict(choices: StrictChoice[], on: boolean) {
   for (const choice of choices) if (before[choice] !== on) list = mark_entry(list, "choice", choice, on, Date.now(), "{}");
   saved.strict = JSON.parse(list) as StrictEntry[];
   strictChanged(before);
-  keepChoice();
+  void keepChoice();
   void syncVault("strict");
 }
 
@@ -8976,7 +8977,7 @@ function setFriend(identity: string, fields: FriendFields, at = Date.now()) {
   saved.friends = JSON.parse(
     mark_entry(JSON.stringify(saved.friends), "identity", identity, true, at, JSON.stringify({ ...kept, ...fields })),
   ) as FriendEntry[];
-  keepChoice();
+  void keepChoice();
   void syncVault("friends");
 }
 
@@ -9069,8 +9070,9 @@ async function block(identity: string, name: string, address?: string) {
   saved.outbox = saved.outbox.filter((o) => !theirs(o.recipient));
   const dropped = requests.filter((r) => theirs(r.identity));
   requests = requests.filter((r) => !dropped.includes(r));
+  const kept = keepChoice();
   push();
-  await persist();
+  await kept;
   void syncVault("blocked");
   for (const r of dropped) void account("DELETE", `/v1/inbox/${r.id}`).catch(() => null);
 }
@@ -9080,8 +9082,9 @@ async function unblock(identity: string) {
   const before = blocked();
   for (const e of entriesOf(present(saved.blocked), [identity])) markBlocked(e.identity, false, null);
   blockedChanged(before);
+  const kept = keepChoice();
   push();
-  await persist();
+  await kept;
   void syncVault("blocked");
 }
 
@@ -9121,7 +9124,7 @@ function setVerified(identity: string, verified: boolean) {
   ) as VerifiedEntry[];
   // Checking the number again settles any notice that it changed.
   if (verified) for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
-  keepChoice();
+  void keepChoice();
   void syncVault("verified");
   push();
 }
@@ -9202,7 +9205,7 @@ function holdForKnownChanges() {
 function keyChangeSeen(identity: string) {
   if (!saved) return;
   for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
-  keepChoice();
+  void keepChoice();
   void tellFriends();
   push();
 }
@@ -9321,7 +9324,7 @@ const keyChecks = new KeyChecks({
   keep(doubts) {
     if (!saved) return;
     saved.keyDoubts = doubts;
-    keepChoice();
+    void keepChoice();
     push();
   },
 });
@@ -10747,7 +10750,7 @@ function dropConversation(key: string) {
     mark_entry(JSON.stringify(saved.conversations), "conversation", key, false, Date.now(), "{}"),
   ) as ConversationEntry[];
   stopConversation(key);
-  keepChoice();
+  void keepChoice();
   void syncVault("conversations");
   push();
 }
@@ -17606,7 +17609,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const kept = keptOf(c);
       if (kept) {
         kept.links = { ...kept.links, [invite_id(code)]: named };
-        keepChoice();
+        void keepChoice();
       }
       return linkFor(named);
     }
