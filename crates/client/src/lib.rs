@@ -47,7 +47,7 @@ pub use moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
 use opened::Openings;
 pub use opened::{HOLDS_OPENED, Opening};
-use place::{Anew, Outside, Restarts, Rounds};
+use place::{Anew, OutAt, Outside, Restarts, Rounds};
 pub use place::{Awaits, Place};
 pub use restored::Restored;
 use restored::Restoring;
@@ -1544,10 +1544,10 @@ struct Slot {
     turn_at: Option<u64>,
     /// How long no group has held this device, and what comes of that.
     outside: Outside,
-    /// The epoch at which this device last came to be in no group here: a
-    /// welcome from before leads only there again. A last-resort package
-    /// opens such a one however often.
-    out_at: Option<u64>,
+    /// Where this device last came to be in no group here: a welcome from
+    /// before leads only there again. A last-resort package opens such a one
+    /// however often.
+    out_at: Option<OutAt>,
     /// How often this device started the group again lately.
     restarts: Restarts,
     /// How often the group was replaced lately, by whomever.
@@ -2857,8 +2857,12 @@ impl Engine {
             saved_groups,
             groups_left: (self.slots.iter())
                 .filter_map(|(&group, s)| {
-                    let epoch = s.out_at?;
-                    Some(pb::GroupLeft { group, epoch })
+                    let OutAt { epoch, hash } = s.out_at?;
+                    Some(pb::GroupLeft {
+                        group,
+                        epoch,
+                        commit_hash: hash.to_vec(),
+                    })
                 })
                 .collect(),
             shared_groups: self.shared(),
@@ -3143,7 +3147,9 @@ impl Engine {
             );
         }
         for left in state.groups_left {
-            engine.slots.entry(left.group).or_default().out_at = Some(left.epoch);
+            let (epoch, hash) = (left.epoch, left.commit_hash.try_into());
+            engine.slots.entry(left.group).or_default().out_at =
+                hash.ok().map(|hash| OutAt { epoch, hash });
         }
         for g in state.groups {
             let keys = held_keys(g.epoch_keys, g.more_keys, g.keys_checked)?;
@@ -7068,6 +7074,8 @@ impl Engine {
             heard.from = heard.from.min(side.messages_after);
         }
         state.empty_rows.retain(|r| r.before <= side.messages_after);
+        // Nor do the losing side's commits say anything of the hub's groups.
+        state.groups_left.clear();
         state.space = to_space;
         let Ok(mut next) = Self::restore(&state.encode_to_vec(), &to_domain) else {
             return false;
@@ -8102,8 +8110,8 @@ impl Engine {
             let reading = self.is_reading();
             let s = self.slots.entry(slot).or_default();
             s.outside.group_head = Some(page.head_sequence);
-            // A server put back to an older backup counts from there again.
-            s.out_at = s.out_at.filter(|&at| reading || at <= page.epoch);
+            // A replica is only behind its hub.
+            s.out_at = s.out_at.filter(|at| reading || at.stands(&page));
             if std::mem::take(&mut self.slots.entry(slot).or_default().orphan) {
                 match self.claim_restart(slot, page.epoch) {
                     Turn::Now => return self.restart_group(slot, page.epoch),
@@ -8250,6 +8258,7 @@ impl Engine {
                     // to be added anew.
                     let candidates = Candidate::among(&page.commits);
                     self.let_go(slot)?;
+                    self.slots.entry(slot).or_default().out_at = Some(OutAt::of(commit));
                     self.try_welcomes(slot, candidates);
                     return Ok(());
                 }
@@ -8258,7 +8267,7 @@ impl Engine {
             s.beyond = None;
             s.refusals = 0;
             if let Some(group) = s.group.take_if(|g| !g.is_active()) {
-                s.out_at = Some(commit.epoch);
+                s.out_at = Some(OutAt::of(commit));
                 // Removed from the group: it can't be read until re-added,
                 // and a welcome back to the same group id needs the old
                 // one gone from the store.
@@ -8525,7 +8534,7 @@ impl Engine {
         let now = self.now_ms;
         let s = self.slots.get_mut(&slot).expect("synced slot");
         s.rounds.over(now);
-        s.out_at = Some(commit.epoch);
+        s.out_at = Some(OutAt::of(commit));
         if let Some(group) = s.group.take() {
             Self::keep_keys(&mut self.channels, &group);
             group.delete(&self.device)?;
@@ -8569,7 +8578,7 @@ impl Engine {
 
     fn try_welcomes(&mut self, slot: Id, mut candidates: Vec<Candidate>) {
         let out_at = self.slots.get(&slot).and_then(|s| s.out_at);
-        candidates.retain(|c| out_at.is_none_or(|at| c.epoch >= at));
+        candidates.retain(|c| out_at.is_none_or(|at| c.epoch >= at.epoch));
         let Some(candidate) = candidates.pop() else {
             return self.outside(slot);
         };

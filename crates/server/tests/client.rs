@@ -13422,6 +13422,100 @@ async fn a_device_whose_call_group_a_restored_server_replaced_at_its_step_joins_
     assert_eq!(same, (epoch, keys));
 }
 
+/// A server that doesn't know it went back goes on from the backup's steps.
+/// A reader away meanwhile, whom nobody adds anew, comes back by the welcome
+/// that let her in before, though she had come to be out later than that.
+#[tokio::test]
+async fn a_reader_out_of_a_group_is_back_by_an_older_welcome_once_the_server_went_back() {
+    for moved_on in [false, true] {
+        println!("the group moved past where she was out: {moved_on}");
+        let (server, mut owner_peer, mut carol_peer, mut meddler, _, general) =
+            with_a_reader_added_by_a_last_resort().await;
+        back_up(&server).await;
+        owner_peer.engine.disconnected();
+        let owner_state = owner_peer.engine.snapshot();
+        drop(owner_peer);
+        meddler.spoil(general).await;
+        carol_peer.double.knows_no_anew = true;
+        until_she_asks(&mut carol_peer).await;
+        assert_eq!(
+            (refusals(&carol_peer), carol_peer.double.anew_asked),
+            (1, 1)
+        );
+        let left = group_step(&server).await - 1;
+        // As the app saves it.
+        let state = carol_peer.engine.snapshot();
+        drop(carol_peer);
+
+        let server = put_back(server, false).await;
+        let engine = Engine::restore(&owner_state, DOMAIN).unwrap();
+        let mut owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+        together(&mut [&mut owner_peer], 2).await;
+        if moved_on {
+            let mut erin_peer = Peer::of(&server, &Person::new(), joining()).await;
+            alongside(&mut owner_peer, erin_peer.ready(general)).await;
+        }
+        assert_eq!(group_step(&server).await > left, moved_on);
+
+        let engine = Engine::restore(&state, DOMAIN).unwrap();
+        let alone = Double {
+            knows_no_anew: true,
+            ..Double::default()
+        };
+        let mut carol_peer = Peer::connect_engine(&server, engine, alone).await;
+        together(&mut [&mut owner_peer, &mut carol_peer], 2).await;
+        owner_peer.send(general, "still there").await;
+        alongside(&mut owner_peer, carol_peer.text(general, "still there")).await;
+        assert_eq!(refusals(&carol_peer), 0);
+    }
+}
+
+/// As above, but she holds the group that the server lost, at a step that the
+/// group in its place has passed.
+#[tokio::test]
+async fn a_reader_whose_group_another_took_the_steps_of_after_a_restore_joins_that_one() {
+    let (server, _owner, mut owner_peer, mut carol_peer, mut dave_peer, general) =
+        with_a_reader().await;
+    back_up(&server).await;
+    for _ in 0..2 {
+        let mut guest = Peer::of(&server, &Person::new(), joining()).await;
+        let ready = alongside(&mut dave_peer, guest.ready(general));
+        let ready = alongside(&mut carol_peer, ready);
+        alongside(&mut owner_peer, ready).await;
+    }
+    together(&mut [&mut owner_peer, &mut carol_peer], 1).await;
+    let held = group_step(&server).await;
+    carol_peer.engine.disconnected();
+    let state = carol_peer.engine.snapshot();
+    drop(carol_peer);
+
+    let server = put_back(server, false).await;
+    let mut owner_peer = back(&server, owner_peer).await;
+    let mut dave_peer = back(&server, dave_peer).await;
+    together(&mut [&mut owner_peer, &mut dave_peer], 10).await;
+    for _ in 0..5 {
+        if group_step(&server).await > held {
+            break;
+        }
+        let mut guest = Peer::of(&server, &Person::new(), joining()).await;
+        let ready = alongside(&mut dave_peer, guest.ready(general));
+        alongside(&mut owner_peer, ready).await;
+    }
+    assert!(group_step(&server).await > held);
+
+    let engine = Engine::restore(&state, DOMAIN).unwrap();
+    let alone = Double {
+        knows_no_anew: true,
+        ..Double::default()
+    };
+    let mut carol_peer = Peer::connect_engine(&server, engine, alone).await;
+    until_she_asks(&mut carol_peer).await;
+    owner_peer.send(general, "over here").await;
+    alongside(&mut owner_peer, carol_peer.text(general, "over here")).await;
+    assert_eq!(refusals(&carol_peer), 0);
+    assert_eq!(told_of_restore(&carol_peer).last(), Some(&Restored::Over));
+}
+
 /// Only texts are lost: nobody has anything to give back.
 #[tokio::test]
 async fn members_talk_again_once_the_server_lost_texts_alone() {
