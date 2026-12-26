@@ -2569,10 +2569,8 @@ impl Delivery {
         Ok(())
     }
 
-    /// Drops commits older than 30 days, messages older than the
-    /// community's retention, what belonged to deleted channels, and the
-    /// key packages of devices no member lists.
-    pub async fn expire(&self, community: &CommunityService) -> Result<(), ServerError> {
+    /// Drops what goes by its age alone, whichever space it is of.
+    async fn expire_by_age(&self) -> Result<(), ServerError> {
         sqlx::query(
             "DELETE FROM group_commits WHERE created_at < now() - make_interval(days => $1)",
         )
@@ -2603,6 +2601,17 @@ impl Delivery {
         .bind(COMMIT_DAYS)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Drops commits older than 30 days, of every space, messages older than
+    /// the community's retention, what belonged to deleted channels, and the
+    /// key packages of devices no member lists.
+    pub async fn expire(&self, community: &CommunityService) -> Result<(), ServerError> {
+        // Once an hour, not once for each conversation too.
+        if !community.is_conversation() {
+            self.expire_by_age().await?;
+        }
         let days = community.retention_days().await;
         if days > 0 {
             let cutoff = crate::gateway::now_seconds().saturating_sub(u64::from(days) * 86_400);
