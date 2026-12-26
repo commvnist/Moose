@@ -9824,7 +9824,7 @@ impl Engine {
         let answerable = |r: &Readers| r.history.contains(&opened.identity);
         if asks_names
             && readers.as_ref().is_some_and(answerable)
-            && self.leaves_names_ask(opened.identity, just_now)
+            && self.leaves_names_ask(&CarriedNamesKeys::of(opened), just_now)
         {
             return;
         }

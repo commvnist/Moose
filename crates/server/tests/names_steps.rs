@@ -1104,7 +1104,7 @@ fn hold_the_newest(apps: &[&mut App]) -> usize {
 /// Two bans within a minute: the second one's key is told ten minutes after
 /// the first one's, or never, where its maker closes the app. Members who
 /// lack it meanwhile don't each ask for it, nor answer one another with keys
-/// that are of no use.
+/// that are of no use. One who lost the keys is given those there are.
 #[tokio::test]
 async fn a_key_not_told_yet_has_the_members_ask_next_to_nothing() {
     for told in [true, false] {
@@ -1160,8 +1160,32 @@ async fn a_key_not_told_yet_has_the_members_ask_next_to_nothing() {
             assert!((1..=2).contains(&came), "{came} asked");
         }
         let claims = |r: &&Request| matches!(r, Request::ClaimKeyringRequest(_));
-        let claims = all.iter().flat_map(|a| &a.sent).filter(claims).count();
-        assert_eq!(claims, 0, "who lacks it answers nobody");
+        let claims = |all: &[&mut App]| all.iter().flat_map(|a| &a.sent).filter(claims).count();
+        assert_eq!(claims(&all), 0, "who lacks it answers nobody");
+        if told {
+            continue;
+        }
+
+        let e = others.pop().unwrap();
+        let mut state = pb::ClientState::decode(e.engine.snapshot().as_slice()).unwrap();
+        state.names_keys.clear();
+        state.names_keys_from.clear();
+        // No message brings them.
+        sqlx::query("DELETE FROM messages")
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        let [a, b, c, d] = &mut others[..] else {
+            unreachable!()
+        };
+        let engine = Engine::restore(&state.encode_to_vec(), DOMAIN).unwrap();
+        let mut e = App::connect(&server, engine, e.ahead_ms).await;
+        assert!(!shows(&e, "general"));
+        run("the older keys", [&mut e, a, b, c, d], |[e, ..]| {
+            shows(e, "general")
+        })
+        .await;
+        assert!(claims(&[a, b, c, d]) > 0, "it was not answered");
     }
 }
 

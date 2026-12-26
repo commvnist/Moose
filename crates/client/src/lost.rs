@@ -33,14 +33,14 @@ use std::collections::BTreeMap;
 use moose_core::community::Community;
 use moose_core::identity::{self, Document};
 use moose_core::keys::PublicKey;
-use moose_core::names::{self, KeyId};
+use moose_core::names::{self, KeyId, NamesKeys};
 use moose_core::permissions::Permissions;
 use moose_proto::v1 as pb;
 use moose_proto::v1::community_entry::Change;
 
 use crate::sealed::random_below;
 use crate::telling::TELL_EVERY_MS;
-use crate::{Engine, Id, Keep, Pending};
+use crate::{CarriedNamesKeys, Engine, Id, Keep, Pending};
 
 /// How long a member who manages nothing waits for a message from someone
 /// who can read the names: over a weekend. Naming anew takes nothing from
@@ -344,21 +344,34 @@ impl Engine {
         self.ask_for_keyring(channel, None, not_from, true);
     }
 
-    /// Another device, of `member`, asks for the newest names key: whether
+    /// Another device asks for the newest names key by a message that carried
+    /// `held`, the keys it holds: whether
     /// this one leaves that to others, as it lacks it itself. Where it asks
     /// `just_now`, this one waits with its own request, as the answer
     /// reaches it too. Where that key never came to this one either, those
-    /// it holds are the most anyone may have, and it answers with them.
-    pub(crate) fn leaves_names_ask(&mut self, member: PublicKey, just_now: bool) -> bool {
+    /// it holds are the most anyone may have: it answers if they open more
+    /// than the other's do. Else each member would, every time one asks.
+    pub(crate) fn leaves_names_ask(&mut self, held: &CarriedNamesKeys, just_now: bool) -> bool {
         self.look_for_names_key();
         let lacks = self.newest_missing.is_some();
-        let has_most = self.newest_never_came() && !self.names_keys.roots().is_empty();
+        let has_more = self.newest_never_came() && self.opens_more_than(held);
         self.plan_names_ask();
         let now = self.now_ms;
         if let Some(ask) = self.names_ask.as_mut().filter(|_| just_now) {
-            ask.heard_asking(member, now);
+            ask.heard_asking(held.from, now);
         }
-        lacks && !has_most
+        lacks && !has_more
+    }
+
+    /// Whether an answer of this device's would carry a names key that those
+    /// of `held` don't open.
+    fn opens_more_than(&self, held: &CarriedNamesKeys) -> bool {
+        let Some(c) = &self.community else {
+            return false;
+        };
+        let theirs = NamesKeys::of(c, [held.first, held.newest].into_iter().flatten());
+        let carried = [self.first_names_key(), self.newest_names_key_held()];
+        carried.into_iter().flatten().any(|key| !theirs.holds(&key))
     }
 
     /// Whether another device in `channel`'s group could answer this one.

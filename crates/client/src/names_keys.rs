@@ -1537,6 +1537,15 @@ fn a_device_that_reads_no_name_plans_at_once_to_ask_for_the_key() {
     assert!(r.e.names_ask.is_none());
 }
 
+/// The keys carried by a message of `who`, who holds none.
+fn blank(who: &SigningKey) -> CarriedNamesKeys {
+    CarriedNamesKeys {
+        from: who.public(),
+        first: None,
+        newest: None,
+    }
+}
+
 /// Others who ask put this device's own request off, each member once, and
 /// use up none of its own. Those read again on a later connection don't
 /// even do that.
@@ -1546,18 +1555,18 @@ fn others_who_ask_for_the_names_put_ones_own_request_off_by_minutes() {
     let start = r.e.now_ms;
     let due = |r: &Read| r.e.names_ask.as_ref().and_then(|a| a.wakeup());
     let (eve, bob) = (SigningKey::generate(), SigningKey::generate());
-    assert!(r.e.leaves_names_ask(eve.public(), false));
+    assert!(r.e.leaves_names_ask(&blank(&eve), false));
     let planned = due(&r).expect("it is planned");
     assert!(planned < start + 15_000);
-    assert!(r.e.leaves_names_ask(eve.public(), true));
+    assert!(r.e.leaves_names_ask(&blank(&eve), true));
     let later = due(&r).expect("it still asks");
     assert!((300_000..600_000).contains(&(later - start)));
     for minute in 1..5 {
         r.e.set_time(start + minute * 60_000);
-        assert!(r.e.leaves_names_ask(eve.public(), true));
+        assert!(r.e.leaves_names_ask(&blank(&eve), true));
         assert_eq!(due(&r), Some(later));
     }
-    assert!(r.e.leaves_names_ask(bob.public(), true));
+    assert!(r.e.leaves_names_ask(&blank(&bob), true));
     assert!(due(&r).is_some_and(|at| at > later && at < start + 20 * 60_000));
 }
 
@@ -1772,14 +1781,27 @@ fn a_member_who_goes_on_naming_keys_puts_naming_anew_off_only_once() {
 
 #[test]
 fn whoever_asks_for_the_names_is_answered_though_the_newest_key_never_came() {
-    let (mut r, bob) = (Read::owned(), SigningKey::generate());
+    let (mut r, bob) = (Read::joined(), SigningKey::generate());
     r.admit(&bob);
+    let told = part(&mut r, &bob, "Rob");
     let first = r.first;
     names_untruly(&mut r, &bob, 1, &[first], false);
-    let carol = SigningKey::generate();
-    assert!(r.e.leaves_names_ask(carol.public(), true));
+    let asks = |first, newest| CarriedNamesKeys {
+        from: SigningKey::generate().public(),
+        first,
+        newest,
+    };
+    let (none, one) = (asks(None, None), asks(Some(first), None));
+    let same = asks(Some(first), r.e.newest_names_key_held());
+    assert_eq!(same.newest, Some(told));
+    for held in [&none, &one, &same] {
+        assert!(r.e.leaves_names_ask(held, true));
+    }
     r.e.set_time(r.e.now_ms + crate::lost::KEY_WAIT_MS);
-    assert!(!r.e.leaves_names_ask(carol.public(), true));
+    assert!(!r.e.leaves_names_ask(&none, true));
+    assert!(!r.e.leaves_names_ask(&one, true));
+    // Who holds the same gains nothing by it.
+    assert!(r.e.leaves_names_ask(&same, true));
 }
 
 #[test]
