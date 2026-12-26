@@ -8,9 +8,9 @@ As in the desktop app (`desktop/README.md`), the app shows the web app from
 its own files under the address of the server it talks to, so the page
 works exactly as on the website while its code comes from this package,
 never from a server. That holds for a release's app (below), and for one
-you built from source or got from someone you trust to have done so. The
-`moose-android-debug` APK that CI builds is a debug build, which anyone
-with the phone and a USB cable can read the app's data from.
+you built from source or got from someone you trust to have done so. A
+debug build is one that anyone with the phone and a USB cable can read the
+app's data from.
 `AppWebViewClient` answers the app's pages and files on those servers; the
 API, other servers and the WebSocket go to the network unchanged. Web links open in the browser.
 
@@ -241,9 +241,6 @@ npm run apk      # builds the web app, copies it in, and builds native/app/build
 ```
 
 Or open `native/` in Android Studio after `npm run web && npx cap sync android`.
-Each push and pull request that changes the app builds a debug APK in GitHub
-Actions (the `apps` workflow's `moose-android-debug` artifact), which takes a
-GitHub account to download.
 
 `native/app/src/test` holds unit tests for which addresses run as the app and
 who reaches the key store (`./gradlew testDebugUnitTest`).

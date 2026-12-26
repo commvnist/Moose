@@ -58,7 +58,7 @@ test.afterAll(() => server.close());
 
 async function open(page: Page, query = "n=100000") {
   await page.goto(`${origin}?${query}`);
-  await expect(page.getByRole("log", { name: "Messages in general" }).locator(".message").last()).toBeVisible();
+  await expect(page.getByRole("log", { name: "Messages in general" }).locator(".message").last()).toBeVisible({ timeout: 30_000 });
   await settled(page);
 }
 

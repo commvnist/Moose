@@ -1,13 +1,8 @@
-# Weekly update pull requests for every dependency the repository pins:
-# CI actions (pinned by commit), the Rust workspace, each npm project,
-# the Android build, the server image's base images and the images the
-# server runs beside.
+# Weekly update pull requests for every dependency the repository pins: the
+# Rust workspace, each npm project, the Android build, the server image's base
+# images and the images the server runs beside.
 version: 2
 updates:
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: weekly
   - package-ecosystem: cargo
     # fuzz/ follows the root's Cargo.lock (docs/releases.md).
     directory: /

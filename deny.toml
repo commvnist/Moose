@@ -12,5 +12,5 @@ ignore = [
     { id = "RUSTSEC-2026-0330", expiry = "2027-03-31", reason = "libcrux-kem panics on a short encapsulation seed: hpke-rs has it draw the seed itself" },
     { id = "RUSTSEC-2026-0331", expiry = "2027-03-31", reason = "libcrux-kem panics on a short key: crates/core/src/encryption.rs checks the length of every key it takes in (HPKE_PUBLIC_KEY_BYTES)" },
     { id = "RUSTSEC-2026-0387", expiry = "2027-03-31", reason = "crypto-bigint 0.5 may leak secrets by timing: only web push reaches it, by p256 (crates/server/src/push.rs), whose key names the server to push services and whose pushes hold no message; opaque-ke and voprf run on ristretto255, which doesn't use it" },
-    { id = "RUSTSEC-2026-0620", expiry = "2027-03-31", reason = "curve25519-dalek 4.1.3 computes wrongly with AVX-512, which it uses only when built by nightly Rust: every build here is by a stable one (deploy/Dockerfile, .github/workflows)" },
+    { id = "RUSTSEC-2026-0620", expiry = "2027-03-31", reason = "curve25519-dalek 4.1.3 computes wrongly with AVX-512, which it uses only when built by nightly Rust: every build here is by a stable one (deploy/Dockerfile, README.md)" },
 ]

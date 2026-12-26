@@ -1,6 +1,6 @@
 #!/bin/sh
-# Runs the checks a change must pass, the same ones CI runs on every push
-# and release.sh on the commit it releases.
+# Runs the checks a change must pass, the same ones release.sh runs on the
+# commit it releases.
 #
 #   scripts/check.sh [rust | fuzz | web | desktop | android | install | advisories]...
 #

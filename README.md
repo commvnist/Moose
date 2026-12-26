@@ -292,8 +292,7 @@ You need Rust 1.97 with `rustfmt`, `clippy` and the
 `Cargo.lock` pins (0.2.130), and Node 22 (Node 24 for the Android app).
 The browser and desktop tests also need `psql` (PostgreSQL's client).
 
-`scripts/check.sh` runs every check: the same ones CI runs
-([.github/workflows](.github/workflows)) and a release must pass. It starts
+`scripts/check.sh` runs every check, the ones a release must pass. It starts
 the databases and fetches the call server with Docker. Name one to run it
 alone:
 
@@ -367,7 +366,7 @@ for `npm run dev`.
 
 Build the web app's packages first (`cd web && npm ci --ignore-scripts`),
 then follow [desktop/README.md](desktop/README.md) and
-[android/README.md](android/README.md). CI runs:
+[android/README.md](android/README.md). Their checks are:
 
 ```sh
 # desktop/, after building the server and the web app
