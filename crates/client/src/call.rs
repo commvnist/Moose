@@ -45,8 +45,9 @@ const CALL_KEY_PACKAGES: usize = 5;
 /// How often a device in a call held on another server says it is there
 /// (the server forgets one silent for 150 seconds).
 pub const PRESENCE_EVERY_MS: u64 = 60_000;
-/// How long a device whose call package couldn't be claimed waits before
-/// it is tried again, and how long a refused commit waits before the next.
+/// How long a device whose call package couldn't be claimed or used waits
+/// before it is tried again, a refused commit before the next, and a failed
+/// reading of the commits before another.
 const CALL_RETRY_MS: u64 = COMMIT_WAIT_MS;
 /// Why this device left a call with someone let in against the rules. In the
 /// community the app says more in its place, and offers to join anyway; it
@@ -103,11 +104,14 @@ pub(crate) struct Call {
     /// `led_here` was held against the server's on this connection.
     checked: bool,
     claims: BTreeMap<PublicKey, Option<Vec<u8>>>,
-    /// Devices whose call package couldn't be claimed, with when (ms).
+    /// Devices whose call package couldn't be claimed or used, with when (ms).
     unclaimable: BTreeMap<PublicKey, u64>,
     /// No commit is sent before this time (ms): the server refused the
     /// last one.
     retry_at: Option<u64>,
+    /// When (ms) the group's commits are read again: the last reading
+    /// failed, or the group was given up with its first commit.
+    read_again_at: Option<u64>,
     /// The members whose keys were last given out, for telling who left.
     keyed: BTreeSet<PublicKey>,
     /// Devices the log no longer entitles were reported held.
@@ -139,8 +143,12 @@ impl Call {
     /// When this call's group next has something to do (Unix ms): no
     /// sooner than a refused commit's retry time. Without a group only the
     /// wait to be added counts: the other deadlines belong to a group and
-    /// are cleared only once there is one again.
+    /// are cleared only once there is one again. After a failed reading,
+    /// the next one comes before all of it.
     fn group_wakeup(&self) -> Option<u64> {
+        if self.read_again_at.is_some() {
+            return self.read_again_at;
+        }
         if self.group.is_none() {
             return self.waiting_since.map(|t| t + ADD_WAIT_MS);
         }
@@ -452,6 +460,7 @@ impl Engine {
         }
         call.busy = true;
         call.again = false;
+        call.read_again_at = None;
         // Once on each connection with the commit that led there.
         let back = u64::from(!call.checked && call.led_here.is_some());
         let from_epoch = call
@@ -593,6 +602,11 @@ impl Engine {
                 }
             }
             Pending::CallCommits { channel } => {
+                // Nothing else may be due that would ask again.
+                let now = self.now_ms;
+                if let Some(call) = self.calls.get_mut(&channel) {
+                    call.read_again_at = Some(now + CALL_RETRY_MS);
+                }
                 self.call_idle(channel);
                 if code == ErrorCode::NotPermitted && self.calls.contains_key(&channel) {
                     self.leave_with(channel, &e.message);
@@ -629,6 +643,9 @@ impl Engine {
                         let now = self.now_ms;
                         if let Some(call) = self.calls.get_mut(&channel) {
                             call.retry_at = Some(now + CALL_RETRY_MS);
+                            if call.group.is_none() {
+                                call.read_again_at = call.retry_at;
+                            }
                         }
                         self.fail(Some(channel), e.message)
                     }
@@ -1061,7 +1078,11 @@ impl Engine {
                 Ok(())
             }
             None => {
-                // Nothing to change yet: those to add have no packages.
+                // Nothing to change yet: those to add have no packages, or
+                // none that can be used, and are tried again after a pause.
+                let now = self.now_ms;
+                let asked = claims.into_keys().map(|device| (device, now));
+                call.unclaimable.extend(asked);
                 call.need_since = None;
                 {
                     self.call_idle(channel);
@@ -1191,6 +1212,40 @@ mod tests {
     }
 
     #[test]
+    fn a_device_whose_call_package_is_of_no_use_is_tried_again_after_a_pause() {
+        let mut r = crate::names_keys::Read::owned();
+        let (by, channel, them) = (r.owner_key(), r.channel, engine());
+        let eve = SigningKey::from_seed(&them.keys.identity.to_seed());
+        let invite = pb::CreateInvite {
+            code_hash: invite_code_hash(b"eve").to_vec(),
+            ..Default::default()
+        };
+        r.write(&by, Change::CreateInvite(invite), None);
+        let join = pb::Join {
+            invite_code: b"eve".to_vec(),
+            identity_document: Some(them.keys.document.clone()),
+            ..Default::default()
+        };
+        r.write(&eve, Change::Join(join), None);
+        let device = them.call_device.device_key();
+        let head = r.e.call_readers_with_me(channel).unwrap().head;
+        let now = r.e.now_ms;
+        let group = r.e.call_device.create_call_group(channel, 0, head);
+        let call = Call {
+            group: Some(group.unwrap()),
+            room: [device].into(),
+            claims: [(device, None)].into(),
+            epoch_ms: now,
+            ..Call::default()
+        };
+        r.e.calls.insert(channel, call);
+        r.e.call_claimed(channel, device, Some(vec![1, 2, 3]))
+            .unwrap();
+        let due = r.e.calls[&channel].group_wakeup();
+        assert_eq!(due, Some(now + CALL_RETRY_MS));
+    }
+
+    #[test]
     fn a_call_is_due_only_while_something_can_be_done_for_it() {
         let mut e = engine();
         e.signed_in = true;
@@ -1215,6 +1270,59 @@ mod tests {
         e.tick(late);
         let next = e.next_wakeup();
         assert!(next.is_none_or(|at| at > late), "{next:?}");
+    }
+
+    #[test]
+    fn a_call_whose_commits_cannot_be_read_asks_again_after_a_pause() {
+        let mut e = engine();
+        e.signed_in = true;
+        let head = moose_core::encryption::Head {
+            sequence: 0,
+            hash: [0; 32],
+        };
+        let group = e.call_device.create_call_group(8, 0, head).unwrap();
+        let waits = |since, group| Call {
+            published: true,
+            waiting_since: since,
+            epoch_ms: T0 + ADD_WAIT_MS,
+            group,
+            ..Call::default()
+        };
+        // With something due already, and with nothing due for long.
+        e.calls.insert(6, waits(Some(T0), None));
+        e.calls.insert(7, waits(None, None));
+        e.calls.insert(8, waits(None, Some(group)));
+        let late = T0 + ADD_WAIT_MS + 1;
+        e.tick(late);
+        let broken = || pb::Error {
+            code: ErrorCode::Internal as i32,
+            ..Default::default()
+        };
+        for channel in [6, 7, 8] {
+            e.sync_call(channel);
+            e.calls.get_mut(&channel).unwrap().again = false;
+            e.call_failed(Pending::CallCommits { channel }, broken())
+                .unwrap();
+            let call = &e.calls[&channel];
+            assert_eq!(call.group_wakeup(), Some(late + CALL_RETRY_MS));
+            // Commits wait for nothing.
+            assert_eq!(call.retry_at, None);
+        }
+        e.tick(late + 1);
+        assert!(e.calls.values().all(|call| !call.busy));
+        e.tick(late + CALL_RETRY_MS);
+        assert!(e.calls.values().all(|call| call.busy));
+
+        // A group given up with its first commit.
+        let group = e.call_device.create_call_group(9, 0, head).unwrap();
+        let mut call = waits(None, Some(group));
+        call.unordered = true;
+        e.calls.insert(9, call);
+        e.call_failed(Pending::CallCommit { channel: 9 }, broken())
+            .unwrap();
+        assert!(e.calls[&9].group.is_none());
+        let again = e.calls[&9].group_wakeup();
+        assert_eq!(again, Some(late + 2 * CALL_RETRY_MS));
     }
 
     #[test]

@@ -526,7 +526,14 @@ impl Engine {
         if !self.attestations.answered && !self.attestations.asking.contains(&channel) {
             return false;
         }
-        let (Some(trust), Some(c)) = (self.trust(), &self.community) else {
+        let Some(c) = &self.community else {
+            return false;
+        };
+        // Asked first, as who was seen takes going through all they attested.
+        if !gossip::may_pause(c, channel) {
+            return false;
+        }
+        let Some(trust) = self.trust() else {
             return false;
         };
         if !gossip::sending_paused(c, channel, trust) {

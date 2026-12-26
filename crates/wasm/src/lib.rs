@@ -20,14 +20,14 @@ use moose_client::{
 use moose_core::account::{Suite, VaultKey};
 use moose_core::address::{self, Address, Host};
 use moose_core::attachment;
-use moose_core::community::{Id, Joined};
+use moose_core::community::{Channel, Community, Id, Joined, Subject};
 use moose_core::encryption::HeldKey;
 use moose_core::identity::{
     DocumentContent, RecoveryKey, add_device, issue_device_certificate, issue_own_certificate,
     next_document, revoke_device, sign_document, verify_document,
 };
 use moose_core::keys::{self, CodeCheck, PublicKey, SigningKey};
-use moose_core::permissions::Permissions;
+use moose_core::permissions::{Overwrite, Permissions};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed};
 use opaque_ke::{
@@ -35,6 +35,7 @@ use opaque_ke::{
     ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
 
 #[cfg(target_arch = "wasm32")]
@@ -182,8 +183,20 @@ fn trust_name(trust: Trust) -> &'static str {
     }
 }
 
+/// `bytes` in hex. What a large community shows holds thousands of keys, so
+/// this doesn't go through the formatter, which takes many times as long.
+pub(crate) fn hex_of(bytes: &[u8]) -> String {
+    let digit = |b: u8| char::from(b"0123456789abcdef"[usize::from(b)]);
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        hex.push(digit(b >> 4));
+        hex.push(digit(b & 15));
+    }
+    hex
+}
+
 fn hex(key: &PublicKey) -> String {
-    key.as_bytes().iter().map(|b| format!("{b:02x}")).collect()
+    hex_of(key.as_bytes())
 }
 
 // -- New accounts -------------------------------------------------------------
@@ -2585,7 +2598,6 @@ impl Session {
         Value::Array(manage::audit(self.engine.log(), &names)).to_string()
     }
 
-    /// What the engine has for the app since the last call: an object
     /// Sends texts sealed where the server allows (decision record 0006).
     pub fn set_sealed_sending(&mut self, on: bool) {
         self.changing().set_sealed_sending(on);
@@ -2602,13 +2614,14 @@ impl Session {
         self.engine.sealed_unposted(id as u64, now_ms as u64);
     }
 
-    /// `{frames, sealed, events, save, logMoved}`, `frames` an array of
-    /// `Uint8Array` to send in order, `sealed` an array of `{id, frame}` to
+    /// What the engine has for the app since the last call: an object
+    /// `{frames, sealed, events, keep, queued, logMoved, viewMoved}`,
+    /// `frames` an array of `Uint8Array` to send in order, `sealed` an array of `{id, frame}` to
     /// POST to the server's `/v1/sealed` (the answer's body goes to
     /// [`Session::receive`]; a failed post to [`Session::sealed_unposted`]),
-    /// `events` a JSON string (see [`event_json`]), `save` whether the state
-    /// holds something to keep even with nothing to send, `logMoved`
-    /// whether an entry joined the log, and `viewMoved` whether
+    /// `events` a JSON string (see [`event_json`]), `keep` what to save and
+    /// whether before sending (the engine's [`Keep`]), `queued` the texts
+    /// to save with it, `logMoved` whether an entry joined the log, and `viewMoved` whether
     /// [`Session::view`] may give something else with no event to tell.
     pub fn take(&mut self) -> Result<js_sys::Object, JsError> {
         let (frames, events) = self.engine.take();
@@ -2759,6 +2772,7 @@ impl Session {
         let shown = self.engine.shown_community();
         let community = shown.as_ref().map(|c| {
             let now = (now_ms / 1000.0) as u64;
+            let mut viewers = Viewers::new(c, now);
             let channels: Vec<Value> = c
                 .channels
                 .iter()
@@ -2832,7 +2846,7 @@ impl Session {
                         "callStarted": self.engine.call_started().get(id),
                         "overwrites": manage::overwrites(c.overwrites_of(ch)),
                         "synced": ch.synced && ch.category.is_some(),
-                        "viewers": viewers(c, *id, now),
+                        "viewers": viewers.of(*id, ch),
                     })
                 })
                 .collect();
@@ -2975,7 +2989,7 @@ impl Session {
             })
         });
         let clock = self.engine.server_clock();
-        json!({
+        let view = json!({
             "me": hex(&me),
             "member": self.engine.is_member(),
             "removed": self.engine.is_removed(),
@@ -2990,34 +3004,65 @@ impl Session {
             "serverAhead": clock.ahead,
             "newestSent": clock.newest_sent,
             "community": community,
-        })
-        .to_string()
+        });
+        // Straight to text: its own `to_string` goes through the formatter,
+        // which a large community waits for.
+        serde_json::to_string(&view).unwrap_or_else(|_| view.to_string())
     }
 }
 
-/// The members who may view a channel, as hex keys; null when @everyone
-/// may view it, every bot is granted View there and no overwrite denies
-/// View Channel to anyone, which spares checking each member in most
-/// channels.
-fn viewers(c: &moose_core::community::Community, channel: u64, now: u64) -> Value {
-    let restricted = !c.everyone_may_view(channel)
-        || c.hides_from_a_bot(channel)
-        || c.channels.get(&channel).is_some_and(|ch| {
-            c.overwrites_of(ch)
-                .values()
-                .any(|o| o.deny.contains(Permissions::VIEW_CHANNEL))
-        });
-    if !restricted {
-        return Value::Null;
+/// Who may view each channel, for [`Session::view`].
+struct Viewers<'a> {
+    c: &'a Community,
+    now: u64,
+    members: Vec<(&'a PublicKey, String)>,
+    /// Which of `members` may view where these overwrites apply, bots aside:
+    /// channels often share them, by their category or one like another.
+    people: Vec<(&'a BTreeMap<Subject, Overwrite>, Vec<bool>)>,
+}
+
+impl<'a> Viewers<'a> {
+    fn new(c: &'a Community, now: u64) -> Self {
+        Self {
+            c,
+            now,
+            members: c.members.keys().map(|m| (m, hex(m))).collect(),
+            people: Vec::new(),
+        }
     }
-    c.members
-        .keys()
-        .filter(|m| {
-            c.channel_permissions(m, channel, now)
+
+    /// The members who may view `channel`, as hex keys; null when @everyone
+    /// may view it, every bot is granted View there and no overwrite denies
+    /// View Channel to anyone, which spares checking each member in most
+    /// channels.
+    fn of(&mut self, id: u64, channel: &'a Channel) -> Value {
+        let c = self.c;
+        let overwrites = c.overwrites_of(channel);
+        let restricted = !c.everyone_may_view(id)
+            || c.hides_from_a_bot(id)
+            || overwrites
+                .values()
+                .any(|o| o.deny.contains(Permissions::VIEW_CHANNEL));
+        if !restricted {
+            return Value::Null;
+        }
+        let views = |m: &PublicKey| {
+            c.channel_permissions(m, id, self.now)
                 .contains(Permissions::VIEW_CHANNEL)
-        })
-        .map(|m| Value::String(hex(m)))
-        .collect()
+        };
+        let at = self.people.iter().position(|(o, _)| *o == overwrites);
+        let at = at.unwrap_or_else(|| {
+            let people = self.members.iter().map(|(m, _)| !c.is_bot(m) && views(m));
+            self.people.push((overwrites, people.collect()));
+            self.people.len() - 1
+        });
+        self.members
+            .iter()
+            .zip(&self.people[at].1)
+            .filter(|((m, _), person)| **person || c.is_bot(m) && views(m))
+            .map(|((_, hex), _)| Value::String(hex.clone()))
+            .collect()
+    }
 }
 
 fn emoji_json(e: &pb::CustomEmoji) -> Value {
@@ -3719,6 +3764,123 @@ mod tests {
         assert_eq!(qr_read(side, side + 1, &light), None);
         assert_eq!(qr_read(usize::MAX, 2, &light), None);
         assert_eq!(qr_read(0, 0, &[]), None);
+    }
+
+    #[test]
+    fn keys_are_shown_in_hex() {
+        let all: Vec<u8> = (0..=255).collect();
+        let slow: String = all.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex_of(&all), slow);
+        assert_eq!(hex_of(&[]), "");
+    }
+
+    #[test]
+    fn who_views_a_channel_is_the_same_where_channels_share_their_overwrites() {
+        use moose_core::community::{Bot, Category, ChannelKind, EVERYONE, sign_entry};
+        let owner = SigningKey::generate();
+        let document = sign_document(
+            &owner,
+            &DocumentContent {
+                recovery: RecoveryKey::generate().public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "Someone".into(),
+                devices: vec![],
+                revoked: vec![],
+                version: 1,
+            },
+        );
+        let found = pb::community_entry::Change::Found(pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(document),
+            ..Default::default()
+        });
+        let (mut c, _) = Community::found(&sign_entry(&owner, 0, None, 1000, found)).unwrap();
+        let now = 5_000;
+        let mut role = c.roles[&EVERYONE].clone();
+        role.permissions = Permissions::NONE;
+        c.roles.insert(7, role);
+        let mut someone = c.members[&owner.public()].clone();
+        let keys: Vec<PublicKey> = (0..12).map(|_| SigningKey::generate().public()).collect();
+        for (i, key) in keys.iter().enumerate() {
+            someone.roles = (i % 3 == 0).then_some(7).into_iter().collect();
+            someone.timeout_until = if i % 4 == 0 { now + 9 } else { 0 };
+            // The last two are bots; each may view channels of its own.
+            someone.bot = (i >= 10).then(|| Bot {
+                name: "Bot".into(),
+                command_key: [0; 32],
+                commands: BTreeMap::new(),
+                grants: [(i as u64, Permissions::VIEW_CHANNEL)].into(),
+                added_by: owner.public(),
+            });
+            c.members.insert(*key, someone.clone());
+        }
+        let view = Permissions::VIEW_CHANNEL;
+        let none = Permissions::NONE;
+        let hidden = Overwrite {
+            allow: none,
+            deny: view,
+        };
+        let shown = Overwrite {
+            allow: view,
+            deny: none,
+        };
+        let everyone = Subject::Role(EVERYONE);
+        let rules: [BTreeMap<Subject, Overwrite>; 4] = [
+            BTreeMap::new(),
+            [(everyone, hidden), (Subject::Role(7), shown)].into(),
+            [(everyone, hidden), (Subject::Member(keys[1]), shown)].into(),
+            [(Subject::Member(keys[2]), hidden)].into(),
+        ];
+        c.categories.insert(
+            90,
+            Category {
+                name: String::new(),
+                sealed_name: Vec::new(),
+                position: 0,
+                overwrites: rules[1].clone(),
+            },
+        );
+        c.channels.clear();
+        for id in 0..16 {
+            let synced = id % 5 == 4;
+            let channel = Channel {
+                kind: ChannelKind::Text,
+                name: String::new(),
+                topic: String::new(),
+                sealed_name: Vec::new(),
+                sealed_topic: Vec::new(),
+                category: synced.then_some(90),
+                position: 0,
+                forum: false,
+                synced,
+                overwrites: rules[id as usize % 4].clone(),
+                slowmode_seconds: 0,
+            };
+            c.channels.insert(id, channel);
+        }
+        let check = |c: &Community| {
+            let mut viewers = Viewers::new(c, now);
+            let (mut open, mut closed) = (0, 0);
+            for (id, channel) in &c.channels {
+                let may = |m: &&PublicKey| c.channel_permissions(m, *id, now).contains(view);
+                let one_by_one: Vec<String> = c.members.keys().filter(may).map(hex).collect();
+                match viewers.of(*id, channel) {
+                    Value::Null => {
+                        open += 1;
+                        let people = c.members.keys().filter(|m| !c.is_bot(m));
+                        assert!(people.copied().all(|m| may(&&m)), "channel {id}");
+                    }
+                    list => {
+                        closed += 1;
+                        assert_eq!(list, json!(one_by_one), "channel {id}");
+                    }
+                }
+            }
+            (open, closed)
+        };
+        assert_eq!(check(&c), (0, 16));
+        c.members.retain(|_, m| m.bot.is_none());
+        assert_eq!(check(&c), (3, 13));
     }
 
     #[test]

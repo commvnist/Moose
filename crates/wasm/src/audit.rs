@@ -136,7 +136,7 @@ fn all_of(said: Vec<Vec<Part>>, nothing: Vec<Part>) -> Vec<Part> {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    crate::hex_of(bytes)
 }
 
 /// The log's entries that match `query`, newest first, and whether more

@@ -669,9 +669,8 @@ impl Engine {
     fn rare_batches(&self) -> Vec<(Id, Class, usize)> {
         let me = self.identity();
         let sends: Vec<Id> = self
-            .text_channels()
+            .text_channel_ids()
             .into_iter()
-            .map(|(ch, _)| ch)
             .filter(|&ch| self.seals_in(ch) && self.may_send(ch))
             .collect();
         let attaches = |&ch: &Id| {
@@ -694,8 +693,7 @@ impl Engine {
 
     fn text_batches(&self) -> Vec<(Id, Class, usize)> {
         let sends = |&ch: &Id| self.seals_in(ch) && self.may_send(ch);
-        let reads = self.text_channels();
-        let reads: Vec<Id> = reads.into_iter().map(|(ch, _)| ch).collect();
+        let reads = self.text_channel_ids();
         let texts = reads.iter().copied().filter(sends);
         let deletions = reads.iter().copied().filter(|&ch| self.seals_deletions(ch));
         texts
