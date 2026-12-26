@@ -751,9 +751,18 @@ function whyNotStored(error: unknown, free: number | null): string {
   return `The app can't store anything on this device right now, so nothing is sent or received. It keeps trying. ${COPY_FIRST}`;
 }
 
-// A save nobody waits for fails with the rest: `notStored` said so.
+// Whatever ran into the storage failing, though nothing waits for it. It may
+// be the first to: a save tried now tells the person, unless storing works.
 addEventListener("unhandledrejection", (event) => {
-  if (storageWarning && (storageFailed(event.reason) || wasAborted(event.reason))) event.preventDefault();
+  if (!storageFailed(event.reason) && !wasAborted(event.reason)) return;
+  event.preventDefault();
+  if (storageWarning) return;
+  console.warn("moose: this device's storage failed, and nothing waited for it:", event.reason);
+  persist().then(
+    // Something else was aborted, as a request is: an error like any other.
+    () => wasAborted(event.reason) && reportError(event.reason),
+    () => undefined,
+  );
 });
 
 /// Storing works: where it didn't, the app goes on as before.
