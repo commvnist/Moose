@@ -14,6 +14,7 @@ import { LINE, phonePush, type PhoneState, type PhoneSubscription, type PushWay 
 import type { Client, Notice } from "./client";
 import type { NotifyState, PushTaken, Screen, ServerTab, WakeLevel } from "./protocol";
 import { inPhoneApp } from "./system";
+import { say } from "./ui/Notice";
 
 function b64(bytes: ArrayBuffer | Uint8Array | null): string {
   if (!bytes) return "";
@@ -223,8 +224,17 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
   comes.current = notify?.push?.on === true;
   useEffect(() => {
     if (!phonePush) {
-      if (on && supported && permission() === "granted") void subscribe(client);
-      return;
+      let again: ReturnType<typeof setTimeout> | undefined;
+      let over = false;
+      const go = async () => {
+        if ((await subscribe(client, comes.current)) || over) return;
+        again = setTimeout(() => void go(), RETRY_MS);
+      };
+      if (on && supported && permission() === "granted") void go();
+      return () => {
+        over = true;
+        clearTimeout(again);
+      };
     }
     const phone = phonePush;
     // Also after another tab or device turned them off.
@@ -282,10 +292,14 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
 }
 
 /// Subscribes this browser to pushes with the home's key and gives the
-/// home the subscription; or tells the worker why it can't.
-async function subscribe(client: Client) {
-  const fail = (problem: string) =>
-    client.request({ op: "pushSubscription", subscription: null, problem }).catch(() => {});
+/// home the subscription; or tells the worker why it can't. `comes`: pushes
+/// came so far, which a home out of reach now doesn't end. False where the
+/// home couldn't be asked, so that it is worth another try.
+async function subscribe(client: Client, comes: boolean): Promise<boolean> {
+  const fail = async (problem: string) => {
+    await client.request({ op: "pushSubscription", subscription: null, problem }).catch(() => {});
+    return true;
+  };
   if (!("serviceWorker" in navigator) || typeof PushManager === "undefined") {
     return fail(`This browser can't receive pushes, so notifications show only while ${APP} is open.`);
   }
@@ -295,7 +309,10 @@ async function subscribe(client: Client) {
   }
   try {
     const key = await client.request<string | null>({ op: "pushKey" });
-    if (key === null) return fail(`Your server couldn't set up pushes just now, so notifications show only while ${APP} is open.`);
+    if (key === null) {
+      if (!comes) await fail(`Your server couldn't set up pushes just now, so notifications show only while ${APP} is open. ${APP} tries again.`);
+      return false;
+    }
     let subscription = await registration.pushManager.getSubscription();
     if (subscription && b64(subscription.options.applicationServerKey) !== key) {
       await subscription.unsubscribe();
@@ -304,10 +321,11 @@ async function subscribe(client: Client) {
     subscription ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: unb64(key) });
     const keys = subscription.toJSON().keys ?? {};
     if (!keys.p256dh || !keys.auth) throw new Error("the subscription has no keys");
-    await client.request({
+    const took = await client.request<PushTaken>({
       op: "pushSubscription",
       subscription: { endpoint: subscription.endpoint, p256dh: keys.p256dh, auth: keys.auth },
     });
+    return took !== "later";
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
     return fail(`The browser couldn't set up pushes (${why}), so notifications show only while ${APP} is open.`);
@@ -468,7 +486,7 @@ async function turnOn(client: Client): Promise<NotificationPermission> {
   const turned = async () => {
     turnedOn = true;
     await client.request({ op: "notify", on: true });
-    if (now === ended) await (phonePush ? subscribeOnPhone(client, true, false) : subscribe(client));
+    if (now === ended) await (phonePush ? subscribeOnPhone(client, true, false) : subscribe(client, false));
   };
   const turning = turned();
   registering = turning.catch(() => {});
@@ -535,15 +553,21 @@ export function NotificationSettings({ client }: { client: Client }) {
   async function turn(on: boolean) {
     setWanted(on);
     offer.set({ over: true });
-    if (on) {
-      if (!supported) return;
-      const said = await turnOn(client);
-      setAsked(true);
-      // Shown as blocked, or left off when the question was dismissed.
-      if (said !== "granted") setWanted(null);
-    } else {
-      await unsubscribe().catch(() => {});
-      await client.request({ op: "notify", on: false });
+    try {
+      if (on) {
+        if (!supported) return;
+        await turnOn(client);
+        setAsked(true);
+      } else {
+        await unsubscribe().catch(() => {});
+        await client.request({ op: "notify", on: false });
+      }
+    } catch (e) {
+      say(e instanceof Error ? e.message : String(e));
+    } finally {
+      // As it is now: also blocked, left off when the question was
+      // dismissed, or not changed after all.
+      setWanted(null);
     }
   }
   // Says why the settings below can't be changed; a block says so itself.
