@@ -112,7 +112,7 @@ test("a message that arrives, or a reaction to one, draws no other message again
   expect(reacted.rows).toEqual(["99998"]);
 });
 
-test("in a large community only what changed is drawn again, and only the members in reach are on the page", async ({ page }) => {
+test("in a large community only what changed is drawn again, and the browser goes only through the members in reach", async ({ page }) => {
   await open(page, "n=300&members=1000&channels=60");
   const drawn = async (act: (fake: Fake) => unknown) => {
     await page.evaluate(() => ((globalThis as unknown as { drawn: string[] }).drawn = []));
@@ -130,28 +130,25 @@ test("in a large community only what changed is drawn again, and only the member
   // Their messages show the new name too.
   expect(renamed.filter((k) => !/^\d+$/.test(k))).toEqual(["Alex Reyes"]);
 
+  // All are on the page, to be found in it, and each has its place there.
   const list = page.getByRole("complementary", { name: "Members" });
-  const rows = list.getByRole("listitem");
-  expect(await rows.count()).toBeLessThan(200);
-  // All of them are there for who scrolls, each once, and none jumps.
   await expect(list.getByRole("heading").last()).toHaveText(/Offline — 6\d\d/i);
   const seen = await list.evaluate(async (el) => {
-    const names = new Set<string>();
-    const height = el.scrollHeight;
+    const rows = [...el.querySelectorAll(".member")];
+    const gone = () => rows.filter((row) => !row.checkVisibility({ contentVisibilityAuto: true })).length;
+    const [skipped, height] = [gone(), el.scrollHeight];
     let bare = 0;
     for (let at = 0; at <= el.scrollHeight; at += el.clientHeight / 2) {
       el.scrollTop = at;
       for (let i = 0; i < 4; i++) await new Promise((done) => requestAnimationFrame(done));
       const box = el.getBoundingClientRect();
-      if (!document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest("section")) bare++;
       if (!document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest(".member, h2")) bare++;
-      for (const m of el.querySelectorAll(".member-name")) names.add(m.textContent!);
     }
-    return { names: names.size, moved: Math.abs(el.scrollHeight - height), bare, rows: el.querySelectorAll(".member").length };
+    return { rows: rows.length, skipped, after: gone(), moved: Math.abs(el.scrollHeight - height), bare };
   });
-  expect(seen).toMatchObject({ names: 1000, bare: 0 });
+  expect(seen).toMatchObject({ rows: 1000, bare: 0 });
+  expect(Math.min(seen.skipped, seen.after)).toBeGreaterThan(800);
   expect(seen.moved).toBeLessThan(40);
-  expect(seen.rows).toBeLessThan(200);
 });
 
 test("without room for them beside a conversation, the members are made only when asked for", async ({ page }) => {
@@ -163,6 +160,9 @@ test("without room for them beside a conversation, the members are made only whe
   await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 1200, height: 700 });
   await expect(page.locator("aside.members .member").first()).toBeVisible();
+  // A phone on its side shows one thing at a time.
+  await page.setViewportSize({ width: 950, height: 480 });
+  await expect(page.locator(".member")).toHaveCount(0);
 });
 
 test("what is being read stays where it is", async ({ page }) => {

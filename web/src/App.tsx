@@ -3391,22 +3391,19 @@ function memberGroups(members: Member[], roles: Role[], viewers: Channel["viewer
   }
   groups.push({ key: "online", title: "Online", members: online }, { key: "offline", title: "Offline", members: offline });
   const byName = (a: Member, b: Member) => Number(b.owner) - Number(a.owner) || label(a).localeCompare(label(b));
-  let first = 0;
-  return groups
-    .filter((g) => g.members.length)
-    .map((g) => ({ ...g, members: g.members.sort(byName), first: (first += g.members.length) - g.members.length }));
+  return groups.filter((g) => g.members.length).map((g) => ({ ...g, members: g.members.sort(byName) }));
 }
 
 /// Whether the window has room for the members beside the conversation, as
 /// styles.css has it. Without, their list isn't made: they may be thousands.
-const roomForMembers = matchMedia("not all and (max-width: 56.25em)");
+const noRoomForMembers = matchMedia("(max-width: 56.25em), (max-height: 31.25em) and (max-width: 62.5em)");
 const useMembersBeside = () =>
   useSyncExternalStore(
     (changed) => {
-      roomForMembers.addEventListener("change", changed);
-      return () => roomForMembers.removeEventListener("change", changed);
+      noRoomForMembers.addEventListener("change", changed);
+      return () => noRoomForMembers.removeEventListener("change", changed);
     },
-    () => roomForMembers.matches,
+    () => !noRoomForMembers.matches,
   );
 
 /// Drawn again only when who is listed, or what is said of them, changed.
@@ -3445,8 +3442,8 @@ const MemberList = memo(function MemberList({
             {members.length <= WHOLE
               ? g.members.map(row)
               : Array.from({ length: Math.ceil(g.members.length / PART) }, (_, i) => (
-                  <Part key={i} rows={Math.min(PART, g.members.length - i * PART)} first={g.first + i * PART < WHOLE}>
-                    {() => g.members.slice(i * PART, (i + 1) * PART).map(row)}
+                  <Part key={i} rows={Math.min(PART, g.members.length - i * PART)}>
+                    {g.members.slice(i * PART, (i + 1) * PART).map(row)}
                   </Part>
                 ))}
           </ul>
@@ -3456,44 +3453,19 @@ const MemberList = memo(function MemberList({
   );
 });
 
-/// The most members listed whole. More are made in parts of so many, only
-/// those near what the list is scrolled to: with a thousand rows on the page,
-/// every key typed beside them waits for the browser to go through them.
+/// More members than this are listed in parts of so many, and the browser goes
+/// only through those near the screen: with a thousand rows, every key typed
+/// beside them waited for all. Finding in the page still finds the others.
 const WHOLE = 80;
 const PART = 40;
-/// A row's height as styles.css has it, until a part was seen.
+/// A row's height as styles.css has it, for a part not seen yet.
 const MEMBER_REM = 2.5;
 
-/// `rows` rows of a list, or the room for them. `first`: made at once.
-function Part({ rows, first, children }: { rows: number; first: boolean; children: () => React.ReactNode }) {
-  const [near, setNear] = useState(first);
-  const part = useRef<HTMLLIElement>(null);
-  /// What a row took when these were last here, in pixels.
-  const each = useRef<number | null>(null);
-  const count = useRef(rows);
-  count.current = rows;
-  useEffect(() => {
-    const el = part.current!;
-    const seen = new IntersectionObserver(
-      ([entry]) => {
-        // One with the keyboard in it stays.
-        if (!entry.isIntersecting && el.contains(document.activeElement)) return;
-        if (!entry.isIntersecting && el.querySelector("li")) each.current = el.offsetHeight / count.current;
-        setNear(entry.isIntersecting);
-      },
-      { root: el.closest(".members, .dialog-body"), rootMargin: "100% 0px" },
-    );
-    seen.observe(el);
-    return () => seen.disconnect();
-  }, []);
-  // For who hears the page, the rows are the outer list's own.
+/// `rows` rows of a list. For who hears the page, they are the list's own.
+function Part({ rows, children }: { rows: number; children: React.ReactNode }) {
   return (
-    <li ref={part} role="none" style={near ? undefined : { height: each.current ? each.current * rows : `${rows * MEMBER_REM}rem` }}>
-      {near && (
-        <ul role="none" style={{ margin: 0 }}>
-          {children()}
-        </ul>
-      )}
+    <li role="none" className="member-part" style={{ containIntrinsicHeight: `auto ${rows * MEMBER_REM}rem` }}>
+      <ul role="none">{children}</ul>
     </li>
   );
 }
