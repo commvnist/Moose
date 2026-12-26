@@ -21,8 +21,8 @@ test.afterAll(() => void server.close());
 /// A settings folder with `state` in it, as an earlier run left it.
 function home(state: object = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), "moose-window-"));
-  mkdirSync(path.join(dir, "moose-desktop"));
-  writeFileSync(path.join(dir, "moose-desktop", "state.json"), JSON.stringify({ servers: [SERVER], ...state }));
+  mkdirSync(path.join(dir, "Moose"));
+  writeFileSync(path.join(dir, "Moose", "state.json"), JSON.stringify({ servers: [SERVER], ...state }));
   return dir;
 }
 
@@ -47,4 +47,14 @@ test("the window opens where it was, and as large", async () => {
   const again = await launch(dir);
   expect(await again.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getBounds())).toEqual(box);
   await again.app.close();
+});
+
+test("a page that asks for the front, as when a notification is clicked, comes back from the tray", async () => {
+  const { app, page } = await launch(home({ closeToTray: true }));
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+  expect(await seen(app)).toBe(false);
+  await page.evaluate(() => window.focus());
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.close();
 });

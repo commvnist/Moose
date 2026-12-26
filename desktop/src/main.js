@@ -765,6 +765,15 @@ ipcMain.handle("moose:forget-server", (event, /** @type {unknown} */ origin) => 
   if (from && from.protocol === "moose-app:" && from.host === "setup" && typeof origin === "string") forgetServer(origin);
 });
 
+/// The page asked to come to the front, as when a notification is clicked:
+/// for that Chromium only raises a window, and not one that is in the tray.
+ipcMain.handle("moose:to-front", (event) => {
+  if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
+  const window = BrowserWindow.fromWebContents(event.sender);
+  if (window?.isMinimized()) window.restore();
+  window?.show();
+});
+
 const idle = idleClock(powerMonitor, { wayland: process.platform === "linux" && (process.env.XDG_SESSION_TYPE === "wayland" || !!process.env.WAYLAND_DISPLAY) });
 ipcMain.handle("moose:system-idle", (event) => (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null ? null : idle.seconds()));
 

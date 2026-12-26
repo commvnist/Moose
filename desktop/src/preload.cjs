@@ -40,3 +40,15 @@ contextBridge.exposeInMainWorld("mooseDesktop", {
     forget: (origin) => void ipcRenderer.invoke("moose:forget-server", String(origin)),
   },
 });
+
+// `window.focus()` in the page brings its window back from the tray too.
+contextBridge.executeInMainWorld({
+  func: (/** @type {() => void} */ toFront) => {
+    const focus = window.focus.bind(window);
+    window.focus = () => {
+      focus();
+      toFront();
+    };
+  },
+  args: [() => void ipcRenderer.invoke("moose:to-front")],
+});
