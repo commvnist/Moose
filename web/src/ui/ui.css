@@ -539,34 +539,61 @@ button.surface-item.active:hover:not(:disabled) {
 
 /* -- The bar over a conversation where it is narrow ---------------------------- */
 
-/* Too narrow for both, as with large text, the name has a line of its own and
-   the buttons the next, unless the window is too low to spare one. */
-@media (min-height: 31.25em) {
+/* Where it is narrower than --both, as with large text, the name has a line of
+   its own and the buttons the next; the lock, which is always so, makes way
+   well before. A phone on its side is too low to spare a line. */
+@media not ((orientation: landscape) and (width > 37.5em) and (max-height: 31.25em)) {
   .channel-header:has(> .channel-title) {
+    --both: 19rem;
+    /* Far above nothing where it is narrower, far below where not. */
+    --wraps: calc((var(--both) - 100%) * 999);
+    --locks: calc((100% - var(--both) - 7rem) * 999);
     flex-wrap: wrap;
     justify-content: flex-end;
   }
 
+  .channel-header:has(.call-start > .primary) {
+    --both: 27.5rem;
+  }
+
   .channel-title {
-    --both: 26rem;
-    flex-basis: clamp(0px, (var(--both) - 100%) * 999, 100%);
+    flex-basis: clamp(0px, var(--wraps), 100%);
+    padding-top: max(0px, min(var(--space-4), var(--wraps)));
+  }
+
+  .channel-header > .lock {
+    flex-shrink: 0;
+    max-width: clamp(0px, var(--locks), 100%);
+    padding-inline: max(0px, min(var(--space-8), var(--locks)));
+    overflow: hidden;
+  }
+}
+
+/* "Join" stands without the words before it. */
+@media (max-width: 56.25em) {
+  .channel-header:has(.call-start > .primary) {
+    --both: 22rem;
   }
 }
 
 @media (max-width: 37.5em) {
-  .channel-title {
-    margin-right: 0;
+  .channel-header:has(> .channel-title) {
+    --both: 20rem;
   }
 
-  /* What is always so makes way for the name. */
-  .channel-header > .lock {
-    display: none;
+  .channel-header:has(.call-start > .primary) {
+    --both: 24rem;
   }
 
   /* The way back stands on the name's line. */
   .channel-title {
-    --both: 18rem;
     max-width: calc(100% - var(--space-32));
+    margin-right: 0;
+    padding-top: 0;
+  }
+
+  .channel-header > .lock {
+    display: none;
   }
 }
 

@@ -884,8 +884,10 @@ button.primary.accept {
     width: auto;
     left: var(--space-16);
   }
+}
 
-  /* The button says it. */
+/* The button says it. */
+@media (max-width: 56.25em) {
   .call-start .call-status {
     display: none;
   }

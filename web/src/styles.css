@@ -2543,8 +2543,8 @@ button.link.start {
 
 /* Gives way before the channel's name does; whole in its tooltip. */
 .channel-bots {
-  flex: 0 100 auto;
-  min-width: 5rem;
+  flex: 0 99999 auto;
+  min-width: 2.5rem;
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: var(--text-xs);
