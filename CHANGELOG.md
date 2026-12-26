@@ -43,6 +43,14 @@ doesn't exist.
 - **Less stays in what you send.** The colour profile of a HEIC, AVIF, TIFF, GIF
   or film no longer names what it was made for, and notes between MP3s that were
   joined are mostly found.
+- **In Safari on a phone or tablet,** a tap on a message opens its tools, and a
+  tap on Send sends.
+- **On a phone,** a conversation's buttons stay within reach while you type below
+  a notice.
+- **The conversation you press opens,** though a new message moves the list at
+  that moment.
+- **A server's copy of a community** lets members in as soon as it is complete.
+- **Files sent while the server adds up someone's storage** are counted.
 - **"Share again" after a dropped call** shares the screen and its sound every
   time, or says that it couldn't.
 

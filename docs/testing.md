@@ -7,6 +7,7 @@ in seconds, *can this be merged?* in minutes and without gaps.
 |---|---|---|
 | While writing Rust | `cargo check -p <crate>`, then `node scripts/rust-tests.mjs <words>` | the tests whose name holds one of the words |
 | While writing the web app | `cd web && npm run check`, then `npx playwright test <file>` | types, texts and rules; that file's tests |
+| For Firefox or Safari | the same with `E2E_ENGINE=firefox` or `webkit` | those tests in that engine, after `npx playwright install` of it; a test left out there says why |
 | Before a merge | `scripts/check.sh rust web`, and the other checks for what changed | everything but what the table below names |
 | Before a release | `scripts/check.sh` | everything |
 
