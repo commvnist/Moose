@@ -5137,8 +5137,13 @@ function Posts({
                   </>
                 )}
                 <small className="muted">
-                  {gone ? "" : `${by ? `${by}, relayed by ${sender}` : sender} · `}
-                  {count === 1 ? "1 reply" : `${count} replies`} · {time(lastActivity(m, all))} {!gone && <TimerMark message={m} />}
+                  {!gone && (
+                    <>
+                      {by && <><bdi>{by}</bdi>, relayed by </>}
+                      <bdi>{sender}</bdi> ·{" "}
+                    </>
+                  )}
+                  <span>{count === 1 ? "1 reply" : `${count} replies`}</span> · {time(lastActivity(m, all))} {!gone && <TimerMark message={m} />}
                 </small>
               </button>
             </li>

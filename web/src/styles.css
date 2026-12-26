@@ -2448,6 +2448,11 @@ button.link.start {
   overflow-wrap: anywhere;
 }
 
+/* How many and when break between them, not within. */
+.posts .post small > span {
+  white-space: nowrap;
+}
+
 /* One not sent shows all that was written, to be read or copied. */
 .posts .whole {
   white-space: pre-wrap;
