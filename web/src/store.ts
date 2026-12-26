@@ -3944,6 +3944,20 @@ export class History {
     return { rows, more: keys.length > count };
   }
 
+  /// The last `count` rows of `range`, and whether it has more. All at once,
+  /// as a cursor asks the browser for each row anew: seconds at the start of
+  /// a slow device in a hundred channels.
+  private async last(tx: IDBTransaction, range: IDBKeyRange, count: number): Promise<{ rows: Row[]; more: boolean }> {
+    const store = tx.objectStore(MESSAGES);
+    let before = await request<IDBCursor | null>(store.openKeyCursor(range, "prev"));
+    if (before) {
+      before.advance(count);
+      before = await request<IDBCursor | null>(before.request as IDBRequest);
+    }
+    const rows = await request<Row[]>(store.getAll(before ? IDBKeyRange.bound(before.key, range.upper, true, range.upperOpen) : range));
+    return { rows, more: before !== null };
+  }
+
   /// As `open`, of one that is over only its place.
   private async shown(rows: Row[], hidden: Map<number, Hidden>): Promise<KeptMessage[]> {
     return (await this.open(rows)).map((m) => (hidden.get(m.channel)?.places.has(m.id) ? disappeared(m) : m));
@@ -3996,45 +4010,28 @@ export class History {
   newest(place: Place, count: number): Promise<{ messages: KeptMessage[]; earlier: number[] }> {
     return this.run("read messages", async () => {
       const range = IDBKeyRange.bound([place.where, place.root], [place.where, place.root, []]);
-      const rows: Row[] = [];
-      const earlier: number[] = [];
       await this.linkOver(place);
-      const hidden = await transaction(this.db, "readonly", async (tx) => {
+      const { pages, hidden } = await transaction(this.db, "readonly", async (tx) => {
         const hidden = await this.hidden(tx, place);
-        const store = tx.objectStore(MESSAGES);
-        let cursor = await request<IDBCursorWithValue | null>(store.openCursor(range, "prev"));
-        let channel: number | null = null;
-        let taken = 0;
+        const reading: Promise<{ channel: number; rows: Row[]; more: boolean }>[] = [];
+        // From the last key of one channel to the last of the one before.
+        let cursor = await request<IDBCursor | null>(tx.objectStore(MESSAGES).openKeyCursor(range, "prev"));
         while (cursor) {
-          const row = cursor.value as Row;
-          const at = row.k[2];
-          if (at !== channel) {
-            channel = at;
-            taken = 0;
-            const its = hidden.get(at);
-            if (its) {
-              const from = [place.where, place.root, at];
-              const page = await this.within(tx, IDBKeyRange.bound(from, [...from, Infinity]), count, true, its);
-              rows.push(...page.rows);
-              if (page.more) earlier.push(at);
-              cursor.continue([...from, -Infinity]);
-              cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
-              continue;
-            }
-          }
-          if (taken === count) {
-            // More are kept here: skip to the channel before.
-            earlier.push(at);
-            cursor.continue([place.where, place.root, at, -Infinity]);
-          } else {
-            rows.push(row);
-            taken += 1;
-            cursor.continue();
-          }
-          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
+          const channel = (cursor.key as Key)[2];
+          const from = [place.where, place.root, channel];
+          const its = hidden.get(channel);
+          const all = IDBKeyRange.bound(from, [...from, Infinity]);
+          const page = (its ? this.within(tx, all, count, true, its) : this.last(tx, all, count)).then((read) => ({ channel, ...read }));
+          // Said by the transaction, which it ends.
+          page.catch(() => undefined);
+          reading.push(page);
+          cursor.continue([...from, -Infinity]);
+          cursor = await request<IDBCursor | null>(cursor.request as IDBRequest);
         }
-        return hidden;
+        return { pages: await Promise.all(reading), hidden };
       });
+      const rows = pages.flatMap((p) => p.rows);
+      const earlier = pages.filter((p) => p.more).map((p) => p.channel);
       return { messages: await this.shown(rows, hidden), earlier };
     });
   }
@@ -4049,14 +4046,7 @@ export class History {
         const hidden = await this.hidden(tx, place, channel);
         const its = hidden.get(channel);
         if (its) return { ...(await this.within(tx, range, count, true, its)), hidden };
-        const rows: Row[] = [];
-        let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range, "prev"));
-        while (cursor && rows.length <= count) {
-          rows.push(cursor.value as Row);
-          cursor.continue();
-          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
-        }
-        return { rows: rows.slice(0, count), more: rows.length > count, hidden };
+        return { ...(await this.last(tx, range, count)), hidden };
       });
       return { messages: await this.shown(rows, hidden), more };
     });

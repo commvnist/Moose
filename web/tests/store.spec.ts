@@ -655,6 +655,39 @@ test("the place of a thread stays while its server counted replies this device d
   expect(found).toEqual([["(1)", "(2)", "x", "x"], ["(1)"]]);
 });
 
+test("the newest messages of each channel are read a channel at a time, not one by one", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const read = await page.evaluate(
+    async ([place, all]) => {
+      const { messages: history } = globalThis as any;
+      const elsewhere = { ...place, root: "another" };
+      for (const m of all) history.keep(place, m);
+      history.keep(elsewhere, { ...all[0], channel: 2, id: 99 });
+      await history.newest(place, 1);
+      let steps = 0;
+      const go = IDBCursor.prototype.continue;
+      IDBCursor.prototype.continue = function (key) {
+        steps++;
+        return go.call(this, key!);
+      };
+      const { messages, earlier } = await history.newest(place, 20);
+      IDBCursor.prototype.continue = go;
+      const before = [await history.earlier(place, 3, 25, 20), await history.earlier(place, 3, 21, 20), await history.earlier(place, 3, 1, 20), await history.earlier(place, 4, 9, 20)];
+      const ids = (list: any[]) => list.map((m) => m.id);
+      const of = (channel: number) => ids(messages.filter((m: any) => m.channel === channel));
+      return { steps, earlier, of: [1, 2, 3].map(of), before: before.map((b) => [b.more, ...ids(b.messages)]), elsewhere: ids((await history.newest(elsewhere, 20)).messages) };
+    },
+    [place, [19, 20, 24].flatMap((n, i) => Array.from({ length: n }, (_, id) => ({ ...message(id + 1, "x"), channel: i + 1 })))] as const,
+  );
+  const to = (from: number, last: number) => Array.from({ length: last - from + 1 }, (_, i) => from + i);
+  expect(read.of).toEqual([to(1, 19), to(1, 20), to(5, 24)]);
+  expect(read.earlier).toEqual([3]);
+  expect(read.before).toEqual([[true, ...to(5, 24)], [false, ...to(1, 20)], [false], [false]]);
+  expect(read.elsewhere).toEqual([99]);
+  expect(read.steps).toBeLessThan(10);
+});
+
 test("what is over and not deleted yet is in nothing that is read, but for the places replies need", async ({ tab }) => {
   const page = await tab();
   await sweeping(page);
