@@ -512,12 +512,11 @@ impl Client {
 
     pub async fn frame(&mut self) -> Frame {
         let bytes = loop {
-            let message =
-                tokio::time::timeout(PATIENCE, self.socket.next())
-                    .await
-                    .expect("a frame within 2 minutes")
-                    .expect("the connection stays open")
-                    .unwrap();
+            let message = tokio::time::timeout(PATIENCE, self.socket.next())
+                .await
+                .expect("a frame within 2 minutes")
+                .expect("the connection stays open")
+                .unwrap();
             match message {
                 WsMessage::Binary(bytes) => break bytes,
                 WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
