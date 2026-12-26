@@ -1,6 +1,7 @@
 // The page's side of the worker: requests with replies, and screen updates.
 
 import { apply } from "./changes";
+import { cleaners } from "./cleaning";
 import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
 import { NOT_LOADED, NOT_WHOLE, type Given } from "./given";
 import { readCommon } from "./password";
@@ -45,6 +46,7 @@ export class Client {
   private noticeListeners = new Set<(notice: Notice) => void>();
   private emojiListeners = new Set<(used: string[]) => void>();
   private draftListeners = new Set<(drafts: Record<string, Draft>) => void>();
+  private clean = cleaners((id, answer) => void this.request({ op: "cleanAnswer", id, answer }), CANT_START);
 
   constructor() {
     this.start();
@@ -69,6 +71,8 @@ export class Client {
         } else if (data.type === "system") {
           const { id, call, bytes } = data;
           void askKeyStore(call, bytes).then((answer) => this.request({ op: "systemAnswer", id, answer }));
+        } else if (data.type === "clean") {
+          this.clean(data);
         } else if (data.type === "removed") {
           for (const listener of this.removedListeners) listener(data.keysChanged);
         } else if (data.type === "profiles") {

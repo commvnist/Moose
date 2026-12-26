@@ -86,6 +86,7 @@ import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
 import { FileSecrets, WrongLength, readSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
+import { Cleanings } from "./cleaning";
 import { plain } from "./markdown";
 import { createPrivate, keepClosed } from "./privateChannel";
 import { recentOf, remove, type Hands } from "./removal";
@@ -164,7 +165,7 @@ import {
   REPORTED,
 } from "./protocol";
 import { Sent } from "./changes";
-import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable, withoutHidden } from "./hidden";
+import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable } from "./hidden";
 import { roomFor } from "./pictures";
 import { isRow, Reading } from "./reading";
 import { deletionKey, disappeared, emptied } from "./deletions";
@@ -7003,7 +7004,7 @@ interface Upload {
   blob: string | null;
   sent: number;
   total: number;
-  /// The PUT under way.
+  /// Ends the cleaning or the PUT under way.
   put: (() => void) | null;
   /// Whether it waits for the connection, on which it is asked for again.
   waits?: boolean;
@@ -7184,6 +7185,8 @@ function uploadAsIs(id: string) {
   push();
 }
 
+const cleanings = new Cleanings((call) => postMessage(call satisfies Push));
+
 /// Looks for hidden data in `u`, and takes it out where that is wanted.
 /// Answers false where it can't be, so that nothing is sent.
 async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
@@ -7204,7 +7207,9 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
   push();
   let file: File;
   try {
-    file = await withoutHidden(u.chosen, found, u.name, !strict("stripMusic"));
+    const cleaning = cleanings.clean({ file: u.chosen, name: u.name, songs: !strict("stripMusic") });
+    u.put = cleaning.stop;
+    file = await cleaning.done.finally(() => (u.put = null));
     if (await isSong(file)) {
       u.song = true;
       u.name = u.chosen.name;
@@ -16355,7 +16360,7 @@ function reading(request: { conversation?: string; channel: number }): Reading |
 
 /// Requests that begin without the engine and wait for it where they need
 /// it: what a first visit shows doesn't wait for a megabyte to arrive.
-const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen", "systemAnswer", "door", "linkTo"]);
+const BEFORE_ENGINE: ReadonlySet<Request["op"]> = new Set(["init", "preview", "signupOpen", "systemAnswer", "cleanAnswer", "door", "linkTo"]);
 
 /// The shown community's invites, each with its link where this device made
 /// it. Links that no longer work are forgotten.
@@ -16487,6 +16492,9 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "systemAnswer":
       systemAsked.get(request.id)?.(request.answer);
       systemAsked.delete(request.id);
+      return null;
+    case "cleanAnswer":
+      cleanings.answered(request.id, request.answer);
       return null;
     case "unlockAgain":
       if (!store?.locked()) throw new Problem("This device isn't locked.");
