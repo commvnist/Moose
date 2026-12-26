@@ -25,6 +25,7 @@ globalThis.fetch = () => Promise.reject(new TypeError("offline"));
 globalThis.WebSocket = class {
   static OPEN = 1;
   readyState = 0;
+  bufferedAmount = 0;
   constructor(url) { this.host = new URL(url).host; sockets.push(this); }
   send(frame) { (this.sent ??= []).push(new TextDecoder().decode(frame)); }
   close() { this.closed = true; }
@@ -2331,7 +2332,7 @@ test("a connection whose server no longer answers is closed and made again", asy
         // The waits for an answer, over at once.
         const { setTimeout: wait } = g;
         const waits: (() => void)[] = [];
-        g.setTimeout = (act: () => void, ms: number) => (ms === 30_000 ? waits.push(act) : wait(act, ms));
+        g.setTimeout = (act: () => void, ms: number) => (ms === 160_000 ? waits.push(act) : wait(act, ms));
         const c = g.inside.conns.get(home);
         c.sentAt = c.signedInAt = Date.now() - 61_000;
         g.inside.keepOpen();
@@ -2345,6 +2346,34 @@ test("a connection whose server no longer answers is closed and made again", asy
     );
   expect(await asks(true)).toEqual({ waited: 1, closed: false });
   expect(await asks(false)).toEqual({ waited: 1, closed: true });
+});
+
+test("a connection that still sends what waits isn't taken for a dead one", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const closed = await app.worker.evaluate(async (home) => {
+    const g = globalThis as any;
+    const socket = g.sockets.findLast((s: any) => s.host === home);
+    socket.readyState = 1;
+    const { setTimeout: wait } = g;
+    const looks: [number, () => void][] = [];
+    g.setTimeout = (act: () => void, ms: number) => (ms === 160_000 || ms === 5_000 ? looks.push([ms, act]) : wait(act, ms));
+    const c = g.inside.conns.get(home);
+    c.sentAt = c.signedInAt = Date.now() - 61_000;
+    g.inside.keepOpen();
+    await new Promise((done) => wait(done, 100));
+    const seen: [number, boolean][] = [];
+    for (const left of [8_000_000, 5_000_000, 0, 0]) {
+      socket.bufferedAmount = left;
+      const [ms, act] = looks.shift()!;
+      act();
+      seen.push([ms, socket.closed === true]);
+    }
+    g.setTimeout = wait;
+    return seen;
+  }, HOME);
+  expect(closed).toEqual([[160_000, false], [5_000, false], [5_000, false], [160_000, true]]);
 });
 
 test("the network back, a lost connection is made again at once, unless the server asked for a longer wait", async ({ context }) => {

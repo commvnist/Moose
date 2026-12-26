@@ -10263,20 +10263,31 @@ function sayWhere(due: (c: Conn) => boolean, within = ANSWER_MS) {
 }
 
 /// How long a server may take to answer that question, and how long after the
-/// network changed, when the connection is likely gone.
-const ANSWER_MS = 30_000;
+/// network changed, when the connection is likely gone. The answer comes behind
+/// what is on its way already, up to a frame of 16 MiB, for which the server
+/// itself allows 158 seconds; and the question goes behind what is still to be
+/// sent, looked at each `DRAIN_MS`.
+const ANSWER_MS = 160_000;
 const ANSWER_BACK_MS = 10_000;
+const DRAIN_MS = 5_000;
 
-/// Closes `ws`, just asked something, unless anything comes over it in time.
+/// Closes `ws`, just asked something, unless anything comes over it in time,
+/// or what waits to be sent still gets less.
 /// After sleep or on another network it may be dead without the browser
 /// noticing for many minutes, in which nothing arrives.
 function expectAnswer(c: Conn, ws: WebSocket) {
   if (c.asks === null) return;
   const asked = Date.now();
-  setTimeout(() => {
-    if (c.socket === ws && c.heardAt < asked) ws.close();
-  }, c.asks);
+  const within = c.asks;
   c.asks = null;
+  const look = (before: number) => {
+    if (c.socket !== ws || c.heardAt >= asked) return;
+    const left = ws.bufferedAmount;
+    if (left >= before || (left === 0 && before === Infinity)) return ws.close();
+    // All of it sent, the answer may take its time from here.
+    setTimeout(() => look(left), left > 0 ? DRAIN_MS : within);
+  };
+  setTimeout(() => look(Infinity), within);
 }
 
 /// The network is back, or the device awake: connects at once where a wait
