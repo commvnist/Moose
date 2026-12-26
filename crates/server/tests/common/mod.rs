@@ -58,31 +58,97 @@ pub fn media_dir() -> std::path::PathBuf {
     dir
 }
 
+/// A new database with the schema: a copy of one that was migrated once, which
+/// takes a hundredth of the time all migrations do.
 pub async fn fresh_database() -> PgPool {
-    moose_server::db::connect(&empty_database().await)
-        .await
-        .unwrap()
+    let url = new_database(Some(&migrated_template().await)).await;
+    moose_server::db::connect(&url).await.unwrap()
 }
 
 /// The URL of a new database without a schema.
 pub async fn empty_database() -> String {
-    let admin_url = std::env::var("MOOSE_TEST_DATABASE_URL")
+    new_database(None).await
+}
+
+async fn test_databases() -> (String, PgPool) {
+    let url = std::env::var("MOOSE_TEST_DATABASE_URL")
         .expect("set MOOSE_TEST_DATABASE_URL to a PostgreSQL URL that may create databases (scripts/test-db.sh)");
-    let admin = PgPool::connect(&admin_url)
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
         .await
         .expect("connect to the test database server");
+    let (base, _) = url
+        .rsplit_once('/')
+        .expect("MOOSE_TEST_DATABASE_URL needs a database path");
+    (base.to_owned(), admin)
+}
+
+/// Its name says whose it is, so that whoever ran the process can drop it.
+async fn new_database(template: Option<&str>) -> String {
+    let (base, admin) = test_databases().await;
     let name = format!(
-        "moose_test_{:016x}",
+        "moose_test_{}_{:016x}",
+        std::process::id(),
         u64::from_le_bytes(moose_server::random_bytes())
     );
-    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
+    let from = template.map_or(String::new(), |t| format!(" TEMPLATE {t}"));
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}{from}")))
         .execute(&admin)
         .await
         .unwrap();
-    match admin_url.rsplit_once('/') {
-        Some((base, _)) => format!("{base}/{name}"),
-        None => panic!("MOOSE_TEST_DATABASE_URL needs a database path"),
+    admin.close().await;
+    format!("{base}/{name}")
+}
+
+/// The name of the migrated database the tests' own are copied from. It is
+/// named after the migrations, so a changed one makes another, and made under
+/// a lock and another name, so that nobody copies half of it.
+async fn migrated_template() -> String {
+    let mut all = Vec::new();
+    for migration in sqlx::migrate!("./migrations").iter() {
+        all.extend_from_slice(&migration.version.to_be_bytes());
+        all.extend_from_slice(&migration.checksum);
     }
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(&all);
+    let name = format!(
+        "moose_template_{:016x}",
+        u64::from_be_bytes(digest[..8].try_into().unwrap())
+    );
+    let (base, admin) = test_databases().await;
+    let made = "SELECT EXISTS (SELECT FROM pg_database WHERE datname = $1)";
+    let is_made = || sqlx::query_scalar::<_, bool>(made).bind(&name);
+    if !is_made().fetch_one(&admin).await.unwrap() {
+        let mut turn = admin.acquire().await.unwrap();
+        // The lock goes with this connection.
+        sqlx::query("SELECT pg_advisory_lock(7236014)")
+            .execute(&mut *turn)
+            .await
+            .unwrap();
+        if !is_made().fetch_one(&mut *turn).await.unwrap() {
+            for statement in [
+                format!("DROP DATABASE IF EXISTS {name}_new WITH (FORCE)"),
+                format!("CREATE DATABASE {name}_new"),
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(statement))
+                    .execute(&mut *turn)
+                    .await
+                    .unwrap();
+            }
+            moose_server::db::connect(&format!("{base}/{name}_new"))
+                .await
+                .unwrap()
+                .close()
+                .await;
+            let rename = format!("ALTER DATABASE {name}_new RENAME TO {name}");
+            sqlx::query(sqlx::AssertSqlSafe(rename))
+                .execute(&mut *turn)
+                .await
+                .unwrap();
+        }
+    }
+    admin.close().await;
+    name
 }
 
 impl TestServer {

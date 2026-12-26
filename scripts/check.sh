@@ -89,7 +89,7 @@ rust() {
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo clippy -p moose-wasm --target wasm32-unknown-unknown --locked -- -D warnings
-    cargo test --workspace --locked
+    node scripts/rust-tests.mjs
 }
 
 web() {

@@ -322,7 +322,7 @@ rustup target add wasm32-unknown-unknown
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p moose-wasm --target wasm32-unknown-unknown --locked -- -D warnings
-cargo test --workspace --locked
+node scripts/rust-tests.mjs    # or cargo test --workspace --locked, which takes far longer
 ```
 
 The server's tests need a PostgreSQL that may create databases, a Valkey,
@@ -338,7 +338,8 @@ image="livekit/livekit-server:$(sed -n 's|^ *image: livekit/livekit-server:||p' 
 docker pull -q "$image"
 id="$(docker create "$image")" && docker cp "$id:/livekit-server" /tmp/livekit-server && docker rm "$id"
 export MOOSE_TEST_LIVEKIT=/tmp/livekit-server
-cargo test --workspace --locked
+node scripts/rust-tests.mjs             # all of them, many at once
+node scripts/rust-tests.mjs gateway::   # those whose name holds this
 ```
 
 ### Web app
