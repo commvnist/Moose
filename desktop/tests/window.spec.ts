@@ -1,4 +1,4 @@
-// The app's window itself: where it opens, and what the person does and sees
+// The app's window itself: what the person does and sees
 // around the page.
 
 import { spawnSync } from "node:child_process";
@@ -35,20 +35,6 @@ async function launch(dir: string, args: string[] = []): Promise<{ app: Electron
 }
 
 const seen = (app: ElectronApplication) => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible());
-
-test("the window opens where it was, and as large", async () => {
-  const dir = home();
-  const first = await launch(dir);
-  await expect.poll(() => seen(first.app)).toBe(true);
-  const box = { x: 60, y: 40, width: 700, height: 600 };
-  await first.app.evaluate(({ BrowserWindow }, to) => BrowserWindow.getAllWindows()[0].setBounds(to), box);
-  await first.page.waitForTimeout(1000);
-  await first.app.close();
-
-  const again = await launch(dir);
-  expect(await again.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getBounds())).toEqual(box);
-  await again.app.close();
-});
 
 test("a page that asks for the front, as when a notification is clicked, comes back from the tray", async () => {
   const { app, page } = await launch(home({ closeToTray: true }));

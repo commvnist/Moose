@@ -38,7 +38,7 @@ import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf } from "./setup/routes.js";
 import { freeSpace } from "./space.js";
-import { boxFor, LEAST, readPlace } from "./place.js";
+import { LEAST, sizeOn } from "./size.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
 import { FILE_MS, Installs, ownFile, UPDATED_ARG } from "./install.js";
@@ -167,9 +167,6 @@ let closeToTray = process.platform === "win32";
 /// The newer version the person was last told of, so each is told once; the
 /// menus go on offering it.
 let toldVersion = "";
-/// Where the window is, or was when it was last open.
-/** @type {import("./place.js").Place | null} */
-let place = null;
 /// Light or dark, as chosen in Settings › Appearance of the page that was
 /// open last: the title bar, menus and the app's other windows go with it.
 /** @type {"system" | "light" | "dark"} */
@@ -188,7 +185,6 @@ async function loadState() {
   }
   if (typeof saved?.closeToTray === "boolean") closeToTray = saved.closeToTray && TRAY;
   if (typeof saved?.toldVersion === "string") toldVersion = saved.toldVersion;
-  place = readPlace(saved?.window);
   if (saved?.theme === "light" || saved?.theme === "dark") nativeTheme.themeSource = theme = saved.theme;
   const list = saved?.servers;
   servers = (Array.isArray(list) ? list : []).flatMap((origin) => {
@@ -207,7 +203,7 @@ async function loadState() {
 let saving = Promise.resolve();
 
 function saveState() {
-  const text = JSON.stringify({ servers, closeToTray, toldVersion, window: place, theme });
+  const text = JSON.stringify({ servers, closeToTray, toldVersion, theme });
   saving = saving
     .then(() => writeFile(`${statePath()}.tmp`, text))
     .then(() => rename(`${statePath()}.tmp`, statePath()))
@@ -932,23 +928,9 @@ if (!app.requestSingleInstanceLock()) {
   // Started at login: in the tray only, until the person opens it.
   let hidden = TRAY && process.argv.includes(LOGIN_ARG);
   let ready = false;
-  /// Kept a moment after the last change, so that it is on the disk however the app ends.
-  /** @type {NodeJS.Timeout | undefined} */
-  let placing;
-  const placed = () => {
-    clearTimeout(placing);
-    placing = setTimeout(() => {
-      if (!win?.isVisible() || win.isMinimized() || win.isFullScreen()) return;
-      place = { ...win.getNormalBounds(), maximized: win.isMaximized() };
-      saveState();
-    }, 300);
-  };
   const open = (/** @type {string} */ url) => {
-    const main = screen.getPrimaryDisplay();
-    const others = screen.getAllDisplays().filter(({ id }) => id !== main.id);
-    const maximized = place?.maximized === true;
     win = new BrowserWindow({
-      ...boxFor(place, [main, ...others].map(({ workArea }) => workArea)),
+      ...sizeOn(screen.getPrimaryDisplay().workAreaSize),
       ...LEAST,
       title: APP,
       backgroundColor: ground(),
@@ -964,12 +946,7 @@ if (!app.requestSingleInstanceLock()) {
     win.webContents.on("did-navigate", () => showUnread(0));
     const stayHidden = hidden;
     hidden = false;
-    if (maximized) win.once("show", () => win?.maximize());
     win.once("ready-to-show", () => stayHidden || win?.show());
-    win.on("resize", placed);
-    win.on("move", placed);
-    win.on("maximize", placed);
-    win.on("unmaximize", placed);
     // Closing hides the window into the tray, unless the app is quitting
     // or the person turned that off.
     win.on("close", (event) => {
