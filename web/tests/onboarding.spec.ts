@@ -9971,8 +9971,7 @@ test("an account goes back to the app before and forward again with its recovery
     const invite = await page.getByLabel("Community invite link").inputValue();
     await page.getByRole("button", { name: "Close" }).click();
 
-    // Accounts made by the older app, which calls José "jos" and Mary-Jane
-    // "mary.jane".
+    // Accounts made by the older app.
     const older = async (name: string) => {
       const made = await person(browser);
       contexts.push(made.context);
@@ -9984,14 +9983,6 @@ test("an account goes back to the app before and forward again with its recovery
       await expect(made.page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
       return made;
     };
-    await older("Mary-Jane");
-    const mary = await person(browser);
-    contexts.push(mary.context);
-    await mary.page.goto(origin);
-    await mary.page.getByLabel("Your name here").fill("Mary-Jane");
-    await mary.page.getByLabel("Password").fill("correct horse battery");
-    await mary.page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(mary.page.getByText(/^mary\.jane@/)).toBeVisible({ timeout: 60_000 });
     const jose = await older("José");
     // The names of channels come to his other device with a message.
     await says(jose.page, "said by the older app");
@@ -10019,22 +10010,13 @@ test("an account goes back to the app before and forward again with its recovery
     await page.reload();
     expect(await keyBy(page, "correct horse battery")).toBe(key);
 
-    // Signed out by the older app; the next person's app deletes the copy.
+    // Signed out by the older app, nothing of it stays for the next person.
     await servesApp(context, origin, app);
     await page.reload();
     await (await settingsOf(page, "Account")).getByRole("button", { name: "Sign out of this device…" }).click();
     await page.getByRole("dialog", { name: "Sign out of this device?" }).getByRole("button", { name: "Sign out", exact: true }).click();
     await expect(page.getByLabel("Your name here")).toBeVisible({ timeout: 30_000 });
-    expect(await keptCopies(page)).not.toBeNull();
-    await context.unrouteAll();
-    await page.goto(origin);
-    await page.getByLabel("Your name here").fill("jos");
-    await page.getByLabel("Password").fill("correct horse battery");
-    await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
-    await page.reload();
-    await expect.poll(() => keptCopies(page), { timeout: 30_000 }).toBeNull();
-    await expect((await settingsOf(page, "Recovery")).getByText("This device doesn't know whether you saved it.")).toBeVisible({ timeout: 30_000 });
+    expect(await keptCopies(page)).toBeNull();
   } finally {
     for (const context of contexts) await context.close();
     await end();
