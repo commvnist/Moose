@@ -532,6 +532,52 @@ async fn a_move_to_a_home_keeping_a_replica_lands_the_replica() {
     assert_eq!(stored(b, id).await, stored(a, chat.space).await);
 }
 
+/// A conversation that landed opens for writing though the database failed
+/// just after it had that stored: nothing else would tell the process.
+#[tokio::test]
+async fn a_landed_conversation_opens_though_the_database_failed_just_after() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Direct).await;
+    let mut bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut bob, A, chat.space, &chat.root).await;
+    let ready = until_ready_to_move(&mut bob, A, chat.space, &chat.root).await;
+    assert_eq!(ready, id);
+    for fails in [
+        "CREATE FUNCTION fail() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN ALTER TABLE governance_log RENAME TO away; RETURN NULL; END $$",
+        "CREATE CONSTRAINT TRIGGER fail AFTER UPDATE ON spaces DEFERRABLE INITIALLY DEFERRED
+         FOR EACH ROW WHEN (NEW.landed AND NOT OLD.landed) EXECUTE FUNCTION fail()",
+    ] {
+        sqlx::query(fails).execute(&b.pool).await.unwrap();
+    }
+    move_there(&mut chat.at_a_alice, &chat.alice, B, id).await;
+    until("the replica landing", || async {
+        sqlx::query_scalar("SELECT to_regclass('away') IS NOT NULL")
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    sqlx::query("ALTER TABLE away RENAME TO governance_log")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    bob.open_space(id).await.unwrap();
+    let started = Instant::now();
+    loop {
+        let entry = bob.entry(&chat.bob.identity, invite(b"at b")).await;
+        match bob.submit(entry).await {
+            Err(e) if started.elapsed() < Duration::from_secs(10) => {
+                assert_eq!(code(&e), ErrorCode::SpaceMoving, "{e:?}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            taken => break drop(taken.unwrap()),
+        }
+    }
+}
+
 /// A replica follows its conversation to its new hub also where the move
 /// was in the log its first copy took, or its process stopped after taking
 /// it: no later entry of the old hub's says so again.
