@@ -276,6 +276,7 @@ impl Engine {
     pub(crate) fn let_go(&mut self, slot: Id) -> Result<(), ClientError> {
         let s = self.slots.entry(slot).or_default();
         s.sent_commit = None;
+        s.out_at = s.group.as_ref().map(Group::epoch).or(s.out_at);
         let groups = [s.group.take(), s.previous.take()];
         for group in groups.into_iter().flatten() {
             Self::keep_keys(&mut self.channels, &group);

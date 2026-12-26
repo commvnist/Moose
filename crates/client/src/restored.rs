@@ -376,6 +376,8 @@ impl Engine {
         candidates: Vec<Candidate>,
     ) -> Result<(), ClientError> {
         self.let_go(slot)?;
+        // The server counts from an older step again.
+        self.slots.entry(slot).or_default().out_at = None;
         self.restoring.lost.insert(slot);
         self.tell_restored();
         self.try_welcomes(slot, candidates);

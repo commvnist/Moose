@@ -4933,6 +4933,27 @@ impl Meddler {
         let _ = self.raw.request(Request::ClaimCommit(claim)).await;
     }
 
+    /// Makes a change to the group that no device can read.
+    async fn spoil(&mut self, channel: u64) {
+        self.follow(channel).await;
+        let group = self.group.take().unwrap();
+        let mut commit = vec![0, 1, 0, 2, 16];
+        commit.extend(group.group_id());
+        commit.extend((group.epoch() - group.start()).to_be_bytes());
+        commit.extend([3, 0, 0, 0]);
+        let submit = pb::SubmitCommit {
+            channel,
+            epoch: group.epoch(),
+            commit,
+            head_sequence: self.raw.head().await.sequence,
+            ..Default::default()
+        };
+        self.raw
+            .request(Request::SubmitCommit(submit))
+            .await
+            .unwrap();
+    }
+
     /// Replaces the group by one that no device can join.
     async fn replace_by_nothing(&mut self, channel: u64) {
         let epoch = self.commits(channel, 0).await.epoch;
@@ -8556,6 +8577,104 @@ async fn a_reader_who_cannot_read_a_change_nor_make_one_is_added_anew() {
     assert_eq!(carol_peer.double.anew_asked, 2);
     owner_peer.send(general, "Carol is back").await;
     alongside(&mut owner_peer, carol_peer.text(general, "Carol is back")).await;
+}
+
+/// The server hands out only `device`'s last-resort package from now on.
+async fn only_the_last_resort(server: &TestServer, device: PublicKey) {
+    sqlx::query("DELETE FROM key_packages WHERE device_key = $1 AND NOT last_resort")
+        .bind(device.as_bytes().as_slice())
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}
+
+/// As [`with_a_reader`], without Dave, and Carol added anew by her
+/// last-resort package, which `Meddler` did, whose the package is.
+async fn with_a_reader_added_by_a_last_resort() -> (TestServer, Peer, Peer, Meddler, Vec<u8>, u64) {
+    let (server, _owner, mut owner_peer, mut carol_peer, _, general) = with_a_reader().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    let carol = carol_peer.engine.device_key();
+    alongside(&mut owner_peer, carol_peer.run_for(Duration::from_secs(1))).await;
+    only_the_last_resort(&server, carol).await;
+    let package = meddler.claim(carol).await;
+    assert_eq!(package, meddler.claim(carol).await);
+    meddler.renew(general, carol, &package, true).await;
+    owner_peer.run_for(Duration::from_secs(1)).await;
+    owner_peer.send(general, "added anew").await;
+    alongside(&mut owner_peer, carol_peer.text(general, "added anew")).await;
+    (server, owner_peer, carol_peer, meddler, package, general)
+}
+
+/// How often `peer` was told of a change it can't read.
+fn refusals(peer: &Peer) -> usize {
+    let refused =
+        |e: &&Event| matches!(e, Event::Failed { message, .. } if message.contains("was refused"));
+    peer.events.iter().filter(refused).count()
+}
+
+/// Lets the 3 to 10 s pass after which `peer` asks to be added anew.
+async fn until_she_asks(peer: &mut Peer) {
+    peer.run_for(Duration::from_secs(2)).await;
+    peer.clock_ahead_ms += 10_000;
+    peer.run_for(Duration::from_secs(2)).await;
+}
+
+/// Such a package opens the same welcome again and again, which leads only to
+/// the change she can't read.
+#[tokio::test]
+async fn a_reader_added_by_a_last_resort_package_asks_to_be_added_anew() {
+    let (server, mut owner_peer, mut carol_peer, mut meddler, _, general) =
+        with_a_reader_added_by_a_last_resort().await;
+    let carol = carol_peer.engine.device_key();
+    let head = owner_peer.engine.community().unwrap().head_sequence;
+
+    // The second time, she was already added anew by it.
+    for round in 1..=2 {
+        println!("round {round}");
+        owner_peer.engine.disconnected();
+        let owner_state = owner_peer.engine.snapshot();
+        drop(owner_peer);
+        carol_peer.events.clear();
+        carol_peer.double.anew_asked = 0;
+        meddler.spoil(general).await;
+        until_she_asks(&mut carol_peer).await;
+        assert_eq!(
+            (refusals(&carol_peer), carol_peer.double.anew_asked),
+            (1, 1)
+        );
+
+        // Nor does an app opened anew look at it again.
+        let engine = Engine::restore(&carol_peer.engine.snapshot(), DOMAIN).unwrap();
+        carol_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+        until_she_asks(&mut carol_peer).await;
+        assert_eq!(
+            (refusals(&carol_peer), carol_peer.double.anew_asked),
+            (0, 1)
+        );
+
+        only_the_last_resort(&server, carol).await;
+        let engine = Engine::restore(&owner_state, DOMAIN).unwrap();
+        owner_peer = Peer::connect_engine(&server, engine, Double::default()).await;
+        owner_peer.at_head(head).await;
+        alongside(&mut owner_peer, carol_peer.run_for(Duration::from_secs(3))).await;
+        let text = format!("back {round}");
+        owner_peer.send(general, &text).await;
+        alongside(&mut owner_peer, carol_peer.text(general, &text)).await;
+    }
+}
+
+/// As above, where a change took her out.
+#[tokio::test]
+async fn a_reader_added_by_a_last_resort_package_and_taken_out_is_out_once() {
+    let (_server, owner_peer, mut carol_peer, mut meddler, package, general) =
+        with_a_reader_added_by_a_last_resort().await;
+    let carol = carol_peer.engine.device_key();
+    drop(owner_peer);
+    carol_peer.events.clear();
+    meddler.renew(general, carol, &package, false).await;
+    until_she_asks(&mut carol_peer).await;
+    assert_eq!(told_of_place(&carol_peer, general).1, vec![]);
+    assert_eq!(carol_peer.double.anew_asked, 1);
 }
 
 #[tokio::test]

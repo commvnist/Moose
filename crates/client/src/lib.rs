@@ -62,7 +62,7 @@ use moose_core::deletion::{self, MAX_DELETIONS};
 use moose_core::encryption::{
     Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
     KeyringSecret, LeavingChannel, Opened, ReaderTracker, Readers, WelcomedNamesKeys, commit_frame,
-    group_id, parse_group_id,
+    group_id, parse_call_group_id, parse_group_id,
 };
 use moose_core::identity::Document;
 use moose_core::keys::{PublicKey, Purpose, SigningKey};
@@ -1544,6 +1544,10 @@ struct Slot {
     turn_at: Option<u64>,
     /// How long no group has held this device, and what comes of that.
     outside: Outside,
+    /// The epoch at which this device last came to be in no group here: a
+    /// welcome from before leads only there again. A last-resort package
+    /// opens such a one however often.
+    out_at: Option<u64>,
     /// How often this device started the group again lately.
     restarts: Restarts,
     /// How often the group was replaced lately, by whomever.
@@ -2851,6 +2855,12 @@ impl Engine {
                 .map_or(self.space, |(_, space)| *space),
             replay_from,
             saved_groups,
+            groups_left: (self.slots.iter())
+                .filter_map(|(&group, s)| {
+                    let epoch = s.out_at?;
+                    Some(pb::GroupLeft { group, epoch })
+                })
+                .collect(),
             shared_groups: self.shared(),
             names_at: if names.is_empty() { 0 } else { names_at },
             names,
@@ -3131,6 +3141,9 @@ impl Engine {
                     ..Slot::default()
                 },
             );
+        }
+        for left in state.groups_left {
+            engine.slots.entry(left.group).or_default().out_at = Some(left.epoch);
         }
         for g in state.groups {
             let keys = held_keys(g.epoch_keys, g.more_keys, g.keys_checked)?;
@@ -8086,8 +8099,11 @@ impl Engine {
             if page.epoch == 0 {
                 return self.start_group(slot);
             }
-            let out = &mut self.slots.entry(slot).or_default().outside;
-            out.group_head = Some(page.head_sequence);
+            let reading = self.is_reading();
+            let s = self.slots.entry(slot).or_default();
+            s.outside.group_head = Some(page.head_sequence);
+            // A server put back to an older backup counts from there again.
+            s.out_at = s.out_at.filter(|&at| reading || at <= page.epoch);
             if std::mem::take(&mut self.slots.entry(slot).or_default().orphan) {
                 match self.claim_restart(slot, page.epoch) {
                     Turn::Now => return self.restart_group(slot, page.epoch),
@@ -8242,6 +8258,7 @@ impl Engine {
             s.beyond = None;
             s.refusals = 0;
             if let Some(group) = s.group.take_if(|g| !g.is_active()) {
+                s.out_at = Some(commit.epoch);
                 // Removed from the group: it can't be read until re-added,
                 // and a welcome back to the same group id needs the old
                 // one gone from the store.
@@ -8508,6 +8525,7 @@ impl Engine {
         let now = self.now_ms;
         let s = self.slots.get_mut(&slot).expect("synced slot");
         s.rounds.over(now);
+        s.out_at = Some(commit.epoch);
         if let Some(group) = s.group.take() {
             Self::keep_keys(&mut self.channels, &group);
             group.delete(&self.device)?;
@@ -8550,6 +8568,8 @@ impl Engine {
     }
 
     fn try_welcomes(&mut self, slot: Id, mut candidates: Vec<Candidate>) {
+        let out_at = self.slots.get(&slot).and_then(|s| s.out_at);
+        candidates.retain(|c| out_at.is_none_or(|at| c.epoch >= at));
         let Some(candidate) = candidates.pop() else {
             return self.outside(slot);
         };
