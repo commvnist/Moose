@@ -13,6 +13,9 @@ import type { History, KeptMessage } from "../../src/store";
 
 const asked = new URLSearchParams(location.search);
 const LENGTH = Number(asked.get("n") ?? 300);
+/// How many members and channels, for a large community.
+const MEMBERS = Number(asked.get("members") ?? 6);
+const CHANNELS = Number(asked.get("channels") ?? 2);
 /// "plain" for text alone, "every" for messages of every kind.
 const KIND = asked.get("kind") ?? "every";
 const UNREAD = Number(asked.get("unread") ?? 0);
@@ -21,7 +24,7 @@ const START = Math.floor(Date.now() / 1000) - (LENGTH + 5) * 60;
 const who = (n: number) => n.toString(16).padStart(64, "0");
 const ME = who(1);
 const NAMES = ["Alex Reyes", "Maren Holt", "Jun", "Priya Raman", "Bartholomew Featherstonehaugh-Cholmondeley", "أميرة حداد"];
-const members: Member[] = NAMES.map((name, i) => ({
+const members: Member[] = Array.from({ length: MEMBERS }, (_, i) => NAMES[i] ?? `Member ${i + 1}`).map((name, i) => ({
   id: who(i + 1),
   identity: who(i + 1),
   memberKey: false,
@@ -31,7 +34,7 @@ const members: Member[] = NAMES.map((name, i) => ({
   owner: i === 0,
   roles: [],
   timeoutUntil: 0,
-  online: true,
+  online: i < NAMES.length || i % 3 === 0,
   joinedAt: 1,
   unverified: false,
   bot: null,
@@ -178,7 +181,7 @@ const screen: Screen = {
       name: "Perf",
       root: "root",
       namesKey: null,
-      channels: [channel(1, "general"), channel(2, "design")],
+      channels: [channel(1, "general"), channel(2, "design"), ...Array.from({ length: CHANNELS - 2 }, (_, i) => channel(i + 3, `room-${i + 3}`))],
       categories: [],
       members,
       roles: [{ id: 1, name: "everyone", color: 0, permissions: 0x70060, everyone: true, hoist: false, mentionable: true }],

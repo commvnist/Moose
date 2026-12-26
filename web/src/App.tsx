@@ -1,10 +1,12 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
 } from "react";
 import { flushSync } from "react-dom";
@@ -2770,6 +2772,65 @@ function sortedChannels(
   return groups;
 }
 
+/// A text channel's row. It is given what it shows as plain values, so that a
+/// message somewhere draws none of a large community's other rows again.
+const TextChannel = memo(function TextChannel({
+  id,
+  name,
+  forum,
+  host,
+  community,
+  active,
+  unread,
+  says,
+  mentions,
+  muted,
+  onShow,
+}: {
+  id: number;
+  name: string;
+  forum: boolean;
+  host: string;
+  /// The community's name.
+  community: string;
+  active: boolean;
+  unread: boolean;
+  /// What is unread in it, in words; "" for nothing.
+  says: string;
+  mentions: number;
+  muted: boolean;
+  onShow: (id: number) => void;
+}) {
+  return (
+    <button
+      className={`channel${active ? " active" : ""}${unread ? " unread" : ""}${muted ? " quiet" : ""}`}
+      onClick={() => onShow(id)}
+      {...placeRow({ kind: "channel", where: host, channel: id, name, community })}
+      aria-current={active ? "page" : undefined}
+    >
+      <span className="sigil" aria-hidden="true">
+        {forum ? <ForumIcon size={16} /> : <HashIcon size={16} />}
+      </span>
+      <span className="channel-name">
+        <NameHere name={name} />
+      </span>
+      {forum && <span className="visually-hidden"> (forum)</span>}
+      {says && (
+        <>
+          <span className="visually-hidden">{says}</span>
+          <Count n={mentions} />
+        </>
+      )}
+      {muted && (
+        <>
+          <span className="visually-hidden">, muted</span>
+          <MutedMark />
+        </>
+      )}
+    </button>
+  );
+});
+
 type Open =
   | { dialog: "settings" }
   | { dialog: "invite" }
@@ -2876,19 +2937,21 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const editChannels = community ? manageChannels || can(community.permissions, P.manageRoles) : false;
   const groups = useMemo(
     () => (community ? sortedChannels(community.channels, community.categories, manageChannels) : []),
-    [community, manageChannels],
+    [community?.channels, community?.categories, manageChannels],
   );
   const firstText = groups.flatMap((g) => g.channels).find((c) => c.kind === "text");
   const [selected, setSelected] = useState<number | null>(() => lastChannel.get(screen.host) ?? null);
   // On a screen with room for one pane, which one shows (see `.app[data-pane]`).
   const [pane, setPane] = useState<Pane>("main");
   const paneApp = usePaneFocus(pane);
+  const beside = useMembersBeside();
   const [focus, setFocus] = useState<Focus | null>(null);
   /// The thread open in place of its channel, by its root's id.
   const [thread, setThread] = useState<{ channel: number; root: number } | null>(null);
   const channel =
     community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
-  const members = useMemo(() => new Map((community?.members ?? []).map((m) => [m.id, m])), [community]);
+  const people = community?.members;
+  const members = useMemo(() => new Map((people ?? []).map((m) => [m.id, m])), [people]);
   // With those no longer here, whose messages keep their names.
   const left = JSON.stringify(screen.former);
   const everyone = useMemo(() => {
@@ -2903,6 +2966,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     setFocus(null);
     setThread(null);
   };
+  const onChannel = useCallback(showChannel, []);
   const onSearch = useCallback(() => setOpen({ dialog: "search" }), []);
   const onPerson = useCallback((id: string) => setOpen({ dialog: "member", id }), []);
   useWantedChannel(screen.host, (id, message) => {
@@ -3109,32 +3173,19 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
                 {g.channels.map((c) => (
                   <li key={c.id} className="channel-row">
                     {c.kind === "text" ? (
-                      <button
-                        className={`channel${c.id === channel?.id ? " active" : ""}${screen.badges[c.id] && !screen.badges[c.id].muted && c.id !== channel?.id ? " unread" : ""}${mutedChannel(c.id) ? " quiet" : ""}`}
-                        onClick={() => showChannel(c.id)}
-                        {...placeRow({ kind: "channel", where: screen.host, channel: c.id, name: c.name, community: community.name })}
-                        aria-current={c.id === channel?.id ? "page" : undefined}
-                      >
-                        <span className="sigil" aria-hidden="true">
-                          {c.forum ? <ForumIcon size={16} /> : <HashIcon size={16} />}
-                        </span>
-                        <span className="channel-name">
-                          <NameHere name={c.name} />
-                        </span>
-                        {c.forum && <span className="visually-hidden"> (forum)</span>}
-                        {c.id !== channel?.id && screen.badges[c.id] && (
-                          <>
-                            <span className="visually-hidden">{unreadWords(screen.badges[c.id])}</span>
-                            <Count n={screen.badges[c.id].mentions} />
-                          </>
-                        )}
-                        {mutedChannel(c.id) && (
-                          <>
-                            <span className="visually-hidden">, muted</span>
-                            <MutedMark />
-                          </>
-                        )}
-                      </button>
+                      <TextChannel
+                        id={c.id}
+                        name={c.name}
+                        forum={c.forum}
+                        host={screen.host}
+                        community={community.name}
+                        active={c.id === channel?.id}
+                        unread={c.id !== channel?.id && !!screen.badges[c.id] && !screen.badges[c.id].muted}
+                        says={c.id !== channel?.id && screen.badges[c.id] ? unreadWords(screen.badges[c.id]) : ""}
+                        mentions={c.id !== channel?.id ? (screen.badges[c.id]?.mentions ?? 0) : 0}
+                        muted={mutedChannel(c.id)}
+                        onShow={onChannel}
+                      />
                     ) : (
                       <VoiceChannel channel={c} host={screen.host} members={members} />
                     )}
@@ -3191,7 +3242,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             unread={thread?.channel === channel.id ? 0 : (screen.badges[channel.id]?.count ?? 0)}
             community={{
               pins: screen.pins[channel.id] ?? null,
-              loaded: screen.loaded[channel.id] ?? [],
+              loaded: screen.loaded[channel.id] ?? NO_MESSAGES,
               root: thread?.channel === channel.id ? thread.root : null,
               onThread: (root) => {
                 setThread(root === null ? null : { channel: channel.id, root });
@@ -3209,13 +3260,15 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
         )}
       </main>
       <aside className="members" aria-label="Members">
-        <MemberList
-          community={community}
-          channel={channel}
-          contacts={screen.contacts}
-          me={screen.view?.me}
-          onPick={(id) => setOpen({ dialog: "member", id })}
-        />
+        {beside && (
+          <MemberList
+            community={community}
+            channel={channel}
+            contacts={screen.contacts}
+            me={screen.view?.me}
+            onPick={onPerson}
+          />
+        )}
       </aside>
       {open?.dialog === "members" && (
         <Dialog title="Members" onClose={close}>
@@ -3225,7 +3278,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               channel={channel}
               contacts={screen.contacts}
               me={screen.view?.me}
-              onPick={(id) => setOpen({ dialog: "member", id })}
+              onPick={onPerson}
             />
           </div>
         </Dialog>
@@ -3316,9 +3369,10 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
 /// Who can see `channel`, as the member list shows them: online members
 /// under their highest hoisted role, then the other online members, then
 /// those offline.
-function memberGroups(community: Community, channel: Channel | null, here: (m: Member) => boolean) {
-  const listed = community.members.filter((m) => !channel?.viewers || channel.viewers.includes(m.id));
-  const hoisted = community.roles.filter((r) => r.hoist && !r.everyone);
+function memberGroups(members: Member[], roles: Role[], viewers: Channel["viewers"] | undefined, here: (m: Member) => boolean) {
+  const seeing = viewers && new Set(viewers);
+  const listed = members.filter((m) => !seeing || seeing.has(m.id));
+  const hoisted = roles.filter((r) => r.hoist && !r.everyone);
   const groups: { key: string; title: string; role?: Role; members: Member[] }[] = hoisted.map((r) => ({
     key: `r${r.id}`,
     title: r.name,
@@ -3337,10 +3391,26 @@ function memberGroups(community: Community, channel: Channel | null, here: (m: M
   }
   groups.push({ key: "online", title: "Online", members: online }, { key: "offline", title: "Offline", members: offline });
   const byName = (a: Member, b: Member) => Number(b.owner) - Number(a.owner) || label(a).localeCompare(label(b));
-  return groups.filter((g) => g.members.length).map((g) => ({ ...g, members: g.members.sort(byName) }));
+  let first = 0;
+  return groups
+    .filter((g) => g.members.length)
+    .map((g) => ({ ...g, members: g.members.sort(byName), first: (first += g.members.length) - g.members.length }));
 }
 
-function MemberList({
+/// Whether the window has room for the members beside the conversation, as
+/// styles.css has it. Without, their list isn't made: they may be thousands.
+const roomForMembers = matchMedia("not all and (max-width: 56.25em)");
+const useMembersBeside = () =>
+  useSyncExternalStore(
+    (changed) => {
+      roomForMembers.addEventListener("change", changed);
+      return () => roomForMembers.removeEventListener("change", changed);
+    },
+    () => roomForMembers.matches,
+  );
+
+/// Drawn again only when who is listed, or what is said of them, changed.
+const MemberList = memo(function MemberList({
   community,
   channel,
   contacts,
@@ -3357,8 +3427,13 @@ function MemberList({
   // This account's own as it chose it, like its mark: the server says who is
   // online only a while after a start.
   const here = (m: Member) => (m.id === me ? own !== "offline" : m.online);
-  const groups = memberGroups(community, channel, here);
+  const { members, roles } = community;
+  const viewers = channel?.viewers;
+  const groups = useMemo(() => memberGroups(members, roles, viewers, here), [members, roles, viewers, me, own]);
   const blocked = useBlocked();
+  const row = (m: Member) => (
+    <MemberRow key={m.id} member={m} here={here(m)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
+  );
   return (
     <>
       {groups.map((g) => (
@@ -3367,32 +3442,92 @@ function MemberList({
             {g.role ? <RoleTag role={g.role} /> : g.title} — {g.members.length}
           </h2>
           <ul>
-            {g.members.map((m) => {
-              return (
-                <li key={m.id}>
-                  <button
-                    className={here(m) ? "member" : "member offline"}
-                    title={m.address}
-                    onClick={() => onPick(m.id)}
-                  >
-                    <MemberName member={m} me={me} />
-                    <VerifiedBadge identity={m.identity} contacts={contacts} />
-                    {blocked.has(m.id) && <span className="badge">blocked</span>}
-                    {m.owner && (
-                      <span className="badge" title="Owner">
-                        owner
-                      </span>
-                    )}
-                  </button>
-                </li>
-              );
-            })}
+            {members.length <= WHOLE
+              ? g.members.map(row)
+              : Array.from({ length: Math.ceil(g.members.length / PART) }, (_, i) => (
+                  <Part key={i} rows={Math.min(PART, g.members.length - i * PART)} first={g.first + i * PART < WHOLE}>
+                    {() => g.members.slice(i * PART, (i + 1) * PART).map(row)}
+                  </Part>
+                ))}
           </ul>
         </section>
       ))}
     </>
   );
+});
+
+/// The most members listed whole. More are made in parts of so many, only
+/// those near what the list is scrolled to: with a thousand rows on the page,
+/// every key typed beside them waits for the browser to go through them.
+const WHOLE = 80;
+const PART = 40;
+/// A row's height as styles.css has it, until a part was seen.
+const MEMBER_REM = 2.5;
+
+/// `rows` rows of a list, or the room for them. `first`: made at once.
+function Part({ rows, first, children }: { rows: number; first: boolean; children: () => React.ReactNode }) {
+  const [near, setNear] = useState(first);
+  const part = useRef<HTMLLIElement>(null);
+  /// What a row took when these were last here, in pixels.
+  const each = useRef<number | null>(null);
+  const count = useRef(rows);
+  count.current = rows;
+  useEffect(() => {
+    const el = part.current!;
+    const seen = new IntersectionObserver(
+      ([entry]) => {
+        // One with the keyboard in it stays.
+        if (!entry.isIntersecting && el.contains(document.activeElement)) return;
+        if (!entry.isIntersecting && el.querySelector("li")) each.current = el.offsetHeight / count.current;
+        setNear(entry.isIntersecting);
+      },
+      { root: el.closest(".members, .dialog-body"), rootMargin: "100% 0px" },
+    );
+    seen.observe(el);
+    return () => seen.disconnect();
+  }, []);
+  // For who hears the page, the rows are the outer list's own.
+  return (
+    <li ref={part} role="none" style={near ? undefined : { height: each.current ? each.current * rows : `${rows * MEMBER_REM}rem` }}>
+      {near && (
+        <ul role="none" style={{ margin: 0 }}>
+          {children()}
+        </ul>
+      )}
+    </li>
+  );
 }
+
+const MemberRow = memo(function MemberRow({
+  member: m,
+  here,
+  me,
+  contacts,
+  blocked,
+  onPick,
+}: {
+  member: Member;
+  here: boolean;
+  me: string | undefined;
+  contacts: Contacts;
+  blocked: boolean;
+  onPick: (id: string) => void;
+}) {
+  return (
+    <li role="listitem">
+      <button className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
+        <MemberName member={m} me={me} />
+        <VerifiedBadge identity={m.identity} contacts={contacts} />
+        {blocked && <span className="badge">blocked</span>}
+        {m.owner && (
+          <span className="badge" title="Owner">
+            owner
+          </span>
+        )}
+      </button>
+    </li>
+  );
+});
 
 /// A member's picture with their state, and their name, with their status
 /// line beneath it where they have one.

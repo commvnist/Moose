@@ -78,6 +78,32 @@ test("nothing changed sends nothing", () => {
   expect(send(now).bytes).toBe(0);
 });
 
+test("someone coming online costs the page that member, and leaves the others the same objects", () => {
+  const send = pair();
+  const now = screen();
+  send(now);
+  const members = () => now.view!.community!.members;
+  const change = (to: (list: Member[]) => Member[]) => {
+    const { community } = now.view!;
+    now.view = { ...now.view!, community: { ...community!, members: to(structuredClone(community!.members)) } };
+    return send(now);
+  };
+  const online = change((list) => list.map((m, i) => (i === 7 ? { ...m, online: false } : m)));
+  expect(online.bytes).toBeLessThan(500);
+  const [was, is] = [online.before, online.page].map((s) => s!.view!.community!.members);
+  expect(is.filter((m, i) => m !== was[i]).map((m) => m.id)).toEqual(["7"]);
+  // One comes, one goes, and two change places.
+  change((list) => [...list, { ...list[0], id: "new" }]);
+  change((list) => list.filter((m) => m.id !== "3"));
+  change(([a, b, ...rest]) => [b, a, ...rest]);
+  change(() => []);
+  change(() => [{ id: "1", name: "Back" } as Member]);
+  expect(members()).toHaveLength(1);
+  // Two under one id are sent as they are.
+  change((list) => [...list, ...list]);
+  change((list) => list.slice(1));
+});
+
 test("messages added above, changed, deleted, and a channel gone all reach the page", () => {
   const send = pair();
   const now = screen();

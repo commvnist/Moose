@@ -16,8 +16,13 @@ const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 let server: ViteDevServer;
 let origin: string;
 
-/// Counts each time a row is made, under its message's id.
-const COUNTED = "export const MessageRow = memo(function MessageRow(props: RowProps) {";
+/// Counts each time a row is made, under its message's id; a member's or a
+/// channel's, under theirs.
+const COUNTED: [file: string, row: string, key: string][] = [
+  ["/log/MessageRow.tsx", "export const MessageRow = memo(function MessageRow(props: RowProps) {", "props.k"],
+  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <li", "m.name"],
+  ["/src/App.tsx", "  onShow: (id: number) => void;\n}) {", "name"],
+];
 
 test.beforeAll(async () => {
   server = await createServer({
@@ -32,9 +37,14 @@ test.beforeAll(async () => {
         enforce: "pre",
         resolveId: (id) => (/^\.\.?\/client$/.test(id) ? path("./fake/client.ts") : undefined),
         transform(code, id) {
-          if (!id.endsWith("/log/MessageRow.tsx")) return;
-          if (!code.includes(COUNTED)) throw new Error("the row to count isn't where the test looks for it");
-          return code.replace(COUNTED, `${COUNTED}\n  ((globalThis as any).drawn ??= []).push(props.k);`);
+          const here = COUNTED.filter(([file]) => id.endsWith(file));
+          if (here.length === 0) return;
+          let out = code.replaceAll("\r\n", "\n");
+          for (const [, row, key] of here) {
+            if (out.split(row).length !== 2) throw new Error(`the row to count isn't where the test looks for it: ${row}`);
+            out = out.replace(row, row.replace(/\{(?=\n  return|$)/, `{\n  ((globalThis as any).drawn ??= []).push(${key});`));
+          }
+          return out;
         },
       },
       react(),
@@ -100,6 +110,59 @@ test("a message that arrives, or a reaction to one, draws no other message again
   expect(arrived.rows.sort()).toEqual(["100000", arrived.id].sort());
   const reacted = await drawn((fake) => (fake.arrive({ reaction: { target: 99998, emoji: "🎉", remove: false }, targetRef: "ref99998" }), 99998));
   expect(reacted.rows).toEqual(["99998"]);
+});
+
+test("in a large community only what changed is drawn again, and only the members in reach are on the page", async ({ page }) => {
+  await open(page, "n=300&members=1000&channels=60");
+  const drawn = async (act: (fake: Fake) => unknown) => {
+    await page.evaluate(() => ((globalThis as unknown as { drawn: string[] }).drawn = []));
+    await tell(page, act);
+    await settled(page);
+    return page.evaluate(() => [...new Set((globalThis as unknown as { drawn: string[] }).drawn)]);
+  };
+  expect(await drawn((fake) => fake.arrive({ channel: 2, text: "hello" }))).toEqual([]);
+  expect(await drawn((fake) => fake.set({ badges: { 2: { count: 1, mentions: 0 } } }))).toEqual(["design"]);
+  const renamed = await drawn((fake) => {
+    const { view } = fake.screen;
+    const { community } = view!;
+    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m, i) => (i === 0 ? { ...m, nickname: "Al" } : m)) } } });
+  });
+  // Their messages show the new name too.
+  expect(renamed.filter((k) => !/^\d+$/.test(k))).toEqual(["Alex Reyes"]);
+
+  const list = page.getByRole("complementary", { name: "Members" });
+  const rows = list.getByRole("listitem");
+  expect(await rows.count()).toBeLessThan(200);
+  // All of them are there for who scrolls, each once, and none jumps.
+  await expect(list.getByRole("heading").last()).toHaveText(/Offline — 6\d\d/i);
+  const seen = await list.evaluate(async (el) => {
+    const names = new Set<string>();
+    const height = el.scrollHeight;
+    let bare = 0;
+    for (let at = 0; at <= el.scrollHeight; at += el.clientHeight / 2) {
+      el.scrollTop = at;
+      for (let i = 0; i < 4; i++) await new Promise((done) => requestAnimationFrame(done));
+      const box = el.getBoundingClientRect();
+      if (!document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest("section")) bare++;
+      if (!document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest(".member, h2")) bare++;
+      for (const m of el.querySelectorAll(".member-name")) names.add(m.textContent!);
+    }
+    return { names: names.size, moved: Math.abs(el.scrollHeight - height), bare, rows: el.querySelectorAll(".member").length };
+  });
+  expect(seen).toMatchObject({ names: 1000, bare: 0 });
+  expect(seen.moved).toBeLessThan(40);
+  expect(seen.rows).toBeLessThan(200);
+});
+
+test("without room for them beside a conversation, the members are made only when asked for", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 700 });
+  await open(page, "n=300&members=200");
+  await expect(page.locator(".member")).toHaveCount(0);
+  await page.getByRole("button", { name: "Members" }).click();
+  await expect(page.getByRole("dialog", { name: "Members" }).getByRole("button", { name: "Alex Reyes" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 1200, height: 700 });
+  await expect(page.locator("aside.members .member").first()).toBeVisible();
 });
 
 test("what is being read stays where it is", async ({ page }) => {

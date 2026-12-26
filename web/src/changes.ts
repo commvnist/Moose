@@ -18,21 +18,35 @@ export interface ListChange {
 
 type Lists = Record<number, ChatMessage[]>;
 
+/// A list of things with an id of their own, as it changed: `items` new or
+/// changed, and where any came, went or moved, the ids of all in order.
+export interface RowsChange {
+  ids?: Id[];
+  items: Row[];
+}
+type Id = string | number;
+type Row = { id: Id };
+
 /// What changed of an object: fields set anew, fields that are lists of
-/// messages by channel (null: gone), and fields that are objects with
-/// changes of their own.
+/// messages by channel (null: gone), lists of things with ids, and fields
+/// that are objects with changes of their own.
 export interface Change {
   set?: Record<string, unknown>;
   drop?: string[];
   lists?: Record<string, Record<number, ListChange | null>>;
+  rows?: Record<string, RowsChange>;
   within?: Record<string, Change>;
 }
 
-/// Fields holding messages by channel, and those sent in parts.
+/// Fields holding messages by channel, those holding things with ids, of
+/// which a large community has many, and those sent in parts.
 const LISTS = new Set(["messages", "loaded"]);
+const ROWS = new Set(["members", "channels"]);
 const PARTS = new Set(["view", "community", "home", "conversation"]);
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+const isRows = (v: unknown): v is Row[] => Array.isArray(v) && new Set(v.map((row: Row) => row.id)).size === v.length;
 
 /// What a reader of an object was sent of it.
 class Memory {
@@ -40,6 +54,7 @@ class Memory {
   private whole: object | null = null;
   private said = new Map<string, string | undefined>();
   private lists = new Map<string, Map<number, ChatMessage[]>>();
+  private rows = new Map<string, Map<Id, string>>();
   private within = new Map<string, Memory>();
   /// Says whose parts these are: another conversation's share nothing.
   key: unknown;
@@ -68,7 +83,15 @@ class Memory {
         if (fresh) (out.set ??= {})[field] = null;
         if (change || fresh) (out.within ??= {})[field] = change ?? {};
         this.said.delete(field);
+      } else if (ROWS.has(field) && this.rows.has(field) && isRows(value)) {
+        const rows = this.rowsChange(field, value);
+        if (rows) (out.rows ??= {})[field] = rows;
+      } else if (ROWS.has(field) && isRows(value)) {
+        this.rows.set(field, new Map(value.map((row) => [row.id, JSON.stringify(row)])));
+        this.said.delete(field);
+        (out.set ??= {})[field] = value;
       } else {
+        this.rows.delete(field);
         const says = JSON.stringify(value);
         if (this.said.has(field) && this.said.get(field) === says) continue;
         this.said.set(field, says);
@@ -81,7 +104,27 @@ class Memory {
       this.said.delete(field);
       (out.drop ??= []).push(field);
     }
-    return out.set || out.lists || out.within || out.drop ? out : null;
+    for (const field of [...this.rows.keys()]) {
+      if (field in now) continue;
+      this.rows.delete(field);
+      (out.drop ??= []).push(field);
+    }
+    return out.set || out.lists || out.rows || out.within || out.drop ? out : null;
+  }
+
+  private rowsChange(field: string, now: Row[]): RowsChange | null {
+    const was = this.rows.get(field)!;
+    const next = new Map<Id, string>();
+    const items: Row[] = [];
+    for (const row of now) {
+      const says = JSON.stringify(row);
+      if (was.get(row.id) !== says) items.push(row);
+      next.set(row.id, says);
+    }
+    this.rows.set(field, next);
+    const before = was.keys();
+    const moved = was.size !== next.size || now.some((row) => before.next().value !== row.id);
+    return items.length > 0 || moved ? { items, ...(moved ? { ids: now.map((row) => row.id) } : {}) } : null;
   }
 
   private listChanges(field: string, now: Lists): Record<number, ListChange | null> | null {
@@ -150,6 +193,11 @@ function applyTo(was: Record<string, unknown>, change: Change): Record<string, u
       all[channel] = [...had.slice(0, list.keep), ...list.items, ...had.slice(had.length - list.tail)];
     }
     next[field] = all;
+  }
+  for (const [field, rows] of Object.entries(change.rows ?? {})) {
+    const had = (was[field] ?? []) as Row[];
+    const all = new Map([...had, ...rows.items].map((row) => [row.id, row]));
+    next[field] = (rows.ids ?? had.map((row) => row.id)).map((id) => all.get(id));
   }
   for (const [field, inner] of Object.entries(change.within ?? {})) {
     next[field] = applyTo((next[field] as Record<string, unknown> | null) ?? {}, inner);
