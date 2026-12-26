@@ -421,7 +421,8 @@
     bottom: 0;
     flex: 0 0 100%;
     flex-wrap: wrap;
-    padding-inline-start: calc(var(--space-32) + var(--space-12) - var(--in));
+    /* All seven in one line on a phone of 360. */
+    padding-inline-start: max(0px, min(100% - 7 * var(--height-44), var(--space-32) + var(--space-12) - var(--in)));
     border: 0;
     border-radius: 0;
     background: inherit;
@@ -974,6 +975,12 @@ div.replied {
 /* A long name in the hint is cut short, not a second line. */
 .composer textarea:placeholder-shown {
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The hint is a box of its own, and takes neither from the field. */
+.composer textarea::placeholder {
   overflow: hidden;
   text-overflow: ellipsis;
 }

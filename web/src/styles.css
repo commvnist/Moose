@@ -27,6 +27,11 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   line-height: var(--line-xs);
 }
 
+:where(small) {
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
 /* Read by screen readers, not shown. */
 .visually-hidden {
   position: absolute;
@@ -179,8 +184,8 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 
 .server .dot {
   position: absolute;
-  right: -2px;
-  top: -2px;
+  right: 0;
+  top: 0;
   width: 0.75rem;
   height: 0.75rem;
   border-radius: 50%;
@@ -1344,6 +1349,11 @@ button.primary.danger {
   gap: var(--space-4);
 }
 
+/* Rows with buttons that may stand under the words: a row's own are nearer. */
+.plain:has(> .spread) {
+  gap: var(--space-16);
+}
+
 fieldset {
   min-width: 0;
   border: none;
@@ -2026,6 +2036,7 @@ blockquote.reported button.link {
   padding: 0;
   min-height: 0;
   color: inherit;
+  text-align: start;
 }
 
 /* One line each: who, and what it said. */
@@ -2117,6 +2128,17 @@ button.link.start {
     display: inline-flex;
     align-self: center;
   }
+
+  /* The header's icons go without their words, so its buttons fit beside
+     the name; screen readers still read the words. */
+  .channel-header .header-word {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
 }
 
 /* -- Home: friends and conversations ---------------------------------------- */
@@ -2175,12 +2197,13 @@ button.link.start {
 
 .add-friend {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-8);
   align-items: flex-end;
 }
 
 .add-friend label {
-  flex: 1;
+  flex: 1 1 10rem;
   min-width: 0;
 }
 
@@ -2216,6 +2239,20 @@ button.link.start {
   min-width: 6rem;
 }
 
+/* A friend's buttons go under the name together where the row is narrower
+   than 32rem: the name then asks for more than the row has, up to its line. */
+.people li:has(> .icon-button) {
+  flex-wrap: wrap;
+}
+
+.people li:has(> .icon-button) > .who {
+  flex-basis: clamp(0px, (32rem - 100%) * 999, 100% - var(--space-32) - var(--space-8));
+}
+
+.people li:has(> .icon-button) > .who + button {
+  margin-left: auto;
+}
+
 /* A request's answers go under it where they would cut its address short. */
 .people .asks {
   flex-wrap: wrap;
@@ -2226,6 +2263,7 @@ button.link.start {
 }
 
 .people .asks .row {
+  justify-content: flex-end;
   margin-left: auto;
 }
 
@@ -2421,6 +2459,11 @@ button.link.start {
   overflow-wrap: anywhere;
 }
 
+/* How many and when break between them, not within. */
+.posts .post small > span {
+  white-space: nowrap;
+}
+
 /* One not sent shows all that was written, to be read or copied. */
 .posts .whole {
   white-space: pre-wrap;
@@ -2494,10 +2537,16 @@ button.link.start {
   margin-left: 0;
 }
 
+.channel-bots .badge {
+  margin-right: var(--space-4);
+}
+
+/* Gives way before the channel's name does; whole in its tooltip. */
 .channel-bots {
-  display: inline-flex;
-  gap: var(--space-4);
-  align-items: center;
+  flex: 0 100 auto;
+  min-width: 5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: var(--text-xs);
   line-height: var(--line-xs);
   white-space: nowrap;
@@ -2593,16 +2642,6 @@ button.link.start {
   .lock .icon {
     width: var(--icon-16);
     height: var(--icon-16);
-  }
-  /* The header's icons go without their words, so its buttons fit a
-     phone's width beside the name; screen readers still read the words. */
-  .channel-header .header-word {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
   }
 }
 
