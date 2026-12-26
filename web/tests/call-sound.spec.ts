@@ -232,44 +232,73 @@ test("a talk key not held sends silence as long as the packets it stands for", a
   hush({ kind: "hush", track: "w", on: false });
 });
 
-test("packets leave at a steady beat, whenever within it they came, and none waits more than 20 ms", async () => {
-  // The clock, turned by hand.
-  const { setInterval: real } = globalThis;
-  let tick = () => {};
-  (globalThis as any).setInterval = (go: () => void, ms: number) => {
-    expect(ms).toBe(5);
-    tick = go;
-    return 0;
-  };
+/// `evenPackets` on a clock of the test's own, in ms: when each of the packets
+/// of 20 ms that `came` at those times left, with a timer that comes every
+/// `timer` ms, but not while `busy`.
+async function left(came: number[], { timer = 5, busy = [0, 0] } = {}): Promise<number[]> {
+  const { setInterval: every, clearInterval: never } = globalThis;
+  const now = Object.getOwnPropertyDescriptor(performance, "now");
+  let at = 0;
+  let tick: (() => void) | null = null;
+  let due = 0;
+  Object.assign(globalThis, {
+    setInterval: (go: () => void) => { tick = go; due = at + timer; return 1; },
+    clearInterval: () => { tick = null; },
+  });
+  Object.defineProperty(performance, "now", { value: () => at, configurable: true });
   try {
     const { readable, writable } = evenPackets();
     const writer = writable.getWriter();
     const reader = readable.getReader();
-    let now = 0;
-    const left: number[] = [];
-    void (async () => {
-      while (!(await reader.read()).done) left.push(now);
+    const times: number[] = [];
+    const order: number[] = [];
+    const reading = (async () => {
+      for (let r = await reader.read(); !r.done; r = await reader.read()) {
+        times.push(at);
+        order.push((r.value as unknown as { n: number }).n);
+      }
     })();
-    const settle = () => new Promise((done) => setTimeout(done, 1));
-    // One each 20 ms, which is 4 ticks, but for some that come early or late.
-    const came = [0, 4, 9, 11, 16, 22, 24, 27, 32];
-    for (; now < 40; now++) {
-      if (now) tick();
+    const settle = () => new Promise((done) => setImmediate(done));
+    let next = 0;
+    for (const end = came.at(-1)! + 100; at < end; at++) {
+      if (at >= busy[0]! && at < busy[1]!) continue;
+      for (; next < came.length && came[next]! <= at; next++) void writer.write({ data: new Uint8Array([0xf8, 1, 2]).buffer, n: next } as never);
       await settle();
-      if (came.includes(now)) void writer.write({ data: new Uint8Array([0xf8, 1, 2]).buffer } as RTCEncodedAudioFrame);
-      await settle();
-    }
-    expect(left).toEqual(came.map((_, i) => 3 + i * 4));
-    // After a pause, or where two clocks drift apart, it finds its step anew.
-    void writer.write({ data: new Uint8Array([0xf8, 1, 2]).buffer } as RTCEncodedAudioFrame);
-    await settle();
-    for (let i = 0; i < 4; i++) {
-      now++;
-      tick();
+      if (tick && at >= due) {
+        (tick as () => void)();
+        due = Math.max(due + timer, at + 1);
+      }
       await settle();
     }
-    expect(left).toHaveLength(came.length + 1);
+    await writer.close();
+    await reading;
+    expect(order, "all of them, in order").toEqual(came.map((_, i) => i));
+    return times;
   } finally {
-    globalThis.setInterval = real;
+    Object.assign(globalThis, { setInterval: every, clearInterval: never });
+    if (now) Object.defineProperty(performance, "now", now);
+    else delete (performance as { now?: unknown }).now;
   }
+}
+
+const each20 = (count: number) => Array.from({ length: count }, (_, i) => i * 20);
+
+test("packets leave at a steady beat, however unevenly they come", async () => {
+  const uneven = each20(60).map((t, i) => t + [0, 3, 1, 4, 2][(i * 7) % 5]!);
+  const times = await left(uneven);
+  expect(new Set(times.slice(1).map((t, i) => t - times[i]!))).toEqual(new Set([20]));
+  for (const [i, t] of times.entries()) expect(t - uneven[i]!).toBeLessThanOrEqual(20);
+});
+
+test("after the computer was busy, or with a timer that comes seldom, packets wait no longer than before", async () => {
+  const came = each20(200);
+  const waits = (times: number[]) => times.map((t, i) => t - came[i]!);
+  for (const ms of [60, 300, 2_000]) {
+    const times = await left(came, { busy: [300, 300 + ms] });
+    const after = came.findIndex((t) => t >= 300 + ms * 1.5 + 50);
+    expect(Math.max(...waits(times).slice(after)), `${ms} ms`).toBeLessThanOrEqual(20);
+    // What waited leaves one by one.
+    expect(Math.min(...times.slice(1).map((t, i) => t - times[i]!)), `${ms} ms`).toBeGreaterThanOrEqual(4);
+  }
+  for (const timer of [7, 8, 16, 1_000]) expect(Math.max(...waits(await left(came, { timer }))), `each ${timer} ms`).toBeLessThanOrEqual(timer > 20 ? 45 : 20 + timer);
 });

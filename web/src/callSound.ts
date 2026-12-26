@@ -206,34 +206,56 @@ const SEALED = 128;
 
 /// How far apart the moments are at which packets may leave, in ms.
 const BEAT = 5;
+/// How many of them a packet waits, and the most, unless others wait before it.
+const WAITS = 3;
+const MOST_WAITS = 4;
 
-/// Has packets leave at a steady beat, 10 to 15 ms after they come and never
-/// more than 20, unless the computer itself is late. An
-/// encoder takes a little longer over some sounds than over others, which
-/// would show in when each leaves. The clock runs by itself: a timer set for
-/// each packet would pass on part of when it came.
+/// Has packets leave at a steady beat, as a rule 10 to 15 ms after they come,
+/// and at most 20. An encoder takes a little longer over some sounds than over
+/// others, which would show in when each leaves. The beat runs by itself: a
+/// timer set for each packet would pass on part of when it came.
+///
+/// Packets that come at once, as after the computer was busy, leave one a beat
+/// until none is behind. That goes by when they came alone, never by what is
+/// in them.
 class Beat {
-  private clock: ReturnType<typeof setInterval> | null = null;
-  private now = 0;
-  private next = 0;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private began = 0;
+  /// When the last one given leaves, in beats since it began.
+  private last = 0;
   private waiting: { at: number; go: () => void }[] = [];
 
-  /// Waits until a packet of `ms` that came now may leave.
-  on(ms: number): Promise<void> {
-    this.next += Math.round(ms / BEAT);
+  /// By the clock and not by how often the timer came, which may be late.
+  private now = () => Math.round((performance.now() - this.began) / BEAT);
+
+  /// Has `go` send a packet of `ms` that came now.
+  give(ms: number, go: () => void) {
+    // Where the timer comes too seldom, as on a phone that saves power.
+    this.leave(this.now() - 2);
+    if (this.timer === null) {
+      this.began = performance.now();
+      this.last = -Infinity;
+      this.timer = setInterval(() => this.leave(this.now()), BEAT);
+    }
+    const now = this.now();
+    let at = this.last + Math.round(ms / BEAT);
     // Out of step: the first one, one that comes late, or clocks that differ.
-    if (this.clock === null || this.next <= this.now || this.next > this.now + 4) this.next = this.now + 3;
-    this.clock ??= setInterval(() => this.tick(), BEAT);
-    return new Promise((go) => this.waiting.push({ at: this.next, go }));
+    if (at <= now || at > now + MOST_WAITS) at = now + WAITS;
+    this.last = Math.max(at, this.last + 1);
+    this.waiting.push({ at: this.last, go });
   }
 
-  private tick() {
-    this.now++;
-    while (this.waiting.length && this.waiting[0]!.at <= this.now) this.waiting.shift()!.go();
+  /// Sends those that wait, as nothing comes after them.
+  end() {
+    this.leave(Infinity);
+  }
+
+  private leave(until: number) {
+    while (this.waiting.length && this.waiting[0]!.at <= until) this.waiting.shift()!.go();
     // Nothing for a second: whoever speaks next starts it again.
-    if (this.now > this.next + 1000 / BEAT) {
-      clearInterval(this.clock!);
-      this.clock = null;
+    if (this.timer !== null && !this.waiting.length && until > this.last + 1000 / BEAT) {
+      clearInterval(this.timer);
+      this.timer = null;
     }
   }
 }
@@ -246,7 +268,7 @@ export function evenPackets(track?: unknown): TransformStream<RTCEncodedAudioFra
   let stereo: number | null = null;
   const beat = new Beat();
   return new TransformStream({
-    async transform(frame, controller) {
+    transform(frame, controller) {
       if (!("type" in frame)) {
         const packet = new Uint8Array(frame.data);
         const least = padded(packet, 0);
@@ -257,12 +279,20 @@ export function evenPackets(track?: unknown): TransformStream<RTCEncodedAudioFra
           if (full || stereo === null) stereo = packet[0]! & STEREO;
           const ms = frameCount(packet) * frameMs(packet[0]!);
           const sound = !seal && strict && !full ? silence(FULL | stereo, Math.max(1, Math.round(ms / 20))) : hushed.has(track) ? silent(packet) : packet;
-          await beat.on(ms);
           frame.data = (seal ? sealed(padded(sound, size - SEAL.length)!) : padded(sound, size)!).buffer as ArrayBuffer;
+          // Not waited for here, or the next one would come only after it.
+          return beat.give(ms, () => {
+            try {
+              controller.enqueue(frame);
+            } catch {
+              // The call ended meanwhile.
+            }
+          });
         } else if (hushed.has(track) || form.sealed || form.strict) return;
       }
       controller.enqueue(frame);
     },
+    flush: () => beat.end(),
   });
 }
 
