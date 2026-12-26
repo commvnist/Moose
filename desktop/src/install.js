@@ -99,6 +99,14 @@ export async function withoutRoom(/** @type {string[]} */ folders, /** @type {nu
   return null;
 }
 
+/** The folder it names has no room for an update. */
+export class NoRoom extends Error {
+  constructor(/** @type {string} */ folder) {
+    super(`no room in ${folder}`);
+    this.folder = folder;
+  }
+}
+
 /** The arguments the app starts again with: its switches (--no-sandbox, say), without a link it was opened with. */
 export const argsAgain = (/** @type {string[]} */ argv) => [...argv.slice(1).filter((one) => one.startsWith("--") && one !== UPDATED_ARG), UPDATED_ARG];
 
@@ -131,9 +139,10 @@ export class Installs {
    *   newest: () => Promise<string | null>,
    *   get: (version: string, file: string, take: (part: Uint8Array) => void) => Promise<number>,
    *   now?: () => number,
+   *   room?: (folder: string) => Promise<string | null>,
    * }} io */
   constructor(io) {
-    this.io = { now: Date.now, ...io };
+    this.io = { now: Date.now, room: (/** @type {string} */ folder) => withoutRoom([folder], LARGEST), ...io };
     this.#state = path.join(io.dir, "updates.json");
   }
   #state;
@@ -221,7 +230,8 @@ export class Installs {
   /** Looks for newer releases, and with the person's yes fetches the one that
    * is due; `now` is the version the person asked for in the menu, which is
    * fetched without the wait, and no other in its place; a look under way is
-   * waited for then. Whether one is ready. Throws where the releases page can't be asked.
+   * waited for then. Whether one is ready. Throws where the releases page can't be asked, or the disk has no
+   * room (NoRoom).
    */
   async look(/** @type {string | null} */ now = null) {
     while (this.#busy) {
@@ -261,6 +271,8 @@ export class Installs {
   async #fetch(/** @type {Waiting} */ { version, sums }) {
     const signed = await this.#signed(version);
     if (!signed || signed === "gone" || signed.sums !== sums || !signed.hash) throw new Error(`version ${version} isn't there to be fetched`);
+    const full = await this.io.room(this.io.dir);
+    if (full) throw new NoRoom(full);
     const file = `${version}-${this.io.name}`;
     const to = path.join(this.io.dir, file);
     const hash = createHash("sha256");

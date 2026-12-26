@@ -11,7 +11,7 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { app, BrowserWindow, dialog, powerMonitor } from "electron";
-import { argsAgain, replaceAppImage, toSay, UPDATED_ARG, withoutRoom } from "./install.js";
+import { argsAgain, NoRoom, replaceAppImage, toSay, UPDATED_ARG, withoutRoom } from "./install.js";
 import { APP } from "./name.js";
 
 const DAY_MS = 24 * 3600_000;
@@ -46,6 +46,7 @@ export function selfUpdate(installs, on) {
   /// The folder without room for the update, until the person was told.
   /** @type {string | null} */
   let full = null;
+  let toldFull = false;
   let unseenSince = Date.now();
 
   /// Puts the version that is ready in place and ends the app, which opens
@@ -163,6 +164,11 @@ export function selfUpdate(installs, on) {
       return true;
     } catch (error) {
       console.error(`couldn't look for updates: ${error}`);
+      // By itself it tries again each hour, and says so once.
+      if (error instanceof NoRoom && (now || !toldFull)) {
+        full = error.folder;
+        toldFull = true;
+      }
       return false;
     } finally {
       on.changed();
@@ -185,6 +191,7 @@ export function selfUpdate(installs, on) {
     await look(version);
     fetching = false;
     on.changed();
+    if (full) return tell();
     if (installs.kept.ready?.version !== version || !(await apply(false))) notNow(`${APP} couldn't get version ${version}`, "Check your connection and try again later.");
   }
 

@@ -36,6 +36,7 @@ registerHooks({
 const system = Object.getOwnPropertyDescriptor(process, "platform");
 Object.defineProperty(process, "platform", { ...system, value: "win32" });
 const { selfUpdate } = await import("../src/selfUpdate.js");
+const { NoRoom } = await import("../src/install.js");
 Object.defineProperty(process, "platform", /** @type {PropertyDescriptor} */ (system));
 const every = globalThis.setInterval;
 globalThis.setInterval = /** @type {any} */ (() => 0);
@@ -74,7 +75,7 @@ function ready(more = {}, offered = true) {
     download: () => {},
     quit: () => void (state.quit = true),
   });
-  return { updates, kept, state, looked, started };
+  return { updates, installs, kept, state, looked, started };
 }
 
 test("on Windows the installer runs in sight, and only at the start the person chose", async () => {
@@ -125,6 +126,22 @@ test("where the version that is ready can't be had, no other is taken in its pla
   await settled();
   assert.deepEqual(waits.looked, ["1.2.0"]);
   assert.equal(waits.state.quit, false);
+});
+
+test("without room to download one, it names the folder: each time it was asked for, else once", async () => {
+  const { updates, installs } = ready({ ready: null });
+  installs.look = async () => {
+    throw new NoRoom("/full");
+  };
+  await updates.check();
+  await settled();
+  await updates.check();
+  await settled();
+  assert.equal(shown.length, 1);
+  assert.match(shown[0].detail, /where this folder is: \/full\./);
+  /** @type {any} */ (updates.items()[0]).click();
+  await settled();
+  assert.deepEqual(shown.map(({ message }) => message), ["Not enough room to update Moose", "Not enough room to update Moose"]);
 });
 
 test("told only: each version once by the app's own notice, and nothing in a call", async () => {
