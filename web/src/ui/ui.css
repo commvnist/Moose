@@ -493,7 +493,7 @@ button.surface-item.active:hover:not(:disabled) {
     padding-top: var(--space-8);
   }
 
-  :is(.reaction, .message .replies, .jump-present button, .call-details-toggle, .stage-button, .tile .person-name)::after {
+  :is(.reaction, .message .replies, .jump-present button, .call-details-toggle, .stage-button)::after {
     content: "";
     position: absolute;
     inset: 50% 0 auto;
