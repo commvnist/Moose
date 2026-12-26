@@ -14,6 +14,8 @@ watchConsole();
 const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 let server: ViteDevServer;
 let origin: string;
+/// How many times in a row the worker's script, and the engine, won't load.
+let cut = { script: 0, engine: 0 };
 
 /// Put before the worker: every server is out of its reach, until a test
 /// speaks for one.
@@ -77,11 +79,16 @@ test.beforeAll(async () => {
             return code + missing.map((n) => `\nexport const ${n} = () => { throw new Error("${n}: not in the stand-in"); };`).join("");
           if (id.includes("/src/worker.ts")) {
             const made = id.endsWith("?keeps-none") ? code.replace(/const KEEP_HISTORY = [^;]+;/, "const KEEP_HISTORY = false;") : code;
-            return ALONE + made + INSIDE;
+            return `${ALONE}globalThis.engineCut = ${cut.engine};${made}${INSIDE}`;
           }
         },
-        configureServer: (s) => () => {
-          s.middlewares.use((_, response) => response.setHeader("content-type", "text/html").end("<title>a tab</title>"));
+        configureServer: (s) => {
+          s.middlewares.use((request, response, next) => {
+            if (!request.url!.startsWith("/src/worker.ts") || cut.script === 0) return next();
+            cut.script -= 1;
+            response.writeHead(503).end();
+          });
+          return () => s.middlewares.use((_, response) => response.setHeader("content-type", "text/html").end("<title>a tab</title>"));
         },
       },
     ],
@@ -3217,4 +3224,65 @@ test("another device of the account gives a conversation begun since that was ch
   await says(app, HOME, { space: "30", events: [{ type: "changed" }] });
   await write(app, "stays", place);
   expect(await app.worker.evaluate((at) => [(globalThis as any).acts, (globalThis as any).inside.sessionOf(at).session.texts.map((t: any) => t.disappearsAfter ?? 0)], place)).toEqual([[], [0]]);
+});
+
+/// The app's page side in a tab, and what it is told when it asks to start.
+async function opened(context: BrowserContext): Promise<{ page: Page; answer: Promise<unknown> }> {
+  const page = await context.newPage();
+  await page.goto(origin);
+  const answer = page.evaluate(async (client) => {
+    const { Client } = await import(client);
+    return new Client().request({ op: "init" }).then(
+      (r: { account?: boolean }) => ({ account: r.account }),
+      (e: Error) => e.message,
+    );
+  }, "/src/client.ts");
+  answer.catch(() => {});
+  return { page, answer };
+}
+
+test("the app opens though its worker or its engine didn't load at first", async ({ context }) => {
+  await device(context);
+  for (const parts of [{ script: 2, engine: 0 }, { script: 0, engine: 2 }]) {
+    server.moduleGraph.invalidateAll();
+    cut = { ...parts };
+    const { page, answer } = await opened(context);
+    expect(await answer, JSON.stringify(parts)).toEqual({ account: true });
+    await page.close();
+  }
+  cut = { script: 0, engine: 0 };
+});
+
+test("a part of the app that never loads is told in plain words, with what to do", async ({ context }) => {
+  await device(context);
+  for (const parts of [{ script: 99, engine: 0 }, { script: 0, engine: 99 }]) {
+    server.moduleGraph.invalidateAll();
+    cut = { ...parts };
+    const { page, answer } = await opened(context);
+    expect(await answer, JSON.stringify(parts)).toBe("Part of the app didn't load. Check your connection, then reload the page.");
+    await page.close();
+  }
+  cut = { script: 0, engine: 0 };
+  server.moduleGraph.invalidateAll();
+});
+
+test("one job that fails as the app starts isn't taken for the app not starting", async ({ context }) => {
+  await device(context);
+  const holder = await context.newPage();
+  await holder.goto(origin);
+  await holder.evaluate(async () => {
+    await new Promise<void>((held) => void navigator.locks.request("moose-keys", () => (held(), new Promise((free) => ((globalThis as any).free = free)))));
+  });
+  const page = await context.newPage();
+  await page.goto(origin);
+  const started = page.waitForEvent("worker");
+  const answer = page.evaluate(async (client) => {
+    const { Client } = await import(client);
+    return new Client().request({ op: "init" }).then(() => "opened", (e: Error) => e.message);
+  }, "/src/client.ts");
+  const worker = await started;
+  await expect.poll(() => worker.evaluate(() => "inside" in globalThis)).toBe(true);
+  await worker.evaluate(() => new Promise<void>((done) => setTimeout(() => (setTimeout(done, 50), (globalThis as any).nothing.here))));
+  await holder.evaluate(() => (globalThis as any).free());
+  expect(await answer).toBe("opened");
 });

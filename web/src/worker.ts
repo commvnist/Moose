@@ -239,7 +239,7 @@ import { Helpers, type HelperEntry } from "./helpers";
 import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
 import { end, Saver, type Keep } from "./saver";
-import { GIVEN, NOT_WHOLE, type Given, type GivenFiles } from "./given";
+import { GIVEN, NOT_LOADED, NOT_WHOLE, type Given, type GivenFiles } from "./given";
 import { heardState } from "./host";
 import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
 import { KEY_STORES_OFFERED, freeUp, keeperFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
@@ -274,9 +274,22 @@ const given =
       })
     : null;
 if (given) giveCommon(given.then(({ common }) => common));
-const ready = init({ module_or_path: given ? given.then(({ engine }) => engine) : wasmUrl });
-// What wasn't handed over is told to whoever asks for something.
-if (given) ready.catch(() => {});
+const ready = given ? init({ module_or_path: given.then(({ engine }) => engine) }) : loadEngine();
+// What isn't there is told to whoever asks for something.
+ready.catch(() => {});
+
+/// Loads the engine, more than once where the connection drops meanwhile.
+async function loadEngine() {
+  for (const wait of [500, 2_500, null]) {
+    try {
+      return await init({ module_or_path: wasmUrl });
+    } catch (error) {
+      console.warn("moose: the engine didn't load:", error);
+      if (wait !== null) await new Promise((done) => setTimeout(done, wait));
+    }
+  }
+  throw new Problem(NOT_LOADED);
+}
 
 // -- Small helpers ----------------------------------------------------------
 
@@ -17854,3 +17867,5 @@ onmessage = async (event: MessageEvent<Envelope>) => {
   pushNow();
   postMessage({ id, reply } satisfies ReplyEnvelope);
 };
+
+postMessage({ type: "running" } satisfies Push);
