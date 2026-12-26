@@ -147,8 +147,9 @@ const IDENTITY_RACES: u32 = 10;
 /// the same head at once, and one of them gets in each time.
 const ADMISSION_RACES: u32 = 40;
 /// How long a device whose key package request found none (one listed in
-/// a document but never connected to this server) is left out of the
-/// devices to add, so each sync doesn't ask for it again.
+/// a document but never connected to this server), or none that can be
+/// used, is left out of the devices to add, so each sync doesn't ask for it
+/// again.
 const UNCLAIMABLE_WAIT_MS: u64 = 60_000;
 /// How long a device the server ranked r > 0 for a group's change waits
 /// for another's commit before committing it: this plus
@@ -1798,7 +1799,8 @@ pub struct Engine {
     /// each refusal doubles the wait before the next 8 MiB first part.
     parts_refused: u32,
     uploads: u64,
-    /// Devices whose key package request found none, with when (ms).
+    /// Devices whose key package request found none, or none that can be
+    /// used, with when (ms).
     unclaimable: HashMap<PublicKey, u64>,
     next_id: u64,
     /// Changes to sign and submit, one at a time, on top of the log.

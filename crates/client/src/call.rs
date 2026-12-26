@@ -1061,7 +1061,11 @@ impl Engine {
                 Ok(())
             }
             None => {
-                // Nothing to change yet: those to add have no packages.
+                // Nothing to change yet: those to add have no packages, or
+                // none that can be used, and are tried again after a pause.
+                let now = self.now_ms;
+                let asked = claims.into_keys().map(|device| (device, now));
+                call.unclaimable.extend(asked);
                 call.need_since = None;
                 {
                     self.call_idle(channel);
@@ -1188,6 +1192,40 @@ mod tests {
         let (_, told) = r.e.take();
         assert!(matches!(&told[..], [Event::CallLeft { channel: c, .. }] if *c == channel));
         assert!(r.e.calls.is_empty());
+    }
+
+    #[test]
+    fn a_device_whose_call_package_is_of_no_use_is_tried_again_after_a_pause() {
+        let mut r = crate::names_keys::Read::owned();
+        let (by, channel, them) = (r.owner_key(), r.channel, engine());
+        let eve = SigningKey::from_seed(&them.keys.identity.to_seed());
+        let invite = pb::CreateInvite {
+            code_hash: invite_code_hash(b"eve").to_vec(),
+            ..Default::default()
+        };
+        r.write(&by, Change::CreateInvite(invite), None);
+        let join = pb::Join {
+            invite_code: b"eve".to_vec(),
+            identity_document: Some(them.keys.document.clone()),
+            ..Default::default()
+        };
+        r.write(&eve, Change::Join(join), None);
+        let device = them.call_device.device_key();
+        let head = r.e.call_readers_with_me(channel).unwrap().head;
+        let now = r.e.now_ms;
+        let group = r.e.call_device.create_call_group(channel, 0, head);
+        let call = Call {
+            group: Some(group.unwrap()),
+            room: [device].into(),
+            claims: [(device, None)].into(),
+            epoch_ms: now,
+            ..Call::default()
+        };
+        r.e.calls.insert(channel, call);
+        r.e.call_claimed(channel, device, Some(vec![1, 2, 3]))
+            .unwrap();
+        let due = r.e.calls[&channel].group_wakeup();
+        assert_eq!(due, Some(now + CALL_RETRY_MS));
     }
 
     #[test]
