@@ -22,6 +22,8 @@ import { mayPlay } from "./callMedia";
 import { OFFLINE_LIMIT_MS, REJOIN_DELAYS_MS, RejoinTries, rejoins, waitToRejoin } from "./callReconnect";
 import { isSilenced, onPersonVolumes, personVolume, Playback } from "./callVolume";
 import { askNoOthers } from "./callAddresses";
+import { alsoByWeb, webPort } from "./callWeb";
+import { allOpen, Saving, SAVING_AFTER_MS } from "./callSaving";
 import { type Hush, sendEvenly } from "./callSound";
 import { CallStore, type CallEnd, type CallPlace, type CallState, type CallStats, type Quality } from "./callState";
 import type { Client } from "./client";
@@ -140,6 +142,13 @@ function validFrom(token: string): number {
 const LOST = "The connection to the call server was lost.";
 const UNANSWERED = "The server didn't answer. Check your connection, then try again.";
 const UNREACHED = "The call server can't be reached. Check your connection, then try again.";
+/// The same address carries messages and the call server's first answer, so
+/// one that let those through and not the call is most likely the network.
+const BLOCKED = "Your network seems to block calls. Try another one, such as mobile data.";
+
+/// Why `state`'s call never connected. The owner's own test of the call
+/// server says elsewhere what to do.
+const unreached = ({ signalled, place }: CallState) => (signalled && !place.test ? BLOCKED : UNREACHED);
 
 type LiveKit = typeof import("livekit-client");
 
@@ -148,13 +157,18 @@ type LiveKit = typeof import("livekit-client");
 /// service worker keeps it once the app has been quiet for a while, so a
 /// call waits on it only on a first visit.
 let livekit: Promise<LiveKit> | null = null;
+/// How the microphone is sent in the call under way.
+let saving: Saving | null = null;
+/// The web's port, by which it goes where nothing else gets through.
+let byWeb: number | null = null;
 
 function loadLiveKit(): Promise<LiveKit> {
   livekit ??= import("livekit-client").then(
     (lk) => {
       // Below this it writes the call server's whole address to the console.
       lk.setLogLevel("warn");
-      sendEvenly();
+      sendEvenly(() => saving?.ptime ?? null);
+      alsoByWeb(() => byWeb);
       askNoOthers();
       return lk;
     },
@@ -262,6 +276,10 @@ interface Live {
   /// The microphone as captured, held here so it can be silenced while
   /// LiveKit is still publishing it, or publishing it again.
   captured: LocalAudioTrack | null;
+  /// How the microphone is sent, once there is a room.
+  saving: Saving | null;
+  /// Waits to save data again.
+  savingTimer: ReturnType<typeof setTimeout> | null;
   /// The noise filter failed here: the microphone goes without it until
   /// the setting changes or the call is joined again.
   unfiltered: boolean;
@@ -368,7 +386,7 @@ export class Calls {
         this.changed();
       }
     }
-    if (now.quality !== was.quality) await this.bitrate(live);
+    if (now.quality !== was.quality) await this.suit(live, 0);
     if (now.screen !== was.screen) await this.reshare(live);
   }
 
@@ -393,15 +411,63 @@ export class Calls {
     }
   }
 
-  /// Sends the microphone at the chosen bitrate from now on.
+  /// Whether data is to be saved on the microphone now (callSaving.ts).
+  private saves(live: Live): boolean {
+    return !!live.room && voiceSettings().quality === "low" && allOpen(live.room);
+  }
+
+  /// Sends the microphone as the setting and the others' apps now have it:
+  /// with more data at once, with less after `wait` ms.
+  private async suit(live: Live, wait: number) {
+    const { saving } = live;
+    if (!saving) return;
+    const saves = this.saves(live);
+    if (live.savingTimer && !saves) clearTimeout(live.savingTimer);
+    if (!saves) {
+      live.savingTimer = null;
+      if (saving.on) saving.stop();
+      return this.bitrate(live);
+    }
+    if (saving.on || live.savingTimer) return;
+    live.savingTimer = setTimeout(() => {
+      live.savingTimer = null;
+      // Published anew, as how often packets leave is settled there.
+      void this.microphone(live, async (room) => {
+        const { captured } = live;
+        const published = room.localParticipant.getTrackPublication(live.lk.Track.Source.Microphone)?.track;
+        if (!captured || published !== captured || saving.on || !this.saves(live)) return;
+        try {
+          await room.localParticipant.unpublishTrack(captured, false);
+          await this.publish(live, room, captured);
+        } catch (e) {
+          console.error("the microphone couldn't be published anew", e);
+        }
+      }).then(() => this.syncMicrophone(live));
+    }, wait);
+  }
+
+  /// Publishes `track`, the microphone.
+  private async publish(live: Live, room: Room, track: LocalAudioTrack) {
+    const bitrate = () => live.saving!.bitrate(voiceSettings().quality);
+    live.saving!.publish(this.saves(live));
+    const asked = bitrate();
+    await room.localParticipant.publishTrack(track, { source: live.lk.Track.Source.Microphone, audioPreset: { maxBitrate: asked } });
+    // Someone came, or the setting changed, meanwhile.
+    if (bitrate() !== asked) await this.bitrate(live);
+  }
+
+  /// Sends the microphone at the bitrate it is to have from now on.
   private async bitrate(live: Live) {
-    const track = live.room?.localParticipant.getTrackPublication(live.lk.Track.Source.Microphone)?.track;
-    const sender = track?.sender;
-    if (!sender) return;
+    const publication = live.room?.localParticipant.getTrackPublication(live.lk.Track.Source.Microphone);
+    const sender = publication?.track?.sender;
+    if (!publication || !sender || !live.saving) return;
+    const maxBitrate = live.saving.bitrate(voiceSettings().quality);
+    // For when LiveKit publishes it again by itself.
+    publication.options = { ...publication.options, audioPreset: { maxBitrate } };
     const parameters = sender.getParameters();
     const encoding = parameters.encodings?.[0];
     if (!encoding) return;
-    encoding.maxBitrate = AUDIO_BITRATE[voiceSettings().quality];
+    encoding.maxBitrate = maxBitrate;
     await sender.setParameters(parameters).catch((e: unknown) => console.error("the voice bitrate couldn't be changed", e));
   }
 
@@ -511,6 +577,8 @@ export class Calls {
       drops: 0,
       microphone: Promise.resolve(),
       captured: null,
+      saving: null,
+      savingTimer: null,
       unfiltered: false,
       meterTimer: null,
       measuring: false,
@@ -630,7 +698,7 @@ export class Calls {
     if (this.live !== live) return;
     const attempt = live.tries.next();
     if (attempt === null) {
-      await this.end({ how: "dropped", text: "We tried to reconnect, but couldn't." });
+      await this.end({ how: "dropped", text: live.rejoin && live.state.signalled ? BLOCKED : "We tried to reconnect, but couldn't." });
       return;
     }
     const { place, muted, deafened, mutedBeforeDeafen, calling, cameraStopped, sharingStopped } = live.state;
@@ -771,7 +839,7 @@ export class Calls {
             if (!this.sends(live)) this.silence(live);
             // Ended while the browser asked for the microphone.
             if (this.live !== live) throw new Error("the call ended");
-            await participant.publishTrack(track, { source });
+            await this.publish(live, room, track);
           } catch (e) {
             track.stop();
             live.captured = null;
@@ -1001,6 +1069,7 @@ export class Calls {
     if (live.noticeTimer) clearTimeout(live.noticeTimer);
     if (live.ringTimer) clearTimeout(live.ringTimer);
     if (live.answerTimer) clearTimeout(live.answerTimer);
+    if (live.savingTimer) clearTimeout(live.savingTimer);
     for (const { playback } of live.meters.values()) playback.stop();
     for (const { element } of live.screenSounds.values()) element.remove();
     this.stopOwnLevel(live);
@@ -1034,8 +1103,12 @@ export class Calls {
   private async connect(live: Live, url: string, token: string) {
     live.since ??= validFrom(token);
     const { Room, RoomEvent, Track, DisconnectReason } = live.lk;
-    const { camera, speaker, quality } = voiceSettings();
-    live.worker = new Worker(new URL("./callWorker.ts", import.meta.url), { type: "module" });
+    const { camera, speaker } = voiceSettings();
+    const worker = new Worker(new URL("./callWorker.ts", import.meta.url), { type: "module" });
+    live.worker = worker;
+    // The owner's test is to find the call server's own ports shut.
+    byWeb = live.state.place.test ? null : webPort(url);
+    live.saving = saving = new Saving((form) => worker.postMessage(form));
     const room = new Room({
       audioCaptureDefaults: microphoneOptions(),
       ...(camera ? { videoCaptureDefaults: { deviceId: camera } } : {}),
@@ -1045,10 +1118,8 @@ export class Calls {
       // the app shows video from the track itself.
       dynacast: true,
       publishDefaults: {
-        // Opus at the chosen bitrate, mono, and sent alike whether anyone
-        // speaks or not (callSound.ts). RED is off under end-to-end
-        // encryption.
-        audioPreset: { maxBitrate: AUDIO_BITRATE[quality] },
+        // Opus in mono, sent alike whether anyone speaks or not
+        // (callSound.ts). RED is off under end-to-end encryption.
         dtx: false,
         forceStereo: false,
       },
@@ -1062,6 +1133,7 @@ export class Calls {
       if (this.live !== live) return;
       const devices = [room.localParticipant.identity, ...room.remoteParticipants.keys()];
       void this.client.request({ op: "callRoom", where: live.state.where, channel: live.state.channel, devices });
+      void this.suit(live, SAVING_AFTER_MS);
       this.roster(live);
     };
     room
@@ -1119,14 +1191,14 @@ export class Calls {
         const established = live.state.status !== "connecting";
         if (established && rejoins(reason, DisconnectReason)) void this.dropped(live);
         else if (reason === DisconnectReason.PARTICIPANT_REMOVED) void this.end({ how: "removed", text: "You were taken out of it." });
-        else void this.end({ ...(established ? { how: "dropped", text: LOST } : { how: "failed", text: UNREACHED }) });
+        else void this.end({ ...(established ? { how: "dropped", text: LOST } : { how: "failed", text: unreached(live.state) }) });
       });
     try {
       await room.setE2EEEnabled(true);
       await room.connect(url, token);
     } catch (e) {
       console.error("the call couldn't connect", e);
-      if (this.live === live) await this.failed(live, UNREACHED);
+      if (this.live === live) await this.failed(live, unreached(live.state));
       return;
     }
     if (this.live !== live) {

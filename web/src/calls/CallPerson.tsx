@@ -2,13 +2,15 @@
 // says of them (speaking, muted, joining, how well they are connected),
 // and how loud they play here.
 
-import { memo, useId, useRef, useState } from "react";
+import { memo, useId, useRef, useState, useSyncExternalStore } from "react";
 import { useBlocked } from "../Blocking";
 import type { CallParticipant, CallStats, Quality } from "../callState";
 import { MAX_VOLUME, setPersonVolume, usePersonVolumes } from "../callVolume";
 import { MicOffIcon } from "../icons";
+import { client } from "../session";
 import { Avatar } from "../ui/Avatar";
 import { Popover } from "../ui/Popover";
+import { VerifiedBadge } from "../Verify";
 import { useDevices, useNamed, usePerson, useStats } from "./live";
 import "../calls.css";
 
@@ -68,6 +70,13 @@ export function PersonName({ person, name }: { person: CallParticipant; name: st
   return <PersonMenu person={person} identity={person.identity} name={name} />;
 }
 
+/// The mark of someone this account verified.
+export function Verified({ person }: { person: CallParticipant }) {
+  const identity = useNamed(person)?.identity;
+  const contacts = useSyncExternalStore(client.subscribeScreen, () => client.screen()?.contacts);
+  return identity && contacts && !person.me ? <VerifiedBadge identity={identity} contacts={contacts} /> : null;
+}
+
 export function Muted() {
   return (
     <span className="person-muted" role="img" aria-label="muted" title="Muted">
@@ -85,6 +94,7 @@ const Person = memo(function Person({ device }: { device: string }) {
     <li className={className}>
       <Avatar name={name} of={address} size="small" />
       <PersonName person={person} name={name} />
+      <Verified person={person} />
       {person.speaking && <span className="visually-hidden">, speaking</span>}
       <span className="person-marks">
         {person.leaving && <small>leaving</small>}

@@ -17,10 +17,11 @@ export type VoiceMode = "voice" | "ptt";
 /// The Opus bitrate the microphone is sent at, all the time (callSound.ts).
 /// Below some 80 kbps Opus codes speech and other sounds in two ways, which
 /// can be told apart from outside; 96 leaves room for a phone's slower
-/// encoder and for lost packets, both of which move that point up.
+/// encoder and for lost packets, both of which move that point up. So "low"
+/// is sent only where all can open it sealed (callSaving.ts).
 /// Named as they are stored: up to 0.13 there was "standard" too, at 64.
-export type AudioQuality = "high" | "max";
-export const AUDIO_BITRATE: Record<AudioQuality, number> = { high: 96_000, max: 128_000 };
+export type AudioQuality = "low" | "high" | "max";
+export const AUDIO_BITRATE: Record<AudioQuality, number> = { low: 24_000, high: 96_000, max: 128_000 };
 
 /// What a shared screen is captured and sent as. "source" keeps the
 /// screen's own size.
@@ -135,7 +136,7 @@ const store = localSettings<VoiceSettings>("moose.voice", (saved) => {
     microphone: deviceId(s.microphone),
     speaker: deviceId(s.speaker),
     camera: deviceId(s.camera),
-    quality: oneOf(s.quality, ["high", "max"], DEFAULT_VOICE.quality),
+    quality: oneOf(s.quality, ["low", "high", "max"], DEFAULT_VOICE.quality),
     screen: oneOf(s.screen, ["720p60", "1080p30", "1080p60", "source"], DEFAULT_VOICE.screen),
   };
 });

@@ -86,6 +86,8 @@ export function useCallSounds() {
 export interface Named {
   name: string;
   address: string;
+  /// The key they have everywhere, hex, not the one they take part here by.
+  identity: string;
 }
 
 /// The names of the people in the call, asked of the worker once for each
