@@ -1,0 +1,51 @@
+# Testing a change
+
+Two questions, two answers: *is what I just wrote right?* has to be answered
+in seconds, *can this be merged?* in minutes and without gaps.
+
+| When | Run | It covers |
+|---|---|---|
+| While writing Rust | `cargo check -p <crate>`, then `node scripts/rust-tests.mjs <words>` | the tests whose name holds one of the words |
+| While writing the web app | `cd web && npm run check`, then `npx playwright test <file>` | types, texts and rules; that file's tests |
+| Before a merge | `scripts/check.sh rust web`, and the other checks for what changed | everything but what the table below names |
+| Before a release | `scripts/check.sh` | everything |
+
+| Changed | Also run |
+|---|---|
+| `deploy/`, `scripts/install-test*` | `scripts/check.sh install` |
+| `android/`, or what the app's shell asks of the page | `scripts/check.sh android` |
+| `desktop/`, or what its window asks of the page | `scripts/check.sh desktop` |
+| what reads other people's data (`crates/proto`, `crates/core`) | `scripts/check.sh fuzz` |
+| a lock file | `scripts/check.sh advisories` |
+
+## The Rust tests
+
+`scripts/rust-tests.mjs` builds all test programs and runs each test in a
+process of its own, many at once: a server's test mostly waits, for a
+heartbeat, a time limit or another server. It runs only what the build just
+named, so a test never speaks for older code. Failures come with the lines
+that say why and the command that runs the one test again. `--repeat 20` with
+a test's name shows whether it fails now and then.
+
+It ends with 1 when a test failed and with 2 when the machine did (no build,
+no database, a full disk). A 2 says nothing about the code: mend the machine
+and run again.
+
+Each test gets a database of its own. `common::fresh_database()` copies one
+that was migrated once, instead of running every migration again;
+`common::empty_database()` gives one without a schema. The migrated one is
+named after the migrations' checksums, so a new migration makes a new one.
+
+## Tests that stay fast
+
+- Wait for what should happen, never for a time. A fixed pause is right only
+  where the test shows that something does *not* happen.
+- Take every port, name and folder at random. A test that needs one of its
+  own can't run beside another.
+- Set a server's own waiting times low (`MOOSE_…` variables) instead of
+  sitting them out, unless the time itself is what is tested.
+- Tests that build on each other (`describe.serial`) run one after another
+  however many processors there are. Start from a saved state instead, and
+  keep such a chain for the one path that has to be walked whole.
+- Run a new test with `--repeat` before it is merged. One that fails now and
+  then costs every later run more than it ever finds.

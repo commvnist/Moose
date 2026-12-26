@@ -301,6 +301,9 @@ alone:
 scripts/check.sh rust        # or fuzz, web, desktop, android, install, advisories
 ```
 
+[docs/testing.md](docs/testing.md) says what to run while you work, and before a
+merge.
+
 `fuzz` feeds what reads other people's data with changed input, about 20
 seconds a reader (`MOOSE_FUZZ_SECONDS` for another time) and fails on a panic
 or a broken promise, keeping the input in `target/fuzz/found`. A server's
