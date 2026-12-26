@@ -940,6 +940,7 @@ if (!app.requestSingleInstanceLock()) {
       webPreferences: PAGE,
     });
     win.on("show", () => (updates ? updates.tell() : tellUpdate()));
+    win.webContents.on("render-process-gone", (_event, { reason }) => pageEnded(reason));
     win.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
       if (isMainFrame && !isSameDocument) restartable = busy = null;
     });
@@ -970,6 +971,29 @@ if (!app.requestSingleInstanceLock()) {
     load(win.webContents, url);
     // It may be hidden in the tray, and this asked for in the window an account moved in.
     reveal();
+  };
+  /// The page's process ended, for want of memory, say, and left an empty
+  /// window that brings no notifications: it is loaded anew. One that ends
+  /// again within a minute would go on so, and waits for the person.
+  let endedAt = 0;
+  const pageEnded = (/** @type {string} */ reason) => {
+    if (quitting) return;
+    console.error(`the page ended: ${reason}`);
+    const again = Date.now() - endedAt < 60_000;
+    endedAt = Date.now();
+    const reload = () => win?.webContents.isCrashed() && win.webContents.reload();
+    if (!again) return void setImmediate(reload);
+    if (!win?.isVisible()) return void setTimeout(reload, 60_000);
+    void dialog
+      .showMessageBox(win, {
+        type: "warning",
+        buttons: ["Open Again", "Quit"],
+        cancelId: 0,
+        noLink: true,
+        message: `${APP} stopped working`,
+        detail: "What was sent is safe. If this goes on, close other programs, as the computer may be short of memory, or restart it.",
+      })
+      .then(({ response }) => (response === 0 ? reload() : app.quit()));
   };
   const start = () => (servers.length ? `${servers[0]}/` : SETUP_URL);
   reveal = () => {

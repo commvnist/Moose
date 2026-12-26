@@ -58,3 +58,40 @@ test("a page that asks for the front, as when a notification is clicked, comes b
   await expect.poll(() => seen(app)).toBe(true);
   await app.close();
 });
+
+test("a page whose process ended is loaded anew, and asked about when it goes on so", async () => {
+  const { app, page } = await launch(home());
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ dialog }) => {
+    const asked: string[] = [];
+    Object.assign(globalThis, { asked });
+    dialog.showMessageBox = (async (_over: unknown, { message }: { message: string }) => {
+      asked.push(message);
+      return { response: 0, checkboxChecked: false };
+    }) as typeof dialog.showMessageBox;
+  });
+  const asked = () => app.evaluate(() => (globalThis as unknown as { asked: string[] }).asked);
+  /// Whether the page ends and one that draws takes its place.
+  const endsAndComesBack = async () => {
+    const before = await app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      const id = contents.getOSProcessId();
+      process.kill(id, "SIGKILL");
+      return id;
+    });
+    await expect
+      .poll(() =>
+        app.evaluate(async ({ BrowserWindow }, old) => {
+          const contents = BrowserWindow.getAllWindows()[0].webContents;
+          if (contents.isCrashed() || contents.getOSProcessId() === old) return "";
+          return contents.executeJavaScript("document.body?.innerText.length > 0 ? location.origin : ''");
+        }, before),
+      )
+      .toBe(new URL(page.url()).origin);
+  };
+  await endsAndComesBack();
+  expect(await asked()).toEqual([]);
+  await endsAndComesBack();
+  expect(await asked()).toEqual(["Moose stopped working"]);
+  await app.close();
+});
