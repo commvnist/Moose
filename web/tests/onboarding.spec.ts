@@ -5647,8 +5647,12 @@ test("a community moves to a server keeping its copy, its members follow it, and
       .toString()
       .trim();
     servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite }));
+    // It found the others down, and would ask for their cards again only a
+    // minute later, which the test of a conversation's copies above waits for.
+    await stop(servers[0]);
+    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
     await expect
-      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
+      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [200] })
       .toEqual({ servers: [y.domain] });
     const browserFor = async () => {
       const context = await browser.newContext();
@@ -5840,8 +5844,12 @@ test("a member reads a community from its network's copy while its server is sto
       .trim();
     servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite }));
     servers.push(await startServer(z.db, z.domain, z.port, { ...peers, MOOSE_WEB_DIR: dist }));
+    // It found the others down, and would ask for their cards again only a
+    // minute later, which the test of a conversation's copies above waits for.
+    await stop(servers[0]);
+    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
     await expect
-      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
+      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [200] })
       .toEqual({ servers: [y.domain] });
     const newContext = async () => {
       const context = await browser.newContext();
@@ -6053,8 +6061,12 @@ test("an admin's app fails a community over to its network's copy while its serv
       .trim();
     servers.push(await startServer(y.db, y.domain, y.port, { ...peers, MOOSE_NETWORK: invite }));
     servers.push(await startServer(z.db, z.domain, z.port, peers));
+    // It found the others down, and would ask for their cards again only a
+    // minute later, which the test of a conversation's copies above waits for.
+    await stop(servers[0]);
+    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
     await expect
-      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
+      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [200] })
       .toEqual({ servers: [y.domain] });
     const browserFor = async () => {
       const context = await browser.newContext();
@@ -6224,8 +6236,12 @@ test("a member whose home keeps no copy reads a conversation from its server's n
       .trim();
     servers.push(await startServer(z.db, z.domain, z.port, { ...peers, MOOSE_NETWORK: invite }));
     servers.push(await startServer(w.db, w.domain, w.port, { ...peers, MOOSE_NETWORK: invite }));
+    // It found the others down, and would ask for their cards again only a
+    // minute later, which the test of a conversation's copies above waits for.
+    await stop(servers[0]);
+    servers[0] = await startServer(x.db, x.domain, x.port, keeps);
     await expect
-      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [2_000] })
+      .poll(() => fetch(`http://127.0.0.1:${x.port}/v1/network`).then((r) => r.json()), { timeout: 90_000, intervals: [200] })
       .toEqual({ servers: [w.domain, z.domain] });
     const browserFor = async () => {
       const context = await browser.newContext();
