@@ -118,9 +118,9 @@ pub(crate) struct Call {
     retry_at: Option<u64>,
     /// How often the group was replaced lately, by whomever.
     rounds: Rounds,
-    /// The epoch at which this device last came to be in no group of this
-    /// call, or couldn't go on with one: as `Slot::out_at`.
-    out_at: Option<u64>,
+    /// Where this device last came to be in no group of this call, or
+    /// couldn't go on with one: as `Slot::out_at`.
+    out_at: Option<OutAt>,
     /// When (ms) the group's commits are read again: the last reading
     /// failed, or the group was given up with its first commit.
     read_again_at: Option<u64>,
@@ -679,8 +679,7 @@ impl Engine {
         };
         let call = self.calls.get_mut(&channel).expect("syncing a call");
         let mut lost = call.server_lost(&page);
-        // A server put back to an older backup counts from there again.
-        call.out_at = call.out_at.filter(|&at| !lost && at <= page.epoch);
+        call.out_at = call.out_at.filter(|at| !lost && at.stands(&page));
         let mut out_at = None;
         let mut replaced = false;
         let mut group = call.group.take();
@@ -716,7 +715,7 @@ impl Engine {
                 lost = true;
                 if !unordered {
                     replaced = true;
-                    out_at = Some(commit.epoch);
+                    out_at = Some(OutAt::of(commit));
                 }
                 break;
             }
@@ -728,7 +727,7 @@ impl Engine {
                     led = Some(commit);
                     moved = true;
                     if !g.is_active() {
-                        out_at = Some(commit.epoch);
+                        out_at = Some(OutAt::of(commit));
                         break;
                     }
                 }
@@ -737,14 +736,14 @@ impl Engine {
                     break;
                 }
                 Err(_) => {
-                    out_at = Some(commit.epoch);
+                    out_at = Some(OutAt::of(commit));
                     // A group that replaced this one later on is joined.
                     let later =
                         |c: &&pb::GroupCommit| c.epoch > commit.epoch && replaces_call(channel, c);
                     if let Some(later) = commits.iter().rfind(later) {
                         lost = true;
                         replaced = true;
-                        out_at = Some(later.epoch);
+                        out_at = Some(OutAt::of(later));
                     } else {
                         refused = true;
                     }
@@ -903,7 +902,7 @@ impl Engine {
 
     fn try_call_welcomes(&mut self, channel: Id, mut candidates: Vec<pb::GroupCommit>) {
         let out_at = self.calls.get(&channel).and_then(|c| c.out_at);
-        candidates.retain(|c| out_at.is_none_or(|at| c.epoch >= at));
+        candidates.retain(|c| out_at.is_none_or(|at| c.epoch >= at.epoch));
         let Some(by) = candidates.pop() else {
             // Not added yet: a member adds this device once it is in the
             // room, or it starts a group of its own after the wait.

@@ -11,7 +11,7 @@ use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 use crate::sealed::random_below;
 use crate::{
     BTreeSet, Candidate, Change, ClientError, ENTRIES_PAGE, Engine, Event, Id, Pending,
-    decode_entry,
+    commit_frame, decode_entry, parse_group_id, replaces,
 };
 
 /// The changes are given back after up to this long, at random, so that of
@@ -351,7 +351,9 @@ impl Engine {
 
     /// Whether the server lost the slot's group: `page`, its commits from
     /// this device's step on, names a step the group is past, or one that
-    /// nobody reached commit by commit.
+    /// nobody reached commit by commit, or moves another group on from there.
+    /// A server takes a commit only to the group standing, or the first of one
+    /// that starts there, so the other group stands since before.
     pub(crate) fn group_lost(&self, slot: Id, page: &pb::Commits) -> bool {
         // A replica is only behind its hub.
         if self.is_reading() {
@@ -364,7 +366,15 @@ impl Engine {
             return false;
         };
         let at = group.epoch();
-        page.epoch < at
+        let another = page.commits.iter().any(|c| {
+            c.epoch == at
+                && !replaces(slot, c)
+                && commit_frame(&c.commit)
+                    .and_then(|(id, _)| parse_group_id(&id))
+                    .is_some_and(|(_, start)| start != group.start())
+        });
+        another
+            || page.epoch < at
             || (page.epoch - at >= STEPS_JUMPED && page.commits.iter().all(|c| c.epoch > at))
     }
 
@@ -422,6 +432,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::OutAt;
     use crate::tests::{T0, engine};
 
     #[test]
@@ -443,6 +454,45 @@ mod tests {
         e.restoring.lost.insert(7);
         e.tell_restored();
         assert_eq!(e.restoring.told, Restored::Over);
+    }
+
+    #[test]
+    fn where_a_device_came_to_be_out_counts_only_while_the_server_holds_it() {
+        let commit = |epoch, commit: &[u8]| pb::GroupCommit {
+            epoch,
+            commit: commit.to_vec(),
+            ..Default::default()
+        };
+        let out = OutAt::of(&commit(6, b"left"));
+        let stands = |epoch, commits: &[pb::GroupCommit]| {
+            out.stands(&pb::Commits {
+                epoch,
+                commits: commits.to_vec(),
+                ..Default::default()
+            })
+        };
+        // The server took that commit, so it stands past its epoch.
+        assert!(!stands(5, &[]) && !stands(6, &[commit(5, b"before")]));
+        assert!(stands(7, &[commit(5, b"before"), commit(6, b"left")]));
+        assert!(!stands(7, &[commit(6, b"another")]));
+        // A page that begins past it.
+        assert!(stands(40, &[commit(20, b"later")]));
+    }
+
+    #[test]
+    fn another_side_of_a_split_says_nothing_of_where_a_device_was_out() {
+        let mut r = crate::names_keys::Read::owned();
+        let (by, out) = (r.owner_key(), OutAt::of(&pb::GroupCommit::default()));
+        r.e.slots.entry(r.channel).or_default().out_at = Some(out);
+        let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+        assert_eq!(kept.slots[&r.channel].out_at, Some(out));
+        let entry = r.signed(&by, crate::names_keys::channel("theirs"), None);
+        let side = pb::Superseded {
+            entries: vec![entry],
+            ..Default::default()
+        };
+        assert!(r.e.give_way(side));
+        assert!(r.e.slots.values().all(|s| s.out_at.is_none()));
     }
 
     #[test]

@@ -229,6 +229,32 @@ impl Rounds {
     }
 }
 
+/// The commit at which a device last came to be in no group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OutAt {
+    pub(crate) epoch: u64,
+    /// The commit's SHA-256.
+    pub(crate) hash: [u8; 32],
+}
+
+impl OutAt {
+    pub(crate) fn of(commit: &pb::GroupCommit) -> Self {
+        Self {
+            epoch: commit.epoch,
+            hash: moose_core::encryption::envelope_hash(&commit.commit),
+        }
+    }
+
+    /// Whether the server that sent `page` still holds that commit, as far as
+    /// the page tells: one put back to an older backup has not come to its
+    /// epoch, or took another there, and its welcomes may lead elsewhere now.
+    /// A page that begins later holds no welcome from before either.
+    pub(crate) fn stands(&self, page: &pb::Commits) -> bool {
+        let mut there = page.commits.iter().filter(|c| c.epoch == self.epoch);
+        self.epoch < page.epoch && there.all(|c| Self::of(c) == *self)
+    }
+}
+
 /// A device that asked to be added anew to a group.
 pub(crate) struct Anew {
     /// The start of the group that held it: another one's first commit added
@@ -276,7 +302,6 @@ impl Engine {
     pub(crate) fn let_go(&mut self, slot: Id) -> Result<(), ClientError> {
         let s = self.slots.entry(slot).or_default();
         s.sent_commit = None;
-        s.out_at = s.group.as_ref().map(Group::epoch).or(s.out_at);
         let groups = [s.group.take(), s.previous.take()];
         for group in groups.into_iter().flatten() {
             Self::keep_keys(&mut self.channels, &group);

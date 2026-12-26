@@ -237,7 +237,7 @@ pub(crate) fn document_for(e: &Engine, identity: &SigningKey) -> Signed {
     sign_document(identity, &content)
 }
 
-fn channel(name: &str) -> Change {
+pub(crate) fn channel(name: &str) -> Change {
     Change::CreateChannel(pb::CreateChannel {
         name: name.into(),
         ..Default::default()
