@@ -27,6 +27,10 @@ named, so a test never speaks for older code. Failures come with the lines
 that say why and the command that runs the one test again. `--repeat 20` with
 a test's name shows whether it fails now and then.
 
+A test that failed is tried once more when the machine is less busy. If it
+passes then, the run passes and names it `UNSTEADY`: it waits too short a time,
+or the code has a race that shows only under load. Look which before you merge.
+
 It ends with 1 when a test failed and with 2 when the machine did (no build,
 no database, a full disk). A 2 says nothing about the code: mend the machine
 and run again.

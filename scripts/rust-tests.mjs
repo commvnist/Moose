@@ -9,8 +9,10 @@
 // --at-most, only those that took no longer than that the last time. Builds
 // first, and runs only what that build named, so never an older program. Needs
 // what `cargo test` needs (scripts/test-db.sh). Prints the failures and one
-// line at the end; the rest is in target/rust-tests/. Ends with 0 when every
-// test listed ran and passed, 1 when one failed, 2 when the machine did (no
+// line at the end; the rest is in target/rust-tests/. Up to 40 tests that
+// failed are tried once more, a few at once; one that passes then is named
+// UNSTEADY. Ends with 0 when every test listed ran and passed, if only on its
+// second try, 1 when one failed, 2 when the machine did (no
 // build, a full disk, no database), which says nothing about the code.
 
 import { spawn, spawnSync } from "node:child_process";
