@@ -2164,6 +2164,25 @@ test("a connection that has sent nothing for a minute asks its server something,
   expect(await at(120_000)).toBe(2);
 });
 
+test("a new message notifies and counts as unread on a device whose clock is ten minutes fast", async ({ context }) => {
+  await device(context, false, {
+    notify: { on: true, text: true, levels: {}, push: null, tokens: {} },
+    conversations: [{ conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 }],
+  });
+  const app = await tab(context);
+  await app.worker.evaluate(() => {
+    const { postMessage: tell } = globalThis;
+    globalThis.postMessage = ((m: any, ...more: []) => (m?.type === "notify" && ((globalThis as any).notified ??= []).push(m.body), tell(m, ...more))) as typeof tell;
+    // As where this device just came into the conversation.
+    delete (globalThis as any).inside.saved().read;
+  });
+  const now = ago(0) - 600;
+  await says(app, HOME, { space: "7", clock: { serverAhead: -600 } });
+  await says(app, HOME, { space: "7", events: [message(1, "written before", { serverTime: now - 300 }), message(2, "just now", { serverTime: now + 60 })] });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).notified ?? [])).toEqual(["just now"]);
+  await expect.poll(() => app.worker.evaluate((room) => (globalThis as any).inside.homeScreen().conversations.find((c: any) => c.key === room)?.count, ROOM)).toBe(1);
+});
+
 test("a connection whose server no longer answers is closed and made again", async ({ context }) => {
   await device(context);
   const app = await tab(context);

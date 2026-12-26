@@ -6051,12 +6051,25 @@ function readSoon() {
   }, 2000);
 }
 
-function marksOf(place: string): ReadMarks | null {
+/// The server's time (Unix seconds), by which messages are stamped: this
+/// device's clock may be wrong.
+const serverNow = (k: Keeper) => Date.now() / 1000 + (k.screen.view?.serverAhead ?? 0);
+
+/// Places first counted before the server's time was known, by this device's
+/// clock alone: put right once it is.
+const unclocked = new Set<string>();
+
+function marksOf(place: string, k: Keeper): ReadMarks | null {
   if (!saved) return null;
   saved.read ??= {};
+  const ahead = k.screen.view?.serverAhead ?? null;
   let marks = saved.read[place];
   if (!marks) {
-    marks = saved.read[place] = { since: Math.floor(Date.now() / 1000), channels: {} };
+    marks = saved.read[place] = { since: Math.floor(serverNow(k)), channels: {} };
+    if (ahead === null) unclocked.add(place);
+    readSoon();
+  } else if (ahead !== null && unclocked.delete(place)) {
+    marks.since += Math.floor(ahead);
     readSoon();
   }
   return marks;
@@ -6069,7 +6082,7 @@ function markSeen() {
   const place = atHome ? selected : active;
   if (place !== viewing.place) return;
   const k = atHome ? findSpace(place) : conns.get(place);
-  const marks = k && marksOf(place);
+  const marks = k && marksOf(place, k);
   if (!k || !marks) return;
   const channels = atHome ? Object.keys(k.screen.messages).map(Number) : viewing.channel === null ? [] : [viewing.channel];
   for (const channel of channels) {
@@ -6089,7 +6102,7 @@ function markSeen() {
 function badges(place: string, k: Keeper): { channels: Record<number, Badge>; count: number; mentions: number } {
   const out = { channels: {} as Record<number, Badge>, count: 0, mentions: 0 };
   const me = k.screen.view?.me;
-  const marks = me ? marksOf(place) : null;
+  const marks = me ? marksOf(place, k) : null;
   if (!me || !marks) return out;
   const session = k.screen.view?.community ? sessionIn(k) : null;
   const now = Date.now();
@@ -6394,7 +6407,7 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
   if (view && m.sender === view.me && m.thread) wroteIn(place, m);
   if (statuses.isDnd()) return;
   if (!notify?.on || !view || m.sender === view.me || m.held || blocked().has(m.sender)) return;
-  if (Date.now() / 1000 - m.serverTime > NOTIFY_FRESH_SECONDS) return;
+  if (serverNow(k) - m.serverTime > NOTIFY_FRESH_SECONDS) return;
   const level = levelIn((p) => placesNow().get(p), place, m.channel, levelOf(place, conversation), Date.now());
   if (level === "none") return;
   const mention = sessionIn(k)?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
