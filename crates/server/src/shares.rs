@@ -123,6 +123,23 @@ struct Sums {
     people: HashMap<Vec<u8>, Sum>,
     servers: HashMap<String, Sum>,
     accounts: HashMap<Vec<u8>, Sum>,
+    /// What was taken since that the next reading may miss.
+    taken: Vec<Counted>,
+    /// Whether rows are being read just now.
+    reading: bool,
+    /// Whether these may count a file twice, stored as they were read.
+    doubtful: bool,
+}
+
+/// What a [`Taken`] counts in.
+struct Counted {
+    nth: u64,
+    person: Option<Vec<u8>>,
+    server: Option<String>,
+    account: Option<Vec<u8>>,
+    size: u64,
+    /// Stored while rows were being read, which may not have found it.
+    stored: bool,
 }
 
 /// The bytes of every [`Taken`] there is, and of all there ever were.
@@ -130,43 +147,48 @@ struct Sums {
 struct Storing {
     now: u64,
     ever: u64,
+    /// How many of them.
+    times: u64,
 }
 
 /// Bytes counted as a holder's, until they are kept or, dropped, taken
 /// back: what wasn't stored in the end counts against no one.
 pub struct Taken {
     shares: Arc<Shares>,
-    person: Option<Vec<u8>>,
-    server: Option<String>,
-    account: Option<Vec<u8>>,
+    /// Which of the sums' `taken` it is.
+    nth: u64,
     size: u64,
-    /// The bytes it began with.
-    begun: u64,
-    /// When the sums they were counted in were read.
-    read_at: Option<Instant>,
+    kept: bool,
 }
 
 impl Taken {
     /// They are stored.
     pub fn keep(mut self) {
-        self.size = 0;
+        self.kept = true;
     }
 }
 
 impl Drop for Taken {
     fn drop(&mut self) {
         let mut sums = self.shares.sums.lock().expect("sums lock");
-        self.shares.storing.lock().expect("storing lock").now -= self.begun;
-        // Sums read since hold only what is stored.
-        if self.size > 0 && sums.read_at == self.read_at {
-            sums.change(self, |sum| sum.all = sum.all.saturating_sub(self.size));
+        self.shares.storing.lock().expect("storing lock").now -= self.size;
+        let Some(at) = sums.taken.iter().position(|t| t.nth == self.nth) else {
+            return;
+        };
+        if self.kept && sums.reading {
+            sums.taken[at].stored = true;
+            return;
+        }
+        let taken = sums.taken.swap_remove(at);
+        if !self.kept {
+            sums.change(&taken, |sum| sum.all = sum.all.saturating_sub(taken.size));
         }
     }
 }
 
 impl Sums {
     /// Does `change` to each sum that `taken` counts in.
-    fn change(&mut self, taken: &Taken, change: impl Fn(&mut Sum)) {
+    fn change(&mut self, taken: &Counted, change: impl Fn(&mut Sum)) {
         change(&mut self.all);
         if let Some(person) = &taken.person {
             change(self.people.entry(person.clone()).or_default());
@@ -177,6 +199,25 @@ impl Sums {
         if let Some(account) = &taken.account {
             change(self.accounts.entry(account.clone()).or_default());
         }
+    }
+
+    /// Rows are about to be read: they hold all that is stored by now.
+    fn reading(&mut self) {
+        self.taken.retain(|taken| !taken.stored);
+        self.reading = true;
+        self.doubtful = !self.taken.is_empty();
+    }
+
+    /// Takes `read`, what the rows held, for these, with what was being
+    /// stored meanwhile.
+    fn now(&mut self, mut read: Sums) {
+        for taken in &self.taken {
+            read.change(taken, |sum| sum.add(taken.size, false));
+        }
+        read.taken = std::mem::take(&mut self.taken);
+        read.taken.retain(|taken| !taken.stored);
+        read.doubtful = self.doubtful;
+        *self = read;
     }
 
     /// What `holder` holds, where what was held before the parts doesn't
@@ -325,21 +366,29 @@ impl Shares {
             Holder::Person(p, _) => (Some(key(p)), None, None),
             Holder::Server(s, account) => (None, Some((*s).to_owned()), account.map(key)),
         };
-        let taken = Taken {
-            shares: self.clone(),
+        let nth = {
+            let mut storing = self.storing.lock().expect("storing lock");
+            storing.now += size;
+            storing.ever += size;
+            storing.times += 1;
+            storing.times
+        };
+        let counted = Counted {
+            nth,
             person,
             server,
             account,
             size,
-            begun: size,
-            read_at: sums.read_at,
+            stored: false,
         };
-        let mut storing = self.storing.lock().expect("storing lock");
-        storing.now += size;
-        storing.ever += size;
-        drop(storing);
-        sums.change(&taken, |sum| sum.add(size, false));
-        taken
+        sums.change(&counted, |sum| sum.add(size, false));
+        sums.taken.push(counted);
+        Taken {
+            shares: self.clone(),
+            nth,
+            size,
+            kept: false,
+        }
     }
 
     /// Counts `size` bytes `who` uploaded as sent in a conversation, from
@@ -435,7 +484,7 @@ impl Shares {
         }
         let mut no = NoRoom::Full;
         let mut held = Held::default();
-        let mut gone = false;
+        let mut again = false;
         // A refusal goes by sums as they are now.
         for within in [None, Some(SUMS_KEPT_TO_REFUSE), Some(Duration::ZERO)] {
             match (within, self.age()) {
@@ -464,16 +513,17 @@ impl Shares {
                 // What they sent may be gone, deleted by others: they are
                 // refused for no more than conversations hold just now.
                 let most = held.all.saturating_add(way);
-                gone = held.own > most;
+                again = held.own > most;
                 if within == Some(Duration::ZERO) {
                     held.own = held.own.min(most);
                 }
             }
+            again |= sums.doubtful;
             match self.fits(holder, size, used, held, past) {
                 Ok(()) => return Ok(Ok(take(&mut sums))),
                 Err(e) => no = e,
             }
-            if within.is_some() && !gone {
+            if within.is_some() && !again {
                 break;
             }
         }
@@ -593,6 +643,7 @@ impl Shares {
         // a copy's note of a file it lacks, and takes no room. One sent in a
         // conversation names nobody, and is among all of them alone.
         type Row = (Option<Vec<u8>>, Option<String>, Option<Vec<u8>>, bool, i64);
+        self.sums.lock().expect("sums lock").reading();
         let rows: Vec<Row> = sqlx::query_as(
             "SELECT CASE WHEN b.token_expires <> 0 THEN nullif(b.uploader, '') END,
                CASE WHEN b.token_expires = 0 THEN s.moved_from END,
@@ -625,7 +676,7 @@ impl Shares {
                 sums.accounts.entry(account).or_default().add(size, before);
             }
         }
-        *self.sums.lock().expect("sums lock") = sums;
+        self.sums.lock().expect("sums lock").now(sums);
         Ok(())
     }
 
@@ -697,6 +748,33 @@ mod tests {
             .own
         };
         assert_eq!(held(&shares.sums.lock().unwrap()), 0);
+    }
+
+    /// Files are stored while the rows are read, which may find them or not:
+    /// they count either way, until taken back or read again.
+    #[tokio::test]
+    async fn a_file_taken_while_the_sums_are_read_counts() {
+        let shares = shares().await;
+        let who = moose_core::keys::SigningKey::from_seed(&[1; 32]).public();
+        let holder = Holder::Person(&who, false);
+        let sums = || shares.sums.lock().unwrap();
+        let take = |size| shares.count(&mut sums(), &holder, size);
+        let (before, dropped) = (take(1), take(2));
+        take(4).keep();
+        sums().reading();
+        before.keep();
+        take(8).keep();
+        let storing = take(16);
+        // Only the 4 were there when the rows were read.
+        let mut read = Sums::default();
+        read.all.add(4, false);
+        sums().now(read);
+        assert_eq!(sums().all.all, 4 + 1 + 2 + 8 + 16);
+        drop(dropped);
+        assert_eq!(sums().all.all, 4 + 1 + 8 + 16);
+        storing.keep();
+        assert!(sums().taken.is_empty());
+        assert_eq!(sums().people[who.as_bytes().as_slice()].all, 1 + 8 + 16);
     }
 
     async fn shares() -> Arc<Shares> {
