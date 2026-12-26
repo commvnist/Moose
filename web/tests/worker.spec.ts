@@ -716,6 +716,36 @@ test("a request that went as another tab renewed the sign-in goes again with the
   expect(answer).toEqual({ key: "a key", went: ["Bearer the old", "Bearer the new"] });
 });
 
+test("what a person chose shows, and is answered, only once it is kept", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const order = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const next = "A".repeat(43);
+    g.inside.saved().keyNotices = [{ old: "an old key", next, name: "Bea", at: Date.now(), seen: false }];
+    g.inside.push();
+    await new Promise((done) => setTimeout(done, 200));
+    const seen: string[] = [];
+    const at = g.inside.store();
+    const save = at.save.bind(at);
+    at.save = async (...all: unknown[]) => {
+      await new Promise((done) => setTimeout(done, 300));
+      await save(...all);
+      seen.push("kept");
+    };
+    const tell = g.postMessage.bind(g);
+    g.postMessage = (said: any) => {
+      if (said.id === 9_999) seen.push("answered");
+      else if (said.type === "screen" || said.type === "changes") seen.push("shown");
+      tell(said);
+    };
+    await g.onmessage({ data: { id: 9_999, request: { op: "keyChangeSeen", identity: "00".repeat(32) } } });
+    return seen;
+  });
+  expect(order[0]).toBe("kept");
+  expect(order.at(-1)).toBe("answered");
+});
+
 /// Files chosen in `ROOM`, and what the engine is told of those sent.
 async function choosing(one: Tab) {
   await one.worker.evaluate((room) => {

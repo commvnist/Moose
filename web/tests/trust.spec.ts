@@ -234,6 +234,8 @@ test("two people from two servers see one number on each other's card and as fri
     const number = await onCard(ada, "Ben");
     expect(await onCard(ben, "Ada")).toBe(number);
     await ben.getByRole("dialog", { name: "Verify Ada" }).getByRole("button", { name: "Mark as verified" }).click();
+    // It says so once it is kept.
+    await expect(ben.getByRole("dialog", { name: "Verify Ada" }).getByText("You verified Ada.")).toBeVisible();
     await ada.reload();
     await ben.reload();
 
@@ -252,6 +254,8 @@ test("two people from two servers see one number on each other's card and as fri
     // Checked on the card, it counts for the friend, and the other way round.
     await expect(ben.getByRole("dialog", { name: "Verify Ada" }).getByText("You verified Ada.")).toBeVisible();
     await ada.getByRole("dialog", { name: "Verify Ben" }).getByRole("button", { name: "Mark as verified" }).click();
+    // It says so once it is kept.
+    await expect(ada.getByRole("dialog", { name: "Verify Ben" }).getByText("You verified Ben.")).toBeVisible();
     await ada.reload();
     await ada.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Book club/ }).click();
     await cardOf(ada, /Ben/);

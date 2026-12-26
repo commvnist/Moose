@@ -2520,22 +2520,25 @@ function push() {
   });
 }
 
-/// How long a received message may wait to be shown for its write beside
-/// the account; past it, it is shown, and the next save takes it.
+/// How long a received message or a choice may wait to be shown for its
+/// write; past it, it is shown, and the next save takes it.
 const SHOWN_WRITTEN_MS = 2_000;
 
-/// Resolves once what was received so far is on the disk (`Store.onDisk`),
-/// so that what is shown is there at the next start, whenever the app
-/// ends; null when it is.
+/// Resolves once what was received so far (`Store.onDisk`) or chosen here is
+/// on the disk, so that what is shown is there at the next start, whenever
+/// the app ends; null when it is.
 function onDisk(): Promise<void> | null {
-  if (!store?.onDisk()) return null;
+  const waits = () => store?.onDisk() ?? choosing;
+  if (!waits()) return null;
   return (async () => {
     const until = performance.now() + SHOWN_WRITTEN_MS;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<void>((r) => (timer = setTimeout(r, SHOWN_WRITTEN_MS)));
-    for (let writing = store?.onDisk(); writing && performance.now() < until; writing = store?.onDisk()) {
-      if ((await Promise.race([writing.then(() => "written"), late.then(() => "late")])) === "late") {
-        console.error(`moose: received messages are shown before they are on the disk, which took over ${SHOWN_WRITTEN_MS} ms`);
+    for (let writing = waits(); writing && performance.now() < until; writing = waits()) {
+      // A choice that couldn't be kept shows beside why (`notStored`).
+      const written = () => "written";
+      if ((await Promise.race([writing.then(written, written), late.then(() => "late")])) === "late") {
+        console.error(`moose: received messages or a choice are shown before they are on the disk, which took over ${SHOWN_WRITTEN_MS} ms`);
         break;
       }
     }
@@ -5434,7 +5437,7 @@ function forget(host: string) {
   delete saved.servers[host];
   waiting.delete(host);
   saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now(), undefined)) as ListEntry[];
-  void persist();
+  keepChoice();
   void syncList();
   push();
 }
@@ -5724,7 +5727,7 @@ function addToList(host: string, root?: string) {
   const member = !!root && present(saved.members ?? []).some((m) => m.root === root);
   const extra = JSON.stringify(root ? { root, member } : {});
   saved.list = JSON.parse(mark_entry(JSON.stringify(saved.list), "server", host, true, Date.now(), extra)) as ListEntry[];
-  void persist();
+  keepChoice();
   void syncList();
 }
 
@@ -5734,7 +5737,7 @@ function markLeft(host: string, root?: string) {
   if (!saved) return;
   const extra = JSON.stringify({ ...(root ? { root } : {}), left: true });
   saved.list = JSON.parse(mark_entry(JSON.stringify(saved.list), "server", host, true, Date.now(), extra)) as ListEntry[];
-  void persist();
+  keepChoice();
   void syncList();
 }
 
@@ -5742,6 +5745,19 @@ async function persist() {
   await saver.save().catch((error: unknown) => {
     if (error instanceof StaleKey) stale();
     throw error;
+  });
+}
+
+/// What a person chose, being kept: what shows it waits (`onDisk`).
+let choosing: Promise<void> | null = null;
+
+/// Keeps what a person chose before it shows, so that whoever closes the app
+/// once they see it finds it at the next start.
+function keepChoice() {
+  const kept = persist();
+  choosing = kept;
+  void kept.finally(() => {
+    if (choosing === kept) choosing = null;
   });
 }
 
@@ -6249,7 +6265,7 @@ const statuses = new Statuses({
   mark(kind, on, fields) {
     if (!saved) return;
     saved.status = JSON.parse(mark_entry(JSON.stringify(saved.status ?? []), "kind", kind, on, Date.now(), JSON.stringify(fields))) as StatusEntry[];
-    void persist();
+    keepChoice();
     void syncVault("status");
   },
   act(at, act) {
@@ -6325,7 +6341,7 @@ function chooseStrict(choices: StrictChoice[], on: boolean) {
   for (const choice of choices) if (before[choice] !== on) list = mark_entry(list, "choice", choice, on, Date.now(), "{}");
   saved.strict = JSON.parse(list) as StrictEntry[];
   strictChanged(before);
-  void persist();
+  keepChoice();
   void syncVault("strict");
 }
 
@@ -8960,7 +8976,7 @@ function setFriend(identity: string, fields: FriendFields, at = Date.now()) {
   saved.friends = JSON.parse(
     mark_entry(JSON.stringify(saved.friends), "identity", identity, true, at, JSON.stringify({ ...kept, ...fields })),
   ) as FriendEntry[];
-  void persist();
+  keepChoice();
   void syncVault("friends");
 }
 
@@ -9105,7 +9121,7 @@ function setVerified(identity: string, verified: boolean) {
   ) as VerifiedEntry[];
   // Checking the number again settles any notice that it changed.
   if (verified) for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
-  void persist();
+  keepChoice();
   void syncVault("verified");
   push();
 }
@@ -9186,7 +9202,7 @@ function holdForKnownChanges() {
 function keyChangeSeen(identity: string) {
   if (!saved) return;
   for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
-  void persist();
+  keepChoice();
   void tellFriends();
   push();
 }
@@ -9305,7 +9321,7 @@ const keyChecks = new KeyChecks({
   keep(doubts) {
     if (!saved) return;
     saved.keyDoubts = doubts;
-    void persist();
+    keepChoice();
     push();
   },
 });
@@ -10731,7 +10747,7 @@ function dropConversation(key: string) {
     mark_entry(JSON.stringify(saved.conversations), "conversation", key, false, Date.now(), "{}"),
   ) as ConversationEntry[];
   stopConversation(key);
-  void persist();
+  keepChoice();
   void syncVault("conversations");
   push();
 }
@@ -17577,7 +17593,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const kept = keptOf(c);
       if (kept) {
         kept.links = { ...kept.links, [invite_id(code)]: named };
-        void persist();
+        keepChoice();
       }
       return linkFor(named);
     }
