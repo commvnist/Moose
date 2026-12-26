@@ -13331,7 +13331,19 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     // the member whose app relayed it.
     await post.hover();
     await post.getByRole("button", { name: "Reply", exact: true }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Replying to" })).toContainText("Replying to Deploys");
+    const replying = page.getByRole("status").filter({ hasText: "Replying to" });
+    await expect(replying).toContainText("Replying to Deploys");
+    // Escape takes back whom it answers and keeps the words.
+    await box.fill("Thanks");
+    await box.press("Escape");
+    await expect(replying).toHaveCount(0);
+    await expect(box).toHaveValue("Thanks");
+    await post.hover();
+    await post.getByRole("button", { name: "Reply", exact: true }).click();
+    await expect(replying).toContainText("Replying to Deploys");
+    // The Enter that ends a word being composed, as in Japanese, sends nothing.
+    await box.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+    await expect(box).toHaveValue("Thanks");
     await send(page, "Thanks");
     const thanks = log(page).locator(".message", { hasText: "Thanks" });
     await expect(thanks.locator(".replied")).toHaveText(/^Deploys/, { timeout: 30_000 });
