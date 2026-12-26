@@ -124,7 +124,7 @@ export function ownFile({ platform, arch, appImage, appDir, resources }) {
 }
 
 /** The app's own updates, kept in `dir`. `get` fetches a file of a release,
- * giving its parts to `take`, and answers the status.
+ * giving its parts to `take`, and answers the status; it fails once `ended`.
  */
 export class Installs {
   /** @type {Kept} */
@@ -132,12 +132,14 @@ export class Installs {
   #busy = false;
   /// Ends with what is under way.
   #done = Promise.resolve();
+  /// Ends what is under way before it is done.
+  #ending = new AbortController();
 
   /** @param {{
    *   dir: string, name: string, current: string,
    *   signers: () => Promise<string>,
    *   newest: () => Promise<string | null>,
-   *   get: (version: string, file: string, take: (part: Uint8Array) => void) => Promise<number>,
+   *   get: (version: string, file: string, take: (part: Uint8Array) => void, ended: AbortSignal) => Promise<number>,
    *   now?: () => number,
    *   room?: (folder: string) => Promise<string | null>,
    * }} io */
@@ -208,7 +210,7 @@ export class Installs {
     const file = async (/** @type {string} */ name) => {
       /** @type {Uint8Array[]} */
       const parts = [];
-      const status = await this.io.get(version, name, withinLimit((part) => parts.push(part)));
+      const status = await this.io.get(version, name, withinLimit((part) => parts.push(part)), this.#ending.signal);
       return { status, bytes: Buffer.concat(parts) };
     };
     try {
@@ -266,6 +268,7 @@ export class Installs {
   #begin() {
     let over = () => {};
     this.#busy = true;
+    this.#ending = new AbortController();
     this.#done = new Promise((resolve) => (over = resolve));
     return () => {
       this.#busy = false;
@@ -289,7 +292,7 @@ export class Installs {
         if (size > LARGEST) throw new Error("too large");
         hash.update(part);
         writeSync(into, part);
-      });
+      }, this.#ending.signal);
       if (status !== 200) throw new Error(`answered ${status}`);
       if (hash.digest("hex") !== signed.hash) throw new Error("isn't the file that was signed");
       fsyncSync(into);
@@ -309,8 +312,13 @@ export class Installs {
    * @param {boolean} hidden whether the app is in the tray, to come back there
    * @param {number} within how long to wait for the page's answer
    * @param {() => boolean} still whether it may still be done after that
+   * @param {boolean} first whether the person asked for it: a look or a download under way, which can take hours, is ended for it
    */
-  async take(hidden, within = 60_000, still = () => true) {
+  async take(hidden, within = 60_000, still = () => true, first = false) {
+    while (first && this.#busy) {
+      this.#ending.abort();
+      await this.#done;
+    }
     const { ready } = this.kept;
     if (!ready || this.#busy) return null;
     const done = this.#begin();

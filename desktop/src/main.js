@@ -409,7 +409,7 @@ const installs = () => {
     current: app.getVersion(),
     signers: () => readFile(signersPath(), "utf8"),
     newest: async () => versionAt(await newestRelease()),
-    get: (version, file, take) => releaseGet(version, file, take, AbortSignal.timeout(file === name ? FILE_MS : WHOLE_MS)),
+    get: (version, file, take, ended) => releaseGet(version, file, take, AbortSignal.any([ended, AbortSignal.timeout(file === name ? FILE_MS : WHOLE_MS)])),
   });
 };
 

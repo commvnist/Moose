@@ -58,7 +58,7 @@ export function selfUpdate(installs, on) {
     try {
       const own = process.env.APPIMAGE ?? "";
       full = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own)], ROOM_GB * 1e9);
-      const file = full ? null : await installs.take(hidden, within, still);
+      const file = full ? null : await installs.take(hidden, within, still, !hidden);
       if (!file) {
         leaving = false;
         if (full) tell();
@@ -193,6 +193,8 @@ export function selfUpdate(installs, on) {
     await look(version);
     fetching = false;
     on.changed();
+    // The one that was ready was chosen meanwhile.
+    if (leaving) return;
     if (full) return tell();
     if (installs.kept.ready?.version !== version || !(await apply(false))) notNow(`${APP} couldn't get version ${version}`, "Check your connection and try again later.");
   }
