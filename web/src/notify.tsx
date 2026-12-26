@@ -523,6 +523,7 @@ const WHO_LEARNS = phonePush
 export function NotificationSettings({ client }: { client: Client }) {
   const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
   const notify = screen?.notify;
+  const hidden = screen?.strict.hidePush === true;
   const servers: ServerTab[] = screen?.servers.filter((s) => s.member) ?? [];
   const [asked, setAsked] = useState(false);
   useSyncExternalStore(onPhone, () => phoneState);
@@ -621,13 +622,16 @@ export function NotificationSettings({ client }: { client: Client }) {
       <label className="toggle">
         <input
           type="checkbox"
-          checked={notify?.text !== false}
-          disabled={!notify?.on}
+          checked={notify?.text !== false && !hidden}
+          disabled={!notify?.on || hidden}
           onChange={(e) => void client.request({ op: "notify", text: e.target.checked })}
         />
         <span>
           <strong>Show message text</strong>
-          <small className="muted">Off, a notification says only who wrote and where.</small>
+          <small className="muted">
+            Off, a notification says only who wrote and where.
+            {hidden && " “Hide text and sender in notifications” sets this: not even that shows."}
+          </small>
         </span>
       </label>
       {servers.length > 0 && (

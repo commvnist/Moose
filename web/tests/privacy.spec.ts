@@ -149,6 +149,7 @@ const helpers = {
   set: { friends: ["Ben", "Cleo", "Dan", "Eve", "Finn"].map(friend), needed: 3, dropsAt: null },
   ended: false, lapsed: false, givesAt: null, changed: [], asked: [], handed: [], ownServer: false, candidates: [], helping: [], finishing: false,
 };
+const off = { on: false, text: true, levels: {}, push: null, refused: [] };
 const link = { friendLink: "https://here.example/friend#ada@here.example" };
 const mallory = { identity: "b", name: "Mallory", address: "mallory@else.example", since: 1_700_000_000 };
 const full = { ...home([me, other], null), helpers } as unknown as Screen["home"];
@@ -294,6 +295,28 @@ test("each stricter choice stands with its cost, and is made alone or with all o
   await expect.poll(async () => (await askedFor(page, "strict")).at(-1)).toEqual({ op: "strict", choices: [...STRICT_CHOICES], on: true });
 });
 
+test("what another stricter choice sets or keeps back is said where it shows", async ({ page }) => {
+  const strict = strictOf([{ choice: "noStrangers", addedAt: 1 }, { choice: "hidePush", addedAt: 1 }]);
+  const notify = { ...off, on: true };
+  const text = page.getByRole("checkbox", { name: /^Show message text/ });
+  const untold = page.getByText("you aren't told when someone adds you by it");
+  await open(page, { notify }, link);
+  await expect((await privacy(page)).getByRole("region", { name: "Your friend link" })).toBeVisible();
+  await expect(untold).toHaveCount(0);
+  await page.getByRole("button", { name: "Notifications", exact: true }).click();
+  await expect(text).toBeChecked();
+  await expect(text).toBeEnabled();
+  await page.unrouteAll();
+  await open(page, { notify, strict }, link);
+  await expect((await privacy(page)).getByRole("region", { name: "Your friend link" })).toContainText("you aren't told when someone adds you by it");
+  await look(page, "169-friend-link-no-strangers", true);
+  await page.getByRole("button", { name: "Notifications", exact: true }).click();
+  await expect(text).toBeDisabled();
+  await expect(text).not.toBeChecked();
+  await expect(page.getByText("“Hide text and sender in notifications” sets this")).toBeVisible();
+  await look(page, "168-text-hidden");
+});
+
 test("a choice about the lock asks for a PIN on a device without one", async ({ page }) => {
   const strict = strictOf([{ choice: "lockAway", addedAt: 1 }]);
   await open(page, { strict });
@@ -308,8 +331,6 @@ test("a choice about the lock asks for a PIN on a device without one", async ({ 
 // -- Notifications ---------------------------------------------------------------
 
 const talk = { ...home([me], null), conversations: [{ key: "k", kind: "direct", name: "Bea", host: "here.example", other: null, unread: false, count: 0, muted: false, call: null, replaced: false, mentions: 0, heard: true }] } as unknown as Screen["home"];
-const off = { on: false, text: true, levels: {}, push: null, refused: [] };
-
 /// `says`: what the browser's own question is answered with.
 async function browserAsks(page: Page, says: NotificationPermission) {
   await page.addInitScript((says) => {
