@@ -2420,7 +2420,8 @@ test.describe.serial("a community from its setup link", () => {
     await beaChats.getByRole("button", { name: "Friends" }).click();
     await expect(bea.getByRole("region", { name: "Your friends" })).toContainText("Erin");
     const pending = bea.getByRole("region", { name: "Friend requests" });
-    await expect(pending).toContainText("Finn", { timeout: 30_000 });
+    // Well before the app gives up on Sam's home, 30 seconds after it asked.
+    await expect(pending).toContainText("Finn", { timeout: 15_000 });
     await expect(pending).not.toContainText(/erin\d{4}@localhost/);
     await bea.context().unroute(unconfirmed);
     await bea.reload();
