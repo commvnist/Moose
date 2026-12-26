@@ -919,6 +919,8 @@ struct Walk {
     states: std::collections::HashMap<Vec<u8>, String>,
     /// How often each step was seen, so that the walk shows what it covers.
     seen: std::collections::BTreeMap<(String, String), u32>,
+    /// How often every friend took back their yes to one that was given.
+    taken_back: u32,
     /// How many devices had what gives them the account.
     had: u32,
 }
@@ -975,7 +977,13 @@ async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request(
         let slot = dice.below(4) as usize;
         case.asks.0 = devices[which].0;
         let mut ends = false;
-        let what = dice.below(1000);
+        // For a while now and then a device only asks, so that a yes comes
+        // long after that.
+        let quiet = (nth / 100) % 3 == 1 && nth % 100 < 45;
+        let what = match dice.below(1000) {
+            260.. if quiet => 0,
+            what => what,
+        };
         match what {
             0..260 => {
                 let ago = if which == 2 {
@@ -1014,12 +1022,22 @@ async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request(
                 let status = case.passes(slot).await;
                 assert!([204, 403, 404].contains(&status), "step {nth}: {status}");
             }
-            900..925 => {
+            900..915 => {
                 let found = case.looks("owner", &case.friends[slot]).await["found"].clone();
                 for request in found["requests"].as_array().into_iter().flatten() {
                     let ago = now() as f64 - request["asked"].as_f64().unwrap();
                     assert!(clock - ago >= walk.over - 2.0, "step {nth}: {ago}");
                 }
+            }
+            // They all learn that it isn't the person.
+            915..925 => {
+                let given = walk.states.values().any(|state| state == "given");
+                for slot in 0..4 {
+                    case.asks.0 = devices[yes[slot]].0;
+                    let status = case.says(slot, "no").await;
+                    assert!([204, 404].contains(&status), "step {nth}: {status}");
+                }
+                walk.taken_back += u32::from(given);
             }
             925..929 => {
                 let stop = "/v1/account/helpers/stop";
@@ -1121,8 +1139,8 @@ async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request(
         walk.states = states;
     }
     println!(
-        "seed {seed}, {steps} steps: {:?}, {} answers gave the account",
-        walk.seen, walk.had
+        "seed {seed}, {steps} steps: {:?}, {} answers gave the account, {} taken back after",
+        walk.seen, walk.had, walk.taken_back
     );
     // It walked where it matters.
     for (from, to) in [
@@ -1133,5 +1151,10 @@ async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request(
         let seen = walk.seen.get(&(from.into(), to.into())).copied();
         assert!(seen.unwrap_or_default() >= 5, "{from} to {to}: {seen:?}");
     }
-    assert!(walk.had >= 5, "{}", walk.had);
+    assert!(
+        walk.had >= 5 && walk.taken_back >= 1,
+        "{} {}",
+        walk.had,
+        walk.taken_back
+    );
 }
