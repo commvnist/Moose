@@ -47,6 +47,9 @@ export function selfUpdate(installs, on) {
   /** @type {string | null} */
   let full = null;
   let toldFull = false;
+  /// The version the person asked for that came during a call, until they were asked again.
+  /** @type {string | null} */
+  let wanted = null;
   let unseenSince = Date.now();
 
   /// Puts the version that is ready in place and ends the app, which opens
@@ -99,7 +102,7 @@ export function selfUpdate(installs, on) {
         detail: `The new version needs ${ROOM_GB === 1 ? "1 GB" : "500 MB"} free where this folder is: ${where}. Nothing was changed.`,
       }, () => answered("offered", null));
     }
-    const say = toSay(installs.kept, { failed, asks: ASKS });
+    const say = wanted && !failed && installs.kept.ready?.version === wanted ? { what: "ready", version: wanted } : toSay(installs.kept, { failed, asks: ASKS });
     if (!say) return;
     const { what, version } = say;
     if (what === "tell") return on.tell(version);
@@ -117,10 +120,12 @@ export function selfUpdate(installs, on) {
     if (what === "ready") {
       return ask(over, {
         type: "question",
-        buttons: ["Install Now", "At the Next Start"],
+        // Without the person's yes to updates, a start installs none.
+        buttons: ["Install Now", installs.kept.auto ? "At the Next Start" : "Later"],
         message: `${APP} ${version} is ready`,
         detail: `${APP} closes, installs it and opens again. This takes about a minute.`,
       }, async (answer) => {
+        wanted = null;
         await answered("offered", version);
         if (answer === 0) await restart();
       });
@@ -198,6 +203,8 @@ export function selfUpdate(installs, on) {
     // The one that was ready was chosen meanwhile.
     if (leaving) return;
     if (full) return tell();
+    // It can have taken hours, and a call may have begun since.
+    if (installs.kept.ready?.version === version && on.busy()) return void (wanted = version);
     if (installs.kept.ready?.version !== version || !(await apply(false))) notNow(`${APP} couldn't get version ${version}`, "Check your connection and try again later.");
   }
 
@@ -242,6 +249,10 @@ export function selfUpdate(installs, on) {
       tell();
     },
     tell,
+    /** The page is in no call any more, and sends nothing. */
+    free() {
+      if (wanted) tell();
+    },
     /** @returns {import("electron").MenuItemConstructorOptions[]} */
     items() {
       const { ready, waiting, auto } = installs.kept;

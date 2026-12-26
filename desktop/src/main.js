@@ -800,6 +800,7 @@ ipcMain.handle("moose:restartable", (event, /** @type {unknown} */ can, /** @typ
   if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
   restartable = can === true ? event.sender : null;
   busy = isBusy === true ? event.sender : null;
+  if (!busy) updates?.free();
 });
 
 /// The updates that install themselves (selfUpdate.js), where they can.

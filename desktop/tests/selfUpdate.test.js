@@ -144,6 +144,23 @@ test("without room to download one, it names the folder: each time it was asked 
   assert.deepEqual(shown.map(({ message }) => message), ["Not enough room to update Moose", "Not enough room to update Moose"]);
 });
 
+test("a version that was asked for and came during a call waits for its end, and asks", async () => {
+  for (const [auto, second] of /** @type {const} */ ([[true, "At the Next Start"], [false, "Later"]])) {
+    const { updates, installs, kept, state } = ready({ ready: null, auto });
+    installs.look = async (now) => void (kept.ready = { version: /** @type {string} */ (now) });
+    /** @type {any} */ (updates.items()[0]).click();
+    state.busy = true;
+    await settled();
+    assert.deepEqual([state.quit, shown], [false, []]);
+    state.busy = false;
+    answers.push(0);
+    updates.free();
+    await settled();
+    assert.deepEqual([shown.length, shown[0].message, shown[0].buttons], [1, "Moose 1.2.0 is ready", ["Install Now", second]]);
+    assert.equal(state.quit, true);
+  }
+});
+
 test("room made since is seen when the person asks for the version", async () => {
   const { updates, installs, kept, state } = ready({ ready: null });
   const { look } = installs;
