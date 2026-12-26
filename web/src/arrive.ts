@@ -41,7 +41,8 @@ export function forgetDoor() {
 }
 
 // Going from a page to the same one with a door loads nothing: what someone
-// does whose device was shut out. The page starts again with the new door.
+// does whose device was shut out. The page starts again with the new door,
+// and with a new device's link opened over an earlier one.
 addEventListener("hashchange", () => {
-  if (splitDoor(location.href).door) location.reload();
+  if (splitDoor(location.href).door || location.pathname === "/link") location.reload();
 });
