@@ -1121,12 +1121,10 @@ if (!app.requestSingleInstanceLock()) {
     }
     // A file the app saves (a message's "Download") goes where the person
     // picks in the system's save dialog, offered in their Downloads folder.
-    ses.on("will-download", (_event, item, contents) => {
-      const options = { defaultPath: path.join(app.getPath("downloads"), item.getFilename()) };
-      const owner = BrowserWindow.fromWebContents(contents);
-      const chosen = owner ? dialog.showSaveDialogSync(owner, options) : dialog.showSaveDialogSync(options);
-      if (chosen) item.setSavePath(chosen);
-      else item.cancel();
+    ses.on("will-download", (_event, item) => {
+      // Asked by Electron, as a dialog of ours that waits here would hold up
+      // every request of the page until it is answered.
+      item.setSaveDialogOptions({ title: "Save File", defaultPath: path.join(app.getPath("downloads"), item.getFilename()) });
     });
   });
   app.on("second-instance", (_event, argv) => {

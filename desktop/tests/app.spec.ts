@@ -291,16 +291,14 @@ test.describe.serial("the desktop app", () => {
     await send(owner.page, "minutes attached");
 
     const target = path.join(mkdtempSync(path.join(tmpdir(), "moose-save-")), "picked.pdf");
-    // The save dialog answers with the place the person picked, and says
-    // what it offered.
-    await erin.app.evaluate(({ dialog }, picked) => {
+    // The person picks a place in the system's dialog, which says what it offers.
+    await erin.app.evaluate(({ session }, picked) => {
       const offered: string[] = [];
       Object.assign(globalThis, { offered });
-      dialog.showSaveDialogSync = ((...args: unknown[]) => {
-        const options = args[args.length - 1] as { defaultPath?: string };
-        offered.push(options.defaultPath ?? "");
-        return picked;
-      }) as typeof dialog.showSaveDialogSync;
+      session.defaultSession.on("will-download", (_event, item) => {
+        offered.push(item.getSaveDialogOptions().defaultPath ?? "");
+        item.setSavePath(picked);
+      });
     }, target);
     const card = log(erin.page).locator(".attachment.file", { hasText: "minutes.pdf" });
     await card.getByRole("button", { name: "Download" }).click({ timeout: 30_000 });
