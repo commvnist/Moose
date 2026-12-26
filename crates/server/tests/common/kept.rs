@@ -115,6 +115,11 @@ pub async fn keep(
     })
 }
 
+/// How long to wait for what servers do by themselves: on a busy machine a
+/// server's card may not be read in its 3 seconds, and isn't read again for
+/// a minute then.
+const UNTIL: Duration = Duration::from_secs(180);
+
 /// Asks until the replica is complete; its id at the client's server.
 pub async fn until_kept(client: &mut Client, from: &str, space: u64, root: &[u8]) -> u64 {
     let started = Instant::now();
@@ -124,8 +129,8 @@ pub async fn until_kept(client: &mut Client, from: &str, space: u64, root: &[u8]
             return state.space;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the replica wasn't complete within 30 seconds: {state:?}"
+            started.elapsed() < UNTIL,
+            "the replica wasn't complete within {UNTIL:?}: {state:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -149,7 +154,7 @@ pub async fn until_ready_to_move(client: &mut Client, from: &str, space: u64, ro
         if state.state == pb::move_state::State::Ready as i32 {
             return state.space;
         }
-        assert!(started.elapsed() < Duration::from_secs(30), "{state:?}");
+        assert!(started.elapsed() < UNTIL, "{state:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -168,7 +173,7 @@ pub async fn move_there(client: &mut Client, person: &Person, to: &str, space: u
     client.submit(entry).await.unwrap();
 }
 
-/// Waits until `check` holds, for at most 30 seconds.
+/// Waits until `check` holds, for at most [`UNTIL`].
 pub async fn until<F: std::future::Future<Output = bool>>(
     what: &str,
     mut check: impl FnMut() -> F,
@@ -176,8 +181,8 @@ pub async fn until<F: std::future::Future<Output = bool>>(
     let started = Instant::now();
     while !check().await {
         assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "{what} didn't happen within 30 seconds"
+            started.elapsed() < UNTIL,
+            "{what} didn't happen within {UNTIL:?}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
