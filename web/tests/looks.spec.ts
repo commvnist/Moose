@@ -206,11 +206,14 @@ const busy = (): Partial<Screen> => {
 };
 
 /// What is wrong with the bar at every 12th width, at each text size.
+/// Where the app is laid out anew (600 and 700 px, and 56.25 rem of each text
+/// size), with a pixel to either side, and some between.
+const WIDTHS = [320, 360, 420, 500, 560, ...[600, 700, 810, 900, 1035, 1215].flatMap((at) => [at - 1, at, at + 1]), 650, 750, 860, 950, 1000, 1100, 1280, 1600].sort((a, b) => a - b);
 const sweep = async (page: Page) => {
   const wrong: string[] = [];
   for (const size of SIZES) {
     await textSize(page, size);
-    for (let width = 320; width <= 1300; width += 12) {
+    for (const width of WIDTHS) {
       await page.setViewportSize({ width, height: 800 });
       const said = await page.locator(".channel-header").evaluate((bar) => {
         const box = (e: Element | Range) => e.getBoundingClientRect();
@@ -224,6 +227,8 @@ const sweep = async (page: Page) => {
         // The way back and the marks of the name, which stand beside it.
         const beside = box(title).left - box(lead).left + box(name.parentElement!).width - box(name).width;
         const out: string[] = [];
+        // What stands beside the conversation leaves it room for a name.
+        if (line < 11 * rem) out.push(`the bar has ${line / rem} rem`);
         if (box(name).width < Math.min(whole, line - beside - rem / 2 - 1) - 0.1) out.push(`the name has ${box(name).width} of ${whole}`);
         // Below the name, what a phone says there has its width.
         const second = title.querySelector("h1 + *")!;

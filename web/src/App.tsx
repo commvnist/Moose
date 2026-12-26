@@ -6,7 +6,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
   type FormEvent,
 } from "react";
 import { flushSync } from "react-dom";
@@ -2950,7 +2949,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   // On a screen with room for one pane, which one shows (see `.app[data-pane]`).
   const [pane, setPane] = useState<Pane>("main");
   const paneApp = usePaneFocus(pane);
-  const beside = useMembersBeside();
+  const [beside, membersRef] = useMembersBeside();
   const [focus, setFocus] = useState<Focus | null>(null);
   /// The thread open in place of its channel, by its root's id.
   const [thread, setThread] = useState<{ channel: number; root: number } | null>(null);
@@ -3265,7 +3264,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
           </div>
         )}
       </main>
-      <aside className="members" aria-label="Members">
+      <aside ref={membersRef} className="members" aria-label="Members">
         {beside && (
           <MemberList
             community={community}
@@ -3400,17 +3399,20 @@ function memberGroups(members: Member[], roles: Role[], viewers: Channel["viewer
   return groups.filter((g) => g.members.length).map((g) => ({ ...g, members: g.members.sort(byName) }));
 }
 
-/// Whether the window has room for the members beside the conversation, as
-/// styles.css has it. Without, their list isn't made: they may be thousands.
-const noRoomForMembers = matchMedia("(max-width: 56.25em), (max-height: 31.25em) and (max-width: 62.5em)");
-const useMembersBeside = () =>
-  useSyncExternalStore(
-    (changed) => {
-      noRoomForMembers.addEventListener("change", changed);
-      return () => noRoomForMembers.removeEventListener("change", changed);
-    },
-    () => !noRoomForMembers.matches,
-  );
+/// Whether styles.css shows the members beside the conversation, and the ref
+/// of where. Without room for them, their list isn't made: they may be
+/// thousands.
+function useMembersBeside(): [boolean, (aside: HTMLElement) => () => void] {
+  const [beside, setBeside] = useState(false);
+  const ref = useCallback((aside: HTMLElement) => {
+    const look = () => setBeside(aside.clientWidth > 0);
+    const watching = new ResizeObserver(look);
+    watching.observe(aside);
+    look();
+    return () => watching.disconnect();
+  }, []);
+  return [beside, ref];
+}
 
 /// Drawn again only when who is listed, or what is said of them, changed.
 const MemberList = memo(function MemberList({
