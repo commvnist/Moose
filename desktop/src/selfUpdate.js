@@ -64,8 +64,10 @@ export function selfUpdate(installs, on) {
       const file = full ? null : await installs.take(hidden, within, still, asked);
       if (!file) {
         leaving = false;
-        if (full) tell();
-        return full !== null;
+        const none = full !== null;
+        if (asked) sayFull();
+        else if (none) tell();
+        return none;
       }
       if (WINDOWS) {
         // The app's own installer: it waits for the app's end, installs for this person alone, and opens it again.
@@ -91,6 +93,20 @@ export function selfUpdate(installs, on) {
   /// The same at the person's word.
   const applyNow = () => apply(() => false, undefined, undefined, true);
 
+  const noRoom = (/** @type {string} */ where) => ({
+    message: `Not enough room to update ${APP}`,
+    detail: `The new version needs ${ROOM_GB === 1 ? "1 GB" : "500 MB"} free where this folder is: ${where}. Nothing was changed.`,
+  });
+
+  /// To the person who asked for the version, also from the tray.
+  function sayFull() {
+    if (!full) return;
+    const { message, detail } = noRoom(full);
+    full = null;
+    notNow(message, detail);
+    void answered("offered", null);
+  }
+
   /// Over the window, only while the person has it open, and never in a call.
   function tell() {
     const over = on.window();
@@ -101,8 +117,7 @@ export function selfUpdate(installs, on) {
       return ask(over, {
         type: "warning",
         buttons: ["OK"],
-        message: `Not enough room to update ${APP}`,
-        detail: `The new version needs ${ROOM_GB === 1 ? "1 GB" : "500 MB"} free where this folder is: ${where}. Nothing was changed.`,
+        ...noRoom(where),
       }, () => answered("offered", null));
     }
     const say = wanted && !failed && installs.kept.ready?.version === wanted ? { what: "ready", version: wanted } : toSay(installs.kept, { failed, asks: ASKS });
@@ -208,7 +223,7 @@ export function selfUpdate(installs, on) {
     on.changed();
     // The one that was ready was chosen meanwhile.
     if (leaving) return;
-    if (full) return tell();
+    if (full) return sayFull();
     // It can have taken hours, and a call may have begun since.
     if (installs.kept.ready?.version === version && on.busy()) return void (wanted = version);
     if (installs.kept.ready?.version !== version || !(await applyNow())) notNow(`${APP} couldn't get version ${version}`, "Check your connection and try again later.");

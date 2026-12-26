@@ -205,6 +205,17 @@ test("a look while another is under way doesn't put off the next", async () => {
   assert.deepEqual(looked, [null, null], "the second counts, and the third is for tomorrow");
 });
 
+test("asked for from the tray, it says there too that there is no room", async () => {
+  const { updates, installs, state } = ready({ ready: null });
+  installs.look = async () => {
+    throw new NoRoom("/full");
+  };
+  state.window = null;
+  /** @type {any} */ (updates.items()[0]).click();
+  await settled();
+  assert.deepEqual(shown.map(({ message }) => message), ["Not enough room to update Moose"]);
+});
+
 test("told only: each version once by the app's own notice, and nothing in a call", async () => {
   const { updates, state } = ready({ auto: false });
   state.busy = true;
