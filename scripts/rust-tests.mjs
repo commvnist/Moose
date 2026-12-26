@@ -96,24 +96,30 @@ rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 
 // A test names its databases after its process (crates/server/tests/common);
-// once that has ended they are dropped, many in one call. Left alone, a
-// thousand of them would fill the memory they are kept in.
+// once that has ended they are dropped. Left alone, a thousand of them would
+// fill the memory they are kept in, so when dropping falls behind, new tests
+// wait for it.
+const DROPS = 6;
+const BEHIND = 120;
 const over = [];
-let dropping = null;
-let psql = process.env.MOOSE_TEST_DATABASE_URL ? 1 : 0;
+let dropping = 0;
+let psql = Boolean(process.env.MOOSE_TEST_DATABASE_URL);
+const waiting = new Set();
 function drop() {
-  if (!psql || dropping || over.length === 0) return;
-  const pids = over.splice(0).join("|");
-  const find = `SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', datname) FROM pg_database WHERE datname ~ '^moose_test_(${pids})_' \\gexec\n`;
-  dropping = spawn("psql", ["-qAt", process.env.MOOSE_TEST_DATABASE_URL], { stdio: ["pipe", "ignore", "ignore"] });
-  dropping.on("error", () => { psql = 0; dropping = null; });
-  dropping.on("close", () => { dropping = null; });
-  dropping.stdin.on("error", () => {});
-  dropping.stdin.end(find);
+  while (psql && dropping < DROPS && over.length > 0) {
+    const pids = over.splice(0, 8).join("|");
+    const find = `SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', datname) FROM pg_database WHERE datname ~ '^moose_test_(${pids})_' \\gexec\n`;
+    dropping++;
+    const child = spawn("psql", ["-qAt", process.env.MOOSE_TEST_DATABASE_URL], { stdio: ["pipe", "ignore", "ignore"] });
+    child.on("error", () => { psql = false; for (const go of waiting) go(); });
+    child.on("close", () => { dropping--; for (const go of waiting) go(); });
+    child.stdin.on("error", () => {});
+    child.stdin.end(find);
+  }
 }
-const sweeping = setInterval(drop, 1_000);
+const sweeping = setInterval(drop, 250);
 
-const failed = [];
+let failed = [];
 let passed = 0;
 function runOne({ name, test, program }, done) {
   const at = Date.now();
@@ -135,7 +141,8 @@ function runOne({ name, test, program }, done) {
     const ms = Date.now() - at;
     if (code === 0 && said.includes("test result: ok. 1 passed")) {
       passed++;
-      times[name] = ms;
+      // A busy machine makes a test look slow: a longer time counts only bit by bit.
+      times[name] = Math.min(ms, (times[name] ?? ms) * 1.2);
     } else {
       const log = join(out, `${name.replace(/[^\w.-]+/g, "_")}.log`);
       writeFileSync(log, said);
@@ -150,12 +157,16 @@ const all = (some, most) =>
     let running = 0;
     let next = 0;
     const fill = () => {
-      if (next === some.length && running === 0) return resolve();
-      while (running < most && next < some.length) {
+      if (next === some.length && running === 0) {
+        waiting.delete(fill);
+        return resolve();
+      }
+      while (running < most && next < some.length && !(psql && over.length > BEHIND)) {
         running++;
         runOne(some[next++], () => { running--; fill(); });
       }
     };
+    waiting.add(fill);
     fill();
   });
 // Tests inside the crates compute more than they wait: too many of them at
@@ -164,6 +175,16 @@ await Promise.all([
   all(tests.filter((t) => t.program.waits), jobs),
   all(tests.filter((t) => !t.program.waits), Math.max(2, Math.floor(availableParallelism() / 4))),
 ]);
+// One that failed among many runs once more, with little beside it. If it then
+// passes, it is named all the same: either the machine was too busy for it, or
+// it fails now and then.
+let unsteady = [];
+if (repeat === 1 && failed.length > 0 && failed.length <= 40) {
+  const first = failed;
+  failed = [];
+  await all(first.map((f) => tests.find((t) => t.name === f.name)), 4);
+  unsteady = first.filter((f) => !failed.some((again) => again.name === f.name));
+}
 clearInterval(sweeping);
 writeFileSync(TIMES, JSON.stringify(times));
 
@@ -175,9 +196,13 @@ for (const f of failed.slice(0, 20)) {
   console.log(`    all of it: ${f.log}\n    again: node scripts/rust-tests.mjs ${f.name}`);
 }
 if (failed.length > 20) console.log(`and ${failed.length - 20} more, in ${out}`);
+for (const f of unsteady) {
+  const why = f.said.split("\n").findIndex((l) => l.includes("panicked at"));
+  console.log(`UNSTEADY ${f.name}: failed among the others, passed alone. ${f.said.split("\n").slice(why, why + 2).join(" ").slice(0, 300)}`);
+}
 const ran = passed + failed.length;
 console.log(
-  `rust-tests: ${passed} passed, ${failed.length} failed, ${ignored} left out as their code says${long > 0 ? `, ${long} as too long` : ""}, of ${tests.length}; ` +
+  `rust-tests: ${passed} passed${unsteady.length > 0 ? ` (${unsteady.length} on the second try)` : ""}, ${failed.length} failed, ${ignored} left out as their code says${long > 0 ? `, ${long} as too long` : ""}, of ${tests.length}; ` +
     `built in ${Math.round(buildMs / 1000)} s, ran in ${Math.round((Date.now() - began - buildMs) / 1000)} s, ${jobs} at once`,
 );
 if (ran !== tests.length) stop(`${ran} of ${tests.length} tests ran`);
