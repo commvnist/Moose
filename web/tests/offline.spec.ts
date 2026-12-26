@@ -132,6 +132,30 @@ test("files for calls that never arrive don't keep the next release out", async 
   await context.close();
 });
 
+test("a new release that wasn't let in at its install asks once more, of a worker that runs", async ({ browser }) => {
+  const context = await browser.newContext({ serviceWorkers: "allow" });
+  const page = await context.newPage();
+  await release(page, "before", `${NOW}\naddEventListener("message", (event) => { if (event.data === "assets") event.waitUntil(caches.open("runs")); });`);
+  await page.evaluate(() => caches.delete("runs"));
+  // As Chromium does: the first time is forgotten, and only the second counts
+  // after it, where the worker before runs.
+  const forgets = `let times = 0;
+const real = self.skipWaiting.bind(self);
+self.skipWaiting = async () => { if (++times === 2 && (await caches.has("runs"))) return real(); };
+${NOW}`;
+  serves = { name: "after", worker: forgets, calls: true };
+  const letIn = await page.evaluate(async () => {
+    const registration = (await navigator.serviceWorker.getRegistration())!;
+    const changed = new Promise((done) => navigator.serviceWorker.addEventListener("controllerchange", () => done("in charge")));
+    void registration.update();
+    const asks = setInterval(() => registration.waiting?.postMessage("enter"), 200);
+    const late = new Promise((done) => setTimeout(() => done("still waits"), 15_000));
+    return Promise.race([changed, late]).finally(() => clearInterval(asks));
+  });
+  expect(letIn).toBe("in charge");
+  await context.close();
+});
+
 /// The storage of a worker that stalls: from the start, or once told to. Told
 /// "slow", it takes 4 seconds.
 const stalls = (worker: string, from: "start" | "told") => `let stalled = ${from === "start"}, slow = false;

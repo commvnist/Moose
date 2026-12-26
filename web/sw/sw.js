@@ -35,6 +35,10 @@ const KEPT_WAIT_MS = 2_000;
 const KEPT_LAST_MS = 20_000;
 /// How long page loads may wait for a new worker to put things in order.
 const ORDER_WAIT_MS = 3_000;
+/// How long a new worker that wasn't let in waits before it asks again, and
+/// how long the one before may take to answer it then.
+const ENTER_AFTER_MS = 5_000;
+const ENTER_WAIT_MS = 3_000;
 /// How long the files for calls may take before they are given up for now.
 const LATE_WAIT_MS = 120_000;
 /// The paths the app is at (App.tsx `route()`).
@@ -110,12 +114,32 @@ function finish() {
   return finishing;
 }
 
+/// Asks to be let in, a second time after the install. Chromium forgets that
+/// first time when a request restarts the worker before as it gives way, which
+/// then stays for up to five minutes; and it heeds only one more, however
+/// often this asks. So that one waits until a tab just opening has what it
+/// needs, and until the worker before runs: it is woken, and has just
+/// answered.
+let entering = null;
+async function enter() {
+  await new Promise((resolve) => setTimeout(resolve, ENTER_AFTER_MS));
+  const before = self.registration.active;
+  if (self.registration.waiting && before) {
+    const channel = new MessageChannel();
+    const answers = new Promise((resolve) => (channel.port1.onmessage = resolve));
+    before.postMessage("assets", [channel.port2]);
+    await within(answers, ENTER_WAIT_MS);
+  }
+  // Not waited for: it ends only once this worker is in charge.
+  void self.skipWaiting();
+}
+
 /// Tells a page this release's assets, so it can tell whether the
 /// release it runs is still current; and asks again to be let in, for a
 /// page that finds this worker waiting (src/offline.ts). `rest`: the page
 /// has been quiet, so what was left out can be fetched.
 self.addEventListener("message", (event) => {
-  if (event.data === "enter") self.skipWaiting();
+  if (event.data === "enter") event.waitUntil((entering ??= enter()));
   if (event.data === "rest") event.waitUntil(within(finish(), LATE_WAIT_MS));
   if (event.data === "assets" && event.ports[0]) event.ports[0].postMessage(ASSETS);
 });

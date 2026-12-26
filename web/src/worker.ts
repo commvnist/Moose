@@ -595,6 +595,8 @@ async function lookForDoor(c: Conn) {
 
 /// The connections closed to hear a door (`hearDoorSoon`).
 const closedForDoor = new WeakSet<WebSocket>();
+/// Those closed as the network changed while they were being made.
+const closedAnew = new WeakSet<WebSocket>();
 /// How long after joining that is, so that what joining sends is through.
 const HEAR_DOOR_MS = 2_000;
 
@@ -2523,12 +2525,14 @@ function push() {
 /// How long a received message or a choice may wait to be shown for its
 /// write; past it, it is shown, and the next save takes it.
 const SHOWN_WRITTEN_MS = 2_000;
+const lateWrites = new WeakSet<Promise<void>>();
 
 /// Resolves once what was received so far (`Store.onDisk`) or chosen here is
 /// on the disk, so that what is shown is there at the next start, whenever
-/// the app ends; null when it is.
+/// the app ends; null when it is. A write that was late once is waited for no
+/// more: with one that hangs, everything asked would take that long.
 function onDisk(): Promise<void> | null {
-  const waits = () => store?.onDisk() ?? choosing;
+  const waits = () => [store?.onDisk(), choosing].find((writing) => writing && !lateWrites.has(writing));
   if (!waits()) return null;
   return (async () => {
     const until = performance.now() + SHOWN_WRITTEN_MS;
@@ -2538,6 +2542,7 @@ function onDisk(): Promise<void> | null {
       // A choice that couldn't be kept shows beside why (`notStored`).
       const written = () => "written";
       if ((await Promise.race([writing.then(written, written), late.then(() => "late")])) === "late") {
+        lateWrites.add(writing);
         console.error(`moose: received messages or a choice are shown before they are on the disk, which took over ${SHOWN_WRITTEN_MS} ms`);
         break;
       }
@@ -2717,7 +2722,7 @@ function connect(c: Conn) {
       // Closed to make room for others signing in, from anywhere: the
       // server is busy, not this network.
       const busy = closed.code === 1013 && !OWN_NETWORK.test(closed.reason);
-      void keepJoining(c, c.joining, busy);
+      void keepJoining(c, c.joining, busy, closedAnew.has(ws));
       return;
     }
     if (closedUnstored.has(ws) || closedForDoor.has(ws)) {
@@ -2765,8 +2770,9 @@ function connect(c: Conn) {
 /// uneven, growing waits: as many join behind one address as open a link
 /// together, and it takes a few at a time. One that isn't there is not.
 /// `busy`: it closed the connection for those signing in from everywhere,
-/// not for this network's.
-async function keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy: boolean) {
+/// not for this network's. `anew`: the app closed it itself, so nobody else is
+/// in the way.
+async function keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy: boolean, anew: boolean) {
   // Where too many are signing in at once it refuses the connection, which
   // looks here as if it were away: its card tells the two apart.
   const there = c.turnedAway || busy || (await isThere(c.host));
@@ -2781,7 +2787,7 @@ async function keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy:
         : "Too many people are joining from your network at the moment. Try again in a few minutes.",
       "JOIN_WAITED",
     );
-  c.screen.joinWaits = busy ? `${serverName(c.host)} is busy. Trying again…` : "Many people are joining from your network. Trying again…";
+  if (!anew) c.screen.joinWaits = busy ? `${serverName(c.host)} is busy. Trying again…` : "Many people are joining from your network. Trying again…";
   c.retryTimer = setTimeout(() => connect(c), c.backoff * (0.5 + Math.random()));
   c.backoff = Math.min(c.backoff * 1.5, 10_000);
   push();
@@ -5437,7 +5443,7 @@ function forget(host: string) {
   delete saved.servers[host];
   waiting.delete(host);
   saved.list = JSON.parse(mark_server(JSON.stringify(saved.list), host, false, Date.now(), undefined)) as ListEntry[];
-  keepChoice();
+  void keepChoice();
   void syncList();
   push();
 }
@@ -5727,7 +5733,7 @@ function addToList(host: string, root?: string) {
   const member = !!root && present(saved.members ?? []).some((m) => m.root === root);
   const extra = JSON.stringify(root ? { root, member } : {});
   saved.list = JSON.parse(mark_entry(JSON.stringify(saved.list), "server", host, true, Date.now(), extra)) as ListEntry[];
-  keepChoice();
+  void keepChoice();
   void syncList();
 }
 
@@ -5737,7 +5743,7 @@ function markLeft(host: string, root?: string) {
   if (!saved) return;
   const extra = JSON.stringify({ ...(root ? { root } : {}), left: true });
   saved.list = JSON.parse(mark_entry(JSON.stringify(saved.list), "server", host, true, Date.now(), extra)) as ListEntry[];
-  keepChoice();
+  void keepChoice();
   void syncList();
 }
 
@@ -5753,12 +5759,13 @@ let choosing: Promise<void> | null = null;
 
 /// Keeps what a person chose before it shows, so that whoever closes the app
 /// once they see it finds it at the next start.
-function keepChoice() {
+function keepChoice(): Promise<void> {
   const kept = persist();
   choosing = kept;
   void kept.finally(() => {
     if (choosing === kept) choosing = null;
   });
+  return kept;
 }
 
 /// What changes of what is written here (store.ts `Written`), set by a
@@ -6267,7 +6274,7 @@ const statuses = new Statuses({
   mark(kind, on, fields) {
     if (!saved) return;
     saved.status = JSON.parse(mark_entry(JSON.stringify(saved.status ?? []), "kind", kind, on, Date.now(), JSON.stringify(fields))) as StatusEntry[];
-    keepChoice();
+    void keepChoice();
     void syncVault("status");
   },
   act(at, act) {
@@ -6343,7 +6350,7 @@ function chooseStrict(choices: StrictChoice[], on: boolean) {
   for (const choice of choices) if (before[choice] !== on) list = mark_entry(list, "choice", choice, on, Date.now(), "{}");
   saved.strict = JSON.parse(list) as StrictEntry[];
   strictChanged(before);
-  keepChoice();
+  void keepChoice();
   void syncVault("strict");
 }
 
@@ -8978,7 +8985,7 @@ function setFriend(identity: string, fields: FriendFields, at = Date.now()) {
   saved.friends = JSON.parse(
     mark_entry(JSON.stringify(saved.friends), "identity", identity, true, at, JSON.stringify({ ...kept, ...fields })),
   ) as FriendEntry[];
-  keepChoice();
+  void keepChoice();
   void syncVault("friends");
 }
 
@@ -9071,8 +9078,9 @@ async function block(identity: string, name: string, address?: string) {
   saved.outbox = saved.outbox.filter((o) => !theirs(o.recipient));
   const dropped = requests.filter((r) => theirs(r.identity));
   requests = requests.filter((r) => !dropped.includes(r));
+  const kept = keepChoice();
   push();
-  await persist();
+  await kept;
   void syncVault("blocked");
   for (const r of dropped) void account("DELETE", `/v1/inbox/${r.id}`).catch(() => null);
 }
@@ -9082,8 +9090,9 @@ async function unblock(identity: string) {
   const before = blocked();
   for (const e of entriesOf(present(saved.blocked), [identity])) markBlocked(e.identity, false, null);
   blockedChanged(before);
+  const kept = keepChoice();
   push();
-  await persist();
+  await kept;
   void syncVault("blocked");
 }
 
@@ -9123,7 +9132,7 @@ function setVerified(identity: string, verified: boolean) {
   ) as VerifiedEntry[];
   // Checking the number again settles any notice that it changed.
   if (verified) for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
-  keepChoice();
+  void keepChoice();
   void syncVault("verified");
   push();
 }
@@ -9204,7 +9213,7 @@ function holdForKnownChanges() {
 function keyChangeSeen(identity: string) {
   if (!saved) return;
   for (const n of saved.keyNotices) if (n.next === identity) n.seen = true;
-  keepChoice();
+  void keepChoice();
   void tellFriends();
   push();
 }
@@ -9323,7 +9332,7 @@ const keyChecks = new KeyChecks({
   keep(doubts) {
     if (!saved) return;
     saved.keyDoubts = doubts;
-    keepChoice();
+    void keepChoice();
     push();
   },
 });
@@ -10259,20 +10268,31 @@ function sayWhere(due: (c: Conn) => boolean, within = ANSWER_MS) {
 }
 
 /// How long a server may take to answer that question, and how long after the
-/// network changed, when the connection is likely gone.
-const ANSWER_MS = 30_000;
+/// network changed, when the connection is likely gone. The answer comes behind
+/// what is on its way already, up to a frame of 16 MiB, for which the server
+/// itself allows 158 seconds; and the question goes behind what is still to be
+/// sent, looked at each `DRAIN_MS`.
+const ANSWER_MS = 160_000;
 const ANSWER_BACK_MS = 10_000;
+const DRAIN_MS = 5_000;
 
-/// Closes `ws`, just asked something, unless anything comes over it in time.
+/// Closes `ws`, just asked something, unless anything comes over it in time,
+/// or what waits to be sent still gets less.
 /// After sleep or on another network it may be dead without the browser
 /// noticing for many minutes, in which nothing arrives.
 function expectAnswer(c: Conn, ws: WebSocket) {
   if (c.asks === null) return;
   const asked = Date.now();
-  setTimeout(() => {
-    if (c.socket === ws && c.heardAt < asked) ws.close();
-  }, c.asks);
+  const within = c.asks;
   c.asks = null;
+  const look = (before: number) => {
+    if (c.socket !== ws || c.heardAt >= asked) return;
+    const left = ws.bufferedAmount;
+    if (left >= before || (left === 0 && before === Infinity)) return ws.close();
+    // All of it sent, the answer may take its time from here.
+    setTimeout(() => look(left), left > 0 ? DRAIN_MS : within);
+  };
+  setTimeout(() => look(Infinity), within);
 }
 
 /// The network is back, or the device awake: connects at once where a wait
@@ -10283,6 +10303,7 @@ function networkBack() {
       if (c.socket.readyState !== WebSocket.CONNECTING) continue;
       // Begun on the network that is gone, it could take minutes to fail.
       c.backoff = 1000;
+      closedAnew.add(c.socket);
       c.socket.close();
       continue;
     }
@@ -10749,7 +10770,7 @@ function dropConversation(key: string) {
     mark_entry(JSON.stringify(saved.conversations), "conversation", key, false, Date.now(), "{}"),
   ) as ConversationEntry[];
   stopConversation(key);
-  keepChoice();
+  void keepChoice();
   void syncVault("conversations");
   push();
 }
@@ -13881,14 +13902,17 @@ async function authed(token: string, method: string, path: string, body?: unknow
     void helpers.read();
   }
   if (response.status !== 401) return response;
-  if (own !== saved?.token) {
-    // Renewed while this was on its way, which ended the one it went with.
-    const since = signInsHere.current(own);
-    return since !== own && since === saved?.token ? sentAs(since, method, path, body, headers) : response;
-  }
   const said = (await response.clone().json().catch(() => null)) as { code?: string } | null;
   // Any other says that a proof was wrong.
   if (said?.code && said.code !== "NOT_AUTHENTICATED") return response;
+  // A renewal shows this device's key.
+  const again = async (next: string) =>
+    path === PROOF_PATH ? new Response(null, { status: 204 }) : sentAs(next, method, path, body, headers);
+  if (own !== saved?.token) {
+    // Renewed while this was on its way, which ended the one it went with.
+    const since = signInsHere.current(own);
+    return since !== own && since === saved?.token ? again(since) : response;
+  }
   const next = await signInsHere.renew(own);
   if (!next) {
     if (signInsHere.unsure(own)) {
@@ -13902,9 +13926,7 @@ async function authed(token: string, method: string, path: string, body?: unknow
     return response;
   }
   void syncList();
-  // The renewal showed this device's key.
-  if (path === PROOF_PATH) return new Response(null, { status: 204 });
-  return sentAs(next, method, path, body, headers);
+  return again(next);
 }
 
 /// Has the sign-in with `own` renewed in a while, where the home gave no
@@ -17608,7 +17630,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const kept = keptOf(c);
       if (kept) {
         kept.links = { ...kept.links, [invite_id(code)]: named };
-        keepChoice();
+        void keepChoice();
       }
       return linkFor(named);
     }

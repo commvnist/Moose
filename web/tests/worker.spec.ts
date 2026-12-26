@@ -23,8 +23,10 @@ const ALONE = `
 globalThis.sockets = [];
 globalThis.fetch = () => Promise.reject(new TypeError("offline"));
 globalThis.WebSocket = class {
+  static CONNECTING = 0;
   static OPEN = 1;
   readyState = 0;
+  bufferedAmount = 0;
   constructor(url) { this.host = new URL(url).host; sockets.push(this); }
   send(frame) { (this.sent ??= []).push(new TextDecoder().decode(frame)); }
   close() { this.closed = true; }
@@ -695,10 +697,10 @@ test("the recovery key used to get back in isn't kept once the account has new k
   expect(await kept()).toBeNull();
 });
 
-test("a request that went as another tab renewed the sign-in goes again with the new one", async ({ context }) => {
+for (const [code, again] of [["NOT_AUTHENTICATED", true], ["BAD_SIGNATURE", false]] as const) test(`a request that went as another tab renewed the sign-in goes ${again ? "again with the new one" : "once where its proof was refused"}`, async ({ context }) => {
   await device(context, false, { token: "the old", vaultKey: null });
   const app = await tab(context);
-  const answer = await app.worker.evaluate(async () => {
+  const answer = await app.worker.evaluate(async (code) => {
     const g = globalThis as any;
     const went: string[] = [];
     g.fetch = async (path: string, how: any) => {
@@ -708,24 +710,26 @@ test("a request that went as another tab renewed the sign-in goes again with the
       if (by !== "Bearer the old") return Response.json({ key: "a key" });
       new BroadcastChannel("moose-sign-in").postMessage({ was: "the old", kept: { token: "the new", at: Date.now(), renewed: Date.now() } });
       while (g.inside.saved().token === "the old") await new Promise((done) => setTimeout(done, 20));
-      return Response.json({ code: "NOT_AUTHENTICATED", message: "You're signed out. Sign in again." }, { status: 401 });
+      return Response.json({ code, message: "Refused." }, { status: 401 });
     };
     const key = await g.inside.serve({ op: "pushKey" }).catch((e: Error) => e.message);
     return { key, went };
-  });
-  expect(answer).toEqual({ key: "a key", went: ["Bearer the old", "Bearer the new"] });
+  }, code);
+  if (again) expect(answer).toEqual({ key: "a key", went: ["Bearer the old", "Bearer the new"] });
+  else expect(answer.went).toEqual(["Bearer the old"]);
 });
 
 test("what a person chose shows, and is answered, only once it is kept", async ({ context }) => {
   await device(context);
   const app = await tab(context);
-  const order = await app.worker.evaluate(async () => {
+  const orders = await app.worker.evaluate(async () => {
     const g = globalThis as any;
+    g.marks = true;
     const next = "A".repeat(43);
     g.inside.saved().keyNotices = [{ old: "an old key", next, name: "Bea", at: Date.now(), seen: false }];
     g.inside.push();
     await new Promise((done) => setTimeout(done, 200));
-    const seen: string[] = [];
+    let seen: string[] = [];
     const at = g.inside.store();
     const save = at.save.bind(at);
     at.save = async (...all: unknown[]) => {
@@ -739,11 +743,42 @@ test("what a person chose shows, and is answered, only once it is kept", async (
       else if (said.type === "screen" || said.type === "changes") seen.push("shown");
       tell(said);
     };
-    await g.onmessage({ data: { id: 9_999, request: { op: "keyChangeSeen", identity: "00".repeat(32) } } });
-    return seen;
+    const orders: Record<string, string[]> = {};
+    for (const request of [
+      { op: "keyChangeSeen", identity: "00".repeat(32) },
+      { op: "block", identity: "ab".repeat(32), name: "Mal" },
+      { op: "unblock", identity: "ab".repeat(32) },
+    ]) {
+      seen = [];
+      await g.onmessage({ data: { id: 9_999, request } });
+      orders[request.op] = seen;
+      await new Promise((done) => setTimeout(done, 500));
+    }
+    return orders;
   });
-  expect(order[0]).toBe("kept");
-  expect(order.at(-1)).toBe("answered");
+  for (const [op, order] of Object.entries(orders)) {
+    expect(order[0], op).toBe("kept");
+    expect(order, op).toContain("shown");
+    expect(order, op).toContain("answered");
+  }
+});
+
+test("a write that hangs holds up what is asked only once", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const took = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    g.inside.saved().keyNotices = [{ old: "an old key", next: "A".repeat(43), name: "Bea", at: Date.now(), seen: false }];
+    g.inside.store().save = () => new Promise(() => {});
+    const asks = async (request: object) => {
+      const from = performance.now();
+      await g.onmessage({ data: { id: 9_999, request } });
+      return performance.now() - from;
+    };
+    return [await asks({ op: "keyChangeSeen", identity: "00".repeat(32) }), await asks({ op: "canTellHome" }), await asks({ op: "canTellHome" })];
+  });
+  expect(took[0]).toBeGreaterThan(1_900);
+  expect(took[1]! + took[2]!).toBeLessThan(1_500);
 });
 
 /// Files chosen in `ROOM`, and what the engine is told of those sent.
@@ -1230,7 +1265,8 @@ test("a message removed in one tab isn't sent by another tab's account, opened a
   await save(one);
   await one.page.close();
   await two.page.close();
-  await expect.poll(() => rows(third)).toEqual([["taken back", "not sent"]]);
+  // The browser ends a closed tab's worker, and its lock, in its own time.
+  await expect.poll(() => rows(third), { timeout: 20_000 }).toEqual([["taken back", "not sent"]]);
   await ask(third, { op: "discard", key: "taken back" });
   await third.page.close();
   const next = await tab(context);
@@ -2298,7 +2334,7 @@ test("a connection whose server no longer answers is closed and made again", asy
         // The waits for an answer, over at once.
         const { setTimeout: wait } = g;
         const waits: (() => void)[] = [];
-        g.setTimeout = (act: () => void, ms: number) => (ms === 30_000 ? waits.push(act) : wait(act, ms));
+        g.setTimeout = (act: () => void, ms: number) => (ms === 160_000 ? waits.push(act) : wait(act, ms));
         const c = g.inside.conns.get(home);
         c.sentAt = c.signedInAt = Date.now() - 61_000;
         g.inside.keepOpen();
@@ -2312,6 +2348,34 @@ test("a connection whose server no longer answers is closed and made again", asy
     );
   expect(await asks(true)).toEqual({ waited: 1, closed: false });
   expect(await asks(false)).toEqual({ waited: 1, closed: true });
+});
+
+test("a connection that still sends what waits isn't taken for a dead one", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const closed = await app.worker.evaluate(async (home) => {
+    const g = globalThis as any;
+    const socket = g.sockets.findLast((s: any) => s.host === home);
+    socket.readyState = 1;
+    const { setTimeout: wait } = g;
+    const looks: [number, () => void][] = [];
+    g.setTimeout = (act: () => void, ms: number) => (ms === 160_000 || ms === 5_000 ? looks.push([ms, act]) : wait(act, ms));
+    const c = g.inside.conns.get(home);
+    c.sentAt = c.signedInAt = Date.now() - 61_000;
+    g.inside.keepOpen();
+    await new Promise((done) => wait(done, 100));
+    const seen: [number, boolean][] = [];
+    for (const left of [8_000_000, 5_000_000, 0, 0]) {
+      socket.bufferedAmount = left;
+      const [ms, act] = looks.shift()!;
+      act();
+      seen.push([ms, socket.closed === true]);
+    }
+    g.setTimeout = wait;
+    return seen;
+  }, HOME);
+  expect(closed).toEqual([[160_000, false], [5_000, false], [5_000, false], [160_000, true]]);
 });
 
 test("the network back, a lost connection is made again at once, unless the server asked for a longer wait", async ({ context }) => {
@@ -2587,6 +2651,27 @@ test("joining is tried again while many join from one network, and ends at once 
   await expect
     .poll(joined)
     .toEqual(["Too many people are joining from your network at the moment. Try again in a few minutes.", "JOIN_WAITED"]);
+});
+
+test("a join begun again as the network changed doesn't speak of others joining", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await app.worker.evaluate((host) => {
+    const g = globalThis as any;
+    g.fetch = async () => new Response("card");
+    g.inside.serve({ op: "join", host, inviteCode: "code" }).catch(() => undefined);
+  }, HUB);
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  const closed = await app.worker.evaluate((host) => {
+    const g = globalThis as any;
+    dispatchEvent(new Event("online"));
+    const socket = g.sockets.findLast((s: any) => s.host === host);
+    socket.onclose({ code: 1006, reason: "" });
+    return socket.closed === true;
+  }, HUB);
+  expect(closed).toBe(true);
+  await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(2);
+  expect(await app.worker.evaluate((host) => (globalThis as any).inside.conns.get(host).screen.joinWaits ?? null, HUB)).toBe(null);
 });
 
 test("a join closed for those signing in from everywhere says the server is busy, not that many join from the network", async ({
