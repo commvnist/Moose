@@ -13060,7 +13060,11 @@ async function readNotices() {
   if (!saved?.token || movedTo()) return;
   try {
     const response = await account("GET", "/v1/account/notices");
-    if (!response.ok) return;
+    if (!response.ok) {
+      // It may have more to say later; not where it refuses, or knows of none.
+      if (response.status >= 500 || response.status === 429) noticesDue = true;
+      return;
+    }
     const told = (await response.json()) as { notices: AccountNotice[]; request?: PasswordRequest | null };
     accountNotices = told.notices.filter((n) => !n.asked);
     tellAnswersKept();
@@ -13076,6 +13080,7 @@ async function readNotices() {
     }
     push();
   } catch (error) {
+    noticesDue = true;
     console.warn("moose: the account's notices weren't read:", error);
   }
 }

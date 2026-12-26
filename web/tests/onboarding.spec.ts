@@ -16368,7 +16368,12 @@ test("what happened to the account is told by the home's first answer, though it
     await looks();
     await gatewayOf(page).evaluate(() => void ((self as unknown as { __gateway: { offline: boolean } }).__gateway.offline = true));
     await restart(() => void sql("INSERT INTO account_notices (name, kind, session) SELECT name, 'passkey-added', '' FROM home_accounts"));
+    // One answer that is lost doesn't end the asking.
+    let lost = 0;
+    await page.context().route("**/v1/account/notices", (route) => (lost++ ? route.continue() : route.abort()));
     // Asks the home for the account's sign-ins, if nothing else did.
+    await looks();
+    await expect.poll(() => lost, { timeout: 10_000 }).toBeGreaterThan(0);
     await looks();
     await expect(page.getByRole("region", { name: "New passkey" })).toBeVisible({ timeout: 10_000 });
   } finally {
