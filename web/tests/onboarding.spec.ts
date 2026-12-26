@@ -3472,12 +3472,16 @@ test.describe.serial("a call in a community's voice channel", () => {
           rates.push({ packets: now.packetsSent - before.packetsSent, size: (now.bytesSent - before.bytesSent) / (now.packetsSent - before.packetsSent), ms: now.timestamp - before.timestamp });
           before = now;
         }
-        return { rates, told: connections.map((c) => c.remoteDescription?.sdp ?? "").filter((sdp) => sdp.includes("ssrc-audio-level")).length };
+        // Whether every codec for speech is to leave nothing out, at one rate.
+        const asked = connections.flatMap((c) => c.remoteDescription?.sdp.match(/^a=fmtp:\d+ .*usedtx=.*$/gm) ?? []);
+        return { rates, asked, told: connections.map((c) => c.remoteDescription?.sdp ?? "").filter((sdp) => sdp.includes("ssrc-audio-level")).length };
       });
       const sum = (of: "packets" | "ms") => sent.rates.reduce((all, r) => all + r[of], 0);
       expect(new Set(sent.rates.filter((r) => r.packets > 0).map((r) => r.size)).size, JSON.stringify(sent.rates)).toBe(1);
       expect(sum("packets") / (sum("ms") / 20), JSON.stringify(sent.rates)).toBeGreaterThan(0.5);
       expect(sent.told).toBe(0);
+      expect(sent.asked.length).toBeGreaterThan(0);
+      for (const line of sent.asked) expect(line.split(/[ ;]/)).toEqual(expect.arrayContaining(["usedtx=0", "cbr=1"]));
     }
 
     // Erin saves data: half the packets, each a fraction of the size and all
