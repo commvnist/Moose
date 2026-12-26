@@ -1064,7 +1064,7 @@ others too:
   goes on holding the part it needs to open that, without a name or a key,
   for good: nobody can tell when the device is done with it. Ten wrong PINs
   delete it, as before;
-- for 90 days, an order to erase a device that the person had given before,
+- for 180 days, an order to erase a device that the person had given before,
   with that device's public key, so that a stolen phone still gets it the next
   time it's online; and for someone who moved, where they went, so that a
   device that was off can follow.
@@ -1076,7 +1076,7 @@ backup back](#putting-a-backup-back) says why).
 Members can delete their own account under Settings › Account, with their
 recovery key. The app then leaves their communities and groups first, and
 their devices delete what they kept, also those from before a change of keys.
-For that the server remembers the public keys of those devices for 90 days,
+For that the server remembers the public keys of those devices for 180 days,
 and it deletes what devices with remote wipe on need to open what they kept.
 Someone who moved to another server and deletes what they left here tells
 their devices nothing by it. Someone who owns a community with other
