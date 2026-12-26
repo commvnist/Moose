@@ -7012,6 +7012,8 @@ interface Upload {
   song?: boolean;
   /// Those chosen, or cleaned, at once with it.
   batch: string;
+  /// How many were before it.
+  nth: number;
   /// Whether it was looked into for hidden data yet.
   known: boolean;
   /// A picture's or video's width and height.
@@ -7110,6 +7112,8 @@ function uploadAnswered(
   answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token } : { message: event.message, lost: !reaches(where) });
 }
 
+let uploadsBegun = 0;
+
 function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"], clean = false, batch: string = crypto.randomUUID()): Upload {
   const keys = JSON.parse(attachment_keys()) as { key: string; secret: string; readHash: string };
   return {
@@ -7123,6 +7127,7 @@ function newUpload(where: string, channel: number, file: File, pixels?: Upload["
     chosen: file,
     clean,
     batch,
+    nth: uploadsBegun++,
     known: false,
     ...(pixels ? { pixels } : {}),
     ...keys,
@@ -7148,13 +7153,14 @@ async function mayShrink(file: File): Promise<boolean> {
 
 class TooLarge extends Problem {}
 /// Those too large of the batch last refused one of, by upload.
-let large = { batch: "", names: new Map<string, string>() };
+let large = { batch: "", names: new Map<string, { nth: number; name: string }>() };
 
-/// Why `u` isn't taken, which names those refused with it too.
+/// Why `u` isn't taken, which names those refused with it too, as they were
+/// chosen: the cleaning of a later one may end first.
 function refused(u: Upload): TooLarge {
   if (large.batch !== u.batch) large = { batch: u.batch, names: new Map() };
-  large.names.set(u.id, u.chosen.name || "A file");
-  const names = [...large.names.values()];
+  large.names.set(u.id, { nth: u.nth, name: u.chosen.name || "A file" });
+  const names = [...large.names.values()].sort((a, b) => a.nth - b.nth).map((one) => one.name);
   const last = names.pop();
   const all = names.length ? `${names.join(", ")} and ${last} are` : `${last} is`;
   return new TooLarge(`${all} too large. Files can be up to ${Math.floor(placeKnown(u.where)!.screen.view!.maxFile! / 1_000_000)} MB here.`);

@@ -949,7 +949,7 @@ test("files too large are named together, and one that is small enough without i
     const refused = [];
     for (const name of ["a.bin", "b.bin", "c.bin"]) refused.push(await attach(zeros, name, "1"));
     refused.push(await attach(zeros, "d.bin", "2"), await attach(jpeg(3, 50), "e.jpg", "3", false));
-    const taken = [await attach(jpeg(3, 50), "small.jpg", "4"), await attach(jpeg(3, 150_000), "f.jpg", "5"), await attach(jpeg(3, 150_000), "g.jpg", "5")];
+    const taken = [await attach(jpeg(3, 50), "small.jpg", "4"), await attach(jpeg(3, 6_000_000), "f.jpg", "5"), await attach(jpeg(3, 150_000), "g.jpg", "5")];
     await new Promise((done) => setTimeout(done, 800));
     return { refused, taken, chips: g.chips(), notice: sessionOf(room).screen.notice };
   }, ROOM);
