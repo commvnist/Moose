@@ -4265,6 +4265,8 @@ look_at_parts() {
     done
     [ "$well" != $# ] || ok "All $# parts run: database, process link, call server, server, web server$(! shares "$DIR" || echo ", way in on port 443")"
     shares "$DIR" || say_unshared
+    ! shares "$DIR" || ! docker logs --since 24h "$(container front)" 2>&1 | grep -q 'port 443 is as full as it may be' \
+        || attention "Port 443 was as full as it may be in the last 24 hours. Connections that did nothing were closed for others" "If it goes on, someone may be keeping many open on purpose, or the server has more people than one machine can take."
 }
 
 # The server's side: what it finds when it uses each of them.

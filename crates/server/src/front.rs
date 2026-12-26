@@ -13,15 +13,17 @@
 //! It has no settings, secrets or files, and writes down nothing about who
 //! connects.
 
+use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
 /// Where it listens, inside its container.
@@ -37,9 +39,9 @@ const CALLS: &str = "livekit:7881";
 const FIRST_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 const REACHED_WITHIN: Duration = Duration::from_secs(5);
 /// After this long without a word, whoever connected is asked whether they
-/// are still there, and again as often, as Caddy does by itself.
+/// are still there, and again as often. Without an answer for `STUCK` they
+/// are taken to be gone.
 const ASK_EVERY: Duration = Duration::from_secs(15);
-const ASK_TIMES: u32 = 9;
 /// Once a server has closed a connection and all it sent is passed on, how
 /// long whoever made it may keep their own side open. The server counts it as
 /// gone by then, so its limits wouldn't hold for more of them.
@@ -48,9 +50,28 @@ const LINGER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 /// The server may have closed long since, which shows only once all it sent
 /// is passed on.
 const STUCK: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
-/// How many connections there may be at once: what its memory in compose.yaml
-/// holds. More are closed as they come.
+/// How many connections there may be at once. For more, others make room
+/// ([`Places`]).
 const MOST: usize = 12_000;
+/// Nobody who has something to say takes so long to begin.
+const SILENT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// How many make room at once for others, at most, so that choosing them
+/// costs next to nothing for each that comes, and how many for memory.
+const TOGETHER: usize = 64;
+const TOGETHER_FOR_MEMORY: usize = 512;
+/// How many networks the address counts as that stands for many: where Docker
+/// has no IPv6, everyone who comes over it seems to come from there.
+const GATEWAY: usize = 16;
+/// How often the memory in use is looked at, and what part of the most it may
+/// be has room made. Past all of it the system ends the program; the web
+/// server can't send so much in between that this is reached.
+const LOOK_EVERY: Duration = Duration::from_millis(50);
+const ENOUGH: (u64, u64) = (2, 3);
+/// How often the log says that room was made.
+const SAY_EVERY: Duration = Duration::from_secs(600);
+/// What a server's answer waits in while whoever asked takes in nothing. It is
+/// near by, so that little is enough.
+const FROM_SERVER: u32 = 32 * 1024;
 /// The most read at once.
 const PART: usize = 16 * 1024;
 /// How many connections may wait to be taken.
@@ -153,23 +174,33 @@ fn listen(at: SocketAddr) -> io::Result<TcpListener> {
 
 /// Hands on each connection that comes.
 async fn take(listener: TcpListener, web: &'static str, calls: &'static str) {
-    take_most(listener, web, calls, MOST).await;
+    let places = Arc::new(Places::new(MOST));
+    tokio::join!(
+        take_into(listener, web, calls, places.clone()),
+        watch_memory(&places)
+    );
 }
 
-async fn take_most(listener: TcpListener, web: &'static str, calls: &'static str, most: usize) {
-    let places = Arc::new(Semaphore::new(most));
+async fn take_into(
+    listener: TcpListener,
+    web: &'static str,
+    calls: &'static str,
+    places: Arc<Places>,
+) {
     let mut failing = false;
     loop {
         match listener.accept().await {
-            Ok((stream, from)) => {
+            Ok((mut stream, from)) => {
                 failing = false;
-                let Ok(place) = places.clone().try_acquire_owned() else {
-                    continue;
-                };
+                let place = places.take(from.ip());
                 tokio::spawn(async move {
-                    let _place = place;
-                    // Whoever left, or a server that is away: nobody to tell.
-                    let _ = hand_on(stream, from, web, calls).await;
+                    let held = &place.held;
+                    tokio::select! {
+                        // Whoever left, or a server that is away: nobody to
+                        // tell.
+                        _ = hand_on(&mut stream, from, web, calls, held) => {}
+                        () = held.end.notified() => forget(&stream),
+                    }
                 });
             }
             Err(e) => {
@@ -183,9 +214,15 @@ async fn take_most(listener: TcpListener, web: &'static str, calls: &'static str
     }
 }
 
-async fn hand_on(mut from: TcpStream, peer: SocketAddr, web: &str, calls: &str) -> io::Result<()> {
+async fn hand_on(
+    from: &mut TcpStream,
+    peer: SocketAddr,
+    web: &str,
+    calls: &str,
+    held: &Held,
+) -> io::Result<()> {
     from.set_nodelay(true)?;
-    ask_whether_there(&from)?;
+    ask_whether_there(from)?;
     let mut first = [0; FIRST];
     let mut read = 0;
     let kind = timeout(FIRST_WITHIN, async {
@@ -205,27 +242,45 @@ async fn hand_on(mut from: TcpStream, peer: SocketAddr, web: &str, calls: &str) 
         return Ok(());
     };
     let to = if kind == Kind::Call { calls } else { web };
-    let mut to = timeout(REACHED_WITHIN, TcpStream::connect(to)).await??;
+    held.shown.store(true, Ordering::Relaxed);
+    let mut to = timeout(REACHED_WITHIN, reach(to)).await??;
     to.set_nodelay(true)?;
     if kind == Kind::Web {
         let line = proxy_line(peer, from.local_addr()?);
         to.write_all(line.as_bytes()).await?;
     }
     to.write_all(&first[..read]).await?;
-    pass_on(&mut from, &mut to).await
+    pass_on(from, &mut to, held).await
+}
+
+async fn reach(server: &str) -> io::Result<TcpStream> {
+    let mut failed = io::Error::from(io::ErrorKind::NotFound);
+    for at in tokio::net::lookup_host(server).await? {
+        let socket = if at.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        socket.set_recv_buffer_size(FROM_SERVER)?;
+        match socket.connect(at).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => failed = e,
+        }
+    }
+    Err(failed)
 }
 
 /// Passes on what each side says until both have ended, or `to`, the server's
 /// side, has and the other lingers.
-async fn pass_on(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
+async fn pass_on(from: &mut TcpStream, to: &mut TcpStream, held: &Held) -> io::Result<()> {
     let (mut from_read, mut from_write) = from.split();
     let (mut to_read, mut to_write) = to.split();
     let there = async {
-        copy(&mut from_read, &mut to_write).await?;
+        copy(&mut from_read, &mut to_write, held, &held.there).await?;
         to_write.shutdown().await
     };
     let back = async {
-        copy(&mut to_read, &mut from_write).await?;
+        copy(&mut to_read, &mut from_write, held, &held.back).await?;
         from_write.shutdown().await
     };
     tokio::pin!(there, back);
@@ -242,20 +297,269 @@ async fn pass_on(from: &mut TcpStream, to: &mut TcpStream) -> io::Result<()> {
 }
 
 /// Passes on what `from` says until it ends. What it is read into is there
-/// only while there is something to read: most connections are silent.
-async fn copy(from: &mut ReadHalf<'_>, to: &mut WriteHalf<'_>) -> io::Result<()> {
+/// only while there is something to read: most connections are silent. `waits`
+/// says since when `to` has taken in nothing.
+async fn copy(
+    from: &mut ReadHalf<'_>,
+    to: &mut WriteHalf<'_>,
+    held: &Held,
+    waits: &AtomicU64,
+) -> io::Result<()> {
     loop {
         from.readable().await?;
         let mut part = vec![0; PART];
         loop {
             match from.try_read(&mut part) {
                 Ok(0) => return Ok(()),
-                Ok(n) => to.write_all(&part[..n]).await?,
+                Ok(n) => {
+                    let mut rest = &part[..n];
+                    while !rest.is_empty() {
+                        waits.store(held.now(), Ordering::Relaxed);
+                        rest = &rest[to.write(rest).await?..];
+                    }
+                    waits.store(NOT, Ordering::Relaxed);
+                    held.moved.store(held.now(), Ordering::Relaxed);
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
             }
         }
     }
+}
+
+/// Whose connection one is, as far as it can be told: an IPv4 address or an
+/// IPv6 /56, what one home or office is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Network(IpAddr);
+
+impl Network {
+    fn of(ip: IpAddr) -> Self {
+        Self(match ip.to_canonical() {
+            IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 72)).into(),
+            v4 => v4,
+        })
+    }
+}
+
+/// In `Held::there` and `back`: nothing waits.
+const NOT: u64 = u64::MAX;
+
+/// What there is to know of a connection for choosing which make room. Times
+/// are in ms since the program began.
+struct Held {
+    network: Network,
+    came: u64,
+    /// Whether it has shown what it is.
+    shown: AtomicBool,
+    /// When something last went either way.
+    moved: AtomicU64,
+    /// Since when something on its way to a server has waited, and to whoever
+    /// connected.
+    there: AtomicU64,
+    back: AtomicU64,
+    began: Instant,
+    end: Notify,
+}
+
+impl Held {
+    fn now(&self) -> u64 {
+        self.began.elapsed().as_millis() as u64
+    }
+
+    fn waits(&self) -> u64 {
+        let [there, back] = [&self.there, &self.back].map(|w| w.load(Ordering::Relaxed));
+        there.min(back)
+    }
+}
+
+/// Why some make room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum For {
+    /// Those who come.
+    Others,
+    Memory,
+}
+
+/// The connections there are. There is always room for one more, so that
+/// nobody keeps others out by holding many open: first those go that say
+/// nothing, then those of whichever network has the most.
+struct Places {
+    most: usize,
+    began: Instant,
+    gateway: Option<Network>,
+    held: Mutex<HashMap<u64, Arc<Held>>>,
+    next: AtomicU64,
+    said: Mutex<Option<Instant>>,
+}
+
+struct Place {
+    places: Arc<Places>,
+    id: u64,
+    held: Arc<Held>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut held = self.places.held.lock().expect("held lock");
+        held.remove(&self.id);
+    }
+}
+
+impl Places {
+    fn new(most: usize) -> Self {
+        Self {
+            most,
+            began: Instant::now(),
+            gateway: gateway().map(Network::of),
+            held: Mutex::default(),
+            next: AtomicU64::new(0),
+            said: Mutex::default(),
+        }
+    }
+
+    /// A place for a connection from `ip`.
+    fn take(self: &Arc<Self>, ip: IpAddr) -> Place {
+        if self.held.lock().expect("held lock").len() >= self.most {
+            self.make_room(For::Others);
+        }
+        let now = self.began.elapsed().as_millis() as u64;
+        let held = Arc::new(Held {
+            network: Network::of(ip),
+            came: now,
+            shown: AtomicBool::new(false),
+            moved: AtomicU64::new(now),
+            there: AtomicU64::new(NOT),
+            back: AtomicU64::new(NOT),
+            began: self.began,
+            end: Notify::new(),
+        });
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.held
+            .lock()
+            .expect("held lock")
+            .insert(id, held.clone());
+        Place {
+            places: self.clone(),
+            id,
+            held,
+        }
+    }
+
+    fn make_room(&self, why: For) {
+        let mut held = self.held.lock().expect("held lock");
+        let now = self.began.elapsed().as_millis() as u64;
+        for id in choose(&held, now, why, self.gateway) {
+            if let Some(gone) = held.remove(&id) {
+                gone.end.notify_one();
+            }
+        }
+        drop(held);
+        let mut said = self.said.lock().expect("said lock");
+        if said.is_none_or(|at| at.elapsed() >= SAY_EVERY) {
+            *said = Some(Instant::now());
+            // `moose doctor` looks for the words up to the colon.
+            tracing::warn!(
+                "port 443 is as full as it may be: connections that are idle, or of whoever has the most, are closed for others"
+            );
+        }
+    }
+}
+
+/// Which of `held` make room.
+fn choose(
+    held: &HashMap<u64, Arc<Held>>,
+    now: u64,
+    why: For,
+    gateway: Option<Network>,
+) -> Vec<u64> {
+    let long = SILENT.as_millis() as u64;
+    let silent = |h: &Held| !h.shown.load(Ordering::Relaxed) && now.saturating_sub(h.came) >= long;
+    let mut from: Vec<_> = held.iter().map(|(id, h)| (h.came, *id, &**h)).collect();
+    if why == For::Others && from.iter().any(|(.., h)| silent(h)) {
+        from.retain(|(.., h)| silent(h));
+        from.sort_unstable_by_key(|(came, id, _)| (*came, *id));
+        return from.iter().take(TOGETHER).map(|(_, id, _)| *id).collect();
+    }
+    // What waits is what takes memory.
+    let some_wait = why == For::Memory && from.iter().any(|(.., h)| h.waits() != NOT);
+    if some_wait {
+        from.retain(|(.., h)| h.waits() != NOT);
+    }
+    for (since, _, h) in &mut from {
+        *since = if some_wait {
+            h.waits()
+        } else {
+            h.moved.load(Ordering::Relaxed)
+        };
+    }
+    let most = match why {
+        For::Others => TOGETHER,
+        For::Memory => TOGETHER_FOR_MEMORY,
+    };
+    let most = most.min(from.len().div_ceil(8));
+    // One after the other, each time of the network that has the most then:
+    // each stands for as many as its network has without those before it.
+    from.sort_unstable_by_key(|(since, id, h)| (h.network, std::cmp::Reverse((*since, *id))));
+    let mut place = 0;
+    let mut before = None;
+    let mut ranked: Vec<_> = from
+        .iter()
+        .map(|(since, id, h)| {
+            place = if before == Some(h.network) {
+                place + 1
+            } else {
+                1
+            };
+            before = Some(h.network);
+            let counts = if before == gateway {
+                usize::div_ceil(place, GATEWAY)
+            } else {
+                place
+            };
+            (std::cmp::Reverse(counts), *since, *id)
+        })
+        .collect();
+    ranked.sort_unstable();
+    ranked.iter().take(most).map(|(.., id)| *id).collect()
+}
+
+/// Makes room before the memory this program may use runs out, to which the
+/// system counts what waits in connections. Where it doesn't say how much
+/// there may be, it doesn't end the program for it either.
+async fn watch_memory(places: &Places) {
+    let read = |name: &str| -> Option<u64> {
+        let text = std::fs::read_to_string(format!("/sys/fs/cgroup/memory.{name}")).ok()?;
+        text.trim().parse().ok()
+    };
+    let Some(most) = read("max") else {
+        return;
+    };
+    loop {
+        tokio::time::sleep(LOOK_EVERY).await;
+        if read("current").is_some_and(|now| now > most / ENOUGH.1 * ENOUGH.0) {
+            places.make_room(For::Memory);
+        }
+    }
+}
+
+/// The address this container reaches others through.
+fn gateway() -> Option<IpAddr> {
+    let routes = std::fs::read_to_string("/proc/net/route").ok()?;
+    routes.lines().skip(1).find_map(|line| {
+        let mut fields = line.split_whitespace().skip(1);
+        let (to, by) = (fields.next()?, fields.next()?);
+        let by = u32::from_str_radix(by, 16).ok()?;
+        (to == "00000000" && by != 0).then(|| Ipv4Addr::from(by.to_ne_bytes()).into())
+    })
+}
+
+/// Closes `stream` at once, without waiting for whoever it is to take in what
+/// was sent: that would go on taking memory.
+fn forget(stream: &TcpStream) {
+    #[cfg(target_os = "linux")]
+    let _ = rustix::net::sockopt::set_socket_linger(stream, Some(Duration::ZERO));
+    #[cfg(not(target_os = "linux"))]
+    let _ = stream;
 }
 
 /// Has the system find out when whoever is at the other end is gone without
@@ -269,11 +573,10 @@ fn ask_whether_there(stream: &TcpStream) -> io::Result<()> {
         sockopt::set_socket_keepalive(stream, true)?;
         sockopt::set_tcp_keepidle(stream, ASK_EVERY)?;
         sockopt::set_tcp_keepintvl(stream, ASK_EVERY)?;
-        sockopt::set_tcp_keepcnt(stream, ASK_TIMES)?;
         sockopt::set_tcp_user_timeout(stream, STUCK.as_millis() as u32)?;
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (stream, ASK_EVERY, ASK_TIMES, STUCK);
+    let _ = (stream, ASK_EVERY, STUCK);
     Ok(())
 }
 
@@ -491,25 +794,131 @@ mod tests {
         assert!(taken < 40_000_000, "all of it still came");
     }
 
+    /// Connects from `127.0.0.<n>`, and says `first`.
+    async fn from(n: u8, front: SocketAddr, first: &[u8]) -> TcpStream {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from(([127, 0, 0, n], 0))).unwrap();
+        let mut stream = socket.connect(front).await.unwrap();
+        stream.write_all(first).await.unwrap();
+        stream
+    }
+
+    async fn is_open(stream: &mut TcpStream) -> bool {
+        timeout(Duration::from_millis(1), stream.read_u8())
+            .await
+            .is_err()
+    }
+
     #[tokio::test]
-    async fn more_than_there_is_room_for_are_closed_as_they_come() {
-        let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
-        let at = listener.local_addr().unwrap();
-        tokio::spawn(take_most(listener, answers("web ").await, "127.0.0.1:1", 2));
-        let one = TcpStream::connect(at).await.unwrap();
-        let _two = TcpStream::connect(at).await.unwrap();
-        let mut three = TcpStream::connect(at).await.unwrap();
-        let closed = timeout(Duration::from_secs(1), three.read_u8()).await;
-        assert!(closed.expect("still open").is_err());
-        // Once one has left there is room again.
-        drop(one);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let mut four = TcpStream::connect(at).await.unwrap();
-        four.write_all(b"GET").await.unwrap();
-        four.shutdown().await.unwrap();
-        let mut answer = Vec::new();
-        four.read_to_end(&mut answer).await.unwrap();
-        assert!(answer.starts_with(b"web "));
+    async fn whoever_holds_many_open_keeps_nobody_out() {
+        for first in [&b""[..], b"GET"] {
+            let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = listener.local_addr().unwrap();
+            let places = Arc::new(Places::new(20));
+            tokio::spawn(take_into(
+                listener,
+                answers("web ").await,
+                "127.0.0.1:1",
+                places.clone(),
+            ));
+            // Someone who was there before, and one network that takes all
+            // the rest and more.
+            let mut before = from(2, at, b"GET").await;
+            let mut many = Vec::new();
+            for _ in 0..50 {
+                many.push(from(3, at, first).await);
+            }
+            tokio::time::sleep(SILENT + Duration::from_millis(200)).await;
+            for n in 4..14 {
+                let mut stream = from(n, at, b"GET").await;
+                stream.shutdown().await.unwrap();
+                let mut answer = Vec::new();
+                stream.read_to_end(&mut answer).await.unwrap();
+                assert!(answer.starts_with(b"web "), "{n}");
+            }
+            assert!(is_open(&mut before).await);
+            let mut open = 0;
+            for stream in &mut many {
+                open += usize::from(is_open(stream).await);
+            }
+            assert!((1..20).contains(&open), "{open}");
+        }
+    }
+
+    /// Connections, each from an address, whether it has shown what it is,
+    /// when it last moved and since when what it asked for has waited.
+    fn held(all: &[(&str, bool, u64, u64)]) -> HashMap<u64, Arc<Held>> {
+        let each = all.iter().enumerate();
+        each.map(|(id, &(ip, shown, moved, back))| {
+            let held = Held {
+                network: Network::of(ip.parse().unwrap()),
+                came: moved,
+                shown: shown.into(),
+                moved: moved.into(),
+                there: NOT.into(),
+                back: back.into(),
+                began: Instant::now(),
+                end: Notify::new(),
+            };
+            (id as u64, Arc::new(held))
+        })
+        .collect()
+    }
+
+    #[test]
+    fn those_make_room_that_others_miss_least() {
+        let now = SILENT.as_millis() as u64 + 10;
+        let others = |all: &[_], gateway| choose(&held(all), now, For::Others, gateway);
+        // Who said nothing for long, the longest first, whoever they are.
+        let all = [
+            ("10.0.0.1", true, 0, NOT),
+            ("10.0.0.2", false, 9, NOT),
+            ("10.0.0.3", false, 3, NOT),
+            ("10.0.0.4", false, now, NOT),
+        ];
+        assert_eq!(others(&all, None), [2, 1]);
+        // Else those of the network with the most, as long as it has, and of
+        // those the ones that moved least lately. An IPv6 /56 is one.
+        let mut all = vec![
+            ("10.0.0.1", true, 0, NOT),
+            ("10.0.0.1", true, 1, NOT),
+            ("2001:db8:0:200::1", true, 1, NOT),
+        ];
+        all.extend([("2001:db8:0:100::1", true, 5, NOT); 10]);
+        all.extend([("2001:db8:0:1ff::1", true, 4, NOT); 10]);
+        assert_eq!(others(&all, None), [13, 14, 15]);
+        // Many people may come from the gateway, but no more than that.
+        let mut all = vec![("172.18.0.1", true, 0, NOT); 3 * GATEWAY];
+        all.extend([("10.0.0.1", true, 1, NOT); 9]);
+        let gateway = Some(Network::of("172.18.0.1".parse().unwrap()));
+        let from = 3 * GATEWAY as u64;
+        assert!(others(&all, gateway).iter().take(6).all(|id| *id >= from));
+        assert!(others(&all[..50], gateway).iter().all(|id| *id < from));
+        // For memory, of those that take in nothing.
+        let all = [
+            ("10.0.0.1", true, 0, NOT),
+            ("10.0.0.1", true, 0, NOT),
+            ("10.0.0.1", true, 0, NOT),
+            ("10.0.0.2", true, 9, 1),
+            ("10.0.0.3", true, 9, 8),
+            ("10.0.0.3", true, 9, 7),
+        ];
+        assert_eq!(choose(&held(&all), now, For::Memory, None), [5]);
+        assert_eq!(choose(&held(&all[..3]), now, For::Memory, None), [0]);
+        assert!(choose(&held(&[]), now, For::Memory, None).is_empty());
+    }
+
+    #[test]
+    fn choosing_costs_little_for_each_that_comes() {
+        // As many as there may be, from 50 networks and each from its own.
+        for networks in [50, MOST] {
+            let ips: Vec<_> = (0..MOST)
+                .map(|i| Ipv4Addr::from_bits(0x0a00_0000 + (i % networks) as u32).to_string())
+                .collect();
+            let all: Vec<_> = ips.iter().map(|ip| (&**ip, true, 0, NOT)).collect();
+            let gone = choose(&held(&all), 1, For::Others, None);
+            assert_eq!(gone.len(), TOGETHER, "of {networks}");
+        }
     }
 
     #[tokio::test]

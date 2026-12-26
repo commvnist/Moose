@@ -111,6 +111,10 @@ for word in no yes; do MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" set M
 done
 check "and on again it is shared" "[ \"\$(docker port moose-caddy-1 443/tcp)\" = 127.0.0.1:14443 ] && docker port moose-front-1 8443/tcp | grep -q '0.0.0.0:443' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
+docker exec moose-front-1 sh -c 'echo "WARN port 443 is as full as it may be: x" > /proc/1/fd/1'
+{ MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" doctor || :; } > "$WORK/out443full" 2>&1
+check "doctor says when port 443 ran full" "grep -q 'Port 443 was as full as it may be' '$WORK/out443full'"
+
 # Running it again shows a fresh link while the server isn't set up, and
 # downloads nothing it already has (the test image exists only here).
 MOOSE_DIR="$WORK/stack" MOOSE_PULL= sh deploy/install.sh "$DOMAIN" > "$WORK/out3" 2>&1
@@ -689,6 +693,7 @@ invite="$(docker exec moose-moosed-1 moosed network-invite)"
 docker run -d --name test-friend --network test-friends --restart on-failure -p 127.0.0.1:8098:8080 -e MOOSE_DOMAIN=friend.example.net -e MOOSE_DATABASE_URL=postgres://moose:friend@test-friend-db:5432/moose \
     -e MOOSE_NETWORK="$invite" -e MOOSE_PEER_ORIGINS="$DOMAIN=http://$between:8096" "$IMAGE" >/dev/null
 friend_has() { docker exec test-friend-db psql -U moose -Atqc "SELECT door FROM doors WHERE domain = '$DOMAIN'" | grep -qxF "$1"; } # friend_has <door>
+until_friend_has() { for i in $(seq 90); do ! friend_has "$1" || return 0; sleep 1; done; return 1; }
 # Whether it gets in by what it has stored: started anew, it reads the network's
 # list from this server.
 friend_gets_in() {
@@ -1273,7 +1278,9 @@ check "the empty page's time is the one it had there" "[ \"\$(stat -c %Y '$WORK/
 check "it goes on installing new versions at night" "[ \"\$(cat '$WORK/new/.auto-update')\" = on ]"
 check "its data is there, and its backups go on being encrypted" "[ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = findme-092 ] && cmp -s '$WORK/recipient2' '$WORK/new/backup-recipient'"
 until_out "server: friend.example.net ok"
-check "the device and the other server get in by the link that came back" "device_opens '$door' && says_out 'devices: 0' && friend_has '$door' && friend_gets_in"
+# What this server noted of the other is from the backup: only its next hello
+# brings that one the link.
+check "the device and the other server get in by the link that came back" "device_opens '$door' && says_out 'devices: 0' && until_friend_has '$door' && friend_gets_in"
 check "it says how to end a link that was ended after the backup" "grep -q 'you ended .*works again' '$WORK/outv' && grep -q 'sudo .* private new-link --now\$' '$WORK/outv' && ! grep -q 'private forget-old' '$WORK/outv'"
 gone
 # One made while two links worked. --visible changes nothing.
@@ -1283,7 +1290,7 @@ check "where two links came back, it says how to end the older" "stranger_gets_n
 until_out "server: friend.example.net ok"
 # shellcheck disable=SC2086 # its options
 new_here "$WORK/new/install.sh" private forget-old --yes $cut || { hide "$WORK/outv"; exit 1; }
-check "and that ends it" "! by_door '$door' && by_door '$door2' && friend_has '$door2'"
+check "and that ends it" "! by_door '$door' && by_door '$door2' && until_friend_has '$door2'"
 gone
 docker rm -fv test-front test-friend test-friend-db >/dev/null
 docker network rm test-friends >/dev/null

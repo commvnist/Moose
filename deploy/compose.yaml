@@ -179,8 +179,8 @@ services:
     <<: *rights
     image: ${MOOSE_IMAGE}
     command: ["front"]
-    # Room for as many connections as it takes at once (front.rs).
-    mem_limit: 256m
+    # It makes room itself once two thirds are in use (front.rs).
+    mem_limit: 384m
     logging: *logging
     scale: 0${MOOSE_CALLS_ON_443:+1}
     # Each connection takes one of its own to the web server, from one
@@ -189,6 +189,8 @@ services:
     sysctls:
       net.ipv4.ip_local_port_range: "1024 65535"
       net.ipv4.tcp_tw_reuse: "1"
+      # So that no more is taken from the web server than is taken in.
+      net.ipv4.tcp_notsent_lowat: "16384"
     ports:
       - "443:8443"
     healthcheck:
@@ -203,6 +205,10 @@ services:
     cap_add: [NET_BIND_SERVICE]
     mem_limit: ${MOOSE_MEMORY_MB:-1024}m
     logging: *logging
+    # What waits for whoever takes in nothing of it: little, as each may have
+    # such a one, and `front` is so near that very much could wait.
+    sysctls:
+      net.ipv4.tcp_notsent_lowat: "32768"
     # An install.sh before 0.6.1 starts Caddy again, with the Caddyfile an
     # update brings, only if this service changed too: this label did.
     labels:

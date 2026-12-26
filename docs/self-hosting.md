@@ -1174,9 +1174,16 @@ at its container, and claim to come from another address; that address counts
 for limits on how often something may be tried. If you have changed Caddy's
 ports in a Compose file of your own, leave this off.
 
-`front` takes 12,000 connections at once and closes more as they come. An open
-app uses one or two. It lets go of a connection that takes in nothing of what
-is sent to it for 5 minutes.
+`front` holds up to 12,000 connections at once; an open app uses one or two.
+There is always room for one more, so nobody shuts others out by keeping many
+open: when it is full, or two thirds of its 384 MB of memory are in use, it
+closes connections that said nothing for 5 seconds, then those of the network
+(an IPv4 address or IPv6 /56) that has the most. One network may thus have all
+the room that nobody else needs. Where Docker has no IPv6, everyone who comes
+over it seems to be one address, which may have 16 times as many as another
+before its connections go first. `sudo moose doctor` says when it was full in
+the last day. It also lets go of a connection that takes in nothing of what is
+sent to it for 5 minutes.
 
 Each update replaces `front`, so with this on, port 443 refuses connections
 for about half a second then, and calls that go through it connect again. Apps
