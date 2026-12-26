@@ -7206,6 +7206,10 @@ interface Core {
   with_address(seed: string, document: string, address: string): string;
   without_device(seed: string, document: string, device: string): string;
   new_recovery_key(): string;
+  recovery_public(recovery: string): string;
+  helper_set(seed: string, address: string, friends: string, recovery: string): string;
+  helper_tie(typed: string, address: string, id: string, key: string, proof: string, asked: number): string | undefined;
+  helper_pass(seed: string, owner: string, address: string, set: string, slot: number, sealed: string, tie: string, key: string): string;
   vault_open(key: string, item: string, sealed: string): Uint8Array;
   vault_seal(key: string, item: string, text: Uint8Array): string;
 }
@@ -15791,7 +15795,8 @@ test("most of the friends someone chose give their account back after 7 days, an
     await expect(fresh.getByRole("button", { name: "Stop asking" })).toBeVisible({ timeout: 30_000 });
     await expect(fresh.getByRole("button", { name: "Sign in another way" })).toBeVisible();
     const known = mira.getByRole("region", { name: "Your recovery key may be known" });
-    await expect(known.getByRole("button", { name: "Make a new key" })).toBeVisible({ timeout: 30_000 });
+    // It may still wait before it tries that server again.
+    await expect(known.getByRole("button", { name: "Make a new key" })).toBeVisible({ timeout: 90_000 });
     await expect(asked).toHaveCount(0);
     await expect(known.getByText("Ann, Ben, and Ruth said yes to a new device")).toBeVisible({ timeout: 30_000 });
     await screen(mira, "161-key-may-be-known");
@@ -15988,5 +15993,243 @@ test("a stricter choice holds on every device: strangers can't ask to be friends
   } finally {
     await other.context.close();
     await end();
+  }
+});
+
+test("the person is told when too few of the friends who can get them back in are left", async ({ browser }) => {
+  const { page, end } = await oneHome(browser, 160, "tf");
+  try {
+    const friends = await page.evaluate(() => [1, 2, 3, 4].map((n) => btoa(String.fromCharCode(...new Uint8Array(32).fill(n))).replace(/=+$/, "")));
+    const all = friends.map((identity, i) => ({ identity, name: ["Ann", "Ben", "Cho", "Dan"][i], address: `f${i}@far.localhost` }));
+    await page.context().route("**/v1/account/helpers", (route) =>
+      route.fulfill({ json: { set: "S", needed: 3, slots: [0, 1, 2, 3].map((slot) => [slot, null]), drops_at: null, gives_at: null, given: [] } }),
+    );
+    const told = page.getByRole("region", { name: "Who can get you back in" });
+    const left = async (n: number, addedAt: number) => {
+      const on = all.map((f, i) => ({ ...f, addedAt, ...(i < n ? {} : { removedAt: addedAt + 1 }) }));
+      await changeKept(page, {
+        set: { friends: on, verified: all.map(({ identity }) => ({ identity, addedAt })), helpers: [{ id: "set", addedAt, set: "S", friends: all }] },
+      });
+      await expect(page.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 30_000 });
+    };
+    const at = Date.now();
+    await left(3, at);
+    await expect(told).toContainText("3 of the 4 friends who can get you back in can still help.", { timeout: 30_000 });
+    await expect(told).not.toContainText("too few");
+    await left(2, at + 10);
+    await expect(told).toContainText("2 of the 4 friends who can get you back in can still help. That's too few: 3 must agree. Choose again.", { timeout: 30_000 });
+    await screen(page, "165-too-few-friends");
+    await left(4, at + 20);
+    await expect(told).toHaveCount(0, { timeout: 30_000 });
+  } finally {
+    await end();
+  }
+});
+
+test("what happened to the account is told by the home's first answer, though its connection isn't back", async ({ browser }) => {
+  const { page, origin, sql, restart, end } = await oneHome(browser, 178, "nd", cuttable);
+  try {
+    await page.goto(origin);
+    await expect(page.getByRole("heading", { name: "Quilting", exact: true })).toBeVisible({ timeout: 30_000 });
+    // The first look also shows the home this device's key, after which the
+    // app asks what happened anyway.
+    const looks = async () => {
+      await expect((await settingsOf(page, "Devices")).getByText("· This device")).toBeVisible();
+      await page.keyboard.press("Escape");
+    };
+    await looks();
+    await gatewayOf(page).evaluate(() => void ((self as unknown as { __gateway: { offline: boolean } }).__gateway.offline = true));
+    await restart(() => void sql("INSERT INTO account_notices (name, kind, session) SELECT name, 'passkey-added', '' FROM home_accounts"));
+    // Asks the home for the account's sign-ins, if nothing else did.
+    await looks();
+    await expect(page.getByRole("region", { name: "New passkey" })).toBeVisible({ timeout: 10_000 });
+  } finally {
+    await end();
+  }
+});
+
+/// How the last part of getting an account back is disturbed at one of its
+/// requests: the page is opened again before the server has it, or after,
+/// with the answer lost; that alone; the server refuses it; or nothing gets
+/// through from there on. "keys": no request for new keys does, until the page
+/// is opened again.
+type Disturbed = "reload" | "taken, reload" | "taken" | "cut" | "503" | "429" | "down" | "keys";
+const UNFINISHED = "Finish getting back in";
+
+/// Rounds of an account that friends give back to a new device, without the
+/// friends: the test passes on what their apps would. `round` disturbs the
+/// device's `at`th request from the new password on, and then goes on as a
+/// person would, by what the page shows, and gives what that said.
+async function comesBack(browser: Browser, port: number, name: string) {
+  const home = await oneHome(browser, port, name);
+  const { origin, here, sql } = home;
+  const wasm = await core();
+  // An account's old keys keep a document of their own.
+  const document = () => Buffer.from(sql("SELECT encode(document, 'hex') FROM identities JOIN home_accounts USING (identity_key) WHERE name = 'quinn'"), "hex").toString("base64url");
+  const seedOf = (n: number) => Buffer.alloc(32, n).toString("base64url");
+  let identitySeed = (await home.keys(home.page)).identitySeed;
+  let recovery = await savesKey(home.page);
+  let current: BrowserContext | null = null;
+  let nth = 0;
+  const round = async (how: Disturbed, at: string) => {
+    const password = `staple battery horse ${++nth}`;
+    const { context, page } = await person(browser);
+    const before = JSON.parse(wasm.document_info(document())) as { identity: string; recovery: string };
+    let given: object | null = null;
+    let asked: { token: string; key: string; proof: string; asked: number } | null = null;
+    await context.route("**/v1/helpers/ask", (route) => {
+      asked = route.request().postDataJSON() as typeof asked;
+      return route.fulfill({ json: { ended: false, yes: given ? 3 : 0, needed: 3, ready_at: 1, given } });
+    });
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Forgot your password?" }).click({ timeout: 30_000 });
+    await page.getByRole("button", { name: "Ask your friends" }).click();
+    await page.getByLabel("Your name here").fill("quinn");
+    await page.getByRole("button", { name: "Ask your friends" }).click();
+    const code = (await page.getByLabel("Your code").textContent({ timeout: 30_000 }))!.trim();
+    const { token, key, proof } = asked!;
+    const id = createHash("sha256").update("moose.v1 helper-request").update(Buffer.from(token, "base64url")).digest("base64url");
+    const seeds = [2, 3, 4, 5].map(seedOf);
+    const made = JSON.parse(wasm.helper_set(identitySeed, here, JSON.stringify(seeds.map(wasm.public_key_of)), recovery)) as { set: string; slots: { share: string }[]; boxes: string };
+    const tie = wasm.helper_tie(code, here, id, key, proof, asked!.asked)!;
+    const shares = [0, 1, 2].map((i) => [i, wasm.helper_pass(seeds[i], before.identity, here, made.set, i, made.slots[i].share, tie, key)]);
+    given = { set: made.set, shares, boxes: made.boxes };
+    await page.reload();
+    const chosen = page.getByLabel("New password");
+    await expect(chosen).toBeVisible({ timeout: 30_000 });
+
+    let away = false;
+    let reloads = false;
+    const paths: string[] = [];
+    const counted = (url: URL) => /^\/(v1|\.well-known)\//.test(url.pathname) && !/helpers\/ask|gateway|\/client-config/.test(url.pathname);
+    await context.route(counted, async (route) => {
+      const request = route.request();
+      const kind = `${request.method()} ${new URL(request.url()).pathname.replace(/\/word\/.*/, "/word")}`;
+      paths.push(kind);
+      const n = `${paths.filter((p) => p === kind).length} ${kind}`;
+      if (away && how === "down") return route.abort();
+      if (how === "keys" && at && /rotate/.test(kind)) return route.abort();
+      if (n !== at) return route.fallback();
+      if (how === "503") return route.fulfill({ status: 503, body: "" });
+      if (how === "429") return route.fulfill({ status: 429, headers: { "retry-after": "1" }, json: { code: "RATE_LIMITED", message: "Too many tries. Wait a moment." } });
+      if (how === "down") away = true;
+      if (how === "taken" || how === "taken, reload") await route.fetch({ url: request.url().replace(/\/\/[a-z]+\.localhost:/, "//127.0.0.1:") }).catch(() => undefined);
+      if (how === "reload" || how === "taken, reload") return void (reloads = true);
+      return route.abort();
+    });
+    const said: string[] = [];
+    const says = (what: string) => {
+      if (said.at(-1) !== what) said.push(what);
+    };
+    const unfinished = page.getByRole("region", { name: UNFINISHED });
+    const finishing = page.getByRole("dialog", { name: UNFINISHED });
+    const shown = page.getByRole("dialog", { name: "Save your recovery key" });
+    const heading = page.getByRole("heading", { name: "Quilting", exact: true });
+    const isNew = () => (JSON.parse(wasm.document_info(document())) as { identity: string }).identity !== before.identity;
+    const press = async (field: Locator, button: Locator) => {
+      if (!(await button.isEnabled({ timeout: 2_000 }).catch(() => false)) && (await field.inputValue({ timeout: 2_000 }).catch(() => password)) === password) return;
+      await field.fill(password, { timeout: 2_000 });
+      await button.click({ timeout: 2_000 });
+    };
+    const until = Date.now() + 150_000;
+    let since = 0;
+    for (;;) {
+      if (Date.now() > until) {
+        const text = await page.locator("body").innerText();
+        throw new Error(`stuck after ${how} at ${at} : ${said.join(" | ")}\n${paths.join("\n")}\n${text.slice(0, 1500)}`);
+      }
+      if (reloads) {
+        reloads = false;
+        says("(opened again)");
+        await page.reload();
+      }
+      const alerts = (await page.getByRole("alert").allInnerTexts()).join(" ");
+      if (alerts) says(alerts);
+      // As told, or as someone would.
+      if (/Slow down|Too many/.test(alerts)) await page.waitForTimeout(Number(/in (\d+) second/.exec(alerts)?.[1] ?? 3) * 1000 + 1500);
+      if (away && (said.length > 0 || Date.now() - (since ||= Date.now()) > 15_000)) {
+        // Nothing gets through any more; the page is opened again like that.
+        await page.reload();
+        await page.waitForTimeout(3_000);
+        says(`(away) ${(await page.locator("body").innerText()).replace(/\s+/g, " ").slice(0, 160)}`);
+        away = false;
+        at = "";
+        continue;
+      }
+      if (how === "keys" && at && (await unfinished.isVisible())) {
+        at = "";
+        await page.reload();
+        await unfinished.waitFor({ timeout: 60_000 }).catch(async () => {
+          throw new Error(`not asked to finish: ${await page.locator("body").innerText()}`);
+        });
+      }
+      if (await shown.isVisible()) break;
+      if (await finishing.isVisible()) await press(finishing.getByLabel("Password"), finishing.getByRole("button", { name: "Finish" })).catch(() => undefined);
+      else if (await unfinished.isVisible()) {
+        says(UNFINISHED);
+        await unfinished.getByRole("button", { name: "Finish" }).click({ timeout: 2_000 }).catch(() => undefined);
+      } else if (await chosen.isVisible()) await press(chosen, page.getByRole("button", { name: "Get my account back" })).catch(() => undefined);
+      else if ((await heading.isVisible()) && isNew()) break;
+      await page.waitForTimeout(500);
+    }
+    await context.unroute(counted);
+    const next = await savesKey(page);
+    const after = JSON.parse(wasm.document_info(document())) as { identity: string; recovery: string };
+    expect(after.identity, `${how} at ${at}`).not.toBe(before.identity);
+    expect(after.recovery).toBe(wasm.recovery_public(next));
+    expect(after.recovery).not.toBe(before.recovery);
+    await expect(unfinished).toHaveCount(0);
+    // Nothing is left of what friends passed on.
+    await page.reload();
+    await expect(heading).toBeVisible({ timeout: 30_000 });
+    await expect(unfinished).toHaveCount(0);
+    expect(sql("SELECT count(*) FROM account_sessions")).toBe("1");
+    expect(
+      await page.evaluate(
+        () =>
+          new Promise<number>((resolve) => {
+            const opening = indexedDB.open("moose");
+            opening.onsuccess = () => {
+              const asking = opening.result.transaction("kv").objectStore("kv").count("asking");
+              asking.onsuccess = () => (opening.result.close(), resolve(asking.result));
+            };
+          }),
+      ),
+      `${how} at ${at}: what friends passed on is still kept`,
+    ).toBe(0);
+    identitySeed = (await home.keys(page)).identitySeed;
+    recovery = next;
+    await current?.close();
+    current = context;
+    return { said };
+  };
+  return { ...home, round, end: async () => (await current?.close(), await home.end()) };
+}
+
+test("the way back goes on from wherever it stopped: opened again, cut off or refused", async ({ browser }) => {
+  test.setTimeout(420_000);
+  const c = await comesBack(browser, 162, "cb");
+  try {
+    // Asked to slow down, it does so by itself. First, as each round is a few
+    // sign-ins more from one network.
+    expect((await c.round("429", "1 POST /v1/account/password/change/start")).said).toEqual([]);
+    for (const [how, at, said] of [
+      // Not signed in yet; signed in; with the new password; the account is
+      // here; with a new recovery key; with new keys.
+      ["reload", "1 POST /v1/account/recovery/login/start"],
+      ["taken, reload", "1 POST /v1/account/recovery/login/finish"],
+      ["taken, reload", "1 POST /v1/account/password/change/finish"],
+      ["reload", "1 PUT /v1/account/session/proof", UNFINISHED],
+      ["keys", "all", UNFINISHED],
+      ["taken, reload", "1 POST /v1/account/rotate/finish"],
+      ["taken", "1 POST /v1/account/rotate/finish"],
+      ["503", "1 POST /v1/account/password/change/finish"],
+      ["down", "1 POST /v1/account/rotate/start", UNFINISHED],
+    ] as [Disturbed, string, string?][]) {
+      const round = await c.round(how, at);
+      if (said) expect(round.said.join(" "), `${how} at ${at}`).toContain(said);
+    }
+  } finally {
+    await c.end();
   }
 });

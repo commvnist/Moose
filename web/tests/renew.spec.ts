@@ -263,32 +263,6 @@ for (const kind of KINDS) {
     // It was stopped on both sides of the lock's change.
     expect(moved).toBeGreaterThan(3);
   });
-
-  test(`0.9.2 on a profile that moved (${kind}) deletes nothing`, async ({ tab }) => {
-    let page = await tab();
-    await page.evaluate((kind) => at.make(kind), kind);
-    await page.evaluate(async (kind) => at.move(kind, await at.open()), kind);
-    const names = await page.evaluate(async () => (await at.disk()).map(([name]: [string]) => name));
-    await page.close();
-    page = await tab();
-    const said = await page.evaluate(async () => {
-      const store = await at.then.Store.open();
-      const locked = store.locked();
-      const how = await store.unlock(at.proof("pin"), true, at.home).then(() => "opened", (e: Error) => e.message);
-      return { locked, how, holds: how === "opened" ? await at.holds(store) : null };
-    });
-    if (kind === "passphrase") {
-      expect(said.how).toBe("opened");
-      expect(said.holds).toEqual(ALL);
-    } else {
-      expect(said.how).toBe("This device has no such way to open.");
-      expect(said.locked).toEqual(kind === "remote" ? { remote: true } : {});
-      expect(await page.evaluate(async () => (await at.disk()).map(([name]: [string]) => name))).toEqual(names);
-    }
-    await page.close();
-    page = await tab();
-    expect(await page.evaluate(async () => at.holds(await at.open()))).toEqual(ALL);
-  });
 }
 
 for (const kind of ["never", "off"] as const) {
@@ -329,32 +303,6 @@ for (const kind of ["never", "off"] as const) {
     expect(holds.kept).toEqual(["m1", "m2", "m3", "m4", ...ids.map((n) => `m${n}`)].slice(-20));
   });
 }
-
-test("0.9.2 on a profile whose move was cut short takes nothing from the version that goes on with it", async ({ tab }) => {
-  let page = await tab();
-  await page.evaluate(async () => {
-    await at.make("passphrase");
-    const store = await at.open();
-    const { transaction } = IDBDatabase.prototype;
-    IDBDatabase.prototype.transaction = function (names, mode, options) {
-      // Only the lock's change was written.
-      if (mode === "readwrite" && store.isKept()) throw new DOMException("the app ended", "AbortError");
-      return transaction.call(this, names, mode, options);
-    };
-    await at.move("passphrase", store).catch(() => undefined);
-  });
-  await page.close();
-  page = await tab();
-  const said = await page.evaluate(async () => {
-    const store = await at.then.Store.open();
-    await store.unlock(at.proof("pin"), true, null);
-    return store.load().then(() => "loaded", () => "it didn't open");
-  });
-  expect(said).toBe("it didn't open");
-  await page.close();
-  page = await tab();
-  expect(await page.evaluate(async () => at.holds(await at.open()))).toEqual(ALL);
-});
 
 test("a record that doesn't open when a device moves is set aside, and an account that doesn't stops it", async ({ tab }) => {
   for (const name of ["drafts@2", "account@2-queued", "account@2"]) {

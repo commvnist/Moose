@@ -2681,6 +2681,7 @@ function connect(c: Conn) {
   const ended = (closed: CloseEvent) => {
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
+    if (wasSignedIn && c.via === null && c.host === saved?.home) noticesDue = true;
     doubt(c.host);
     c.socket = null;
     c.signedIn = false;
@@ -12676,6 +12677,18 @@ async function changePassword(
   }
 }
 
+/// What `ask` is answered once the server that has it slow down lets it: tried
+/// again a few times after as long as it says. Given up at once, a sign-in
+/// that asks for this next would begin anew, and be out of turns here again.
+async function inTurn(ask: () => Promise<Response>): Promise<Response> {
+  for (let tries = 1; ; tries++) {
+    const response = await ask();
+    const wait = Number(response.headers.get("retry-after"));
+    if (response.status !== 429 || !(wait > 0 && wait <= 15) || tries >= 5) return response;
+    await new Promise((done) => setTimeout(done, wait * 1000));
+  }
+}
+
 /// Puts the password `next` in place of the account's, with the vault key
 /// wrapped under it, by what `proof` makes of the password's upload. A copy
 /// of the recovery key (`kept`, where it isn't here plain) is there before
@@ -12683,7 +12696,7 @@ async function changePassword(
 async function setPassword(token: string, vaultKey: string, next: string, proof: (upload: string) => object, kept?: string) {
   const registration = new PasswordRegistration(next);
   try {
-    const response = await authed(token, "POST", "/v1/account/password/change/start", { request: registration.request });
+    const response = await inTurn(() => authed(token, "POST", "/v1/account/password/change/start", { request: registration.request }));
     if (response.status === 404 || response.status === 405) {
       throw new Problem("Your home server can't change passwords yet. Whoever runs it needs to update it.");
     }
@@ -12862,9 +12875,14 @@ let accountNotices: AccountNotice[] = [];
 /// Answered here, so a reading on its way then doesn't bring them back.
 const answeredNotices = new Set<number>();
 
+/// Since the home's connection ended: its next answer to anything has them
+/// read, as that connection may take a while to be tried again.
+let noticesDue = false;
+
 /// Reads them: at each sign-in, and when the home says something of the
 /// account's changed. A home of an older version has none to tell.
 async function readNotices() {
+  noticesDue = false;
   if (!saved?.token || movedTo()) return;
   try {
     const response = await account("GET", "/v1/account/notices");
@@ -13703,6 +13721,10 @@ async function dropPendingUnlessFor(name: string) {
 async function authed(token: string, method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<Response> {
   const own = signInsHere.current(token);
   const response = await sentAs(own, method, path, body, headers);
+  if (noticesDue && response.ok && own === saved?.token) {
+    void readNotices();
+    void helpers.read();
+  }
   if (response.status !== 401 || own !== saved?.token) return response;
   const said = (await response.clone().json().catch(() => null)) as { code?: string } | null;
   // Any other says that a proof was wrong.
