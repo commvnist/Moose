@@ -286,7 +286,8 @@ export function Messages({
   );
 
   // Under a finger its tools stand below a message, and a field is taller
-  // than the text it edits: the row grows downwards, and is followed by as
+  // than the text it edits: the row grows downwards, again as the one takes
+  // the other's place, and is followed by as
   // little as shows its end. One right below that wasn't sent is shown to its
   // end too, or its buttons go under the field from where a finger was going.
   const grown = editing ?? tapped?.key ?? null;
@@ -294,7 +295,7 @@ export function Messages({
     if (grown === null || !log.current?.row(grown)) return;
     const below = entries[keys.indexOf(grown) + 1];
     log.current.reveal(wasNotSent(below?.state) ? rowKey(below.shown.message) : grown, "end");
-  }, [grown]);
+  }, [grown, editing]);
 
   // A row that went with focus on it hands it to the one in its place.
   useLayoutEffect(() => {

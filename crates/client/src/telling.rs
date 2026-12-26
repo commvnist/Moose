@@ -334,8 +334,8 @@ impl Engine {
                 }
             }
         }
-        let texts = self.text_channels().into_iter();
-        let slots: BTreeSet<Id> = texts.filter_map(|(ch, _)| self.slot_of(ch)).collect();
+        let texts = self.text_channel_ids().into_iter();
+        let slots: BTreeSet<Id> = texts.filter_map(|ch| self.slot_of(ch)).collect();
         let slots = slots.into_iter().filter(|s| !telling.waits.contains(s));
         let mut groups: Vec<((bool, bool), Id, BTreeSet<PublicKey>)> = slots
             .map(|slot| {
@@ -373,9 +373,8 @@ impl Engine {
             let may = c.channel_permissions(who, channel, self.now);
             may.contains(Permissions::VIEW_CHANNEL)
         };
-        let mut texts = self.text_channels().into_iter();
-        c.members.len() < 2
-            || texts.any(|(ch, _)| c.members.keys().any(|m| *m != me && sees(m, ch)))
+        let mut texts = self.text_channel_ids().into_iter();
+        c.members.len() < 2 || texts.any(|ch| c.members.keys().any(|m| *m != me && sees(m, ch)))
     }
 
     /// Queues the message that tells the key in the group in `slot`, if it
@@ -407,10 +406,7 @@ impl Engine {
         if channels.iter().any(queued) {
             return;
         }
-        let texts = self.text_channels();
-        let carried = |ch: &&Id| {
-            group.channel_epoch(**ch).is_some() && texts.iter().any(|(text, _)| text == *ch)
-        };
+        let carried = |ch: &&Id| group.channel_epoch(**ch).is_some() && self.reads_texts(**ch);
         if let Some(&channel) = channels.iter().find(carried) {
             let ch = self.channels.entry(channel).or_default();
             ch.outbox.push_back(Outgoing::NamesKey);

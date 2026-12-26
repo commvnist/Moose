@@ -33,9 +33,10 @@
     <string name="call_channel">Calls</string>
     <string name="call_title">In a call on Moose</string>
     <string name="call_leave">Leave</string>
-    <string name="call_ended_channel">Full phone</string>
+    <string name="call_ended_channel">Calls cut off</string>
     <string name="call_ended">Your call ended</string>
     <string name="call_ended_why">This phone is almost full, so Moose closed to protect your messages.</string>
+    <string name="call_ended_page">Moose stopped working in the background. Open it to join again.</string>
     <string name="webview_name">Android System WebView</string>
     <string name="webview_title">Update %1$s</string>
     <string name="webview_title_none">Moose needs Android System WebView</string>

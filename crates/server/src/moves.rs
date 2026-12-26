@@ -3499,7 +3499,15 @@ pub(crate) async fn land(app: &App, source: &Source, state: &Community) -> Resul
         });
     }
     tx.commit().await?;
-    app.spaces.land(id).await?;
+    // Stored as landed, it is no copier's to try again: a process serving it
+    // as a copy goes on refusing writes until it has read that itself.
+    while let Err(e) = app.spaces.land(id).await {
+        if !matches!(e, ServerError::Database(_)) {
+            return Err(e.into());
+        }
+        tracing::warn!(error = %e, space = id, "a conversation that moved here couldn't be read back to open it; trying again in 2 seconds");
+        tokio::time::sleep(POLL).await;
+    }
     Ok(())
 }
 

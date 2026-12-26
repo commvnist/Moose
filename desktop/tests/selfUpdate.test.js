@@ -36,6 +36,7 @@ registerHooks({
 const system = Object.getOwnPropertyDescriptor(process, "platform");
 Object.defineProperty(process, "platform", { ...system, value: "win32" });
 const { selfUpdate } = await import("../src/selfUpdate.js");
+const { NoRoom } = await import("../src/install.js");
 Object.defineProperty(process, "platform", /** @type {PropertyDescriptor} */ (system));
 const every = globalThis.setInterval;
 globalThis.setInterval = /** @type {any} */ (() => 0);
@@ -74,12 +75,12 @@ function ready(more = {}, offered = true) {
     download: () => {},
     quit: () => void (state.quit = true),
   });
-  return { updates, kept, state, looked, started };
+  return { updates, installs, kept, state, looked, started };
 }
 
 test("on Windows the installer runs in sight, and only at the start the person chose", async () => {
   const first = ready();
-  assert.deepEqual(await first.updates.start(() => true, false), { hidden: false, leaving: false });
+  assert.deepEqual(await first.updates.start(() => true, () => false), { hidden: false, leaving: false });
   first.updates.tell();
   await settled();
   assert.deepEqual([shown.length, shown[0].message, shown[0].buttons], [1, "Moose 1.1.0 is ready", ["Install Now", "At the Next Start"]]);
@@ -89,7 +90,7 @@ test("on Windows the installer runs in sight, and only at the start the person c
   assert.equal(first.state.quit, false);
 
   const next = ready({ offered: "1.1.0" });
-  assert.equal((await next.updates.start(() => true, false)).leaving, true);
+  assert.equal((await next.updates.start(() => true, () => false)).leaving, true);
   await settled();
   assert.equal(next.state.quit, true);
   assert.equal(readFileSync(next.started, "utf8").trim(), "--updated --force-run", "with its window");
@@ -98,7 +99,7 @@ test("on Windows the installer runs in sight, and only at the start the person c
 test("opened at login, it asks again once somebody is there", async () => {
   const { updates, kept, state, started } = ready({ offered: "1.1.0" });
   state.window = null;
-  assert.equal((await updates.start(() => true, true)).leaving, false);
+  assert.equal((await updates.start(() => true, () => true)).leaving, false);
   assert.equal(kept.offered, null);
   assert.equal(existsSync(started), false);
   state.window = {};
@@ -125,6 +126,94 @@ test("where the version that is ready can't be had, no other is taken in its pla
   await settled();
   assert.deepEqual(waits.looked, ["1.2.0"]);
   assert.equal(waits.state.quit, false);
+});
+
+test("without room to download one, it names the folder: each time it was asked for, else once", async () => {
+  const { updates, installs } = ready({ ready: null });
+  installs.look = async () => {
+    throw new NoRoom("/full");
+  };
+  await updates.check();
+  await settled();
+  await updates.check();
+  await settled();
+  assert.equal(shown.length, 1);
+  assert.match(shown[0].detail, /where this folder is: \/full\./);
+  /** @type {any} */ (updates.items()[0]).click();
+  await settled();
+  assert.deepEqual(shown.map(({ message }) => message), ["Not enough room to update Moose", "Not enough room to update Moose"]);
+});
+
+test("a version that was asked for and came during a call waits for its end, and asks", async () => {
+  for (const [auto, second] of /** @type {const} */ ([[true, "At the Next Start"], [false, "Later"]])) {
+    const { updates, installs, kept, state } = ready({ ready: null, auto });
+    installs.look = async (now) => void (kept.ready = { version: /** @type {string} */ (now) });
+    /** @type {any} */ (updates.items()[0]).click();
+    state.busy = true;
+    await settled();
+    assert.deepEqual([state.quit, shown], [false, []]);
+    state.busy = false;
+    answers.push(0);
+    updates.free();
+    await settled();
+    assert.deepEqual([shown.length, shown[0].message, shown[0].buttons], [1, "Moose 1.2.0 is ready", ["Install Now", second]]);
+    assert.equal(state.quit, true);
+  }
+});
+
+test("room made since is seen when the person asks for the version", async () => {
+  const { updates, installs, kept, state } = ready({ ready: null });
+  const { look } = installs;
+  installs.look = async () => {
+    throw new NoRoom("/full");
+  };
+  state.window = null;
+  await updates.check();
+  state.window = {};
+  installs.look = async (now) => {
+    kept.ready = { version: /** @type {string} */ (now) };
+    return look(now);
+  };
+  /** @type {any} */ (updates.items()[0]).click();
+  await settled();
+  assert.deepEqual([shown, state.quit], [[], true]);
+});
+
+test("nor is it said later that there was none, once a look by itself went well", async () => {
+  const { updates, installs, state } = ready({ ready: null });
+  const { look } = installs;
+  installs.look = async () => {
+    throw new NoRoom("/full");
+  };
+  state.window = null;
+  await updates.check();
+  installs.look = look;
+  await updates.check();
+  state.window = {};
+  updates.tell();
+  await settled();
+  assert.deepEqual(shown, []);
+});
+
+test("a look while another is under way doesn't put off the next", async () => {
+  const { updates, installs, looked } = ready({ ready: null });
+  const io = Object.assign(installs, { busy: true });
+  await updates.check();
+  io.busy = false;
+  await updates.check();
+  await updates.check();
+  assert.deepEqual(looked, [null, null], "the second counts, and the third is for tomorrow");
+});
+
+test("asked for from the tray, it says there too that there is no room", async () => {
+  const { updates, installs, state } = ready({ ready: null });
+  installs.look = async () => {
+    throw new NoRoom("/full");
+  };
+  state.window = null;
+  /** @type {any} */ (updates.items()[0]).click();
+  await settled();
+  assert.deepEqual(shown.map(({ message }) => message), ["Not enough room to update Moose"]);
 });
 
 test("told only: each version once by the app's own notice, and nothing in a call", async () => {

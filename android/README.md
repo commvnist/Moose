@@ -107,6 +107,10 @@ If the page doesn't leave the call when asked to there, it is loaded anew
 after 3 seconds; one that gives no sign for 5 seconds is ended with the app's
 process, so that it can't keep the microphone (`Leave.java`).
 
+Android may end the process that draws the page to take its memory back. The
+app then starts again where it was, or, out of sight, waits to be opened
+(`RoomWatch.java` `pageEnded`). If that happens twice within a minute, it ends.
+
 Notifications: while the app runs, its page hands them to the phone
 (`moosePush`, `web/src/phonePush.ts`). With the app closed they come over the
 app's own line to the server (`PushLine.java`, kept open by `LineService.java`;

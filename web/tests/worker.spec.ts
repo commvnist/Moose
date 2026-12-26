@@ -3003,6 +3003,22 @@ test("a profile just saved isn't replaced by an answer from before", async ({ co
   expect(status).toBe("Out sailing");
 });
 
+test("many profiles that come at once are told to the page together", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const told = await app.worker.evaluate(async () => {
+    const { inside } = globalThis as any;
+    inside.saved().profileKeys = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`f${i}@here.example`, "AA"]));
+    globalThis.fetch = () => Promise.resolve(new Response(null, { status: 404 }));
+    let told = 0;
+    globalThis.postMessage = (m: { type: string }) => void (m.type === "profiles" && told++);
+    await Promise.all(Array.from({ length: 50 }, (_, i) => inside.readProfile(`f${i}@here.example`)));
+    await new Promise((r) => setTimeout(r, 300));
+    return { told, read: Array.from({ length: 50 }, (_, i) => inside.profiles.has(`f${i}@here.example`)).filter(Boolean).length };
+  });
+  expect(told).toEqual({ told: 1, read: 50 });
+});
+
 test("a page that signs out isn't emptied before it hears how that went", async ({ context }) => {
   await device(context);
   const app = await tab(context);

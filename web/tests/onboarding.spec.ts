@@ -12236,6 +12236,10 @@ test("a member searches the messages their device kept, finds files by name, nev
   }
 });
 
+/// What waits beside the account for the kept messages, sealed as it is: there
+/// from its next save on.
+const WAITING = "unkept@2";
+
 /// What `moose`'s store holds, by key: whether each value is a
 /// CryptoKey, and the lock record's fields.
 function storeShape(page: Page) {
@@ -12384,7 +12388,7 @@ test("a device locked with a PIN opens only with it, keeps what it kept through 
     // The browser keeps no key that opens anything, and nothing sealed
     // under the one it made.
     // What was queued beside the state joins it within moments.
-    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "recovery-copy", "signIn", "traces"]);
+    await expect.poll(async () => (await storeShape(page)).keys.filter((k) => k !== WAITING).sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "recovery-copy", "signIn", "traces"]);
     const shape = await storeShape(page);
     expect(shape.cryptoKeys).toEqual([]);
     expect(shape.lock).not.toContain("rekeying");
@@ -12729,7 +12733,7 @@ test("a device locked with a passkey opens with it, takes a PIN beside it, and d
     await settings.getByRole("button", { name: "Lock with a passkey…" }).click();
     await settings.getByRole("button", { name: "Lock with a passkey", exact: true }).click();
     await expect(settings.getByText("This device is locked with a passkey.")).toBeVisible({ timeout: 30_000 });
-    await expect.poll(async () => (await storeShape(page)).keys.sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "recovery-copy", "signIn", "traces"]);
+    await expect.poll(async () => (await storeShape(page)).keys.filter((k) => k !== WAITING).sort()).toEqual(["account@2", "desk@2", "lock", "lock-auths@2", "recovery-copy", "signIn", "traces"]);
     expect((await storeShape(page)).cryptoKeys).toEqual([]);
     await reopened();
     await expect(page.getByLabel(/^Your (PIN|password)$/)).toHaveCount(0);
@@ -13333,7 +13337,19 @@ test("an admin adds a bot by its card and a webhook; the bot answers a command a
     // the member whose app relayed it.
     await post.hover();
     await post.getByRole("button", { name: "Reply", exact: true }).click();
-    await expect(page.getByRole("status").filter({ hasText: "Replying to" })).toContainText("Replying to Deploys");
+    const replying = page.getByRole("status").filter({ hasText: "Replying to" });
+    await expect(replying).toContainText("Replying to Deploys");
+    // Escape takes back whom it answers and keeps the words.
+    await box.fill("Thanks");
+    await box.press("Escape");
+    await expect(replying).toHaveCount(0);
+    await expect(box).toHaveValue("Thanks");
+    await post.hover();
+    await post.getByRole("button", { name: "Reply", exact: true }).click();
+    await expect(replying).toContainText("Replying to Deploys");
+    // The Enter that ends a word being composed, as in Japanese, sends nothing.
+    await box.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+    await expect(box).toHaveValue("Thanks");
     await send(page, "Thanks");
     const thanks = log(page).locator(".message", { hasText: "Thanks" });
     await expect(thanks.locator(".replied")).toHaveText(/^Deploys/, { timeout: 30_000 });

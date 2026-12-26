@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -43,6 +44,8 @@ final class RoomWatch {
     private static final long AWAY_MS = AlarmManager.INTERVAL_FIFTEEN_MINUTES;
     /** While a file is picked, as a video taken for it may fill the phone, and in a call, which stops it only at STOP. */
     private static final long OFTEN_MS = 60_000;
+    /** When the page's process last ended. */
+    private static final String PAGE_ENDED = "page-ended";
     /** The margin for Away. */
     private static final String MARGIN = "margin";
 
@@ -135,7 +138,7 @@ final class RoomWatch {
                     end(activity, MainActivity.unfinished(Routes.linkToOpen(page.getUrl())), room);
                     return;
                 }
-                if (CallService.runs()) CallService.sayEnded(activity);
+                if (CallService.runs()) CallService.sayEnded(activity, R.string.call_ended_why);
                 endProcess(room);
             }, SAVED_MS);
         } else if (!room.within(Room.WARN)) {
@@ -183,6 +186,24 @@ final class RoomWatch {
         CallService.stop(activity);
         if (shown) end(activity, MainActivity.unfinished(Routes.linkToOpen(page.getUrl())), room);
         else endProcess(room);
+    }
+
+    /**
+     * The page's own process ended, most often as Android took its memory
+     * back: the app starts again, as nothing can be shown in the view any more.
+     * False where that was so a moment ago, so that a page that ends at each
+     * start doesn't start for ever.
+     */
+    boolean pageEnded() {
+        SharedPreferences kept = activity.getSharedPreferences("moose", Context.MODE_PRIVATE);
+        long now = System.currentTimeMillis();
+        // Either way the process ends, and the call with it.
+        if (!ending && !shown && CallService.runs()) CallService.sayEnded(activity, R.string.call_ended_page);
+        if (!ending && Room.againSoon(kept.getLong(PAGE_ENDED, 0), now)) return false;
+        // At once: the process ends right after.
+        kept.edit().putLong(PAGE_ENDED, now).commit();
+        restart();
+        return true;
     }
 
     /** From now on nothing may keep the app running out of sight: a call ended there, say. */
@@ -266,7 +287,7 @@ final class RoomWatch {
             if (!calls && app.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE) return;
             if (!Room.now(context).within(calls ? Room.STOP : intent.getLongExtra(MARGIN, Room.LEAVE))) return;
             Process.killProcess(app.pid);
-            if (calls) CallService.sayEnded(context);
+            if (calls) CallService.sayEnded(context, R.string.call_ended_why);
         }
     }
 }

@@ -157,8 +157,10 @@ check "nor is one older than what ever ran here" "is_tonight ''"
 
 # The clock.
 anew
-put 1.1.0; look; line="$(cat "$SEEN")"
+put 1.1.0
+# Each from a look of its own, or the time that those before took would count too.
 jumps() { # jumps <the clock's change> <uptime's change> <same start?>: the seconds that count then
+    rm -f "$SEEN"; look; line="$(cat "$SEEN")"
     printf '%s\n' "$line" | awk -v c="$1" -v u="$2" -v same="$3" '{ $5 -= c; $7 -= u; if (same != "same") $6 = "0-0"; print }' > "$SEEN"
     look
     waited 1.1.0

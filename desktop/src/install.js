@@ -21,6 +21,9 @@ const EARLY_MS = 2 * 3600_000;
 const KEPT = 20;
 /// Far more than an installer has (about 110 MB), and room to grow.
 const LARGEST = 400_000_000;
+/// How long it may take to come, on a slow line too: 110 MB at 5 kB a second.
+/// One that stands still is given up long before (main.js `askFor`).
+export const FILE_MS = 6 * 3600_000;
 
 /** A release that waits: the SHA-256 of its list of files, and how long it was seen there, last at `at`.
  * @typedef {{ version: string, sums: string, urgent: boolean, waited: number, at: number }} Waiting */
@@ -96,6 +99,14 @@ export async function withoutRoom(/** @type {string[]} */ folders, /** @type {nu
   return null;
 }
 
+/** The folder it names has no room for an update. */
+export class NoRoom extends Error {
+  constructor(/** @type {string} */ folder) {
+    super(`no room in ${folder}`);
+    this.folder = folder;
+  }
+}
+
 /** The arguments the app starts again with: its switches (--no-sandbox, say), without a link it was opened with. */
 export const argsAgain = (/** @type {string[]} */ argv) => [...argv.slice(1).filter((one) => one.startsWith("--") && one !== UPDATED_ARG), UPDATED_ARG];
 
@@ -113,22 +124,32 @@ export function ownFile({ platform, arch, appImage, appDir, resources }) {
 }
 
 /** The app's own updates, kept in `dir`. `get` fetches a file of a release,
- * giving its parts to `take`, and answers the status.
+ * giving its parts to `take`, and answers the status; it fails once `ended`.
  */
 export class Installs {
   /** @type {Kept} */
   kept = nothingKept();
   #busy = false;
+  /// Ends with what is under way.
+  #done = Promise.resolve();
+  /// Ends what is under way before it is done.
+  #ending = new AbortController();
+  /// The version whose file is on its way, and the one the person waits for.
+  /** @type {string | null} */
+  #coming = null;
+  /** @type {string | null} */
+  #asked = null;
 
   /** @param {{
    *   dir: string, name: string, current: string,
    *   signers: () => Promise<string>,
    *   newest: () => Promise<string | null>,
-   *   get: (version: string, file: string, take: (part: Uint8Array) => void) => Promise<number>,
+   *   get: (version: string, file: string, take: (part: Uint8Array) => void, ended: AbortSignal) => Promise<number>,
    *   now?: () => number,
+   *   room?: (folder: string) => Promise<string | null>,
    * }} io */
   constructor(io) {
-    this.io = { now: Date.now, ...io };
+    this.io = { now: Date.now, room: (/** @type {string} */ folder) => withoutRoom([folder], LARGEST), ...io };
     this.#state = path.join(io.dir, "updates.json");
   }
   #state;
@@ -155,10 +176,23 @@ export class Installs {
     return failed;
   }
 
-  async #save() {
-    await mkdir(this.io.dir, { recursive: true });
-    await writeFile(`${this.#state}.tmp`, JSON.stringify(this.kept));
-    await rename(`${this.#state}.tmp`, this.#state);
+  /// One after another, as each writes the same file first.
+  #saving = Promise.resolve();
+  #save() {
+    const saved = this.#saving.then(async () => {
+      await mkdir(this.io.dir, { recursive: true });
+      await writeFile(`${this.#state}.tmp`, JSON.stringify(this.kept));
+      await rename(`${this.#state}.tmp`, this.#state);
+    });
+    this.#saving = saved.catch(() => {});
+    return saved;
+  }
+
+  /** The person opened the app while a version is put in place: it comes back with its window. */
+  async opened() {
+    if (this.kept.trying === null || !this.kept.hidden) return;
+    this.kept.hidden = false;
+    await this.#save();
   }
 
   /** Removes every file but the one that is ready. */
@@ -194,7 +228,7 @@ export class Installs {
     const file = async (/** @type {string} */ name) => {
       /** @type {Uint8Array[]} */
       const parts = [];
-      const status = await this.io.get(version, name, withinLimit((part) => parts.push(part)));
+      const status = await this.io.get(version, name, withinLimit((part) => parts.push(part)), this.#ending.signal);
       return { status, bytes: Buffer.concat(parts) };
     };
     try {
@@ -215,12 +249,19 @@ export class Installs {
 
   /** Looks for newer releases, and with the person's yes fetches the one that
    * is due; `now` is the version the person asked for in the menu, which is
-   * fetched without the wait, and no other in its place. Whether one is
-   * ready. Throws where the releases page can't be asked.
+   * fetched without the wait, and no other in its place; a look under way is
+   * waited for then, and the download of another version ended. Whether one is ready. Throws where the releases page can't be asked, or the disk has no
+   * room (NoRoom).
    */
   async look(/** @type {string | null} */ now = null) {
-    if (this.#busy) return this.kept.ready !== null;
-    this.#busy = true;
+    while (this.#busy) {
+      if (!now) return this.kept.ready !== null;
+      this.#asked = now;
+      if (this.#coming && this.#coming !== now) this.#ending.abort();
+      await this.#done;
+    }
+    this.#asked = null;
+    const done = this.#begin();
     try {
       const newest = await this.io.newest();
       if (!newest) throw new Error("the releases page names no version");
@@ -232,17 +273,38 @@ export class Installs {
       if (ready && !waiting.some((one) => one.version === ready.version && one.sums === ready.sums)) this.kept.ready = null;
       await this.#save();
       const next = now ? waiting.find((one) => one.version === now) : this.kept.auto ? due(waiting, this.kept.failed) : null;
-      if (next && next.version !== this.kept.ready?.version) await this.#fetch(next);
+      if (next && next.version !== this.kept.ready?.version && (!this.#asked || this.#asked === next.version)) {
+        this.#coming = next.version;
+        await this.#fetch(next).finally(() => (this.#coming = null));
+      }
       await this.#clear();
       return this.kept.ready !== null;
     } finally {
-      this.#busy = false;
+      done();
     }
+  }
+
+  /** Whether something is under way: a look made now does nothing. */
+  get busy() {
+    return this.#busy;
+  }
+
+  #begin() {
+    let over = () => {};
+    this.#busy = true;
+    this.#ending = new AbortController();
+    this.#done = new Promise((resolve) => (over = resolve));
+    return () => {
+      this.#busy = false;
+      over();
+    };
   }
 
   async #fetch(/** @type {Waiting} */ { version, sums }) {
     const signed = await this.#signed(version);
     if (!signed || signed === "gone" || signed.sums !== sums || !signed.hash) throw new Error(`version ${version} isn't there to be fetched`);
+    const full = await this.io.room(this.io.dir);
+    if (full) throw new NoRoom(full);
     const file = `${version}-${this.io.name}`;
     const to = path.join(this.io.dir, file);
     const hash = createHash("sha256");
@@ -254,7 +316,7 @@ export class Installs {
         if (size > LARGEST) throw new Error("too large");
         hash.update(part);
         writeSync(into, part);
-      });
+      }, this.#ending.signal);
       if (status !== 200) throw new Error(`answered ${status}`);
       if (hash.digest("hex") !== signed.hash) throw new Error("isn't the file that was signed");
       fsyncSync(into);
@@ -271,14 +333,19 @@ export class Installs {
   /** The file to put in place now, or null. It must still be offered as it
    * was, and be the file that was fetched. It is marked as tried first, so
    * that one that fails isn't tried at each start.
-   * @param {boolean} hidden whether the app is in the tray, to come back there
+   * @param {() => boolean} hidden whether the app is in the tray, to come back there
    * @param {number} within how long to wait for the page's answer
    * @param {() => boolean} still whether it may still be done after that
+   * @param {boolean} first whether the person asked for it: a look or a download under way, which can take hours, is ended for it
    */
-  async take(hidden, within = 60_000, still = () => true) {
+  async take(hidden, within = 60_000, still = () => true, first = false) {
+    while (first && this.#busy) {
+      this.#ending.abort();
+      await this.#done;
+    }
     const { ready } = this.kept;
     if (!ready || this.#busy) return null;
-    this.#busy = true;
+    const done = this.#begin();
     try {
       const said = await Promise.race([this.#ask(ready.version), new Promise((late) => setTimeout(late, within, null).unref())]);
       if (!said) return null;
@@ -291,11 +358,11 @@ export class Installs {
       }
       if (!still()) return null;
       this.kept.trying = ready.version;
-      this.kept.hidden = hidden;
+      this.kept.hidden = hidden();
       await this.#save();
       return at;
     } finally {
-      this.#busy = false;
+      done();
     }
   }
 

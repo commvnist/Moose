@@ -152,8 +152,13 @@ impl Waited {
     }
 }
 
-/// Replicas a move named, landing here, which the follower leaves alone.
-type Landing = Arc<std::sync::Mutex<HashSet<u64>>>;
+/// Replicas a move named, landing here, which the follower leaves alone, and
+/// the tasks that land them, which end with the follower.
+#[derive(Clone, Default)]
+struct Landing {
+    ids: Arc<std::sync::Mutex<HashSet<u64>>>,
+    tasks: Arc<std::sync::Mutex<JoinSet<()>>>,
+}
 
 /// A replica this process follows.
 struct Followed {
@@ -408,7 +413,7 @@ impl Follower {
         .await?;
         // One landing here is no longer followed.
         let claimed: Vec<_> = {
-            let landing = self.landing.lock().expect("landing lock");
+            let landing = self.landing.ids.lock().expect("landing lock");
             claimed
                 .into_iter()
                 .filter(|c| !landing.contains(&(c.0 as u64)))
@@ -1015,10 +1020,12 @@ async fn tell_readers(app: &App, id: u64) {
 /// follower claims it next, in a second or once its lease lapses.
 fn land(app: &Arc<App>, landing: &Landing, mut f: Followed) {
     let id = f.source.id;
-    landing.lock().expect("landing lock").insert(id);
+    let ids = landing.ids.clone();
+    ids.lock().expect("landing lock").insert(id);
     let app = app.clone();
-    let landing = landing.clone();
-    tokio::spawn(async move {
+    let mut tasks = landing.tasks.lock().expect("landing tasks lock");
+    while tasks.try_join_next().is_some() {}
+    tasks.spawn(async move {
         // Members reading it here learn that it moved here, and that it
         // opens for writing in a moment, not to follow it elsewhere.
         tell_readers(&app, id).await;
@@ -1036,7 +1043,7 @@ fn land(app: &Arc<App>, landing: &Landing, mut f: Followed) {
                 tracing::error!(error = %e, space = id, "a conversation moved here, but opening it failed; trying again");
             }
         }
-        landing.lock().expect("landing lock").remove(&id);
+        ids.lock().expect("landing lock").remove(&id);
     });
 }
 

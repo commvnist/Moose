@@ -2569,10 +2569,8 @@ impl Delivery {
         Ok(())
     }
 
-    /// Drops commits older than 30 days, messages older than the
-    /// community's retention, what belonged to deleted channels, and the
-    /// key packages of devices no member lists.
-    pub async fn expire(&self, community: &CommunityService) -> Result<(), ServerError> {
+    /// Drops what goes by its age alone, whichever space it is of.
+    async fn expire_by_age(&self) -> Result<(), ServerError> {
         sqlx::query(
             "DELETE FROM group_commits WHERE created_at < now() - make_interval(days => $1)",
         )
@@ -2603,6 +2601,17 @@ impl Delivery {
         .bind(COMMIT_DAYS)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    /// Drops commits older than 30 days, of every space, messages older than
+    /// the community's retention, what belonged to deleted channels, and the
+    /// key packages of devices no member lists.
+    pub async fn expire(&self, community: &CommunityService) -> Result<(), ServerError> {
+        // Once an hour, not once for each conversation too.
+        if !community.is_conversation() {
+            self.expire_by_age().await?;
+        }
         let days = community.retention_days().await;
         if days > 0 {
             let cutoff = crate::gateway::now_seconds().saturating_sub(u64::from(days) * 86_400);
@@ -2695,7 +2704,8 @@ impl Delivery {
                 // more, 16 KiB each.
                 sqlx::query_scalar::<_, Vec<u8>>(
                     "WITH swept AS
-                       (DELETE FROM key_packages WHERE space = $2 AND device_key <> ALL($1)
+                       (DELETE FROM key_packages WHERE space = $2
+                          AND device_key NOT IN (SELECT unnest($1))
                         RETURNING package, last_resort AND NOT call AS names_owner)
                      SELECT package FROM swept WHERE names_owner",
                 )
@@ -2767,8 +2777,13 @@ async fn slow_mode(
         .map(|d| d.as_bytes().to_vec())
         .collect();
     let last: Option<i64> = sqlx::query_scalar(
-        "SELECT max(server_time) FROM messages
-         WHERE space = $1 AND channel = $2 AND sender_device = ANY($3) AND NOT control AND NOT pins",
+        // One device at a time, each found at once by its index: asked for
+        // all together, PostgreSQL may read the whole channel instead.
+        "SELECT max(newest.server_time) FROM unnest($3) AS device, LATERAL (
+             SELECT server_time FROM messages
+             WHERE space = $1 AND channel = $2 AND sender_device = device
+               AND NOT control AND NOT pins
+             ORDER BY server_time DESC LIMIT 1) AS newest",
     )
     .bind(sp(community))
     .bind(i(channel))

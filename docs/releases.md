@@ -183,9 +183,9 @@ its image:
 
 ```sh
 MOOSE_IMAGE=$(sudo docker inspect -f '{{.Image}}' moose-moosed-1)
-id=$(docker create "$MOOSE_IMAGE")
-docker cp "$id:/usr/local/bin/moosed" - | tar -xO | sha256sum
-docker rm "$id"
+id=$(sudo docker create "$MOOSE_IMAGE")
+sudo docker cp "$id:/usr/local/bin/moosed" - | tar -xO | sha256sum
+sudo docker rm "$id"
 ```
 
 The hash must equal `moosed-linux-amd64`'s in `SHA256SUMS`. To check
@@ -194,9 +194,9 @@ the web app the image serves against the release's:
 ```sh
 mkdir web-release web-image
 tar -xzf moose-web.tar.gz -C web-release
-id=$(docker create "$MOOSE_IMAGE")
-docker cp "$id:/usr/share/moose/web/." web-image
-docker rm "$id"
+id=$(sudo docker create "$MOOSE_IMAGE")
+sudo docker cp "$id:/usr/share/moose/web/." web-image
+sudo docker rm "$id"
 diff -r web-release web-image && echo "The same web app."
 ```
 

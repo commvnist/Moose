@@ -26,6 +26,9 @@ export class Bot extends EventEmitter {
         this.emit("error", error);
       });
     });
+    // Sending to a program that just ended: "exit" tells of that, and an
+    // unheard error here would end the Node process.
+    this.#child.stdin.on("error", () => {});
     createInterface({ input: this.#child.stdout }).on("line", (line) => {
       let event;
       try {

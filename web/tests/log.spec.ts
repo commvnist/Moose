@@ -16,8 +16,13 @@ const path = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 let server: ViteDevServer;
 let origin: string;
 
-/// Counts each time a row is made, under its message's id.
-const COUNTED = "export const MessageRow = memo(function MessageRow(props: RowProps) {";
+/// Counts each time a row is made, under its message's id; a member's or a
+/// channel's, under theirs.
+const COUNTED: [file: string, row: string, key: string][] = [
+  ["/log/MessageRow.tsx", "export const MessageRow = memo(function MessageRow(props: RowProps) {", "props.k"],
+  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <li", "m.name"],
+  ["/src/App.tsx", "  onShow: (id: number) => void;\n}) {", "name"],
+];
 
 test.beforeAll(async () => {
   server = await createServer({
@@ -32,9 +37,14 @@ test.beforeAll(async () => {
         enforce: "pre",
         resolveId: (id) => (/^\.\.?\/client$/.test(id) ? path("./fake/client.ts") : undefined),
         transform(code, id) {
-          if (!id.endsWith("/log/MessageRow.tsx")) return;
-          if (!code.includes(COUNTED)) throw new Error("the row to count isn't where the test looks for it");
-          return code.replace(COUNTED, `${COUNTED}\n  ((globalThis as any).drawn ??= []).push(props.k);`);
+          const here = COUNTED.filter(([file]) => id.endsWith(file));
+          if (here.length === 0) return;
+          let out = code.replaceAll("\r\n", "\n");
+          for (const [, row, key] of here) {
+            if (out.split(row).length !== 2) throw new Error(`the row to count isn't where the test looks for it: ${row}`);
+            out = out.replace(row, row.replace(/\{(?=\n  return|$)/, `{\n  ((globalThis as any).drawn ??= []).push(${key});`));
+          }
+          return out;
         },
       },
       react(),
@@ -102,6 +112,75 @@ test("a message that arrives, or a reaction to one, draws no other message again
   expect(reacted.rows).toEqual(["99998"]);
 });
 
+test("in a large community only what changed is drawn again, and the browser goes only through the members in reach", async ({ page }) => {
+  await open(page, "n=300&members=1000&channels=60");
+  const drawn = async (act: (fake: Fake) => unknown) => {
+    await page.evaluate(() => ((globalThis as unknown as { drawn: string[] }).drawn = []));
+    await tell(page, act);
+    await settled(page);
+    return page.evaluate(() => [...new Set((globalThis as unknown as { drawn: string[] }).drawn)]);
+  };
+  expect(await drawn((fake) => fake.arrive({ channel: 2, text: "hello" }))).toEqual([]);
+  expect(await drawn((fake) => fake.set({ badges: { 2: { count: 1, mentions: 0 } } }))).toEqual(["design"]);
+  const renamed = await drawn((fake) => {
+    const { view } = fake.screen;
+    const { community } = view!;
+    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m, i) => (i === 0 ? { ...m, nickname: "Al" } : m)) } } });
+  });
+  // Their messages show the new name too.
+  expect(renamed.filter((k) => !/^\d+$/.test(k))).toEqual(["Alex Reyes"]);
+
+  // All are on the page, to be found in it, and each has its place there.
+  const list = page.getByRole("complementary", { name: "Members" });
+  await expect(list.getByRole("heading").last()).toHaveText(/Offline — 6\d\d/i);
+  const seen = await list.evaluate(async (el) => {
+    const rows = [...el.querySelectorAll(".member")];
+    const gone = () => rows.filter((row) => !row.checkVisibility({ contentVisibilityAuto: true })).length;
+    const [skipped, height] = [gone(), el.scrollHeight];
+    let bare = 0;
+    for (let at = 0; at <= el.scrollHeight; at += el.clientHeight / 2) {
+      el.scrollTop = at;
+      for (let i = 0; i < 4; i++) await new Promise((done) => requestAnimationFrame(done));
+      const box = el.getBoundingClientRect();
+      if (!document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest(".member, h2")) bare++;
+    }
+    return { rows: rows.length, skipped, after: gone(), moved: Math.abs(el.scrollHeight - height), bare };
+  });
+  expect(seen).toMatchObject({ rows: 1000, bare: 0 });
+  expect(Math.min(seen.skipped, seen.after)).toBeGreaterThan(800);
+  expect(seen.moved).toBeLessThan(40);
+
+  // Others come and go: whoever goes through the list by the keyboard stays where they are.
+  const row = list.getByRole("region", { name: /^Offline/ }).locator(".member").nth(40);
+  const name = (await row.locator(".member-name").textContent())!;
+  expect(name.length).toBeGreaterThan(0);
+  await row.focus();
+  for (let i = 0; i < 3; i++) {
+    await tell(page, (fake) => {
+      const { view } = fake.screen;
+      const { community } = view!;
+      const next = [...community!.members].filter((m) => !m.online).sort((a, b) => (a.nickname || a.name).localeCompare(b.nickname || b.name))[0];
+      fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m) => (m === next ? { ...m, online: true } : m)) } } });
+    });
+    await settled(page);
+    expect(await page.evaluate(() => document.activeElement?.closest(".member")?.querySelector(".member-name")?.textContent)).toBe(name);
+  }
+});
+
+test("without room for them beside a conversation, the members are made only when asked for", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 700 });
+  await open(page, "n=300&members=200");
+  await expect(page.locator(".member")).toHaveCount(0);
+  await page.getByRole("button", { name: "Members" }).click();
+  await expect(page.getByRole("dialog", { name: "Members" }).getByRole("button", { name: "Alex Reyes" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 1200, height: 700 });
+  await expect(page.locator("aside.members .member").first()).toBeVisible();
+  // A phone on its side shows one thing at a time.
+  await page.setViewportSize({ width: 950, height: 480 });
+  await expect(page.locator(".member")).toHaveCount(0);
+});
+
 test("what is being read stays where it is", async ({ page }) => {
   await open(page);
   await scroll(page, -6000);
@@ -166,6 +245,32 @@ test("under a finger a message's tools open below it, cover no words and move no
   await expect(tools).toHaveCount(0);
   await tell(page, (fake) => fake.arrive({ reaction: { target: 100000, emoji: "🎉", remove: false }, targetRef: "ref100000" }));
   await expect(page.locator('[data-message="100000"] .reaction')).toBeInViewport({ ratio: 1 });
+  await context.close();
+});
+
+test("on a narrow phone all seven tools of a message stand on one line, and what edits it is in sight whole", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 360, height: 740 }, hasTouch: true, isMobile: true });
+  const page = await context.newPage();
+  await open(page, "n=300&kind=plain");
+  await tell(page, (fake) => {
+    fake.arrive({ text: "from someone else" });
+    fake.arrive({ sender: fake.screen.view!.me, text: "a typo hree" });
+  });
+  const tap = async (text: string) => {
+    await page.locator("[data-message]", { hasText: text }).locator(".said").tap();
+    await settled(page);
+  };
+  await tap("from someone else");
+  const tools = page.getByRole("toolbar", { name: "Message actions" }).getByRole("button");
+  await expect(tools).toHaveCount(7);
+  const places = await tools.evaluateAll((all) => all.map((e) => e.getBoundingClientRect()).map((r) => ({ top: r.top, in: r.left >= 0 && r.right <= innerWidth })));
+  expect(places).toEqual(places.map(() => ({ top: places[0].top, in: true })));
+  await tap("a typo hree");
+  await page.getByRole("button", { name: "Edit message" }).tap();
+  await settled(page);
+  const box = (await page.locator(".edit-box").boundingBox())!;
+  const list = (await page.locator(".messages").boundingBox())!;
+  expect(box.y + box.height).toBeLessThanOrEqual(list.y + list.height + 0.5);
   await context.close();
 });
 

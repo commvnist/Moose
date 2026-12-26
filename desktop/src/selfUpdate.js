@@ -11,7 +11,7 @@ import { once } from "node:events";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { app, BrowserWindow, dialog, powerMonitor } from "electron";
-import { argsAgain, replaceAppImage, toSay, UPDATED_ARG, withoutRoom } from "./install.js";
+import { argsAgain, NoRoom, replaceAppImage, toSay, UPDATED_ARG, withoutRoom } from "./install.js";
 import { APP } from "./name.js";
 
 const DAY_MS = 24 * 3600_000;
@@ -46,22 +46,28 @@ export function selfUpdate(installs, on) {
   /// The folder without room for the update, until the person was told.
   /** @type {string | null} */
   let full = null;
+  let toldFull = false;
+  /// The version the person asked for that came during a call, until they were asked again.
+  /** @type {string | null} */
+  let wanted = null;
   let unseenSince = Date.now();
 
   /// Puts the version that is ready in place and ends the app, which opens
   /// again as the new one. False where it isn't offered as it was, or not
   /// `still` to be done; true also where the person is told why not.
-  async function apply(/** @type {boolean} */ hidden, within = 30_000, still = () => true) {
+  async function apply(/** @type {() => boolean} */ hidden, within = 30_000, still = () => true, asked = false) {
     if (leaving) return true;
     leaving = true;
     try {
       const own = process.env.APPIMAGE ?? "";
       full = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own)], ROOM_GB * 1e9);
-      const file = full ? null : await installs.take(hidden, within, still);
+      const file = full ? null : await installs.take(hidden, within, still, asked);
       if (!file) {
         leaving = false;
-        if (full) tell();
-        return full !== null;
+        const none = full !== null;
+        if (asked) sayFull();
+        else if (none) tell();
+        return none;
       }
       if (WINDOWS) {
         // The app's own installer: it waits for the app's end, installs for this person alone, and opens it again.
@@ -84,6 +90,23 @@ export function selfUpdate(installs, on) {
     return true;
   }
 
+  /// The same at the person's word.
+  const applyNow = () => apply(() => false, undefined, undefined, true);
+
+  const noRoom = (/** @type {string} */ where) => ({
+    message: `Not enough room to update ${APP}`,
+    detail: `The new version needs ${ROOM_GB === 1 ? "1 GB" : "500 MB"} free where this folder is: ${where}. Nothing was changed.`,
+  });
+
+  /// To the person who asked for the version, also from the tray.
+  function sayFull() {
+    if (!full) return;
+    const { message, detail } = noRoom(full);
+    full = null;
+    notNow(message, detail);
+    void answered("offered", null);
+  }
+
   /// Over the window, only while the person has it open, and never in a call.
   function tell() {
     const over = on.window();
@@ -94,11 +117,10 @@ export function selfUpdate(installs, on) {
       return ask(over, {
         type: "warning",
         buttons: ["OK"],
-        message: `Not enough room to update ${APP}`,
-        detail: `The new version needs ${ROOM_GB === 1 ? "1 GB" : "500 MB"} free where this folder is: ${where}. Nothing was changed.`,
+        ...noRoom(where),
       }, () => answered("offered", null));
     }
-    const say = toSay(installs.kept, { failed, asks: ASKS });
+    const say = wanted && !failed && installs.kept.ready?.version === wanted ? { what: "ready", version: wanted } : toSay(installs.kept, { failed, asks: ASKS });
     if (!say) return;
     const { what, version } = say;
     if (what === "tell") return on.tell(version);
@@ -116,10 +138,12 @@ export function selfUpdate(installs, on) {
     if (what === "ready") {
       return ask(over, {
         type: "question",
-        buttons: ["Install Now", "At the Next Start"],
+        // Without the person's yes to updates, a start installs none.
+        buttons: ["Install Now", installs.kept.auto ? "At the Next Start" : "Later"],
         message: `${APP} ${version} is ready`,
         detail: `${APP} closes, installs it and opens again. This takes about a minute.`,
       }, async (answer) => {
+        wanted = null;
         await answered("offered", version);
         if (answer === 0) await restart();
       });
@@ -157,12 +181,22 @@ export function selfUpdate(installs, on) {
   }
 
   async function look(/** @type {string | null} */ now = null) {
+    // One under way says for itself how it ended.
+    const other = !now && installs.busy;
     try {
       await installs.look(now);
-      askedAt = Date.now();
+      if (!other) {
+        askedAt = Date.now();
+        full = null;
+      }
       return true;
     } catch (error) {
       console.error(`couldn't look for updates: ${error}`);
+      // By itself it tries again each hour, and says so once.
+      if (error instanceof NoRoom && (now || !toldFull)) {
+        full = error.folder;
+        toldFull = true;
+      }
       return false;
     } finally {
       on.changed();
@@ -172,7 +206,7 @@ export function selfUpdate(installs, on) {
   /// The version that is ready, and no other: one that came since hasn't waited.
   async function restart() {
     const version = installs.kept.ready?.version;
-    if (version && !(await apply(false))) {
+    if (version && !(await applyNow())) {
       on.changed();
       notNow(`${APP} ${version} wasn't installed`, installs.kept.ready ? "Check your connection and try again later." : "It isn't offered any more. Nothing was changed.");
     }
@@ -181,11 +215,18 @@ export function selfUpdate(installs, on) {
   /// The version the menu named, without the wait.
   async function now(/** @type {string} */ version) {
     fetching = true;
+    // Of an earlier look: there may be room by now.
+    full = null;
     on.changed();
     await look(version);
     fetching = false;
     on.changed();
-    if (installs.kept.ready?.version !== version || !(await apply(false))) notNow(`${APP} couldn't get version ${version}`, "Check your connection and try again later.");
+    // The one that was ready was chosen meanwhile.
+    if (leaving) return;
+    if (full) return sayFull();
+    // It can have taken hours, and a call may have begun since.
+    if (installs.kept.ready?.version === version && on.busy()) return void (wanted = version);
+    if (installs.kept.ready?.version !== version || !(await applyNow())) notNow(`${APP} couldn't get version ${version}`, "Check your connection and try again later.");
   }
 
   function notNow(/** @type {string} */ message, /** @type {string} */ detail) {
@@ -197,7 +238,7 @@ export function selfUpdate(installs, on) {
   return {
     /** Before the first window: how the last update went, and the one that is
      * ready, while `may`. Whatever goes wrong with updates, the app opens. */
-    async start(/** @type {() => boolean} */ may, /** @type {boolean} */ hidden) {
+    async start(/** @type {() => boolean} */ may, /** @type {() => boolean} */ hidden) {
       let before = false;
       try {
         if (await installs.open()) failed = installs.kept.failed;
@@ -206,7 +247,7 @@ export function selfUpdate(installs, on) {
         // On Windows, the one the person left for this start.
         const agreed = auto && ready && (!ASKS || ready.version === offered);
         // Opened at login, there is nobody to see the installer: asked again once they are there.
-        if (agreed && ASKS && hidden) await answered("offered", null);
+        if (agreed && ASKS && hidden()) await answered("offered", null);
         else if (agreed && may()) await apply(hidden, START_MS, may);
       } catch (error) {
         console.error(`couldn't look after updates: ${error}`);
@@ -218,7 +259,7 @@ export function selfUpdate(installs, on) {
         else if (!ASKS && installs.kept.auto && installs.kept.ready && Date.now() - unseenSince >= HIDDEN_MS && on.restartable()) {
           // If it can't be now, not again before as long.
           unseenSince = Date.now();
-          void apply(true, undefined, () => !seen() && on.restartable());
+          void apply(() => true, undefined, () => !seen() && on.restartable());
         }
       }, 60_000);
       powerMonitor.on("resume", () => (unseenSince = Date.now()));
@@ -229,6 +270,12 @@ export function selfUpdate(installs, on) {
       tell();
     },
     tell,
+    /** The person opened the app again, also while it ends for an update. */
+    opened: () => void installs.opened().catch((error) => console.error(`couldn't keep that the app was opened: ${error}`)),
+    /** The page is in no call any more, and sends nothing. */
+    free() {
+      if (wanted) tell();
+    },
     /** @returns {import("electron").MenuItemConstructorOptions[]} */
     items() {
       const { ready, waiting, auto } = installs.kept;

@@ -1204,7 +1204,8 @@ export class Store {
   private parts: { name: string; weight: number }[] = [];
   private besideWeight = 0;
   private partsOverflowed = false;
-  /// The mark of the account saved last while `UNKEPT` goes with it.
+  /// The mark of the account saved last while `UNKEPT` with messages goes
+  /// with it.
   private carrying: string | null = null;
   /// Throws where the disk has no room to seal everything here again beside
   /// what is there (`NoRoom` with `took`), with nothing changed yet;
@@ -2109,7 +2110,8 @@ export class Store {
       const unkept = (this.held ?? this.history)?.unwritten() ?? [];
       const [sealed, rest, device] = await Promise.all([
         seal(this.key!, saved),
-        unkept.length > 0 ? seal(this.key!, unkept) : null,
+        // Also when there are none: `nowSaved` goes by it.
+        seal(this.key!, unkept),
         deviceMark(saved),
       ]);
       this.device = device;
@@ -2122,8 +2124,7 @@ export class Store {
         if (!this.signIn) s.put(signIn, SIGN_IN);
         if (queued) s.put(queued, QUEUED[name]);
         else s.delete(QUEUED[name]);
-        if (rest) s.put({ ...rest, of: mark(sealed) } satisfies Unkept, UNKEPT[at]);
-        else s.delete(UNKEPT[at]);
+        s.put({ ...rest, of: mark(sealed) } satisfies Unkept, UNKEPT[at]);
         // All of them are in what goes with it now.
         for (const name of UNKEPT) s.delete(since(name));
         this.besideWeight = unkept.reduce((sum, each) => sum + weight(each), 0);
@@ -2135,9 +2136,9 @@ export class Store {
       this.epoch = epoch;
       this.signIn = signIn;
       this.saved = mark(sealed);
-      this.carrying = rest && this.saved;
+      this.carrying = unkept.length > 0 ? this.saved : null;
       // Written meanwhile: nothing else would bring it up to date.
-      if (rest && this.history?.unwritten().length === 0) void this.history.follow();
+      if (this.carrying && this.history?.unwritten().length === 0) void this.history.follow();
     });
   }
 
@@ -2148,26 +2149,38 @@ export class Store {
     await this.exclusive(async () => {
       const of = this.carrying;
       if (!of) return;
-      const name = this.account();
-      const at = ACCOUNT.indexOf(name);
+      const at = ACCOUNT.indexOf(this.account());
       const unkept = (this.held ?? this.history)?.unwritten() ?? [];
-      const rest = unkept.length > 0 ? await seal(this.key!, unkept) : null;
-      await this.guarded(this.lock?.generation ?? null, (s) => {
-        const account = s.get(name);
-        account.onsuccess = () => {
+      const rest = await seal(this.key!, unkept);
+      await this.guarded(this.lock?.generation ?? null, (s) =>
+        this.nowSaved(s, (now) => {
           // Another tab's save brought its own.
-          if (!account.result || mark(account.result as Sealed) !== of) return;
-          if (rest) s.put({ ...rest, of } satisfies Unkept, UNKEPT[at]);
-          else s.delete(UNKEPT[at]);
+          if (now !== of) return;
+          s.put({ ...rest, of } satisfies Unkept, UNKEPT[at]);
           for (const name of UNKEPT) s.delete(since(name));
           this.besideWeight = unkept.reduce((sum, each) => sum + weight(each), 0);
           this.parts = [];
           this.partsOverflowed = false;
-        };
-        return account;
-      });
-      if (!rest) this.carrying = null;
+        }),
+      );
+      if (unkept.length === 0) this.carrying = null;
     });
+  }
+
+  /// Gives `then` the mark of the account as it is on the disk now, null
+  /// where there is none. The account holds megabytes in a large community,
+  /// and reading it for its mark takes a slow device longer than all else a
+  /// message does. While what this tab's last save put beside it stands, no
+  /// other save came after: each puts its own there, or deletes it.
+  private nowSaved(s: IDBObjectStore, then: (of: string | null) => void): IDBRequest {
+    const name = this.account();
+    const beside = s.get(UNKEPT[ACCOUNT.indexOf(name)]) as IDBRequest<Unkept | undefined>;
+    beside.onsuccess = () => {
+      if (this.saved !== null && beside.result?.of === this.saved) return then(this.saved);
+      const account = s.get(name) as IDBRequest<Sealed | undefined>;
+      account.onsuccess = () => then(account.result ? mark(account.result) : null);
+    };
+    return beside;
   }
 
   /// Writes what the history was just handed beside the account on the
@@ -2185,12 +2198,10 @@ export class Store {
         if (parts.length === 0 || !this.key) return;
         const beside = `${this.account() === ACCOUNT[0] ? UNKEPT[0] : UNKEPT[1]}${SINCE}`;
         const sealed = await seal(this.key, parts);
-        await this.guarded(this.lock?.generation ?? null, (s) => {
-          const account = s.get(this.account());
+        await this.guarded(this.lock?.generation ?? null, (s) => this.nowSaved(s, (of) => {
+          if (of === null) return;
           const last = s.openKeyCursor(since(beside.slice(0, -1)), "prev");
           last.onsuccess = () => {
-            if (!account.result) return;
-            const of = mark(account.result as Sealed);
             const name = `${beside}${String(last.result ? Number(String(last.result.key).slice(beside.length)) + 1 : 0).padStart(12, "0")}`;
             s.put({ ...sealed, of } satisfies Unkept, name);
             this.carrying ??= of;
@@ -2209,8 +2220,7 @@ export class Store {
               console.error(`moose: messages received wait beside the account past ${UNWRITTEN_MAX} characters with no save of it; the oldest ${gone} parts went, and more go until it is saved`);
             }
           };
-          return account;
-        });
+        }));
       }).catch((error: unknown) => {
         // The next save of the account takes them.
         if (!(error instanceof StaleKey)) console.error("moose: messages just received weren't written beside the account:", error);
@@ -2242,14 +2252,12 @@ export class Store {
       const queued = await seal(this.key!, { after, texts } satisfies Beside);
       let written = false;
       await this.guarded(this.lock?.generation ?? null, (s) => {
-        const read = s.get(name);
-        read.onsuccess = () => {
-          if (!read.result || mark(read.result as Sealed) !== after) return;
+        return this.nowSaved(s, (now) => {
+          if (now !== after) return;
           written = true;
           s.put(queued, QUEUED[name]);
           put(s);
-        };
-        return read;
+        });
       });
       return written;
     });
@@ -3944,6 +3952,20 @@ export class History {
     return { rows, more: keys.length > count };
   }
 
+  /// The last `count` rows of `range`, and whether it has more. All at once,
+  /// as a cursor asks the browser for each row anew: seconds at the start of
+  /// a slow device in a hundred channels.
+  private async last(tx: IDBTransaction, range: IDBKeyRange, count: number): Promise<{ rows: Row[]; more: boolean }> {
+    const store = tx.objectStore(MESSAGES);
+    let before = await request<IDBCursor | null>(store.openKeyCursor(range, "prev"));
+    if (before) {
+      before.advance(count);
+      before = await request<IDBCursor | null>(before.request as IDBRequest);
+    }
+    const rows = await request<Row[]>(store.getAll(before ? IDBKeyRange.bound(before.key, range.upper, true, range.upperOpen) : range));
+    return { rows, more: before !== null };
+  }
+
   /// As `open`, of one that is over only its place.
   private async shown(rows: Row[], hidden: Map<number, Hidden>): Promise<KeptMessage[]> {
     return (await this.open(rows)).map((m) => (hidden.get(m.channel)?.places.has(m.id) ? disappeared(m) : m));
@@ -3996,45 +4018,28 @@ export class History {
   newest(place: Place, count: number): Promise<{ messages: KeptMessage[]; earlier: number[] }> {
     return this.run("read messages", async () => {
       const range = IDBKeyRange.bound([place.where, place.root], [place.where, place.root, []]);
-      const rows: Row[] = [];
-      const earlier: number[] = [];
       await this.linkOver(place);
-      const hidden = await transaction(this.db, "readonly", async (tx) => {
+      const { pages, hidden } = await transaction(this.db, "readonly", async (tx) => {
         const hidden = await this.hidden(tx, place);
-        const store = tx.objectStore(MESSAGES);
-        let cursor = await request<IDBCursorWithValue | null>(store.openCursor(range, "prev"));
-        let channel: number | null = null;
-        let taken = 0;
+        const reading: Promise<{ channel: number; rows: Row[]; more: boolean }>[] = [];
+        // From the last key of one channel to the last of the one before.
+        let cursor = await request<IDBCursor | null>(tx.objectStore(MESSAGES).openKeyCursor(range, "prev"));
         while (cursor) {
-          const row = cursor.value as Row;
-          const at = row.k[2];
-          if (at !== channel) {
-            channel = at;
-            taken = 0;
-            const its = hidden.get(at);
-            if (its) {
-              const from = [place.where, place.root, at];
-              const page = await this.within(tx, IDBKeyRange.bound(from, [...from, Infinity]), count, true, its);
-              rows.push(...page.rows);
-              if (page.more) earlier.push(at);
-              cursor.continue([...from, -Infinity]);
-              cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
-              continue;
-            }
-          }
-          if (taken === count) {
-            // More are kept here: skip to the channel before.
-            earlier.push(at);
-            cursor.continue([place.where, place.root, at, -Infinity]);
-          } else {
-            rows.push(row);
-            taken += 1;
-            cursor.continue();
-          }
-          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
+          const channel = (cursor.key as Key)[2];
+          const from = [place.where, place.root, channel];
+          const its = hidden.get(channel);
+          const all = IDBKeyRange.bound(from, [...from, Infinity]);
+          const page = (its ? this.within(tx, all, count, true, its) : this.last(tx, all, count)).then((read) => ({ channel, ...read }));
+          // Said by the transaction, which it ends.
+          page.catch(() => undefined);
+          reading.push(page);
+          cursor.continue([...from, -Infinity]);
+          cursor = await request<IDBCursor | null>(cursor.request as IDBRequest);
         }
-        return hidden;
+        return { pages: await Promise.all(reading), hidden };
       });
+      const rows = pages.flatMap((p) => p.rows);
+      const earlier = pages.filter((p) => p.more).map((p) => p.channel);
       return { messages: await this.shown(rows, hidden), earlier };
     });
   }
@@ -4049,14 +4054,7 @@ export class History {
         const hidden = await this.hidden(tx, place, channel);
         const its = hidden.get(channel);
         if (its) return { ...(await this.within(tx, range, count, true, its)), hidden };
-        const rows: Row[] = [];
-        let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range, "prev"));
-        while (cursor && rows.length <= count) {
-          rows.push(cursor.value as Row);
-          cursor.continue();
-          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
-        }
-        return { rows: rows.slice(0, count), more: rows.length > count, hidden };
+        return { ...(await this.last(tx, range, count)), hidden };
       });
       return { messages: await this.shown(rows, hidden), more };
     });

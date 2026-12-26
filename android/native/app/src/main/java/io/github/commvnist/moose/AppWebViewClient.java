@@ -9,9 +9,11 @@ import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.StatFs;
 import android.util.Log;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeWebViewClient;
 import java.io.IOException;
@@ -20,6 +22,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
 
 /**
  * Shows the web app from the app's own files under the address of the server
@@ -59,6 +62,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
     );
 
     private final Context context;
+    private final WebView view;
     private final AssetManager assets;
     private final Servers servers;
     /** The origins the view opened app pages on; only these get the app's files. */
@@ -73,6 +77,7 @@ final class AppWebViewClient extends BridgeWebViewClient {
     AppWebViewClient(Bridge bridge, Context context, Servers servers, PushBridge.Phone notices, FingerBridge.Phone fingers) {
         super(bridge);
         this.context = context;
+        view = bridge.getWebView();
         this.assets = context.getAssets();
         this.servers = servers;
         appOrigins.addAll(servers.list());
@@ -106,8 +111,19 @@ final class AppWebViewClient extends BridgeWebViewClient {
     @Override
     public void onPageStarted(WebView view, String url, Bitmap favicon) {
         super.onPageStarted(view, url, favicon);
+        steps.loads();
+        back.setEnabled(false);
         pageStarted.run();
     }
+
+    private final BackSteps steps = new BackSteps();
+    /** Without it, Back would leave the app, whatever is open in the page. Off where there is no step to take, so that Android does its own. */
+    private final OnBackPressedCallback back = new OnBackPressedCallback(false) {
+        @Override
+        public void handleOnBackPressed() {
+            view.goBack();
+        }
+    };
 
     /**
      * Opens `url`, a page the app itself opens, and lets the view show app
@@ -204,7 +220,26 @@ final class AppWebViewClient extends BridgeWebViewClient {
     @Override
     public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
         super.doUpdateVisitedHistory(view, url, isReload);
+        steps.shows(view.copyBackForwardList().getCurrentIndex());
+        back.setEnabled(steps.can());
         if (Routes.isAppRoot(url)) pushes.front(Routes.appOrigin(url));
+    }
+
+    private BooleanSupplier pageEnded = () -> false;
+
+    /** Runs once the process that draws the app's pages has ended, with every view of them; false leaves the rest to Android, which ends the app. */
+    void onPageEnd(BooleanSupplier run) {
+        pageEnded = run;
+    }
+
+    @Override
+    public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+        return pageEnded.getAsBoolean();
+    }
+
+    /** What Back does in the page. To be asked for last, so that it comes before what a call does with it. */
+    OnBackPressedCallback back() {
+        return back;
     }
 
     /** The app goes out of sight with the page of `origin`. */

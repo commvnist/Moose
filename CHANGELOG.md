@@ -8,6 +8,87 @@ doesn't exist.
 
 ## [Unreleased]
 
+This version adds nothing new. It mends what broke, stalled or got lost on the
+way, and makes large communities quick. To update a server from 0.9.0 or later,
+run `sudo moose update`. The website comes with the server; the apps for
+computers and Android have fixes of their own.
+
+### Changed
+
+- **Large communities are much quicker.** With hundreds of members and channels,
+  a message, a reaction, a status or an upload no longer has the app draw every
+  row again, which takes it a third to a half of the time.
+- **Whom you're talking to stays readable on a phone.** The name at the top of a
+  conversation comes first, at every text size. The rest gives way, and the
+  lock that said the same in every conversation isn't shown on phones.
+- **On a phone** a message's tools fit on one line, a friend's buttons stand
+  under a long name, and choices, role colours and a call's buttons are large
+  enough for a finger.
+- **The server does less for the same work.** Slow mode in a long channel and
+  clearing up after removed devices take a fraction of the time.
+- Explanations under settings are set in the size they were meant to have.
+- "Finish setting up" no longer offers what is still going on.
+
+### Fixed
+
+#### Messages and connection
+
+- A connection that died without a word is noticed, and the app connects at once
+  when the network is back.
+- What you choose shows once your device has kept it: a friend marked as
+  verified, someone blocked, a stricter setting, a status, a community left.
+  Before, closing the app right after could lose it.
+- One device that can't be added to a channel's encryption no longer keeps
+  everyone else out of it.
+- A device whose keys can't be used is asked again after a while, not without
+  end.
+- New messages are counted by the server's clock, so a device whose clock is
+  wrong counts them right.
+- A file lost on its way is sent again.
+- Notifications go on though the server can't be reached as the app opens.
+- If the app's engine doesn't load, Moose tries again before it says that it
+  couldn't start, and then says what to do.
+- The notice about a change that wasn't saved stays away once you've read it.
+- Leaving a community that can't be reached says so.
+- A call leaves nothing running once it has ended.
+- Editing your last message on a phone shows **Save** and **Cancel** whole.
+
+#### Computers
+
+- A click on a notification brings the window back from the tray.
+- If the page ends unexpectedly, the app loads it again instead of showing an
+  empty window, or getting no notifications in the tray.
+- The title bar and the menus follow the theme chosen in Moose.
+- The window never opens larger than the screen.
+- Messages go on while the window for saving a file is open.
+- An update may take its time on a slow connection, says before it downloads
+  when there is no room for it, and installs when you ask for it.
+- The number of unread messages goes when you sign out.
+
+#### Android
+
+- **Back closes what is open:** a dialog, a thread or a channel. Before, it left
+  the app.
+- The strips behind the system's bars have the app's colour.
+- The app starts again if Android ended its page, and says so if that ended a
+  call.
+
+#### Servers and bots
+
+- An app that is asleep no longer holds a connection on the server.
+- Answers through port 443 arrive whole though a server was just replaced.
+- A conversation that moved between servers opens though the database failed for
+  a moment, and a failover that was taken isn't answered with an error.
+- A bot in a quiet channel stays connected, notices a dead connection, and saves
+  only when something changed. A program that ends early no longer takes its bot
+  along.
+
+### For developers
+
+- The tests run in minutes instead of hours: each Rust test in a process of its
+  own, the browser tests in independent parts, the install check on several
+  machines at once. [docs/testing.md](docs/testing.md) says which to run when.
+
 ## [0.16.0] - 2026-12-26
 
 Moose now asks for less and protects more. To update a server from 0.9.0 or

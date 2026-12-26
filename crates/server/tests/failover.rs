@@ -251,6 +251,33 @@ async fn followed_from(server: &TestServer, space: u64) -> Option<String> {
         .unwrap()
 }
 
+/// A failover that is stored is answered as taken, though the database
+/// failed just after.
+#[tokio::test]
+async fn a_failover_taken_is_answered_so_though_the_database_failed_just_after() {
+    let (all, cut) = three().await;
+    let b = &all[1];
+    let Split {
+        chat,
+        mut at_b_bob,
+        at_b,
+        ..
+    } = split_conversation(&all).await;
+    cut.send_replace(true);
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(b, at_b).await;
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    fail_after_landing(b).await;
+    let taken = at_b_bob.submit(moved).await;
+    sqlx::query("ALTER TABLE away RENAME TO governance_log")
+        .execute(&b.pool)
+        .await
+        .expect("the database failed once the failover was stored");
+    taken.unwrap();
+    let entry = at_b_bob.entry(&chat.bob.identity, invite(b"at b")).await;
+    at_b_bob.submit(entry).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_conversation_cut_off_from_its_hub_fails_over_and_the_old_hub_gives_way_once_back() {
     let (all, cut) = three().await;
@@ -2437,12 +2464,9 @@ struct Taken {
     failover: Signed,
 }
 
-async fn taken_over(
-    a: &TestServer,
-    b: &TestServer,
-    keep: &[&str],
-    cut: &watch::Sender<bool>,
-) -> Taken {
+/// A community on `a`, taken over at the first of `keep`, which all hold a
+/// copy of it, once `cut` has a out of their reach.
+async fn taken_over(a: &TestServer, keep: &[&TestServer], cut: &watch::Sender<bool>) -> Taken {
     use moose_core::permissions::Permissions;
     let (owner, bob, carol, dave) = (Person::new(), Person::new(), Person::new(), Person::new());
     let mut at_a_owner = community_on_a(a, &owner).await;
@@ -2468,13 +2492,25 @@ async fn taken_over(
         let entry = at_a_owner.entry(&owner.identity, roles).await;
         at_a_owner.submit(entry).await.unwrap();
     }
-    keep_community_on(&mut at_a_owner, &owner, keep).await;
+    let names: Vec<String> = keep
+        .iter()
+        .map(|s| s.app.config.domain.to_string())
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    keep_community_on(&mut at_a_owner, &owner, &names).await;
     let named_at = at_a_owner.head().await.sequence as usize;
-    let at_b = until_copied(b, 0).await;
-    until("b's copy to take the whole log", || async {
-        log_head(b, at_b).await == named_at as i64
-    })
-    .await;
+    // Every one of them: a copy only begun when a is cut off asks a for the
+    // rest for 10 minutes, before it is made again from b.
+    let mut copies = Vec::new();
+    for server in keep {
+        let copy = until_copied(server, 0).await;
+        until("a copy to take the whole log", || async {
+            log_head(server, copy).await == named_at as i64
+        })
+        .await;
+        copies.push(copy);
+    }
+    let (b, at_b) = (keep[0], copies[0]);
     // As b reads it each hour.
     sqlx::query("INSERT INTO peers (domain, server_key, read_at) VALUES ($1, $2, now())")
         .bind(A)
@@ -2524,7 +2560,7 @@ async fn an_old_server_back_after_a_week_undoes_no_takeover() {
     let (mut all, cut) = community_network(&[A, B, C], &[(B, A), (C, A)]).await;
     let c = all.pop().unwrap();
     let (a, b) = (&all[0], &all[1]);
-    let mut t = taken_over(a, b, &[B, C], &cut).await;
+    let mut t = taken_over(a, &[b, &c], &cut).await;
     sqlx::query("UPDATE failover_notices SET server_key = $1 WHERE domain = $2")
         .bind(c.app.server.public().as_bytes().as_slice())
         .bind(C)
@@ -2587,7 +2623,7 @@ async fn an_old_server_back_after_a_week_undoes_no_takeover() {
 async fn somebody_removed_since_a_takeover_removes_nobody_through_the_old_server() {
     let (all, cut) = community_network(&[A, B], &[(B, A)]).await;
     let (a, b) = (&all[0], &all[1]);
-    let mut t = taken_over(a, b, &[B], &cut).await;
+    let mut t = taken_over(a, &[b], &cut).await;
     let (mut at_b_owner, _) =
         Client::login_with(b, &t.owner, t.owner.document_at("owner@a.example", 1)).await;
     at_b_owner.open_space(t.at_b).await.unwrap();
@@ -2640,7 +2676,7 @@ async fn somebody_removed_since_a_takeover_removes_nobody_through_the_old_server
 async fn an_old_server_is_no_news_once_the_community_moved_on() {
     let (all, cut) = community_network(&[A, B, C], &[(B, A), (C, A)]).await;
     let (b, c) = (&all[1], &all[2]);
-    let mut t = taken_over(&all[0], b, &[B, C], &cut).await;
+    let mut t = taken_over(&all[0], &[b, c], &cut).await;
     let head = log_head(b, t.at_b).await;
     let at_c = until_following(c, B, head).await;
     a_week_on(b).await;
@@ -2659,7 +2695,7 @@ async fn an_old_server_restored_from_before_copies_were_on_is_told_again() {
     let (mut all, cut) = community_network(&[A, B], &[(B, A)]).await;
     let b = all.pop().unwrap();
     let a = all.pop().unwrap();
-    let mut t = taken_over(&a, &b, &[B], &cut).await;
+    let mut t = taken_over(&a, &[&b], &cut).await;
     let lacked = t.at_a_owner.entries().await.unwrap()[t.named_at..].to_vec();
     drop((t.at_a_owner, t.at_a_carol));
     sqlx::query("DELETE FROM governance_log WHERE space = 0 AND sequence >= $1")
@@ -2702,7 +2738,7 @@ async fn an_old_server_restored_from_before_copies_were_on_is_told_again() {
 async fn only_the_old_server_itself_is_back_after_a_week() {
     let (mut all, cut) = community_network(&[A, B], &[(B, A)]).await;
     let b = all.pop().unwrap();
-    taken_over(&all[0], &b, &[B], &cut).await;
+    taken_over(&all[0], &[&b], &cut).await;
     a_week_on(&b).await;
     let recorder = Recorder::start().await;
     let b = b.restart_with(|c| recorder.between(c, A)).await;
@@ -2756,7 +2792,7 @@ async fn an_old_server_of_a_conversation_is_not_told_of_in_the_app() {
 async fn a_takeover_stands_after_a_week_against_another_from_before_it() {
     let (all, cut) = community_network(&[A, B, C], &[(B, A), (C, A)]).await;
     let (a, b, c) = (&all[0], &all[1], &all[2]);
-    let mut t = taken_over(a, b, &[B, C], &cut).await;
+    let mut t = taken_over(a, &[b, c], &cut).await;
     let log = t.at_b_bob.entries().await.unwrap();
     // One the rule picks, as its hash is lower.
     let (space, theirs) = (4242..)
@@ -2808,7 +2844,7 @@ async fn the_side_that_won_is_told_for_a_week() {
     let (mut all, cut) = community_network(&[A, B, C], &[(B, A), (C, A)]).await;
     let c = all.pop().unwrap();
     let (a, b) = (&all[0], &all[1]);
-    let mut t = taken_over(a, b, &[B, C], &cut).await;
+    let mut t = taken_over(a, &[b, &c], &cut).await;
     c.stop().await;
     let kicked = t.at_a_owner.entry(&t.owner.identity, kick(&t.bob)).await;
     t.at_a_owner.submit(kicked).await.unwrap();

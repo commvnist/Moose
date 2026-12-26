@@ -59,12 +59,14 @@ public class MainActivity extends BridgeActivity {
         client = new AppWebViewClient(bridge, this, servers, new PushPhone(this, questions), new FingerPhone(this));
         bridge.setWebViewClient(client);
         call = new InCall(this, bridge.getWebView(), questions, () -> room.left(), () -> room.restart());
+        getOnBackPressedDispatcher().addCallback(this, client.back());
         home = new HomeNetwork(this, bridge.getWebView(), questions);
         move = new MoveWindow(this, bridge.getWebView(), client, servers, home);
         client.setMove(move);
         AppChromeClient chrome = new AppChromeClient(bridge, this, servers, questions, call::allowed, move);
         bridge.getWebView().setWebChromeClient(chrome);
         room = new RoomWatch(this, bridge.getWebView(), () -> chrome.choosing() || move.open(), () -> !servers.hold());
+        client.onPageEnd(room::pageEnded);
         // The page needs none of these: no files, no content providers, no
         // location, no windows opened by script but the one MoveWindow lets it.
         WebSettings settings = bridge.getWebView().getSettings();

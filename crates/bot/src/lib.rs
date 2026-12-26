@@ -38,7 +38,12 @@ pub const BOT_HOST: &str = "bot.invalid";
 const RECONNECT_FIRST: Duration = Duration::from_secs(1);
 const RECONNECT_MOST: Duration = Duration::from_secs(30);
 /// How often the engine's state is saved while connected.
-const SAVE_EVERY: Duration = Duration::from_secs(10);
+const SAVE_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// How often the server is pinged, which closes a connection silent for 120
+/// seconds; one that says nothing at all for twice as long is gone.
+const PING_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 40 });
+/// How long connecting may take.
+const CONNECT_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 /// A forward POST's timeout, and the pauses before its retries.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 const FORWARD_RETRIES: [u64; 3] = [1, 3, 9];
@@ -572,7 +577,12 @@ pub async fn run(
             .gateway
             .clone()
             .unwrap_or_else(|| gateway_at(&config.server, door));
-        let ended = match tokio_tungstenite::connect_async(gateway.as_str()).await {
+        let connecting = tokio_tungstenite::connect_async(gateway.as_str());
+        let connected = match tokio::time::timeout(CONNECT_WITHIN, connecting).await {
+            Ok(connected) => connected.map_err(|e| e.to_string()),
+            Err(_) => Err("it didn't answer in time".into()),
+        };
+        let ended = match connected {
             Ok((socket, _)) => {
                 session
                     .run(
@@ -588,7 +598,7 @@ pub async fn run(
             Err(e) => {
                 by_door = !by_door;
                 let server = &config.server;
-                let e = unreached(server, &gateway, &e.to_string());
+                let e = unreached(server, &gateway, &e);
                 let _ = incoming.send(
                     Incoming::Error {
                         message: format!(
@@ -772,6 +782,11 @@ impl Session<'_> {
         pause: &mut Duration,
     ) -> Ended {
         let mut save = tokio::time::interval(SAVE_EVERY);
+        let mut ping =
+            tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
+        let mut heard_at = tokio::time::Instant::now();
+        // Whether the engine may hold something the state file doesn't.
+        let mut changed = false;
         loop {
             let (frames, events) = self.engine.take();
             // Not needed beside a state saved whole; left there they pile up.
@@ -820,19 +835,33 @@ impl Session<'_> {
                 tokio::time::Instant::now() + Duration::from_millis(at.saturating_sub(now_ms()))
             });
             tokio::select! {
-                frame = socket.next() => match frame {
-                    Some(Ok(WsMessage::Binary(bytes))) => {
-                        self.engine.steady(now_ms(), steady_ms());
-                        if let Err(e) = self.engine.receive(&bytes, now_ms()) {
-                            self.tell(format!("The server sent something unreadable ({e}); reconnecting."));
-                            return Ended::Dropped;
+                frame = socket.next() => {
+                    heard_at = tokio::time::Instant::now();
+                    match frame {
+                        Some(Ok(WsMessage::Binary(bytes))) => {
+                            changed = true;
+                            self.engine.steady(now_ms(), steady_ms());
+                            if let Err(e) = self.engine.receive(&bytes, now_ms()) {
+                                self.tell(format!("The server sent something unreadable ({e}); reconnecting."));
+                                return Ended::Dropped;
+                            }
                         }
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => return Ended::Dropped,
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) | None => return Ended::Dropped,
-                },
+                }
+                _ = ping.tick() => {
+                    if heard_at.elapsed() > 2 * PING_EVERY
+                        || socket.send(WsMessage::Ping(Default::default())).await.is_err()
+                    {
+                        return Ended::Dropped;
+                    }
+                }
                 asked = outgoing.recv() => match asked {
-                    Some(Outgoing::Send { channel, text }) => self.engine.send_text(channel, &text, now_ms()),
+                    Some(Outgoing::Send { channel, text }) => {
+                        changed = true;
+                        self.engine.send_text(channel, &text, now_ms());
+                    }
                     None => {
                         let _ = socket.close(None).await;
                         return Ended::Closed;
@@ -846,13 +875,15 @@ impl Session<'_> {
                     }
                 }
                 () = sleep_until(wakeup) => {
+                    changed = true;
                     self.engine.steady(now_ms(), steady_ms());
                     self.engine.tick(now_ms());
                 }
-                _ = save.tick() => {
+                _ = save.tick(), if changed => {
                     state.keep(self.engine);
-                    if let Err(e) = state.save() {
-                        self.tell(format!("The state couldn't be saved ({e})."));
+                    match state.save() {
+                        Ok(()) => changed = false,
+                        Err(e) => self.tell(format!("The state couldn't be saved ({e}).")),
                     }
                 }
             }
@@ -1012,6 +1043,84 @@ mod tests {
         let made = State::init(&dir, &longest);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(made.is_ok(), "{} characters refused", MAX_BOT_NAME);
+    }
+
+    /// What becomes of the connections a bot makes.
+    #[derive(Clone, Copy)]
+    enum Fate {
+        /// Taken, and never answered.
+        Unanswered,
+        /// Gone once open, with no word of it.
+        Dead,
+        /// Open and quiet, as in a channel where nobody writes.
+        Quiet,
+    }
+
+    /// How many connections a bot makes in six seconds where each meets
+    /// `fate`, and when its state file was written after two and at the end.
+    async fn connections(name: &str, fate: Fate) -> (usize, [std::time::SystemTime; 2]) {
+        let dir = std::env::temp_dir().join(format!("moose-bot-{name}-{}", std::process::id()));
+        State::init(&dir, "Weather").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            server: "chat.example".into(),
+            gateway: Some(format!("ws://{}/", listener.local_addr().unwrap())),
+            forward: None,
+        };
+        let (incoming, _heard) = mpsc::unbounded_channel();
+        let (_outgoing, asked) = mpsc::unbounded_channel();
+        let mut came = 0;
+        let mut open = tokio::task::JoinSet::new();
+        let taking = async {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                came += 1;
+                open.spawn(async move {
+                    if matches!(fate, Fate::Unanswered) {
+                        std::future::pending::<()>().await;
+                    }
+                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    if matches!(fate, Fate::Dead) {
+                        std::future::pending::<()>().await;
+                    }
+                    while let Some(Ok(_)) = socket.next().await {}
+                });
+            }
+        };
+        let written = || {
+            let file = std::fs::metadata(dir.join(STATE_FILE)).unwrap();
+            file.modified().unwrap()
+        };
+        let watching = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let early = written();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            [early, written()]
+        };
+        let written = tokio::select! {
+            ended = run(&dir, config, incoming, asked) => panic!("the bot ended: {ended:?}"),
+            () = taking => unreachable!(),
+            written = watching => written,
+        };
+        std::fs::remove_dir_all(&dir).unwrap();
+        (came, written)
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_went_dead_is_made_again() {
+        let (unanswered, dead) = tokio::join!(
+            connections("unanswered", Fate::Unanswered),
+            connections("dead", Fate::Dead)
+        );
+        assert!(unanswered.0 >= 2, "waits on a server that never answers");
+        assert!(dead.0 >= 2, "waits on a connection nothing comes from");
+    }
+
+    #[tokio::test]
+    async fn a_quiet_connection_stays_and_writes_nothing() {
+        let (came, [early, late]) = connections("quiet", Fate::Quiet).await;
+        assert_eq!(came, 1);
+        assert_eq!(early, late, "the state was written though nothing changed");
     }
 
     const DOOR: &str = "0123456789abcdef0123456789abcdef";

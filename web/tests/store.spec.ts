@@ -655,6 +655,39 @@ test("the place of a thread stays while its server counted replies this device d
   expect(found).toEqual([["(1)", "(2)", "x", "x"], ["(1)"]]);
 });
 
+test("the newest messages of each channel are read a channel at a time, not one by one", async ({ tab }) => {
+  const page = await tab();
+  await sweeping(page);
+  const read = await page.evaluate(
+    async ([place, all]) => {
+      const { messages: history } = globalThis as any;
+      const elsewhere = { ...place, root: "another" };
+      for (const m of all) history.keep(place, m);
+      history.keep(elsewhere, { ...all[0], channel: 2, id: 99 });
+      await history.newest(place, 1);
+      let steps = 0;
+      const go = IDBCursor.prototype.continue;
+      IDBCursor.prototype.continue = function (key) {
+        steps++;
+        return go.call(this, key!);
+      };
+      const { messages, earlier } = await history.newest(place, 20);
+      IDBCursor.prototype.continue = go;
+      const before = [await history.earlier(place, 3, 25, 20), await history.earlier(place, 3, 21, 20), await history.earlier(place, 3, 1, 20), await history.earlier(place, 4, 9, 20)];
+      const ids = (list: any[]) => list.map((m) => m.id);
+      const of = (channel: number) => ids(messages.filter((m: any) => m.channel === channel));
+      return { steps, earlier, of: [1, 2, 3].map(of), before: before.map((b) => [b.more, ...ids(b.messages)]), elsewhere: ids((await history.newest(elsewhere, 20)).messages) };
+    },
+    [place, [19, 20, 24].flatMap((n, i) => Array.from({ length: n }, (_, id) => ({ ...message(id + 1, "x"), channel: i + 1 })))] as const,
+  );
+  const to = (from: number, last: number) => Array.from({ length: last - from + 1 }, (_, i) => from + i);
+  expect(read.of).toEqual([to(1, 19), to(1, 20), to(5, 24)]);
+  expect(read.earlier).toEqual([3]);
+  expect(read.before).toEqual([[true, ...to(5, 24)], [false, ...to(1, 20)], [false], [false]]);
+  expect(read.elsewhere).toEqual([99]);
+  expect(read.steps).toBeLessThan(10);
+});
+
 test("what is over and not deleted yet is in nothing that is read, but for the places replies need", async ({ tab }) => {
   const page = await tab();
   await sweeping(page);
@@ -1384,6 +1417,48 @@ for (const [what, drops] of [["a message is kept", null], ["a lock is set", true
   });
 }
 
+test("the whole account isn't read for each message kept or queued beside it, but where another tab saved it", async ({ tab }) => {
+  const page = await tab();
+  await page.evaluate(async () => {
+    const g = globalThis as any;
+    await store.save({ an: "account" }, []);
+    g.kept = await store.openHistory(() => {});
+    g.reads = 0;
+    const get = IDBObjectStore.prototype.get;
+    IDBObjectStore.prototype.get = function (name) {
+      if (name === "account") g.reads++;
+      return get.call(this, name);
+    };
+  });
+  const receive = (id: number) =>
+    page.evaluate(
+      async ([place, m]) => {
+        const g = globalThis as any;
+        g.reads = 0;
+        g.kept.keep(place, m);
+        await store.onDisk();
+        // Written to the history as well, and no longer beside the account.
+        await g.kept.newest(place, 1);
+        const queued = await store.saveQueued([{ place: "here", text: "queued" }]);
+        return { queued, reads: g.reads };
+      },
+      [place, message(id, "one")] as const,
+    );
+  expect(await receive(1)).toEqual({ queued: true, reads: 0 });
+  expect(await receive(2)).toEqual({ queued: true, reads: 0 });
+  const other = await tab();
+  await other.evaluate(async () => {
+    await store.load();
+    await store.save({ another: "account" }, []);
+  });
+  const after = await receive(3);
+  expect(after.queued).toBe(false);
+  expect(after.reads).toBeGreaterThan(0);
+  expect(await other.evaluate(async () => [await store.load(), await store.loadQueued()])).toEqual([{ another: "account" }, []]);
+  await page.evaluate(() => store.save({ an: "account" }, []));
+  expect(await receive(4)).toEqual({ queued: true, reads: 0 });
+});
+
 test("an account forgotten leaves none of the messages waiting beside it", async ({ tab }) => {
   const page = await tab();
   const waiting = await page.evaluate(
@@ -1394,7 +1469,7 @@ test("an account forgotten leaves none of the messages waiting beside it", async
       await new Function(`return (${holdHistory})()`)();
       history.keep(place, m);
       await store.onDisk();
-      const before = (await is.records("unkept")).length;
+      const before = (await is.records("unkept+")).length;
       // The messages' own database stays held, so this doesn't end.
       void store.forget();
       return before;

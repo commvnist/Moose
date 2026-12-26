@@ -21,7 +21,7 @@ export const LIVEKIT_API_PORT = LIVEKIT_PORT + 3;
 
 export default defineConfig({
   testDir: "tests",
-  timeout: 120_000,
+  timeout: 300_000,
   workers: 1,
   reporter: "list",
   use: {

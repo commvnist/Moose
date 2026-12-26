@@ -175,4 +175,9 @@ final class Room {
         long tenths = (bytes + 100 * MB - 1) / (100 * MB);
         return tenths / 10 + (tenths % 10 == 0 ? "" : "." + tenths % 10) + " GB";
     }
+
+    /** Whether the page's process ended a moment before too, so that starting the app again wouldn't help. */
+    static boolean againSoon(long before, long now) {
+        return now >= before && now - before < 60_000;
+    }
 }

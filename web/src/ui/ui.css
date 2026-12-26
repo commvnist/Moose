@@ -382,6 +382,29 @@ button.surface-item.active:hover:not(:disabled) {
     padding-block: var(--space-12);
   }
 
+  /* Choices one under the other: each as high as a row, its first line in
+     that height's middle, and nothing between them that does nothing. */
+  .dialog fieldset.stack > label:has(> input[type="radio"]),
+  .dialog fieldset.stack > label:not(.toggle):has(> input[type="checkbox"]),
+  .status-panel fieldset > div > label {
+    margin-top: 0;
+    padding-block: calc((var(--height-44) - var(--line-md)) / 2);
+  }
+
+  .dialog fieldset.choice.stack {
+    gap: 0;
+  }
+
+  .row > input[type="color"] {
+    flex-basis: var(--height-44);
+  }
+
+  .offer-app > .to-app {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--height-44);
+  }
+
   .channel-header {
     gap: 0;
     padding-block: var(--space-2);
@@ -390,6 +413,10 @@ button.surface-item.active:hover:not(:disabled) {
 
   .channel-header .back {
     margin-left: calc(-1 * var(--space-12));
+  }
+
+  .channel-header .icon-button + .icon-button {
+    margin-left: calc(-1 * var(--space-8));
   }
 
   .dialog-header {
@@ -431,6 +458,7 @@ button.surface-item.active:hover:not(:disabled) {
   .message .replies,
   .message .plain-button,
   .call-details-toggle,
+  .stage-button,
   .person-name {
     position: relative;
     min-height: 0;
@@ -465,7 +493,7 @@ button.surface-item.active:hover:not(:disabled) {
     padding-top: var(--space-8);
   }
 
-  :is(.reaction, .message .replies, .jump-present button, .call-details-toggle)::after {
+  :is(.reaction, .message .replies, .jump-present button, .call-details-toggle, .stage-button)::after {
     content: "";
     position: absolute;
     inset: 50% 0 auto;
@@ -506,6 +534,66 @@ button.surface-item.active:hover:not(:disabled) {
 
   .call-control[aria-pressed="true"] {
     border-color: Highlight;
+  }
+}
+
+/* -- The bar over a conversation where it is narrow ---------------------------- */
+
+/* Where it is narrower than --both, as with large text, the name has a line of
+   its own and the buttons the next; the lock, which is always so, makes way
+   well before. A phone on its side is too low to spare a line. */
+@media not ((orientation: landscape) and (width > 37.5em) and (max-height: 31.25em)) {
+  .channel-header:has(> .channel-title) {
+    --both: 19rem;
+    /* Far above nothing where it is narrower, far below where not. */
+    --wraps: calc((var(--both) - 100%) * 999);
+    --locks: calc((100% - var(--both) - 7rem) * 999);
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .channel-header:has(.call-start > .primary) {
+    --both: 27.5rem;
+  }
+
+  .channel-title {
+    flex-basis: clamp(0px, var(--wraps), 100%);
+    padding-top: max(0px, min(var(--space-4), var(--wraps)));
+  }
+
+  .channel-header > .lock {
+    flex-shrink: 0;
+    max-width: clamp(0px, var(--locks), 100%);
+    padding-inline: max(0px, min(var(--space-8), var(--locks)));
+    overflow: hidden;
+  }
+}
+
+/* "Join" stands without the words before it. */
+@media (max-width: 56.25em) {
+  .channel-header:has(.call-start > .primary) {
+    --both: 22rem;
+  }
+}
+
+@media (max-width: 37.5em) {
+  .channel-header:has(> .channel-title) {
+    --both: 20rem;
+  }
+
+  .channel-header:has(.call-start > .primary) {
+    --both: 24rem;
+  }
+
+  /* The way back stands on the name's line. */
+  .channel-title {
+    max-width: calc(100% - var(--space-32));
+    margin-right: 0;
+    padding-top: 0;
+  }
+
+  .channel-header > .lock {
+    display: none;
   }
 }
 
