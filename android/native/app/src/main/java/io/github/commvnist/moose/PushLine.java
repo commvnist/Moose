@@ -123,44 +123,49 @@ final class PushLine implements Runnable {
 
     /** Ends it for good. */
     void stop() {
+        HttpURLConnection[] over;
         synchronized (this) {
             stopped = true;
-            notifyAll();
+            over = wake();
         }
-        cut();
+        cut(over);
     }
 
     /** The phone is in another network, or may be: what goes over the last one is of no use. */
     void anew() {
+        HttpURLConnection[] over;
         synchronized (this) {
             poked = true;
-            notifyAll();
+            over = wake();
         }
-        cut();
+        cut(over);
     }
 
     /** Opens the line again if it went silent, or waits to be opened: the phone may have slept over both. */
     void look() {
+        HttpURLConnection[] over;
         synchronized (this) {
             if (open != null && phone.now() - heard <= (listens ? silent() : 2 * TIMEOUT_MS)) return;
             if (listens) every = Math.max(EVERY_LEAST, every / 2);
+            poked = true;
+            over = wake();
         }
-        anew();
+        cut(over);
     }
 
     private long silent() {
         return (2L * every + 30) * 1000;
     }
 
-    private void cut() {
-        HttpURLConnection now, also;
-        synchronized (this) {
-            now = open;
-            also = saying;
-        }
+    /** Wakes the line, under the lock of this, and names what is over: what it opens once awake is not. */
+    private HttpURLConnection[] wake() {
+        notifyAll();
+        return new HttpURLConnection[] { open, saying };
+    }
+
+    private static void cut(HttpURLConnection[] over) {
         // Closes its socket, which ends a read of it.
-        if (now != null) now.disconnect();
-        if (also != null) also.disconnect();
+        for (HttpURLConnection each : over) if (each != null) each.disconnect();
     }
 
     @Override

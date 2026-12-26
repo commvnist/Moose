@@ -54,8 +54,6 @@ public class PushLineTest {
         volatile String door;
         volatile int patience = Integer.MAX_VALUE;
         volatile boolean network = true;
-        /** One for each time the line wasn't opened. */
-        final BlockingQueue<Boolean> tries = new LinkedBlockingQueue<>();
         final AtomicInteger silent = new AtomicInteger();
 
         @Override
@@ -97,7 +95,6 @@ public class PushLineTest {
 
         @Override
         public boolean network() {
-            tries.add(true);
             return network;
         }
 
@@ -120,7 +117,9 @@ public class PushLineTest {
             try {
                 while (true) {
                     Socket socket = server.accept();
-                    asked.add(new Asked(request(socket.getInputStream()), socket));
+                    String request = request(socket.getInputStream());
+                    // The line may be cut before it asked anything.
+                    if (request != null) asked.add(new Asked(request, socket));
                 }
             } catch (IOException e) {
                 // Closed.
@@ -145,7 +144,11 @@ public class PushLineTest {
 
     private static String request(InputStream in) throws IOException {
         ByteArrayOutputStream read = new ByteArrayOutputStream();
-        while (!read.toString(StandardCharsets.ISO_8859_1).endsWith("\r\n\r\n")) read.write(in.read());
+        while (!read.toString(StandardCharsets.ISO_8859_1).endsWith("\r\n\r\n")) {
+            int each = in.read();
+            if (each < 0) return null;
+            read.write(each);
+        }
         String head = read.toString(StandardCharsets.ISO_8859_1);
         for (String each : head.split("\r\n")) {
             if (each.toLowerCase().startsWith("content-length: ")) {
@@ -157,19 +160,29 @@ public class PushLineTest {
     }
 
     private Asked next() throws InterruptedException {
-        Asked next = asked.poll(10, TimeUnit.SECONDS);
+        Asked next = asked.poll(20, TimeUnit.SECONDS);
         assertTrue("the line asked nothing", next != null);
         return next;
     }
 
     /** As `next`, without the wait there may be before it. */
     private Asked soon() throws InterruptedException {
-        for (int i = 0; i < 500; i++) {
+        for (int i = 0; i < 2_000; i++) {
             Asked next = asked.poll(10, TimeUnit.MILLISECONDS);
             if (next != null) return next;
-            line.look();
+            // Only while it waits: a look just as it asks cuts what is answered here.
+            if (runs.getState() == Thread.State.TIMED_WAITING) line.look();
         }
         throw new AssertionError("the line asked nothing");
+    }
+
+    /** Until the line has taken in what it was answered, and waits to ask again. */
+    private void rests() throws InterruptedException {
+        for (int i = 0; i < 2_000; i++) {
+            if (runs.getState() == Thread.State.TIMED_WAITING) return;
+            Thread.sleep(5);
+        }
+        throw new AssertionError("the line doesn't wait");
     }
 
     private static String push(String id, String body) {
@@ -177,7 +190,7 @@ public class PushLineTest {
     }
 
     private void gets(String body) throws InterruptedException {
-        assertArrayEquals(body.getBytes(StandardCharsets.UTF_8), phone.pushes.poll(5, TimeUnit.SECONDS));
+        assertArrayEquals(body.getBytes(StandardCharsets.UTF_8), phone.pushes.poll(20, TimeUnit.SECONDS));
     }
 
     @Test
@@ -247,7 +260,7 @@ public class PushLineTest {
     public void takenAwayThreeTimesWithinAnHourItIsGivenUp() throws Exception {
         next().end(STREAM + "event: replaced\n\n");
         // Taken in, before the hour is over.
-        Thread.sleep(300);
+        rests();
         phone.ahead.addAndGet(3600_000);
         for (int i = 0; i < 2; i++) soon().end(STREAM + "event: replaced\n\n");
         Asked open = soon();
@@ -303,16 +316,16 @@ public class PushLineTest {
 
     @Test
     public void silentInTheMiddleItAsksToBeToldMoreOften() throws Exception {
-        phone.patience = 300;
+        phone.patience = 1_200;
         // The first may have been opened before that.
         next().end(SHUT);
         soon().say(STREAM);
-        Thread.sleep(400);
+        rests();
         for (int every : new int[] { 120, 60, 60 }) {
             Asked open = soon();
             assertTrue(open.text(), open.text().contains("?every=" + every + " "));
             open.say(STREAM);
-            Thread.sleep(400);
+            rests();
         }
     }
 
@@ -338,8 +351,8 @@ public class PushLineTest {
     public void aServerThatSaysTooMuchIsLeftAlone() throws Exception {
         long rest = 5 * 60_000;
         for (int i = 0; i < 2; i++) {
-            Asked open = i == 0 ? next() : asked.poll(5, TimeUnit.SECONDS);
-            open.end(STREAM + "\n".repeat(2_000));
+            next().end(STREAM + "\n".repeat(2_000));
+            rests();
             for (int look = 0; look < 30; look++) {
                 Thread.sleep(10);
                 line.look();
@@ -393,7 +406,7 @@ public class PushLineTest {
     private void shutFor(int minutes) throws Exception {
         for (int i = 0; i < minutes / 15; i++) {
             soon().end(SHUT);
-            phone.tries.poll(5, TimeUnit.SECONDS);
+            rests();
             phone.ahead.addAndGet(15 * 60_000);
         }
     }

@@ -704,7 +704,17 @@ async fn files_that_disappear_count_only_while_they_stay() {
             .unwrap()
     };
     let start = now_seconds();
-    assert_eq!(sent.by(&guest.id(), start + 20 * 3600).await, 60_000_000);
+    // The file that stays counts for less once the next period has begun.
+    let kept = |at: u64| {
+        let period = moose_server::sent::PERIOD_SECONDS;
+        if at / period == start / period {
+            20_000_000
+        } else {
+            20_000_000 * (period - at % period) / period
+        }
+    };
+    let soon = start + 20 * 3600;
+    assert_eq!(sent.by(&guest.id(), soon).await, 40_000_000 + kept(soon));
     let later = start + day + 3600;
     sqlx::query("UPDATE messages SET expires_at = 1 WHERE id = $1")
         .bind(ids[1] as i64)
@@ -715,7 +725,7 @@ async fn files_that_disappear_count_only_while_they_stay() {
         .await
         .unwrap();
     assert_eq!(files().await, 3, "the report keeps its file");
-    assert_eq!(sent.by(&guest.id(), later).await, 40_000_000);
+    assert_eq!(sent.by(&guest.id(), later).await, 20_000_000 + kept(later));
     sqlx::query("DELETE FROM reports")
         .execute(&server.pool)
         .await
@@ -724,9 +734,9 @@ async fn files_that_disappear_count_only_while_they_stay() {
         .await
         .unwrap();
     assert_eq!(files().await, 2);
-    assert_eq!(sent.by(&guest.id(), later).await, 40_000_000);
+    assert_eq!(sent.by(&guest.id(), later).await, 20_000_000 + kept(later));
     let week = start + 7 * day + 3600;
-    assert_eq!(sent.by(&guest.id(), week).await, 20_000_000);
+    assert_eq!(sent.by(&guest.id(), week).await, kept(week));
 }
 
 /// Files others deleted go on counting, but never for more than there is.
