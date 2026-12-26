@@ -84,6 +84,12 @@ pub fn requests(data: &[u8]) {
                         assert!(read(&written).is_some(), "{name} isn't read as written");
                         reached(name);
                     }
+                    if name == "SetPut"
+                        && let Some((friends, needed)) = fuzzing::helper_set(body)
+                    {
+                        assert!((3..=5).contains(&friends) && 2 * needed > friends);
+                        reached("friends chosen");
+                    }
                     if name == "Quiet"
                         && let Some(until) = fuzzing::quiet_ends(body)
                     {

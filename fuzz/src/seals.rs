@@ -4,7 +4,9 @@
 use std::sync::OnceLock;
 
 use moose_core::account::VaultKey;
+use moose_core::address::Address;
 use moose_core::community::Community;
+use moose_core::helpers::{self, HelperSet};
 use moose_core::keys::Purpose;
 use moose_core::names::{self, Field, KeyId, NamesKey, NamesKeys};
 use moose_core::status::Status;
@@ -13,6 +15,7 @@ use moose_proto::Message;
 use moose_proto::v1 as pb;
 
 use crate::log::{COMMUNITY, complete_step, start};
+use crate::patch::patched;
 use crate::people::{self, PEOPLE, Person, people};
 use crate::reach::reached;
 use crate::records::Records;
@@ -52,7 +55,10 @@ pub const STATUS: u8 = 10;
 /// An invite's preview: the community's name, sealed under the names key its
 /// first byte means, and the steps back to that from the one the tag means.
 pub const STEPS: u8 = 11;
-pub const KINDS: u8 = 12;
+/// Friends who can give an account back: changes to what its home and they
+/// pass on, or what one of them passes on of their own.
+pub const HELPERS: u8 = 12;
+pub const KINDS: u8 = 13;
 
 /// The first three bytes say which sealed byte changes, and how.
 pub fn sealed(data: &[u8]) {
@@ -161,6 +167,8 @@ pub fn sealed(data: &[u8]) {
                 try_both("status", said(who, bytes), &|s| status_of(who, s).is_some());
             }
             STEPS => steps(choice as u8, bytes),
+            HELPERS if choice % 2 == 0 => helpers_changed(bytes),
+            HELPERS => helper_lies(choice, bytes),
             _ => {
                 for field in FIELDS {
                     let _ = names::open(&KEY, field, bytes);
@@ -172,6 +180,8 @@ pub fn sealed(data: &[u8]) {
                 assert!(VaultKey::open_with_recovery(recovery, bytes).is_err());
                 assert!(member::open_recovery(recovery, bytes).is_none());
                 assert!(link::open_as_new_device(&KEY, bytes).is_err());
+                let all: Vec<_> = (0..5).map(|slot| (slot, bytes.to_vec())).collect();
+                assert!(give_back(&all, bytes).is_none(), "made up from nothing");
                 let _ = attachment::open(&KEY, bytes);
             }
         }
@@ -279,6 +289,111 @@ fn names_keys() -> &'static NamesKeys {
         state.names_key_id = Some(names::key_id([0; 8], &KEY));
         NamesKeys::of(&state, [KEY])
     })
+}
+
+/// An account's four friends, what each passes on to a request, and what the
+/// account's home keeps.
+struct Helped {
+    set: HelperSet,
+    passed: Vec<Vec<u8>>,
+}
+
+/// What the person's code ties to the request.
+const TIE: [u8; 32] = [41; 32];
+/// The request's one-time key.
+const REQUEST: [u8; 32] = [42; 32];
+
+fn helped_at() -> Address {
+    Address::parse("someone@home.example").expect("an address")
+}
+
+fn helped() -> &'static Helped {
+    static HELPED: OnceLock<Helped> = OnceLock::new();
+    HELPED.get_or_init(|| {
+        let owner = &people()[0];
+        let friends: Vec<_> = people()[1..5].iter().map(|p| p.key.public()).collect();
+        let set = HelperSet::make(&owner.key, &helped_at(), &friends, &owner.recovery)
+            .expect("four friends are enough");
+        let passed = (0..4)
+            .map(|slot| pass_on(&set, slot, &set.slots[slot].share).expect("their own share"))
+            .collect();
+        Helped { set, passed }
+    })
+}
+
+fn pass_on(set: &HelperSet, slot: usize, share: &[u8]) -> Option<Vec<u8>> {
+    let (own, owner) = (&people()[1 + slot].key, people()[0].key.public());
+    let (at, to) = (helped_at(), public(&REQUEST));
+    helpers::pass_on(own, &owner, &at, &set.id, slot as u8, share, &TIE, &to).ok()
+}
+
+/// Whether the device that asked gets the account of it, which is never
+/// another one than its person's.
+fn give_back(passed: &[(u8, Vec<u8>)], boxes: &[u8]) -> Option<()> {
+    let id = &helped().set.id;
+    let back = helpers::give_back(&REQUEST, &helped_at(), id, &TIE, passed, boxes);
+    let (recovery, owner) = back.ok()?;
+    assert_eq!(recovery.public(), people()[0].recovery.public());
+    assert_eq!(owner, people()[0].key.public(), "another's account");
+    Some(())
+}
+
+/// What the home keeps and passes on, changed: each part opens as it was made
+/// or not at all.
+fn helpers_changed(patches: &[u8]) {
+    let Helped { set, passed } = helped();
+    let (answer, share) = (&set.slots[0].answer, &set.slots[0].share);
+    let parts = [
+        answer, share, &passed[0], &passed[1], &passed[2], &set.boxes,
+    ];
+    let whole = parts.map(|p| &p[..]).concat();
+    let changed = patched(&whole, patches);
+    let mut rest = &changed[..];
+    let [answer_now, share_now, one, two, three, boxes] = parts.map(|part| {
+        let (now, after) = rest.split_at(part.len().min(rest.len()));
+        rest = after;
+        now
+    });
+    let own = &people()[1].key;
+    if helpers::open_answer(own, &helped_at(), &set.id, 0, answer_now).is_ok() {
+        assert_eq!(answer_now, answer, "a changed answer key opened");
+        reached("answer key");
+    }
+    if pass_on(set, 0, share_now).is_some() {
+        assert_eq!(share_now, share, "a changed share opened");
+        reached("share passed on");
+    }
+    let now = [one, two, three].map(<[u8]>::to_vec);
+    let same = now[..] == passed[..3];
+    let now: Vec<_> = (0..).zip(now).collect();
+    if give_back(&now, boxes).is_some() {
+        assert!(same, "a changed share gave the account");
+        reached("given back");
+    }
+}
+
+/// Friends who were told the code pass on whatever they like, one of them
+/// beside three who help, or all of them.
+fn helper_lies(choice: usize, bytes: &[u8]) {
+    let Helped { set, passed } = helped();
+    let lie = |slot: u8| {
+        let mut label = b"moose.v1 helper-pass".to_vec();
+        label.extend_from_slice(&set.id);
+        label.push(slot);
+        label.extend_from_slice(helped_at().to_string().as_bytes());
+        label.push(0);
+        label.extend_from_slice(&TIE);
+        (slot, boxed(&label, &public(&REQUEST), bytes))
+    };
+    let mut all: Vec<_> = (0..).zip(passed.iter().cloned()).collect();
+    let liar = choice / 2 % all.len();
+    all[liar] = lie(liar as u8);
+    let back = give_back(&all, &set.boxes);
+    back.expect("three who help are enough, whatever the fourth does");
+    reached("given back");
+    // A share they made up is none that the boxes were sealed with.
+    let made_up: Vec<_> = (0..4).map(lie).collect();
+    assert!(give_back(&made_up, &set.boxes).is_none(), "made up");
 }
 
 fn profile(bytes: &[u8]) {

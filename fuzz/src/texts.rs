@@ -3,6 +3,7 @@
 use moose_client::mentions::{hex32, mentions_me, wake_hints};
 use moose_core::address::{Address, Host, parse_name, suggest_name};
 use moose_core::community::{invite_code_hash, invite_code_key};
+use moose_core::helpers;
 use moose_core::identity::RecoveryKey;
 use moose_core::keys::{CodeCheck, check_verification_code, verification_code};
 use moose_core::qr;
@@ -30,6 +31,17 @@ pub fn text(data: &[u8]) {
         let again = RecoveryKey::parse(&key.to_display()).expect("a shown key can be typed");
         assert_eq!(again.public(), key.public());
         reached("recovery key");
+    }
+    let home = Address::parse("ada@home.example").expect("an address");
+    if let Some(tie) = helpers::tie(text, &home, &[1; 32], &[2; 32]) {
+        // However it is written.
+        let plain: String = text.chars().filter(|c| !" -".contains(*c)).collect();
+        let again = helpers::tie(&plain.to_lowercase(), &home, &[1; 32], &[2; 32]);
+        assert_eq!(again.as_deref(), Some(&*tie));
+        let other = helpers::tie(text, &home, &[1; 32], &[3; 32]).expect("the same code");
+        assert_ne!(*other, *tie, "a code serves for another key");
+        let _ = helpers::proof(&tie);
+        reached("friends' code");
     }
     let [a, b] = [0, 1].map(|n: usize| people()[n].key.public());
     if check_verification_code(text, &a, &b) == CodeCheck::Matches {
