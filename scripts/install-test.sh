@@ -461,7 +461,8 @@ moose_here restore 20260101T000000Z --yes > "$WORK/oute" 2>&1 || { cat "$WORK/ou
 check "a backup that wasn't wholly encrypted yet is still put back" "[ \"\$(of_note)\" = findme-092 ]"
 rm -rf "$WORK"/stack/backups/2026010?T000000Z
 for n in 1 2; do # today's, or they would be deleted as old
-    cut="$WORK/stack/backups/$(date -u -d "$n minutes ago" +%Y%m%dT%H%M%SZ)"
+    ago=$((n * 60)) # at a time that no backup made above has
+    while cut="$WORK/stack/backups/$(date -u -d "$ago seconds ago" +%Y%m%dT%H%M%SZ)" && [ -e "$cut" ]; do ago=$((ago + 1)); done
     cp -a "$WORK/by-092" "$cut"
     if [ "$n" = 1 ]; then echo cut > "$cut/postgres.dump.age"; else cp -a "$by_092/." "$cut"; fi
     echo "$cut" > "$WORK/cut$n"
