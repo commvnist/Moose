@@ -10295,6 +10295,105 @@ test("a new device whose server leaves out saved lists stops before it opens a c
   }
 });
 
+test("a page opened with a new device's link says what it waits for, and says so when the server stops answering", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const { page: laptop, origin, sql, end } = await oneHome(browser, 229, "ws");
+  const { context, page: phone } = await person(browser);
+  const other = await person(browser);
+  /// `page`'s requests of the relay that `path` fits are never answered.
+  const unanswered = async (page: Page, method: string, path: RegExp) => {
+    let asked = 0;
+    await page.route("**/v1/link/**", (route) => {
+      const r = route.request();
+      if (r.method() !== method || !path.test(r.url())) return route.fallback();
+      asked++;
+    });
+    return () => asked;
+  };
+  const lost = "Can't reach your server. Check your connection and try again.";
+  try {
+    await phone.goto(origin);
+    await phone.getByRole("button", { name: "Use a signed-in device" }).click();
+    const shown = phone.getByLabel("Link to open on your signed-in device");
+    await expect(shown).toHaveValue(/\/link#/, { timeout: 30_000 });
+
+    // The laptop's worker has opened the account, and what it shows is slow
+    // to come.
+    await laptop.addInitScript(() => {
+      const held: (() => void)[] = [];
+      const on = Object.getOwnPropertyDescriptor(Worker.prototype, "onmessage")!;
+      Object.defineProperty(Worker.prototype, "onmessage", {
+        ...on,
+        set(this: Worker, hear: (event: MessageEvent) => void) {
+          on.set!.call(this, (event: MessageEvent) => {
+            if (event.data.type === "screen" && scope.held) held.push(() => hear(event));
+            else hear(event);
+            if (event.data.reply?.value?.account) scope.opened = true;
+          });
+        },
+      });
+      const scope = Object.assign(globalThis as unknown as { held: boolean; opened: boolean; release: () => void }, {
+        held: true,
+        opened: false,
+        release: () => {
+          scope.held = false;
+          for (const hear of held) hear();
+        },
+      });
+    });
+    const accepts = await unanswered(laptop, "PUT", /\/1$/);
+    await laptop.goto(await shown.inputValue());
+    await laptop.waitForFunction(() => (globalThis as unknown as { opened: boolean }).opened, undefined, { timeout: 30_000 });
+    await laptop.waitForTimeout(500);
+    await expect(laptop.getByRole("heading", { name: "Open this on your signed-in device" })).toHaveCount(0);
+    await expect(laptop.getByText("Loading…")).toBeVisible();
+    await laptop.evaluate(() => (globalThis as unknown as { release: () => void }).release());
+    await expect(laptop).toHaveURL(`${origin}/`);
+
+    // The server gets neither the laptop's key nor that of a browser signed
+    // in to nothing: both say that they wait, then why it didn't work.
+    const dialog = laptop.getByRole("dialog", { name: "Link a device" });
+    await expect(dialog.getByRole("button", { name: "Opening…" })).toBeVisible();
+    const relay = (n: number) => {
+      const id = Buffer.alloc(16, n);
+      return { link: `${origin}/link?by=passkey#${id.toString("base64url")}.${"B".repeat(43)}`, make: () => sql(`INSERT INTO link_relays (id) VALUES (decode('${id.toString("hex")}', 'hex'))`) };
+    };
+    const [first, never, next] = [relay(1), relay(2), relay(3)];
+    first.make();
+    next.make();
+    const opens = await unanswered(other.page, "PUT", /\/1$/);
+    await other.page.goto(first.link);
+    await expect(other.page.getByRole("button", { name: "Opening…" })).toBeVisible({ timeout: 30_000 });
+    await expect(dialog.getByRole("alert")).toHaveText(lost, { timeout: 45_000 });
+    await expect(other.page.getByRole("alert")).toHaveText(lost, { timeout: 45_000 });
+    expect([accepts(), opens()]).toEqual([1, 1]);
+    await laptop.unrouteAll();
+    await other.page.unrouteAll();
+    const typed = other.page.getByLabel("The code the app shows");
+    await expect(typed).toBeDisabled();
+    await other.page.getByRole("button", { name: "Try again" }).click();
+    await expect(typed).toBeEnabled({ timeout: 30_000 });
+    // Another link opened in the same tab takes the place of the first.
+    await other.page.goto(never.link);
+    await expect(other.page.getByRole("alert")).toHaveText("This link has expired or was used. Start again on the new device.", { timeout: 30_000 });
+    await expect(other.page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+    await other.page.goto(next.link);
+    await expect(typed).toBeEnabled({ timeout: 30_000 });
+
+    // The phone shows its code, and then hears nothing more.
+    const waits = await unanswered(phone, "GET", /\/3$/);
+    await dialog.getByRole("button", { name: "Continue" }).click();
+    await expect(phone.locator(".link-code")).toHaveText(/^\d{6}$/, { timeout: 30_000 });
+    await expect(phone.getByRole("alert")).toHaveText(lost, { timeout: 60_000 });
+    expect(waits()).toBe(1);
+    await expect(phone.getByRole("button", { name: "Show a new link" })).toBeVisible();
+  } finally {
+    await context.close();
+    await other.context.close();
+    await end();
+  }
+});
+
 test("a device linked by another finds a whole older vault", async ({ browser }) => {
   test.setTimeout(240_000);
   const { page: laptop, origin, sql, end } = await oneHome(browser, 68, "wl");
