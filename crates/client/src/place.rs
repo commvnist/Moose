@@ -740,10 +740,12 @@ fn carried_document(entry: &Signed) -> Option<Document> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::names_keys::Read;
     use crate::tests::{T0, engine};
     use moose_core::address::Address;
+    use moose_core::community::invite_code_hash;
     use moose_core::identity::{
         DocumentContent, RecoveryKey, issue_device_certificate, sign_document,
     };
@@ -837,5 +839,159 @@ mod tests {
         community.disputed.insert(me, 0);
         e.community = Some(community);
         assert!(e.contested_since(0));
+    }
+
+    /// Puts something nothing can be sealed to in place of every key above
+    /// the leaves of the groups stored here.
+    fn spoil_above_the_leaves(device: &Device) {
+        let mut spoiled = 0;
+        let mut store = device.export_store();
+        for (_, value) in &mut store {
+            let text = String::from_utf8_lossy(value).into_owned();
+            let mut parts = text.split("\"encryption_key\":");
+            let mut out = parts.next().unwrap_or_default().to_owned();
+            for part in parts {
+                out.push_str("\"encryption_key\":");
+                let key = part.find('[').zip(part.find(']'));
+                match key {
+                    Some((from, to))
+                        if part[to..]
+                            .trim_start_matches([']', '}'])
+                            .starts_with(",\"parent_hash") =>
+                    {
+                        let len = part[from..to].split(',').count();
+                        out.push_str(&part[..=from]);
+                        out.push_str(&vec!["255"; len].join(","));
+                        out.push_str(&part[to..]);
+                        spoiled += 1;
+                    }
+                    _ => out.push_str(part),
+                }
+            }
+            if out != text {
+                *value = out.into_bytes();
+            }
+        }
+        assert!(spoiled > 0);
+        device.import_store(store);
+    }
+
+    /// `group`, started by `device`, once `them` were added and what one of
+    /// them put there keeps `device` from changing it.
+    pub(crate) fn nobody_can_change(
+        device: &Device,
+        mut group: Group,
+        them: [&Device; 3],
+        readers: &Readers,
+    ) -> Group {
+        let packages = them.map(|o| (o.device_key(), o.key_package().unwrap()));
+        let packages = BTreeMap::from(packages);
+        let commit = device
+            .reconcile(&mut group, readers, &|d| packages.get(d).cloned(), true)
+            .unwrap()
+            .unwrap();
+        group.merge_own_commit(device).unwrap();
+        let hint = moose_core::encryption::commit_head_hint(&commit.commit);
+        let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+        let mut groups = them.map(|o| {
+            o.join_at(&welcome, &tree, hint, |_| Ok(readers.clone()))
+                .unwrap()
+        });
+        // Each commits once, so that keys of theirs stand above the leaves.
+        for (n, own) in them.into_iter().enumerate() {
+            let commit = own
+                .reconcile(&mut groups[n], readers, &|_| None, true)
+                .unwrap()
+                .unwrap();
+            groups[n].merge_own_commit(own).unwrap();
+            let theirs = them.into_iter().zip(&mut groups).enumerate();
+            let theirs = theirs.filter(|(other, _)| *other != n).map(|(_, at)| at);
+            for (device, group) in theirs.chain([(device, &mut group)]) {
+                device
+                    .process_commit(group, &commit.commit, |_| Ok(readers.clone()))
+                    .unwrap();
+            }
+        }
+        spoil_above_the_leaves(device);
+        let (id, carried) = (group.group_id().to_vec(), group.carried());
+        let mut group = device.load_group(&id, carried, group.head()).unwrap();
+        let made = device.reconcile(&mut group, readers, &|_| None, true);
+        assert!(made.is_err());
+        group
+    }
+
+    /// A community of this member's and three others, each with a device.
+    pub(crate) fn four() -> (Read, [Engine; 3]) {
+        let mut r = Read::owned();
+        let by = r.owner_key();
+        let them = [engine(), engine(), engine()];
+        for other in &them {
+            let who = SigningKey::from_seed(&other.keys.identity.to_seed());
+            let invite = pb::CreateInvite {
+                code_hash: invite_code_hash(who.public().as_bytes()).to_vec(),
+                ..Default::default()
+            };
+            r.write(&by, Change::CreateInvite(invite), None);
+            let join = pb::Join {
+                invite_code: who.public().to_vec(),
+                identity_document: Some(other.keys.document.clone()),
+                ..Default::default()
+            };
+            r.write(&who, Change::Join(join), None);
+        }
+        (r, them)
+    }
+
+    #[test]
+    fn a_group_nobody_can_change_any_more_is_replaced() {
+        let (mut r, them) = four();
+        let channel = r.channel;
+        let readers = r.e.current_readers(channel).unwrap();
+        assert_eq!(readers.devices.len(), 4);
+        let device = &r.e.device;
+        let start = device.create_group(channel, 0, readers.head).unwrap();
+        let others = them.each_ref().map(|o| &o.device);
+        let group = nobody_can_change(device, start, others, &readers);
+        let epoch = group.epoch();
+
+        // One of them leaves, which only a new group follows.
+        let gone = SigningKey::from_seed(&them[0].keys.identity.to_seed());
+        r.write(&gone, Change::Leave(pb::Leave {}), None);
+        let slot = r.e.slots.entry(channel).or_default();
+        (slot.group, slot.busy) = (Some(group), true);
+        let readers = r.e.current_readers(channel).unwrap();
+        r.e.commit(channel, &readers).unwrap();
+        r.e.pump();
+        let slot = &r.e.slots[&channel];
+        assert!(slot.unordered && slot.previous.is_some());
+        let claims = r.requests().into_iter();
+        let claims = claims.filter_map(|(_, request)| match request {
+            Request::ClaimKeyPackage(c) => Some(c.device_key),
+            _ => None,
+        });
+        let claims: BTreeSet<_> = claims.collect();
+        assert_eq!(claims.len(), 2);
+        for other in &them[1..] {
+            let device = other.device.device_key();
+            assert!(claims.contains(&device.to_vec()));
+            let package = other.device.key_package().unwrap();
+            r.answer(
+                |p| matches!(p, Pending::Claim { device: d, .. } if *d == device),
+                Reply::KeyPackage(pb::KeyPackage { package }),
+            );
+        }
+        let submitted = r
+            .requests()
+            .into_iter()
+            .find_map(|(_, request)| match request {
+                Request::SubmitCommit(c) => Some(c),
+                _ => None,
+            });
+        let submitted = submitted.unwrap();
+        let (id, _) = commit_frame(&submitted.commit).unwrap();
+        assert_eq!(
+            (submitted.epoch, id),
+            (epoch, group_id(channel, epoch).to_vec())
+        );
     }
 }

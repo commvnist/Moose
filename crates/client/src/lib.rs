@@ -8994,7 +8994,22 @@ impl Engine {
         let made =
             (self.device).reconcile_renewing(group, readers, &returned, &packages, s.unordered);
         self.device.carry_newest_names_key(None);
-        match made? {
+        let made = match made {
+            Ok(made) => made,
+            // What a member's own commit put into the group keeps anyone from
+            // changing it: another takes its place.
+            Err(_) if !s.unordered => return self.replace_group(slot, epoch),
+            Err(e) => {
+                self.drop_unordered(slot)?;
+                self.idle(slot);
+                self.fail(
+                    Some(channel),
+                    format!("This channel's encryption couldn't be changed ({e})."),
+                );
+                return Ok(());
+            }
+        };
+        match made {
             Some(commit) => {
                 s.sent_commit = Some(commit.commit.clone());
                 // Sealing it used a secret up, and it may wait its turn.

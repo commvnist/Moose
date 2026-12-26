@@ -1056,10 +1056,27 @@ impl Engine {
         let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
         let update_due = !call.unordered && self.now_ms >= call.epoch_ms + UPDATE_EVERY_MS;
         let always = call.replacing || update_due;
-        match self
+        let made = self
             .call_device
-            .reconcile(group, &target, &packages, always)?
-        {
+            .reconcile(group, &target, &packages, always);
+        let made = match made {
+            Ok(made) => made,
+            // What a member's own commit put into the group keeps anyone from
+            // changing it: another takes its place.
+            Err(_) if !call.unordered => {
+                return self.replace_call_group(channel, epoch, &readers);
+            }
+            Err(e) => {
+                call.retry_at = Some(self.now_ms + CALL_RETRY_MS);
+                self.call_idle(channel);
+                self.fail(
+                    Some(channel),
+                    format!("This call's encryption couldn't be changed ({e})."),
+                );
+                return Ok(());
+            }
+        };
+        match made {
             Some(commit) => {
                 call.sent_commit = Some(commit.commit.clone());
                 self.request(
@@ -1341,5 +1358,31 @@ mod tests {
         assert_eq!(call.group_wakeup(), None);
         call.unordered = false;
         assert_eq!(call.group_wakeup(), Some(T0 + UPDATE_EVERY_MS));
+    }
+
+    #[test]
+    fn a_call_whose_group_nobody_can_change_any_more_goes_on_in_another() {
+        let (mut r, them) = crate::place::tests::four();
+        let channel = r.channel;
+        let all = r.e.call_readers_with_me(channel).unwrap();
+        let device = &r.e.call_device;
+        let start = device.create_call_group(channel, 0, all.head).unwrap();
+        let others = them.each_ref().map(|o| &o.call_device);
+        let group = crate::place::tests::nobody_can_change(device, start, others, &all);
+        let epoch = group.epoch();
+        let call = Call {
+            group: Some(group),
+            room: all.devices.keys().copied().collect(),
+            busy: true,
+            ..Call::default()
+        };
+        r.e.calls.insert(channel, call);
+        // The group's keys are due to be renewed.
+        r.e.now_ms += UPDATE_EVERY_MS;
+        r.e.call_commit(channel).unwrap();
+        let call = &r.e.calls[&channel];
+        assert!(call.unordered && call.replacing);
+        assert_eq!(call.group.as_ref().unwrap().start(), epoch);
+        assert_eq!(call.claims.len(), 3);
     }
 }
