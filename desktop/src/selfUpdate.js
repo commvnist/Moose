@@ -245,6 +245,7 @@ export function selfUpdate(installs, on) {
   async function restart() {
     const version = installs.kept.ready?.version;
     if (!version) return;
+    notice = null;
     await applyNow(version, () =>
       notNow(`${APP} ${version} wasn't installed`, installs.kept.ready ? "Check your connection and try again later." : "It isn't offered any more. Nothing was changed."),
     );
@@ -253,8 +254,8 @@ export function selfUpdate(installs, on) {
   /// The version the menu named, without the wait.
   async function now(/** @type {string} */ version) {
     fetching = true;
-    // Of an earlier look: there may be room by now.
-    full = null;
+    // Of an earlier try: it may go well by now.
+    full = notice = null;
     on.changed();
     await look(version);
     fetching = false;
