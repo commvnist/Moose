@@ -486,6 +486,9 @@ test("a friend whose checked keys changed hears the link again only once that is
   const changed = ada.getByText("Eve's safety number changed.");
   await expect(changed).toBeVisible({ timeout: 90_000 });
   // Her app follows the new keys at once, and tells the link at each start.
+  // The place is kept just after it shows: a reload sooner than anyone
+  // could make it would find the one before.
+  await ada.waitForTimeout(1_000);
   sent.length = 0;
   await ada.reload();
   await expect(changed).toBeVisible({ timeout: 60_000 });
