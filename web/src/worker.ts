@@ -6082,7 +6082,9 @@ function marksOf(place: string, k: Keeper): ReadMarks | null {
   let marks = saved.read[place];
   if (!marks) {
     marks = saved.read[place] = { since: Math.floor(serverNow(k)), channels: {} };
+    // Counted anew by the server's time, it needs no putting right.
     if (ahead === null) unclocked.add(place);
+    else unclocked.delete(place);
     readSoon();
   } else if (ahead !== null && unclocked.delete(place)) {
     marks.since += Math.floor(ahead);
