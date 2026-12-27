@@ -64,14 +64,19 @@ final class Saves {
         try {
             return store.create(name, type);
         } catch (RuntimeException e) {
-            int dot = name.lastIndexOf('.');
-            String stem = dot > 0 ? name.substring(0, dot) : name, extension = dot > 0 ? name.substring(dot) : "";
             try {
-                return store.create(stem + " " + System.currentTimeMillis() + extension, type);
+                return store.create(timed(name), type);
             } catch (RuntimeException again) {
                 throw new IOException("Downloads aren't available.", again);
             }
         }
+    }
+
+    /** `name` with the time in it, which no other file has. */
+    static String timed(String name) {
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name, extension = dot > 0 ? name.substring(dot) : "";
+        return stem + " " + System.currentTimeMillis() + extension;
     }
 
     /** Appends a piece; a piece too long, not base64, or failing to write aborts the save. */
