@@ -15,7 +15,7 @@ import {
   SmilePlusIcon,
   ThreadIcon,
 } from "../icons";
-import { bare, clock, full, time } from "../dates";
+import { bare, clock, full, iso, time } from "../dates";
 import { onlyEmoji } from "../markdown";
 import { mentionsShown, withMentions } from "../mentions";
 import { DeleteButton } from "../Deleting";
@@ -169,7 +169,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
       mine={props.callMine}
       name={name}
       time={clock(message.serverTime)}
-      iso={new Date(message.serverTime * 1000).toISOString()}
+      iso={iso(message.serverTime)}
       full={sent}
       last={!!props.callLast}
     />
@@ -189,7 +189,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
       </span>
     )
   ) : (
-    <time className="muted" dateTime={new Date(message.serverTime * 1000).toISOString()} title={sent} aria-label={sent}>
+    <time className="muted" dateTime={iso(message.serverTime)} title={sent} aria-label={sent}>
       {grouped ? bare(message.serverTime) : props.dated ? time(message.serverTime) : clock(message.serverTime)}
     </time>
   );

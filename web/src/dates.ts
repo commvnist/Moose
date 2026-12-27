@@ -1,9 +1,21 @@
 // How a time is written, wherever it is: the hour if it is today, the date
 // before it otherwise, and the whole of it in the tooltip.
 
+/// The furthest a `Date` reaches, in milliseconds.
+const FURTHEST = 8.64e15;
+
+/// `seconds` in milliseconds, as a time that can be written: a time comes
+/// from a server or from someone's app, and past the days there are, writing
+/// one throws.
+export const moment = (seconds: number): number =>
+  Number.isFinite(seconds) ? Math.min(FURTHEST, Math.max(-FURTHEST, seconds * 1000)) : 0;
+
+/// For a `<time>`.
+export const iso = (seconds: number): string => new Date(moment(seconds)).toISOString();
+
 /// The day a message was sent, as its divider in a conversation names it.
 export function day(seconds: number): string {
-  const date = new Date(seconds * 1000);
+  const date = new Date(moment(seconds));
   const today = new Date();
   const yesterday = new Date(today);
   yesterday.setDate(today.getDate() - 1);
@@ -18,7 +30,7 @@ export function day(seconds: number): string {
 }
 
 export function sameDay(a: number, b: number): boolean {
-  return new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString();
+  return new Date(moment(a)).toDateString() === new Date(moment(b)).toDateString();
 }
 
 // Made once: a formatter costs far more to make than to use, and a long
@@ -30,18 +42,18 @@ const OLDER = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyl
 const DATE = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
 
 export function full(seconds: number): string {
-  return FULL.format(seconds * 1000);
+  return FULL.format(moment(seconds));
 }
 
 /// The time of day alone.
 export function clock(seconds: number): string {
-  return CLOCK.format(seconds * 1000);
+  return CLOCK.format(moment(seconds));
 }
 
 /// The same without its "a.m.", for a column too narrow for it beside
 /// messages that say it in full.
 export function bare(seconds: number): string {
-  const parts = CLOCK.formatToParts(seconds * 1000);
+  const parts = CLOCK.formatToParts(moment(seconds));
   return parts
     .filter((p) => p.type !== "dayPeriod")
     .map((p) => p.value)
@@ -52,7 +64,7 @@ export function bare(seconds: number): string {
 /// The time of day, with the date unless it is today, and the year unless
 /// it is this one.
 export function time(seconds: number): string {
-  const date = new Date(seconds * 1000);
+  const date = new Date(moment(seconds));
   const now = new Date();
   if (date.toDateString() === now.toDateString()) return CLOCK.format(date);
   return (date.getFullYear() === now.getFullYear() ? DATED : OLDER).format(date);
@@ -60,14 +72,14 @@ export function time(seconds: number): string {
 
 /// The date alone, where the hour doesn't matter.
 export function date(seconds: number): string {
-  return DATE.format(seconds * 1000);
+  return DATE.format(moment(seconds));
 }
 
 const THIS_YEAR = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
 
 /// The same inside a sentence, with the year only where it is another.
 export function dayOf(seconds: number): string {
-  const at = new Date(seconds * 1000);
+  const at = new Date(moment(seconds));
   return at.getFullYear() === new Date().getFullYear() ? THIS_YEAR.format(at) : date(seconds);
 }
 
