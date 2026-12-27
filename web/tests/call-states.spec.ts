@@ -963,12 +963,31 @@ test("whoever leaves a call and is back before that shows is told of as having l
   for (const [how, back, come] of ways) {
     const before = (await told()).length;
     await app.lk(come);
-    await expect.poll(async () => (await told()).slice(before), how).toEqual([[["mine"], false], [["mine", "ana"], back]]);
-    // Once is enough.
+    await expect.poll(async () => (await told()).length, how).toBeGreaterThanOrEqual(before + 2);
     await app.lk((lk) => lk.room.handlers.ConnectionQualityChanged());
     await page.clock.runFor(1_000);
-    expect((await told()).length, how).toBe(before + 2);
+    const [gone, here, ...more] = (await told()).slice(before);
+    expect(gone, `${how}: first without them`).toEqual([["mine"], false]);
+    expect(here, `${how}: then with them`).toEqual([["mine", "ana"], back]);
+    // However often LiveKit says so.
+    expect(more, `${how}: and nothing told twice`).toEqual([]);
   }
+});
+
+test("who is in a call is told again when it wasn't heard", async ({ page }) => {
+  const app = await open(page);
+  await talking(app);
+  const rooms = async () => (await app.asked("callRoom")).map((r: any) => r.devices);
+  await expect.poll(async () => (await rooms()).at(-1)).toEqual(["mine", "ana"]);
+  const before = (await rooms()).length;
+  const say = (message: unknown) => page.evaluate((message) => (window as any).say(message), message);
+  await say({ hold: "callRoom" });
+  await app.lk((lk) => lk.room.leave("ana"));
+  await expect.poll(async () => (await rooms()).slice(before)).toEqual([["mine"]]);
+  await say({ free: { ok: false, message: "Not connected yet. Try again in a moment." } });
+  await expect(page.getByText("Not connected yet.")).toBeVisible();
+  await app.lk((lk) => lk.room.handlers.ConnectionQualityChanged());
+  await expect.poll(async () => (await rooms()).slice(before)).toEqual([["mine"], ["mine"]]);
 });
 
 test("a device out of its call's group says that it reconnects until it is let in again", async ({ page }) => {

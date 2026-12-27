@@ -359,6 +359,8 @@ interface Live {
   /// Each other device's session in LiveKit's room, as the engine was last
   /// told: one that joins again has another.
   sessions: Map<string, string>;
+  /// Who was in it then.
+  told: string | null;
   /// Every device that has been in LiveKit's room since this one joined.
   met: Set<string>;
 }
@@ -731,6 +733,7 @@ export class Calls {
       since: rejoin?.since ?? null,
       declined: false,
       sessions: new Map(),
+      told: null,
       speaker: undefined,
       met: new Set(),
     };
@@ -1473,8 +1476,15 @@ export class Calls {
     const { room } = live;
     if (this.live !== live || !room || live.state.status === "reconnecting") return;
     const me = room.localParticipant.identity;
-    const tell = (others: string[], back: boolean) =>
-      quietly(this.client.request({ op: "callRoom", where: live.state.where, channel: live.state.channel, devices: [me, ...others], back }));
+    const tell = (others: string[], back: boolean) => {
+      const devices = [me, ...others];
+      if (!back && live.told === devices.join()) return;
+      live.told = devices.join();
+      const asked = this.client.request({ op: "callRoom", where: live.state.where, channel: live.state.channel, devices, back });
+      // Not heard: the same list is worth telling again.
+      asked.catch(() => (live.told = null));
+      quietly(asked);
+    };
     const others = [...room.remoteParticipants.keys()];
     const stayed = others.filter((device) => !this.anew(live, device));
     live.sessions = new Map([...room.remoteParticipants].map(([device, { sid }]) => [device, sid]));
