@@ -27,6 +27,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::Outgoing;
 use crate::bus::Events;
+use crate::collecting::{self, Collecting, Waits};
 use crate::db;
 use crate::delivery::{check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
@@ -306,6 +307,9 @@ pub struct CommunityService {
     /// refused, by their hash, each with the time it is next looked at:
     /// every app that holds one offers it each second.
     refused_lately: std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>,
+    /// After a backup was put back: whether new changes wait for what
+    /// members' apps give back (collecting.rs).
+    collecting: Option<Collecting>,
 }
 
 /// The access a hub holds members to while the losing side of a failover's
@@ -521,6 +525,10 @@ impl CommunityService {
             _ => None,
         };
         let statuses = crate::status::Kept::load(&pool, space as i64, state.as_ref()).await?;
+        let collecting = match &state {
+            Some(c) if landed => Collecting::load(&pool, space as i64, c.hub_moved_at).await?,
+            _ => None,
+        };
         Ok(Self {
             pool,
             space,
@@ -542,6 +550,7 @@ impl CommunityService {
             stored_at: Default::default(),
             allowance: std::sync::Mutex::new(allowance),
             refused_lately: Default::default(),
+            collecting,
             held: std::sync::RwLock::new(held),
         })
     }
@@ -2190,6 +2199,27 @@ impl CommunityService {
         }
     }
 
+    /// As [`Self::usable_invite`], but nobody joins while the record is
+    /// incomplete: the invite may be among what is missing, or its end.
+    async fn invite_now<'a>(
+        &self,
+        c: &'a Community,
+        code_hash: &[u8],
+        now: u64,
+    ) -> Result<&'a Invite, ApiError> {
+        let invite = self.usable_invite(c, code_hash, now);
+        let unknown = |e: &ApiError| e.code == ErrorCode::NotFound;
+        if invite.as_ref().err().is_none_or(unknown)
+            && let Some(e) = self
+                .collects(c, now, now)
+                .await
+                .map_err(|e| ApiError::failed(&e))?
+        {
+            return Err(ApiError::new(ErrorCode::RateLimited, e.message));
+        }
+        invite
+    }
+
     pub async fn preview_invite(
         &self,
         code_hash: &[u8],
@@ -2197,7 +2227,7 @@ impl CommunityService {
     ) -> Result<pb::InvitePreview, ApiError> {
         let guard = self.state.read().await;
         let c = guard.as_ref().ok_or_else(not_founded)?;
-        self.usable_invite(c, code_hash, now)?;
+        self.invite_now(c, code_hash, now).await?;
         Ok(pb::InvitePreview {
             name: c.name.clone(),
             icon: c.icon.clone(),
@@ -2214,7 +2244,7 @@ impl CommunityService {
     pub async fn invite_max_uses(&self, code_hash: &[u8], now: u64) -> Result<u32, ApiError> {
         let guard = self.state.read().await;
         let c = guard.as_ref().ok_or_else(not_founded)?;
-        let invite = self.usable_invite(c, code_hash, now)?;
+        let invite = self.invite_now(c, code_hash, now).await?;
         if invite.invitee.is_some() {
             return Err(ApiError::new(
                 ErrorCode::NotPermitted,
@@ -2240,6 +2270,7 @@ impl CommunityService {
     pub async fn entries(
         &self,
         reader: &PublicKey,
+        device: &PublicKey,
         asked: &pb::GetEntries,
     ) -> Result<pb::Entries, Failure> {
         let head = {
@@ -2250,6 +2281,13 @@ impl CommunityService {
             }
             head_of(c)
         };
+        if let Some(collecting) = &self.collecting {
+            let known = (!asked.from_start).then_some(asked.after);
+            collecting
+                .hear(&self.pool, device, known, head.sequence, now_seconds())
+                .await
+                .map_err(ServerError::from)?;
+        }
         let limit = match asked.limit {
             0 => 100,
             n => n.min(MAX_ENTRIES_PER_PAGE),
@@ -2457,6 +2495,11 @@ impl CommunityService {
                 .found(&mut guard, signed, claim_token, packages, accepted)
                 .await;
         };
+        // Whatever is given back completes the record.
+        let collects = match relay {
+            Some(_) => None,
+            None => self.collects(c, entry.created_at, now).await?,
+        };
         if entry.sequence <= c.head_sequence {
             // A repeat of an entry already stored is accepted again, and not
             // announced again.
@@ -2483,8 +2526,8 @@ impl CommunityService {
                 }
                 // Told to wait before told to catch up: an app catches up
                 // only so many times before it gives the change up.
-                _ => Err(self
-                    .over_allowance(c, &entry, signer, voucher, signed, now)
+                _ => Err(collects
+                    .or_else(|| self.over_allowance(c, &entry, signer, voucher, signed, now))
                     .unwrap_or_else(|| {
                         refused(&EntryError::WrongSequence {
                             expected: c.head_sequence + 1,
@@ -2493,7 +2536,9 @@ impl CommunityService {
                     .into()),
             };
         }
-        if let Some(refusal) = self.over_allowance(c, &entry, signer, voucher, signed, now) {
+        if let Some(refusal) =
+            collects.or_else(|| self.over_allowance(c, &entry, signer, voucher, signed, now))
+        {
             return Err(refusal.into());
         }
         if voucher.is_some() && self.refused_lately(&hash, now) {
@@ -2635,6 +2680,34 @@ impl CommunityService {
                 }
             }
         }
+    }
+
+    /// The refusal of a change made at `made`, or of an invite's use
+    /// (`now`), while what changed since the backup that was put back is
+    /// still on its way here (collecting.rs).
+    async fn collects(
+        &self,
+        c: &Community,
+        made: u64,
+        now: u64,
+    ) -> Result<Option<ApiError>, ServerError> {
+        let Some(collecting) = &self.collecting else {
+            return Ok(None);
+        };
+        let shared = self.events.is_shared();
+        let waits = collecting
+            .waits(&self.pool, shared, c.head_sequence, now)
+            .await?;
+        Ok(waits.map(|waits| {
+            // An app told to slow down offers the change again each second,
+            // saying nothing, until it would be too old: shown before that.
+            let lasts = (made + MAX_CLOCK_SKEW_SECONDS).saturating_sub(now);
+            let code = match waits {
+                Waits::Minutes if lasts > collecting::ASK_AGAIN => ErrorCode::RateLimited,
+                _ => ErrorCode::EntryRefused,
+            };
+            ApiError::new(code, waits.says())
+        }))
     }
 
     /// Whether the entry with `hash`, given back, was refused by a rule of

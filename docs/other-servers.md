@@ -172,10 +172,12 @@ The same happens in these cases, sometimes without a line in the app:
 - **The old server was restored from a backup.** Within a week of the takeover
   it joins up by itself. If the backup is from before copies were turned on,
   it does so only once the app of a member who was there later has connected
-  to it, and not if somebody changed something there first, such as a channel
-  or an invite. So after restoring it, open the app and wait a while before
-  changing anything. More than a week after the takeover, restore it only if
-  you need something from it, and tell people not to write there.
+  to it. New members and changes to channels, roles or invites wait there
+  meanwhile, but not for ever ([what waits, and how
+  long](self-hosting.md#putting-a-backup-back)): so after restoring it, open
+  the app soon and ask members to. More than a week after the takeover,
+  restore it only if you need something from it, and tell people not to write
+  there.
 - **The community moved on from your server** before the old one was back, by
   hand or by another takeover. Nobody tells the old server then, nor its
   owner.

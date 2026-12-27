@@ -13712,8 +13712,8 @@ async fn members_talk_again_once_the_server_lost_texts_alone() {
     assert_eq!(group_step(&server).await - before, 1, "started once in all");
 }
 
-/// The owner kicked Cleo after the backup; before the owner's app is back,
-/// someone new joins the restored server.
+/// The owner kicked Cleo after the backup; nobody's app is back in the day
+/// that the restored server waits for them, and someone new joins it.
 #[tokio::test]
 async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     let (server, owner, mut a, mut b, general) = with_bob().await;
@@ -13735,6 +13735,16 @@ async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     raw.submit(kick).await.unwrap();
     together(&mut [&mut a], 2).await;
     let server = put_back(server, true).await;
+    sqlx::query(
+        "UPDATE server_settings SET value = convert_to(jsonb_set(
+             convert_from(value, 'UTF8')::jsonb, '{at}', to_jsonb($1::bigint))::text, 'UTF8')
+         WHERE name = 'restored'",
+    )
+    .bind(now_ms() as i64 / 1000 - 2 * 24 * 60 * 60)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let server = server.restart_with(|_| {}).await;
     let mut n = Peer::of(&server, &Person::new(), joining()).await;
     together(&mut [&mut n], 1).await;
 
@@ -13749,6 +13759,62 @@ async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     assert!(!n.heard("for nobody"));
     let community = a.engine.community().unwrap();
     assert!(!community.is_member(&cleo.id()), "the kick stands here");
+}
+
+/// A channel made after the backup, and closed to Cleo, has a group of which
+/// the backup holds nothing. Bob is away until it has begun again.
+#[tokio::test]
+async fn a_group_begun_since_the_backup_begins_again_past_its_lost_steps() {
+    for shared in [true, false] {
+        println!("shared: {shared}");
+        let (server, owner, mut a, mut b, _) = match shared {
+            true => with_bob().await,
+            false => with_bob_per_channel().await,
+        };
+        let cleo = Person::new();
+        let mut c = Peer::of(&server, &cleo, joining()).await;
+        together(&mut [&mut a, &mut b, &mut c], 2).await;
+        back_up(&server).await;
+        let mut admin = Client::login(&server, &owner).await.0;
+        submitted(&mut admin, &owner, create_channel("second")).await;
+        let second = a.channel_after("second").await;
+        let close = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(second)),
+            subject: Some(pb::set_overwrite::Subject::Member(cleo.id().to_vec())),
+            allow: 0,
+            deny: moose_core::permissions::Permissions::VIEW_CHANNEL.0,
+        });
+        submitted(&mut admin, &owner, close).await;
+        together(&mut [&mut a, &mut b, &mut c], 3).await;
+        a.send(second, "lost").await;
+        together(&mut [&mut a, &mut b], 1).await;
+        assert!(b.heard("lost"));
+        let step = async |server: &TestServer| -> Option<i64> {
+            sqlx::query_scalar("SELECT epoch FROM groups WHERE space = 0 AND channel = $1")
+                .bind(second as i64)
+                .fetch_optional(&server.pool)
+                .await
+                .unwrap()
+        };
+        let lost = step(&server).await.expect("a group of its own");
+        b.engine.disconnected();
+
+        let server = put_back(server, true).await;
+        assert_eq!(step(&server).await, None);
+        let mut a = back(&server, a).await;
+        together(&mut [&mut a], 10).await;
+        assert!(step(&server).await.expect("begun again") > lost);
+        let mut b = back(&server, b).await;
+        together(&mut [&mut a, &mut b], 10).await;
+        a.engine.send_text(second, "from a", a.clock());
+        b.engine.send_text(second, "from b", b.clock());
+        together(&mut [&mut a, &mut b], 5).await;
+        for (name, peer) in [("a", &a), ("b", &b)] {
+            for text in ["from a", "from b"] {
+                assert!(peer.heard(text), "{name}, {text}: {:?}", peer.events);
+            }
+        }
+    }
 }
 
 /// As [`history_read_from_a_replica_is_checked_and_nothing_is_sent_to_it`],

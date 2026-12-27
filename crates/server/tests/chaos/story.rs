@@ -980,9 +980,10 @@ impl World {
             if gang.len() == i {
                 gang.push(Breaker::new(format!("mal{}", self.told.len() + i)));
             }
-            for tries in 0..8 {
+            // Longer after a restore, when newcomers wait.
+            for tries in 0..100 {
                 // Whoever was banned comes as somebody else.
-                if tries == 4 {
+                if tries % 90 == 4 {
                     gang[i] = Breaker::new(format!("mal{}", self.told.len() + i));
                 }
                 gang[i]

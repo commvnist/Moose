@@ -377,3 +377,22 @@ pub async fn delete_setting(pool: &PgPool, name: &str) -> Result<(), sqlx::Error
         .await?;
     Ok(())
 }
+
+/// The step at which a group of `space` begins that this database holds
+/// nothing of, if it went back in time: as far on as [`MOVE_STEPS`] moved
+/// the others, and with the same exceptions. However long ago that was: a
+/// device may hold the lost group until it connects again.
+pub async fn steps_lost(conn: &mut PgConnection, space: i64) -> Result<Option<u64>, sqlx::Error> {
+    let further: Option<i64> = sqlx::query_scalar(
+        "SELECT greatest(1, floor(((r->>'at')::float8
+                    - extract(epoch FROM TIMESTAMPTZ '2026-01-01 00:00:00+00')::float8) / 60)::bigint) << 20
+         FROM (SELECT convert_from(value, 'UTF8')::jsonb AS r
+               FROM server_settings WHERE name = 'restored') AS s
+         WHERE (r->>'went_back')::boolean
+           AND ($1 = 0 OR $1 IN (SELECT id FROM spaces WHERE landed))",
+    )
+    .bind(space)
+    .fetch_optional(conn)
+    .await?;
+    Ok(further.map(|f| f as u64))
+}

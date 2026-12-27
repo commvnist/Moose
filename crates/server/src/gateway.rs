@@ -1771,7 +1771,10 @@ async fn handle(
                 Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
             }
         }
-        Request::GetEntries(g) => match community.entries(&session.identity, &g).await {
+        Request::GetEntries(g) => match community
+            .entries(&session.identity, &session.device, &g)
+            .await
+        {
             Ok(entries) => to.reply(id, Reply::Entries(entries)),
             Err(f) => to.failure(id, f),
         },
