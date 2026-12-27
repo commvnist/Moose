@@ -123,6 +123,9 @@ export const RING_MS = 60_000;
 /// How much longer the caller waits: someone who answers at the last moment
 /// still has to connect.
 const ANSWER_MS = 15_000;
+/// How long the caller waits once they declined on one device, for another of
+/// theirs on which they answered at the same moment.
+const DECLINE_MS = 2_000;
 /// How often the caller looks again whether someone on their way in is in.
 const ARRIVE_MS = 1_000;
 /// How long the server has to answer a join with a way into the call:
@@ -338,6 +341,9 @@ interface Live {
   /// About when this device first joined, by the server's clock (Unix ms):
   /// a decline sent before is another call's.
   since: number | null;
+  /// The one person called declined, or this account did, on another device
+  /// as this one was joining.
+  declined: boolean;
   /// Every device that has been in LiveKit's room since this one joined.
   met: Set<string>;
 }
@@ -641,6 +647,7 @@ export class Calls {
       ringTimer: null,
       answerTimer: null,
       since: rejoin?.since ?? null,
+      declined: false,
       met: new Set(),
     };
     this.live = live;
@@ -709,7 +716,7 @@ export class Calls {
   /// if this device's call rang for them and no one came.
   private missed(): (() => void) | null {
     const live = this.live;
-    if (!live?.state.calling || live.ringsUntil === Infinity || this.arriving(live)) return null;
+    if (!live?.state.calling || live.declined || live.ringsUntil === Infinity || this.arriving(live)) return null;
     const { where, channel } = live.state;
     return () =>
       void this.client
@@ -720,9 +727,13 @@ export class Calls {
   /// The other person in a direct conversation declined its call, at `at`.
   private declined(live: Live, at: number) {
     if (live.state.calling !== "calling" || live.state.place.kind !== "direct") return;
-    // Answered on another of their devices, on its way in by now.
-    if (this.arriving(live)) return;
-    if (at >= (live.since ?? 0)) void this.end({ how: "declined", text: "" });
+    if (at < (live.since ?? 0)) return;
+    live.declined = true;
+    setTimeout(() => {
+      // Answered on another of their devices, on its way in by now.
+      if (this.live !== live || live.state.calling !== "calling" || this.arriving(live)) return;
+      void this.end({ how: "declined", text: "" });
+    }, DECLINE_MS);
   }
 
   // -- Staying in it ------------------------------------------------------------
@@ -1207,6 +1218,7 @@ export class Calls {
         break;
       case "callDeclined":
         if (!event.mine) this.declined(live, event.at);
+        else if (live.state.status === "connecting" && !live.state.calling) live.declined = true;
         break;
     }
   }
@@ -1330,6 +1342,9 @@ export class Calls {
       live.state.rejoin = null;
       this.returned(live);
     } else if (live.state.place.kind !== "community" && !live.state.place.test && room.remoteParticipants.size === 0) {
+      // Answered here, but declined on another device before this one was in:
+      // the caller has gone, and isn't rung for it.
+      if (live.declined) return void this.end({ how: "removed", text: "It was declined on one of your devices." });
       // Whoever was in it has left: being the first there rings the others.
       live.state.calling = "calling";
     }

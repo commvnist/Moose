@@ -490,17 +490,48 @@ test("a caller waits for someone who answers at the last moment, and no longer f
   await app.bar.getByRole("button", { name: "Close" }).click();
 
   await ringing(app);
-  // Declined on one device as another answers.
-  await app.lk((lk) => lk.room.enter("ana"));
+  // Declined on one device as another answers, which takes longer to come in.
   await declines(app, 0);
-  await page.clock.runFor(500);
+  await page.clock.runFor(1_000);
+  await app.lk((lk) => lk.room.enter("ana"));
+  await page.clock.runFor(5_000);
   await keys(app, ["mine", ME], ["ana", ANA]);
   await expect(app.state).toHaveText("Connected");
   await app.bar.getByRole("button", { name: "Leave call" }).click();
 
+  // Hung up before the word that they declined: no missed call either.
   await ringing(app);
   await declines(app, 0);
+  await page.clock.runFor(500);
+  await app.bar.getByRole("button", { name: "Leave call" }).click();
+  expect(await app.asked("callNote")).toHaveLength(1);
+
+  await ringing(app);
+  await declines(app, 0);
+  await page.clock.runFor(3_000);
   await expect(app.bar).toContainText("Ana declined");
+});
+
+test("whoever answers a call that another of their devices declines calls no one once the caller is gone", async ({ page }) => {
+  const app = await open(page);
+  for (const there of [false, true]) {
+    const startedAt = await page.evaluate(() => Date.now());
+    const call = { channel: CHANNEL, names: ["Ana"], mine: false, startedAt, canConnect: true, canSpeak: true, canVideo: true, canShareScreen: true };
+    await app.show({ home: { ...screen.home!, conversations: [{ ...screen.home!.conversations[0], call }] } });
+    await page.getByRole("button", { name: "Answer" }).click();
+    await app.lk(`(lk) => { lk.there = ${there ? '["ana"]' : "[]"}; }` as never);
+    await app.engine({ type: "callDeclined", channel: CHANNEL, mine: true, at: await serverNow(app) });
+    await token(app);
+    if (!there) {
+      await expect(app.bar).toContainText("It was declined on one of your devices.");
+      await app.bar.getByRole("button", { name: "Close" }).click();
+      await page.clock.runFor(1_000);
+      continue;
+    }
+    // The caller waited: the answer counts.
+    await keys(app, ["mine", ME], ["ana", ANA]);
+    await expect(app.state).toHaveText("Connected");
+  }
 });
 
 test("joining again says who is heard, and calls those who have left", async ({ page }) => {
