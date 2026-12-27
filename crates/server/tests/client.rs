@@ -10593,7 +10593,11 @@ async fn no_more_posts_wait_than_may_when_many_come_at_once() {
     };
     let (statuses, ()) = tokio::join!(posts, let_go);
     let taken = statuses.iter().filter(|s| **s == 204).count();
-    assert_eq!((taken, waiting_posts(&server).await), (1, 100), "{statuses:?}");
+    assert_eq!(
+        (taken, waiting_posts(&server).await),
+        (1, 100),
+        "{statuses:?}"
+    );
 }
 
 /// Whoever made a webhook knows its address, so it is a way in for them.
