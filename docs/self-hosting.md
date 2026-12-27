@@ -694,8 +694,9 @@ it.
 
 **What to do, in this order:**
 
-1. Open the app yourself, and ask people to open theirs. The app of someone
-   who was away since the backup can't tell that others know more. If only
+1. Open the app yourself, and ask people to open theirs and to leave it open
+   for two minutes: some of what it gives back is only taken after a minute.
+   The app of someone who was away since the backup can't tell that others know more. If only
    such apps connect within that time, and something is changed then, what
    the others know can't come back. Their apps say so. Taking the restore
    back cures that. Otherwise each of them has to remove the community from
@@ -705,7 +706,9 @@ it.
    still there.
 
 Someone who joined after the backup can't get in until the app of another
-member who saw them join has connected. If none has it, invite them again.
+member who saw them join has connected. That takes up to two minutes, unless
+it is your app or that of someone who manages the community. If none has it,
+invite them again.
 
 **Tell people who made their account here after the backup to open the app and
 press "Make it again…", and not to clear its data before.** Their account is
