@@ -100,6 +100,17 @@ async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<s
   await expect(page.getByRole("heading", { name: heading })).toBeVisible();
 }
 
+test("in a tab copied without its history, going back still closes a dialog", async ({ page }) => {
+  await page.addInitScript(() => history.replaceState({ layers: 40 }, ""));
+  await open(page);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => (history.state as { layers: number }).layers)).toBe(1);
+  await page.evaluate(() => history.back());
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+});
+
 test("beside a long name, how much is unread in a conversation shows whole", async ({ page }) => {
   const tab = { key: "a", name: "The one about the long and winding road", kind: "group" as const, replaced: false, unread: true, count: 250, mentions: 0, muted: false, heard: false, call: null, other: null };
   const conversations = [tab, { ...tab, key: "b", muted: true }, { ...tab, key: "c", replaced: true }];
