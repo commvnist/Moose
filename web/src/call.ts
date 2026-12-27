@@ -707,6 +707,8 @@ export class Calls {
   /// The other person in a direct conversation declined its call, at `at`.
   private declined(live: Live, at: number) {
     if (live.state.calling !== "calling" || live.state.place.kind !== "direct") return;
+    // Answered on another of their devices, on its way in by now.
+    if (this.arriving(live)) return;
     if (at >= (live.since ?? 0)) void this.end({ how: "declined", text: "" });
   }
 

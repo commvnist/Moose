@@ -490,6 +490,15 @@ test("a caller waits for someone who answers at the last moment, and no longer f
   await app.bar.getByRole("button", { name: "Close" }).click();
 
   await ringing(app);
+  // Declined on one device as another answers.
+  await app.lk((lk) => lk.room.enter("ana"));
+  await declines(app, 0);
+  await page.clock.runFor(500);
+  await keys(app, ["mine", ME], ["ana", ANA]);
+  await expect(app.state).toHaveText("Connected");
+  await app.bar.getByRole("button", { name: "Leave call" }).click();
+
+  await ringing(app);
   await declines(app, 0);
   await expect(app.bar).toContainText("Ana declined");
 });
