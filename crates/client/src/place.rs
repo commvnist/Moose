@@ -35,13 +35,17 @@ const OWN_WAIT_MS: u64 = 8_000;
 const OWN_SPREAD_MS: u64 = 4_000;
 /// How long a device is out before the app says what it waits for.
 const AWAITS_AFTER_MS: u64 = 3_000;
-/// The least time between one start of a slot's group by this device and its
-/// next. Short on purpose: a member who keeps putting every device out
-/// silences the channel for that long each time. In a group past
-/// [`RESTART_DEVICES`] a new one costs everybody more, and there are more to
-/// take the next turn.
-const RESTART_WAITS_MS: [u64; 5] = [0, 0, 0, 1_000, 2_000];
-const RESTART_WAITS_LARGE_MS: [u64; 5] = [0, 2_000, 5_000, 10_000, 20_000];
+/// The least time between one start of a slot's group and the next. The
+/// last is short on purpose: a member who keeps putting every device out
+/// silences the channel for that long each time.
+const RESTART_WAITS_MS: [u64; 5] = [0, 5_000, 15_000, 30_000, 60_000];
+/// The same for a device put out of a group past [`RESTART_DEVICES`], which
+/// is the only one that is.
+const RESTART_WAITS_ALONE_MS: [u64; 5] = ROUND_WAITS_LARGE_MS;
+/// The same where the server bounds each member's changes.
+const RESTART_WAITS_BOUNDED_MS: [u64; 5] = [0, 0, 0, 1_000, 2_000];
+/// How many devices such a group has at most ([`Engine::is_bounded`]).
+const BOUNDED_DEVICES: usize = 40;
 /// The waits begin anew once this long passed without a start.
 const RESTARTS_FORGOTTEN_MS: u64 = 60 * 60 * 1000;
 
@@ -50,7 +54,7 @@ const RESTARTS_FORGOTTEN_MS: u64 = 60 * 60 * 1000;
 const TOLD_AFTER_MS: u64 = 10_000;
 /// How long before they are told that it waits for someone else.
 const WAITING_AFTER_MS: u64 = 5 * 60 * 1000;
-/// How often within a day one member's app may take this device out before
+/// How often within a day one member's app may meddle with a group before
 /// the person is told by whom: once can be a fault that is gone.
 const TAKEN_OUT_TOLD: usize = 2;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -70,20 +74,23 @@ const ANEW_ONLINE_MS: u64 = 15 * 60 * 1000;
 /// without need would have everyone fetch a change each time.
 const ANEW_ONCE_MS: u64 = HOUR_MS;
 
-/// How long a group that this device can't go on with waits before anybody
-/// replaces it, by how often it was lately. Everyone who can't go on is
-/// silent meanwhile, so these stay small. What bounds how often a member with
-/// a changed app has everyone fetch a new group is the server, which orders
-/// only so many changes of one member.
-const ROUND_WAITS_MS: [u64; 4] = [0, 0, 1_000, 2_000];
-const ROUND_WAITS_LARGE_MS: [u64; 4] = [0, 1_000, 2_000, 5_000];
+/// How long a group that this device can't go on with waits before it is
+/// replaced, by how often it was lately. A member whose changed app spoils it
+/// each time costs everyone a new group, of megabytes in a large one, for a
+/// change of a few kilobytes: so in one past [`RESTART_DEVICES`] these grow
+/// further. Those who can't go on wait meanwhile; it ends once that member is
+/// removed.
+pub(crate) const ROUND_WAITS_MS: [u64; 5] = [0, 5_000, 15_000, 30_000, 60_000];
+const ROUND_WAITS_LARGE_MS: [u64; 5] = [0, 15_000, 60_000, 180_000, 600_000];
+/// The same where the server bounds how many changes one member makes, which
+/// then bounds what that costs. Everyone who can't go on is silent meanwhile,
+/// so these stay small.
+pub(crate) const ROUND_WAITS_BOUNDED_MS: [u64; 4] = [0, 0, 1_000, 2_000];
 
 /// Who starts a group again: whoever has something to send, within this time,
 const SENDERS_TURN_MS: u64 = 1_000;
 /// then one person after the other, those online first, in an order that is
-/// another each time. A turn is as long as a new group takes to be ordered:
-/// this, and what asking for the key package of each device past
-/// [`crate::REQUEST_BURST`] takes.
+/// another each time. A turn is as long as a new group takes to be ordered.
 const START_TURN_MS: u64 = 2_000;
 /// Within their person's turn, this for each device of theirs before it.
 const START_TURN_DEVICE_MS: u64 = 500;
@@ -161,12 +168,16 @@ pub(crate) struct Outside {
     /// The epoch where the group that replaced this device's began, if that
     /// is how it came to be out: everybody may be.
     pub(crate) replaced_at: Option<u64>,
+    /// A member took this device alone out of a group past
+    /// [`RESTART_DEVICES`].
+    put_out: bool,
     /// When the wait is saved next, or there is more to tell.
     pub(crate) look_at: Option<u64>,
     /// When it next asks to be added anew, and when it last did.
     ask_at: Option<u64>,
     asked_ms: Option<u64>,
-    /// Who took this device out without a reason in the log, and when.
+    /// Who took this device out without a reason in the log, or made a change
+    /// everybody must refuse, and when.
     taken: Vec<(PublicKey, u64)>,
     /// Told once this device is back: by whom, and how often.
     untold: Option<(PublicKey, usize)>,
@@ -180,21 +191,22 @@ pub(crate) struct Restarts {
 }
 
 impl Restarts {
+    /// When the next start may be.
+    fn next(&self, waits: &[u64]) -> u64 {
+        self.last_ms + waits[self.count.min(waits.len() - 1)]
+    }
+
     /// Whether this device started the group lately.
     fn lately(&self, now: u64) -> bool {
         self.count > 0 && now < self.last_ms + RESTARTS_FORGOTTEN_MS
     }
 
     /// Counts a start at `now`, or says when the next may be.
-    fn start(&mut self, now: u64, large: bool) -> Result<(), u64> {
+    fn start(&mut self, now: u64, waits: &[u64]) -> Result<(), u64> {
         if !self.lately(now) {
             self.count = 0;
         }
-        let waits = match large {
-            true => RESTART_WAITS_LARGE_MS,
-            false => RESTART_WAITS_MS,
-        };
-        let at = self.last_ms + waits[self.count.min(waits.len() - 1)];
+        let at = self.next(waits);
         if now < at {
             return Err(at);
         }
@@ -225,14 +237,10 @@ impl Rounds {
 
     /// This device can't go on with the group: when it replaces it, with its
     /// turn `turn` ms after the first may.
-    pub(crate) fn begin(&mut self, now: u64, large: bool, turn: u64) -> u64 {
+    pub(crate) fn begin(&mut self, now: u64, waits: &[u64], turn: u64) -> u64 {
         if self.open.is_none() {
             self.count(now);
         }
-        let waits = match large {
-            true => &ROUND_WAITS_LARGE_MS,
-            false => &ROUND_WAITS_MS,
-        };
         let from = self.last_ms + waits[self.count.min(waits.len()) - 1];
         // Something to send since makes it sooner.
         let mine = from.max(now) + turn;
@@ -285,6 +293,50 @@ impl OutAt {
     }
 }
 
+/// A look through the commits for one that lets this device in
+/// ([`Engine::look_through`]).
+pub(crate) struct Seek {
+    /// Where it began, and goes on.
+    pub(crate) from: u64,
+    pub(crate) next: u64,
+    /// A page held nothing from there on, and was asked for again.
+    pub(crate) asked_again: bool,
+    /// The log this device had: a commit it couldn't judge by that is looked
+    /// at again with a newer one.
+    pub(crate) log: u64,
+    pub(crate) found: Vec<Candidate>,
+    /// If there is none, this device starts a group.
+    pub(crate) starts: bool,
+}
+
+impl Seek {
+    pub(crate) fn new(from: u64, log: u64, starts: bool) -> Self {
+        Self {
+            from,
+            next: from,
+            asked_again: false,
+            log,
+            found: vec![],
+            starts,
+        }
+    }
+}
+
+/// The commits that were looked through, and let this device in nowhere.
+#[derive(Clone, Copy)]
+pub(crate) struct Looked {
+    pub(crate) from: u64,
+    pub(crate) until: u64,
+    pub(crate) log: u64,
+}
+
+impl Slot {
+    /// When this member's next change that follows no entry may be.
+    fn held_until(&self) -> u64 {
+        self.not_before.map_or(0, |(at, _)| at)
+    }
+}
+
 /// A device that asked to be added anew to a group.
 pub(crate) struct Anew {
     /// The start of the group that held it: another one's first commit added
@@ -303,28 +355,86 @@ impl Engine {
         if self.contested() {
             return self.replace_group(slot, at);
         }
-        let large = self.is_large(slot);
-        let turn = self.start_turn(slot, at);
-        let now = self.now_ms;
-        let s = self.slots.entry(slot).or_default();
-        let from = s.rounds.begin(now, large, turn);
-        let start = match now < from {
-            true => Err(from),
-            false => s.restarts.start(now, large),
+        let bounded = self.is_bounded(slot);
+        let (waits, turn) = match (bounded, self.devices(slot) > RESTART_DEVICES) {
+            // What the server lets this member do is wait enough for a text.
+            (true, _) if self.writes(slot) => (&[0][..], self.start_turn(slot, at)),
+            (true, _) => (&ROUND_WAITS_BOUNDED_MS[..], self.start_turn(slot, at)),
+            (false, true) => (&ROUND_WAITS_LARGE_MS[..], 0),
+            (false, false) => (&ROUND_WAITS_MS[..], 0),
         };
-        if let Err(from) = start {
+        let (now, own) = (self.now_ms, self.restart_waits(slot));
+        let s = self.slots.entry(slot).or_default();
+        let from = s.rounds.begin(now, waits, turn).max(s.held_until());
+        if now < from {
             s.turn_at = Some(from);
             self.idle(slot);
             return Ok(());
         }
-        s.rounds.open = None;
+        if bounded {
+            if let Err(from) = s.restarts.start(now, own) {
+                s.turn_at = Some(from);
+                self.idle(slot);
+                return Ok(());
+            }
+        } else {
+            match self.claim_restart(slot, at) {
+                Turn::Now => {}
+                Turn::Later => {
+                    self.idle(slot);
+                    return Ok(());
+                }
+                Turn::Claiming => return Ok(()),
+            }
+            let s = self.slots.entry(slot).or_default();
+            // Not refused: the claim waited for it.
+            let _ = s.restarts.start(now, own);
+        }
+        self.slots.entry(slot).or_default().rounds.open = None;
         self.replace_group(slot, at)
     }
 
-    /// Whether a new group in the slot costs everyone much.
-    fn is_large(&self, slot: Id) -> bool {
+    /// Whether something this person wrote waits for the slot's group. What
+    /// the app itself asks others for can wait a little longer.
+    fn writes(&self, slot: Id) -> bool {
+        let own = |o: &Outgoing| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_));
+        let channels = self.slot_channels(slot);
+        let mut waiting = channels.iter().filter_map(|c| self.channels.get(c));
+        waiting.any(|ch| ch.outbox.iter().any(own))
+    }
+
+    fn devices(&self, slot: Id) -> usize {
         let readers = self.current_readers(self.lead(slot));
-        readers.is_some_and(|r| r.devices.len() > RESTART_DEVICES)
+        readers.map_or(0, |r| r.devices.len())
+    }
+
+    /// Whether the server bounds how many changes one member makes to the
+    /// slot's group, so that apps may start a new one within seconds each
+    /// time. One up to 0.17.1 doesn't, nor in a large group, where each start
+    /// costs everybody more.
+    pub(crate) fn is_bounded(&self, slot: Id) -> bool {
+        let said = self.slots.get(&slot).is_some_and(|s| s.bounded);
+        said && self.devices(slot) <= BOUNDED_DEVICES
+    }
+
+    /// This device starts a group in the slot at epoch `at`, once that is its
+    /// to do.
+    pub(crate) fn start_again(&mut self, slot: Id, at: u64) -> Result<(), ClientError> {
+        let from = self.slots.get(&slot).map_or(0, Slot::held_until);
+        if self.now_ms < from {
+            self.slots.entry(slot).or_default().turn_at = Some(from);
+            self.idle(slot);
+            return Ok(());
+        }
+        if self.is_bounded(slot) {
+            return self.restart_group(slot, at);
+        }
+        match self.claim_restart(slot, at) {
+            Turn::Now => return self.restart_group(slot, at),
+            Turn::Later => self.idle(slot),
+            Turn::Claiming => {}
+        }
+        Ok(())
     }
 
     /// How long this device leaves others the start of a group in place of
@@ -332,7 +442,7 @@ impl Engine {
     /// start whoever else makes one, and nobody holds a turn that they don't
     /// use: a claim on it would be there for whoever ended the group, too.
     fn start_turn(&self, slot: Id, at: u64) -> u64 {
-        if self.sending(slot) {
+        if self.writes(slot) {
             return random_below(SENDERS_TURN_MS);
         }
         let (Some(community), Some(readers)) = (
@@ -360,11 +470,8 @@ impl Engine {
         let mine = order(&device);
         let mut own = readers.devices.iter().filter(|(_, who)| **who == me);
         let own = own.by_ref().filter(|(d, _)| order(d) < mine).count() as u64;
-        let first = readers.devices.values().filter(|who| online(who)).count();
-        let claims = (first as f64 - REQUEST_BURST).max(0.0);
-        let turn = START_TURN_MS + (claims / REQUESTS_PER_SECOND * 1000.0) as u64;
-        let within = (own * START_TURN_DEVICE_MS).min(turn);
-        SENDERS_TURN_MS + (place * turn).min(START_TURNS_MS) + within
+        let within = (own * START_TURN_DEVICE_MS).min(START_TURN_MS);
+        SENDERS_TURN_MS + (place * START_TURN_MS).min(START_TURNS_MS) + within
     }
 
     /// Lets go of the slot's group, keeping its keys.
@@ -609,8 +716,10 @@ impl Engine {
             out.start_at = None;
             out.group_head = None;
             out.replaced_at = None;
+            out.put_out = false;
             out.look_at = None;
             out.ask_at = None;
+            s.restart_from = None;
         }
     }
 
@@ -644,12 +753,26 @@ impl Engine {
         self.out_ms(slot).saturating_sub(started)
     }
 
+    /// A change took this device out of `group`, though `readers`, those at
+    /// the change's own head, hold it: it keeps the keys it held.
+    pub(crate) fn taken_out(&mut self, slot: Id, group: &Group, readers: &Readers) {
+        Self::keep_keys(&mut self.channels, group);
+        if readers.devices.len() > RESTART_DEVICES {
+            // Kept to read by, and no reason to start a group this large
+            // before others were asked to add it.
+            for channel in group.channels() {
+                self.channels.entry(channel).or_default().inherited = true;
+            }
+            self.slots.entry(slot).or_default().outside.put_out = true;
+        }
+    }
+
     /// `by`'s commit took this device out of the slot's group, which stood at
-    /// the log entry `before`, though the log entitles it: kept to tell the
-    /// person, unless there was a reason. A member who came back since has
-    /// their devices added anew, and an app may take a device that another
-    /// member lists for that member's.
-    pub(crate) fn note_taken_out(&mut self, slot: Id, by: PublicKey, before: u64) {
+    /// the log entry `before`, though the log entitles it, or was refused for
+    /// the group it leads to: kept to tell the person, unless there was a
+    /// reason. A member who came back since has their devices added anew, and
+    /// an app may take a device that another member lists for that member's.
+    pub(crate) fn note_meddling(&mut self, slot: Id, by: PublicKey, before: u64) {
         let me = self.identity();
         let returned = self
             .community
@@ -863,6 +986,14 @@ impl Engine {
             // once the hub is back.
             return self.idle(slot);
         }
+        let log = self.log_head();
+        let s = self.slots.entry(slot).or_default();
+        if let Some(out) = s.out_at {
+            let covers = |l: Looked| l.log == log && l.from <= out.epoch && l.until >= s.seen.1;
+            if !s.looked.is_some_and(covers) {
+                return self.look_through(slot, false);
+            }
+        }
         self.still_outside(slot);
         let may = self.may_commit(slot) && !self.contested();
         let readers = self
@@ -884,11 +1015,12 @@ impl Engine {
         let (now, out_ms) = (self.now_ms, self.out_ms(slot));
         // Everybody out at once takes turns; one taken out alone can't wait
         // for the turns of others who are in.
+        let bounded = self.is_bounded(slot);
         let replaced = self.slots.get(&slot).and_then(|s| s.outside.replaced_at);
-        let turn = replaced.map(|at| self.start_turn(slot, at));
+        let turn = (replaced.filter(|_| bounded)).map(|at| self.start_turn(slot, at));
         let s = self.slots.entry(slot).or_default();
         let started = s.outside.started;
-        let again = s.restarts.lately(now) || s.rounds.again(now);
+        let again = bounded && (s.restarts.lately(now) || s.rounds.again(now));
         let way_back = match (again, turn) {
             (true, Some(turn)) => TAKEN_OUT_AGAIN_MS + turn,
             (true, None) => TAKEN_OUT_AGAIN_MS + random_below(TAKEN_OUT_AGAIN_MS),
@@ -897,7 +1029,7 @@ impl Engine {
         };
         let at = match (wait, s.outside.start_at) {
             // Something to send since makes it sooner.
-            (WaitFor::WayBack, Some((WaitFor::WayBack, at))) => {
+            (WaitFor::WayBack, Some((WaitFor::WayBack, at))) if bounded => {
                 at.min(out_ms.max(started) + way_back)
             }
             (_, Some((before, at))) if before == wait => at,
@@ -921,19 +1053,24 @@ impl Engine {
         s.outside.start_at = Some((wait, at));
         self.tell_awaits(slot);
         let others = matches!(wait, WaitFor::Turns | WaitFor::Own);
-        if out_ms < at && !alone {
-            self.slots.entry(slot).or_default().turn_at = Some(now + (at - out_ms));
-            if others && devices > RESTART_DEVICES && !self.log_differs() {
-                // To the others it may be in there still. That one of them
-                // adds it anew costs everybody far less than a new group.
+        if others && devices > RESTART_DEVICES {
+            // To the others it may be in there still. That one of them adds it
+            // anew costs everybody far less than a new group.
+            if !self.log_differs() {
                 self.ask_anew(slot);
             }
+            if !self.slots[&slot].outside.put_out {
+                return self.idle(slot);
+            }
+        }
+        if out_ms < at && !alone {
+            let s = self.slots.entry(slot).or_default();
+            let at = now + (at - out_ms);
+            s.turn_at = Some(s.turn_at.filter(|t| *t > now).map_or(at, |t| t.min(at)));
             return self.idle(slot);
         }
-        let s = self.slots.entry(slot).or_default();
-        // Started at the epoch the next page gives.
-        s.orphan = true;
-        self.get_commits(slot, 0, 1, false);
+        // Started at the epoch the last page gives.
+        self.look_through(slot, true);
     }
 
     /// Who online could have a device in the slot's group: one that may read
@@ -986,6 +1123,73 @@ impl Engine {
         }
     }
 
+    /// How long this device leaves between its starts of the slot's group.
+    fn restart_waits(&self, slot: Id) -> &'static [u64] {
+        if self.is_bounded(slot) {
+            if self.writes(slot) {
+                return &[0];
+            }
+            &RESTART_WAITS_BOUNDED_MS
+        } else if self.slots.get(&slot).is_some_and(|s| s.outside.put_out) {
+            &RESTART_WAITS_ALONE_MS
+        } else {
+            &RESTART_WAITS_MS
+        }
+    }
+
+    /// Whether this device starts the slot's group again now, at epoch
+    /// `at`: once the server told it that no other device is doing so. One
+    /// that is gets a minute, once until a group holds this device again,
+    /// whatever epochs pass meanwhile; then this device starts it all the
+    /// same, and the server orders one group. After a start within the last
+    /// hour it asks for nothing: a member who keeps replacing the group
+    /// could claim it each time as well, and double every wait.
+    pub(crate) fn claim_restart(&mut self, slot: Id, at: u64) -> Turn {
+        if self.contested() {
+            return Turn::Later;
+        }
+        let Some(readers) = self.readers_with_me(self.lead(slot)) else {
+            return Turn::Later;
+        };
+        let (now, waits) = (self.now_ms, self.restart_waits(slot));
+        let s = self.slots.entry(slot).or_default();
+        // Nothing is claimed that can't be used at once.
+        let from = s.restart_from.unwrap_or(0).max(s.restarts.next(waits));
+        if now < from {
+            s.turn_at = Some(from);
+            return Turn::Later;
+        }
+        if s.restart_from.is_some() || s.restarts.lately(now) {
+            return Turn::Now;
+        }
+        self.request(
+            Pending::RestartLease { slot },
+            Request::ClaimCommit(pb::ClaimCommit {
+                group: slot,
+                head_sequence: readers.head.sequence,
+                restart_at: at,
+            }),
+        );
+        Turn::Claiming
+    }
+
+    /// The server answered the claim to start the slot's group again:
+    /// another device holds it (`other`), or this one goes on, after a look
+    /// at what the group has become meanwhile.
+    pub(crate) fn restart_claimed(&mut self, slot: Id, other: bool) {
+        let now = self.now_ms;
+        let s = self.slots.entry(slot).or_default();
+        if other {
+            let from = now + LEASE_WAIT_MS + random_below(TAKEN_OUT_SPREAD_MS);
+            s.restart_from = Some(from);
+            s.turn_at = Some(from);
+        } else {
+            s.restart_from = Some(now);
+            s.again = true;
+        }
+        self.idle(slot);
+    }
+
     /// Whether this device may start the slot's group again now; if only
     /// later, it looks again then.
     pub(crate) fn may_restart(&mut self, slot: Id) -> bool {
@@ -993,9 +1197,9 @@ impl Engine {
             return false;
         }
         let (now, out_ms) = (self.now_ms, self.out_ms(slot));
-        let large = self.is_large(slot);
+        let waits = self.restart_waits(slot);
         let s = self.slots.entry(slot).or_default();
-        match s.restarts.start(now, large) {
+        match s.restarts.start(now, waits) {
             Ok(()) => {
                 s.outside.started = out_ms;
                 s.outside.start_at = None;
@@ -1431,34 +1635,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_group_spoiled_again_and_again_is_replaced_within_seconds_each_time() {
-        for (large, waits) in [(false, ROUND_WAITS_MS), (true, ROUND_WAITS_LARGE_MS)] {
-            assert!(waits.iter().all(|&ms| ms <= 5_000));
+    fn a_group_spoiled_again_and_again_is_replaced_within_seconds_only_where_that_is_bounded() {
+        for (waits, most) in [
+            (&ROUND_WAITS_BOUNDED_MS[..], 2_000),
+            (&ROUND_WAITS_MS[..], 60_000),
+            (&ROUND_WAITS_LARGE_MS[..], 600_000),
+        ] {
+            assert_eq!(waits.last(), Some(&most));
             let (mut rounds, mut now) = (Rounds::default(), T0);
             for n in 0..8 {
-                let from = rounds.begin(now, large, 7);
-                assert_eq!(from - now, waits[n.min(3)] + 7);
+                let from = rounds.begin(now, waits, 7);
+                assert_eq!(from - now, waits[n.min(waits.len() - 1)] + 7);
                 // Looked at again meanwhile, it is the same round.
-                assert_eq!(rounds.begin(now + 1, large, 7), from);
+                assert_eq!(rounds.begin(now + 1, waits, 7), from);
                 now = from;
                 rounds.over(now);
             }
-            // Those that others had to go through count as well.
+            // One that others replaced counts too, and an hour ends it.
             let mut rounds = Rounds::default();
             rounds.over(now);
             rounds.over(now);
-            assert_eq!(rounds.begin(now, large, 0) - now, waits[2]);
+            assert_eq!(rounds.begin(now, waits, 0) - now, waits[2]);
             rounds.over(now);
-            assert_eq!(rounds.begin(now + HOUR_MS, large, 0) - now, HOUR_MS);
+            assert_eq!(rounds.begin(now + HOUR_MS, waits, 0) - now, HOUR_MS);
         }
     }
 
     #[test]
     fn a_turn_to_replace_a_group_comes_sooner_once_there_is_something_to_send() {
-        let mut rounds = Rounds::default();
-        assert_eq!(rounds.begin(T0, false, 9_000), T0 + 9_000);
-        assert_eq!(rounds.begin(T0 + 100, false, 400), T0 + 500);
-        assert_eq!(rounds.begin(T0 + 300, false, 9_000), T0 + 500);
+        let (mut rounds, waits) = (Rounds::default(), &ROUND_WAITS_BOUNDED_MS);
+        assert_eq!(rounds.begin(T0, waits, 9_000), T0 + 9_000);
+        assert_eq!(rounds.begin(T0 + 100, waits, 400), T0 + 500);
+        assert_eq!(rounds.begin(T0 + 300, waits, 9_000), T0 + 500);
     }
 
     #[test]
@@ -1501,6 +1709,43 @@ pub(crate) mod tests {
 
     #[test]
     fn a_group_nobody_can_change_any_more_is_replaced() {
+        for bounded in [false, true] {
+            nobody_can_change_it(bounded);
+        }
+    }
+
+    #[test]
+    fn a_page_that_lacks_the_newest_commit_is_asked_for_again_before_a_group_is_started() {
+        let (mut r, _) = four();
+        let channel = r.channel;
+        let slot = r.e.slots.entry(channel).or_default();
+        (slot.busy, slot.bounded, slot.seen) = (true, true, (4, 5));
+        r.e.look_through(channel, true);
+        let from = |r: &mut Read| {
+            let asked = r.requests().into_iter().find_map(|(_, q)| match q {
+                Request::GetCommits(g) => Some(g.from_epoch),
+                _ => None,
+            });
+            r.answer(
+                |p| matches!(p, Pending::Commits { .. }),
+                Reply::Commits(pb::Commits {
+                    epoch: 5,
+                    start: 4,
+                    paced: true,
+                    ..Default::default()
+                }),
+            );
+            asked
+        };
+        r.e.pump();
+        assert_eq!(from(&mut r), Some(4));
+        assert!(!r.e.slots[&channel].unordered);
+        assert_eq!(from(&mut r), Some(4));
+        // Gone, not only late.
+        assert!(r.e.slots[&channel].unordered);
+    }
+
+    fn nobody_can_change_it(bounded: bool) {
         let (mut r, mut them) = four();
         // In the order they are added: with one of the last two gone, what
         // stands above them would be too.
@@ -1518,7 +1763,7 @@ pub(crate) mod tests {
         let gone = SigningKey::from_seed(&them[0].keys.identity.to_seed());
         r.write(&gone, Change::Leave(pb::Leave {}), None);
         let slot = r.e.slots.entry(channel).or_default();
-        (slot.group, slot.busy) = (Some(group), true);
+        (slot.group, slot.busy, slot.bounded) = (Some(group), true, bounded);
         // The third within the hour waits.
         slot.rounds.over(r.e.now_ms);
         slot.rounds.over(r.e.now_ms);
@@ -1527,11 +1772,27 @@ pub(crate) mod tests {
         r.e.pump();
         assert!(r.requests().is_empty());
         let at = r.e.slots[&channel].turn_at.unwrap();
-        assert!(at >= r.e.now_ms + ROUND_WAITS_MS[2] + SENDERS_TURN_MS);
+        if bounded {
+            assert!(at >= r.e.now_ms + ROUND_WAITS_BOUNDED_MS[2] + SENDERS_TURN_MS);
+            assert!(at <= r.e.now_ms + 60_000);
+        } else {
+            assert_eq!(at, r.e.now_ms + ROUND_WAITS_MS[2]);
+        }
         assert!(!r.e.slots[&channel].unordered);
         r.e.set_time(at);
         r.e.commit(channel, &readers).unwrap();
         r.e.pump();
+        if !bounded {
+            // Not before the server said that nobody else does.
+            assert!(!r.e.slots[&channel].unordered);
+            r.requests();
+            r.answer(
+                |p| matches!(p, Pending::RestartLease { .. }),
+                Reply::CommitLease(pb::CommitLease::default()),
+            );
+            r.e.commit(channel, &readers).unwrap();
+            r.e.pump();
+        }
         let slot = &r.e.slots[&channel];
         assert!(slot.unordered && slot.previous.is_some());
         let claims = r.requests().into_iter();
