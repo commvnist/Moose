@@ -112,11 +112,14 @@ Appearance (`mooseTheme`, `web/src/appearance.ts`), and the app sets its own
 night mode by it (`Themes.java`). So the strips behind the system's bars, their
 icons and the app's own windows look as the page does.
 Android 15's own launcher colours the three navigation buttons by the phone's
-setting whatever an app asks for; later versions don't.
+setting whatever an app asks for; later versions don't. There the app gives the
+buttons a ground they can be seen on (`Buttons.java`).
 
 Android may end the process that draws the page to take its memory back. The
 app then starts again where it was, or, out of sight, waits to be opened
 (`RoomWatch.java` `pageEnded`). If that happens twice within a minute, it ends.
+A page that no longer answers is asked about, from Android 10 on: the person
+opens the app again or waits (`Hung.java`).
 
 Notifications: while the app runs, its page hands them to the phone
 (`moosePush`, `web/src/phonePush.ts`). With the app closed they come over the

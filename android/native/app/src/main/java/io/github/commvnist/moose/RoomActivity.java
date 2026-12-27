@@ -60,6 +60,7 @@ public class RoomActivity extends AppCompatActivity {
         Themes.beforeStart(this);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+        Themes.buttons(getWindow());
         setContentView(R.layout.room);
         keepClearOfBars(findViewById(R.id.room_page));
         findViewById(R.id.room_make).setOnClickListener(v -> makeRoom(this, Room.GO));

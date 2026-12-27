@@ -3,7 +3,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -83,6 +83,112 @@ test("a page whose process ended is loaded anew, and asked about when it goes on
   await endsAndComesBack();
   expect(await asked()).toEqual(["Moose stopped working"]);
   await app.close();
+});
+
+test("a page that hangs is asked about while it does, and opened anew at the person's word", async () => {
+  const { app, page } = await launch(home());
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ dialog }) => {
+    const asked: string[] = [];
+    Object.assign(globalThis, { asked });
+    // The first is left open until the page is there again; the second is answered with "Open Again".
+    dialog.showMessageBox = ((_over: unknown, { message, signal }: { message: string; signal: AbortSignal }) => {
+      asked.push(message);
+      if (asked.length > 1) return Promise.resolve({ response: 0, checkboxChecked: false });
+      return new Promise((done) => signal.addEventListener("abort", () => (asked.push("gone"), done({ response: 1, checkboxChecked: false }))));
+    }) as unknown as typeof dialog.showMessageBox;
+  });
+  const asked = () => app.evaluate(() => (globalThis as unknown as { asked: string[] }).asked);
+  // Chromium's own word for it, which it keeps back where a debugger is attached, as here.
+  const says = (what: "unresponsive" | "responsive") => app.evaluate(({ BrowserWindow }, what) => void BrowserWindow.getAllWindows()[0].webContents.emit(what), what);
+  await says("unresponsive");
+  await says("responsive");
+  expect(await asked()).toEqual(["Moose isn't responding", "gone"]);
+  const id = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.getOSProcessId());
+  const before = await id();
+  page.evaluate(() => void setTimeout(() => { for (;;); })).catch(() => {});
+  await page.waitForTimeout(500);
+  await says("unresponsive");
+  await expect.poll(async () => ![0, before].includes(await id())).toBe(true);
+  const text = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.executeJavaScript("document.body?.innerText.length > 0"));
+  await expect.poll(text).toBe(true);
+  expect(await asked()).toEqual(["Moose isn't responding", "gone", "Moose isn't responding"]);
+  await app.close();
+});
+
+test("a window whose screen is gone comes back to one that is there", async () => {
+  const { app } = await launch(home({ closeToTray: true }));
+  await expect.poll(() => seen(app)).toBe(true);
+  const at = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getPosition());
+  await app.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    window.setPosition(9000, 9000);
+    window.close();
+  });
+  await expect.poll(at).toEqual([9000, 9000]);
+  await app.evaluate(({ app }) => app.emit("second-instance", {}, []));
+  await expect.poll(at).toEqual([0, 0]);
+  expect(await seen(app)).toBe(true);
+  await app.close();
+});
+
+test("a file that couldn't be saved whole is told of and leaves nothing that passes for it", async () => {
+  const dir = home();
+  const { app } = await launch(dir);
+  await expect.poll(() => seen(app)).toBe(true);
+  const [part, older] = [path.join(dir, "part.pdf"), path.join(dir, "older.pdf")];
+  for (const file of [part, older]) writeFileSync(file, "half");
+  utimesSync(older, new Date(0), new Date(0));
+  const told = await app.evaluate(async ({ dialog, session }, files) => {
+    const told: string[] = [];
+    dialog.showMessageBox = (async ({ message }: { message: string }) => (told.push(message), { response: 0, checkboxChecked: false })) as unknown as typeof dialog.showMessageBox;
+    const { EventEmitter } = process.getBuiltinModule("node:events");
+    for (const [file, state] of [...files.map((file) => [file, "interrupted"]), [files[1], "completed"], ["", "cancelled"]]) {
+      const item = Object.assign(new EventEmitter(), { setSaveDialogOptions() {}, getFilename: () => "file.pdf", getSavePath: () => file, getStartTime: () => Date.now() / 1000 });
+      (session.defaultSession as unknown as NodeJS.EventEmitter).emit("will-download", {}, item);
+      item.emit("done", {}, state);
+    }
+    await new Promise((later) => setTimeout(later, 500));
+    return told;
+  }, [part, older]);
+  expect(told.sort()).toEqual(["older.pdf wasn't saved", "part.pdf wasn't saved"]);
+  // The one from before was never written to.
+  expect([existsSync(part), existsSync(older)]).toEqual([false, true]);
+  await app.close();
+});
+
+test("the window an account moves in goes when its page ends", async () => {
+  const { app } = await launch(home());
+  await expect.poll(() => seen(app)).toBe(true);
+  const windows = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length);
+  await app.evaluate(({ BrowserWindow }) => {
+    const [window] = BrowserWindow.getAllWindows();
+    const moving = new BrowserWindow({ show: false });
+    (window.webContents as unknown as NodeJS.EventEmitter).emit("did-create-window", moving, { url: "http://localhost/" });
+    void moving.loadURL("about:blank").then(() => moving.webContents.forcefullyCrashRenderer());
+  });
+  await expect.poll(windows).toBe(1);
+  expect(await seen(app)).toBe(true);
+  await app.close();
+});
+
+test("what the app says to a terminal that was closed is no error of its own", async () => {
+  const { app } = await launch(home());
+  await expect.poll(() => seen(app)).toBe(true);
+  // As Node tells of a write to a pipe nobody reads any more.
+  await app.evaluate(() => void [process.stdout, process.stderr].map((out) => out.emit("error", new Error("write EPIPE"))));
+  await app.close();
+});
+
+test("an app that can't write its own folder says so instead of ending without a word", async () => {
+  test.skip(process.platform === "win32" || process.getuid?.() === 0, "needs a folder that can't be written");
+  const dir = home();
+  chmodSync(path.join(dir, "Moose"), 0o555);
+  const heard = path.join(dir, "heard.cjs");
+  writeFileSync(heard, 'const { dialog } = require("electron"); dialog.showErrorBox = (title, text) => console.log(`${title}: ${text}`);');
+  const cwd = path.resolve(import.meta.dirname, "..");
+  const { stdout } = spawnSync(path.join(cwd, "node_modules/electron/dist/electron"), ["--no-sandbox", "-r", heard, "."], { cwd, env: { ...process.env, XDG_CONFIG_HOME: dir }, encoding: "utf8", timeout: 20_000 });
+  expect(stdout).toContain(`Moose couldn't start: It can't write to its own folder, ${path.join(dir, "Moose")}.`);
 });
 
 test("a page that ended twice in the tray is there again once the window is opened", async () => {

@@ -60,6 +60,7 @@ public final class UpdateActivity extends AppCompatActivity {
         Themes.beforeStart(this);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+        Themes.buttons(getWindow());
         setContentView(R.layout.updates);
         RoomActivity.keepClearOfBars(findViewById(R.id.update_page));
         update = new AppUpdate(this);
@@ -128,6 +129,10 @@ public final class UpdateActivity extends AppCompatActivity {
                 } catch (IOException e) {
                     Log.i("Moose", "no update", e);
                     why = UpdateFailure.Why.OFFLINE;
+                } catch (RuntimeException e) {
+                    // This process is also the one that brings the notifications.
+                    Log.w("Moose", "the update can't be installed", e);
+                    why = UpdateFailure.Why.OTHER;
                 }
             }
             UpdateFailure.Why ended = why;

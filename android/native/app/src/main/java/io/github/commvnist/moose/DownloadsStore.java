@@ -81,7 +81,13 @@ final class DownloadsStore implements Saves.Store {
                 stream.close();
                 ContentValues done = new ContentValues();
                 done.put(MediaStore.Downloads.IS_PENDING, 0);
-                resolver.update(uri, done, null, null);
+                try {
+                    resolver.update(uri, done, null, null);
+                } catch (RuntimeException e) {
+                    // Only here does a file get its real name, and Android gives up after 32 of one name.
+                    done.put(MediaStore.Downloads.DISPLAY_NAME, Saves.timed(name));
+                    resolver.update(uri, done, null, null);
+                }
                 // The store may have renamed it to keep names apart.
                 try (Cursor cursor = resolver.query(uri, new String[] {MediaStore.Downloads.DISPLAY_NAME}, null, null, null)) {
                     if (cursor != null && cursor.moveToFirst()) return "Downloads/" + cursor.getString(0);
