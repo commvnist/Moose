@@ -1871,6 +1871,7 @@ function emptyScreen(host: string): Screen {
     former: {},
     badges: {},
     loaded: {},
+    goneThread: null,
     pins: {},
     pending: [],
     uploads: [],
@@ -2021,8 +2022,19 @@ interface Conn extends Wakeful {
   /// Moves to this server under way: it stays open for them, also between
   /// two questions.
   movesHere: number;
+  /// The thread the page shows, by its first message.
+  thread: OpenThread | null;
   /// A move of this community signed and not yet landed or refused.
   moveSigned: ((refused: { message: string; again: boolean } | null) => void) | null;
+}
+
+interface OpenThread {
+  channel: number;
+  root: number;
+  /// Its first message as last seen: a session made anew begins without it.
+  seen?: Pick<ChatMessage, "sender" | "ref" | "sentAt" | "serverTime" | "disappearsAfter" | "received">;
+  /// Its server, asked for it, had it no more.
+  missing?: boolean;
 }
 
 type ReplicaAnswer = Extract<EngineEvent, { type: "replicaProgress" } | { type: "replicaRefused" }>;
@@ -2616,6 +2628,7 @@ function pushNow() {
     host: active,
     servers,
     uploads: uploadsFor(active),
+    goneThread: c ? goneThread(c) : null,
     inviteLink: standing ? linkFor(withNames(standing, screen.view)) : null,
     ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active, ownsIt(screen.view)).message } : {}),
     callCheck: saved?.servers[active]?.callCheck === true,
@@ -3550,6 +3563,11 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "ready":
         if (!screen.ready.includes(event.channel)) screen.ready.push(event.channel);
         void fetchPinned(c, event.channel);
+        // What came in it meanwhile, too.
+        if (c.thread?.channel === event.channel) {
+          engineOf(c)?.load_thread(event.channel, c.thread.root);
+          void fetchThread(c);
+        }
         changed = true;
         break;
       case "uploadReady":
@@ -3912,6 +3930,81 @@ async function fetchPinned(c: Conn, channel: number) {
   if (rest.length === 0 || !c.screen.ready.includes(channel)) return;
   for (const id of rest) wanted.add(`${c.host}#${channel}:${id}`);
   session.load_messages(channel, JSON.stringify(rest));
+  flush(c);
+}
+
+/// Whether the server has no message `id` of `channel` any more, asked for it
+/// as `session` stands. Only an empty page says so: one that this device can't
+/// open is there all the same. Asked twice, as an empty page may be the answer
+/// to something else asked before.
+async function goneAtServer(c: Conn, session: Session, channel: number, id: number): Promise<boolean> {
+  for (let time = 0; time < 2; time++) {
+    const empty = await new Promise<boolean>((resolve) => {
+      const done = (is: boolean) => {
+        clearTimeout(timer);
+        readers.delete(heard);
+        resolve(is);
+      };
+      const heard = (at: string, of: number, newest: number | null) => {
+        if (at === c.host && of === channel && (newest === null || newest === id)) done(newest === null);
+      };
+      const timer = setTimeout(() => done(false), ASKED_WAIT_MS);
+      readers.add(heard);
+      wanted.add(`${c.host}#${channel}:${id}`);
+      session.load_messages(channel, JSON.stringify([id]));
+      flush(c);
+    });
+    if (!empty || engineOf(c) !== session) return false;
+  }
+  return true;
+}
+
+const threadRoot = (c: Conn, { channel, root }: OpenThread) =>
+  [...(c.screen.messages[channel] ?? []), ...(c.screen.loaded[channel] ?? [])].find((m) => m.id === root);
+
+/// Brings the first message of the open thread where it isn't here: what this
+/// device kept, with no connection too, or else from the server once the
+/// channel can be read. A session made anew begins with the newest messages.
+async function fetchThread(c: Conn) {
+  const { thread } = c;
+  const session = engineOf(c);
+  if (!thread || !session) return;
+  const { channel, root } = thread;
+  await c.keptShown;
+  const still = () => c.thread === thread && engineOf(c) === session && !threadRoot(c, thread) && !c.dropped.has(`${channel}:${root}`);
+  const place = placeOf(c.host, c);
+  if (still() && place && history) {
+    const [m] = await history.some(place, channel, [root]).catch(() => []);
+    if (m && !m.disappeared && still()) {
+      const held = session.held(m.sender, channel, m.title ?? "", m.text) ?? null;
+      if (showBeside(c.host, c.screen, { ...m, held })) push();
+    }
+  }
+  if (c.thread === thread && engineOf(c) === session) readingOf(c.host, c, channel)?.open(root);
+  if (!still() || !c.screen.ready.includes(channel)) return;
+  if ((await goneAtServer(c, session, channel, root)) && still()) {
+    thread.missing = true;
+    push();
+  }
+}
+
+/// The open thread where its first message is known to be deleted or over.
+function goneThread(c: Conn): string | null {
+  const { thread } = c;
+  if (!thread) return null;
+  const { channel, root } = thread;
+  const m = threadRoot(c, thread);
+  if (m) {
+    thread.missing = false;
+    thread.seen = { sender: m.sender || thread.seen?.sender || "", ref: m.ref ?? thread.seen?.ref, sentAt: m.sentAt, serverTime: m.serverTime, disappearsAfter: m.disappearsAfter, received: m.received };
+  }
+  const { seen } = thread;
+  const gone = m
+    ? !!(m.deleted || m.disappeared || m.deleting)
+    : !!thread.missing ||
+      c.dropped.has(`${channel}:${root}`) ||
+      (!!seen && ((!!seen.ref && (isDeleted(seen.sender, seen.ref) || memory().hidden.has(deletionKey(seen.sender, seen.ref)))) || !!isOver(c, seen)));
+  return gone ? `${channel}:${root}` : null;
 }
 
 /// Messages asked for by id as this device may keep them without their time,
@@ -5121,6 +5214,7 @@ function newConn(host: string, into = conns, key = host): Conn {
     community: null,
     keeping: [],
     movesHere: 0,
+    thread: null,
     moveSigned: null,
   };
   into.set(key, c);
@@ -5196,6 +5290,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
     showEdits(c.host, c.screen, session);
   }
   showKept(c.host, c);
+  void fetchThread(c);
   if (c.socket) {
     const old = c.socket;
     c.socket = null;
@@ -17009,6 +17104,19 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       readingOf(active, c, request.channel)?.open(request.root);
       session.load_thread(request.channel, request.root);
       flush(c);
+      c.thread = { channel: request.channel, root: request.root };
+      push();
+      void fetchThread(c);
+      return null;
+    }
+    case "closeThread": {
+      const c = conns.get(request.community);
+      // Another may have been opened since.
+      if (c?.thread?.channel !== request.channel || c.thread.root !== request.root) return null;
+      // Nobody gets back to one that is gone: what waits there would for ever.
+      if (goneThread(c)) for (const u of [...uploads.values()]) if (u.where === c.host && u.channel === request.channel && u.root === request.root) dropUpload(u);
+      c.thread = null;
+      push();
       return null;
     }
     case "setPins": {

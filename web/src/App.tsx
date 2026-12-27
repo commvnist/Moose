@@ -3041,6 +3041,11 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   usePlace(channel ? { host: screen.host, channel: channel.id } : null);
   useBack(useOnePane() && pane === "main", () => setPane("list"));
   useBack(thread !== null, () => setThread(null));
+  // While it shows, the worker brings its first message wherever that is.
+  useEffect(() => {
+    if (!thread) return;
+    return () => quietly(client.request({ op: "closeThread", community: screen.host, ...thread }));
+  }, [thread?.channel, thread?.root]);
   useTitle(community ? (channel ? `#${channel.name} · ${community.name}` : community.name) : null, unreadCount(screen));
   useChannelKeys(
     useMemo(() => groups.flatMap((g) => g.channels).filter((c) => c.kind === "text").map((c) => c.id), [groups]),
@@ -3324,6 +3329,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
                 pins: screen.pins[channel.id] ?? null,
                 loaded: screen.loaded[channel.id] ?? NO_MESSAGES,
                 root: thread?.channel === channel.id ? thread.root : null,
+                gone: thread !== null && screen.goneThread === `${thread.channel}:${thread.root}`,
                 onThread: (root) => {
                   setThread(root === null ? null : { channel: channel.id, root });
                   if (root !== null) orSay(client.request({ op: "openThread", channel: channel.id, root }));
@@ -4589,13 +4595,15 @@ function Conversation({
   /// `known`: whether they are online can be told now.
   peer?: { identity: string; name: string; contacts: Contacts; keyChange: KeyChange | null; member: Member; known: boolean } | null;
   /// A community channel's threads and pins: `root` is the thread shown in
-  /// place of the channel, `onThread` opens one (null: back to the channel).
+  /// place of the channel, `onThread` opens one (null: back to the channel),
+  /// and `gone` says that its first message is known to be deleted.
   community?: {
     /// Null until the channel's pin lists are read, so a pin never
     /// replaces a list not yet known.
     pins: ThreadRef[] | null;
     loaded: ChatMessage[];
     root: number | null;
+    gone: boolean;
     onThread: (root: number | null) => void;
   };
   /// In a community: its name.
@@ -4630,12 +4638,13 @@ function Conversation({
     () => (rootId === null ? null : (shownAll.find((s) => s.message.id === rootId)?.message ?? null)),
     [shownAll, rootId],
   );
-  // Deleted while its thread is open, that stays, with what was being
-  // written in it: the channel in its place would take those words.
+  // Gone while its thread is open, for good or until it is fetched again, that
+  // stays, with what was being written in it: the channel in its place would
+  // take those words.
   const stood = useRef<ChatMessage | null>(null);
   if (found) stood.current = found;
   const root = found ?? (rootId === null ? null : stood.current);
-  const threadGone = !!root && !found;
+  const threadGone = rootId !== null && !found && community!.gone;
   const forum = channel.forum && !root;
   const threaded = !!community;
   const span = root ? null : (screen.spans[channel.id] ?? null);
@@ -4724,9 +4733,9 @@ function Conversation({
   const mayPin = threaded && community.pins !== null && channel.canManageMessages && !readOnly;
   const counts = useMemo(() => (threaded && !root ? replyCounts(all) : undefined), [threaded, root, all]);
   const held = peer?.keyChange?.hold === true;
-  // A thread whose first message isn't here yet takes nothing: it would go
-  // to the channel.
-  const maySend = channel.canSend && !readOnly && !held && (rootId === null || !!found);
+  // A thread whose first message isn't here yet, or can't be named, takes
+  // nothing: it would go to the channel.
+  const maySend = channel.canSend && !readOnly && !held && (rootId === null || !!found?.hash);
   const mayAttach = maySend && channel.canAttach;
   const ready = screen.ready.includes(channel.id);
   const awaits = screen.awaits[channel.id];
@@ -5255,7 +5264,7 @@ function Conversation({
               editing={editing}
               empty={
                 <div className="empty">
-                  {threadGone ? THREAD_GONE : nothingHere(`This is the start of ${peer ? `your conversation with ${here}` : here}. Say hello!`)}
+                  {threadGone ? THREAD_GONE : rootId !== null && !found ? THREAD_OPENS : nothingHere(`This is the start of ${peer ? `your conversation with ${here}` : here}. Say hello!`)}
                 </div>
               }
               onAsk={ask}
@@ -5338,8 +5347,8 @@ function Conversation({
                       ? "Paused: read the notice above"
                       : threadGone
                         ? "You can't reply here any more"
-                        : rootId !== null && !root
-                          ? "Opening the thread…"
+                        : rootId !== null && !found?.hash
+                          ? THREAD_OPENS
                       : channel.canSend
                         ? `Message ${here}`
                         : heldBack === "approval"
@@ -5569,6 +5578,7 @@ const Post = memo(function Post({
 });
 
 const THREAD_GONE = "This thread's first message isn't here any more.";
+const THREAD_OPENS = "Opening the thread…";
 const NO_MESSAGES: ChatMessage[] = [];
 const NONE_UNHIDDEN: ReadonlySet<string> = new Set();
 const NO_PINS: ThreadRef[] = [];

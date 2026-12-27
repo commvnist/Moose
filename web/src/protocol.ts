@@ -187,6 +187,8 @@ export type Request =
   | { op: "sendAgain" | "discard"; key: string; conversation?: string }
   /// Fetches the newest replies of the thread `root` roots in `channel`.
   | { op: "openThread"; channel: number; root: number }
+  /// That thread isn't shown any more.
+  | { op: "closeThread"; community: string; channel: number; root: number }
   /// Replaces `channel`'s pinned messages (newest pin first); needs
   /// Manage Messages.
   | { op: "setPins"; channel: number; pins: ThreadRef[] }
@@ -1378,8 +1380,12 @@ export interface Screen {
   former: Record<string, Former>;
   /// Each channel's unread messages, for channels that have any.
   badges: Record<number, Badge>;
-  /// Messages fetched by id for a channel's pins, beside its pages.
+  /// Messages fetched by id for a channel's pins or an open thread, beside
+  /// its pages.
   loaded: Record<number, ChatMessage[]>;
+  /// The open thread whose first message is known to be deleted or over, as
+  /// `channel:root`. One that only isn't here is fetched.
+  goneThread: string | null;
   /// Each channel's pinned messages, newest pin first, as the newest pin
   /// list of a member who may manage messages has them.
   pins: Record<number, ThreadRef[]>;
