@@ -10565,6 +10565,37 @@ async fn a_webhook_takes_posts_only_with_its_current_token() {
     assert!(statuses.contains(&429), "{statuses:?}");
 }
 
+#[tokio::test]
+async fn no_more_posts_wait_than_may_when_many_come_at_once() {
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let id = made_webhook(&mut owner_peer, general, b"token").await;
+    sqlx::query(
+        "INSERT INTO webhook_posts (webhook, channel, content, received_at)
+         SELECT $1, $2, 'x', extract(epoch FROM now())::bigint FROM generate_series(1, 99)",
+    )
+    .bind(id as i64)
+    .bind(general as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    // Holds every post back until all of them are there.
+    let mut held = server.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE webhook_posts IN SHARE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let posts = futures_util::future::join_all(
+        (0..8).map(|_| post_hook(&server, id, b"token", r#"{"content":"x"}"#)),
+    );
+    let let_go = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        held.commit().await.unwrap();
+    };
+    let (statuses, ()) = tokio::join!(posts, let_go);
+    let taken = statuses.iter().filter(|s| **s == 204).count();
+    assert_eq!((taken, waiting_posts(&server).await), (1, 100), "{statuses:?}");
+}
+
 /// Whoever made a webhook knows its address, so it is a way in for them.
 #[tokio::test]
 async fn a_webhook_takes_nothing_while_its_makers_account_is_suspended() {
