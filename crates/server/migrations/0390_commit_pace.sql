@@ -5,5 +5,8 @@ CREATE TABLE commit_pace (
     group_name BIGINT NOT NULL,
     identity BYTEA NOT NULL CHECK (length(identity) = 32),
     full_at TIMESTAMPTZ NOT NULL,
+    -- The last group they started, by its first epoch, and when.
+    started BIGINT,
+    started_at TIMESTAMPTZ,
     PRIMARY KEY (space, group_name, identity)
 );
