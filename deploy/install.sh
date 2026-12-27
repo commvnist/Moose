@@ -2526,7 +2526,7 @@ open_backup() { # open_backup <the backup's folder>
 }
 
 load_database() { # load_database <the backup's folder>
-    local need size free said numbered dump
+    local need size free said numbered dump made
     # The server's own database must not run out of room meanwhile. A dump
     # is packed: unpacked it's a few times its size.
     dump="$1/postgres.dump"
@@ -2539,13 +2539,16 @@ load_database() { # load_database <the backup's folder>
     # The last message number in use here, which may be past the backup's.
     numbered="$(query "SELECT coalesce(max(last_value), 0) FROM pg_sequences WHERE sequencename = 'messages_id_seq'")" \
         || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
+    # A date that is wrong says less than the backup's newest message.
+    made="$(made_at "$1")"
+    [ -z "${wrong_date:-}" ] || [ "$made" -le "$(date +%s)" ] || made=""
     : > "$DIR/.loading"
     rm -f "${NEXT:?}/.read"
     # A pipe says only how its last part ended: .read says all was read.
     drop_database moose_restore && query "CREATE DATABASE moose_restore" postgres \
         && { dump_of "$1" 2>> "$LOG" && : > "$NEXT/.read"; } | postgres pg_restore -U moose -d moose_restore --no-owner --exit-on-error 2>> "$LOG" \
         && [ -f "$NEXT/.read" ] \
-        && postgres psql -U moose -d moose_restore -v ON_ERROR_STOP=1 -q -c "SET moose.backup_made = '$(made_at "$1")'" -c "SET moose.numbered = '$numbered'" -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
+        && postgres psql -U moose -d moose_restore -v ON_ERROR_STOP=1 -q -c "SET moose.backup_made = '$made'" -c "SET moose.numbered = '$numbered'" -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
     said="$(grep -i 'error:' "$LOG" | last_line)"
     fail "The backup's database couldn't be loaded: ${said:-$(last_line < "$LOG")}. $SAFE"
 }
@@ -4135,9 +4138,9 @@ is_our_nightly() {
 
 # Puts a backup's messages, accounts and files back, on the version that
 # runs here now; on a new machine, sets the server up again from it.
-restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--skip-dns-check] [--releases]
-    local which yes folder domain installed to_releases
-    which=latest yes="" to_releases=""
+restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--skip-dns-check] [--releases] [--wrong-date]
+    local which yes folder domain installed to_releases wrong_date
+    which=latest yes="" to_releases="" wrong_date=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --yes) yes=1 ;;
@@ -4145,6 +4148,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--sk
             --key-file) need_key_file "$#"; KEY_FILE="$2"; shift ;;
             --skip-dns-check) SKIP_DNS_CHECK=1 ;;
             --releases) to_releases=1 ;;
+            --wrong-date) wrong_date=1 ;;
             *) which="$1" ;;
         esac
         shift
@@ -4196,6 +4200,22 @@ made_at() { # made_at <folder>: in seconds since 1970
     esac
 }
 backup_time() { date -u -d "@$(made_at "$1")" '+%-d %b %Y at %H:%M UTC'; } # backup_time <folder>
+
+# The numbers given after a restore go by how long ago the backup is
+# (after-restore.sql): with the clock behind, a second one could give some again
+# that people's apps have seen. Where the database is still here, its own last
+# number counts. What an earlier restore left tells of a clock set back since.
+need_clock() { # need_clock <the backup's folder>
+    local now b what
+    [ -z "$wrong_date" ] || return 0
+    now="$(date +%s)" what=""
+    b="$(backups | head -n 1)" # those to come are first
+    if [ "$(made_at "$1")" -gt "$now" ]; then what="this backup is from $(backup_time "$1")"
+    elif [ -n "$b" ] && [ "$(made_at "$DIR/backups/$b")" -gt "$now" ]; then what="the backup $b here is from $(backup_time "$DIR/backups/$b")"
+    elif [ -f "$DIR/.env" ] && [ "$(stat -c %Y "$DIR/.env")" -gt "$now" ]; then what="the settings here, $DIR/.env, are from $(date -u -r "$DIR/.env" '+%-d %b %Y at %H:%M UTC')"
+    else return 0; fi
+    fail "This machine's clock says $(date -u '+%-d %b %Y at %H:%M UTC'), and $what, a time still to come. With a wrong clock, people could miss messages written after the restore. To have the clock set itself: sudo timedatectl set-ntp true. Then run this again. If the clock is right and that date is wrong, run it with --wrong-date added. $SAFE"
+}
 
 # The SQL a restore runs, which each update brings.
 get_after_restore() {
@@ -4373,6 +4393,7 @@ restore_new() { # restore_new <folder>
     TLS="${TLS:-public}"
     SAFE="Nothing was changed."
     is_half_restored || [ -f "$DIR/.env" ] || refuse_second_server
+    need_clock "$1"
     image="$(backup_setting MOOSE_IMAGE)" follows="$image" keeps=""
     if [ -n "$to_releases" ]; then
         follows=""
@@ -4396,7 +4417,7 @@ restore_new() { # restore_new <folder>
     if ! is_handed_over; then
         # shellcheck disable=SC2086 # a version or nothing
         get_newest $ran
-        hand_over restore "$1" ${yes:+--yes} ${SKIP_DNS_CHECK:+--skip-dns-check} ${to_releases:+--releases}
+        hand_over restore "$1" ${yes:+--yes} ${SKIP_DNS_CHECK:+--skip-dns-check} ${to_releases:+--releases} ${wrong_date:+--wrong-date}
     fi
     get_rest
     clear_line
