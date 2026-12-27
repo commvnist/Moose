@@ -85,6 +85,37 @@ test("a page whose process ended is loaded anew, and asked about when it goes on
   await app.close();
 });
 
+test("a page that hangs is asked about while it does, and opened anew at the person's word", async () => {
+  const { app, page } = await launch(home());
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ dialog }) => {
+    const asked: string[] = [];
+    Object.assign(globalThis, { asked });
+    // The first is left open until the page is there again; the second is answered with "Open Again".
+    dialog.showMessageBox = ((_over: unknown, { message, signal }: { message: string; signal: AbortSignal }) => {
+      asked.push(message);
+      if (asked.length > 1) return Promise.resolve({ response: 0, checkboxChecked: false });
+      return new Promise((done) => signal.addEventListener("abort", () => (asked.push("gone"), done({ response: 1, checkboxChecked: false }))));
+    }) as unknown as typeof dialog.showMessageBox;
+  });
+  const asked = () => app.evaluate(() => (globalThis as unknown as { asked: string[] }).asked);
+  // Chromium's own word for it, which it keeps back where a debugger is attached, as here.
+  const says = (what: "unresponsive" | "responsive") => app.evaluate(({ BrowserWindow }, what) => void BrowserWindow.getAllWindows()[0].webContents.emit(what), what);
+  await says("unresponsive");
+  await says("responsive");
+  expect(await asked()).toEqual(["Moose isn't responding", "gone"]);
+  const id = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.getOSProcessId());
+  const before = await id();
+  page.evaluate(() => void setTimeout(() => { for (;;); })).catch(() => {});
+  await page.waitForTimeout(500);
+  await says("unresponsive");
+  await expect.poll(async () => ![0, before].includes(await id())).toBe(true);
+  const text = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.executeJavaScript("document.body?.innerText.length > 0"));
+  await expect.poll(text).toBe(true);
+  expect(await asked()).toEqual(["Moose isn't responding", "gone", "Moose isn't responding"]);
+  await app.close();
+});
+
 test("a page that ended twice in the tray is there again once the window is opened", async () => {
   const { app } = await launch(home({ closeToTray: true }));
   await expect.poll(() => seen(app)).toBe(true);

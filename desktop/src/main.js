@@ -788,8 +788,9 @@ ipcMain.handle("moose:forget-server", (event, /** @type {unknown} */ origin) => 
 ipcMain.handle("moose:to-front", (event) => {
   if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
   const window = BrowserWindow.fromWebContents(event.sender);
-  if (window?.isMinimized()) window.restore();
-  window?.show();
+  if (!window) return;
+  if (window.isMinimized()) window.restore();
+  window.show();
 });
 
 const idle = idleClock(powerMonitor, { wayland: process.platform === "linux" && (process.env.XDG_SESSION_TYPE === "wayland" || !!process.env.WAYLAND_DISPLAY) });
@@ -990,6 +991,7 @@ if (!app.requestSingleInstanceLock()) {
     // One that ended twice while hidden (`pageEnded`) isn't waited for any longer.
     win.on("show", () => win?.webContents.isCrashed() && win.webContents.reload());
     win.webContents.on("render-process-gone", (_event, { reason }) => pageEnded(reason));
+    askWhileHung(win);
     // The page counted them, and another starts anew: one of another server, or the setup page, which has none.
     win.webContents.on("did-navigate", () => showUnread(0));
     const stayHidden = hidden && !opened;
@@ -1037,6 +1039,44 @@ if (!app.requestSingleInstanceLock()) {
         detail: "What was sent is safe. If this goes on, close other programs, as the computer may be short of memory, or restart it.",
       })
       .then(({ response }) => (response === 0 ? reload() : app.quit()));
+  };
+  /// The page hangs, and takes nothing the person does, "Reload" in the menu
+  /// included: they are asked, and asked again while it goes on.
+  const askWhileHung = (/** @type {BrowserWindow} */ over) => {
+    const contents = over.webContents;
+    /// Ends the question once the page is there again.
+    /** @type {AbortController | null} */
+    let hung = null;
+    const ask = async (/** @type {AbortController} */ now) => {
+      if (now.signal.aborted || quitting) return;
+      const { response } = await dialog.showMessageBox(over, {
+        type: "warning",
+        buttons: ["Open Again", "Wait"],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+        message: `${APP} isn't responding`,
+        detail: "You can wait, or open the page again. That ends a call you're in. What was sent is safe.",
+        signal: now.signal,
+      });
+      if (now.signal.aborted) return;
+      if (response === 1) return void setTimeout(ask, 30_000, now);
+      // The person's own word, so `pageEnded` needn't ask once more.
+      endedAt = 0;
+      contents.forcefullyCrashRenderer();
+    };
+    const ended = () => {
+      hung?.abort();
+      hung = null;
+    };
+    contents.on("unresponsive", () => {
+      if (hung) return;
+      hung = new AbortController();
+      void ask(hung);
+    });
+    contents.on("responsive", ended);
+    contents.on("render-process-gone", ended);
+    over.on("closed", ended);
   };
   nativeTheme.on("updated", () => win?.setBackgroundColor(ground()));
   // Only the window's own page: one an account moves in is another server's, with a choice of its own.
