@@ -10794,7 +10794,6 @@ mod tests {
                 let old = pb::Entries {
                     entries: vec![built.log[0].clone()],
                     head: Some(head.clone()),
-                    ..Default::default()
                 };
                 e.receive(&answered(id, Reply::Entries(old)), at).unwrap();
             }
