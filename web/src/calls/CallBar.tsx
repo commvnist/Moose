@@ -23,7 +23,7 @@ import { client } from "../session";
 import { orSay } from "../ui/Notice";
 import { Popover } from "../ui/Popover";
 import { CallDevices } from "../VoiceSettings";
-import { hotkeyName, useVoiceSettings } from "../voice";
+import { hotkeyName, setVoiceSettings, useVoiceSettings } from "../voice";
 import { Connection, QualityBars } from "./CallPerson";
 import { calls, useCall, useRings } from "./live";
 import "../calls.css";
@@ -289,10 +289,29 @@ export function CallWords() {
         </small>
       )}
       {here && (call.cameraStopped || call.sharingStopped) && <Stopped camera={call.cameraStopped} sharing={call.sharingStopped} />}
+      {here && call.weak && <Weak saves={call.weak === "saves"} />}
       {call.audioBlocked && (
         <button type="button" className="primary call-sound" onClick={() => void calls.startAudio()}>
           Turn sound on
         </button>
+      )}
+    </div>
+  );
+}
+
+/// The connection carries the call badly, and what may help where it can.
+function Weak({ saves }: { saves: boolean }) {
+  return (
+    <div className="call-stopped">
+      <small role="status">
+        {`Your connection is weak, so you and the others may not hear each other well.${saves ? " Sending less data may help." : ""}`}
+      </small>
+      {saves && (
+        <div className="call-ways">
+          <button type="button" onClick={() => setVoiceSettings({ quality: "low" })}>
+            Use less data
+          </button>
+        </div>
       )}
     </div>
   );

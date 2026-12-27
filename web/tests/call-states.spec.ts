@@ -404,6 +404,39 @@ test("a call through which nothing comes says so before LiveKit does, and that i
   await expect.poll(() => heard(app)).toBe(true);
 });
 
+test("a connection too weak for the call is said to be, with less data as a way on where it can be had", async ({ page }) => {
+  const app = await open(page);
+  await talking(app);
+  const words = "Your connection is weak";
+  const less = app.bar.getByRole("button", { name: "Use less data" });
+  const quality = (name: string) => app.lk(`(lk) => { lk.room.localParticipant.connectionQuality = "${name}"; lk.room.handlers.ConnectionQualityChanged(); }` as never);
+  // For a moment only.
+  await quality("poor");
+  await page.clock.runFor(4_000);
+  await quality("good");
+  await page.clock.runFor(4_000);
+  await quality("poor");
+  await page.clock.runFor(4_000);
+  await expect(app.bar).not.toContainText(words);
+  await page.clock.runFor(4_000);
+  await expect(app.bar).toContainText(`${words}, so you and the others may not hear each other well. Sending less data may help.`);
+  // Someone whose app can't open it: less can't be sent.
+  await app.lk((lk) => { lk.old = ["bea"]; lk.room.enter("bea"); });
+  await page.clock.runFor(500);
+  await expect(less).toHaveCount(0);
+  await expect(app.bar).toContainText(words);
+  await app.lk((lk) => { lk.room.leave("bea"); });
+  await page.clock.runFor(500);
+  await less.click();
+  await expect.poll(() => app.lk((lk) => lk.bitrates.at(-1))).toBe(24_000);
+  await page.clock.runFor(500);
+  await expect(less).toHaveCount(0);
+  await expect(app.bar).toContainText(words);
+  await quality("good");
+  await page.clock.runFor(12_000);
+  await expect(app.bar).not.toContainText(words);
+});
+
 test("the microphone and speaker chosen are used whenever they are there", async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem("moose.voice", JSON.stringify({ microphone: "headset", speaker: "headset" }));

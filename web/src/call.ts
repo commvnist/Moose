@@ -142,6 +142,10 @@ function validFrom(token: string): number {
   }
 }
 
+/// How long the call server has to find this device's connection poor, or fine
+/// again, before that is said or no longer said.
+const WEAK_MS = 6_000;
+
 /// How long after connecting a call may still be setting up its group.
 const JOINING_MS = 5_000;
 
@@ -285,6 +289,8 @@ interface Live {
   joined: boolean;
   /// When it first connected, in ms.
   joinedAt: number;
+  /// Since when the connection has been other than what `state.weak` says.
+  weakSince: number | null;
   /// Since when the system has kept the microphone silent.
   takenSince: number | null;
   /// The person was told so.
@@ -612,6 +618,7 @@ export class Calls {
       mutedBeforeDeafen: rejoin?.mutedBeforeDeafen ?? null,
       talking: false,
       mutedSpeech: false,
+      weak: null,
       audioBlocked: false,
       encrypted: null,
       participants: [],
@@ -672,6 +679,7 @@ export class Calls {
       screenSounds: new Map(),
       joined: false,
       joinedAt: 0,
+      weakSince: null,
       takenSince: null,
       taken: false,
       drops: 0,
@@ -1521,6 +1529,7 @@ export class Calls {
     let changed = this.gate(live);
     if (changed) this.resize(live);
     this.listenForQuiet(live);
+    changed = this.weigh(live, now) || changed;
     changed = this.measureOwn(live, now) || changed;
     for (const p of live.state.participants) {
       const meter = live.meters.get(p.device);
@@ -1565,6 +1574,22 @@ export class Calls {
       this.tellRoom(live, true);
       void this.syncMicrophone(live).then(() => this.changed());
     }
+  }
+
+  /// Notes a connection too poor for the call, which goes on all the same,
+  /// and whether less data can be had from here. True if what shows changed.
+  private weigh(live: Live, now: number): boolean {
+    const { room, state } = live;
+    const quality = room?.localParticipant.connectionQuality;
+    const poor = quality === "poor" || quality === "lost";
+    if (poor === (state.weak !== null)) live.weakSince = null;
+    else live.weakSince ??= now;
+    const over = live.weakSince !== null && now - live.weakSince >= WEAK_MS;
+    const saves = !!room && state.canSpeak && !state.muted && voiceSettings().quality !== "low" && allOpen(room);
+    const weak = (state.weak !== null) !== over ? (saves ? "saves" : "plain") : null;
+    if (weak === state.weak) return false;
+    state.weak = weak;
+    return true;
   }
 
   /// Reads this device's own microphone: whether it is speaking, and
