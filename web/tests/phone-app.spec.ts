@@ -376,6 +376,9 @@ const keptNames = (page: Page) =>
     () =>
       new Promise<number>((done) => {
         const opening = indexedDB.open("moose-typed", 1);
+        // Before the app has made it: looking makes none, or the app finds it empty.
+        opening.onupgradeneeded = () => opening.transaction!.abort();
+        opening.onerror = () => done(0);
         opening.onsuccess = () => {
           const count = opening.result.transaction("names").objectStore("names").count();
           count.onsuccess = () => (opening.result.close(), done(count.result));

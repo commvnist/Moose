@@ -167,9 +167,10 @@ function film(picture: Buffer, { far = false, sizes = "stsz" } = {}) {
 }
 
 test("a film loses its places, times, maker and names, where they stand, and plays the same", async ({ page }) => {
-  test.skip(!CHROMIUM, "neither Firefox nor WebKit opens this film before it is cleaned either");
   const picture = await frame(page);
   for (const how of [{}, { far: true }, { sizes: "stz2" }]) {
+    // Neither Firefox nor WebKit opens this one before it is cleaned either.
+    if (how.sizes && !CHROMIUM) continue;
     const dirty = film(picture, how);
     const before = await seen(page, dirty, "video/mp4");
     const left = await clean(dirty, "video/mp4");
@@ -240,7 +241,6 @@ function inPieces(picture: Buffer, says: "sample" | "piece" | "film", from: "pie
 }
 
 test("a film that comes in pieces loses what none of them names, and plays the same", async ({ page }) => {
-  test.skip(!CHROMIUM, "neither Firefox nor WebKit opens this film before it is cleaned either");
   const picture = await frame(page);
   for (const says of ["sample", "piece", "film"] as const)
     for (const from of ["piece", "file", "before"] as const) {

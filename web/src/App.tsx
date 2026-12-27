@@ -20,7 +20,7 @@ import { calls, useCallSounds, useInCall } from "./calls/live";
 import { Ringing } from "./calls/Ringing";
 import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { seedSteps, useOnePane, usePlace } from "./steps";
-import { LeftOpenNotices, letBe } from "./TakenOver";
+import { CommunityNotices, letBe, stillThereOf } from "./TakenOver";
 import { stepAtStart, useBack } from "./ui/back";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useTitle } from "./title";
@@ -180,6 +180,7 @@ import type {
   Role,
   Screen,
   ServerTab,
+  StillThere,
   ThreadRef,
   Verification,
   Webhook,
@@ -3131,7 +3132,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     <>
       {/* Each server its own: a lost connection is one that server had. */}
       {!screen.storageFails && <ConnectionBanner key={screen.host} connection={screen.connection} shutOut={screen.shutOut} />}
-      <LeftOpenNotices key={`open ${screen.host}`} screen={screen} community={community} />
+      <CommunityNotices key={`open ${screen.host}`} screen={screen} />
     </>
   );
   const remove =
@@ -5330,6 +5331,7 @@ function Conversation({
             blocked={blocked}
             webhooks={webhooks}
             reveal={canDelete}
+            stillThere={stillThere}
             name={channel.name}
             onOpen={community.onThread}
           />
@@ -5537,6 +5539,7 @@ function Posts({
   blocked,
   webhooks,
   reveal,
+  stillThere,
   name,
   onOpen,
 }: {
@@ -5552,6 +5555,7 @@ function Posts({
   webhooks: Webhook[];
   /// May see what a rule hides.
   reveal: boolean;
+  stillThere: StillThere[] | undefined;
   name: string;
   onOpen: (id: number) => void;
 }) {
@@ -5596,6 +5600,7 @@ function Posts({
                   sender={label(members.get(m.sender))}
                   blocked={blocked.has(m.sender) && m.webhook == null}
                   reveal={reveal}
+                  undone={!shown.gone && !m.deleting && !!stillThereOf(stillThere, m)}
                   onOpen={open}
                 />
               </Row>
@@ -5614,6 +5619,7 @@ const Post = memo(function Post({
   sender,
   blocked,
   reveal,
+  undone,
   onOpen,
 }: {
   shown: Shown;
@@ -5624,6 +5630,8 @@ const Post = memo(function Post({
   sender: string;
   blocked: boolean;
   reveal: boolean;
+  /// A moderator had deleted it, and it is there again.
+  undone: boolean;
   onOpen: (id: number) => void;
 }) {
   return (
@@ -5657,6 +5665,7 @@ const Post = memo(function Post({
         )}
         <span>{replies === 1 ? "1 reply" : `${replies} replies`}</span> · {when} {!gone && <TimerMark message={m} />}
       </small>
+      {undone && <small className="undone">Its deletion was lost</small>}
     </button>
   );
 });

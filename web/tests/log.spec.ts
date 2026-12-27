@@ -1,6 +1,7 @@
 // The list of messages on a history of 100,000, in a real browser: the page
 // as it is, on a made-up worker (tests/fake/client.ts), with no server.
 
+import { createHash } from "node:crypto";
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
@@ -377,46 +378,112 @@ test("what a webhook posted, or was said to have, never shows as its sender's ow
   await expect(page.getByRole("textbox", { name: "Edit your message" })).toHaveValue("my words");
 });
 
-test("what stands open again since a server failed is said until each is closed or left so", async ({ page }) => {
-  await open(page, "n=30");
-  const kinds = ["invite", "webhook", "webhookAddress", "joining"] as const;
-  const show = (left: readonly string[]) =>
-    page.evaluate((left) => {
+/// What the made-up community has of ways in that stand open again, and webhook 7,
+/// "Deploys", whose secret's hash is `hash`.
+const showOpen = (page: Page, left: readonly string[], hash = "old") =>
+  page.evaluate(
+    ([left, tokenHash]) => {
       const { fake } = window as unknown as { fake: Fake };
       const { view } = fake.screen;
-      const leftOpen = left.map((kind) => ({ id: `the ${kind}`, kind, invite: kind === "invite" ? "code" : null, webhook: kind.startsWith("webhook") ? 7 : null, by: "aa", text: `Ben had closed the ${kind}. It is open again.` }));
-      fake.set({ view: { ...view!, leftOpen: leftOpen as never, community: { ...view!.community!, webhooks: [{ id: 7, name: "Deploys", channel: 1, tokenHash: "old", maker: view!.me }] as never } } });
-    }, left);
-  const acted = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.acted);
+      const leftOpen = left.map((kind) => ({ id: `the ${kind}`, kind, invite: kind === "invite" ? "code" : null, webhook: kind.startsWith("webhook") ? 7 : null, by: "aa", text: `Ben had closed the ${kind}. That was lost when the server failed: it is open again at the server that took over, for anybody who has it.` }));
+      const members = view!.community!.members.map((m) => (m.id === view!.me ? { ...m, owner: true } : m));
+      fake.set({ view: { ...view!, leftOpen: leftOpen as never, community: { ...view!.community!, members, permissions: 1, webhooks: [{ id: 7, name: "Deploys", channel: 1, tokenHash, maker: view!.me }] as never } } });
+    },
+    [left, hash] as const,
+  );
+const acted = (page: Page) => page.evaluate(() => (window as unknown as { fake: Fake }).fake.acted);
+/// The hash the server keeps of the secret that `action` gave a webhook.
+const hashOf = (action: unknown) =>
+  createHash("sha256")
+    .update(Buffer.from((action as { token: string }).token, "base64url"))
+    .digest("base64url");
+
+test("what stands open again since a server failed is said, one at a time, until each is closed or left so", async ({ page }) => {
+  await open(page, "n=30");
   const notices = page.getByRole("region", { name: "Open again since the server failed" });
+  const notice = notices.getByRole("status");
   await expect(notices).toHaveCount(0);
   await tell(page, (fake) => fake.answer({ linkTo: { link: "https://chat.example/" } }));
-  await show(kinds);
-  for (const kind of kinds) await expect(notices.getByRole("status").filter({ hasText: `the ${kind}.` })).toBeVisible();
-  const of = (kind: string) => notices.getByRole("status").filter({ hasText: `the ${kind}.` });
-  // It stays until the engine says that it is closed.
-  await of("invite").getByRole("button", { name: "Cancel link" }).click();
-  await of("webhook").getByRole("button", { name: "Delete webhook" }).click();
-  await of("joining").getByRole("button", { name: "Let people in by invite only" }).click();
-  await expect.poll(acted).toEqual([{ kind: "revokeInvite", invite: "code" }, { kind: "deleteWebhook", webhook: 7 }, { kind: "closeJoining" }]);
-  await expect(of("invite")).toBeVisible();
-  await of("invite").getByRole("button", { name: "Leave it open" }).click();
+  await showOpen(page, ["invite", "webhook", "joining", "webhookAddress"]);
+  await expect(notice).toHaveCount(1);
+  await expect(notice).toContainText("the invite.");
+  await expect(notice).toContainText("3 more");
+  // It stays until the engine says that it is closed, and what is pressed keeps the focus until then.
+  await notice.getByRole("button", { name: "Cancel link" }).click();
+  await expect.poll(() => acted(page)).toEqual([{ kind: "revokeInvite", invite: "code" }]);
+  await expect(notice).toContainText("the invite.");
+  await expect(notice.getByRole("button", { name: "Cancel link" })).toBeFocused();
+  await notice.getByRole("button", { name: "Leave it open" }).click();
   expect(await page.evaluate(() => (window as unknown as { fake: Fake }).fake.left)).toEqual([`${new URL(page.url()).host} the invite`]);
-  // A new URL is there to copy, also once the old one's notice is gone.
-  await of("webhookAddress").getByRole("button", { name: "Make new URL" }).click();
-  await expect.poll(async () => (await acted()).length).toBe(4);
-  const { token } = (await acted())[3] as { token: string };
-  await page.evaluate(async (token) => {
-    const { fake } = window as unknown as { fake: Fake };
-    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", Uint8Array.from(atob(token.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0))));
-    const tokenHash = btoa(String.fromCharCode(...hash)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-    const { view } = fake.screen;
-    fake.set({ view: { ...view!, leftOpen: [], community: { ...view!.community!, webhooks: view!.community!.webhooks.map((w) => ({ ...w, tokenHash })) } } });
-  }, token);
-  await expect(notices.getByRole("status")).toHaveCount(0);
-  await expect(notices.getByLabel("URL of Deploys")).toHaveValue(`https://chat.example/v1/hooks/7/${token}`);
-  await notices.getByRole("button", { name: "Done" }).click();
+  // The next one has the focus.
+  await showOpen(page, ["webhook", "joining", "webhookAddress"]);
+  await expect(notice).toContainText("the webhook.");
+  await expect(notice.getByRole("button", { name: "Delete webhook" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await showOpen(page, ["joining", "webhookAddress"]);
+  await expect(notice.getByRole("button", { name: "Let people in by invite only" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => acted(page)).toEqual([{ kind: "revokeInvite", invite: "code" }, { kind: "deleteWebhook", webhook: 7 }, { kind: "closeJoining" }]);
+  await showOpen(page, ["webhookAddress"]);
+  await expect(notice).not.toContainText("more");
+  // The old URL is dead now: the new one is there, whatever channel is looked at, until the person has it.
+  await notice.getByRole("button", { name: "Make new URL" }).click();
+  await expect.poll(async () => (await acted(page)).length).toBe(4);
+  const action = (await acted(page))[3] as unknown as { token: string };
+  await showOpen(page, [], hashOf(action));
   await expect(notices).toHaveCount(0);
+  const fresh = page.getByRole("region", { name: "New webhook URL" });
+  const url = fresh.getByLabel("URL of Deploys");
+  await expect(url).toHaveValue(`https://chat.example/v1/hooks/7/${action.token}`);
+  await expect(url).toBeFocused();
+  await expect(fresh).toContainText("it is gone once this page is closed, locked or loaded again");
+  await page.getByRole("button", { name: "design", exact: true }).click();
+  await expect(page.getByRole("log", { name: "Messages in design" })).toBeVisible();
+  await expect(url).toHaveValue(`https://chat.example/v1/hooks/7/${action.token}`);
+  await fresh.getByRole("button", { name: "Done" }).click();
+  await expect(fresh).toHaveCount(0);
+  await expect(page.getByRole("textbox", { name: "Message #design" })).toBeFocused();
+});
+
+test("a webhook's new URL that wasn't copied is still there once the settings are closed", async ({ page }) => {
+  await open(page, "n=30");
+  await tell(page, (fake) => fake.answer({ linkTo: { link: "https://chat.example/" } }));
+  await showOpen(page, []);
+  await page.getByRole("button", { name: "Community settings" }).click();
+  const settings = page.getByRole("dialog").first();
+  await settings.getByRole("button", { name: "Webhooks" }).click();
+  await settings.getByRole("button", { name: "New URL" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Make new URL" }).click();
+  await expect.poll(async () => (await acted(page)).length).toBe(1);
+  await showOpen(page, [], hashOf((await acted(page))[0]));
+  await expect(settings.getByLabel("URL of Deploys")).toHaveValue(/hooks\/7\/./);
+  await settings.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(page.getByRole("region", { name: "New webhook URL" }).getByLabel("URL of Deploys")).toHaveValue(/hooks\/7\/./);
+});
+
+test("several things that stand open leave a small screen with large text room for the messages", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  await open(page, "n=30");
+  await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
+  await showOpen(page, ["invite", "webhook", "webhookAddress", "joining"]);
+  await expect(page.locator(".left-open .notice").first()).toBeVisible();
+  const { height } = (await page.getByRole("log").boundingBox())!;
+  expect(height).toBeGreaterThan(125);
+});
+
+test("a forum's list says of a post that its deletion was lost", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake };
+    const { view, messages } = fake.screen;
+    const { ref } = messages[1].find((m) => m.id === 29)!;
+    const channels = view!.community!.channels.map((c) => ({ ...c, forum: c.id === 1, canManageMessages: true }));
+    const stillThere = [{ id: "a", channel: 1, message: "28", ref: ref ?? null, by: null }];
+    fake.set({ messages: { ...messages, 1: messages[1].map((m) => ({ ...m, title: `Post ${m.id}` })) }, view: { ...view!, community: { ...view!.community!, channels }, stillThere } } as never);
+  });
+  const posts = page.getByRole("list", { name: "Posts in general" }).getByRole("listitem");
+  await expect(posts.filter({ hasText: "Its deletion was lost" })).toHaveCount(1);
+  await expect(posts.filter({ hasText: "Its deletion was lost" })).toContainText("Post 29");
 });
 
 test("a message whose deletion was lost says so at itself, and is deleted again or kept", async ({ page }) => {
@@ -444,6 +511,14 @@ test("a message whose deletion was lost says so at itself, and is deleted again 
   await expect(page.getByText(lost)).toHaveCount(2);
   await row(30).getByRole("button", { name: "Keep" }).click();
   expect(await page.evaluate(() => (window as unknown as { fake: Fake }).fake.left)).toEqual([`${new URL(page.url()).host} b`]);
+  // Once it is so, its row has the focus.
+  await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake };
+    const { view } = fake.screen;
+    fake.set({ view: { ...view!, stillThere: view!.stillThere!.filter((s) => s.id !== "b") } });
+  });
+  await expect(row(30)).not.toContainText(lost);
+  await expect(row(30)).toBeFocused();
   await row(29).getByRole("button", { name: "Delete again" }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Delete" }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as { fake: Fake }).fake.acted)).toEqual([{ kind: "deleteMessage", channel: 1, id: 29 }]);

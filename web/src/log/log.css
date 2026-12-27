@@ -1143,9 +1143,9 @@ div.replied {
 /* -- Very large text on a phone --------------------------------------------------------- */
 
 /* Words get the width: a picture has the text go around it, and the field
-   stands above its buttons. By the text size chosen here too, which a query
-   of the window can't tell. */
-@container shell (max-width: 17rem) {
+   stands above its buttons. By the text size chosen here too and by what
+   the lists beside leave, neither of which a query of the window can tell. */
+@container conversation (max-width: 17rem) {
   .messages {
     padding-inline: var(--space-4);
   }
@@ -1178,7 +1178,10 @@ div.replied {
   .reactions {
     clear: both;
   }
+}
 
+/* Its buttons, which grow with a finger, leave it no 9 letters beside them. */
+@container conversation (max-width: 20rem) {
   .composer {
     flex-wrap: wrap;
     justify-content: flex-end;

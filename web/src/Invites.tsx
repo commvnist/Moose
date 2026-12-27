@@ -229,9 +229,12 @@ export function InviteDialog({
         ) : (
           <p className="muted">Making a link…</p>
         )}
-        <button type="button" className="link start" aria-expanded={options} onClick={() => setOptions(!options)}>
-          Options
-        </button>
+        {/* Not before the link: that comes over it, and a press as it moved would be lost. */}
+        {(first || firstError || options) && (
+          <button type="button" className="link start" aria-expanded={options} onClick={() => setOptions(!options)}>
+            Options
+          </button>
+        )}
         {options && standing && (
           <section className="stack">
             <h3 className="dialog-section">A link that doesn't expire</h3>
@@ -279,8 +282,12 @@ export function InviteDialog({
 
 /// `main` marks the link the dialog was opened for, so its button is the
 /// dialog's main one.
-export function CopyLink({ link, label, main = false }: { link: string; label: string; main?: boolean }) {
+export function CopyLink({ link, label, main = false, onCopied }: { link: string; label: string; main?: boolean; onCopied?: () => void }) {
   const copying = useCopy(link, "link");
+  const { copied } = copying;
+  useEffect(() => {
+    if (copied) onCopied?.();
+  }, [copied]);
   return (
     <>
       <div className="row">
