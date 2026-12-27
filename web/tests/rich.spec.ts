@@ -147,6 +147,20 @@ test("a deleted message says nothing more, and shows only as the place of a thre
   expect(fold(list, ALICE, false).map((s) => s.message.id)).toEqual([1, 2, 5, 6]);
 });
 
+test("a reply to a message that disappeared or was removed unseen says so, and one's own edit on its way shows", () => {
+  const list = [
+    message(1, ALICE, "", { deleted: true, disappeared: true }),
+    message(2, ALICE, "", { deleted: true, hidden: true }),
+    message(3, BOB, "to the first", { replyTo: 1, targetRef: "r1" }),
+    message(4, BOB, "to the second", { replyTo: 2, targetRef: "r2" }),
+    message(5, ALICE, "helo", { saving: { text: "hello", emoji: [], previews: [] } }),
+  ];
+  const shown = fold(list, ALICE, false);
+  expect(shown.map((s) => s.message.id)).toEqual([3, 4, 5]);
+  expect(shown.map((s) => s.replied)).toEqual(["disappeared", null, undefined]);
+  expect(shown[2]).toMatchObject({ text: "hello", edited: true, current: list[4] });
+});
+
 test("a deletion by one person never stands for another's message", () => {
   expect(deletionKey("a".repeat(64), "r1")).not.toBe(deletionKey("b".repeat(64), "r1"));
 });

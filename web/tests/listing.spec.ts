@@ -26,6 +26,7 @@ interface Row {
 }
 
 interface Stands {
+  me: string;
   pages: ChatMessage[];
   loaded: ChatMessage[];
   online: boolean;
@@ -41,11 +42,13 @@ const rowOf = (online: boolean) => (shown: Shown): Row => ({ shown, ...(shown.me
 const hides = (s: Stands) => (m: ChatMessage) => s.blocked.has(m.sender) && m.webhook == null && !s.unhidden.has(m.id);
 const rootOf = (s: Stands, shown: Shown[]) => shown.find((x) => x.message.id === s.root)?.message ?? null;
 
-/// Everything gone through, with nothing kept.
+/// Everything gone through, with nothing kept. What one message shows is
+/// worked out by the same `shownOf` either way, so a fault in that goes
+/// unseen here: rich.spec.ts and blocked.spec.ts hold it to fixed examples.
 function whole(s: Stands) {
   const ids = new Set(s.pages.map((m) => m.id));
   const all = [...s.pages, ...s.loaded.filter((m) => !ids.has(m.id))].sort((a, b) => a.id - b.id);
-  const shown = fold(all, ME, s.online, s.blocked);
+  const shown = fold(all, s.me, s.online, s.blocked);
   const root = rootOf(s, shown);
   const here = root ? [root, ...repliesOf(root, all)] : s.threaded ? s.pages.filter((m) => !m.thread) : all;
   const listedIds = new Set(here.map((m) => m.id));
@@ -173,6 +176,21 @@ function happenings(seed: number) {
       return !m || !s.threaded || s.loaded.some((x) => x.id === m.id) ? s : { ...s, loaded: [...s.loaded, s.pages.find((x) => x.id === m.id) ?? m] };
     }],
     [1, "those fetched go", (s) => ({ ...s, loaded: [] })],
+    [1, "another is me", (s) => ({ ...s, me: pick(PEOPLE)! })],
+    [1, "all is read anew", (s) => {
+      // As from another server: the same messages, none the same object.
+      const anew = (list: ChatMessage[]) => list.map((m) => structuredClone(m));
+      const read = { ...s, pages: anew(s.pages), loaded: anew(s.loaded) };
+      for (const m of read.pages) if (kept.has(m.id)) kept.set(m.id, m);
+      return read;
+    }],
+    [4, "one arrives in a thread, whose first message counts it", (s) => {
+      const root = plain(s);
+      if (!root || root.thread || !root.hash) return s;
+      const told = arrive(change(s, root, { replies: (root.replies ?? 0) + 1, lastReplyAt: next * 40 }), 1);
+      const m = told.pages.at(-1)!;
+      return change(told, m, { thread: { id: root.id, hash: root.hash } });
+    }],
     [1, "nothing changes", (s) => ({ ...s, pages: [...s.pages] })],
   ];
   const times = ways.flatMap((way) => Array.from({ length: way[0] }, () => way));
@@ -184,9 +202,9 @@ for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
     const happens = happenings(seed);
     const listing = new Listing<Row>();
     const seen = new Set<string>();
-    let s: Stands = { pages: [], loaded: [], online: true, blocked: new Set(), unhidden: new Set(), root: null, threaded: seed % 4 !== 0, span: null };
+    let s: Stands = { me: ME, pages: [], loaded: [], online: true, blocked: new Set(), unhidden: new Set(), root: null, threaded: seed % 4 !== 0, span: null };
     let hidden = hides(s);
-    let before: Shown[] = [];
+    let before = listing.shown([], [], ME, true, s.blocked);
     let counts = listing.folding.counts;
     let told = new Map<number, number>();
     for (let step = 0; step < 1500; step++) {
@@ -195,7 +213,7 @@ for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
       s = act(s);
       if (s.blocked !== was.blocked || s.unhidden !== was.unhidden) hidden = hides(s);
       const right = whole(s);
-      const shown = listing.shown(s.pages, s.loaded, ME, s.online, s.blocked);
+      const shown = listing.shown(s.pages, s.loaded, s.me, s.online, s.blocked);
       const root = rootOf(s, shown);
       const span = root ? null : s.span;
       const listed = listing.listed(shown, root, s.threaded, span);
@@ -208,7 +226,7 @@ for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
       for (const m of right.all) {
         const { folding } = listing;
         const is = [folding.counts.get(m.id) ?? 0, folding.wroteIn(m.id), m.thread ? 0 : folding.lastActivity(m)];
-        const should = [right.counts.get(m.id) ?? 0, right.all.some((r) => r.thread?.id === m.id && r.sender === ME), m.thread ? 0 : right.moved.get(m.id)];
+        const should = [right.counts.get(m.id) ?? 0, right.all.some((r) => r.thread?.id === m.id && r.sender === s.me), m.thread ? 0 : right.moved.get(m.id)];
         if (!isDeepStrictEqual(is, should)) expect(is, `${at}, message ${m.id}`).toEqual(should);
       }
       // A message that shows as it did is the object it was, and so is the
@@ -226,6 +244,25 @@ for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
     expect(seen.size).toBeGreaterThan(14);
   });
 }
+
+test("more changed at once than is worked out one by one shows as going through all of it does", () => {
+  const message = (id: number, more: Partial<ChatMessage> = {}): ChatMessage => ({ id, channel: 1, sender: PEOPLE[id % 4], sentAt: id, serverTime: id, text: `text ${id}`, attachments: [], ref: `r${id}`, hash: `h${id}`, ...more });
+  const listing = new Listing<Row>();
+  const nobody: ReadonlySet<string> = new Set();
+  const show = (pages: ChatMessage[]) => {
+    const shown = listing.shown(pages, NONE, ME, true, nobody);
+    expect(isDeepStrictEqual(shown, fold(pages, ME, true)), "all of it").toBe(true);
+    return shown;
+  };
+  // 3,000 that answer the first, which is then changed: all of them quote it.
+  const pages = [message(1), ...Array.from({ length: 6000 }, (_, i) => message(i + 2, i % 2 ? { replyTo: 1, targetRef: "r1" } : {}))];
+  const first = show(pages);
+  const edited = show([...pages, message(7000, { edit: { target: 1 }, targetRef: "r1", sender: PEOPLE[1], text: "changed" })]);
+  expect(edited.filter((s, i) => s !== first[i])).toHaveLength(3001);
+  // 1,500 places at once, each of its own.
+  const marked = show(pages.map((m, i) => (i % 4 === 0 ? { ...m, mention: true } : m)));
+  expect(marked[1]).toBe(first[1]);
+});
 
 test("a list that isn't by id shows as going through all of it does", () => {
   const message = (id: number, more: Partial<ChatMessage> = {}): ChatMessage => ({ id, channel: 1, sender: "ada", sentAt: id, serverTime: id, text: `text ${id}`, attachments: [], ref: `r${id}`, hash: `h${id}`, ...more });
