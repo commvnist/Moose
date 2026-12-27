@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.Configuration;
 import android.net.Uri;
 import android.os.Bundle;
 import android.webkit.WebSettings;
@@ -143,6 +144,17 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    /** Another size of text, say: made anew for it, the activity would end a call. */
+    @Override
+    public void onConfigurationChanged(Configuration now) {
+        super.onConfigurationChanged(now);
+        // A WebView looks at the phone's size of text only as it is made.
+        int percent = Math.round(now.fontScale * 100);
+        WebSettings settings = bridge.getWebView().getSettings();
+        if (settings.getTextZoom() != percent) settings.setTextZoom(percent);
+        move.textSized(percent);
+    }
+
     public void onDestroy() {
         call.end();
         move.destroyed();

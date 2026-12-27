@@ -257,6 +257,11 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
     }
 
     private void back() {
+    /** The phone's size of text is another. */
+    void textSized(int percent) {
+        if (page != null) page.getSettings().setTextZoom(percent);
+    }
+
         if (moves.arrived() || page == null) return;
         // A question the page asks is a step in its history (web/src/ui/back.ts).
         WebBackForwardList steps = page.copyBackForwardList();
