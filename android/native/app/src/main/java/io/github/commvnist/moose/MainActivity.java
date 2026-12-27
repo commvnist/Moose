@@ -56,7 +56,10 @@ public class MainActivity extends BridgeActivity {
         RoomWatch.beforeStart(this, asked);
         Themes.beforeStart(this);
         super.onCreate(savedInstanceState);
-        EdgeToEdge.enable(this);
+        // Making the first WebView has Android forget the theme that was just taken.
+        getDelegate().applyDayNight();
+        dress();
+        bridge.getWebView().dispatchConfigurationChanged(getResources().getConfiguration());
         Themes.buttons(getWindow());
         servers = new Servers(this);
         updates = new Updates(this);
@@ -151,10 +154,17 @@ public class MainActivity extends BridgeActivity {
         room.stopped();
     }
 
+    /** What Android draws of this window, in the theme as it is now. */
+    private void dress() {
+        getWindow().setBackgroundDrawableResource(R.color.room_canvas);
+        EdgeToEdge.enable(this);
+    }
+
     /** Another size of text, say: made anew for it, the activity would end a call. */
     @Override
     public void onConfigurationChanged(Configuration now) {
         super.onConfigurationChanged(now);
+        dress();
         // A WebView looks at the phone's size of text only as it is made.
         int percent = Math.round(now.fontScale * 100);
         WebSettings settings = bridge.getWebView().getSettings();
