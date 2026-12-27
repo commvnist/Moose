@@ -231,12 +231,6 @@ const MOST_JOINTS = 20;
 /// of four. With more, it was made by a coder that writes its frames otherwise.
 const CUT_OF = 20;
 const MOST_CUT = 2_000;
-/// Under how many bytes a frame at `at` reaches back little: a quarter of what
-/// it can. A coder that had room to spare lends the next frame more.
-const littleBack = (b: Uint8Array, at: number) => (((b[at + 1] >> 3) & 3) === 3 ? 128 : 64);
-
-/// With so many bits a second or more a coder can lend the next frame hardly any.
-const FULL = 0xd0;
 
 /// The whole frames that start at `from`, one right after the other. All after
 /// them is no sound, whatever it is, and goes; more sound after that would go
@@ -245,24 +239,22 @@ const FULL = 0xd0;
 /// sound, so the last one is made silent. So is one before room or with notes
 /// in it, where a file that was cut may have been joined to another. An MP3
 /// tells more of such places: another one's first frame, sound that would go
-/// on into the next frame's, and a frame that uses next to nothing of the room
-/// the one before left. Each of these was held against what real coders write.
-/// What can stay is a note of numbers or of few words, or that much of one,
-/// before an MP3 that doesn't say how long it is: where that one begins in its
-/// middle, or has a coder that lends no room, or the highest rate. Nothing
-/// tells it from sound.
+/// on into the next frame's, and sound that doesn't end where its frame says
+/// ([`fits`]). Each of these was held against what real coders write: none of
+/// their frames goes for it. What can stay is a note in the place of sound
+/// that ends right by chance, as about one of twenty short ones does before an
+/// MP3 that begins in its middle, and any in one whose coder is of a kind not
+/// known here, that has more than a few such frames.
 function frames(b: Bytes, from: number): Bytes[] {
   const alike = frameAt(b, from)?.alike;
   let end = from;
   let last = from;
   const aac = (b[from + 1] & 0xf6) === 0xf0;
   const near: Near = [];
-  let [count, joints, reaching] = [0, 0, 0];
-  /// Those cut short, those in which something else stands in the sound's
-  /// place, and those before a likely start, which counts only where
-  /// most frames use the room before them; more than a few are how this one
-  /// was made.
-  const [cut, likely, other]: Near[][] = [[], [], []];
+  let [count, joints] = [0, 0];
+  /// Those cut short, and those in which something else stands in the sound's
+  /// place; more than a few are how this one was made.
+  const [cut, other]: Near[][] = [[], []];
   const silence = (near: Near, at: number, end: number) => {
     b.set(silent(b.slice(at, end)), at);
     // What of its sound stood in those before belongs to nothing now.
@@ -295,14 +287,11 @@ function frames(b: Bytes, from: number): Bytes[] {
           continue;
         }
         const left = held && own ? emptyRest(b, near, held.back) : 0;
-        if (held && held.back > 0) reaching++;
         // Before silence made here, it went on into the sound that was there.
         const silentNext = held?.back === 0 && held.bytes === 0 && b.subarray(at + 4, at + next.size).every((n) => n === 0);
         if (left < 0 && !silentNext && own!.bytes > 0) {
           if (cut.length <= MOST_CUT) cut.push(near.slice(-3 * NEAR));
         }
-        // Silence takes no room, and leaves what there was.
-        if (left > 0 && own!.bytes > 0 && held!.bytes > 0 && held!.back < littleBack(b, at) && (b[last + 2] & 0xf0) < FULL && likely.length <= MOST_JOINTS) likely.push(near.slice(-3 * NEAR));
         continue;
       }
     }
@@ -313,13 +302,7 @@ function frames(b: Bytes, from: number): Bytes[] {
     silence(near, last, end);
   }
   const few = (them: Near[]) => (them.length <= Math.min(MOST_CUT, count / 4, Math.max(MOST_JOINTS, count / CUT_OF)) ? them : []);
-  const joined = [
-    ...few(cut),
-    ...few(other),
-    // Not before the last frame, with which a coder ends as it can.
-    ...(2 * reaching > count && likely.length <= MOST_JOINTS ? likely.filter((near) => near.at(-1) !== last) : []),
-  ];
-  for (const near of joined) silence(near, near.at(-3)!, near.at(-1)!);
+  for (const near of [...few(cut), ...few(other)]) silence(near, near.at(-3)!, near.at(-1)!);
   need(last > from);
   if (!aac) silence(near, last, end);
   // Only now: until the sound after it was looked at, a frame holds what its

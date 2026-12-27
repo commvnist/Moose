@@ -475,13 +475,12 @@ test("of an MP3, an AAC or a FLAC only the sound is left, whatever stands around
 });
 
 /// A frame of an MP3 whose sound starts `back` bytes before it and takes
-/// `bytes`: noise, as its sound is to every program that doesn't play it, or
+/// `bytes`: tones of nothing and what coders fill up with, which are ones, or
 /// `sound` over and over.
-let seed = 1;
-function mp3Frame(back: number, bytes: number, sound?: number) {
+function mp3Frame(back: number, bytes: number, sound = 0xff) {
   const b = Buffer.alloc(417);
   b.set([0xff, 0xfb, 0x90, 0]);
-  for (let i = 4; i < Math.min(36 + bytes - back, 417); i++) b[i] = i < 36 ? 0 : (sound ?? (seed = (seed * 48_271) % 0x7fffffff) % 255);
+  for (let i = 4; i < Math.min(36 + bytes - back, 417); i++) b[i] = i < 36 ? 0 : sound;
   // Nine bits of where it starts, eleven of other things, then the length in
   // bits of each half of each channel, 59 apart.
   b[4] = back >> 1;
@@ -513,13 +512,13 @@ test("nothing is left in the frame before the place where another MP3 was joined
     const left = await silenced(...one, cut(note), info, ...two);
     expect(left.equals(last(cat(...one, quiet, info, ...two)))).toBe(true);
   }
-  // Before one that doesn't, where the one that was cut had left room for the next, as most do.
+  // Before one that doesn't, by where the sound ends.
   const script = Buffer.from("Запись сделала Анна Петрова");
   for (const note of [numbers, words, wide, script]) {
     const [one, two] = [sound(), sound()];
     expect((await silenced(...one, cut(note), ...two)).equals(last(cat(...one, quiet, ...two)))).toBe(true);
   }
-  // And where it hadn't: words still go.
+  // And where it takes all the room there is.
   for (const note of [words, wide, script, text("Anna Visser 0612345678")]) {
     const [one, two] = [sound(), sound()];
     expect((await silenced(...one, cut(note, mp3Frame(14, 395)), ...two)).equals(last(cat(...one, quiet, ...two)))).toBe(true);
@@ -530,15 +529,15 @@ test("nothing is left in the frame before the place where another MP3 was joined
   await expect(silenced(...joined(21, words), ...sound())).rejects.toBeInstanceOf(Uncleanable);
   // Room that reaches back over more than one frame is emptied in each.
   const reach = [mp3Frame(0, 100), mp3Frame(281, 20)];
-  for (const [i, from] of [[0, 136], [1, 36]]) reach[i].fill(0xa5, from);
+  for (const [i, from] of [[0, 136], [1, 36]]) reach[i].fill(0xff, from);
   // The second one's sound is in the first; what lies after it, up to where the third one's starts, is nobody's.
   const [one, two] = [sound(), sound()];
   const emptied = await silenced(...one.slice(0, 1), reach[0], reach[1], mp3Frame(300, 681), ...two);
   const at = 417;
-  expect(emptied.subarray(at + 136, at + 156).every((n) => n === 0xa5)).toBe(true);
+  expect(emptied.subarray(at + 136, at + 156).every((n) => n === 0xff)).toBe(true);
   expect(emptied.subarray(at + 156, at + 417).every((n) => n === 0)).toBe(true);
   expect(emptied.subarray(at + 417 + 36, at + 417 + 117).every((n) => n === 0)).toBe(true);
-  expect(emptied.subarray(at + 417 + 117, at + 834).every((n) => n === 0xa5)).toBe(true);
+  expect(emptied.subarray(at + 417 + 117, at + 834).every((n) => n === 0xff)).toBe(true);
   // One whose sound would go on into the next, which starts anew.
   expect((await silenced(...one, mp3Frame(14, 420), ...two)).equals(last(cat(...one, quiet, ...two)))).toBe(true);
 
@@ -547,7 +546,7 @@ test("nothing is left in the frame before the place where another MP3 was joined
   expect((await silenced(info, ...long)).equals(last(cat(info, ...long)))).toBe(true);
   // As in LAME's: silence uses none of the room before it, and its name fills room up that is only
   // known to be nobody's a frame later. Nothing but the name goes.
-  const reached = [mp3Frame(0, 100).fill(0x5a, 287), mp3Frame(281, 0).fill(0x5a, 36)];
+  const reached = [mp3Frame(0, 100).fill(0xff, 287), mp3Frame(281, 0).fill(0xff, 36)];
   const paused = cat(...long, mp3Frame(0, 100), mp3Frame(0, 0), ...long, ...reached, mp3Frame(511, 700), ...long);
   const [named, bare] = [Buffer.from(paused), Buffer.from(paused)];
   for (const [frame, from, end] of [[long.length, 136, 417], [2 * long.length + 2, 136, 287]]) {
