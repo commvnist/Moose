@@ -49,7 +49,7 @@ globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, sav
 Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
 /// Whether a founding invite of this secret is shown, and what a link's relay
 /// gives; and signing in with a recovery key.
-Object.assign(inside, { signInRecovery, sureOfAccount, invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret), relayed: (link) => relayGet((linking = link), 1) });
+Object.assign(inside, { invitesOf, signInRecovery, sureOfAccount, invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret), relayed: (link) => relayGet((linking = link), 1) });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -3880,13 +3880,22 @@ test("an invite link without its community's root joins at home alone, and none 
     // At home it goes on until that answers.
     void said(saved().home);
     for (let i = 0; i < 100 && !saved().servers[saved().home]; i++) await new Promise((next) => setTimeout(next, 20));
-    return { away, servers, home: !!saved().servers[saved().home], shown: ["code", `code.${"A".repeat(43)}`].map(invitesShown) };
+    // Made by an earlier version: as it founded, and at a hub.
+    const links = ["code", "code..3", `code.${"A".repeat(43)}`];
+    // Those a community keeps, by their invites' ids.
+    const { conns, invitesOf } = (globalThis as any).inside;
+    const c = conns.get(saved().home);
+    c.session.invites = () => JSON.stringify(links.map((_, id) => ({ id: `${id}`, state: "open" })));
+    saved().servers[saved().home].links = Object.fromEntries(links.map((code, id) => [id, `https://${saved().home}/invite#${code}`]));
+    const kept = invitesOf(c).map((i: { link: string | null }) => i.link !== null);
+    return { away, servers, home: !!saved().servers[saved().home], shown: links.map(invitesShown), kept };
   });
   expect(after).toEqual({
     away: "This link is from an old version of Moose, or its end was cut off. Ask for a new one.",
     servers: [],
     home: true,
-    shown: [false, true],
+    shown: [false, false, true],
+    kept: [false, false, true],
   });
 });
 

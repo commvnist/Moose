@@ -15076,7 +15076,13 @@ function splitInvite(secret: string): {
 
 /// Whether the invite `link` names its community's root: one that doesn't is
 /// of use at the person's own home only (`join`), so none is shown.
-const namesRoot = (link: string) => splitInvite(new URL(link).hash.slice(1)).root !== null;
+function namesRoot(link: string): boolean {
+  try {
+    return splitInvite(new URL(link).hash.slice(1)).root !== null;
+  } catch {
+    return false;
+  }
+}
 
 const LINK_WITHOUT_ROOT = "This link is from an old version of Moose, or its end was cut off. Ask for a new one.";
 
@@ -16699,7 +16705,7 @@ function invitesOf(c: Conn): Invite[] {
   const kept = keptOf(c);
   const links: Record<string, string> = { ...kept?.links };
   const standing = kept?.inviteLink;
-  const invites = list.map((i) => ({ ...i, link: links[i.id] ?? null }));
+  const invites = list.map((i) => ({ ...i, link: links[i.id] && namesRoot(links[i.id]) ? links[i.id] : null }));
   if (standing && namesRoot(standing)) {
     const id = invite_id(new URL(standing).hash.slice(1).split(".")[0]);
     for (const i of invites) if (i.id === id) i.link = standing;
