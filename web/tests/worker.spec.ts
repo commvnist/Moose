@@ -1671,6 +1671,62 @@ test("a message removed in one tab isn't sent by another tab's account, opened a
   expect([await rows(next), await sends(next)]).toEqual([[], []]);
 });
 
+test("a message another tab is to send is removed from any of them, for good", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await write(one, "taken back");
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  const [two, three] = [await tab(context), await tab(context)];
+  for (const each of [one, two, three]) await expect.poll(() => rows(each)).toEqual([["taken back", "on its way"]]);
+  await ask(two, { op: "discard", key: "taken back" });
+  for (const each of [one, two, three]) await expect.poll(async () => [await rows(each), await sends(each)]).toEqual([[], []]);
+  await two.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await one.page.close();
+  await two.page.waitForTimeout(1_000);
+  for (const each of [two, three]) expect([await rows(each), await sends(each)]).toEqual([[], []]);
+  for (const each of [two, three]) await each.page.close();
+  const next = await tab(context);
+  expect([await rows(next), await sends(next)]).toEqual([[], []]);
+});
+
+test("a message removed as the tab that was to send it closes isn't sent by the one that goes on", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "taken back");
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await save(two);
+  const three = await tab(context);
+  await expect.poll(() => rows(three)).toEqual([["taken back", "on its way"]]);
+  await Promise.all([one.page.close(), two.page.close(), ask(three, { op: "discard", key: "taken back" })]);
+  expect([await rows(three), await sends(three)]).toEqual([[], []]);
+  await three.page.waitForTimeout(1_000);
+  expect([await rows(three), await sends(three)]).toEqual([[], []]);
+  await three.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await three.page.close();
+  const next = await tab(context);
+  expect([await rows(next), await sends(next)]).toEqual([[], []]);
+});
+
+test("a message that can't be taken back any more stays, and the person is told why", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await write(one, "gone out");
+  await one.worker.evaluate((room) => {
+    const g = globalThis as any;
+    g.inside.sessionOf(room).session.take_back = () => undefined;
+    return g.inside.saver.settled();
+  }, ROOM);
+  const two = await tab(context);
+  await expect.poll(() => rows(two)).toEqual([["gone out", "on its way"]]);
+  for (const each of [one, two]) await expect(ask(each, { op: "discard", key: "gone out" })).rejects.toThrow("This message is being sent already. Once it is there, you can delete it.");
+  // As a tab of an earlier version, or one the system has put to sleep.
+  await one.worker.evaluate(() => {
+    BroadcastChannel.prototype.postMessage = () => {};
+  });
+  await expect(ask(two, { op: "discard", key: "gone out" })).rejects.toThrow("This message is being sent from another tab of this app, which doesn't answer. Remove it there.");
+  for (const each of [one, two]) expect(await rows(each)).toEqual([["gone out", "on its way"]]);
+});
+
 test("a message removed while another tab still sends it isn't sent once that tab saves last", async ({ context }) => {
   await device(context);
   const [one, two] = [await tab(context), await tab(context)];
