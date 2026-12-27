@@ -370,6 +370,10 @@
   color: var(--danger);
 }
 
+:is(.message, .post) .undone {
+  color: var(--warning);
+}
+
 :is(.message, .post) .unsent + .actions {
   width: fit-content;
 }

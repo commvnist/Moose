@@ -20,6 +20,7 @@ import { calls, useCallSounds, useInCall } from "./calls/live";
 import { Ringing } from "./calls/Ringing";
 import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { seedSteps, useOnePane, usePlace } from "./steps";
+import { LeftOpenNotices, letBe } from "./TakenOver";
 import { stepAtStart, useBack } from "./ui/back";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useTitle } from "./title";
@@ -3130,6 +3131,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     <>
       {/* Each server its own: a lost connection is one that server had. */}
       {!screen.storageFails && <ConnectionBanner key={screen.host} connection={screen.connection} shutOut={screen.shutOut} />}
+      <LeftOpenNotices key={`open ${screen.host}`} screen={screen} community={community} />
     </>
   );
   const remove =
@@ -5098,6 +5100,7 @@ function Conversation({
     report: (m, name) => openReport?.(m.current, name),
     remove: (m, name, how) =>
       orSay(how === "moderate" ? deleteMessage(m.message, name) : takeBack(client, m.message, where, how === "here")),
+    keep: (id) => letBe(where, id),
     person: (id) => onPerson?.(id),
     jump: goTo,
     openPicture: setPicture,
@@ -5132,6 +5135,7 @@ function Conversation({
   const mayThread = threaded && !root && !readOnly;
   const people = !!onPerson;
   const canDelete = channel.canManageMessages;
+  const stillThere = canDelete && !conversation ? screen.view?.stillThere : undefined;
   const common = useMemo<Common>(
     () => ({
       members,
@@ -5141,6 +5145,7 @@ function Conversation({
       me,
       maySend,
       canDelete,
+      stillThere,
       takesBack: true,
       reportAs,
       threads: mayThread,
@@ -5151,7 +5156,7 @@ function Conversation({
       blocked,
       actions,
     }),
-    [blocked, members, roleById, webhooks, where, me, maySend, canDelete, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
+    [blocked, members, roleById, webhooks, where, me, maySend, canDelete, stillThere, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
   );
 
   // A file dragged anywhere over the window can be dropped here.
@@ -5185,7 +5190,7 @@ function Conversation({
   }, [mayAttach]);
 
   const here = title ?? (isUnread(channel.name) ? "this channel" : `#${channel.name}`);
-  const pinCommon = { ...common, maySend: false, canDelete: false, takesBack: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined, blocked: undefined };
+  const pinCommon = { ...common, maySend: false, canDelete: false, stillThere: undefined, takesBack: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined, blocked: undefined };
 
   const lock = (
     <span className="lock" title="End-to-end encrypted">

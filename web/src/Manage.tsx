@@ -1506,6 +1506,35 @@ async function tokenHash(token: string): Promise<string> {
   return btoa(String.fromCharCode(...hash)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+/// Gives webhooks their secrets, and knows the URLs of those made here.
+export function useWebhookLinks(client: Client, screen: Screen) {
+  // The server keeps only their tokens' hashes, so this is the one time they
+  // can be copied.
+  const [tokens, setTokens] = useState<{ hash: string; token: string }[]>([]);
+  // Its server's address, with the door while that is private; asked for once
+  // there is a URL to show.
+  const [base, setBase] = useState<string | null>(null);
+  const wanted = tokens.length > 0;
+  useEffect(() => {
+    if (!wanted) return;
+    client.request<{ link: string }>({ op: "linkTo", host: screen.host.split("!")[0], path: "/" }).then(({ link }) => setBase(link), () => setBase(`${originOf(screen.host)}/`));
+  }, [client, screen.host, wanted]);
+  const urlOf = (w: Webhook) => {
+    const made = tokens.find((t) => t.hash === w.tokenHash);
+    return made && base ? `${base}v1/hooks/${w.id}/${made.token}` : null;
+  };
+  /// `made` learns the token's hash before the action goes. Whether it was
+  /// taken.
+  const issue = async (action: (token: string) => Action, made?: (hash: string) => void): Promise<boolean> => {
+    const token = newToken();
+    const hash = await tokenHash(token);
+    setTokens((t) => [...t, { hash, token }]);
+    made?.(hash);
+    return act(client, action(token));
+  };
+  return { urlOf, issue };
+}
+
 function Webhooks({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const channels = textChannels(community);
   const [channel, setChannel] = useState<number>(channels[0]?.id ?? 0);
@@ -1516,26 +1545,8 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
     m.bot?.grants.some((g) => g.channel === channel && (BigInt(g.permissions) & P.sendMessages) !== 0n),
   );
   const relay = bots.some((b) => b.id === relayBot) ? relayBot : "";
-  // URLs made here, shown until the dialog closes: the server keeps only
-  // their tokens' hashes, so this is the one time they can be copied.
-  const [tokens, setTokens] = useState<{ hash: string; token: string }[]>([]);
-  // Its server's address, with the door while that is private.
-  const [base, setBase] = useState(`${originOf(screen.host)}/`);
-  useEffect(() => {
-    client.request<{ link: string }>({ op: "linkTo", host: screen.host.split("!")[0], path: "/" }).then(({ link }) => setBase(link), () => undefined);
-  }, [screen.host]);
-  const urlOf = (w: Webhook) => {
-    const made = tokens.find((t) => t.hash === w.tokenHash);
-    return made ? `${base}v1/hooks/${w.id}/${made.token}` : null;
-  };
-  /// `made` learns the token's hash before the action goes.
-  const issue = async (action: (token: string) => Action, made?: (hash: string) => void) => {
-    const token = newToken();
-    const hash = await tokenHash(token);
-    setTokens((t) => [...t, { hash, token }]);
-    made?.(hash);
-    await act(client, action(token));
-  };
+  // Shown until the dialog closes.
+  const { urlOf, issue } = useWebhookLinks(client, screen);
   const creating = useSent(screen.failures, (hash) => community.webhooks.some((w) => w.tokenHash === hash));
   const [problem, setProblem] = useState<string | null>(null);
   const channelName = (id: number) => community.channels.find((c) => c.id === id)?.name ?? "deleted channel";

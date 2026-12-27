@@ -267,6 +267,9 @@ export type Request =
   /// key while others may hold the older one (`mayNameAnew`): only where the
   /// person said so (NamesAnew.tsx).
   | { op: "act"; action: Action & { anew?: true } }
+  /// The person leaves what `leftOpen` or `stillThere` of the community on
+  /// `host` names `id` as it is: this device shows it no more.
+  | { op: "letBe"; host: string; id: string }
   /// Sends what waits in a channel of the shown community, and what is
   /// written there from now on, though it was opened to those
   /// `entry` stands for (`Channel.opened`).
@@ -720,6 +723,8 @@ export type Action =
   | { kind: "timeout"; member: string; until: number; reason?: string }
   /// `invite`: its id.
   | { kind: "revokeInvite"; invite: string }
+  /// Nobody may join without an invite any more.
+  | { kind: "closeJoining" }
   | { kind: "setNickname"; member: string; nickname: string }
   | { kind: "rename"; name: string }
   | { kind: "setVerification"; level: Verification }
@@ -860,6 +865,31 @@ export interface BotCard {
   id: string;
   name: string;
   commands: BotCommand[];
+}
+
+export interface LeftOpen {
+  /// For `letBe`.
+  id: string;
+  /// "webhook": a deleted one is there again; "webhookAddress": its old
+  /// address works again; "joining": anybody may join.
+  kind: "invite" | "webhook" | "webhookAddress" | "joining";
+  invite: string | null;
+  webhook: number | null;
+  /// Who had closed it, hex.
+  by: string;
+  /// The whole in words, ready to show.
+  text: string;
+}
+
+export interface StillThere {
+  /// For `letBe`.
+  id: string;
+  channel: number;
+  /// Its number at this server, decimal, and its `ref`; either may be unknown.
+  message: string | null;
+  ref: string | null;
+  /// Who had deleted it, hex, where known.
+  by: string | null;
 }
 
 export interface Webhook {
@@ -1072,6 +1102,12 @@ export interface View {
   /// A time two other members have reached, by what they signed (Unix
   /// seconds): the server's clock can't be before it.
   newestSent: number;
+  /// Ways in that another member had closed just before the server failed,
+  /// which stand open at the one that took over; for those who may close them.
+  leftOpen?: LeftOpen[];
+  /// Messages another moderator had deleted just before the server failed,
+  /// which the one that took over still has; for those who may delete them.
+  stillThere?: StillThere[];
   community: {
     name: string;
     /// The founding entry's hash, base64url: invite links carry it.

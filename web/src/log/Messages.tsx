@@ -25,12 +25,13 @@ import { DeletedRow } from "../Deleting";
 import { ArrowDownIcon } from "../icons";
 import { plain } from "../markdown";
 import { mentionNames } from "../mentions";
-import type { ChatMessage, Member, Role, Span, Webhook } from "../protocol";
+import type { ChatMessage, Member, Role, Span, StillThere, Webhook } from "../protocol";
 import type { Counts } from "../folding";
 import type { Shown } from "../rich";
 import { changes, Made, patched, placeOf, Places } from "../sorted";
 import { Log, type LogHandle } from "./Log";
 import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State, wasNotSent } from "./MessageRow";
+import { stillThereOf } from "../TakenOver";
 import { useToday } from "../ui/today";
 import { dayOf, groupedWith, rowKey } from "./rows";
 
@@ -79,6 +80,8 @@ export interface Common {
   pinned?: Set<number>;
   /// Replies under each root, by id; none in a thread.
   counts?: Counts;
+  /// Those a moderator had deleted that are there again.
+  stillThere?: StillThere[];
   /// Who is blocked; unset where no one can be from here.
   blocked?: ReadonlySet<string>;
   actions: RowActions;
@@ -111,6 +114,7 @@ export function rowOf({ shown, state, saving }: Entry, common: Common) {
   const bot = message.commandFor ? members.get(message.commandFor) : undefined;
   // One that stands for a call is no one's words to act on.
   const canAct = common.maySend && !!message.ref && !message.call;
+  const again = shown.gone || message.deleting || state ? undefined : stillThereOf(common.stillThere, message);
   const mine = message.sender === common.me;
   const replied = shown.replied && typeof shown.replied === "object" ? shown.replied.message : undefined;
   let may = 0;
@@ -146,6 +150,8 @@ export function rowOf({ shown, state, saving }: Entry, common: Common) {
     may,
     replies: common.counts?.get(message.id) ?? 0,
     pinned: common.pinned?.has(message.id) ?? false,
+    stillThere: again?.id,
+    deletedBy: again?.by ? nameIn(members, again.by) : undefined,
     actions: common.actions,
   };
 }

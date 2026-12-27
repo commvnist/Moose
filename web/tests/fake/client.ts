@@ -6,7 +6,7 @@
 
 import { strictOf } from "../../src/strict";
 import { apply, Sent, tell } from "../../src/changes";
-import type { Channel, ChatMessage, Draft, FileInfo, Member, Push, Request, Screen } from "../../src/protocol";
+import type { Action, Channel, ChatMessage, Draft, FileInfo, Member, Push, Request, Screen } from "../../src/protocol";
 import { roomFor } from "../../src/pictures";
 import { Reading } from "../../src/reading";
 import type { History, KeptMessage } from "../../src/store";
@@ -468,6 +468,8 @@ export class Client {
   requests: Request[] = [];
   request<T = unknown>(request: Request): Promise<T> {
     this.requests.push(request);
+    if (request.op === "act") fake.acted.push(request.action);
+    if (request.op === "letBe") fake.left.push(`${request.host} ${request.id}`);
     if (request.op === "sendAgain") fake.again.push(request.key);
     if (request.op === "warningSeen") fake.warned.push(request.warning);
     const why = lost[request.op];
@@ -506,6 +508,10 @@ const fake = {
   notice: (notice: Notice) => noticed.forEach((listener) => listener(notice)),
   /// How often the page had the worker open the account.
   starts: 0,
+  /// What the page asked to change in the community.
+  acted: [] as Action[],
+  /// What the person left as it is, by host and id.
+  left: [] as string[],
   /// The messages the page asked to send again.
   again: [] as string[],
   /// The warnings the page said were on screen.
