@@ -385,6 +385,10 @@ test("a call through which nothing comes says so before LiveKit does, and that i
   await ice("disconnected");
   await page.clock.runFor(500);
   await expect(app.state).toHaveText("Reconnecting…");
+  // Given up, before LiveKit begins anew: still nothing comes.
+  await ice("failed");
+  await page.clock.runFor(500);
+  await expect(app.state).toHaveText("Reconnecting…");
   await ice("connected");
   await page.clock.runFor(500);
   await expect(app.state).toHaveText("Connected");
@@ -762,7 +766,11 @@ test("whoever speaks while the system has the microphone is told, until it is ba
   await talking(app);
   const taken = (muted: boolean) =>
     app.lk(`(lk) => void Object.defineProperty(lk.microphone.mediaStreamTrack, "muted", { value: ${muted}, configurable: true })` as never);
-  const words = "Something else on this device is using your microphone.";
+  const words = "Your device has turned your microphone off, perhaps for another app.";
+  // Said even where an earlier fault still stands.
+  await app.lk((lk) => { lk.fails = Promise.reject(new Error("none")); lk.fails.catch(() => {}); });
+  await app.bar.getByRole("button", { name: "Camera" }).click();
+  await expect(app.bar).toContainText("Your camera isn't available.");
   await taken(true);
   await page.clock.runFor(2_000);
   await expect(app.bar).not.toContainText(words);

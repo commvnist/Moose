@@ -148,7 +148,7 @@ function validFrom(token: string): number {
 const JOINING_MS = 5_000;
 
 const NO_MICROPHONE = "Your microphone isn't available.";
-const TAKEN = "Something else on this device is using your microphone. Others can't hear you.";
+const TAKEN = "Your device has turned your microphone off, perhaps for another app. Others can't hear you.";
 /// How long the microphone may be taken before the person is told: as it
 /// starts or changes, it is for a moment.
 const TAKEN_AFTER_MS = 5_000;
@@ -289,6 +289,8 @@ interface Live {
   joinedAt: number;
   /// Since when the system has kept the microphone silent.
   takenSince: number | null;
+  /// The person was told so.
+  taken: boolean;
   /// How often its connection dropped (see `drops`).
   drops: number;
   /// Changes to the microphone, one at a time, in order.
@@ -618,6 +620,7 @@ export class Calls {
       joined: false,
       joinedAt: 0,
       takenSince: null,
+      taken: false,
       drops: 0,
       microphone: Promise.resolve(),
       captured: null,
@@ -1491,10 +1494,11 @@ export class Calls {
     const heard = [...live.meters.values()].find((m) => m.publication.track);
     const media = live.captured?.sender ?? heard?.publication.track?.receiver;
     const ice = media?.transport?.iceTransport?.state;
-    if (ice === "disconnected" && live.state.status === "connected") {
+    const gone = ice === "disconnected" || ice === "failed";
+    if (gone && live.state.status === "connected") {
       live.quiet = true;
       this.reconnecting(live);
-    } else if (live.quiet && ice !== "disconnected") {
+    } else if (live.quiet && !gone) {
       live.quiet = false;
       // Else LiveKit is at it by now, and says when it is done.
       if (room?.state !== "connected" || live.state.status !== "reconnecting") return;
@@ -1529,10 +1533,12 @@ export class Calls {
     if (!own?.source.muted || !live.state.talking) live.takenSince = null;
     else live.takenSince ??= now;
     const taken = live.takenSince !== null && now - live.takenSince >= TAKEN_AFTER_MS;
-    const said = this.error === TAKEN;
-    if (taken && !this.error) this.error = TAKEN;
-    else if (!taken) this.works(TAKEN);
-    const told = said !== (this.error === TAKEN);
+    const was = this.error;
+    if (!taken) this.works(TAKEN);
+    // Once, so that what else goes wrong meanwhile is said too.
+    else if (!live.taken) this.error = TAKEN;
+    live.taken = taken;
+    const told = this.error !== was;
     if (!own) return told;
     const level = own.meter.level();
     if (level > SPEAKING_LEVEL) live.ownLoudAt = now;
