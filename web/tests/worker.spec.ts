@@ -2874,6 +2874,55 @@ test("a new message notifies and counts as unread on a device whose clock is ten
   await expect.poll(() => app.worker.evaluate((room) => (globalThis as any).inside.homeScreen().conversations.find((c: any) => c.key === room)?.count, ROOM)).toBe(1);
 });
 
+test("the page is told of a deleted message that is only on this device's disk, as a search may show it", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "7", events: [message(1, "far back"), message(2, "also far back"), message(3, "the last")] });
+  await expect.poll(async () => (await keeps(app)).length).toBe(3);
+  await app.worker.evaluate((room) => {
+    const { messages } = (globalThis as any).inside.sessionOf(room).screen;
+    messages[1] = messages[1].filter((m: any) => m.id === 3);
+  }, ROOM);
+  // The second isn't theirs by its ref, and stays until a moderator deletes it.
+  const deleted = (id: number, target: number, ref: string) => message(id, "", { deletion: { target }, targetRef: ref });
+  await says(app, HOME, { space: "7", events: [deleted(4, 1, "r1"), deleted(5, 2, "another"), deleted(6, 3, "r3")] });
+  await expect.poll(() => told(app)).toEqual([1, 3]);
+  expect((await keeps(app)).filter(Boolean)).toEqual(["also far back"]);
+  expect(await app.worker.evaluate(() => (globalThis as any).told.length)).toBe(2);
+  await says(app, HOME, { space: "7", events: [{ type: "deleted", channel: 1, id: 2 }] });
+  await expect.poll(() => told(app)).toEqual([1, 2, 3]);
+  expect((await keeps(app)).filter(Boolean)).toEqual([]);
+});
+
+test("a notification never has the words of a message that disappears", async ({ context }) => {
+  await device(context, false, {
+    notify: { on: true, text: true, levels: {}, push: null, tokens: {} },
+    conversations: [{ conversation: ROOM, host: HOME, space: "7", kind: "direct", name: "Bea", root: "root 7", addedAt: 1 }],
+  });
+  const app = await tab(context);
+  await app.worker.evaluate((room) => {
+    const { postMessage: tell } = globalThis;
+    globalThis.postMessage = ((m: any, ...more: []) => (m?.type === "notify" && ((globalThis as any).notified ??= []).push(m.body), tell(m, ...more))) as typeof tell;
+    (globalThis as any).inside.sessionOf(room).session.mentions_me = (_: number, __: string, text: string) => text.includes("@you");
+  }, ROOM);
+  const serverTime = ago(0);
+  const goes = { serverTime, disappearsAfter: 3600 };
+  await says(app, HOME, {
+    space: "7",
+    events: [
+      message(1, "stays", { serverTime }),
+      message(2, "goes", goes),
+      message(3, "stays, @you", { serverTime }),
+      message(4, "goes, @you", goes),
+      message(5, "goes, put right @you", { ...goes, edit: { target: 2 }, targetRef: "r2" }),
+      message(6, "the last", { serverTime }),
+    ],
+  });
+  await expect
+    .poll(() => app.worker.evaluate(() => (globalThis as any).notified ?? []))
+    .toEqual(["stays", "New message", "stays, @you", "Mentioned you", "the last"]);
+});
+
 test("a connection whose server no longer answers is closed and made again", async ({ context }) => {
   await device(context);
   const app = await tab(context);

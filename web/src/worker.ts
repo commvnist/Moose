@@ -4560,12 +4560,21 @@ function empty(where: string, k: Emptying, channel: number, id: number, sender: 
   // text behind.
   const into = history ?? held;
   const place = placeOf(where, k, into);
-  if (place) into!.empty(place, channel, id, sender, ref, hidden, (kept) => kept && remember(what, key));
+  let told = false;
+  if (place) {
+    into!.empty(place, channel, id, sender, ref, hidden, (kept) => {
+      if (!kept) return;
+      remember(what, key);
+      // One found by a search may be on no list here.
+      if (!told) postMessage({ type: "unnotify", place: where, message: id } satisfies Push);
+    });
+  }
   for (const lists of [k.screen.messages, k.screen.loaded]) {
     const list = lists?.[channel];
     if (!lists || !list) continue;
     const found = new Set(list.filter((m) => m.sender === sender && m.ref === ref && !(m.deleted && !!m.hidden === hidden)));
     if (found.size === 0) continue;
+    told = true;
     remember(what, key);
     for (const m of found) {
       m.attachments.forEach((_, index) => fileSecrets.delete(where, channel, m.id, index));
@@ -4925,7 +4934,11 @@ function deleted(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"
   const loaded = k.screen.loaded;
   if (loaded?.[channel]) loaded[channel] = loaded[channel].filter((m) => !gone.includes(m.id));
   for (const x of gone) readings.get(k.screen.messages)?.get(channel)?.forget(x);
-  for (const x of new Set([id, ...removed.map((m) => m.id)])) keepEdit(editKey(where, channel, x), null);
+  for (const x of new Set([id, ...removed.map((m) => m.id)])) {
+    keepEdit(editKey(where, channel, x), null);
+    // Also where it was only on the disk: a search may show it.
+    postMessage({ type: "unnotify", place: where, message: x } satisfies Push);
+  }
 }
 
 /// Keeps message `id` again as it is now shown: marked, say.
@@ -6875,7 +6888,9 @@ function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolea
       return `@${x ? x.nickname || x.name : "someone"}`;
     });
   const files = m.attachments.length;
-  const body = !notify.text
+  // Nothing takes a notification back once the system has ended the app, so
+  // what is to disappear isn't shown in one.
+  const body = !notify.text || m.disappearsAfter
     ? mention
       ? "Mentioned you"
       : answer
