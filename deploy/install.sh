@@ -2911,7 +2911,7 @@ back_up() { # back_up [--nightly]
         if copies_on; then
             unlock
             alone_with_copies 3600 || { tell copy-failed "$(date -u +%FT%TZ) busy"; fail "No backup was copied to another machine, as an earlier copy or a set-up was under way for an hour. The backup is here."; }
-            copy_now || fail "The copy to $(copy_part who) didn't work: $WHY The backup is here."
+            copy_now || fail "The copy to $(copy_place) didn't work: $WHY The backup is here."
         fi
     fi
 }
@@ -3079,7 +3079,29 @@ alone_with_copies() { # alone_with_copies [<seconds to wait>]
     for_root "$DIR/.copy-lock"
     exec 8> "$DIR/.copy-lock" && flock -w "${1:-0}" 8
 }
-copy_part() { sed -n "s/^$1 //p" "$COPIES/to" 2>/dev/null || :; } # copy_part <who | folder | port>
+# Whether these can go into the commands that copy. Nothing else is taken for
+# a machine, wherever it comes from: typed here, or read from copies/to, which
+# may have come with a folder that somebody else had.
+can_copy_to() { # can_copy_to <user@machine> <folder there> <port>
+    case "$1" in ?*@?*) ;; *) return 1 ;; esac
+    case "$1" in -* | *[!A-Za-z0-9@._-]* | *@-* | *@*@*) return 1 ;; esac
+    case "/$2/" in // | */.* | */-* | *[!A-Za-z0-9/._-]*) return 1 ;; esac
+    case "$3" in '' | *[!0-9]* | ??????*) return 1 ;; esac
+    [ "$3" -ge 1 ] && [ "$3" -le 65535 ]
+}
+# The only one to read copies/to. It says nothing unless all three are right.
+copy_part() { # copy_part <who | folder | port> [<the folder copies>]
+    local to who folder port
+    to="${2:-$COPIES}/to"
+    who="$(sed -n 's/^who //p' "$to" 2>/dev/null)" || return 0
+    folder="$(sed -n 's/^folder //p' "$to")" port="$(sed -n 's/^port //p' "$to")"
+    can_copy_to "$who" "$folder" "$port" || return 0
+    case "$1" in who) printf '%s' "$who" ;; folder) printf '%s' "$folder" ;; port) printf '%s' "$port" ;; esac
+}
+copy_place() { # copy_place [<the folder copies>]: <who>:<folder>, for people
+    if [ -n "$(copy_part who "$@")" ]; then printf '%s:%s' "$(copy_part who "$@")" "$(copy_part folder "$@")"
+    else printf 'another machine, whose name %s no longer has as it should be' "${1:-$COPIES}/to"; fi
+}
 # Read there as it stands, whatever this machine asks for.
 copies_there() { printf 'umask 077; exec rsync --server -tOre.LsfxC --ignore-existing . %s/' "$1"; } # copies_there <folder>
 copy_ssh() {
@@ -3088,17 +3110,48 @@ copy_ssh() {
 }
 
 # A server set up anew from a folder that was kept whole, as the guide has it
-# where a database is damaged, goes on copying its backups to where it did.
+# where a database is damaged, can go on copying its backups to where it did.
+# Whoever had that folder may have written another machine there, which would
+# then get every backup from here on. So its owner is asked.
 bring_copies() { # bring_copies <the backup's folder>
-    local from
+    local from who folder port again answer
     from="$(cd "$1/../.." 2>/dev/null && pwd -P)/copies"
     [ "$(basename "$(dirname "$1")")" = backups ] && [ -s "$from/to" ] && [ -f "$from/on" ] && [ ! -e "$COPIES" ] || return 0
-    if (check_owned "$from") >> "$LOG" 2>&1 && rm -rf "${COPIES:?}.new" && cp -a "$from" "$COPIES.new" 2>> "$LOG" \
-        && chown -R 0:0 "$COPIES.new" && chmod -R go-rwx "$COPIES.new" && mv "$COPIES.new" "$COPIES"; then
-        ok "Backups are copied each night to $(copy_part who):$(copy_part folder), as before"
+    who="$(copy_part who "$from")" folder="$(copy_part folder "$from")" port="$(copy_part port "$from")"
+    if [ -z "$who" ]; then
+        warn "Backups were copied to another machine each night. Which one can't be told from $from/to, so they aren't now. To set it up again: sudo $MOOSE backup-copy"
+        return
+    fi
+    again="sudo $MOOSE backup-copy $who:$folder$([ "$port" = 22 ] || printf ' --port %s' "$port")"
+    unlock
+    say ""
+    say "The folder this backup was in says that backups were copied each night to"
+    say "    $who:$folder (port $port)"
+    say "Whoever has that machine gets every backup made from now on."
+    if ! has_terminal; then
+        say "They aren't copied there now. If that is yours: $again"
+        return
+    fi
+    let_interrupt
+    SAFE="The server runs, and its backups aren't copied. To have that: $again"
+    printf '%s ' "Is it yours, and are they to go there again? Type yes, or press Enter to leave it:" > /dev/tty
+    answer="$(typed)" || { answer=""; say ""; }
+    if [ "$answer" != yes ]; then say "To do it later: $again"; return; fi
+    # Nothing but these three comes along, each as a file of its own.
+    if (check_owned "$from") >> "$LOG" 2>&1 && alone_with_copies 60 && rm -rf "${COPIES:?}.new" \
+        && (
+            umask 077
+            for answer in key known; do [ -f "$from/$answer" ] && [ ! -L "$from/$answer" ] || exit 1; done
+            mkdir "$COPIES.new" && cat "$from/key" > "$COPIES.new/key" && cat "$from/known" > "$COPIES.new/known" \
+                && ssh-keygen -y -P '' -f "$COPIES.new/key" > "$COPIES.new/key.pub" \
+                && put_text "$COPIES.new/to" "who $who
+port $port
+folder $folder" && : > "$COPIES.new/on"
+        ) 2>> "$LOG" && [ ! -e "$COPIES" ] && mv "$COPIES.new" "$COPIES"; then
+        ok "Backups are copied each night to $(copy_place), as before"
     else
         rm -rf "${COPIES:?}.new"
-        warn "Backups were copied to another machine each night. That couldn't be taken over, so set it up again: sudo $MOOSE backup-copy. Why: $(last_line < "$LOG")"
+        warn "That couldn't be taken over, so set it up again: $again. Why: $(last_line < "$LOG")"
     fi
 }
 
@@ -3121,7 +3174,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     case "$to" in
         '')
             if ! copies_on; then say_how_to_copy; return; fi
-            say "Each night new backups are copied to $(copy_part who):$(copy_part folder)."
+            say "Each night new backups are copied to $(copy_place)."
             say "To copy now: sudo $MOOSE backup-copy now. To stop it: sudo $MOOSE backup-copy off"
             look_at_copies
             return
@@ -3148,11 +3201,8 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     who="${to%%:*}" folder="${to#*:}"
     folder="${folder%/}"
     case "$to" in *:*) ;; *) who="" ;; esac
-    case "$who" in ?*@?*) ;; *) who="" ;; esac
-    case "$who" in -* | *[!A-Za-z0-9@._-]* | *@-* | *@*@*) who="" ;; esac
-    case "/$folder/" in // | */.* | */-* | *[!A-Za-z0-9/._-]*) who="" ;; esac
-    [ -n "$who" ] || fail "'$to' doesn't name a machine and a folder there, such as backup@nas.example.net:moose-backups. Letters, digits and . _ - / can be in it, and no part of it starts with a dot. $SAFE"
-    case "$port" in '' | *[!0-9]*) fail "--port takes a number, such as 22. $SAFE" ;; esac
+    can_copy_to "$who" "$folder" 22 || fail "'$to' doesn't name a machine and a folder there, such as backup@nas.example.net:moose-backups. Letters, digits and . _ - / can be in it, and no part of it starts with a dot. $SAFE"
+    can_copy_to "$who" "$folder" "$port" || fail "--port takes a number from 1 to 65535, such as 22. $SAFE"
     for said in rsync ssh ssh-keygen ssh-keyscan; do command -v "$said" >/dev/null 2>&1 || fail "$said isn't installed. Install the packages rsync and openssh-client, then run this again. $SAFE"; done
     # Before anything leaves this machine.
     if ! has_key && [ -z "$readable" ]; then
@@ -3183,7 +3233,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     # goes on naming the old folder. The same one keeps it.
     if [ "$(copy_part who):$(copy_part folder)" != "$who:$folder" ]; then
         rm -f "$COPIES/key" "$COPIES/key.pub"
-        if [ "$COPIES" != "$now" ] && [ "$(sed -n 's/^who //p' "$now/to"):$(sed -n 's/^folder //p' "$now/to")" = "$who:$folder" ]; then
+        if [ "$COPIES" != "$now" ] && [ "$(copy_part who "$now"):$(copy_part folder "$now")" = "$who:$folder" ]; then
             cp -p "$now/key" "$now/key.pub" "$COPIES/" 2>> "$LOG" || fail "$(no_room) $SAFE"
         fi
     fi
@@ -3191,7 +3241,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
         && put_text "$COPIES/known" "$said" && put_text "$COPIES/to" "who $who
 port $port
 folder $folder" || fail "$(no_room) $SAFE"
-    if [ "$COPIES" != "$now" ] && [ "$(sed -n 's/^who .*@//p; s/^port //p' "$now/to")" = "$(sed -n 's/^who .*@//p; s/^port //p' "$COPIES/to")" ] \
+    if [ "$COPIES" != "$now" ] && [ "$(copy_part who "$now" | sed 's/.*@//'):$(copy_part port "$now")" = "${who#*@}:$port" ] \
         && [ "$(cut -d ' ' -f 2,3 "$now/known")" != "$(cut -d ' ' -f 2,3 "$COPIES/known")" ]; then
         warn "${who#*@} doesn't show the fingerprint it had before. Unless you set it up anew or changed its SSH, something else may answer under its name"
     fi
@@ -3208,7 +3258,7 @@ folder $folder" || fail "$(no_room) $SAFE"
     say "   $(ssh-keygen -lf "$COPIES/known" 2>/dev/null | cut -d ' ' -f 2)"
     say ""
     SAFE="Paste that line there, then run: sudo $MOOSE backup-copy now. It copies each night once that has worked."
-    [ "$COPIES" = "$now" ] || SAFE="Until this has worked, all stays as it was: copies go on to $(sed -n 's/^who //p' "$now/to"):$(sed -n 's/^folder //p' "$now/to"). To go on, give this same command again at a terminal."
+    [ "$COPIES" = "$now" ] || SAFE="Until this has worked, all stays as it was: copies go on to $(copy_place "$now"). To go on, give this same command again at a terminal."
     # Not for ever: while this waits, no copy is made at night.
     { printf '%s ' "Once both are done, press Enter within 30 minutes (Ctrl-C to stop):" > /dev/tty; } 2>/dev/null \
         && typed 1800 | grep -q '' || { say ""; say "$SAFE"; return; }
@@ -3229,7 +3279,7 @@ say_line_there() { # say_line_there <folder> <kind of its host key>
 }
 
 say_copied() {
-    ok "The backups are at $(copy_part who):$(copy_part folder), and new ones are added each night"
+    ok "The backups are at $(copy_place), and new ones are added each night"
     say "Nothing is deleted there, neither by this server nor by itself. The guide says"
     say "how to clear out old ones: \"Copies on another machine\" in docs/self-hosting.md."
     if crontab -l 2>/dev/null | grep -v '^ *#' | grep -q "rsync.*$DIR/backups"; then
@@ -3253,6 +3303,7 @@ copy_now() {
 }
 copy_them() {
     local out b f code said names
+    [ -n "$(copy_part who)" ] || { WHY="$COPIES/to doesn't name a machine, a folder there and a port as it should. To set it up again: sudo $MOOSE backup-copy."; return 1; }
     out="$DIR/backups/.out"
     rm -rf "${out:?}"
     names=""
@@ -4101,7 +4152,6 @@ restore_new() { # restore_new <folder>
     # The server is this one now. Restoring again would drop what people
     # write from here on.
     keep_key "$1"
-    bring_copies "$1"
     rm -f "${DIR:?}/.restoring"
     write_names "$DIR"
     ok "Messages, accounts and files are in place"
@@ -4110,6 +4160,7 @@ restore_new() { # restore_new <folder>
     say_restored "$1"
     say ""
     say_seen "$domain" "$older"
+    bring_copies "$1"
     offer_key
     offer_updates
 }
@@ -5015,7 +5066,7 @@ uninstall() { # uninstall [--delete-data]
     if [ "${1:-}" = --delete-data ]; then
         say "This deletes the server $domain for good: every account, message and file, its"
         say "settings, and the backups in $DIR/backups. It can't be undone."
-        ! copies_on || say "Backups are no longer copied to $(copy_part who):$(copy_part folder) either. Those that are there stay."
+        ! copies_on || say "Backups are no longer copied to $(copy_place) either. Those that are there stay."
         typed="$(ask "To go on, type $domain:")" || fail "This needs an answer typed at a terminal. Nothing was deleted."
         [ "$typed" = "$domain" ] || fail "That isn't $domain. Nothing was deleted."
     fi
