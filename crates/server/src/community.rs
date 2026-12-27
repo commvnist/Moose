@@ -2861,20 +2861,20 @@ impl CommunityService {
                     failed_over_through = (SELECT coalesce(max(id), 0) FROM messages WHERE space = $1)
              WHERE id = $1 AND replica AND NOT landed AND copied_at IS NOT NULL
                AND hub_unreachable_since <= now() - make_interval(secs => $2)
-             RETURNING id",
+             RETURNING replica_checked",
         )
         .bind(self.sql_space())
         .bind(after.as_secs_f64())
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
-        if landed.is_none() {
+        let Some(copied) = landed else {
             return Err(ApiError::new(
                 ErrorCode::NotPermitted,
                 "This server reached the conversation's server lately, so it doesn't take the conversation over yet.",
             )
             .into());
-        }
+        };
         sqlx::query(
             "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)",
         )
@@ -2886,8 +2886,8 @@ impl CommunityService {
         .await
         .map_err(ServerError::from)?;
         store_replica_servers(&mut tx, self.space, &next.replica_servers).await?;
-        match crate::moves::advance_message_ids(&mut tx, self.space).await {
-            Ok(()) => {}
+        let first = match crate::moves::leave_gap(&mut tx, self.space).await {
+            Ok(first) => first,
             Err(e @ crate::moves::MessageIds::PastCeiling { .. }) => {
                 tracing::error!(error = %e, space = self.space, "a replica's message ids are past what this server gives out; it doesn't take the conversation over");
                 return Err(ApiError::new(
@@ -2897,7 +2897,15 @@ impl CommunityService {
                 .into());
             }
             Err(crate::moves::MessageIds::Server(e)) => return Err(e.into()),
-        }
+        };
+        let taken = pb::Takeover {
+            entry: applied.sequence,
+            copied: copied as u64,
+            first,
+        };
+        crate::takeovers::keep(&mut tx, self.space, &taken)
+            .await
+            .map_err(ServerError::from)?;
         for domain in notify {
             sqlx::query(
                 "INSERT INTO failover_notices (space, domain, server_key)
@@ -3188,6 +3196,12 @@ impl CommunityService {
                 // Ids are the server's message ids, 8 bytes big-endian; any
                 // other id names no message stored here.
                 if let Ok(id) = <[u8; 8]>::try_from(message_id.as_slice()) {
+                    if submitted.is_some() {
+                        let id = u64::from_be_bytes(id) as i64;
+                        crate::takeovers::refuse_lost(&mut tx, self.sql_space(), id)
+                            .await?
+                            .map_err(Failure::from)?;
+                    }
                     crate::delivery::delete_message(
                         &mut tx,
                         self.sql_space(),

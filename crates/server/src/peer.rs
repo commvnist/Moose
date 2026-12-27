@@ -476,15 +476,18 @@ pub async fn log(
                 entries,
                 head: None,
                 attestations: Vec::new(),
+                takeovers: Vec::new(),
             }));
         }
     };
     let (entries, head) = service.stored_entries(first, LOG_PAGE).await?;
     let attestations = service.stored_attestations().await?;
+    let takeovers = crate::takeovers::known(&app.pool, service.space()).await?;
     Ok(answer(pb::PeerLog {
         entries,
         head,
         attestations,
+        takeovers,
     }))
 }
 

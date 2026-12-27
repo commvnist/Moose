@@ -307,6 +307,11 @@ pub(crate) async fn delete_own(
         .map_err(ServerError::from)?;
         let times = found.as_ref().map(|(.., stored, goes)| (*stored, *goes));
         match found {
+            None if !matches!(own, Own::Copy) => {
+                crate::takeovers::refuse_lost(&mut *conn, space, i(d.id))
+                    .await
+                    .map_err(ServerError::from)??;
+            }
             None | Some((_, _, true, ..)) => {}
             Some((device, Some(tag), ..)) => {
                 let shown = tag == moose_core::deletion::tag(&d.secret);

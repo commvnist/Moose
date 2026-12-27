@@ -37,6 +37,7 @@ message PeerLog {
   repeated Signed entries = 1;
   Head head = 2;
   repeated AttestationEvent attestations = 3;
+  repeated Takeover takeovers = 4;  // as Ready.takeovers
 }
 
 // GET /v1/peer/spaces/{space}/groups: every text channel group of the
@@ -231,10 +232,10 @@ message PeerReplica {
 // whose log the move extends takes it as an entry (and so moved); one
 // whose log split from it, or another failover's hub, follows the side
 // the rule picks; a replica follows the new hub, or deletes a copy that
-// split from it. `messages_through` is the highest message id the replica
-// held when it landed. Refused PEER_NOT_NAMED by a server holding no copy
-// whose log names the sender. Sent for a week: after it nothing changes at
-// the sender any more.
+// split from it. `messages_through` is the message id up to which the
+// replica held all its hub listed when it landed (Takeover.copied). Refused
+// PEER_NOT_NAMED by a server holding no copy whose log names the sender. Sent
+// for a week: after it nothing changes at the sender any more.
 //
 // `superseded`, once another server's side of the split won against the
 // failover: told again to every server but the winner, which settles its

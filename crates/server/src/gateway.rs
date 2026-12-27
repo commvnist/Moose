@@ -753,6 +753,7 @@ pub(crate) async fn opened_ready(
     pb::Ready {
         session: id,
         member,
+        takeovers: takeovers(app, community, member).await,
         head: community.head().await,
         needs_founding: !community.is_founded().await,
         shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
@@ -766,6 +767,22 @@ pub(crate) async fn opened_ready(
         statuses: true,
         hidden: crate::status::opened(app, community, &session.identity).await,
         max_file: app.media.max_file(),
+    }
+}
+
+/// The failovers of a conversation, for a member. None that can't be read
+/// now: an app then takes its numbers for unknown and reads it anew.
+async fn takeovers(app: &App, community: &CommunityService, member: bool) -> Vec<pb::Takeover> {
+    let moved = community.inspect(|c| c.hub_moved_at.is_some()).await;
+    if !member || moved != Some(true) {
+        return Vec::new();
+    }
+    match crate::takeovers::known(&app.pool, community.space()).await {
+        Ok(known) => known,
+        Err(e) => {
+            tracing::warn!(error = %e, space = community.space(), "a conversation's failovers couldn't be read; its members' apps read it anew");
+            Vec::new()
+        }
     }
 }
 
@@ -1004,6 +1021,8 @@ async fn run(
         let ready = pb::Ready {
             session: session_id.to_vec(),
             member,
+            // It has a number wherever a failover brings it.
+            takeovers: Vec::new(),
             head: app.community.head().await,
             needs_founding: !app.community.is_founded().await,
             shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
