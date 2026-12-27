@@ -948,7 +948,7 @@ function LinkHere({
     setError(null);
     setBusy(true);
     try {
-      await client.request({ op: "linkUse", inviteCode });
+      await client.request({ op: "linkUse", address: account!, inviteCode });
       onDone();
     } catch (e) {
       if (onStopped(e)) return;
@@ -3994,14 +3994,15 @@ const signInThere = async (host: string, closed: () => void, again: boolean) => 
   else location.assign(link);
 };
 
-/// Asks, then does `op`, which takes the account from this device.
-async function eraseHere(op: "followMove" | "followKeys") {
+/// Asks, then does what `request` says, which takes the account from this
+/// device.
+async function eraseHere(request: Extract<Parameters<typeof client.request>[0], { op: "followMove" | "followKeys" }>) {
   const yes = await ask({
     title: "Delete your account from this device?",
     about: "This device is signed out, and everything it kept is deleted.",
     act: "Delete",
   });
-  if (yes) await client.request({ op });
+  if (yes) await client.request(request);
 }
 
 /// Has the home the account left take word of the move, which it does only
@@ -4086,7 +4087,7 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
         </>
       ),
       actions: [
-        { label: "I moved it", run: () => client.request({ op: "followMove" }) },
+        { label: "I moved it", run: () => client.request({ op: "followMove", heard: !moved?.unsure, address: to, removed: false }) },
         { label: "I didn't move it", run: refuse },
       ],
     },
@@ -4104,7 +4105,7 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
         </>
       ),
       actions: [
-        { label: "I removed it", run: () => eraseHere("followMove") },
+        { label: "I removed it", run: () => eraseHere({ op: "followMove", heard: true, address: heard.address, removed: true }) },
         { label: "I didn't remove it", run: refuse },
       ],
     },
@@ -4130,7 +4131,7 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
       ),
       actions: [
         ...(notMyKeys ? [] : [{ label: "I didn't change them", run: () => setNotMyKeys(true) }]),
-        { label: "I changed them: delete everything on this device…", run: () => eraseHere("followKeys") },
+        { label: "I changed them: delete everything on this device…", run: () => eraseHere({ op: "followKeys" }) },
       ],
     },
   );
@@ -6105,13 +6106,13 @@ function Friends({
                     <BlockButton person={{ identity: r.hex, name: r.name, address: r.address }} />
                     <button
                       disabled={busy}
-                      onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, accept: false }))}
+                      onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, identity: r.hex, accept: false }))}
                     >
                       Decline
                     </button>
                     <button
                       disabled={busy}
-                      onClick={() => void run(() => befriend({ op: "answerRequest", id: r.id, accept: true }))}
+                      onClick={() => void run(() => befriend({ op: "answerRequest", id: r.id, identity: r.hex, accept: true }))}
                     >
                       Accept
                     </button>

@@ -298,7 +298,8 @@ export type Request =
   /// Answers an `AuditPage`: the newest `limit` entries, of one kind and
   /// done by or to one person where those are given.
   | { op: "audit"; person?: string; kind?: AuditKind; limit: number }
-  | { op: "recoverySaved" }
+  /// The person has saved `key`, the recovery key they were shown.
+  | { op: "recoverySaved"; key: string }
   /// Answers the recovery key this device keeps, by the account's password or
   /// its passkey's output. Where it is here plain, this makes the copy that
   /// stays after it.
@@ -306,8 +307,9 @@ export type Request =
   /// The notice that a move gave the account another name was read.
   | { op: "renamedRead" }
   /// The person made the change this device heard of: it follows the move,
-  /// or deletes what it kept.
-  | { op: "followMove" }
+  /// or deletes what it kept. It says what they were asked about:
+  /// `heardMove`, or with `heard` false the move of `moved.unsure`.
+  | { op: "followMove"; heard: boolean; address: string | null; removed: boolean }
   /// They didn't: the account keeps what it had.
   | { op: "refuseMove" }
   /// Whether this device can tell its home of a move: false once its
@@ -400,13 +402,13 @@ export type Request =
    * link and its QR code (SVG), `linkCode` the code to type there once
    * that device opened the link, `linkFinish` the address of the account
    * it sent. `linkUse` signs in to that account once the person confirmed
-   * it, `linkDecline` refuses it, and `linkKept` answers the address of
+   * it by its `address`, `linkDecline` refuses it, and `linkKept` answers the address of
    * one still kept (a sign-in whose answer was lost), or null. */
   | { op: "linkStart" }
   | { op: "linkCode" }
   | { op: "linkFinish" }
   | { op: "linkKept" }
-  | { op: "linkUse"; inviteCode?: string }
+  | { op: "linkUse"; address: string; inviteCode?: string }
   | { op: "linkDecline" }
   | { op: "linkCancel" }
   /** A sign-in that failed with `LISTS_OLDER`, as the server left out some
@@ -485,12 +487,13 @@ export type Request =
   /// Of the open doubt about `address`: the safety numbers of its two keys
   /// (`{held, seen}` or null), which of them its home gives now ("held",
   /// "seen", "other" or "away"), and that the person is done with it.
-  | { op: "keyDoubtNumbers"; address: string }
-  | { op: "keyDoubtHome"; address: string }
-  | { op: "keyDoubtDone"; address: string }
+  /// `held` and `seen` are the keys the page shows it with: refused where the
+  /// doubt is about others by now.
+  | { op: "keyDoubtNumbers" | "keyDoubtHome" | "keyDoubtDone"; address: string; held: string; seen: string }
   /// Accepts or declines a friend request waiting in the inbox.
-  /// Refused as `addFriend` is.
-  | { op: "answerRequest"; id: number; accept: boolean; anyway?: boolean }
+  /// Refused as `addFriend` is, and where the request isn't by `identity`
+  /// (hex).
+  | { op: "answerRequest"; id: number; identity: string; accept: boolean; anyway?: boolean }
   | { op: "removeFriend"; identity: string }
   /// Withdraws a friend request not yet answered.
   | { op: "cancelRequest"; identity: string }

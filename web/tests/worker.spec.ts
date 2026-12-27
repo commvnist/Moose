@@ -44,6 +44,9 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
 globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed };
+/// Requests that wait, that the home was asked of a move, and an account a
+/// link sent.
+Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -3788,4 +3791,39 @@ test("one job that fails as the app starts isn't taken for the app not starting"
   await worker.evaluate(() => new Promise<void>((done) => setTimeout(() => (setTimeout(done, 50), (globalThis as any).nothing.here))));
   await holder.evaluate(() => (globalThis as any).free());
   expect(await answer).toBe("opened");
+});
+
+test("what a person confirms is what they were shown, or nothing is done", async ({ context }) => {
+  const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
+  const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
+  const doubt = { address: "bea@there.example", name: "Bea", held: { key: key(1), recovery: "" }, seen: { key: key(2), recovery: "" }, from: { kind: "home" }, at: 1, shown: true };
+  await device(context, false, { recovery: "K1", recoveryMadeAt: Date.now(), keyDoubts: [doubt] });
+  const app = await tab(context);
+  const look = <T>(of: string): Promise<T> => app.worker.evaluate((of) => (0, eval)(`(${of})`)((globalThis as any).inside), of);
+
+  // Two keys, of which another has come meanwhile.
+  await expect(ask(app, { op: "keyDoubtDone", address: doubt.address, held: hex(1), seen: hex(3) })).rejects.toThrow("has just changed");
+  expect(await look("(i) => !!i.saved().keyDoubts[0].done")).toBe(false);
+  await ask(app, { op: "keyDoubtDone", address: doubt.address, held: hex(1), seen: hex(2) });
+  expect(await look("(i) => !!i.saved().keyDoubts[0].done")).toBe(true);
+
+  // A friend request whose place another took.
+  await look(`(i) => void i.waits([{ id: 5, identity: "${key(4)}", hex: "${hex(4)}", address: "eve@there.example", name: "Eve", sentAt: 1 }])`);
+  await expect(ask(app, { op: "answerRequest", id: 5, identity: hex(1), accept: true })).rejects.toThrow("another request by now");
+  expect(await look("(i) => i.requests().length")).toBe(1);
+
+  // An account that another link sent.
+  await look(`(i) => void i.sent({ token: "t", name: "mallory", vaultKey: "v" })`);
+  await expect(ask(app, { op: "linkUse", address: "ada@here.example" })).rejects.toThrow("Start linking again.");
+
+  // The recovery key, changed since it was shown.
+  await app.worker.evaluate(() => void ((globalThis as any).documents = { "": { recovery: "public of K2" }, moved: { version: 2, address: "ada@new.example", devices: [{ device: "device" }] } }));
+  await expect(ask(app, { op: "recoverySaved", key: "K1" })).rejects.toThrow("isn't your recovery key any more");
+  expect(await look("(i) => i.saved().recovery")).toBe("K1");
+
+  // A move to another place than the one asked about.
+  await look(`(i) => { i.saved().heardMove = "moved"; i.moveAsked(); }`);
+  await expect(ask(app, { op: "followMove", heard: true, address: "ada@old.example", removed: false })).rejects.toThrow("has just changed");
+  await expect(ask(app, { op: "followMove", heard: true, address: "ada@new.example", removed: true })).rejects.toThrow("has just changed");
+  expect(await look("(i) => [i.saved().heardMove, i.saved().moveMine ?? false]")).toEqual(["moved", false]);
 });

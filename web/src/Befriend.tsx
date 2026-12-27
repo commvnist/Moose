@@ -47,7 +47,7 @@ export function FriendSetting({ member, name, home, onClose }: { member: Member;
         </Setting>
       ) : theirs ? (
         <Setting name="Friend request" about={`${name} wants to be your friend.`}>
-          <button type="button" className="primary" disabled={busy} onClick={() => run({ op: "answerRequest", id: theirs.id, accept: true })}>
+          <button type="button" className="primary" disabled={busy} onClick={() => run({ op: "answerRequest", id: theirs.id, identity: theirs.hex, accept: true })}>
             Accept
           </button>
         </Setting>

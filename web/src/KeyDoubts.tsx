@@ -61,27 +61,28 @@ type Answer = "held" | "seen" | "unknown";
 /// them the person themselves reads out.
 function KeyDoubtDialog({ doubt, onClose }: { doubt: ShownDoubt; onClose: () => void }) {
   const { address, name, friend, from } = doubt;
+  const { held, seen } = doubt;
   const [numbers, setNumbers] = useState<{ held: string; seen: string } | null>(null);
   const [answer, setAnswer] = useState<Answer | null>(null);
   const [home, setHome] = useState<"held" | "seen" | "other" | "away" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    client.request<typeof numbers>({ op: "keyDoubtNumbers", address }).then(setNumbers, (e: unknown) => setError(wordsOf(e)));
-  }, [address]);
+    client.request<typeof numbers>({ op: "keyDoubtNumbers", address, held, seen }).then(setNumbers, (e: unknown) => setError(wordsOf(e)));
+  }, [address, held, seen]);
   useEffect(() => {
     if (answer !== "seen" || !friend) return;
-    client.request<typeof home>({ op: "keyDoubtHome", address }).then(setHome, () => setHome("away"));
-  }, [answer, friend, address]);
+    client.request<typeof home>({ op: "keyDoubtHome", address, held, seen }).then(setHome, (e: unknown) => setError(wordsOf(e)));
+  }, [answer, friend, address, held, seen]);
   const done = () => {
-    orSay(client.request({ op: "keyDoubtDone", address }));
+    orSay(client.request({ op: "keyDoubtDone", address, held, seen }));
     onClose();
   };
   async function anew(friend: string) {
     setBusy(true);
     setError(null);
     try {
-      await client.request({ op: "addFriend", address, identity: doubt.seen, anyway: true });
+      await client.request({ op: "addFriend", address, identity: seen, anyway: true });
       await client.request({ op: "removeFriend", identity: friend });
       done();
     } catch (e) {
