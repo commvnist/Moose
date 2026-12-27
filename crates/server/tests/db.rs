@@ -280,6 +280,26 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
 
     moose_server::db::after_restore(&pool).await.unwrap();
     assert_eq!(steps().await, moved, "moved once");
+
+    // Moved to another machine later, with nothing lost, which its owner
+    // says: what was lost before still is.
+    make_settings_again(&pool).await;
+    moose_server::db::after_restore(&pool).await.unwrap();
+    let mark = moose_server::db::setting(&pool, "restored").await.unwrap();
+    let mark: serde_json::Value = serde_json::from_slice(&mark.unwrap()).unwrap();
+    assert_eq!(mark["went_back"], false, "{mark}");
+    for said in [false, true] {
+        if said {
+            moose_server::db::delete_setting(&pool, "restored")
+                .await
+                .unwrap();
+        }
+        let mut conn = pool.acquire().await.unwrap();
+        let lost = moose_server::db::steps_lost(&mut conn, 0).await.unwrap();
+        let lost = lost.expect("steps were lost") as i64;
+        assert!((before..=minutes()).contains(&(lost >> 20)), "{lost}");
+        assert!(moose_server::db::went_back_lately(&pool).await.unwrap());
+    }
 }
 
 /// Two processes that start on one database at the same moment, as after an

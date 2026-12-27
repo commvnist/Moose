@@ -212,6 +212,27 @@ BEGIN
 END
 $$";
 
+/// When this database last went back in time, in Unix seconds, or null. The
+/// newest restore's mark alone doesn't tell: where the database is moved by
+/// hand later, with nothing lost, that move's mark takes its place. So a
+/// server keeps the time beside it ([`KEEP_WENT_BACK`]).
+pub(crate) const WENT_BACK: &str = "
+    SELECT coalesce(
+        (SELECT floor((r->>'at')::float8)::bigint
+         FROM (SELECT convert_from(value, 'UTF8')::jsonb AS r
+               FROM server_settings WHERE name = 'restored') AS mark
+         WHERE (r->>'went_back')::boolean),
+        (SELECT convert_from(value, 'UTF8')::bigint
+         FROM server_settings WHERE name = 'went_back_at'))";
+
+const KEEP_WENT_BACK: &str = r"
+INSERT INTO server_settings (name, value)
+    SELECT 'went_back_at', convert_to(floor((r->>'at')::float8)::bigint::text, 'UTF8')
+    FROM (SELECT convert_from(value, 'UTF8')::jsonb AS r
+          FROM server_settings WHERE name = 'restored') AS mark
+    WHERE (r->>'went_back')::boolean
+    ON CONFLICT (name) DO UPDATE SET value = excluded.value";
+
 /// Runs [`AFTER_RESTORE`] when this database isn't the one the server last
 /// ran on, as when someone restored a backup by hand. PostgreSQL numbers
 /// each database and table as it makes them, and a backup doesn't carry the
@@ -241,6 +262,10 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
         )
         .fetch_one(&mut *connection)
         .await?;
+        // Before a move by hand, noticed below, takes the mark's place.
+        sqlx::raw_sql(KEEP_WENT_BACK)
+            .execute(&mut *connection)
+            .await?;
         match seen {
             Some(seen) if seen == now => {}
             Some(_) => {
@@ -294,12 +319,9 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
 /// Whether this database was put back to an earlier state within the last
 /// week, as the owner said (`moose restore`, `moose restored yes`).
 pub async fn went_back_lately(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT coalesce((SELECT (r->>'went_back')::boolean
-                             AND to_timestamp((r->>'at')::float8) > now() - interval '7 days'
-                         FROM (SELECT convert_from(value, 'UTF8')::jsonb AS r
-                               FROM server_settings WHERE name = 'restored') AS s), false)",
-    )
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT coalesce(to_timestamp(({WENT_BACK})) > now() - interval '7 days', false)"
+    )))
     .fetch_one(pool)
     .await
 }
@@ -383,14 +405,13 @@ pub async fn delete_setting(pool: &PgPool, name: &str) -> Result<(), sqlx::Error
 /// the others, and with the same exceptions. However long ago that was: a
 /// device may hold the lost group until it connects again.
 pub async fn steps_lost(conn: &mut PgConnection, space: i64) -> Result<Option<u64>, sqlx::Error> {
-    let further: Option<i64> = sqlx::query_scalar(
-        "SELECT greatest(1, floor(((r->>'at')::float8
+    let further: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT greatest(1, floor((at
                     - extract(epoch FROM TIMESTAMPTZ '2026-01-01 00:00:00+00')::float8) / 60)::bigint) << 20
-         FROM (SELECT convert_from(value, 'UTF8')::jsonb AS r
-               FROM server_settings WHERE name = 'restored') AS s
-         WHERE (r->>'went_back')::boolean
-           AND ($1 = 0 OR $1 IN (SELECT id FROM spaces WHERE landed))",
-    )
+         FROM (SELECT ({WENT_BACK}) AS at) AS back
+         WHERE at IS NOT NULL
+           AND ($1 = 0 OR $1 IN (SELECT id FROM spaces WHERE landed))"
+    )))
     .bind(space)
     .fetch_optional(conn)
     .await?;

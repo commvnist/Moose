@@ -3,7 +3,9 @@
 //! (`Community` log entries with a `Relay`), each on top of the one before.
 //! A new change taken first would have the place of a lost one, and none of
 //! those could come back any more: so new ones wait until the record is
-//! whole. Messages don't, nor does what is given back.
+//! whole. Messages don't, nor does what is given back; but what its date
+//! says was made since the restore is new, also where it is sent as given
+//! back.
 //!
 //! An app says where its record ends by the first entries it asks for on a
 //! connection (`GetEntries`), as every version does when it connects.
@@ -20,11 +22,21 @@
 //! that knew enough, whatever is said later. Saying that nothing is missing
 //! ends the wait only if no other app says otherwise within
 //! [`OTHERS_FOLLOW`], and without the wait any member could have made that
-//! change at once.
+//! change at once. And a change is dated by its author: one dated to before
+//! the restore, which its author gives back, looks like a lost one, and takes
+//! the place of the next. Nothing here tells the two apart: an owner alone
+//! with their record gives their own changes back in the same way.
 //!
 //! Where nobody comes back who knew the conversation, the wait ends
 //! [`NOBODY_CAME`] after the restore: people in touch open an app within a
-//! day, and longer would keep a server closed whose members are gone.
+//! day, and longer would keep a server closed whose members are gone. With
+//! only one member in the record there is nobody else to wait for, and it
+//! ends after [`LONGEST`].
+//!
+//! All of this goes by the machine's clock. One that was ahead and was put
+//! right since holds nobody up for longer than that. One that was behind at
+//! the restore ends the wait early once it is put right, as nothing says
+//! then how long ago the restore was.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -32,6 +44,7 @@ use moose_core::keys::PublicKey;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
+use crate::community::MAX_CLOCK_SKEW_SECONDS;
 use crate::db;
 
 /// How long after the first app that knew the record others may still say
@@ -42,6 +55,8 @@ pub const OTHERS_FOLLOW: u64 = 60;
 pub const LONGEST: u64 = 10 * 60;
 /// How long they wait where no such app connects, from the restore on.
 pub const NOBODY_CAME: u64 = 24 * 60 * 60;
+/// What whoever removes somebody hears besides, as that waits too.
+pub const KEEP_OUT: &str = " If you run this server, you can keep an account on it out at once: sudo moose accounts suspend <name>.";
 /// When an invite page may ask again.
 pub const ASK_AGAIN: u64 = 30;
 
@@ -75,13 +90,35 @@ impl Heard {
         self.over |= other.over;
     }
 
-    fn is_whole(&self, head: u64, now: u64) -> bool {
+    /// Whether a record that ends at `head`, with `members` in it, lacks
+    /// nothing any more, or is waited for no longer.
+    fn is_whole(&self, head: u64, members: usize, now: u64) -> bool {
         let known = self.first.is_some_and(|first| {
             let passed = now.saturating_sub(first);
             passed >= LONGEST || (passed >= OTHERS_FOLLOW && head >= self.most)
         });
-        self.over || known || now >= self.restored + NOBODY_CAME
+        let nobody_came = match members {
+            0 | 1 => LONGEST,
+            _ => NOBODY_CAME,
+        };
+        self.over || known || now >= self.restored + nobody_came || is_ahead(self.restored, now)
     }
+
+    /// Counts an app heard while the clock was ahead as heard `now`. Whether
+    /// it was.
+    fn set_right(&mut self, now: u64) -> bool {
+        let ahead = self.first.is_some_and(|first| is_ahead(first, now));
+        if ahead {
+            self.first = Some(now);
+        }
+        ahead
+    }
+}
+
+/// Whether `then` was noted by a clock that has been put back since. That
+/// of another process may be a little ahead.
+fn is_ahead(then: u64, now: u64) -> bool {
+    then > now + MAX_CLOCK_SKEW_SECONDS
 }
 
 /// Why a new change waits.
@@ -100,7 +137,7 @@ impl Waits {
                 "This server was put back to a backup and is still collecting what changed since. Try again in a few minutes."
             }
             Waits::ForAMember => {
-                "This server was put back to a backup and is still collecting what changed since from members' apps. Try again once another member has opened the app."
+                "This server was put back to a backup and is still collecting what changed since from members' apps. Try again once another member has opened the app, or tomorrow."
             }
         }
     }
@@ -131,18 +168,15 @@ impl Collecting {
         space: i64,
         moved: Option<u64>,
     ) -> Result<Option<Self>, sqlx::Error> {
-        let restored: Option<i64> = sqlx::query_scalar(
-            "WITH s AS (SELECT convert_from(value, 'UTF8')::jsonb AS r
-                        FROM server_settings WHERE name = 'restored'),
-                  back AS (SELECT floor((r->>'at')::float8)::bigint AS at FROM s
-                           WHERE (r->>'went_back')::boolean)
-             SELECT at FROM back
+        let restored: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT at FROM (SELECT ({went_back}) AS at) AS back
              WHERE to_timestamp(at) > now() - make_interval(secs => $3)
                AND EXISTS (SELECT 1 FROM governance_log WHERE space = $1 AND sequence = 0
                            AND appended_at < to_timestamp(at + 1))
                AND NOT EXISTS (SELECT 1 FROM governance_log WHERE space = $1 AND sequence = $2
                                AND appended_at >= to_timestamp(at + 1))",
-        )
+            went_back = db::WENT_BACK,
+        )))
         .bind(space)
         .bind(moved.map(|m| m as i64))
         .bind(NOBODY_CAME as f64)
@@ -161,6 +195,15 @@ impl Collecting {
         }))
     }
 
+    /// Whether a change dated `made` may be one the server lost: made before
+    /// the restore. One given back by another than its author (`own` false)
+    /// may be from an author whose clock was ahead.
+    pub fn may_be_lost(&self, made: u64, own: bool) -> bool {
+        let restored = self.now.lock().expect("collecting lock").heard.restored;
+        let ahead = if own { 0 } else { MAX_CLOCK_SKEW_SECONDS };
+        made <= restored + ahead
+    }
+
     /// `device` of a member said that its record ends at `known` (`None`: it
     /// has none), where this server's ends at `head`.
     pub async fn hear(
@@ -171,9 +214,19 @@ impl Collecting {
         head: u64,
         now: u64,
     ) -> Result<(), sqlx::Error> {
+        let device_hex = crate::media::hex(device.as_bytes());
+        let restored = {
+            let held = self.now.lock().expect("collecting lock");
+            if held.heard.over || held.devices.contains(device) {
+                return Ok(());
+            }
+            held.heard.restored
+        };
+        // What it said to another process, or before a restart, came first.
+        let elsewhere = stored(pool, self.space, restored).await?;
         let heard = {
             let mut held = self.now.lock().expect("collecting lock");
-            let device_hex = crate::media::hex(device.as_bytes());
+            held.heard.add(elsewhere);
             if held.heard.over
                 || held.heard.behind.contains(&device_hex)
                 || !held.devices.insert(*device)
@@ -199,23 +252,32 @@ impl Collecting {
         self.keep(pool, heard).await
     }
 
-    /// Why a new change on top of `head` waits, if it does. `shared`: other
-    /// processes may have heard apps too.
+    /// Why a new change waits, if it does, on top of a record that ends at
+    /// `head` with `members` in it. `made`: it is there to be taken, which
+    /// ends the wait for good.
     pub async fn waits(
         &self,
         pool: &PgPool,
-        shared: bool,
         head: u64,
+        members: usize,
+        made: bool,
         now: u64,
     ) -> Result<Option<Waits>, sqlx::Error> {
         let mut heard = self.now.lock().expect("collecting lock").heard.clone();
         if heard.over {
             return Ok(None);
         }
-        if shared {
-            heard.add(stored(pool, self.space, heard.restored).await?);
+        // Other processes may have heard apps too.
+        heard.add(stored(pool, self.space, heard.restored).await?);
+        if heard.set_right(now) {
+            self.keep(pool, heard.clone()).await?;
         }
-        if heard.is_whole(head, now) {
+        if heard.is_whole(head, members, now) {
+            // Not by a look alone: the clock may be behind for now, and only
+            // a change is known to agree with it.
+            if !made {
+                return Ok(None);
+            }
             tracing::info!(
                 space = self.space,
                 "new changes are taken again after the restore"
@@ -296,13 +358,33 @@ mod tests {
     fn a_record_is_whole_once_nobody_who_knew_it_says_otherwise() {
         let first = 5_000;
         let known = heard(Some(first), 7);
-        assert!(!known.is_whole(7, first + OTHERS_FOLLOW - 1));
-        assert!(known.is_whole(7, first + OTHERS_FOLLOW));
-        assert!(!known.is_whole(6, first + OTHERS_FOLLOW));
-        assert!(!heard(Some(first), u64::MAX).is_whole(6, first + LONGEST - 1));
-        assert!(heard(Some(first), u64::MAX).is_whole(6, first + LONGEST));
-        assert!(!heard(None, 0).is_whole(6, 1_000 + NOBODY_CAME - 1));
-        assert!(heard(None, 0).is_whole(6, 1_000 + NOBODY_CAME));
+        assert!(!known.is_whole(7, 2, first + OTHERS_FOLLOW - 1));
+        assert!(known.is_whole(7, 2, first + OTHERS_FOLLOW));
+        assert!(!known.is_whole(6, 2, first + OTHERS_FOLLOW));
+        assert!(!heard(Some(first), u64::MAX).is_whole(6, 2, first + LONGEST - 1));
+        assert!(heard(Some(first), u64::MAX).is_whole(6, 2, first + LONGEST));
+        assert!(!heard(None, 0).is_whole(6, 2, 1_000 + NOBODY_CAME - 1));
+        assert!(heard(None, 0).is_whole(6, 2, 1_000 + NOBODY_CAME));
+        // Nobody else can come.
+        assert!(!heard(None, 0).is_whole(6, 1, 1_000 + LONGEST - 1));
+        assert!(heard(None, 0).is_whole(6, 1, 1_000 + LONGEST));
+    }
+
+    #[test]
+    fn a_clock_that_was_ahead_makes_nobody_wait_longer() {
+        let (year, now) = (365 * 24 * 60 * 60, 5_000);
+        let mut early = heard(Some(now + year), 7);
+        assert!(early.set_right(now));
+        assert!(!early.is_whole(6, 2, now + LONGEST - 1));
+        assert!(early.is_whole(6, 2, now + LONGEST));
+        // Another machine's clock may be a little ahead.
+        assert!(!heard(Some(now + 5), 7).set_right(now));
+
+        let mut early = heard(None, 0);
+        early.restored = now + year;
+        assert!(early.is_whole(6, 2, now));
+        early.restored = now + 5;
+        assert!(!early.is_whole(6, 2, now));
     }
 
     #[test]

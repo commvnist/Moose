@@ -50,6 +50,7 @@ Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, 
 /// Whether a founding invite of this secret is shown, and what a link's relay
 /// gives; and signing in with a recovery key.
 Object.assign(inside, { invitesOf, saidForMove: () => saidForMove, signInRecovery, sureOfAccount, invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret), relayed: (link) => relayGet((linking = link), 1) });
+Object.assign(inside, { joiningOf });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -3348,6 +3349,75 @@ test("a leave whose answer was lost with the connection counts, unless somebody 
   await app.worker.evaluate((hub) => void ((globalThis as any).inside.conns.get(hub).session.audit = () => "[]"), HUB);
   await says(app, HUB, { space: "", events: [{ type: "signedIn", member: false }] });
   expect(await listed()).toBe(false);
+});
+
+const COLLECTING =
+  "This server was put back to a backup and is still collecting what changed since. Try again in a few minutes.";
+
+test("a group whose server collects what changed since a backup is joined later, and nobody hears that it is full", async ({ context }) => {
+  const group = { conversation: ROOM, host: HOME, space: "7", kind: "group", name: "Far", addedAt: 1 };
+  const joins = { snapshot: null, intent: '{"join":{"inviteCode":"AA"}}', invites: [] };
+  await device(context, false, { conversations: [group], spaces: { [ROOM]: joins } });
+  const app = await tab(context);
+  await app.worker.evaluate(() => {
+    const g = globalThis as any;
+    g.marks = true;
+    g.outOf = ["7"];
+    const wait = g.setTimeout;
+    g.setTimeout = (act: any, ms = 0, ...more: any[]) => wait(act, ms >= 60_000 && ms <= 61_000 ? ms / 100 : ms, ...more);
+  });
+  const stands = () => app.worker.evaluate(([home, room]) => (globalThis as any).inside.joiningOf((globalThis as any).inside.conns.get(home).spaces.get(room)), [HOME, ROOM] as const);
+  const refused = async () => {
+    await says(app, HOME, { space: "7", events: [{ type: "signedIn", member: false }] });
+    await app.worker.evaluate((room) => void ((globalThis as any).tried = (globalThis as any).inside.sessionOf(room).session), ROOM);
+    await says(app, HOME, { space: "7", events: [{ type: "admissionRefused", message: COLLECTING }] });
+  };
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  for (let i = 0; i < 10; i++) {
+    await refused();
+    expect(await stands()).toBe("waiting");
+    await expect
+      .poll(() => app.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session !== (globalThis as any).tried, ROOM))
+      .toBe(true);
+  }
+});
+
+test("an account isn't deleted while a server that collects what changed since a backup can't let it leave", async ({ context }) => {
+  const servers = { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } };
+  await device(context, false, { token: "a token", servers, list: [{ server: HUB, addedAt: 1 }] });
+  const app = await tab(context);
+  await app.worker.evaluate(() => {
+    const g = globalThis as any;
+    g.marks = true;
+    g.documents = { AQ: { recovery: "public of my key" } };
+    g.inside.saved().identity = JSON.stringify({ document: "AQ" });
+    g.deletes = [];
+    g.fetch = async (url: string, init: RequestInit = {}) => {
+      if (!url.endsWith("/v1/account/delete")) throw new TypeError("offline");
+      g.deletes.push(JSON.parse(String(init.body)).check === true ? "asked" : "deleted");
+      return Response.json({});
+    };
+  });
+  const members = [{ id: "me", name: "Bea", owner: false, roles: [] }, { id: "other", name: "Ada", owner: true, roles: [] }];
+  await says(app, HUB, { space: "", community: { name: "Quilting", members }, events: [{ type: "signedIn", member: true }] });
+  await expect.poll(() => app.worker.evaluate((hub) => (globalThis as any).inside.conns.get(hub).screen.view.community.name, HUB)).toBe("Quilting");
+  await app.worker.evaluate(() => {
+    const g = globalThis as any;
+    g.answer = null;
+    g.inside.serve({ op: "deleteAccount", recovery: "my key", confirmed: [] }).then(
+      (done: unknown) => (g.answer = done),
+      (e: Error) => (g.answer = e.message),
+    );
+  });
+  const leaves = () => app.worker.evaluate((hub) => (globalThis as any).inside.conns.get(hub).leaving, HUB);
+  await expect.poll(leaves).toBe(true);
+  await says(app, HUB, { space: "", events: [{ type: "failed", channel: null, message: COLLECTING, unsent: null }] });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).answer), { timeout: 20_000 }).not.toBeNull();
+  const answer = await app.worker.evaluate(() => (globalThis as any).answer);
+  expect(await app.worker.evaluate(() => (globalThis as any).deletes)).toEqual(["asked"]);
+  expect(answer).toContain("isn't deleted yet");
+  expect(answer).toContain("Quilting");
+  expect(answer).toContain("Try again in a few minutes.");
 });
 
 test("leaving a community that can't be reached says so at once, and isn't taken for a leave later", async ({ context }) => {

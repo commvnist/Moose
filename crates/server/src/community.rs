@@ -2211,7 +2211,7 @@ impl CommunityService {
         let unknown = |e: &ApiError| e.code == ErrorCode::NotFound;
         if invite.as_ref().err().is_none_or(unknown)
             && let Some(e) = self
-                .collects(c, now, now)
+                .collects(c, None, now)
                 .await
                 .map_err(|e| ApiError::failed(&e))?
         {
@@ -2495,10 +2495,15 @@ impl CommunityService {
                 .found(&mut guard, signed, claim_token, packages, accepted)
                 .await;
         };
-        // Whatever is given back completes the record.
-        let collects = match relay {
-            Some(_) => None,
-            None => self.collects(c, entry.created_at, now).await?,
+        // What was lost completes the record as it is given back.
+        let given_back = relay.is_some()
+            && self
+                .collecting
+                .as_ref()
+                .is_none_or(|w| w.may_be_lost(entry.created_at, own));
+        let collects = match given_back {
+            true => None,
+            false => self.collects(c, Some(&entry), now).await?,
         };
         if entry.sequence <= c.head_sequence {
             // A repeat of an entry already stored is accepted again, and not
@@ -2682,31 +2687,47 @@ impl CommunityService {
         }
     }
 
-    /// The refusal of a change made at `made`, or of an invite's use
-    /// (`now`), while what changed since the backup that was put back is
-    /// still on its way here (collecting.rs).
+    /// The refusal of a new change, or of an invite's use (`None`), while
+    /// what changed since the backup that was put back is still on its way
+    /// here (collecting.rs).
     async fn collects(
         &self,
         c: &Community,
-        made: u64,
+        entry: Option<&pb::CommunityEntry>,
         now: u64,
     ) -> Result<Option<ApiError>, ServerError> {
         let Some(collecting) = &self.collecting else {
             return Ok(None);
         };
-        let shared = self.events.is_shared();
         let waits = collecting
-            .waits(&self.pool, shared, c.head_sequence, now)
+            .waits(
+                &self.pool,
+                c.head_sequence,
+                c.members.len(),
+                entry.is_some(),
+                now,
+            )
             .await?;
         Ok(waits.map(|waits| {
+            let change = entry.and_then(|e| e.change.as_ref());
             // An app told to slow down offers the change again each second,
             // saying nothing, until it would be too old: shown before that.
+            // Whoever leaves hears it at once: an account deleted meanwhile
+            // could never leave.
+            let made = entry.map_or(now, |e| e.created_at);
             let lasts = (made + MAX_CLOCK_SKEW_SECONDS).saturating_sub(now);
+            let leaves = matches!(change, Some(Change::Leave(_)));
             let code = match waits {
-                Waits::Minutes if lasts > collecting::ASK_AGAIN => ErrorCode::RateLimited,
+                Waits::Minutes if lasts > collecting::ASK_AGAIN && !leaves => {
+                    ErrorCode::RateLimited
+                }
                 _ => ErrorCode::EntryRefused,
             };
-            ApiError::new(code, waits.says())
+            let mut says = waits.says().to_string();
+            if matches!(change, Some(Change::Kick(_) | Change::Ban(_))) {
+                says.push_str(collecting::KEEP_OUT);
+            }
+            ApiError::new(code, says)
         }))
     }
 
