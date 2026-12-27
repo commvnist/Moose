@@ -633,7 +633,7 @@ impl Engine {
                     call.read_again_at = Some(now + CALL_RETRY_MS);
                 }
                 self.call_idle(channel);
-                if code == ErrorCode::NotPermitted && self.calls.contains_key(&channel) {
+                if shut_out(code) && self.calls.contains_key(&channel) {
                     self.leave_with(channel, &e.message);
                 }
             }
@@ -662,7 +662,7 @@ impl Engine {
                         self.fetch_entries();
                         self.sync_call(channel);
                     }
-                    ErrorCode::NotPermitted => self.leave_with(channel, &e.message),
+                    code if shut_out(code) => self.leave_with(channel, &e.message),
                     _ => {
                         // Tried again after a pause, not at once.
                         let now = self.now_ms;
@@ -1280,6 +1280,18 @@ fn drop_group(device: &Device, group: Option<Group>) {
     }
 }
 
+/// Whether a refusal says that this device has no place in the call, which
+/// asking again never changes.
+fn shut_out(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::NotPermitted
+            | ErrorCode::Banned
+            | ErrorCode::NotAMember
+            | ErrorCode::DeviceRevoked
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1449,6 +1461,42 @@ mod tests {
         assert!(e.calls[&9].group.is_none());
         let again = e.calls[&9].group_wakeup();
         assert_eq!(again, Some(late + 2 * CALL_RETRY_MS));
+    }
+
+    #[test]
+    fn a_device_shut_out_of_a_call_leaves_it_and_asks_no_more() {
+        let refusals = [
+            ErrorCode::NotPermitted,
+            ErrorCode::Banned,
+            ErrorCode::NotAMember,
+            ErrorCode::DeviceRevoked,
+        ];
+        let asked = |code| {
+            [
+                (code, Pending::CallCommits { channel: 7 }),
+                (code, Pending::CallCommit { channel: 7 }),
+            ]
+        };
+        for (code, pending) in refusals.into_iter().flat_map(asked) {
+            let mut e = engine();
+            e.signed_in = true;
+            let call = Call {
+                published: true,
+                waiting_since: Some(T0),
+                ..Call::default()
+            };
+            e.calls.insert(7, call);
+            let refusal = pb::Error {
+                code: code as i32,
+                message: "No.".into(),
+                ..Default::default()
+            };
+            e.call_failed(pending, refusal).unwrap();
+            assert!(e.calls.is_empty(), "{code:?}");
+            assert_eq!(e.calls_wakeup(), None);
+            let left = |event: &Event| matches!(event, Event::CallLeft { channel: 7, .. });
+            assert!(e.events.iter().any(left));
+        }
     }
 
     #[test]
