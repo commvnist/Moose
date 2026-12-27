@@ -2929,7 +2929,7 @@ export class Store {
             };
           }
           return s.count();
-        });
+        }, lasting(...failed.map((f) => f.sealed)));
         this.onAside();
       }
       return value;

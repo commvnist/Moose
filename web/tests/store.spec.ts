@@ -339,6 +339,22 @@ test("what was written and doesn't open is kept as it is", async ({ tab }) => {
   expect(aside).toEqual([was]);
 });
 
+test("something large that doesn't open is written through to the disk where it is set aside", async ({ tab }) => {
+  const how = await (await tab()).evaluate(async () => {
+    const { put } = IDBObjectStore.prototype;
+    const seen: string[] = [];
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (String(key).startsWith("unopened/")) seen.push(this.transaction.durability);
+      return key === undefined ? put.call(this, value) : put.call(this, value, key);
+    };
+    await is.write("long ".repeat(20_000));
+    await is.spoil("drafts");
+    await is.write("after");
+    return seen;
+  });
+  expect(how).toEqual(["strict"]);
+});
+
 test("an account that doesn't open stays where it is when a lock is set", async ({ tab }) => {
   const page = await tab();
   const { was, locking, names, now } = await page.evaluate(async () => {
