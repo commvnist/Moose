@@ -4,6 +4,7 @@ import { memo, useEffect, useMemo, useState } from "react";
 import { Client } from "./client";
 import { act, can, roleName, useLocal, type Community } from "./Manage";
 import { P, PERMISSIONS, rank, rankOf, roleBelow } from "./permissions";
+import { whenQuiet } from "./quiet";
 import { ask } from "./ui/ask";
 import { Told } from "./ui/Notice";
 import type { Channel, Member, Overwrite, Screen } from "./protocol";
@@ -18,19 +19,19 @@ const keyOf = (o: Subject) => ("role" in o ? `r${o.role}` : `m${o.member}`);
 /// By name, as people read names; one for all, since making one takes long.
 const byName = new Intl.Collator();
 
-/// How many members' choices are made at a time.
-const AT_A_TIME = 100;
+/// How many members' choices are made with the dialog, and in each step after.
+const AT_FIRST = 50;
+const AT_A_TIME = 6;
 
 /// The members to choose from, maybe thousands. A browser takes long to make
-/// each, so the dialog doesn't wait for them: they come a hundred after the
-/// other, and the rest at once when somebody goes to the list (`all`).
+/// each, so the dialog doesn't wait for them: they come a few at a time while
+/// it is quiet, and the rest at once when somebody goes to the list (`all`).
 const Choices = memo(function Choices({ members, all }: { members: Member[]; all: boolean }) {
-  const [made, setMade] = useState(AT_A_TIME);
+  const [made, setMade] = useState(AT_FIRST);
   const upTo = all ? members.length : made;
   useEffect(() => {
     if (upTo >= members.length) return;
-    const next = setTimeout(() => setMade(upTo + AT_A_TIME), 16);
-    return () => clearTimeout(next);
+    return whenQuiet(() => setMade(upTo + AT_A_TIME));
   }, [upTo, members.length]);
   const parts = [];
   for (let at = 0; at < Math.min(upTo, members.length); at += AT_A_TIME) parts.push(<Some key={at} members={members} from={at} />);
