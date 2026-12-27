@@ -6799,6 +6799,131 @@ async fn who_comes_back_to_a_call_at_once_is_in_its_group_without_a_wait() {
     }
 }
 
+/// LiveKit starting anew has everyone leave the room and come back, and
+/// nobody can tell who of them still holds the group.
+#[tokio::test]
+async fn a_call_whose_livekit_starts_anew_is_put_in_step_by_one_device() {
+    const PEOPLE: usize = 7;
+    let (server, _owner, owner_peer, voice) = set_up_with_calls().await;
+    let mut peers = vec![owner_peer];
+    for _ in 1..PEOPLE {
+        let mut peer = Peer::of(&server, &Person::new(), joining()).await;
+        let general = peers[0].channel("general");
+        alongside(&mut peers[0], peer.ready(general)).await;
+        peers.push(peer);
+    }
+    let room: Vec<PublicKey> = peers.iter().map(Peer::device_key).collect();
+    let mut shared = 0;
+    for i in 0..PEOPLE {
+        let (there, joins) = peers.split_at_mut(i);
+        let wait = futures_util::future::join_all(there.iter_mut().map(|p| p.run_for(TURN)));
+        tokio::join!(wait, joins[0].join_call(voice));
+        shared = in_step(&mut peers[..=i], voice, &room[..=i]).await;
+    }
+    let mut rounds = vec![];
+    let mut lowest = 0;
+    for how in [
+        "at once",
+        "one by one",
+        "one by one, the lowest last",
+        "one by one, the lowest with nothing of the group",
+        "at once, the call read as ended",
+        "one by one, the call read as ended",
+    ] {
+        for peer in &mut peers {
+            peer.claims = 0;
+            peer.double.call_commits = 0;
+            let alone = [peer.device_key()];
+            peer.room(voice, &alone);
+        }
+        if how.contains("nothing") {
+            let peer = &mut peers[lowest];
+            peer.engine.leave_call(voice, peer.clock());
+            peer.join_call(voice).await;
+            peer.events.clear();
+        }
+        let mut order: Vec<usize> = (0..PEOPLE).collect();
+        if how.contains("last") {
+            order.remove(lowest);
+            order.push(lowest);
+        }
+        let began = std::time::Instant::now();
+        if how.contains("ended") {
+            // As calls.rs has it once LiveKit names nobody in the room.
+            sqlx::raw_sql("UPDATE call_groups SET start_epoch = epoch; DELETE FROM call_commits;")
+                .execute(&server.pool)
+                .await
+                .unwrap();
+        }
+        let first = if how.contains("at once") { PEOPLE } else { 1 };
+        for back in first..=PEOPLE {
+            let here: Vec<_> = order[..back].iter().map(|i| room[*i]).collect();
+            for i in &order[..back] {
+                peers[*i].room(voice, &here);
+            }
+            let turn = peers.iter_mut().map(|p| p.run_for(TURN));
+            futures_util::future::join_all(turn).await;
+        }
+        let epoch = in_step(&mut peers, voice, &room).await;
+        let took = began.elapsed();
+        let claims: Vec<usize> = peers.iter().map(|p| p.claims).collect();
+        let commits = epoch - shared;
+        assert!(commits > 0, "{how}");
+        let sent: usize = peers.iter().map(|p| p.double.call_commits).sum();
+        println!("{how}: {commits} commits of {sent} sent, claims {claims:?}, {took:?}");
+        // The one that saw to it, where all began in the same place.
+        if rounds.is_empty() {
+            lowest = claims.iter().position(|n| *n > 0).unwrap();
+        }
+        rounds.push((how, claims.iter().sum::<usize>(), sent, took));
+        shared = epoch;
+    }
+    for (how, claims, sent, took) in rounds {
+        // Each is added again, some twice where they came one by one.
+        assert!(claims <= 2 * PEOPLE, "{how}: {claims} claims");
+        assert!(sent <= PEOPLE + 1, "{how}: {sent} commits sent");
+        let wait = Duration::from_millis(moose_client::ADD_WAIT_MS / 2);
+        assert!(took < wait, "{how}: {took:?}");
+    }
+}
+
+const TURN: Duration = Duration::from_millis(150);
+
+/// Tells everyone of `room` and runs them until nothing changes any more:
+/// the epoch at which all hold the same keys.
+async fn in_step(peers: &mut [Peer], voice: u64, room: &[PublicKey]) -> u64 {
+    let last = |p: &Peer| {
+        p.events.iter().rev().find_map(|e| match e {
+            Event::CallKeys { epoch, keys, .. } => {
+                let keys = keys.iter().map(|k| (k.device, k.key));
+                Some((*epoch, keys.collect::<std::collections::BTreeMap<_, _>>()))
+            }
+            _ => None,
+        })
+    };
+    for peer in peers.iter_mut() {
+        peer.room(voice, room);
+    }
+    let mut same = 0;
+    let mut was = None;
+    for _ in 0..200 {
+        let turn = peers.iter_mut().map(|p| p.run_for(TURN));
+        futures_util::future::join_all(turn).await;
+        let all: Vec<_> = peers.iter().map(last).collect();
+        let whole = |k: &Option<(u64, std::collections::BTreeMap<_, _>)>| {
+            k.as_ref()
+                .is_some_and(|(_, keys)| room.iter().all(|d| keys.contains_key(d)))
+        };
+        let agree = whole(&all[0]) && all.iter().all(|k| *k == all[0]);
+        same = if agree && all[0] == was { same + 1 } else { 0 };
+        was.clone_from(&all[0]);
+        if same == 3 {
+            return was.unwrap().0;
+        }
+    }
+    panic!("the call never comes in step");
+}
+
 #[tokio::test]
 async fn a_device_the_room_does_not_list_is_never_added() {
     let (server, _owner, mut owner_peer, _bob, mut bob_peer, voice) = call_with_bob().await;

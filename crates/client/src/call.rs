@@ -40,6 +40,10 @@ pub const COMMIT_WAIT_MS: u64 = 3_000;
 /// How long the app goes on with the keys it has while the welcome of a
 /// device added again in its place is still to come.
 const WELCOME_WAIT_MS: u64 = 4_000;
+/// How long a device waits for each one below it in the group that may no
+/// longer hold it, where everybody else came back to the call: LiveKit may
+/// have started anew, and each of them sees the same.
+const TURN_MS: u64 = 1_000;
 /// How often the lowest leaf moves the group to a new epoch with nothing
 /// else changed, so recorded frames can't be replayed into the call for
 /// longer.
@@ -85,6 +89,10 @@ pub(crate) struct Call {
     /// The group starts a replacement: its first commit is sent even with
     /// nothing to add, so the server orders it.
     replacing: bool,
+    /// The server takes no commit to the group any more, since it read the
+    /// call as ended: LiveKit started anew, say. Its keys still serve, and
+    /// the next change starts another group in its place.
+    ended: bool,
     /// Devices LiveKit lists in the room, as the app last said, this one
     /// left out.
     room: BTreeSet<PublicKey>,
@@ -102,6 +110,9 @@ pub(crate) struct Call {
     waiting_since: Option<u64>,
     /// Since when (ms) a commit has been needed and not sent here.
     need_since: Option<u64>,
+    /// When (ms) it is this device's turn to send that commit, where the
+    /// devices below it may send it first ([`TURN_MS`]).
+    turn_at: Option<u64>,
     /// Since when (ms) the group has held a device the log no longer
     /// entitles.
     removal_since: Option<u64>,
@@ -178,7 +189,7 @@ impl Call {
         }
         let due = [
             self.waiting_since.map(|t| t + ADD_WAIT_MS),
-            self.need_since.map(|t| t + COMMIT_WAIT_MS),
+            self.turn_at.or(self.need_since.map(|t| t + COMMIT_WAIT_MS)),
             self.removal_since.map(|t| t + COMMIT_WAIT_MS),
             // A group not yet ordered is updated by its first commit.
             (!self.unordered).then_some(self.epoch_ms + UPDATE_EVERY_MS),
@@ -729,6 +740,14 @@ impl Engine {
         let keyed = call.keyed.clone();
         let me = self.device.device_key();
         let mut returned = std::mem::take(&mut call.returned);
+        let ended = !lost
+            && !unordered
+            && page.start == page.epoch
+            && group
+                .as_ref()
+                .is_some_and(|g| g.epoch() == page.epoch && g.start() != page.start);
+        // Another in its place is nobody's doing then.
+        let was_ended = std::mem::replace(&mut call.ended, ended);
         let commits: &[_] = if lost { &[] } else { &page.commits };
         for commit in commits {
             let Some(g) = group.as_mut() else { break };
@@ -801,7 +820,7 @@ impl Engine {
         let call = self.calls.get_mut(&channel).expect("syncing a call");
         call.returned = returned;
         call.out_at = out_at.or(call.out_at);
-        if replaced {
+        if replaced && !was_ended {
             call.rounds.over(now);
         }
         if lost || merged_own {
@@ -894,6 +913,7 @@ impl Engine {
         drop_group(&self.call_device, call.group.replace(group));
         call.unordered = true;
         call.led_here = None;
+        call.ended = false;
         call.returned.clear();
         call.replacing = replacing;
         call.waiting_since = None;
@@ -1010,6 +1030,7 @@ impl Engine {
                 drop_group(&self.call_device, call.group.replace(group));
                 call.unordered = false;
                 call.led_here = Some(by.commit);
+                call.ended = false;
                 call.returned.clear();
                 call.replacing = false;
                 call.waiting_since = None;
@@ -1058,13 +1079,16 @@ impl Engine {
 
     /// Decides whether this device commits now: when the group differs
     /// from who should be in it, or its update is due; at once at the
-    /// lowest leaf, after 3 seconds elsewhere. A device the log no longer
+    /// lowest leaf, after 3 seconds elsewhere. Where nobody else was in the
+    /// room all along, each waits its turn. A device the log no longer
     /// entitles that stays in the group past 3 seconds makes this device
     /// replace the group.
     fn plan_call_commit(&mut self, channel: Id, readers: &Readers) -> Result<(), ClientError> {
         let target = self.call_target(channel, readers);
+        let me = self.device.device_key();
         let now = self.now_ms;
         let call = self.calls.get_mut(&channel).expect("syncing a call");
+        call.turn_at = None;
         call.left.retain(|_, t| now < *t + LEFT_GRACE_MS);
         call.unclaimable.retain(|_, t| now < *t + CALL_RETRY_MS);
         let Some(group) = call.group.as_ref() else {
@@ -1098,6 +1122,19 @@ impl Engine {
             .map(|(leaf, _, _)| *leaf)
             .min();
         let mine = group.own_leaf();
+        let epoch = group.epoch();
+        // Who has been in the room all along holds the group.
+        let others: Vec<_> = leaves
+            .iter()
+            .filter(|(_, _, d)| *d != me && target.devices.contains_key(d))
+            .collect();
+        let stayed = |d| call.room.contains(d) && !call.returned.contains(d);
+        let below = if others.len() < 2 || others.iter().any(|(_, _, d)| stayed(d)) {
+            0
+        } else {
+            let below = others.iter().filter(|(leaf, _, _)| *leaf < mine);
+            (below.count() as u64).min(COMMIT_WAIT_MS / TURN_MS)
+        };
         if unentitled.is_empty() {
             call.removal_since = None;
             call.told_unentitled.clear();
@@ -1114,7 +1151,6 @@ impl Engine {
                 && !call.unordered
                 && call.retry_at.is_none_or(|t| now >= t)
             {
-                let epoch = group.epoch();
                 return self.replace_call_group(channel, epoch, readers);
             }
         }
@@ -1128,11 +1164,21 @@ impl Engine {
         }
         let since = *call.need_since.get_or_insert(now);
         let paused = call.retry_at.is_some_and(|t| now < t);
+        // Each commit since shows that one of them is at it.
+        let turn = (since.max(call.epoch_ms) + below * TURN_MS).min(since + LEFT_GRACE_MS);
+        if lowest == Some(mine) && now < turn {
+            call.turn_at = Some(turn);
+            self.call_idle(channel);
+            return Ok(());
+        }
         if paused || (lowest != Some(mine) && now < since + COMMIT_WAIT_MS) {
             {
                 self.call_idle(channel);
                 return Ok(());
             }
+        }
+        if call.ended {
+            return self.replace_call_group(channel, epoch, readers);
         }
         call.claims = to_add.iter().map(|d| (*d, None)).collect();
         if to_add.is_empty() {
@@ -1497,6 +1543,11 @@ mod tests {
         assert_eq!(call.group_wakeup(), None);
         call.unordered = false;
         assert_eq!(call.group_wakeup(), Some(T0 + UPDATE_EVERY_MS));
+        // Nor does it ask the server over and over until its turn comes.
+        call.need_since = Some(T0);
+        assert_eq!(call.group_wakeup(), Some(T0 + COMMIT_WAIT_MS));
+        call.turn_at = Some(T0 + 2 * COMMIT_WAIT_MS);
+        assert_eq!(call.group_wakeup(), call.turn_at);
     }
 
     /// A call as the server has it: what was committed there, by whom this
