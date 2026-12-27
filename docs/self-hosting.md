@@ -1077,7 +1077,10 @@ deleted. While a friend request or invite waits in
 someone's inbox, their server can see who sent it, as the item itself says so.
 It also keeps, readable, whose answers and invites each account takes: its
 friends, and for 44 days those it asked. Only by that can it refuse them from
-strangers while the person's apps are closed. Backups
+strangers while the person's apps are closed. For a week it keeps whose device
+sent each change to a channel's encryption, which happens as people and devices
+come and go: should an app keep breaking a channel, members who may remove
+others are told whose it seems to be, and the server's log names them. Backups
 hold what the server held when they were taken: up to 4 weeks of it here
 (`MOOSE_BACKUP_WEEKS`), and as long as you keep the copies you make.
 
