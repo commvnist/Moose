@@ -106,8 +106,8 @@ const DISK = "disk:";
 /// Of a certificate that wasn't renewed, before and after its end.
 export const certificate = (h: HostState) =>
   h.certificateEnds > h.now
-    ? `Your server's certificate wasn't renewed and ends on ${dayOf(h.certificateEnds)}. After that, nobody can use the server.`
-    : `Your server's certificate wasn't renewed and ended on ${dayOf(h.certificateEnds)}. Most people can't use the server now.`;
+    ? `Your server's certificate wasn't renewed and ends on ${dayOf(h.certificateEnds)}. After that, nobody who reaches the server directly can use it.`
+    : `Your server's certificate wasn't renewed and ended on ${dayOf(h.certificateEnds)}. Whoever reaches the server directly can't use it now.`;
 
 /// All there is to tell, the most pressing first.
 export function troubles(h: HostState): Trouble[] {
