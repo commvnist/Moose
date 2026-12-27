@@ -4124,7 +4124,7 @@ function received(
 ): KeptMessage | null {
   if (event.profileKey) {
     const sender = k.screen.view?.community?.members.find((m) => m.id === event.sender);
-    if (sender) learnProfileKey(sender.address, event.profileKey);
+    if (sender) void learnProfileKey(sender.address, sender.identity, event.profileKey);
   }
   if (event.deletion) {
     if (event.targetRef) takeDeletion(where, k, event.channel, event.deletion.target, event.sender, event.targetRef);
@@ -10794,6 +10794,8 @@ function setReplicas(key: string, on: boolean) {
 /// before it is asked again: a server it can't read the card of yet is
 /// left out for a minute.
 const NETWORK_KEPT_MS = 60 * 1000;
+/// How many servers of one network are looked at.
+const NETWORK_MOST = 256;
 /// Each server's network peers as it last listed them (`/v1/network`), by
 /// its connection's host, and when; asked once at a time.
 const networks = new Map<string, { at: number; servers: string[] }>();
@@ -10812,7 +10814,10 @@ function networkOf(host: string): string[] {
           cache: "no-store",
           signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
         });
-        if (response.ok) servers = ((await response.json()) as { servers: string[] }).servers;
+        if (response.ok) {
+          const { servers: said } = (await response.json()) as { servers?: unknown };
+          servers = (Array.isArray(said) ? said : []).filter((d): d is string => typeof d === "string" && parseHost(d) !== null).slice(0, NETWORK_MOST);
+        }
       } catch (e) {
         console.warn(`moose: couldn't read ${host}'s network:`, e);
       }
@@ -11086,7 +11091,7 @@ async function inboxOnce() {
     if (!(await verified(opened.address, opened.sender))) return false;
     // Answered, or gone from the inbox, meanwhile; or shown already.
     if (inboxStrangers.has(id) && !requests.some((r) => r.id === id)) {
-      const request = { id, identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name, sentAt: opened.sentAt };
+      const request = { id, identity: opened.sender, hex: opened.senderHex, address: opened.address, name: personName(opened.name), sentAt: opened.sentAt };
       requests = [...requests, request].sort((a, b) => a.id - b.id);
       push();
     }
@@ -15128,6 +15133,8 @@ function newAccount(
 const PROFILE_PADDED = 48 * 1024;
 /// A profile is read again after this long, when it is still wanted.
 const PROFILE_FRESH_MS = 10 * 60_000;
+/// How long after one reading a new key has a profile read again.
+const PROFILE_AGAIN_MS = 60_000;
 /// How long the first of several profiles read waits for the others.
 const PROFILES_TOGETHER_MS = 100;
 /// People whose profile keys are kept at most; past it, the oldest go.
@@ -15205,18 +15212,27 @@ function profileKeyOf(address: string): string | null {
   return saved.profileKeys?.[address] ?? null;
 }
 
-/// Keeps the profile key a message from `address` carried, reading their
-/// profile again when it is new.
-function learnProfileKey(address: string, key: string) {
-  if (!saved || address === info(keysOf(saved).document).address) return;
+/// Keeps the profile key a message from `identity` (hex), who says to have
+/// `address`, carried, once that address's home says so too: anyone may claim
+/// another's. Their profile is read again when the key is new, though not
+/// for each of many keys in a row.
+async function learnProfileKey(address: string, identity: string, key: string) {
+  const news = () => saved && address !== info(keysOf(saved).document).address && saved.profileKeys?.[address] !== key;
+  const who = b64OfHex(identity);
+  if (!who || !news() || !(await verified(address, who)) || !saved || !news()) return;
   const keys = (saved.profileKeys ??= {});
-  if (keys[address] === key) return;
   delete keys[address];
   keys[address] = key;
   const addresses = Object.keys(keys);
   for (const old of addresses.slice(0, Math.max(0, addresses.length - PROFILE_KEYS_KEPT))) delete keys[old];
-  profiles.delete(address);
   void persist();
+  const read = profiles.get(address);
+  if (read && Date.now() - read.at < PROFILE_AGAIN_MS) {
+    // Due once that long has passed.
+    profiles.set(address, { at: read.at - PROFILE_FRESH_MS + PROFILE_AGAIN_MS, profile: null });
+    return;
+  }
+  profiles.delete(address);
   void readProfile(address);
 }
 
