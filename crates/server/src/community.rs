@@ -957,11 +957,7 @@ impl CommunityService {
         // A group whose channels no one read before (a new channel's) may
         // be started by any of its readers.
         let before = before.unwrap_or(readers);
-        /// Whether they go last, whether no commit put them in the group
-        /// yet, and their place among the rest.
-        type Order = (bool, bool, [u8; 32]);
-        let of = (self.space, group);
-        let mut candidates: Vec<(Order, PublicKey, PublicKey)> = readers
+        let mut candidates: Vec<((bool, [u8; 32]), PublicKey, PublicKey)> = readers
             .devices
             .iter()
             .filter(|(device, owner)| before.devices.get(device) == Some(owner))
@@ -973,8 +969,7 @@ impl CommunityService {
             .map(|(device, owner)| {
                 let order =
                     moose_core::encryption::committer_order(group, state.head_sequence, device);
-                let last = self.events.spoiled.goes_last(of, owner, state, now);
-                ((last, waiting.contains_key(device), order), *device, *owner)
+                ((waiting.contains_key(device), order), *device, *owner)
             })
             .collect();
         candidates.sort_unstable();

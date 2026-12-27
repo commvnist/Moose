@@ -71,7 +71,6 @@ message ClientFrame {
     GetHostState get_host_state = 110;
     AskHost ask_host = 111;
     AddAnew add_anew = 120;
-    CommitRefused commit_refused = 121;
   }
 }
 
@@ -737,30 +736,6 @@ message AddAnew {
 // those of everybody (Community::rights). Sent about once a minute until an
 // entry did, or they ran out by themselves.
 message RenewRights {}
-
-// The commit ordered at `epoch` in a group of text channels is wrong for
-// everybody: the sending device followed the group up to there, and the
-// server's log to `head_sequence`. A member whose commits most of the people
-// online there refuse is let change the group no more for the rest of a day.
-// Never sent by a device that may lack a key or be behind. For a device that
-// reads the group's channels; each may send 30 an hour (RATE_LIMITED). An
-// answer NOT_FOUND: it isn't the group's last commit any more, or what the
-// device followed isn't what the server holds. Servers up to 0.17.1 answer
-// MALFORMED.
-message CommitRefused {
-  uint64 group = 1;
-  uint64 epoch = 2;
-  // SHA-256 of the commit ordered at `epoch` - 1, as this device applied it,
-  // made it, or was added by it.
-  bytes before = 3;
-  // An entry this device has replayed, no older than the commit's.
-  uint64 head_sequence = 4;
-  bytes head_hash = 5;
-  // It doesn't open with the group's keys, or names an entry the log doesn't
-  // hold: also what an app makes whose group or log went another way, as
-  // after a restore. A member's first of a day isn't held against them.
-  bool unreadable = 6;
-}
 
 // To the devices that may commit to `group`: `device`, which the log
 // entitles to it, asks to be added anew. They take turns as after a

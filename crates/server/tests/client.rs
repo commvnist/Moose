@@ -4998,10 +4998,6 @@ impl Meddler {
 
     /// Makes a change to the group that no device can read.
     async fn spoil(&mut self, channel: u64) {
-        self.try_to_spoil(channel).await.unwrap();
-    }
-
-    async fn try_to_spoil(&mut self, channel: u64) -> Result<Reply, pb::Error> {
         self.follow(channel).await;
         let group = self.group.take().unwrap();
         let mut commit = vec![0, 1, 0, 2, 16];
@@ -5015,7 +5011,10 @@ impl Meddler {
             head_sequence: self.raw.head().await.sequence,
             ..Default::default()
         };
-        self.raw.request(Request::SubmitCommit(submit)).await
+        self.raw
+            .request(Request::SubmitCommit(submit))
+            .await
+            .unwrap();
     }
 
     /// Replaces the group by one that no device can join.
@@ -5434,43 +5433,6 @@ async fn an_owners_app_ends_what_a_suspended_member_could_still_send() {
     let now = owner_peer.engine.community().unwrap().head_sequence;
     assert_eq!(now, head, "one entry and no more");
     owner_peer.send(general, "and on").await;
-}
-
-/// The apps themselves say so: the server can't read what they refuse.
-#[tokio::test]
-async fn a_member_who_keeps_breaking_a_channels_encryption_changes_it_no_more() {
-    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
-    server
-        .breaks
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
-    pass(&mut owner_peer, &mut bob_peer, 0).await;
-    // The first is let go: a restored app makes one such change too.
-    let most = moose_server::spoiled::STRIKES + 1;
-    for round in 0..most {
-        meddler.spoil(general).await;
-        let text = format!("round {round}");
-        let now = owner_peer.clock();
-        owner_peer.engine.send_text(general, &text, now);
-        for _ in 0..40 {
-            if bob_peer.heard(&text) {
-                break;
-            }
-            pass(&mut owner_peer, &mut bob_peer, 5).await;
-        }
-        assert!(
-            bob_peer.heard(&text),
-            "round {round}: {:?}",
-            bob_peer.events
-        );
-    }
-    let err = meddler.try_to_spoil(general).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
-    // Both apps go on, in the group as it is.
-    let epoch = meddler.commits(general, 0).await.epoch;
-    bob_peer.send(general, "at last").await;
-    alongside(&mut bob_peer, owner_peer.text(general, "at last")).await;
-    assert_eq!(meddler.commits(general, 0).await.epoch, epoch);
 }
 
 #[tokio::test]

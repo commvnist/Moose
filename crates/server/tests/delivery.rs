@@ -5683,7 +5683,7 @@ async fn a_claim_is_forgotten_within_seconds_of_its_end() {
     }
 }
 
-// -- Changes that break a group ---------------------------------------------
+// -- Tokens of an account that ended ----------------------------------------
 
 /// A channel whose group stands at epoch 1, with the owner and others in it,
 /// all connected.
@@ -5692,16 +5692,12 @@ struct Room {
     owner: Person,
     client: Client,
     channel: u64,
-    epoch: u64,
     others: Vec<(Person, Client)>,
 }
 
 impl Room {
     async fn of(others: usize) -> Self {
         let (server, owner, mut client) = founded().await;
-        server
-            .breaks
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         let (channel, ..) = channel_with_group(&owner, &mut client).await;
         let entry = client.entry(&owner.identity, invite(b"welcome")).await;
         client.submit(entry).await.unwrap();
@@ -5710,7 +5706,6 @@ impl Room {
             owner,
             client,
             channel,
-            epoch: 1,
             others: vec![],
         };
         for _ in 0..others {
@@ -5726,263 +5721,7 @@ impl Room {
         client.submit(entry).await.unwrap();
         self.others.push((who, client));
     }
-
-    /// What `n` changes the group by, which nobody can read.
-    async fn change(&mut self, n: usize) -> Result<Reply, pb::Error> {
-        let mut commit = vec![0, 1, 0, 2, 16];
-        commit.extend(moose_core::encryption::group_id(self.channel, 0));
-        commit.extend(self.epoch.to_be_bytes());
-        commit.extend([3, 0, 0, 0]);
-        let head = self.client.head().await.sequence;
-        let submit = pb::SubmitCommit {
-            channel: self.channel,
-            epoch: self.epoch,
-            commit,
-            head_sequence: head,
-            ..Default::default()
-        };
-        let answer = self.others[n]
-            .1
-            .request(Request::SubmitCommit(submit))
-            .await;
-        self.epoch += u64::from(answer.is_ok());
-        answer
-    }
-
-    /// The true refusal of the group's last change.
-    async fn refusal(&mut self) -> pb::CommitRefused {
-        let ask = pb::GetCommits {
-            channel: self.channel,
-            from_epoch: self.epoch - 2,
-            ..Default::default()
-        };
-        let Ok(Reply::Commits(page)) = self.client.request(Request::GetCommits(ask)).await else {
-            panic!("no commits");
-        };
-        let head = self.client.head().await;
-        pb::CommitRefused {
-            group: self.channel,
-            epoch: self.epoch - 1,
-            before: moose_core::encryption::commit_hash(&page.commits[0].commit).to_vec(),
-            head_sequence: head.sequence,
-            head_hash: head.hash,
-            unreadable: false,
-        }
-    }
-
-    async fn refused_by(&mut self, who: &[usize]) {
-        let refused = self.refusal().await;
-        for &n in who {
-            let ask = Request::CommitRefused(refused.clone());
-            self.others[n].1.request(ask).await.unwrap();
-        }
-    }
-
-    async fn claims(&mut self, n: usize) -> Result<Reply, pb::Error> {
-        let make = Change::CreateChannel(pb::CreateChannel {
-            name: "more".into(),
-            ..Default::default()
-        });
-        self.client.submit_change(&self.owner.identity, make).await;
-        let claim = pb::ClaimCommit {
-            group: self.channel,
-            head_sequence: self.client.head().await.sequence,
-            restart_at: 0,
-        };
-        self.others[n].1.request(Request::ClaimCommit(claim)).await
-    }
 }
-
-#[tokio::test]
-async fn a_member_whose_changes_most_people_refuse_makes_no_more_for_a_day() {
-    let mut room = Room::of(4).await;
-    for _ in 0..moose_server::spoiled::STRIKES {
-        room.change(0).await.unwrap();
-        room.refused_by(&[1, 2, 3]).await;
-    }
-    let err = room.change(0).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::NotPermitted);
-    let err = room.claims(0).await.unwrap_err();
-    assert_eq!(code(&err), ErrorCode::AlreadyDone);
-    // They write on, and the others change the group.
-    let (channel, epoch) = (room.channel, room.epoch);
-    room.others[0]
-        .1
-        .send(channel, epoch, vec![3])
-        .await
-        .unwrap();
-    room.change(1).await.unwrap();
-    // In that group only: an older day's count for nothing is shown beside
-    // the code (spoiled.rs).
-    assert_eq!(room.server.app.events.spoiled.strikes().len(), 1);
-}
-
-#[tokio::test]
-async fn half_of_those_online_stop_nobody_and_neither_does_one_person() {
-    let mut room = Room::of(3).await;
-    // The owner and three others: two refuse, of three beside the author.
-    // One more person there, and that is half.
-    room.join().await;
-    for _ in 0..moose_server::spoiled::STRIKES + 1 {
-        room.change(0).await.unwrap();
-        // However often each says it.
-        room.refused_by(&[1, 2, 1, 2]).await;
-    }
-    assert!(room.server.app.events.spoiled.strikes().is_empty());
-    let mut two = Room::of(2).await;
-    for _ in 0..moose_server::spoiled::STRIKES + 1 {
-        two.change(0).await.unwrap();
-        two.refused_by(&[1]).await;
-    }
-    assert!(two.server.app.events.spoiled.strikes().is_empty());
-}
-
-#[tokio::test]
-async fn who_may_remove_people_or_is_alone_online_is_never_stopped() {
-    let mut room = Room::of(4).await;
-    let role = room
-        .client
-        .submit_change(
-            &room.owner.identity,
-            Change::CreateRole(pb::CreateRole {
-                name: "moderator".into(),
-                permissions: moose_core::permissions::Permissions::KICK_MEMBERS.0,
-                ..Default::default()
-            }),
-        )
-        .await;
-    for _ in 0..moose_server::spoiled::STRIKES {
-        room.change(0).await.unwrap();
-        room.refused_by(&[1, 2, 3]).await;
-    }
-    assert!(room.change(0).await.is_err());
-    let member = room.others[0].0.id().to_vec();
-    let set = |roles| {
-        Change::SetMemberRoles(pb::SetMemberRoles {
-            member: member.clone(),
-            roles,
-        })
-    };
-    let (give, take) = (set(vec![role]), set(vec![]));
-    room.client.submit_change(&room.owner.identity, give).await;
-    room.change(0).await.unwrap();
-    room.client.submit_change(&room.owner.identity, take).await;
-    assert!(room.change(0).await.is_err());
-    // The others leave: nobody else could change the group.
-    room.others.truncate(1);
-    let owner = room.client;
-    drop(owner);
-    let submit = {
-        let mut commit = vec![0, 1, 0, 2, 16];
-        commit.extend(moose_core::encryption::group_id(room.channel, 0));
-        commit.extend(room.epoch.to_be_bytes());
-        commit.extend([3, 0, 0, 0]);
-        pb::SubmitCommit {
-            channel: room.channel,
-            epoch: room.epoch,
-            commit,
-            head_sequence: room.others[0].1.head().await.sequence,
-            ..Default::default()
-        }
-    };
-    for tries in 0.. {
-        let ask = Request::SubmitCommit(submit.clone());
-        match room.others[0].1.request(ask).await {
-            Ok(_) => break,
-            // The server may not have heard yet that they are gone.
-            Err(e) => assert!(tries < 50, "{e:?}"),
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-}
-
-#[tokio::test]
-async fn a_refusal_counts_only_while_its_sender_is_a_member_with_an_account() {
-    // Three refuse of four; without one of them it's half.
-    for suspended in [false, true] {
-        let mut room = Room::of(4).await;
-        make_strangers_account(&room.server, &room.others[3].0, "eve").await;
-        for _ in 0..moose_server::spoiled::STRIKES {
-            room.change(0).await.unwrap();
-            room.refused_by(&[1, 2, 3]).await;
-        }
-        assert!(room.change(0).await.is_err());
-        if suspended {
-            moose_server::operator::suspend(&room.server.pool, "eve")
-                .await
-                .unwrap();
-        } else {
-            let kick = Change::Kick(pb::Kick {
-                member: room.others[3].0.id().to_vec(),
-                ..Default::default()
-            });
-            room.client.submit_change(&room.owner.identity, kick).await;
-        }
-        let mut tries = 0;
-        while let Err(e) = room.change(0).await {
-            assert!(tries < 50, "suspended {suspended}: {e:?}");
-            tries += 1;
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    }
-}
-
-#[tokio::test]
-async fn only_true_refusals_of_the_last_change_by_who_was_there_are_taken() {
-    let mut room = Room::of(3).await;
-    room.change(0).await.unwrap();
-    let refused = room.refusal().await;
-    type Alter = fn(&mut pb::CommitRefused);
-    let wrong: [(&str, Alter); 5] = [
-        ("another change before it", |r| r.before[0] ^= 1),
-        ("another log", |r| r.head_hash[0] ^= 1),
-        ("a head past the log", |r| r.head_sequence += 1),
-        ("a change still to come", |r| r.epoch += 1),
-        ("no change", |r| r.epoch = 0),
-    ];
-    for (what, change) in wrong {
-        let mut told = refused.clone();
-        change(&mut told);
-        let err = room.others[1].1.request(Request::CommitRefused(told)).await;
-        assert_eq!(code(&err.unwrap_err()), ErrorCode::NotFound, "{what}");
-    }
-    // Its author, and someone who came since.
-    tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
-    room.join().await;
-    for n in [0, 3] {
-        let ask = Request::CommitRefused(refused.clone());
-        let err = room.others[n].1.request(ask).await.unwrap_err();
-        assert_eq!(code(&err), ErrorCode::NotFound, "{n}");
-    }
-    let (mut stranger, _) = Client::login(&room.server, &Person::new()).await;
-    let err = stranger
-        .request(Request::CommitRefused(refused.clone()))
-        .await;
-    assert_eq!(code(&err.unwrap_err()), ErrorCode::NotPermitted);
-    room.others[1]
-        .1
-        .request(Request::CommitRefused(refused.clone()))
-        .await
-        .unwrap();
-    // Once another change follows it, it is no longer the last.
-    room.change(2).await.unwrap();
-    let late = room.others[1]
-        .1
-        .request(Request::CommitRefused(refused))
-        .await;
-    assert_eq!(code(&late.unwrap_err()), ErrorCode::NotFound);
-    let mut answers = vec![];
-    for _ in 0..40 {
-        let ask = Request::CommitRefused(pb::CommitRefused {
-            group: room.channel,
-            ..Default::default()
-        });
-        answers.push(code(&room.others[2].1.request(ask).await.unwrap_err()));
-    }
-    assert_eq!(answers.last(), Some(&ErrorCode::RateLimited), "{answers:?}");
-}
-
-// -- Tokens of an account that ended ----------------------------------------
 
 #[tokio::test]
 async fn who_manages_the_community_is_asked_to_end_the_tokens_of_a_suspended_member() {

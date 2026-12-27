@@ -107,8 +107,8 @@ pub enum Sender<'a> {
 }
 
 pub struct Delivery {
-    pub(crate) pool: PgPool,
-    pub(crate) events: Arc<Events>,
+    pool: PgPool,
+    events: Arc<Events>,
     /// What each account holds of the space for files.
     shares: Arc<crate::shares::Shares>,
     /// Places for spaces storing now ([`Delivery::turn`]).
@@ -1098,18 +1098,6 @@ impl Delivery {
         if !permitted {
             return Err(ApiError::not_permitted().into());
         }
-        let starts = frame_epoch == 0 && frame_start > 0;
-        if kind == Kind::Channel
-            && self
-                .is_stopped(community, group, &session.identity, starts, now)
-                .await
-        {
-            return Err(ApiError::new(
-                ErrorCode::NotPermitted,
-                "The others here couldn't use this app's changes to the channel's encryption, so for a day theirs count. You can go on reading and writing.",
-            )
-            .into());
-        }
         let log_head = community.head().await.map_or(0, |h| h.sequence);
         if c.head_sequence > log_head {
             return Err(ApiError::new(
@@ -1224,9 +1212,6 @@ impl Delivery {
         tx.commit().await.map_err(ServerError::from)?;
         if kind == Kind::Channel {
             community.committed(group, c.head_sequence);
-            let of = (community.space(), group);
-            let by = session.identity;
-            self.events.spoiled.ordered(of, epoch, by, starts, now);
         }
         let event = pb::CommitOrdered {
             channel: c.channel,
@@ -1408,15 +1393,6 @@ impl Delivery {
             .into());
         }
         let restarts = c.restart_at != 0;
-        if self
-            .is_stopped(community, c.group, &session.identity, restarts, now)
-            .await
-        {
-            // As if another held it: the others make the change.
-            return Err(
-                ApiError::new(ErrorCode::AlreadyDone, "Another device makes this change.").into(),
-            );
-        }
         let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
         let committed = group_state(community, &mut conn, c.group, "").await?;
         drop(conn);

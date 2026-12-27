@@ -208,91 +208,6 @@ fn mls<E: std::fmt::Display>(e: E) -> EncryptionError {
     EncryptionError::Mls(e.to_string())
 }
 
-/// What a refused commit says of its author ([`DeviceState::judge_commit`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Fault {
-    /// Nothing: this device may lack a key, or be behind.
-    #[default]
-    Unknown,
-    /// It doesn't open with the group's keys, or names a head this device's
-    /// log doesn't hold. An honest author's group or log may have gone
-    /// another way, as after a restore.
-    Unreadable,
-    /// Its author held the group's keys and the log, and made a commit that
-    /// everybody must refuse.
-    Wrong,
-}
-
-impl Fault {
-    fn of<E>(error: &ProcessMessageError<E>) -> Self {
-        use openmls::framing::errors::MessageDecryptionError as Decryption;
-        use openmls::treesync::errors::ApplyUpdatePathError as Path;
-        match error {
-            ProcessMessageError::LibraryError(_)
-            | ProcessMessageError::StorageError(_)
-            | ProcessMessageError::GroupStateError(_) => Self::Unknown,
-            ProcessMessageError::ValidationError(e) => match e {
-                ValidationError::LibraryError(_)
-                | ValidationError::WrongGroupId
-                | ValidationError::WrongEpoch
-                | ValidationError::NoPastEpochData => Self::Unknown,
-                // Read before, as by an app restored from an older state.
-                ValidationError::UnableToDecrypt(Decryption::SecretTreeError(e))
-                    if used_up(&e.to_string()) =>
-                {
-                    Self::Unknown
-                }
-                // It opened, so whoever made it held the group's keys.
-                ValidationError::InvalidSignature
-                | ValidationError::InvalidLeafNodeSignature
-                | ValidationError::InvalidLeafNodeSourceType
-                | ValidationError::CommitterIncludedOwnUpdate
-                | ValidationError::MissingConfirmationTag
-                | ValidationError::NoPath
-                | ValidationError::UpdatePathError(_)
-                | ValidationError::KeyPackageVerifyError(_) => Self::Wrong,
-                _ => Self::Unreadable,
-            },
-            ProcessMessageError::InvalidCommit(e) => match e {
-                StageCommitError::LibraryError(_)
-                | StageCommitError::EpochMismatch
-                | StageCommitError::OwnCommitMismatch
-                | StageCommitError::OwnKeyNotFound
-                | StageCommitError::MissingDecryptionKey
-                | StageCommitError::UpdatePathError(
-                    Path::LibraryError(_) | Path::MissingSender | Path::MissingOwnLeaf,
-                ) => Self::Unknown,
-                StageCommitError::PathLeafNodeVerificationFailure
-                | StageCommitError::RequiredPathNotFound
-                | StageCommitError::ConfirmationTagMissing
-                | StageCommitError::ConfirmationTagMismatch
-                | StageCommitError::AttemptedSelfRemoval
-                | StageCommitError::ProposalValidationError(_)
-                | StageCommitError::VerifiedUpdatePathError(_)
-                | StageCommitError::GroupContextExtensionsProposalValidationError(_)
-                | StageCommitError::LeafNodeValidation(_)
-                // Its secret for this device's leaf doesn't open with that
-                // leaf's key: were the key missing, the error would be one
-                // above.
-                | StageCommitError::UpdatePathError(_) => Self::Wrong,
-                _ => Self::Unreadable,
-            },
-            _ => Self::Unreadable,
-        }
-    }
-}
-
-/// Whether OpenMLS says that the secret a message was sealed with was used
-/// and deleted here before. It keeps the error's type to itself.
-fn used_up(error: &str) -> bool {
-    error.contains("deleted to preserve forward secrecy") || error.contains("too old")
-}
-
-/// The hash a commit is told by ([`pb::CommitRefused`]).
-pub fn commit_hash(commit: &[u8]) -> Hash {
-    Sha256::digest(commit).into()
-}
-
 /// A log position: the sequence and hash of an accepted entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Head {
@@ -1364,19 +1279,6 @@ impl Device {
         commit: &[u8],
         readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
     ) -> Result<PublicKey, EncryptionError> {
-        self.judge_commit(group, commit, readers, &mut Fault::default())
-    }
-
-    /// As [`Self::process_commit`]; for a commit it refuses, `fault` tells
-    /// what that says of the author.
-    pub fn judge_commit(
-        &self,
-        group: &mut Group,
-        commit: &[u8],
-        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
-        fault: &mut Fault,
-    ) -> Result<PublicKey, EncryptionError> {
-        *fault = Fault::Unreadable;
         let message =
             MlsMessageIn::tls_deserialize_exact(commit).map_err(|_| EncryptionError::Malformed)?;
         let protocol = message
@@ -1385,16 +1287,7 @@ impl Device {
         let processed = group
             .mls
             .process_message(&self.provider, protocol)
-            .map_err(|e| {
-                *fault = Fault::of(&e);
-                mls(e)
-            })?;
-        // It opened, so its author holds the group's keys; what is wrong with
-        // it is so for all, but for a head only this device may not know.
-        *fault = match processed.content() {
-            ProcessedMessageContent::OwnPrivateMessage => Fault::Unknown,
-            _ => Fault::Wrong,
-        };
+            .map_err(mls)?;
         // Verified: inside the committer's signature, which OpenMLS checked.
         let aad = processed.aad().to_vec();
         let Sender::Member(leaf) = *processed.sender() else {
@@ -1444,21 +1337,14 @@ impl Device {
             // encapsulates in this group again.
             let tree = staged
                 .export_ratchet_tree(self.provider.crypto(), group.mls.export_ratchet_tree())
-                .map_err(|e| {
-                    *fault = Fault::Unknown;
-                    mls(e)
-                })?;
+                .map_err(mls)?;
             if tree.is_some_and(|tree| !tree_keys_fit(tree.nodes())) {
                 return Err(EncryptionError::Malformed);
             }
             Ok(head)
         })();
-        if verdict == Err(EncryptionError::UnknownHead) {
-            *fault = Fault::Unreadable;
-        }
         // A refused commit leaves the group at its current epoch.
         let head = verdict?;
-        *fault = Fault::Unknown;
         let added = group.adds_of(&staged);
         group
             .mls
