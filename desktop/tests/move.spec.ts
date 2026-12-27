@@ -386,7 +386,7 @@ for (const [part, press] of [[0.05, "later"], [0.4, "as space is freed"], [0.8, 
     await expect.poll(() => filled, { timeout: 120_000, intervals: [100] }).toBe(true);
     await page.waitForTimeout(15_000);
     // A small one may still fit in what the databases have already.
-    for (let n = 1; n <= 10 && !(await page.getByText(FULL).first().isVisible()); n++) {
+    for (let n = 1; n <= 10 && (n === 1 || !(await page.getByText(FULL).first().isVisible())); n++) {
       mine = `from a full disk at ${part * 100}, ${n}`;
       await send(page, mine);
       await page.waitForTimeout(4_000);
