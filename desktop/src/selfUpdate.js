@@ -112,7 +112,7 @@ export function selfUpdate(installs, on) {
 
   async function applied(/** @type {() => boolean} */ hidden, /** @type {boolean} */ starting, /** @type {() => boolean} */ still, /** @type {boolean} */ asked) {
     leaving = true;
-    // What takes long isn't waited for once the app ends: a releases page may never answer.
+    // What takes long isn't waited for once the app ends: a releases page or a disk may never answer.
     const ended = once(ending.signal, "abort").then(() => null);
     let release = () => {};
     /// Asked at the last moment: from its true on until the app ends no page can begin a call.
@@ -124,7 +124,8 @@ export function selfUpdate(installs, on) {
     };
     try {
       const own = process.env.APPIMAGE ?? "";
-      const folder = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own), app.getPath("userData")], ROOM_GB * 1e9);
+      const folders = WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own), app.getPath("userData")];
+      const folder = await Promise.race([withoutRoom(folders, ROOM_GB * 1e9), ended]);
       full = folder ? { folder, kept: true } : null;
       const file = full || ending.signal.aborted ? null : await Promise.race([installs.take(hidden, starting ? START_MS : 30_000, still, asked), ended]);
       if (!file) {
@@ -159,7 +160,7 @@ export function selfUpdate(installs, on) {
           if (how === "untried") untried = version;
           late = starting && (how === "late" || how === "untried");
           return how !== "fails" && (how !== "late" || starting);
-        });
+        }, ended);
         if (gone) app.relaunch({ execPath: own, args: argsAgain(process.argv) });
       }
       if (gone) on.quit();
@@ -220,7 +221,9 @@ export function selfUpdate(installs, on) {
   /// its way.
   function tell() {
     if (asking || leaving || ending.signal.aborted) return;
-    if (theirs || notice || wanted || failed ? on.inCall() : on.busy()) return tellOnceFree();
+    // One that no start of the app tries any more has no other way in, and a message that failed may stay for good.
+    const only = !full && !WINDOWS && triedOften(installs.kept) && toSay(installs.kept, { failed, asks: ASKS })?.what === "ready";
+    if (theirs || notice || wanted || failed || only ? on.inCall() : on.busy()) return tellOnceFree();
     const over = on.window();
     if (notice) {
       const say = notice;
@@ -383,8 +386,8 @@ export function selfUpdate(installs, on) {
           return { hidden: false, leaving };
         }
         if (cut) failed = installs.kept.failed;
-        // Left where the computer went off as a version was tried.
-        if (cut && !WINDOWS && own) await rm(besideOf(own), { force: true });
+        // Left where the computer went off as a version was tried, or the app ended as one was copied.
+        if (!WINDOWS && own) await rm(besideOf(own), { force: true }).catch(() => {});
         before = installs.kept.hidden;
         const { auto, ready, offered } = installs.kept;
         // On Windows, the one the person left for this start.

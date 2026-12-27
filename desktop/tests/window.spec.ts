@@ -1,7 +1,7 @@
 // The app's window itself: what the person does and sees
 // around the page.
 
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -294,8 +294,8 @@ async function updating(newOne: string, { auto = false, answer = 0, more = {} } 
       file.submenu!.items.find((i) => i.label === "Restart to Update to 9.9.9")!.click();
     });
   /// Its next start, as the person makes it.
-  const next = async () => {
-    await app.evaluate(({ app }) => app.exit());
+  const next = async (ended = false) => {
+    if (!ended) await app.evaluate(({ app }) => app.exit());
     ({ app, page } = await open());
     return app;
   };
@@ -376,14 +376,12 @@ test("a version too slow for the app's start gets in once the person says so, an
 });
 
 for (const slowly of [false, true]) {
-  test(`the app ends at once while ${slowly ? "it still looks for room for an update" : "the releases page doesn't answer"}`, async () => {
+  test(`the app ends at once while ${slowly ? "the disk doesn't say how much room it has for an update" : "the releases page doesn't answer"}`, async () => {
     process.env.MOOSE_TEST_SILENT = "1";
     const { app, restart, kept } = await updating(RUNS).finally(() => delete process.env.MOOSE_TEST_SILENT);
     if (slowly) {
       await app.evaluate(() => {
-        const { promises } = process.getBuiltinModule("node:fs");
-        const { statfs } = promises;
-        promises.statfs = (async (at: string) => (await new Promise((later) => setTimeout(later, 500)), statfs(at))) as unknown as typeof statfs;
+        process.getBuiltinModule("node:fs").promises.statfs = () => new Promise<never>(() => {});
         process.getBuiltinModule("node:module").syncBuiltinESMExports();
       });
     }
@@ -400,12 +398,70 @@ for (const slowly of [false, true]) {
   });
 }
 
+for (const where of ["as it looks for room for an update", "in the middle of an update's copy"]) {
+  test(`a disk that stops answering ${where} doesn't keep the app from ending, and the old version stays`, async () => {
+    test.skip(process.platform === "win32", "needs a file that never answers");
+    const { app, own, restart, kept, next, did } = await updating(RUNS);
+    const dir = path.dirname(own);
+    // Reading it waits in the system itself, as for a disk that is gone.
+    const [never, relaunched] = [path.join(dir, "never"), path.join(dir, "relaunched")];
+    execFileSync("mkfifo", [never]);
+    await app.evaluate(({ app }, { never, relaunched, copies }) => {
+      const { appendFileSync, writeFileSync, promises } = process.getBuiltinModule("node:fs");
+      const { readFile } = promises;
+      if (copies) promises.copyFile = (async (_from: string, to: string) => (writeFileSync(to, "half"), readFile(never))) as unknown as typeof promises.copyFile;
+      else promises.statfs = (() => readFile(never)) as unknown as typeof promises.statfs;
+      process.getBuiltinModule("node:module").syncBuiltinESMExports();
+      app.relaunch = (how) => appendFileSync(relaunched, `${how?.args?.at(-1)}\n`);
+      app.quit = (globalThis as unknown as { quit: () => void }).quit;
+    }, { never, relaunched, copies: where.includes("copy") });
+    await restart();
+    await new Promise((later) => setTimeout(later, 1_000));
+    if (where.includes("copy")) expect(readFileSync(`${own}.new`, "utf8")).toBe("half");
+    const closed = app.waitForEvent("close");
+    const since = Date.now();
+    await app.evaluate(({ app }, link) => {
+      setTimeout(app.quit, 100);
+      setTimeout(() => app.emit("second-instance", {}, ["moose", link]), 2_000);
+    }, LINK);
+    await closed;
+    expect(Date.now() - since).toBeLessThan(15_000);
+    expect([readFileSync(own, "utf8"), readFileSync(relaunched, "utf8")]).toEqual(["the old one", `${LINK}\n`]);
+    expect([kept().failed ?? null, kept().trying ?? null, kept().ready.version]).toEqual([null, null, "9.9.9"]);
+    const again = await next(true);
+    expect([await did(), existsSync(`${own}.new`)]).toEqual([[], false]);
+    await again.evaluate(({ app }) => app.exit());
+  });
+}
+
+test("a choice made just before the app ends is kept", async () => {
+  const dir = home({ closeToTray: false });
+  const { app } = await launch(dir);
+  await expect.poll(() => seen(app)).toBe(true);
+  const closed = app.waitForEvent("close");
+  await app.evaluate(({ app, Menu }) => {
+    const all = Menu.getApplicationMenu()!.items.flatMap((i) => i.submenu?.items ?? []);
+    all.find((i) => i.label.startsWith("Keep Running"))!.click();
+    app.quit();
+  });
+  await closed;
+  expect(JSON.parse(readFileSync(path.join(dir, "Moose", "state.json"), "utf8")).closeToTray).toBe(true);
+});
+
+test("a message that couldn't be sent doesn't hold back the question about a version no start tries any more", async () => {
+  process.env.MOOSE_TEST_BUSY = "1";
+  const { app, did } = await updating("#!/bin/sh\nexit 0\n", { auto: true, answer: 1, more: { late: { version: "9.9.9", times: 1 } } }).finally(() => delete process.env.MOOSE_TEST_BUSY);
+  await expect.poll(did).toEqual(["Moose 9.9.9 is ready"]);
+  await app.evaluate(({ app }) => app.exit());
+});
+
 const LINK = "moose://a.example/invite#x";
 test("opened as it ends, the app opens again, once and with the last link", async () => {
   const { app } = await launch(home());
   await expect.poll(() => seen(app)).toBe(true);
   const again = await app.evaluate(({ app }, link) => {
     const again: { args?: string[] }[] = [];
+    app.quit = () => {};
     app.relaunch = (how) => void again.push(how ?? {});
     app.emit("second-instance", {}, ["moose"]);
     const before = again.length;
@@ -484,7 +540,10 @@ test("a click on its icon while it still starts opens no window before its setti
   expect(windows).toBe(0);
   const page = await app.firstWindow();
   await page.waitForURL(`${SERVER}/**`, { waitUntil: "domcontentloaded" });
-  await app.evaluate(({ app }) => app.exit());
+  // Not within the call: as its window comes up it can be gone before that is answered.
+  const closed = app.waitForEvent("close");
+  await app.evaluate(({ app }) => void setTimeout(() => app.exit(), 100));
+  await closed;
 });
 
 // The start of a new version before it is put in place, and what keeps the

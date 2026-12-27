@@ -414,20 +414,31 @@ export class WontStart extends Error {}
  * all, and only once `starts` says of the copy beside it that it runs here
  * (WontStart if not): until then the old one is as it was, whatever happens.
  * `may` says whether it still may after that, which takes some seconds. Where
- * it answers true, nothing else runs between that and the end.
+ * it answers true, nothing else runs between that and the end. `ended` gives
+ * the copy up, which a slow or dead disk may hold for as long as it likes.
  * @param {string} from
  * @param {string} to
  * @param {() => Promise<boolean>} may
  * @param {(beside: string) => Promise<boolean>} starts
+ * @param {Promise<unknown>} ended
  */
-export async function replaceAppImage(from, to, may = async () => true, starts = async () => true) {
+export async function replaceAppImage(from, to, may = async () => true, starts = async () => true, ended = new Promise(() => {})) {
   const beside = besideOf(to);
-  try {
+  const copy = async () => {
     const { mode } = await stat(to);
     await copyFile(from, beside);
     await chmod(beside, mode | 0o100);
     const file = await open(beside, "r+");
     await file.sync().finally(() => file.close());
+    return true;
+  };
+  try {
+    const copied = copy();
+    if (!(await Promise.race([copied, ended.then(() => false)]))) {
+      // What is still written goes once it is, or as the app starts again.
+      void copied.catch(() => {}).then(() => rm(beside, { force: true })).catch(() => {});
+      return false;
+    }
     if (!(await starts(beside))) throw new WontStart("the new version doesn't start here");
     const goes = await may();
     if (goes) renameSync(beside, to);
