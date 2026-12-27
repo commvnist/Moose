@@ -659,7 +659,8 @@ one, which then couldn't come back. So these are refused for now:
 - leaving, and so deleting an account: the app says so at once and doesn't
   delete the account, though it may have left other places already;
 - changing keys, and listing a new device: until it is listed, that device
-  can't read anything. Its app goes on trying;
+  can't read anything. If it still can't once changes are taken again, close
+  its app and open it again;
 - joining. Whoever opens an invite reads that the server was put back to a
   backup and is still collecting what changed since. Friends added to a group
   get in by themselves later.
@@ -671,7 +672,9 @@ wait. Nor does anything where the server only noticed that its database was
 put in place by hand, until you say `sudo moose restored yes`.
 
 **To keep somebody out at once meanwhile,** suspend their account:
-`sudo moose accounts suspend <name>`. That works at any time for accounts on
+`sudo moose accounts suspend <name>`. Don't wait for the app first: it tries a
+removal or a ban for nearly five minutes before it says that it can't be done
+yet. Suspending works at any time for accounts on
 this server. But look at "Before you delete or suspend an account again" below
 first.
 

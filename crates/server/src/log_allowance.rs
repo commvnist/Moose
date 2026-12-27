@@ -253,7 +253,7 @@ impl Counted {
 
 /// Whether `who` owns the space or holds a role that manages it. What
 /// @everyone holds makes no one a manager here: new identities hold it too.
-fn manages(state: &Community, who: &PublicKey) -> bool {
+pub(crate) fn manages(state: &Community, who: &PublicKey) -> bool {
     const MANAGING: Permissions = Permissions(
         Permissions::ADMINISTRATOR.0
             | Permissions::MANAGE_SERVER.0
