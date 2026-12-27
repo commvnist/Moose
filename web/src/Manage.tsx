@@ -25,7 +25,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Notice, say, Told, wordsOf } from "./ui/Notice";
-import { useWebhookLinks } from "./webhookLinks";
+import { useLists, useWebhookLinks } from "./webhookLinks";
 import { awayLately } from "./OwnerAway";
 import { useStateOf } from "./Status";
 import { STATE_NAMES } from "./status";
@@ -1504,6 +1504,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
   );
   const relay = bots.some((b) => b.id === relayBot) ? relayBot : "";
   const { links, issue } = useWebhookLinks(client, screen);
+  useLists();
   const creating = useSent(screen.failures, (hash) => community.webhooks.some((w) => w.tokenHash === hash));
   const [problem, setProblem] = useState<string | null>(null);
   const channelName = (id: number) => community.channels.find((c) => c.id === id)?.name ?? "deleted channel";

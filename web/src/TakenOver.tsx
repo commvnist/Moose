@@ -2,13 +2,14 @@
 // ways in that somebody had closed and that stand open again at the server
 // that took over, and messages a moderator had deleted that are there again.
 
-import { useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { CopyLink } from "./Invites";
 import { act } from "./Manage";
 import type { Action, LeftOpen, Screen, StillThere } from "./protocol";
 import { client } from "./session";
-import { Notice, orSay } from "./ui/Notice";
-import { useWebhookLinks } from "./webhookLinks";
+import { ask } from "./ui/ask";
+import { orSay } from "./ui/Notice";
+import { useListed, useWebhookLinks } from "./webhookLinks";
 
 /// The person leaves `id`, of either list, as it is.
 export const letBe = (host: string, id: string) => orSay(client.request({ op: "letBe", host, id }));
@@ -20,67 +21,124 @@ const CLOSES: Record<LeftOpen["kind"], string> = {
   joining: "Let people in by invite only",
 };
 
+/// A notice takes the place of the one before it, with its buttons where that
+/// one's were. They work once it has stood long enough to be seen, and go on
+/// working when another channel is opened.
+const STANDS_MS = 1_000;
+/// The notice shown last, and whether it has stood that long.
+let shown = { id: "", stood: false };
+
 /// Over the conversation, one at a time, since they take its room: the new URLs
 /// of webhooks that nobody has copied where they were made, until the person is
 /// done with each, then the ways in that stand open again, until each is closed
 /// or left so. Only those who may close them are given any.
 export function CommunityNotices({ screen }: { screen: Screen }) {
   const { links, issue } = useWebhookLinks(client, screen);
-  const [closing, setClosing] = useState<string | null>(null);
   const items = screen.view?.leftOpen ?? [];
   const item = items[0];
-  const busy = item !== undefined && closing === item.id;
-  const close = async () => {
-    setClosing(item.id);
-    try {
-      const { webhook } = item;
-      await (item.kind === "webhookAddress" ? issue((token) => ({ kind: "rotateWebhook", webhook: webhook!, token })) : act(client, actionOf(item)));
-    } finally {
-      setClosing(null);
-    }
-  };
-  const fresh = links.filter((l) => !l.copied);
+  const listed = useListed();
+  const fresh = listed ? [] : links.filter((l) => !l.copied);
   const [link] = fresh;
   if (!item && !link) return null;
   const others = fresh.length + items.length - 1;
   const more = others > 0 && <small>{others} more</small>;
+  const close = async () => {
+    const { webhook } = item;
+    const name = screen.view?.community?.webhooks.find((w) => w.id === webhook)?.name;
+    const the = name ? `the webhook ${name}` : "the webhook";
+    if (item.kind === "webhookAddress") {
+      if (await ask({ title: `Make a new URL for ${the}?`, about: "The old one stops working at once.", act: "Make new URL" }))
+        await issue((token) => ({ kind: "rotateWebhook", webhook: webhook!, token }));
+      return;
+    }
+    if (item.kind === "webhook" && !(await ask({ title: `Delete ${the}?`, about: "Its URL stops working at once. This can't be undone.", act: "Delete" }))) return;
+    if (item.kind === "invite" && !(await ask({ title: "Cancel this link?", about: "Nobody can join by it from now on. Those who already did stay.", act: "Cancel link", keep: "Keep it" })))
+      return;
+    await act(client, actionOf(item));
+  };
   return (
     <section className="left-open" aria-label={link ? "New webhook URL" : "Open again since the server failed"}>
       {link ? (
-        <div key={link.webhook.id} className="notice info stack">
-          <span>
-            The new URL of <strong dir="auto">{link.webhook.name}</strong>. Copy it now: it is gone once this page is closed, locked or loaded again. Anyone with it
-            can post here.
-          </span>
-          <CopyLink link={link.url} label={`URL of ${link.webhook.name}`} />
-          <span className="row">
-            <button type="button" onClick={link.done}>
-              Done
-            </button>
-            {more}
-          </span>
-        </div>
+        <Standing
+          key={`webhook ${link.webhook.id}`}
+          id={`${screen.host} webhook ${link.webhook.id}`}
+          kind="info"
+          more={more}
+          between={<CopyLink link={link.url} label={`URL of ${link.webhook.name}`} />}
+          buttons={[["Done", link.done]]}
+        >
+          The new URL of <strong dir="auto">{link.webhook.name}</strong>. Copy it now: it is gone once this page is closed, locked or loaded again. Anyone with it can
+          post here.
+        </Standing>
       ) : (
-        <Notice
+        <Standing
           key={item.id}
+          id={`${screen.host} ${item.id}`}
           kind="warning"
-          action={
-            <span className="row">
-              {/* Kept on, or the focus would go. */}
-              <button type="button" aria-disabled={busy} onClick={() => busy || void close()}>
-                {CLOSES[item.kind]}
-              </button>
-              <button type="button" aria-disabled={busy} onClick={() => busy || letBe(screen.host, item.id)}>
-                Leave it open
-              </button>
-              {more}
-            </span>
-          }
+          more={more}
+          buttons={[
+            [CLOSES[item.kind], close],
+            ["Leave it open", () => letBe(screen.host, item.id)],
+          ]}
         >
           {item.text}
-        </Notice>
+        </Standing>
       )}
     </section>
+  );
+}
+
+function Standing({
+  id,
+  kind,
+  more,
+  between,
+  buttons,
+  children,
+}: {
+  id: string;
+  kind: "info" | "warning";
+  more: ReactNode;
+  between?: ReactNode;
+  buttons: [name: string, press: () => unknown][];
+  children: ReactNode;
+}) {
+  const [seen, setSeen] = useState(() => shown.id === id && shown.stood);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (shown.id !== id) shown = { id, stood: false };
+    if (shown.stood) return;
+    const timer = setTimeout(() => {
+      shown.stood = true;
+      setSeen(true);
+    }, STANDS_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  const off = !seen || busy;
+  const press = async (does: () => unknown) => {
+    if (off) return;
+    setBusy(true);
+    try {
+      await does();
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className={`notice ${kind}`} role="status">
+      {/* It scrolls where there is little room; the buttons stay in view. */}
+      <span className="says">{children}</span>
+      {between}
+      <span className="row">
+        {buttons.map(([name, does]) => (
+          // Never `disabled`, or the focus would go.
+          <button key={name} type="button" aria-disabled={off} onClick={() => void press(does)}>
+            {name}
+          </button>
+        ))}
+        {more}
+      </span>
+    </div>
   );
 }
 

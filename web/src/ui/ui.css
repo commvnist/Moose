@@ -101,26 +101,54 @@
   margin-inline: 0;
 }
 
-/* Several of them leave the conversation its room. */
+/* It leaves the conversation its room: where that is little, what it says
+   scrolls and its buttons stay in view. Where not even two lines of it would
+   be, all of it scrolls, from what it says on: nobody agrees to what they
+   were never shown. */
 .conversation > .left-open {
-  flex: 0 1 auto;
+  flex: none;
   display: flex;
-  flex-direction: column;
-  gap: var(--space-8);
   max-height: 40%;
   margin: var(--space-8) var(--space-16);
-  overflow-y: auto;
 }
 
 .left-open > .notice {
-  flex: none;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  min-width: 0;
   margin: 0;
+  overflow-y: auto;
+}
+
+.left-open .says {
+  flex: 0 1 auto;
+  min-height: 1lh;
+  overflow-y: auto;
+}
+
+/* Below this it takes two lines or more. */
+@container conversation (max-width: 50rem) {
+  .left-open .says {
+    min-height: 2lh;
+  }
+}
+
+.left-open .row {
+  flex: none;
+}
+
+.left-open .row > button {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
 }
 
 /* Very large text on a phone: the messages keep the most. */
 @container conversation (max-width: 17rem) {
   .conversation > .left-open {
-    max-height: 30%;
+    max-height: 33%;
     margin-inline: var(--space-4);
   }
 }

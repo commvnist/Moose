@@ -22,6 +22,7 @@ import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { seedSteps, useOnePane, usePlace } from "./steps";
 import { CommunityNotices, letBe, stillThereOf } from "./TakenOver";
 import { stepAtStart, useBack } from "./ui/back";
+import { headingIn } from "./ui/focus";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useTitle } from "./title";
 import { APP } from "./name";
@@ -3928,11 +3929,11 @@ function usePaneFocus(pane: Pane) {
     if (focused && focused !== document.body && focused.offsetParent !== null) return;
     const target =
       pane === "main"
-        ? app.current?.querySelector<HTMLElement>(".conversation h2")
+        ? app.current && headingIn(app.current)
         : (app.current?.querySelector<HTMLElement>('.sidebar [aria-current="page"]') ??
           app.current?.querySelector<HTMLElement>(".sidebar button"));
     if (!target) return;
-    if (target.tagName === "H2") target.tabIndex = -1;
+    if (/^H\d$/.test(target.tagName)) target.tabIndex = -1;
     target.focus();
   }, [pane]);
   return app;
@@ -5095,6 +5096,7 @@ function Conversation({
       setEditing((was) => (was === key ? null : was));
       composer.current?.focus();
     },
+    typed: () => {},
     saveEdit,
     dropEdit,
     pin,
@@ -5359,6 +5361,12 @@ function Conversation({
               onFar={(rank) => client.request<number | null>({ op: "showAt", ...place, rank })}
               onLatest={onLatest}
               onWrite={() => composer.current?.focus()}
+              onKeep={(text) => {
+                if (text === null) return say("The message you were editing disappears after a time, so your change went with it.");
+                if (!composer.current) return;
+                composer.current.keep(text);
+                say("The message you were editing is no longer here. What you wrote is in the message field.");
+              }}
               onOpenBlocked={openBlocked}
             />
           </MentionOptions>

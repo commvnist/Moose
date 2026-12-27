@@ -10,6 +10,7 @@ import type { KeptUnsent, Saved } from "../src/store";
 import type { Fake } from "./fake/client";
 import { shippedPolicy } from "./fake/policy";
 import { watchConsole } from "./console";
+import { pressedAtOnce } from "./quick";
 import { CHROMIUM, FIREFOX, MOBILE } from "./engine";
 
 watchConsole();
@@ -408,26 +409,30 @@ test("what stands open again since a server failed is said, one at a time, until
   await expect(notice).toHaveCount(1);
   await expect(notice).toContainText("the invite.");
   await expect(notice).toContainText("3 more");
-  // It stays until the engine says that it is closed, and what is pressed keeps the focus until then.
+  // What can't be undone is asked first, and it stays until the engine says that it is closed.
+  const yes = (name: string) => page.getByRole("alertdialog").getByRole("button", { name, exact: true }).click();
   await notice.getByRole("button", { name: "Cancel link" }).click();
+  await yes("Cancel link");
   await expect.poll(() => acted(page)).toEqual([{ kind: "revokeInvite", invite: "code" }]);
   await expect(notice).toContainText("the invite.");
-  await expect(notice.getByRole("button", { name: "Cancel link" })).toBeFocused();
   await notice.getByRole("button", { name: "Leave it open" }).click();
   expect(await page.evaluate(() => (window as unknown as { fake: Fake }).fake.left)).toEqual([`${new URL(page.url()).host} the invite`]);
-  // The next one has the focus.
+  // The next one has the focus itself, none of its buttons.
   await showOpen(page, ["webhook", "joining", "webhookAddress"]);
   await expect(notice).toContainText("the webhook.");
-  await expect(notice.getByRole("button", { name: "Delete webhook" })).toBeFocused();
-  await page.keyboard.press("Enter");
+  await expect(notice).toBeFocused();
+  await notice.getByRole("button", { name: "Delete webhook" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("Delete the webhook Deploys?");
+  await yes("Delete");
   await showOpen(page, ["joining", "webhookAddress"]);
-  await expect(notice.getByRole("button", { name: "Let people in by invite only" })).toBeFocused();
-  await page.keyboard.press("Enter");
+  await expect(notice).toContainText("the joining.");
+  await notice.getByRole("button", { name: "Let people in by invite only" }).click();
   await expect.poll(() => acted(page)).toEqual([{ kind: "revokeInvite", invite: "code" }, { kind: "deleteWebhook", webhook: 7 }, { kind: "closeJoining" }]);
   await showOpen(page, ["webhookAddress"]);
   await expect(notice).not.toContainText("more");
   // The old URL is dead now: the new one is there, whatever channel is looked at, until the person has it.
   await notice.getByRole("button", { name: "Make new URL" }).click();
+  await yes("Make new URL");
   await expect.poll(async () => (await acted(page)).length).toBe(4);
   const action = (await acted(page))[3] as unknown as { token: string };
   await showOpen(page, [], hashOf(action));
@@ -435,15 +440,305 @@ test("what stands open again since a server failed is said, one at a time, until
   const fresh = page.getByRole("region", { name: "New webhook URL" });
   const url = fresh.getByLabel("URL of Deploys");
   await expect(url).toHaveValue(`https://chat.example/v1/hooks/7/${action.token}`);
-  await expect(url).toBeFocused();
   await expect(fresh).toContainText("it is gone once this page is closed, locked or loaded again");
   await page.getByRole("button", { name: "design", exact: true }).click();
   await expect(page.getByRole("log", { name: "Messages in design" })).toBeVisible();
   await expect(url).toHaveValue(`https://chat.example/v1/hooks/7/${action.token}`);
   await fresh.getByRole("button", { name: "Done" }).click();
   await expect(fresh).toHaveCount(0);
-  await expect(page.getByRole("textbox", { name: "Message #design" })).toBeFocused();
+  await expect(page.getByRole("heading", { name: "design" })).toBeFocused();
 });
+
+test("a notice that was read can be answered at once in another channel, and the next one can't", async ({ page }) => {
+  await open(page, "n=30");
+  await showOpen(page, ["invite", "webhook"]);
+  const leave = page.locator(".left-open").getByRole("button", { name: "Leave it open" });
+  await expect(leave).not.toHaveAttribute("aria-disabled", "true");
+  await page.getByRole("button", { name: "design", exact: true }).click();
+  await expect(page.getByRole("log", { name: "Messages in design" })).toBeVisible();
+  await page.evaluate(() => (document.documentElement.dataset.was = document.querySelector(".left-open button:last-of-type")!.getAttribute("aria-disabled") ?? "none"));
+  expect(await page.evaluate(() => document.documentElement.dataset.was)).toBe("false");
+  await showOpen(page, ["webhook"]);
+  await expect(leave).toHaveAttribute("aria-disabled", "true");
+});
+
+test("a second press on what stands open doesn't answer the next one, by mouse or by key", async ({ page }) => {
+  await open(page, "n=30");
+  const kinds = ["invite", "webhook", "joining"];
+  const left = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.left.length);
+  const leave = page.locator(".left-open").getByRole("button", { name: "Leave it open" });
+  for (const [n, by] of (["mouse", "key"] as const).entries()) {
+    for (const later of [150, 300, 400]) {
+      await showOpen(page, kinds);
+      await expect(leave).not.toHaveAttribute("aria-disabled", "true");
+      const before = await left();
+      const { x, y, width, height } = (await leave.boundingBox())!;
+      const press = () => (by === "mouse" ? page.mouse.click(x + width / 2, y + height / 2) : page.keyboard.press("Enter"));
+      if (by === "key") await leave.focus();
+      await press();
+      await expect.poll(left).toBe(before + 1);
+      await showOpen(page, kinds.slice(1));
+      await page.waitForTimeout(later);
+      await press();
+      await page.waitForTimeout(100);
+      expect([await left(), await acted(page), await page.getByRole("alertdialog").count()], `${n} ${by} ${later}`).toEqual([before + 1, [], 0]);
+      await showOpen(page, []);
+    }
+  }
+});
+
+for (const [what, goes, back] of [
+  ["a channel that is deleted", (c: { id: number }[]) => c.filter((c) => c.id !== 2), null],
+  ["a channel where they may no longer write", (c: { id: number }[]) => c.map((c) => (c.id === 2 ? { ...c, canSend: false } : c)), (c: { id: number }[]) => c.map((c) => ({ ...c, canSend: true }))],
+] as const) {
+  test(`what somebody types on in ${what} is sent nowhere`, async ({ page }) => {
+    await typesOn(page, "design", false, goes.toString(), back?.toString() ?? null);
+  });
+}
+test("what somebody types on in a thread whose channel is deleted is sent nowhere", async ({ page }) => {
+  await typesOn(page, "general", true, "(c) => c.filter((c) => c.id !== 1)", null);
+});
+
+test("on a phone, the channel opened has the focus at its name, and the list again at the channel", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await open(page, "n=30");
+  await page.getByRole("button", { name: "Channels", exact: true }).or(page.locator(".channel-header .back")).first().click();
+  await expect(page.locator('.sidebar [aria-current="page"]')).toBeFocused();
+  await page.getByRole("button", { name: "design", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "design" })).toBeFocused();
+});
+
+test("a second press where a message not sent was removed keeps the next one, and quick presses elsewhere all count", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  await tell(page, (fake) => fake.fail(true));
+  const field = page.locator(".composer textarea");
+  const unsent = page.locator(".message").filter({ has: page.getByRole("button", { name: "Remove" }) });
+  for (const [i, words] of ["first of these", "second of these", "third of these"].entries()) {
+    await field.fill(words);
+    await field.press("Enter");
+    await expect(unsent).toHaveCount(i + 1);
+  }
+  await settled(page);
+  const { x, y, width, height } = (await unsent.last().getByRole("button", { name: "Remove" }).boundingBox())!;
+  const press = () => page.mouse.click(x + width / 2, y + height / 2);
+  await press();
+  await expect(unsent).toHaveCount(2);
+  await press();
+  await page.waitForTimeout(100);
+  await expect(unsent).toHaveCount(2);
+  // One of a row that stays.
+  const row = page.locator('[data-message="29"]');
+  const sent = () => page.evaluate(() => (window as unknown as { pressed: number }).pressed);
+  await page.evaluate(() => {
+    const at = window as unknown as { pressed: number };
+    at.pressed = 0;
+    // Bubbling: only what wasn't dropped.
+    document.addEventListener("click", () => at.pressed++);
+  });
+  await row.hover();
+  const react = (await row.getByRole("button", { name: "Reply", exact: true }).boundingBox())!;
+  for (let i = 1; i <= 4; i++) await page.mouse.click(react.x + react.width / 2, react.y + react.height / 2);
+  await expect.poll(sent).toBe(4);
+});
+
+test("two taps a finger's width apart remove one of the messages not sent", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: MOBILE });
+  const page = await context.newPage();
+  await open(page, "n=30&kind=plain");
+  await tell(page, (fake) => fake.fail(true));
+  const field = page.locator(".composer textarea");
+  const unsent = page.locator(".message").filter({ has: page.getByRole("button", { name: "Remove" }) });
+  for (const [i, words] of ["first of these", "second of these", "third of these"].entries()) {
+    await field.fill(words);
+    await field.press("Enter");
+    await expect(unsent).toHaveCount(i + 1);
+  }
+  await settled(page);
+  const { x, y, width, height } = (await unsent.last().getByRole("button", { name: "Remove" }).boundingBox())!;
+  await page.touchscreen.tap(x + width / 2 - 7, y + height / 2);
+  await expect(unsent).toHaveCount(2);
+  await page.touchscreen.tap(x + width / 2 + 7, y + height / 2);
+  await page.waitForTimeout(100);
+  await expect(unsent).toHaveCount(2);
+  await context.close();
+});
+
+test("files are taken out of a message as quickly as somebody presses", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  await page.locator('input[type="file"]').first().setInputFiles([1, 2, 3, 4, 5].map((n) => ({ name: `${n}.txt`, mimeType: "text/plain", buffer: Buffer.from("text") })));
+  const files = page.getByRole("list", { name: "Files to send" }).getByRole("listitem");
+  await expect(files).toHaveCount(5);
+  const { x, y, width, height } = (await files.last().getByRole("button", { name: /^Remove/ }).boundingBox())!;
+  for (let left = 4; left >= 1; left--) {
+    await page.mouse.click(x + width / 2, y + height / 2);
+    await expect(files).toHaveCount(left);
+    await page.waitForTimeout(150);
+  }
+});
+
+test("what somebody types on in an edit whose message is deleted is sent nowhere, does nothing and is kept", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  await tell(page, (fake) => void fake.arrive({ sender: fake.screen.view!.me, text: "my own words" }));
+  await tell(page, (fake) => void fake.arrive({ text: "the one after it" }));
+  const mine = page.locator("[data-message]", { hasText: "my own words" });
+  await mine.focus();
+  await page.keyboard.press("e");
+  const editing = page.getByRole("textbox", { name: "Edit your message" });
+  await editing.fill("my own better ");
+  await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake };
+    fake.set({ messages: { ...fake.screen.messages, 1: fake.screen.messages[1].filter((m) => m.text !== "my own words") } });
+  });
+  await expect(editing).toHaveCount(0);
+  for (const key of [..."so rete+ words", "Backspace", "Enter", "Enter"]) {
+    await page.keyboard.press(key === " " ? "Space" : key);
+    await page.waitForTimeout(20);
+  }
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await expect(field).toHaveValue("my own better");
+  await expect(page.getByText("What you wrote is in the message field.")).toBeVisible();
+  const row = page.locator("[data-message]", { hasText: "the one after it" });
+  await expect(row).toBeFocused();
+  await expect(page.locator(".composing, .emoji-picker, .edit-box")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { fake: Fake }).fake.screen.pending.length)).toBe(0);
+  await expect(page.locator(".message", { hasText: "better" })).toHaveCount(0);
+  // Once they go to a message, its keys do what they say.
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("r");
+  await expect(page.locator(".composing")).toContainText("Replying to");
+  await expect(field).toBeFocused();
+});
+
+for (const [what, community, left] of [
+  ["goes by its own timer", false, false],
+  ["goes by the community's", true, false],
+  ["goes by its timer and leaves its place to its replies", false, true],
+] as const)
+  test(`an edit whose message ${what} goes with it, and what is typed on does nothing`, async ({ page }) => {
+    await open(page, "n=30&kind=plain");
+    await page.evaluate((community) => {
+      const { fake } = window as unknown as { fake: Fake };
+      const { view } = fake.screen;
+      if (community) fake.set({ view: { ...view!, community: { ...view!.community!, messageTimer: 60 } } });
+      fake.arrive({ sender: view!.me, text: "my own words", disappearsAfter: 60 });
+      fake.arrive({ text: "the one after it" });
+    }, community);
+    const mine = page.locator("[data-message]", { hasText: "my own words" });
+    await mine.focus();
+    await page.keyboard.press("e");
+    const editing = page.getByRole("textbox", { name: "Edit your message" });
+    await editing.fill("my own better words");
+    await page.evaluate((left) => {
+      const { fake } = window as unknown as { fake: Fake };
+      // As the worker leaves it (src/deletions.ts, disappeared).
+      const over = fake.screen.messages[1].flatMap((m) => {
+        if (m.text !== "my own words") return [m];
+        const { id, channel, sender, sentAt, serverTime, ref } = m;
+        return left ? [{ id, channel, sender, sentAt, serverTime, ref, text: "", attachments: [], deleted: true, disappeared: true }] : [];
+      });
+      fake.set({ messages: { ...fake.screen.messages, 1: over as never } });
+    }, left);
+    await expect(editing).toHaveCount(0);
+    for (const key of [..."so rete+", "Enter", "Enter"]) {
+      await page.keyboard.press(key === " " ? "Space" : key);
+      await page.waitForTimeout(20);
+    }
+    await expect(page.getByText("so your change went with it")).toBeVisible();
+    await expect(page.getByRole("textbox", { name: "Message #general" })).toHaveValue("");
+    await expect(page.locator(".composing, .emoji-picker, .edit-box")).toHaveCount(0);
+    expect(await page.locator("body").innerText()).not.toContain("better");
+    const kept = await page.evaluate(() => {
+      const { fake } = window as unknown as { fake: Fake };
+      return JSON.stringify([fake.screen.messages, fake.screen.pending]);
+    });
+    expect(kept).not.toMatch(/better|so ?rete/);
+  });
+
+test("a message that goes while a search is open goes from what was found", async ({ page }) => {
+  await open(page);
+  const hit = { channel: 1, sender: "aa", serverTime: 1_700_000_000, title: "", files: [], where: "https://chat.example", conversation: false, place: "Night owls", channelName: "general", name: "Bea", relayed: null };
+  const hits = [{ ...hit, id: 1, text: "far too long" }, { ...hit, id: 2, text: "far enough" }, { ...hit, where: "https://other.example", id: 1, text: "far away" }];
+  await page.evaluate((hits) => (window as unknown as { fake: Fake }).fake.answer({ search: { hits, since: null, others: false } }), hits);
+  await page.getByRole("button", { name: "Search messages" }).first().click();
+  await page.getByRole("searchbox").fill("far");
+  const found = page.getByRole("list", { name: "Matches" }).getByRole("listitem");
+  await expect(found).toHaveCount(3);
+  await tell(page, (fake) => fake.notice({ type: "unnotify", place: "https://chat.example", message: 1 }));
+  await expect(found).toHaveCount(2);
+  await expect(found).toContainText(["far enough", "far away"]);
+});
+
+test("what is chosen in a menu counts however soon after a press at the same place", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  const row = page.locator('[data-message="29"]');
+  await expect(async () => {
+    await row.hover({ timeout: 2_000 });
+    await row.getByRole("button", { name: "Add reaction" }).click({ timeout: 2_000 });
+  }).toPass();
+  const choice = page.locator(".emoji-line .emoji-choice").first();
+  await expect(choice).toBeVisible();
+  await expect(row.locator(".reactions button")).toHaveCount(0);
+  await pressedAtOnce(choice);
+  await expect(page.locator(".emoji-picker")).toHaveCount(0);
+  await expect(row.locator(".reactions button").first()).toBeVisible();
+});
+
+/// Types while the channels become what `goes` makes of them, and then `back`.
+async function typesOn(page: Page, channel: string, thread: boolean, goes: string, back: string | null) {
+  await open(page, "n=30&kind=plain");
+  const field = page.locator(".composer textarea");
+  if (thread) {
+    await page.locator('[data-message="30"]').hover();
+    await page.getByRole("button", { name: "Reply in thread" }).click();
+  } else {
+    await page.getByRole("button", { name: channel, exact: true }).click();
+    await expect(field).toHaveAccessibleName(`Message #${channel}`);
+  }
+  await field.click();
+  await page.keyboard.type("only for them ");
+  const change = (how: string) =>
+    page.evaluate((how) => {
+      const { fake } = window as unknown as { fake: Fake };
+      const { view } = fake.screen;
+      // eslint-disable-next-line no-eval
+      fake.set({ view: { ...view!, community: { ...view!.community!, channels: (0, eval)(how)(view!.community!.channels) } } });
+    }, how);
+  const types = async (words: string) => {
+    for (const letter of words) {
+      await page.keyboard.type(letter);
+      await page.waitForTimeout(20);
+    }
+    await page.keyboard.press("Enter");
+  };
+  await change(goes);
+  await types("and more words");
+  if (back) {
+    await change(back);
+    await types("and the rest");
+  }
+  await page.waitForTimeout(200);
+  const [there, elsewhere] = await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake };
+    const all = [...Object.values(fake.screen.messages).flat(), ...fake.screen.pending] as { channel: number }[];
+    return [true, false].map((own) => JSON.stringify(all.filter((m) => (m.channel === 2) === own)));
+  });
+  // What was typed while they couldn't write is nowhere.
+  expect(there + elsewhere).not.toContain("words");
+  expect(elsewhere).not.toMatch(/only for them|the rest/);
+  const at = await page.evaluate(() => {
+    const e = document.activeElement!;
+    return e.matches("textarea, input, button, a[href]") ? (e.getAttribute("aria-label") ?? e.outerHTML) : null;
+  });
+  // WebKit leaves the focus in a field that is off for a while: the same one takes the words again.
+  if (back && at !== null) {
+    expect(at).toBe(`Message #${channel}`);
+    expect(there).toContain("the rest");
+  } else {
+    expect(at).toBeNull();
+    expect(there).not.toMatch(/only for them|the rest/);
+  }
+}
 
 test("a webhook's new URL that wasn't copied is still there once the settings are closed", async ({ page }) => {
   await open(page, "n=30");
@@ -457,6 +752,8 @@ test("a webhook's new URL that wasn't copied is still there once the settings ar
   await expect.poll(async () => (await acted(page)).length).toBe(1);
   await showOpen(page, [], hashOf((await acted(page))[0]));
   await expect(settings.getByLabel("URL of Deploys")).toHaveValue(/hooks\/7\/./);
+  // Once on the page, not in the notice behind the settings too.
+  await expect(page.getByLabel("URL of Deploys")).toHaveCount(1);
   await settings.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.getByRole("region", { name: "New webhook URL" }).getByLabel("URL of Deploys")).toHaveValue(/hooks\/7\/./);
 });
@@ -469,6 +766,64 @@ test("several things that stand open leave a small screen with large text room f
   await expect(page.locator(".left-open .notice").first()).toBeVisible();
   const { height } = (await page.getByRole("log").boundingBox())!;
   expect(height).toBeGreaterThan(125);
+  // What can be pressed is in view with how many there are; what is said scrolls.
+  for (const kind of ["invite", "webhook", "webhookAddress", "joining"]) {
+    await showOpen(page, [kind, "a", "b", "c"]);
+    const box = (await page.locator(".left-open").boundingBox())!;
+    for (const part of [...(await page.locator(".left-open button").all()), page.locator(".left-open small")]) {
+      const at = (await part.boundingBox())!;
+      expect(at.y >= box.y && at.y + at.height <= box.y + box.height, `${kind} ${await part.textContent()}`).toBe(true);
+    }
+    expect((await page.locator(".left-open .says").boundingBox())!.height, kind).toBeGreaterThan(24);
+  }
+});
+
+test("a notice shows two lines of what it says before its buttons, however little room there is", async ({ page }) => {
+  await open(page, "n=30");
+  await tell(page, (fake) => fake.answer({ linkTo: { link: "https://chat.example/" } }));
+  await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
+  const says = page.locator(".left-open .says");
+  const lines = () =>
+    says.evaluate((e) => {
+      const { top, bottom, height } = e.getBoundingClientRect();
+      const box = e.closest(".left-open")!.getBoundingClientRect();
+      return { most: height, seen: Math.min(bottom, box.bottom, innerHeight) - Math.max(top, box.top), line: parseFloat(getComputedStyle(e).lineHeight) };
+    });
+  const holds = async (what: string) => {
+    await expect(says).toBeVisible();
+    const foot = (await page.locator(".composer").boundingBox())!;
+    expect(foot.y + foot.height, `${what}: the message field's end`).toBeLessThanOrEqual(page.viewportSize()!.height + 0.5);
+    const { seen, line } = await lines();
+    expect(seen, what).toBeGreaterThan(line * 1.9);
+    for (const button of await page.locator(".left-open button").all()) {
+      await button.scrollIntoViewIfNeeded();
+      const [at, box] = [(await button.boundingBox())!, (await page.locator(".left-open").boundingBox())!];
+      expect(at.x >= box.x && at.x + at.width <= box.x + box.width + 0.5, `${what}, ${await button.textContent()}: its width`).toBe(true);
+      expect(at.y >= box.y - 1 && at.y + at.height <= box.y + box.height + 1, `${what}, ${await button.textContent()}: in view`).toBe(true);
+    }
+  };
+  const sizes = [[320, 640], [320, 480], [640, 360]] as const;
+  for (const kind of ["invite", "joining", "webhookAddress"]) {
+    for (const [width, height] of sizes) {
+      await page.setViewportSize({ width, height });
+      await showOpen(page, []);
+      await showOpen(page, [kind, "webhook"]);
+      await holds(`${kind} at ${width} x ${height}`);
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const make = page.locator(".left-open").getByRole("button", { name: "Make new URL" });
+  await expect(make).not.toHaveAttribute("aria-disabled", "true");
+  await make.click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Make new URL" }).click();
+  await expect.poll(async () => (await acted(page)).length).toBe(1);
+  const hash = hashOf((await acted(page))[0]);
+  for (const [width, height] of sizes) {
+    await page.setViewportSize({ width, height });
+    await showOpen(page, [], hash);
+    await page.locator(".left-open > .notice").evaluate((e) => e.scrollTo(0, 0));
+    await holds(`a new URL at ${width} x ${height}`);
+  }
 });
 
 test("a forum's list says of a post that its deletion was lost", async ({ page }) => {

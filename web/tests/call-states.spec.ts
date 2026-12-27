@@ -5,6 +5,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import type { CallEvent, Channel, Member, Screen, View } from "../src/protocol";
 import { watchConsole } from "./console";
+import { pressedAtOnce } from "./quick";
 import { FIREFOX, MOBILE } from "./engine";
 import { permissionsOf } from "./fake/permissions";
 import { baseScreen } from "./fake/screen";
@@ -801,6 +802,21 @@ test("a caller waits for someone who answers at the last moment, and no longer f
   await declines(app, 0);
   await page.clock.runFor(3_000);
   await expect(app.bar).toContainText("Ana declined");
+});
+
+test("a call is answered and muted by a press however soon after another at the same place", async ({ page }) => {
+  const app = await open(page);
+  const call = { channel: CHANNEL, names: ["Ana"], mine: false, startedAt: await page.evaluate(() => Date.now()), canConnect: true, canSpeak: true, canVideo: true, canShareScreen: true };
+  await app.show({ home: { ...screen.home!, conversations: [{ ...screen.home!.conversations[0], call }] } });
+  await app.lk(`(lk) => { lk.there = ["ana"]; }` as never);
+  await pressedAtOnce(page.getByRole("button", { name: "Answer" }));
+  await expect(page.getByRole("button", { name: "Answer" })).toHaveCount(0);
+  await token(app);
+  await keys(app, ["mine", ME], ["ana", ANA]);
+  await expect(app.state).toHaveText("Connected");
+  const was = await app.mute.getAttribute("aria-pressed");
+  await pressedAtOnce(app.mute);
+  await expect(app.mute).toHaveAttribute("aria-pressed", was === "true" ? "false" : "true");
 });
 
 test("whoever answers a call that another of their devices declines calls no one once the caller is gone", async ({ page }) => {

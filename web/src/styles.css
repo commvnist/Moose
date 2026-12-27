@@ -3091,6 +3091,25 @@ kbd {
   display: none;
 }
 
+/* On a small screen two at once leave the messages no room: what stands open
+   goes first, as it is answered with one press. Then the banner is back. */
+@media (max-width: 37.5em) or (max-height: 30em) {
+  .shell:has(> .app > .conversation > .left-open) {
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .shell:has(> .app > .conversation > .left-open) > .banner {
+    display: none;
+  }
+}
+
+/* With the rail above the page. */
+@media (max-width: 37.5em) {
+  .shell:has(> .app > .conversation > .left-open) {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+}
+
 /* The first line of the Privacy and security page: what to do, if anything. */
 .standing {
   display: grid;
