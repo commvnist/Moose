@@ -3607,6 +3607,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "lacksKeys":
         screen.lacking = screen.lacking.filter((id) => id !== event.channel);
         if (event.lacks) screen.lacking.push(event.channel);
+        keysCame(c.host, c, event.channel, event.lacks);
         changed = true;
         break;
       case "ready":
@@ -4108,6 +4109,36 @@ interface Keeper extends Wakeful {
   /// How far this device's clock is behind, in seconds, where that keeps
   /// messages that are over from being deleted; else 0.
   behind?: number;
+}
+
+/// The tabs of a device each ask for the keys of what they can't read, and
+/// one may be given them long before another. What it opened is on the disk,
+/// so it is shown in the others too.
+interface KeysCame {
+  where: string;
+  channel: number;
+  /// Asks whether another tab has them.
+  asks: boolean;
+}
+const keysChannel = new BroadcastChannel("moose-keys");
+keysChannel.onmessage = ({ data: { where, channel, asks } }: MessageEvent<KeysCame>) => {
+  const k = placeKnown(where);
+  if (!k || !sessionIn(k)) return;
+  const lacks = k.screen.lacking.includes(channel);
+  if (asks) {
+    if (!lacks) keysCame(where, k, channel, false);
+  } else if (lacks) {
+    k.keptFor = null;
+    showKept(where, k);
+  }
+};
+
+function keysCame(where: string, k: Keeper, channel: number, lacks: boolean) {
+  if (lacks) return keysChannel.postMessage({ where, channel, asks: true } satisfies KeysCame);
+  // Once what they opened is written.
+  void history?.idle().then(() => {
+    if (sessionIn(k)) keysChannel.postMessage({ where, channel, asks: false } satisfies KeysCame);
+  });
 }
 
 /// Shown messages already judged by their keeper's current automod rules.
@@ -7977,6 +8008,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "lacksKeys":
         screen.lacking = screen.lacking.filter((id) => id !== event.channel);
         if (event.lacks) screen.lacking.push(event.channel);
+        keysCame(s.key, s, event.channel, event.lacks);
         changed = true;
         break;
       case "ready":

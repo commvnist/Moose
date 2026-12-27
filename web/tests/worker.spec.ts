@@ -1537,6 +1537,20 @@ test("on a full disk a message isn't said to be kept, and is once there is room,
   await expect.poll(async () => (await sends(two)).length, { timeout: 20_000 }).toBe(31);
 });
 
+test("messages one tab was given the keys of show in another that still lacks them", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  const lacks = { type: "lacksKeys", channel: 1, lacks: true };
+  for (const each of [one, two]) await says(each, HOME, { space: "7", events: [lacks, message(3, "after")] });
+  await says(one, HOME, { space: "7", events: [message(1, "first"), message(2, "second"), { ...lacks, lacks: false }] });
+  await expect.poll(() => shows(two)).toEqual(["first", "second", "after"]);
+  // One that meets them later asks.
+  const three = await tab(context);
+  await three.worker.evaluate((room) => ((globalThis as any).inside.sessionOf(room).screen.messages = {}), ROOM);
+  await says(three, HOME, { space: "7", events: [lacks] });
+  await expect.poll(() => shows(three)).toEqual(["first", "second", "after"]);
+});
+
 test("what waits in one tab is sent after a start though another tab saved its account last", async ({ context }) => {
   await device(context);
   const [one, two] = [await tab(context), await tab(context)];
