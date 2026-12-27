@@ -14,8 +14,6 @@ doesn't exist.
 
 - **`sudo moose stop`** stops the server until `sudo moose start`. Nothing else
   starts it again meanwhile, not even a restart of the machine.
-- **After a server failed for good,** the app says what stands open again on the
-  one that took over, and offers to close it or delete it again.
 - **A recovery key says which account it is for,** so signing in with it alone
   can't end in another account. The app says where a key can't tell yet.
 - **The owner is told** when the server's certificate wasn't renewed, and
@@ -89,6 +87,7 @@ Servers
 
 ### Security
 
+- A notification never shows the words of a message that disappears.
 - A stolen session alone can no longer overwrite what opens the account's vault.
 - Suspending somebody ends what they could still send within seconds, once the
   app of somebody who manages the community is online.
