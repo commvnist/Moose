@@ -4408,6 +4408,7 @@ function empty(where: string, k: Emptying, channel: number, id: number, sender: 
   const into = history ?? held;
   const place = placeOf(where, k, into);
   if (place) into!.empty(place, channel, id, sender, ref, hidden, (kept) => kept && remember(what, key));
+  readings.get(k.screen.messages)?.get(channel)?.emptied(id, sender);
   for (const lists of [k.screen.messages, k.screen.loaded]) {
     const list = lists?.[channel];
     if (!lists || !list) continue;
@@ -4864,6 +4865,11 @@ function readingOf(where: string, k: Keeper, channel: number, bare = false): Rea
       setList: (list) => (messages[channel] = list),
       add: (m) => addKept(where, k, m),
       readTo: () => saved?.read?.[where]?.channels[channel] ?? Infinity,
+      unread: (m) => {
+        const marks = marksOf(where, k);
+        const is = marks && unreadIn(where, k, channel, marks, mutedIn(where, channel))(m);
+        return is === "read" ? null : is;
+      },
       live: () => k.screen.messages === messages,
       changed: (span) => {
         k.screen.spans[channel] = span;
@@ -6264,6 +6270,26 @@ function markSeen() {
   }
 }
 
+/// Whether `channel` of `place` is muted, by itself or with all of a community.
+function mutedIn(place: string, channel: number): boolean {
+  const now = Date.now();
+  return (conns.has(place) && isMuted(placesNow().get(place), now)) || isMuted(placesNow().get(channelPlace(place, channel)), now);
+}
+
+/// How a message of `channel` counts there: "read", "unread", or a
+/// "mention", which is unread too; null for one that never does.
+function unreadIn(place: string, k: Keeper, channel: number, marks: ReadMarks, muted: boolean): (m: ChatMessage) => "read" | "unread" | "mention" | null {
+  const me = k.screen.view?.me;
+  const last = marks.channels[channel];
+  return (m) => {
+    if (last === undefined ? m.serverTime <= marks.since : m.id <= last) return "read";
+    // Reactions and edits change messages already counted; a call
+    // declined was told to its caller as it happened.
+    if (m.sender === me || m.reaction || m.edit || m.deleted || m.call === "declined" || blocked().has(m.sender)) return null;
+    return m.mention || (m.thread && !muted && follows(place, k, channel, m.thread)) ? "mention" : "unread";
+  };
+}
+
 /// The unread messages of a community or conversation by channel, and
 /// in all. A message is unread when another member sent it after the
 /// channel's read mark, or, in a channel never shown, after the place was
@@ -6280,7 +6306,6 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
   const all = conns.has(place) && isMuted(placesNow().get(place), now);
   for (const [key, list] of Object.entries(k.screen.messages)) {
     const channel = Number(key);
-    const last = marks.channels[channel];
     const muted = all || isMuted(placesNow().get(channelPlace(place, channel)), now);
     if (session) {
       list.forEach((m, i) => {
@@ -6290,18 +6315,21 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
         if (judged.has(m)) judged.add(list[i]);
       });
     }
-    let badge: Badge | null = null;
+    const badge: Badge = { count: 0, mentions: 0, ...(muted ? { muted } : {}) };
+    const counts = unreadIn(place, k, channel, marks, muted);
     for (let i = list.length - 1; i >= 0; i--) {
-      const m = list[i];
-      if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
-      // Reactions and edits change messages already counted; a call
-      // declined was told to its caller as it happened.
-      if (m.sender === me || m.reaction || m.edit || m.deleted || m.call === "declined" || blocked().has(m.sender)) continue;
-      badge ??= out.channels[channel] = { count: 0, mentions: 0, ...(muted ? { muted } : {}) };
-      badge.count += 1;
-      if (m.mention || (m.thread && !muted && follows(place, k, channel, m.thread))) badge.mentions += 1;
+      const is = counts(list[i]);
+      if (is === "read") break;
+      if (is) badge.count += 1;
+      if (is === "mention") badge.mentions += 1;
     }
-    if (badge) {
+    for (const m of readings.get(k.screen.messages)?.get(channel)?.unreadAway(marks.channels[channel] ?? -1) ?? []) {
+      if (blocked().has(m.sender)) continue;
+      badge.count += 1;
+      if (m.mention) badge.mentions += 1;
+    }
+    if (badge.count > 0) {
+      out.channels[channel] = badge;
       if (!muted) out.count += badge.count;
       out.mentions += badge.mentions;
     }

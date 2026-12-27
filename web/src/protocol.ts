@@ -554,7 +554,8 @@ export type Request =
   /// keep copies of it.
   | { op: "revokeRevealingInvites" }
   /// Adds messages this device kept of `channel` to those shown, older or
-  /// newer than the ones drawn, which `around` names by id.
+  /// newer than the ones drawn, which `around` names by id. "later" where
+  /// all newer ones are shown lets many far above those drawn go.
   | { op: "earlier" | "later"; channel: number; conversation?: string; around: { from: number; to: number } }
   /// Shows the kept messages of `channel` around the one `rank` places after
   /// the oldest: answers its id, or null.
