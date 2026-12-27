@@ -915,9 +915,16 @@ export class Calls {
     live.state.talking = false;
     const track = live.captured;
     if (!track) return;
-    track.mediaStreamTrack.enabled = false;
+    this.open(track, false);
     this.hush(live, track, true);
     if (live.state.muted || !live.state.canSpeak) void track.mute();
+  }
+
+  /// Lets the microphone through, or nothing, on both sides of the noise
+  /// filter: whichever was there when it was last closed.
+  private open(track: LocalAudioTrack, on: boolean) {
+    this.capturedBy(track).enabled = on;
+    track.mediaStreamTrack.enabled = on;
   }
 
   /// Has the worker send silence for `track`, or what it hears: LiveKit
@@ -974,7 +981,7 @@ export class Calls {
           if (!this.sends(live)) this.silence(live);
           else if (track) {
             this.hush(live, track, false);
-            track.mediaStreamTrack.enabled = true;
+            this.open(track, true);
           }
         }
         if (state.canSpeak && !state.muted) await this.denoise(live, false);
@@ -1454,7 +1461,7 @@ export class Calls {
   /// LiveKit mutes the microphone or camera when its device is gone and no
   /// other takes its place: whoever goes on speaking has to know.
   private lost(live: Live, { source, track }: TrackPublication) {
-    if (this.live !== live || track?.mediaStreamTrack.readyState !== "ended") return;
+    if (this.live !== live || !track || this.capturedBy(track as LocalTrack).readyState !== "ended") return;
     const { Microphone, Camera } = live.lk.Track.Source;
     if (source === Microphone && !live.state.muted) {
       live.state.muted = true;
@@ -1634,7 +1641,9 @@ export class Calls {
     return true;
   }
 
-  /// What `track` captures, before the noise filter.
+  /// What `track` captures, before the noise filter: its
+  /// `mediaStreamTrack` is what comes out of that, which goes on as silence
+  /// when the microphone is gone.
   private capturedBy(track: LocalTrack): MediaStreamTrack {
     const processor = track.getProcessor();
     return (processor instanceof NoiseFilter && processor.input) || track.mediaStreamTrack;

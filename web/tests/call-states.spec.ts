@@ -591,6 +591,22 @@ test("the microphone and speaker chosen are used whenever they are there", async
   await expect.poll(() => heard(app)).toBe(true);
   expect(await app.lk((lk) => [lk.captures, lk.asked.deviceId, lk.sink])).toEqual([1, { exact: "headset" }, "headset"]);
 });
+
+test("push to talk is heard through strong noise suppression, and only while the key is held", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("moose.voice", JSON.stringify({ mode: "ptt", talkKey: "F8", noise: "strong" })));
+  const app = await open(page);
+  await app.call();
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await filtered(app);
+  expect(await heard(app)).toBe(false);
+  for (let press = 0; press < 2; press++) {
+    await page.keyboard.down("F8");
+    await expect.poll(() => heard(app)).toBe(true);
+    await page.keyboard.up("F8");
+    await page.clock.runFor(1_000);
+    await expect.poll(() => heard(app)).toBe(false);
+  }
 });
 
 test("with push to talk a microphone published again after a break stays silent until the key is held", async ({ page }) => {
