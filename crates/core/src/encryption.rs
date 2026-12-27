@@ -260,7 +260,21 @@ pub struct KeyringTaken {
     pub reached: u64,
 }
 
+/// How many devices of one person [`Readers::counted`] counts.
+const COUNTED_OF_ONE: usize = 2;
+
 impl Readers {
+    /// How large the group counts as where a small one is treated otherwise:
+    /// its devices, but no more than two of one person. Else a member could
+    /// make any group count as large, by listing devices nobody has.
+    pub fn counted(&self) -> usize {
+        let mut of_each = BTreeMap::<&PublicKey, usize>::new();
+        for who in self.devices.values() {
+            *of_each.entry(who).or_default() += 1;
+        }
+        of_each.values().map(|n| (*n).min(COUNTED_OF_ONE)).sum()
+    }
+
     /// Whether these readers differ from `earlier` in the devices entitled
     /// or the identities allowed history: whether the entries between the
     /// two heads change who can view the channel. A client replaying its

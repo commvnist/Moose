@@ -446,6 +446,10 @@ message GroupCommit {
   bool has_welcome = 6;
   bool call = 7;
   uint64 group = 8;         // the group of text channels it moves
+  // Whose device sent it, by what the server says: given only to a member who
+  // may remove members, to know whom a change that nobody can read came from.
+  // No proof. Empty from servers up to 0.17.1, for a call, and after a week.
+  bytes sent_by = 9;
 }
 
 // The welcome of the commit that started at `epoch`. NOT_FOUND when that
@@ -493,7 +497,8 @@ message Commits {
   uint64 start = 5;
   // The server bounds how many changes one member may make to this group, so
   // apps may replace a broken one without waits of their own. Not set by
-  // servers up to 0.17.1, nor for a group of more than 40 devices.
+  // servers up to 0.17.1, nor for a group of more than 40 devices, of which
+  // no more than two of one person count.
   bool paced = 6;
 }
 

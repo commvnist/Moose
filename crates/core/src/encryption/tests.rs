@@ -5888,3 +5888,19 @@ fn key_packages_go_by_when_they_were_replaced_and_never_the_set_in_use() {
     let ahead = [1_365 * DAY, 1_366 * DAY, 1_367 * DAY, 1_368 * DAY, now];
     assert_eq!(kept(&ahead, 3), None);
 }
+
+#[test]
+fn one_person_counts_for_two_devices_however_many_they_list() {
+    let key = |n: u8| SigningKey::from_seed(&[n; 32]).public();
+    let mut readers = Readers {
+        head: Head {
+            sequence: 0,
+            hash: [0; 32],
+        },
+        devices: (1..=12).map(|n| (key(n), key(100 + n))).collect(),
+        history: Default::default(),
+    };
+    assert_eq!(readers.counted(), 12);
+    readers.devices.extend((20..60).map(|n| (key(n), key(101))));
+    assert_eq!(readers.counted(), 13);
+}
