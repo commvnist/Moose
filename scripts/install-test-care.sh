@@ -34,6 +34,9 @@ no_arm() { ! PATH="$WORK/arm:$PATH" MOOSE_DIR="$WORK/none" sh "$WORK/r1/install.
 check "a machine with an ARM processor is refused before its name in DNS is looked at" no_arm
 
 offer "$WORK/r1" 99.1.0
+sed 's/^OWN_VERSION=.*/OWN_VERSION=99.1.1/' "$WORK/r1/install.sh" > "$WORK/later.sh"
+if (unset MOOSE_RELEASE; PATH="$WORK/page-bin:$PATH" MOOSE_DIR="$WORK/none" setsid -w sh "$WORK/later.sh" "$DOMAIN" > "$WORK/out" 2>&1 < /dev/null); then echo "FAIL a release older than the script was installed"; exit 1; fi
+check "a new server isn't given a release older than its script" "grep -q 'older than this script, of 99.1.1' '$WORK/out' && [ ! -e '$WORK/none' ]"
 (unset MOOSE_RELEASE; PATH="$WORK/page-bin:$PATH" MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/r1/install.sh" "$DOMAIN" > "$WORK/out" 2>&1 < /dev/null) || { cat "$WORK/out"; exit 1; }
 flushes
 lose_power
@@ -367,4 +370,4 @@ check "no other account of the machine can hold up the server's commands or read
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 70 71
+ends_well care 71 72

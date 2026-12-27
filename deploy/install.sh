@@ -909,7 +909,11 @@ get_newest() { # get_newest [<the newest version that ran here>]
     make_next
     if [ -z "$SOURCE" ]; then
         get_release newest
-        [ "$#" = 0 ] || refuse_older "$1"
+        # Nothing ran here yet, but this script is of a release too.
+        if [ "$#" != 0 ]; then refuse_older "$1"
+        elif [ -z "${MOOSE_RELEASE:-}" ] && [ "$(printf '%s\n' "$OWN_VERSION" "$VERSION" | sort -V | head -n 1)" != "$OWN_VERSION" ]; then
+            fail "The release offered is $VERSION, which is older than this script, of $OWN_VERSION, so it wasn't used. Look at $RELEASES: if it shows $OWN_VERSION or a newer one, run this again later; if not, something is wrong there, and SECURITY.md in the repository says how to report it. $SAFE"
+        fi
     fi
     fetch install.sh
 }
@@ -1164,6 +1168,7 @@ tell() { # tell [<name> <value>]...
     (umask 022; mkdir -p "$DIR/state") 2>> "$LOG" || return 0
     # A copy to another machine may end while a command is at work.
     for_root "$DIR/.tell-lock"
+    [ -w "$DIR/.tell-lock" ] || return 0
     { flock -w 10 7 || :; tell_it "$@"; } 7> "$DIR/.tell-lock"
 }
 tell_it() {
