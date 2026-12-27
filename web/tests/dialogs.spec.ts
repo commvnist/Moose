@@ -131,6 +131,61 @@ test("what a friend is written to by stays in its place once it shows, while the
   expect((await write.boundingBox())!.y).toBe(at);
 });
 
+test("a second press where a row was answered doesn't answer the next one, by mouse or by key", async ({ page }) => {
+  const person = (n: number, name: string) => ({ id: n, identity: `${n}`, hex: `0${n}`, name, address: `${name}@here.example`, waiting: false });
+  const people = [person(1, "Ann"), person(2, "Bea"), person(3, "Cem")];
+  const home = { ...screen.home!, requests: people as never, asked: people.map((p) => ({ ...p, identity: `a${p.id}` })) as never };
+  await open(page, { home, atHome: true }, {}, "Your friends");
+  // The server takes a while over each answer, and the row goes.
+  await page.workers()[0].evaluate((home) => {
+    const at = self as any;
+    const own = self.onmessage!;
+    at.home = home;
+    at.said = [];
+    self.onmessage = (e) => {
+      const { op, identity } = e.data.request;
+      if (op !== "answerRequest" && op !== "cancelRequest") return own.call(self as never, e);
+      at.said.push(op);
+      setTimeout(() => {
+        const list = op === "cancelRequest" ? "asked" : "requests";
+        at.home = { ...at.home, [list]: at.home[list].filter((p: any) => (list === "asked" ? p.identity : p.hex) !== identity) };
+        postMessage({ type: "screen", change: { set: { home: at.home } } });
+        postMessage({ id: e.data.id, reply: { ok: true, value: null } });
+      }, 120);
+    };
+  }, home);
+  const said = () => page.workers()[0].evaluate(() => (self as any).said.length as number);
+  const buttons = [
+    page.getByRole("region", { name: "Sent requests" }).getByRole("button").first(),
+    page.getByRole("region", { name: "Friend requests" }).getByRole("button", { name: "Decline" }).first(),
+  ];
+  for (const button of buttons) {
+    let done = await said();
+    await button.scrollIntoViewIfNeeded();
+    const { x, y, width, height } = (await button.boundingBox())!;
+    const press = () => page.mouse.click(x + width / 2, y + height / 2);
+    await press();
+    await page.waitForTimeout(350);
+    await press();
+    await page.waitForTimeout(300);
+    expect(await said(), "mouse").toBe(++done);
+    // Later it is meant.
+    await page.waitForTimeout(400);
+    await button.focus();
+    await page.keyboard.down("Enter");
+    await page.waitForTimeout(350);
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(300);
+    expect(await said(), "key").toBe(++done);
+    expect(await page.evaluate(() => document.activeElement!.matches("li, ul"))).toBe(true);
+    await button.click();
+    await expect.poll(said).toBe(++done);
+    await expect(button).toHaveCount(0);
+  }
+});
+
 test("what an invite can be made with isn't offered where the link just being made moves it", async ({ page }) => {
   await open(page, {}, { invites: [], createInvite: "https://here.example/invite#code" });
   // The link waits for the server.

@@ -22,6 +22,7 @@ import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { seedSteps, useOnePane, usePlace } from "./steps";
 import { CommunityNotices, letBe, stillThereOf } from "./TakenOver";
 import { stepAtStart, useBack } from "./ui/back";
+import { headingIn } from "./ui/focus";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useTitle } from "./title";
 import { APP } from "./name";
@@ -3928,11 +3929,11 @@ function usePaneFocus(pane: Pane) {
     if (focused && focused !== document.body && focused.offsetParent !== null) return;
     const target =
       pane === "main"
-        ? app.current?.querySelector<HTMLElement>(".conversation h2")
+        ? app.current && headingIn(app.current)
         : (app.current?.querySelector<HTMLElement>('.sidebar [aria-current="page"]') ??
           app.current?.querySelector<HTMLElement>(".sidebar button"));
     if (!target) return;
-    if (target.tagName === "H2") target.tabIndex = -1;
+    if (/^H\d$/.test(target.tagName)) target.tabIndex = -1;
     target.focus();
   }, [pane]);
   return app;
