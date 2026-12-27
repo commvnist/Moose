@@ -13402,7 +13402,10 @@ mod tests {
         e.hear_deletions_again(1, 5_000);
         assert_eq!(deletions_asked(&mut e), []);
         let ch = e.channels.entry(1).or_default();
-        assert_eq!((ch.heard_deletions, ch.deletions_from), (Some(5_000), 5_000));
+        assert_eq!(
+            (ch.heard_deletions, ch.deletions_from),
+            (Some(5_000), 5_000)
+        );
         ch.ready = true;
         e.hear_deletions_again(1, 6_000);
         assert_eq!(deletions_asked(&mut e), [(5_000 - DELETIONS_OVERLAP, 0)]);
