@@ -10609,7 +10609,7 @@ impl Engine {
                 }
             };
             ch.seen.insert(m.id);
-            ch.missing.done_with(m.id);
+            ch.missing.opened(m.id, self.now_ms);
             if !first_opening(ch, &mut self.opened_recent, channel, o.body_id, m.id) {
                 continue;
             }
