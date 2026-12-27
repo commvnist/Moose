@@ -98,6 +98,30 @@ test("a remote key is set at once, this device's own a second after a commit tha
   expect(ring.holding("me", key(1))).toEqual([1]);
 });
 
+test("while people come one after another, each hears this device a second after they came", async () => {
+  const { ring, clock, schedule } = setUp();
+  await schedule.keys(epoch(1, { me: 1, a: 2 }));
+  // One more every 0.6 seconds, who has the keys from their own epoch on.
+  for (let n = 2; n <= 10; n++) {
+    clock.advance(n * 600);
+    await schedule.keys(epoch(n, { me: 10 + n, a: 2 }));
+    clock.advance(n * 600 + 500);
+    await schedule.idle();
+    if (n > 2) expect(ring.holding("me", key(10 + n - 1)), `whom epoch ${n - 1} let in`).toEqual([n - 1]);
+    expect(ring.holding("me", key(10 + n))).toEqual([]);
+  }
+  // A removal moves it on at once, and no step before it comes after.
+  clock.advance(6_600);
+  await schedule.keys(epoch(11, { me: 30, a: 2 }, ["r"]));
+  expect(ring.holding("me", key(30))).toEqual([11]);
+  const put: number[] = [];
+  const puts = ring.put.bind(ring);
+  ring.put = (device, slot, k) => (device === "me" && put.push(slot), puts(device, slot, k));
+  clock.advance(20_000);
+  await schedule.idle();
+  expect(put).toEqual([]);
+});
+
 test("a removal that lands while an older epoch's slots are being overwritten keeps the removed device's keys out", async () => {
   const { ring, clock, schedule } = setUp();
   await schedule.keys(epoch(1, { me: 1, a: 2, r: 3 }));
