@@ -195,6 +195,28 @@ const rows = ({ worker }: Tab, place = ROOM): Promise<[string, string][]> =>
     (room) => (globalThis as any).inside.sessionOf(room).screen.pending.map((p: any) => [p.text, p.failed ? "not sent" : "on its way"]),
     place,
   );
+/// Has the disk under the tab be full, or have room again; `only` for bytes
+/// as they are. A browser says so as it ends the write, not as it is asked for.
+const fills = ({ worker }: Tab, full: boolean, only: "all" | "bytes" = "all") =>
+  worker.evaluate(
+    ([full, only]) => {
+      const all = globalThis as any;
+      const put = (all.put ??= IDBObjectStore.prototype.put);
+      all.refused ??= 0;
+      IDBObjectStore.prototype.put = !full
+        ? put
+        : function (this: IDBObjectStore, value: unknown, ...key: [IDBValidKey?]) {
+            const asked = put.call(this, value, ...key);
+            if (only === "bytes" && !(value instanceof Uint8Array)) return asked;
+            all.refused += 1;
+            const { transaction } = this;
+            Object.defineProperty(transaction, "error", { configurable: true, value: new DOMException("The quota has been exceeded.", "QuotaExceededError") });
+            asked.addEventListener("success", () => transaction.abort());
+            return asked;
+          };
+    },
+    [full, only] as const,
+  );
 /// What the tab's engine is to send.
 const sends = ({ worker }: Tab, place = ROOM): Promise<string[]> =>
   worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts.map((t: any) => t.text), place);
@@ -1539,28 +1561,23 @@ test("on a full disk a message isn't said to be kept, and is once there is room,
   const [one, two] = [await tab(context), await tab(context)];
   const long = "long ".repeat(700);
   for (let i = 0; i < 30; i++) await write(one, `${i} ${long}`);
-  const room = (full: boolean) =>
-    one.worker.evaluate((full) => {
-      const all = globalThis as any;
-      all.put ??= IDBObjectStore.prototype.put;
-      IDBObjectStore.prototype.put = full
-        ? () => {
-            throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
-          }
-        : all.put;
-    }, full);
-  await room(true);
+  await fills(one, true);
   await write(one, "one more").catch(() => undefined);
   await expect.poll(() => one.worker.evaluate(() => (globalThis as any).inside.accountWarning())).toMatch(/stor|space/i);
   // None of those before it is gone from the record.
   const held = () => two.worker.evaluate(async () => Object.values((await (globalThis as any).inside.store().written("me")).waits as Record<string, { message?: string }>).map((w) => w.message!.slice(0, 8)));
   expect(await held()).toHaveLength(30);
-  await room(false);
+  // Its person has the words, and no tab sends them by itself.
+  expect((await rows(one)).at(-1)).toEqual(["one more", "not sent"]);
+  await fills(one, false);
   await save(one);
   await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
-  expect(await held()).toContain("one more");
+  expect(await held()).toHaveLength(30);
   await one.page.close();
-  await expect.poll(async () => (await sends(two)).length, { timeout: 20_000 }).toBe(31);
+  await expect.poll(async () => (await sends(two)).length, { timeout: 20_000 }).toBe(30);
+  await expect.poll(() => rows(two)).toContainEqual(["one more", "not sent"]);
+  await ask(two, { op: "sendAgain", key: "one more" });
+  expect((await sends(two)).at(-1)).toBe("one more");
 });
 
 test("messages one tab was given the keys of show in another that still lacks them", async ({ context }) => {
@@ -1611,7 +1628,8 @@ test("a message removed in one tab isn't sent by another tab's account, opened a
   await one.page.close();
   await two.page.close();
   // The browser ends a closed tab's worker, and its lock, in its own time.
-  await expect.poll(() => rows(third), { timeout: 20_000 }).toEqual([["taken back", "on its way"]]);
+  await expect.poll(() => sends(third), { timeout: 20_000 }).toEqual(["taken back"]);
+  expect(await rows(third)).toEqual([["taken back", "on its way"]]);
   await ask(third, { op: "discard", key: "taken back" });
   await third.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   await third.page.close();
@@ -1944,19 +1962,12 @@ test("what a closed tab was sending goes on once there is room, where the disk w
   const [one, two] = [await tab(context), await tab(context)];
   await write(one, "note");
   await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
-  await two.worker.evaluate(() => {
-    const all = globalThis as any;
-    [all.put, all.refused] = [IDBObjectStore.prototype.put, 0];
-    IDBObjectStore.prototype.put = () => {
-      all.refused += 1;
-      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
-    };
-  });
+  await fills(two, true);
   await one.page.close();
   await expect.poll(() => two.worker.evaluate(() => (globalThis as any).refused), { timeout: 20_000 }).toBeGreaterThan(0);
   await save(two).catch(() => undefined);
   expect(await sends(two)).toEqual([]);
-  await two.worker.evaluate(() => void (IDBObjectStore.prototype.put = (globalThis as any).put));
+  await fills(two, false);
   await save(two);
   await expect.poll(() => sends(two), { timeout: 30_000 }).toEqual(["note"]);
   expect(await rows(two)).toEqual([["note", "on its way"]]);
@@ -2333,6 +2344,7 @@ test("a conversation whose engine breaks twice ends, says so, and loses nothing 
   const app = await tab(context);
   await write(app, "kept");
   await write(app, "first", OTHER);
+  const made = await connections(app, HOME);
   // As what it gave is shown, with another's still to come.
   await says(app, HOME, { space: "7", breaks: "shown" }, { space: "8", refuse: "first" });
   expect(await rows(app, OTHER)).toEqual([["first", "not sent"]]);
@@ -2343,6 +2355,8 @@ test("a conversation whose engine breaks twice ends, says so, and loses nothing 
   await says(app, HOME, { space: "7", breaks: "taking" }, { space: "8", refuse: "refused" });
   expect(await rows(app, OTHER)).toEqual([["first", "not sent"], ["refused", "not sent"]]);
   await expect.poll(() => said(app)).toContain("Reload the app.");
+  // The connection it broke off on brings nothing more: the next does.
+  await expect.poll(() => connections(app, HOME)).toBeGreaterThan(made);
   // The others go on, and save over nothing of it.
   const before = await closed(app);
   await write(app, "after", OTHER);
@@ -2873,7 +2887,9 @@ test("an app that got a message tells its server so, where this device has a wak
   await app.worker.evaluate((home) => {
     const g = globalThis as any;
     g.sockets.findLast((s: any) => s.host === home).readyState = 1;
-    g.inside.conns.get(home).session.receive = () => {};
+    // These frames are none of the stand-in's.
+    const c = g.inside.conns.get(home);
+    for (const { session } of [c, ...c.spaces.values()]) session.receive = () => {};
   }, HOME);
   const asked = () => app.worker.evaluate(() => ((globalThis as any).keptOpen ?? []).length);
   const gets = (...frame: number[]) =>
@@ -4707,8 +4723,9 @@ test("the messages of this device that weren't sent are counted, wherever they w
   expect(await ask(app, { op: "unsentCount" })).toBe(2);
 });
 
-test("where every new direct conversation is to start with a timer, one a friend started gets it once, and what is written before has it", async ({ context }) => {
-  for (const strict of [[], [{ choice: "vanishing", addedAt: 2, removedAt: 1 }]]) {
+// Each in a browser of its own: what one was still sending, the next would send.
+for (const strict of [[], [{ choice: "vanishing", addedAt: 2, removedAt: 1 }]])
+  test(`where every new direct conversation is to start with a timer${strict.length ? "" : ", or none is"}, one a friend started gets it once, and what is written before has it`, async ({ context }) => {
     const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], strict });
     const kept = await app.worker.evaluate(
       ([ann, home]) => {
@@ -4747,9 +4764,7 @@ test("where every new direct conversation is to start with a timer, one a friend
     await write(app, "late", place);
     expect(await acts()).toEqual(strict.length ? [set] : []);
     expect((await lasts()).at(-1)).toBe(undefined);
-    await app.page.close();
-  }
-});
+  });
 
 test("another device of the account gives a conversation begun since that was chosen the same timer, and none one whose timer was turned off", async ({ context }) => {
   const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], strict: [{ choice: "vanishing", addedAt: 5 }] });
@@ -4975,7 +4990,8 @@ test("erasing a device deletes all but what another tab holds, and tells the oth
     });
     new BroadcastChannel("moose-lock").onmessage = ({ data }) => (g.heard = data);
   });
-  const names = () => other.evaluate(async () => (await indexedDB.databases()).map(({ name }) => name).filter((name) => name?.startsWith("moose")).sort());
+  // The way in at a private server stays: signing in again needs it (ways.ts).
+  const names = () => other.evaluate(async () => (await indexedDB.databases()).map(({ name }) => name).filter((name) => name?.startsWith("moose") && name !== "moose-door").sort());
   await app.worker.evaluate(
     () =>
       new Promise<void>((done) => {
@@ -5120,8 +5136,9 @@ for (const [torn, saved, left] of [[2, 3, ["later", "meanwhile", "one", "three"]
     await save(app);
     await app.page.close();
     const next = await tab(context);
-    expect(await warns(next)).toBeNull();
     await expect.poll(() => keeps(next)).toEqual(left);
+    // It has no session, and says so.
+    expect(await warns(next)).not.toContain("damaged");
     // Found again as well.
     if (saved > 0) {
       const finds = () => next.worker.evaluate((where) => (globalThis as any).inside.kept().search([{ where, root: "root 7", channels: [1] }], "three", 10, () => true).then((r: any) => r.hits.length), ROOM);
@@ -5189,12 +5206,7 @@ test("what a repair cut short brings back was written through, and stays gone wh
   test.setTimeout(30_000);
   const events = [message(1, "root"), message(2, "torn"), message(3, "reply", { thread: { id: 1, hash: "h1" } }), message(4, "stays")];
   // Of a place the person left on the older version.
-  const more = (before: Tab) =>
-    before.worker.evaluate(async (m) => {
-      const history = (globalThis as any).inside.kept();
-      history.keep({ where: "left.example/3", root: "root 3" }, m);
-      while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
-    }, message(9, "left"));
+  const more = (before: Tab) => kept(before, [message(9, "left")], "left.example/3", "root 3");
   const app = await withDamage(context, 2, "after", events, more);
   await app.worker.evaluate(() => {
     const all = globalThis as any;
@@ -5218,7 +5230,7 @@ test("what a repair cut short brings back was written through, and stays gone wh
   expect(await starts(next)).toBe(true);
   await expect.poll(() => shows(next)).toEqual(["stays"]);
   await expect.poll(() => keeps(next)).toEqual(["stays"]);
-  const kept = () =>
+  const onDisk = () =>
     next.worker.evaluate(async () => {
       const keys = (name: string, store: string) =>
         new Promise<unknown[]>((done) => {
@@ -5231,7 +5243,7 @@ test("what a repair cut short brings back was written through, and stays gone wh
       const rescue = (await keys("moose", "kv")).filter((key) => String(key).startsWith("rescue"));
       return [rescue, (await keys("moose-history", "messages")).map((key: any) => key[0])];
     });
-  await expect.poll(kept).toEqual([[], [ROOM]]);
+  await expect.poll(onDisk).toEqual([[], [ROOM]]);
 });
 
 test("what its writer deleted, or this device removed, stays gone after a repair cut short, and the server is asked for older deletions", async ({ context }) => {
@@ -5266,13 +5278,9 @@ test("what its writer deleted, or this device removed, stays gone after a repair
 test("what was kept of a community left goes at the next start where the app closed before it did", async ({ context }) => {
   await device(context);
   const before = await tab(context);
-  await before.worker.evaluate(async (m) => {
-    const { kept, saved } = (globalThis as any).inside;
-    kept().keep({ where: "left.example", root: "root 3" }, m);
-    kept().keep({ where: "unknown.example", root: "root 4" }, m);
-    while (kept().unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
-    saved().list.push({ server: "left.example", addedAt: 1, removedAt: 2 });
-  }, message(1, "left"));
+  await kept(before, [message(1, "left")], "left.example", "root 3");
+  await kept(before, [message(1, "left")], "unknown.example", "root 4");
+  await before.worker.evaluate(() => void (globalThis as any).inside.saved().list.push({ server: "left.example", addedAt: 1, removedAt: 2 }));
   await save(before);
   await before.page.close();
   const next = await tab(context);
@@ -5291,13 +5299,7 @@ test("damaged messages aren't touched while the app is open elsewhere, nor said 
 
   const full = await loaded(context);
   await damaged(full, "shut");
-  await full.worker.evaluate(() => {
-    const real = IDBObjectStore.prototype.put;
-    IDBObjectStore.prototype.put = function (this: IDBObjectStore, value: any, ...more: [IDBValidKey?]) {
-      if (!(value instanceof Uint8Array)) return real.call(this, value, ...more);
-      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
-    };
-  });
+  await fills(full, true, "bytes");
   expect(await starts(full)).toBe(true);
   await full.page.waitForTimeout(2_000);
   expect(await warns(full)).toContain("can't be stored on this device right now");
@@ -5370,7 +5372,8 @@ test("what a person confirms as they were shown it is done", async ({ context })
     ([key, hex]) => {
       const g = globalThis as any;
       const own = { recovery: "public of K1", devices: [{ device: "device", label: "", issuedAt: 1 }] };
-      g.documents = { "": own, moved: { ...own, version: 2, address: "ada@new.example" } };
+      // By a name of its own: what "" says is read already.
+      g.documents = { own, moved: { ...own, version: 2, address: "ada@new.example" } };
       g.people = { eve: { identity: key, hex, name: "Eve", address: "eve@here.example", version: 1, held: { key, recovery: "" } } };
       g.marks = true;
       g.asked = [];
@@ -5383,6 +5386,7 @@ test("what a person confirms as they were shown it is done", async ({ context })
         throw new TypeError("offline");
       };
       g.inside.saved().token = "a session";
+      g.inside.saved().identity = JSON.stringify({ document: "own", identitySeed: "seed" });
     },
     [key(4), hex(4)] as const,
   );

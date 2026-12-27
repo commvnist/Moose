@@ -69,6 +69,11 @@ const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
           seen: /^uncaught .*(the app ended|crashed while writing|on a closed database)/,
           why: "Firefox reports an error thrown under a lock of navigator.locks as caught by nobody, though what asked for the lock catches it",
         },
+        {
+          test: /another tab looks while a lock is set/,
+          seen: /^uncaught InvalidStateError: .*on a closed database/,
+          why: "the same: the second tab opened with the keys before, so it closes what it opened, while its search index waits for its lock",
+        },
       ]
     : []),
 ];
