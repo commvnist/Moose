@@ -569,10 +569,10 @@ check "after a rollback it stays where it is at night too" "runs 99.4.0 && [ \"\
 # a version that ran well all the same, so the next rollback goes to it.
 cat > "$WORK/stand-in/docker" <<EOF
 #!/bin/sh
-case "\$*" in 'tag '*' moose-good:latest') kill -KILL "-\$(ps -o pgid= -p \$\$ | tr -d ' ')" ;; esac
+case "\$*" in 'tag '*' moose-good:latest') kill -KILL "-\$(cat "$WORK/updating")"; exit 1 ;; esac
 exec "$docker" "\$@"
 EOF
-PATH="$WORK/stand-in:$PATH" MOOSE_RELEASE="$WORK/r7" MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/stack/install.sh" update --newest > "$WORK/out" 2>&1 < /dev/null || true
+PATH="$WORK/stand-in:$PATH" MOOSE_RELEASE="$WORK/r7" MOOSE_DIR="$WORK/stack" setsid -w sh -c 'echo $$ > "$1/updating"; exec sh "$1/stack/install.sh" update --newest' sh "$WORK" > "$WORK/out" 2>&1 < /dev/null || true
 [ -e "$WORK/stack/good/late" ] && [ "$(sed -n 2p "$WORK/stack/.changing")" = start ] || { cat "$WORK/out"; echo "FAIL the update wasn't cut off there"; exit 1; }
 docker stop moose-moosed-1 >/dev/null
 does_here start
