@@ -1015,7 +1015,7 @@ if (!app.requestSingleInstanceLock()) {
   const pageEnded = (/** @type {string} */ reason) => {
     if (quitting) return;
     console.error(`the page ended: ${reason}`);
-    const again = Date.now() - endedAt < 60_000;
+    const again = Math.abs(Date.now() - endedAt) < 60_000;
     endedAt = Date.now();
     const reload = () => win?.webContents.isCrashed() && win.webContents.reload();
     if (!again) return void setImmediate(reload);
@@ -1056,7 +1056,8 @@ if (!app.requestSingleInstanceLock()) {
   let askedAt = 0;
   const checkUpdate = async () => {
     if (updates) return updates.check();
-    if (Date.now() - askedAt < 24 * 3600_000) return;
+    // Either way: the clock may have been set back since.
+    if (Math.abs(Date.now() - askedAt) < 24 * 3600_000) return;
     try {
       newer = newerVersion(await newestRelease(), app.getVersion());
       askedAt = Date.now();
