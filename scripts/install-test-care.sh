@@ -181,6 +181,12 @@ check "but after a while, and then it runs" "runs_with yes && [ ! -e '$WORK/stac
 mv "$WORK/stack/good" "$WORK/stack/good.old"; date > "$WORK/stack/.changing"
 minute
 check "a change is undone also where what to go back to was just being replaced" "[ ! -e '$WORK/stack/.changing' ] && [ -s '$WORK/stack/good/.env' ] && runs_with yes"
+# One that was only stopped needs nothing to go back to.
+mv "$WORK/stack/good" "$WORK/good"; docker stop moose-moosed-1 >/dev/null
+printf '%s\nstart\n0\n' "$(date -u +%FT%TZ)" > "$WORK/stack/.changing"
+minute
+check "a server that was only stopped comes back without that too" "[ ! -e '$WORK/stack/.changing' ] && runs_with yes"
+[ -d "$WORK/stack/good" ] || mv "$WORK/good" "$WORK/stack/good"
 cat > "$WORK/stand-in/docker" <<EOF
 #!/bin/sh
 case "\$*" in *' up '*) [ ! -e "$WORK/stack/.changing" ] || { echo \$\$ > "$WORK/asked"; exec sleep 1000; } ;; esac
@@ -433,4 +439,4 @@ check "no other account of the machine can hold up the server's commands or read
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 81 82
+ends_well care 82 83

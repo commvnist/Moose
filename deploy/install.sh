@@ -1196,7 +1196,7 @@ is_ill() { # is_ill <container> <checks that failed in a row> <seconds it runs a
 # that made it was stopped, or Docker, and the machine ran on. One that doesn't
 # start is tried again and again, after 1 minute, 2, 4 and so on up to 64.
 end_cut_off() {
-    was_cut_off && ! is_half_restored && { [ -d "$GOOD" ] || [ -d "$GOOD.old" ]; } && is_time_again && docker_is_up || return 0
+    was_cut_off && ! is_half_restored && { is_only_start || [ -d "$GOOD" ] || [ -d "$GOOD.old" ]; } && is_time_again && docker_is_up || return 0
     (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
     # In a process of its own, which gives the lock back.
     (TRY_AGAIN=1; begin) || :
@@ -1670,16 +1670,17 @@ recover() {
     # What there is now is all there is then.
     if [ -d "$GOOD" ] && ! is_whole_good && [ -n "$(setting MOOSE_DOMAIN)" ]; then rm -rf "${GOOD:?}"; fi
     # A restore on a new machine has nothing to go back to: it's run again.
-    ! is_half_restored && [ -d "$GOOD" ] && was_cut_off || return 0
+    ! is_half_restored && was_cut_off || return 0
+    [ -d "$GOOD" ] || { is_only_start && [ -n "$TRY_AGAIN" ]; } || return 0
     # One that was tried in vain keeps no other command from being given.
     if is_only_start && [ "$(tries)" != 0 ] && [ -z "$TRY_AGAIN" ]; then return 0; fi
     if ! has_volume; then
         # Nothing to run: need_database says so, and a restore brings it back.
-        good_files || go_back_later
+        [ ! -d "$GOOD" ] || good_files || go_back_later
         rm -f "${DIR:?}/.changing" "${DIR:?}/.restoring"
         return 0
     fi
-    cut="$(cut_at)" good="$(cat "$GOOD/version")"
+    cut="$(cut_at)"
     if is_only_start; then
         doing "Starting the server, which was stopped on $cut"
         no_interrupt
@@ -1689,6 +1690,7 @@ recover() {
         ok "The server runs again"
         return 0
     fi
+    good="$(cat "$GOOD/version")"
     # A restore changes none of the files, so what its owner wrote is still there.
     if [ ! -f "$DIR/.changing" ] && ! cmp -s "$DIR/.env" "$GOOD/.env"; then copy_whole "$DIR/.env" "$DIR/.env.failed" || go_back_later; fi
     doing "Putting back $good, as a change was cut off half way"
