@@ -5734,3 +5734,155 @@ async fn a_message_whose_sender_hangs_up_while_it_is_stored_still_reaches_everyo
     drop(sender);
     assert_eq!(told_of(&mut client).await.envelope, vec![7; 64]);
 }
+
+/// A database whose answer to a commit gets lost, on the way to the real one.
+struct Unanswered {
+    pool: PgPool,
+    lose_next: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Unanswered {
+    /// Before the database of `pool`. Once an answer was lost, nobody gets
+    /// through for `away_for`.
+    async fn before(pool: &PgPool, away_for: std::time::Duration) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let options = pool.connect_options();
+        let to = (options.get_host().to_owned(), options.get_port());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let lose_next = std::sync::Arc::new(AtomicBool::new(false));
+        let away = std::sync::Arc::new(AtomicBool::new(false));
+        let (losing, gone) = (lose_next.clone(), away);
+        tokio::spawn(async move {
+            loop {
+                let (mut near, _) = listener.accept().await.unwrap();
+                if gone.load(SeqCst) {
+                    continue;
+                }
+                let mut far = tokio::net::TcpStream::connect(&to).await.unwrap();
+                let (losing, gone) = (losing.clone(), gone.clone());
+                tokio::spawn(async move {
+                    let (mut asked, mut said) = (vec![0; 65536], vec![0; 65536]);
+                    let mut lost = false;
+                    loop {
+                        tokio::select! {
+                            n = near.read(&mut asked) => {
+                                let Ok(n @ 1..) = n else { return };
+                                let commits = asked[..n].windows(6).any(|w| w == b"COMMIT");
+                                lost |= commits && losing.swap(false, SeqCst);
+                                far.write_all(&asked[..n]).await.unwrap();
+                            }
+                            n = far.read(&mut said) => {
+                                let Ok(n @ 1..) = n else { return };
+                                if lost {
+                                    gone.store(true, SeqCst);
+                                    drop(near);
+                                    tokio::time::sleep(away_for).await;
+                                    gone.store(false, SeqCst);
+                                    return;
+                                }
+                                if near.write_all(&said[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let options = (*options).clone().host("127.0.0.1").port(at.port());
+        let options = options.ssl_mode(sqlx::postgres::PgSslMode::Disable);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(20)
+            .acquire_timeout(std::time::Duration::from_secs(1))
+            .connect_with(options)
+            .await
+            .unwrap();
+        Self { pool, lose_next }
+    }
+
+    fn lose_next(&self) {
+        self.lose_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+async fn founded_on(pool: PgPool) -> (TestServer, Person, Client) {
+    let server = TestServer::start_on(pool).await;
+    let owner = Person::new();
+    let (mut client, _) = Client::login(&server, &owner).await;
+    let token = server.claim_token.clone().unwrap();
+    let founding = found(&owner);
+    client.submit_with_token(founding, &token).await.unwrap();
+    (server, owner, client)
+}
+
+/// Stored, but the database's answer never came: whoever sends it again is
+/// told that it is there, so everyone else has to be told by then.
+#[tokio::test]
+async fn a_message_stored_without_the_databases_answer_reaches_everyone_once() {
+    let database = fresh_database().await;
+    for away_for in [0, 3000] {
+        let away_for = std::time::Duration::from_millis(away_for);
+        let own = if away_for.is_zero() {
+            database.clone()
+        } else {
+            fresh_database().await
+        };
+        let unanswered = Unanswered::before(&own, away_for).await;
+        let (_server, owner, mut client) = founded_on(unanswered.pool.clone()).await;
+        let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+        unanswered.lose_next();
+        let mut sent = client
+            .send_with_id(channel, group.epoch(), vec![9; 64], vec![3; 16])
+            .await;
+        // As apps do.
+        while sent.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            sent = client
+                .send_with_id(channel, group.epoch(), vec![9; 64], vec![3; 16])
+                .await;
+        }
+        let id = sent.unwrap().id;
+        assert_eq!(told_of(&mut client).await.id, id);
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        client.head().await;
+        let again = client
+            .events
+            .iter()
+            .filter(|e| matches!(&e.event, Some(pb::event::Event::Message(_))));
+        assert_eq!(again.count(), 0, "told once");
+    }
+}
+
+/// The same for a change to a channel's encryption.
+#[tokio::test]
+async fn a_commit_stored_without_the_databases_answer_is_told_to_the_channels_readers() {
+    for away_for in [0, 3000] {
+        let away_for = std::time::Duration::from_millis(away_for);
+        let unanswered = Unanswered::before(&fresh_database().await, away_for).await;
+        let (_server, owner, mut client) = founded_on(unanswered.pool.clone()).await;
+        let (channel, me, mut group, _) = channel_with_group(&owner, &mut client).await;
+        let entries = client.entries().await.unwrap();
+        let readers = readers_at(&entries, channel, channel);
+        let commit = spare_commit(&me, &mut group, &readers);
+        let epoch = group.epoch();
+        unanswered.lose_next();
+        let _ = client
+            .commit(pb::SubmitCommit {
+                channel,
+                epoch,
+                commit,
+                head_sequence: channel,
+                ..Default::default()
+            })
+            .await;
+        let told = client.event_where(|e| match e {
+            pb::event::Event::Commit(c) if c.epoch == epoch => Some(()),
+            _ => None,
+        });
+        let told = tokio::time::timeout(std::time::Duration::from_secs(20), told).await;
+        told.expect("told of the commit");
+    }
+}
