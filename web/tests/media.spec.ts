@@ -1,7 +1,10 @@
 // What films and sound lose before they are sent (src/film.ts, src/sound.ts):
 // made here with hidden data put in, cleaned, and played again by a browser.
 
-import { test, expect, type Page } from "@playwright/test";
+import { execFileSync } from "node:child_process";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, expect, chromium, type Page } from "@playwright/test";
 import { cameraKind, lookInto, plainName, Uncleanable, type Cleaner, withoutHidden } from "../src/hidden";
 import { watchConsole } from "./console";
 import { CHROMIUM, FIREFOX, RECORDS, WEBKIT } from "./engine";
@@ -308,6 +311,23 @@ test("a browser's own recordings are cleaned and play the same", async ({ page }
     const maker = FIREFOX ? "QTmuxingAppLibWebM" : "Chrome";
     if (type === "video/webm") expect([plain.includes(maker), left.includes(maker)]).toEqual([true, false]);
   }
+});
+
+test("a WebM as ffmpeg writes it loses its title, tags and maker, and plays the same", async ({ page }, info) => {
+  test.skip(WEBKIT, RECORDS);
+  // The one that comes with the browsers.
+  const all = chromium.executablePath().split(/[\\/]chromium[^\\/]*[\\/]/)[0];
+  const its = readdirSync(all).find((name) => name.startsWith("ffmpeg-"));
+  const [from, to] = [info.outputPath("from.webm"), info.outputPath("to.webm")];
+  writeFileSync(from, await recorded(page, "video/webm"));
+  const notes = ["title", "comment", "location"].flatMap((name) => ["-metadata", `${name}=${SECRET}`]);
+  const ffmpeg = join(all, its!, readdirSync(join(all, its!)).find((name) => name.startsWith("ffmpeg"))!);
+  execFileSync(ffmpeg, ["-loglevel", "error", "-i", from, "-c", "copy", ...notes, "-metadata:s:v", `title=${SECRET}`, to]);
+  const made = readFileSync(to);
+  const left = await clean(made, "video/webm");
+  expect([SECRET, "Lavf"].map((word) => [made.includes(word), left.includes(word)])).toEqual([[true, false], [true, false]]);
+  expect(await seen(page, left, "video/webm")).toBe(await seen(page, made, "video/webm"));
+  expect(await heard(page, left)).toBe(await heard(page, made));
 });
 
 test("a WebM loses its title, time, tags, attachments and what isn't known", async ({ page }) => {
