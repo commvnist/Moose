@@ -789,6 +789,8 @@ in UTC. What Docker said during the last change is in
 They name another server only where you may have to talk to its owner, and a
 member only by the first 8 characters of their key, when they fill a
 community's log: the app shows the same for someone whose name it can't read.
+Valkey warns that "Memory overcommit must be enabled" as it starts. That is for
+those who have it save to the disk, which Moose doesn't, so leave it as it is.
 
 Docker keeps up to 50 MB of log for each part and deletes the oldest beyond
 that. It has no limit by age, so a quiet server's logs can go back months,
