@@ -2759,6 +2759,12 @@ pub(crate) async fn pass_groups(
                 }
                 break;
             };
+            if !steps_go_on(&page, after.copied()) {
+                return Err(Copying::Refused(format!(
+                    "the steps of group {} don't go on from the last one taken",
+                    g.name
+                )));
+            }
             let mut held = copied.held;
             let mut tx = begin_write(app, source).await?;
             for c in &page.commits {
@@ -2789,6 +2795,18 @@ pub(crate) async fn pass_groups(
         }
     }
     Ok(())
+}
+
+/// Whether a page of a group's commits asked for after step `after` is in
+/// order, all of it after that step and within what can be stored: only then
+/// does each page bring the copy nearer to its end.
+fn steps_go_on(page: &pb::PeerCommits, after: Option<u64>) -> bool {
+    let steps = &page.commits;
+    steps.windows(2).all(|w| w[0].epoch < w[1].epoch)
+        && steps
+            .first()
+            .is_some_and(|c| after.is_none_or(|after| c.epoch > after))
+        && steps.last().is_some_and(|c| i64::try_from(c.epoch).is_ok())
 }
 
 /// Takes the messages after the highest id copied, with the files they

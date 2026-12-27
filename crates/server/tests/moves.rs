@@ -7,7 +7,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::kept::{at_home, bring, servers_linking_with, stored_file, until_kept};
+use common::kept::{Recorder, at_home, bring, servers_linking_with, stored_file, until_kept};
 use common::*;
 use moose_core::address::Host;
 use moose_server::doors::Give;
@@ -674,6 +674,69 @@ async fn a_copy_of_too_many_groups_is_given_up() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     log.line("groups and segments").await;
+}
+
+/// Servers a and b, where what a answers b goes through `change`.
+async fn servers_changing(
+    change: impl FnMut(&str, Vec<u8>) -> Vec<u8> + Send + 'static,
+) -> Vec<TestServer> {
+    let to_a = Recorder::start().await;
+    to_a.change(change);
+    let way = to_a.clone();
+    servers_each(&[A, B], move |i, _, c| {
+        if i == 1 {
+            way.between(c, A);
+        }
+    })
+    .await
+}
+
+/// A group's steps are read on from the last one taken: a copy whose old hub
+/// gives steps that don't go on from there, or past what can be stored, is
+/// given up.
+#[tokio::test]
+async fn a_copy_whose_groups_steps_dont_go_on_is_given_up() {
+    for past in [false, true] {
+        let mut first: Option<Vec<u8>> = None;
+        let mut next = 1u64 << 63;
+        let all = servers_changing(move |path, body| {
+            if !path.contains("/events?") {
+                return body;
+            }
+            let body = first.get_or_insert(body).clone();
+            if !past {
+                return body;
+            }
+            let mut page = pb::PeerCommits::decode(body.as_slice()).unwrap();
+            for commit in &mut page.commits {
+                commit.epoch = next;
+                next += 1;
+            }
+            page.encode_to_vec()
+        })
+        .await;
+        let (a, b) = (&all[0], &all[1]);
+        let chat = conversation(a).await;
+        stored_traffic(a, chat.space, 5_000, 7).await;
+        let mut at_b_bob = bob_at_home(b, &chat).await;
+        let asked = ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        while sqlx::query_scalar::<_, i32>("SELECT 1 FROM spaces WHERE id = $1")
+            .bind(asked.space as i64)
+            .fetch_optional(&b.pool)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the copy wasn't given up within 30 seconds (past: {past})"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 /// A copy whose log, within the entries a copy may have, is larger than
