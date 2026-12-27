@@ -126,10 +126,13 @@ class Server {
     closeSync(out);
     const up = () => fetch(`http://127.0.0.1:${HOSTS[this.name]}/healthz`).then((r) => r.ok, () => false);
     await expect.poll(up, { timeout: 30_000 }).toBe(true);
+    // What the browser says of it comes a moment later.
+    setTimeout(() => stopped.delete(this.name), 1_000);
   }
 
   async stop() {
     if (this.process?.exitCode !== null) return;
+    stopped.add(this.name);
     const gone = new Promise((done) => this.process!.once("exit", done));
     this.process.kill();
     await gone;
@@ -161,6 +164,14 @@ class Server {
 /// got it.
 const troubles: string[] = [];
 const asked = new Map<string, number>();
+/// What Firefox says of things that no other browser mentions and nobody loses
+/// anything by: that a page loaded again, as this test does, had something of
+/// its databases under way, and that one found nobody at a server this test
+/// has just stopped.
+const FIREFOX_SAYS = /An IndexedDB transaction that was not yet complete has been aborted due to page navigation\./;
+const NOBODY = /can.t establish a connection to the server at ws:\/\/(\w+)\.localhost\/v1\/gateway/;
+const stopped = new Set<string>();
+const isFirefoxs = (text: string) => FIREFOX && (FIREFOX_SAYS.test(text) || stopped.has(NOBODY.exec(text)?.[1] ?? ""));
 
 async function person(browser: Browser, who: string, contexts: BrowserContext[]): Promise<Page> {
   const context = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
@@ -170,7 +181,7 @@ async function person(browser: Browser, who: string, contexts: BrowserContext[])
   await passkeys(page);
   page.on("pageerror", (e) => troubles.push(`${who} uncaught ${e.message}`));
   page.on("console", (m) => {
-    if (m.type() === "error" || m.type() === "warning") troubles.push(`${who} ${m.type()} ${m.text()} ${m.text().startsWith("Failed to load") ? m.location().url : ""}`);
+    if ((m.type() === "error" || m.type() === "warning") && !isFirefoxs(m.text())) troubles.push(`${who} ${m.type()} ${m.text()} ${m.text().startsWith("Failed to load") ? m.location().url : ""}`);
   });
   context.on("request", (r) => {
     const what = `${who} ${r.method()} ${new URL(r.url()).pathname}`;
