@@ -17,7 +17,9 @@ import java.net.UnknownHostException;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Lets the app reach a server in the person's own network. From Android 17 on
@@ -32,7 +34,7 @@ final class HomeNetwork {
     private final AppCompatActivity activity;
     private final WebView view;
     private final Questions questions;
-    private final ExecutorService finds = Executors.newSingleThreadExecutor();
+    private final ExecutorService finds = finder();
     /** The servers asked for in this run of the app: each once. */
     private final Set<String> asked = new HashSet<>();
     private boolean refused;
@@ -62,6 +64,11 @@ final class HomeNetwork {
         finds.execute(() -> {
             if (atHome(host)) activity.runOnUiThread(() -> ask(host, anew));
         });
+    }
+
+    /** One look after another. A page can still tell of itself once the app's window is gone: nothing is looked up for it then. */
+    static ExecutorService finder() {
+        return new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(), new ThreadPoolExecutor.DiscardPolicy());
     }
 
     void destroyed() {
