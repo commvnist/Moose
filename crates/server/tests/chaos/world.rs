@@ -1250,7 +1250,9 @@ impl World {
                     || (place != Some(0) && message.starts_with("This invite doesn't exist"));
                 self.tell(format!("{name} isn't let into {place:?}: {message}"));
                 let s = &mut self.devices[i].seats[seat];
-                if again && s.tries < 8 && matches!(s.intent, Some(Intent::Join { .. })) {
+                if message.contains("put back to a backup") {
+                    s.again_at = Some(now + 60_000);
+                } else if again && s.tries < 8 && matches!(s.intent, Some(Intent::Join { .. })) {
                     s.tries += 1;
                     s.again_at = Some(now + 500 + (number * 379) % 1_500);
                 }
