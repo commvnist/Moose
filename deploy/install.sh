@@ -1099,6 +1099,15 @@ is_ill() { # is_ill <container> <checks that failed in a row> <seconds it runs a
     [ "${3:-}/${4:-}" = running/unhealthy ] && [ "$5" -ge "$1" ] && [ $(($(date +%s) - $(seconds_of "$6"))) -ge "$2" ]
 }
 
+# Each minute: a change that was cut off is undone, also where only the command
+# that made it was stopped, or Docker, and the machine ran on.
+end_cut_off() {
+    was_cut_off && ! is_half_restored && [ -d "$GOOD" ] && docker_is_up || return 0
+    (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
+    # In a process of its own, which gives the lock back.
+    (begin) || :
+}
+
 # Each minute: one that hasn't answered for some minutes. At most once in ten
 # minutes, as it may be the machine that is too slow.
 restart_stuck() {
@@ -1416,10 +1425,13 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
 
 # Runs what good/ holds, with the database as it is now, or as it was
 # before a restore this is taking back.
+without_docker() { fail "The server has to go back to what ran before, and Docker doesn't run, so the server is stopped. Nothing is lost. Start Docker (sudo systemctl start docker): the server then goes back by itself within some minutes, or at once with: sudo $MOOSE start.${WHY:+ Why it has to go back: $WHY}"; }
+
 go_back() { # go_back <domain>
     local want
     # There until all is back, so the next command goes on if this is cut off.
     [ -f "$DIR/.changing" ] || put_text "$DIR/.changing" "$(date -u +%FT%TZ)" || go_back_later
+    docker_is_up 300 || without_docker
     swap_back || fail "The restore was stopped, and the database from before it couldn't be put back yet, so the server is stopped. That database is still here, whole. To try again: sudo $MOOSE start. Why: $(last_line < "$LOG")"
     keep_door
     good_files || go_back_later
@@ -1432,7 +1444,12 @@ go_back() { # go_back <domain>
         esac
     fi
     BACK=no
-    if start_stack; then BACK=yes; wait_https "$1" 30 || :; fi
+    if start_stack; then BACK=yes
+    elif ! docker_is_up; then
+        docker_is_up 300 || without_docker
+        ! start_stack || BACK=yes
+    fi
+    [ "$BACK" = no ] || wait_https "$1" 30 || :
     rm -f "${DIR:?}/.changing"
     write_names "$DIR"
 }
@@ -1486,6 +1503,16 @@ is_whole_good() {
 
 image_name() { # image_name <compose|compose_next>: the server image it names
     "$1" config moosed 2>/dev/null | sed -n '/^  moosed:$/,/^  [^ ]/s/^    image: //p' | head -n 1
+}
+
+# Docker may be updated, or start again, in the middle of anything.
+docker_is_up() { # docker_is_up [<seconds to wait for it>]
+    local until_then
+    until_then=$(($(date +%s) + ${1:-0}))
+    until docker info >/dev/null 2>&1; do
+        [ "$(date +%s)" -lt "$until_then" ] || return 1
+        sleep 2
+    done
 }
 
 was_cut_off() { [ -f "$DIR/.changing" ] || [ -f "$DIR/.restoring" ]; }
@@ -3946,10 +3973,9 @@ all_run() {
 # --at-boot, only what a change that was cut off needs: Docker may take a while
 # to be up then, and the nightly backup may go first and see to it.
 start() { # start [--at-boot]
-    local domain i
+    local domain
     if [ "${1:-}" = --at-boot ]; then
-        i=0
-        until docker info >/dev/null 2>&1 || [ "$i" -ge 60 ]; do i=$((i + 1)); sleep 5; done
+        docker_is_up 300 || :
         was_cut_off || return 0
         begin 3600
         was_cut_off || return 0
@@ -4775,7 +4801,7 @@ main() {
     name_command
     command="${1:-help}"
     # Each minute, so before anything else is looked at.
-    [ "${command#--}" != asked ] || { restart_stuck; asked_for; exit 0; }
+    [ "${command#--}" != asked ] || { end_cut_off; restart_stuck; asked_for; exit 0; }
     is_handed_over || { say_shown; [ "$command" = doctor ] || ! is_undone || warn "$(undone_link)"; }
     [ "$#" = 0 ] || shift
     case "${command#--}" in

@@ -114,6 +114,29 @@ before="$(newest)"
 in_asked 'i=0; while [ $i -lt 200 ]; do echo "\$(reboot) ; rm -rf / $i" >> backup; echo x >> update; i=$((i+1)); done; head -c 10000000 /dev/zero >> update'
 minute; minute
 check "asked over and over, it makes no other for 6 hours and keeps none of what was written" "[ '$before' = \"\$(newest)\" ] && [ \"\$(stat -c %s '$WORK/stack/asked/backup' '$WORK/stack/asked/update' | tr '\n' ' ')\" = '1 1 ' ]"
+# The command that makes a change is killed, and the machine runs on.
+power_cut_in set MOOSE_BOTS=no
+umount "$WORK/after"
+minute
+check "a change whose command was killed is undone within a minute" "runs_with yes && [ ! -e '$WORK/stack/.changing' ]"
+# Docker goes away in the middle of a change and is back later, as when the
+# machine updates it.
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$*" in *' up '*) [ ! -e "$WORK/stack/.changing" ] || [ -e "$WORK/gone" ] || date > "$WORK/gone" ;; esac
+[ ! -s "$WORK/gone" ] || { echo 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2; exit 1; }
+exec "$docker" "\$@"
+EOF
+rm -f "$WORK/gone"
+(until [ -s "$WORK/gone" ]; do sleep 0.1; done; sleep 10; : > "$WORK/gone") &
+if PATH="$WORK/stand-in:$PATH" moose_here set MOOSE_BOTS=no > "$WORK/out" 2>&1; then echo "FAIL a change went through without Docker"; exit 1; fi
+wait
+check "where Docker went away in a change, the server goes back once it is there again" "runs_with yes && [ ! -e '$WORK/stack/.changing' ] && ! grep -q DOWN '$WORK/out'"
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$*" in *' up '*) [ ! -e "$WORK/stack/.changing" ] || { echo \$\$ > "$WORK/asked"; exec sleep 1000; } ;; esac
+exec "$docker" "\$@"
+EOF
 : > "$WORK/stack/asked/backup"; : > "$WORK/stack/asked/update"
 power_cut_in set MOOSE_BOTS=no
 does_power_come_back
@@ -339,4 +362,4 @@ check "after a rollback it stays where it is at night too" "runs 99.4.0 && [ \"\
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 67 68
+ends_well care 69 70
