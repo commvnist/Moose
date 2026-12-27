@@ -16810,10 +16810,6 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const hosted = hostedJoin(host, request.inviteCode);
       const key = hosted?.[0] ?? host;
       const intent = joinIntent(request.inviteCode);
-      // Without the root there is no member key to join with, and the
-      // community would learn which account this is; nor could it be told
-      // from another.
-      if (host !== saved.home && !intent.root) throw new Problem("That invite link is incomplete or very old. Ask for a new one.");
       const kept = saved.servers[key];
       if (kept) {
         const c = conns.get(key);

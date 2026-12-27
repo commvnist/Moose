@@ -9010,6 +9010,9 @@ test("the recovery key alone sets a password only for the account it was made fo
         await route.fulfill({ response, json: answer });
       },
     );
+    await context.route("**/.well-known/moose/id/quinn", (route) =>
+      serves === "its own" ? route.continue() : route.fulfill({ body: Buffer.from(document, "base64url"), contentType: "application/octet-stream" }),
+    );
     await phone.goto(origin);
     await phone.getByRole("button", { name: "Forgot your password?" }).click();
     await phone.getByRole("button", { name: "Use your recovery key" }).click();

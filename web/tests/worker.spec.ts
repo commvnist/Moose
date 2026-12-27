@@ -3687,19 +3687,6 @@ test("whoever asks to be a friend is shown by a name that can be read", async ({
   expect(names).toEqual(["ecila", "No name"]);
 });
 
-test("an invite link without its community's root joins nothing away from home", async ({ context }) => {
-  const app = await amongFriends(context, { friends: [] });
-  const after = await app.worker.evaluate(async () => {
-    const { serve, saved } = (globalThis as any).inside;
-    const said = await serve({ op: "join", host: "b.example", inviteCode: "code" }).then(
-      () => "joined",
-      (e: Error) => e.message,
-    );
-    return { said, servers: Object.keys(saved().servers) };
-  });
-  expect(after).toEqual({ said: "That invite link is incomplete or very old. Ask for a new one.", servers: [] });
-});
-
 test("what is on its way to the home a friend left as their new address is learnt goes to the new one too", async ({ context }) => {
   const waits = { id: key(101), address: "ann@ann.example", recipient: key(1), kind: { type: "friendAccept", dmsAtHome: true }, firstAt: Date.now(), nextAt: 0, tries: 1 };
   const app = await amongFriends(context, { friends: [friendOf(1, "Ann")], outbox: [waits] });
