@@ -297,7 +297,8 @@ endless() {
 check "a download that is longer than it can be is stopped" "endless"
 
 # Backups from while the clock was wrong. They are named by the time.
-at() { date -u -d "$1" +%Y%m%dT%H%M%SZ; }
+started="$(date -u '+%F %T UTC')"
+at() { date -u -d "$started $1" +%Y%m%dT%H%M%SZ; }
 made() { rm -rf "$DIR/backups"; for t in "$@"; do mkdir -p "$DIR/backups/$(at "$t")"; echo x > "$DIR/backups/$(at "$t")/postgres.dump"; done; }
 there() { [ "$(backups | wc -l)" = "$1" ] || { backups; return 1; }; }
 made '3 years' '1 day ago' '2 days ago'
