@@ -15,16 +15,18 @@ use moose_core::keys::{PublicKey, SigningKey};
 use moose_proto::v1::{self as pb, community_entry::Change, content::Kind};
 use tokio::sync::{Notify, mpsc};
 
+use super::breaker::Breaker;
 use super::clock;
 use super::device::{Cut, Device, Disk, Line, Net, Posted, Reference, Row, Seat};
 use super::host::Host;
+use super::restore::Backup;
 
 /// How long one may wait for an answer that never comes, on the machine's
 /// own clock, before the story's goes on without it.
 const STUCK: Duration = Duration::from_millis(400);
 /// How long everything has to be still before time is skipped.
 const STILL: Duration = Duration::from_millis(6);
-const COMMUNITY_CODE: &[u8] = b"welcome";
+pub const COMMUNITY_CODE: &[u8] = b"welcome";
 
 pub fn copy(key: &SigningKey) -> SigningKey {
     SigningKey::from_seed(&key.to_seed())
@@ -53,6 +55,19 @@ pub struct Place {
     pub space: u64,
     /// The invites made for people, by who they are for.
     pub codes: BTreeMap<usize, Vec<u8>>,
+    /// When it came to its server.
+    pub since: u64,
+    /// Nothing is promised for it any more (restore.rs).
+    pub gone: bool,
+}
+
+impl Place {
+    pub fn is_at(&mut self, host: usize, space: u64) {
+        if self.host != host {
+            self.since = clock::now_ms();
+        }
+        (self.host, self.space) = (host, space);
+    }
 }
 
 /// A message somebody wrote.
@@ -68,6 +83,8 @@ pub struct Sent {
     pub head: u64,
     /// The person was told it couldn't be sent.
     pub refused: Option<String>,
+    /// Nobody promised that it arrives (restore.rs).
+    pub unpromised: bool,
 }
 
 /// A conversation on its way to another server.
@@ -108,12 +125,18 @@ pub struct World {
     pub wrong: Vec<String>,
     moves: BTreeMap<(u64, usize), Moving>,
     /// People whose account at home has still to get their new keys.
-    new_keys: BTreeSet<usize>,
+    pub new_keys: BTreeSet<usize>,
     began: u64,
     /// How much time may be skipped at once (ms).
     pub leap: u64,
     /// Copies made of devices, to be put back later.
     pub copies: BTreeMap<u64, BTreeMap<Option<usize>, Disk>>,
+    /// The last backup of each server that has one.
+    pub backups: BTreeMap<usize, Backup>,
+    /// The messages (place, channel, number) that a server lost, or got
+    /// back, as it was put back.
+    pub lost: BTreeSet<(usize, u64, u64)>,
+    pub breakers: Vec<Breaker>,
 }
 
 impl World {
@@ -154,6 +177,8 @@ impl World {
                 host: 0,
                 space: 0,
                 codes: BTreeMap::new(),
+                since: clock::now_ms(),
+                gone: false,
             }],
             sent: Vec::new(),
             devices_made: 0,
@@ -168,6 +193,9 @@ impl World {
             began: clock::now_ms(),
             leap: 2_000,
             copies: BTreeMap::new(),
+            backups: BTreeMap::new(),
+            lost: BTreeSet::new(),
+            breakers: Vec::new(),
         };
         for i in 0..people {
             world.meet(i % domains.len());
@@ -566,6 +594,7 @@ impl World {
             device: number,
             head,
             refused: None,
+            unpromised: false,
         });
         Some(reference)
     }
@@ -654,6 +683,8 @@ impl World {
             host,
             space,
             codes: codes.clone(),
+            since: clock::now_ms(),
+            gone: false,
         });
         let invitees = codes
             .iter()
@@ -1102,7 +1133,7 @@ impl World {
         (s.reading, s.relayed, s.replica, s.replica_asked) = (None, false, None, 0);
         d.move_seat(seat, to, space);
         d.seats[seat].save();
-        (self.places[place].host, self.places[place].space) = (to, space);
+        self.places[place].is_at(to, space);
         self.tell(format!(
             "{name} follows {place} to {domain}{}",
             if won { ", which won" } else { "" }
@@ -1125,8 +1156,7 @@ impl World {
         let place = s.place;
         if s.is_member()
             && let Some(intent) = &s.intent
-            && (!matches!(intent, Intent::Start { .. } | Intent::Found { .. })
-                || s.engine.is_set_up(intent))
+            && s.has_done(intent)
         {
             s.intent = None;
             s.tries = 0;
@@ -1182,6 +1212,15 @@ impl World {
                         .find(|t| t.reference == unsent.reference);
                     if let Some(sent) = refused {
                         sent.refused = Some(message.clone());
+                    }
+                }
+                // Invited before the conversation was set up, which nobody
+                // is by our apps.
+                if message.contains("invalid log head") {
+                    let s = &mut self.devices[i].seats[seat];
+                    if s.tries < 8 && matches!(s.intent, Some(Intent::Join { .. })) {
+                        s.tries += 1;
+                        s.again_at = Some(now + 1_000);
                     }
                 }
                 self.tell(format!(
@@ -1307,7 +1346,7 @@ impl World {
                 else {
                     return;
                 };
-                (self.places[place].host, self.places[place].space) = (to, space);
+                self.places[place].is_at(to, space);
                 self.tell(format!("{name} joins {place} at {domain} instead"));
                 self.join(i, place);
             }
@@ -1339,6 +1378,10 @@ impl World {
             Event::CallLeft { channel, message } => {
                 s.calls.remove(&channel);
                 self.tell(format!("{name} is out of the call: {message}"));
+            }
+            Event::Restored(state) => {
+                s.restored = state;
+                self.tell(format!("{name}, {place:?} at a server put back: {state:?}"));
             }
             Event::Notice(notice) => {
                 self.tell(format!("{name} sees a notice in {place:?}: {notice:?}"))
