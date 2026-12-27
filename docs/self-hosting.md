@@ -178,7 +178,7 @@ someone who took over that program could have these two done, and nothing else;
 the version is one signed with the release key that the machine found by itself.
 To have neither, turn the job off: `sudo systemctl disable --now
 moose-asked.timer`, or empty `/etc/cron.d/moose-asked`. The buttons are gone
-then.
+then, and a part of the server that hangs is no longer started again by itself.
 
 When something needs you, the app shows one line about it to the owner of the server's community,
 with what to do. **OK** puts it away until something new is wrong. Its other
@@ -631,6 +631,10 @@ start with the backup, it goes back by itself to how it was.
 Restore only when the data itself is lost or broken. For a new version that
 misbehaves, `sudo moose rollback` keeps everything.
 
+A backup that isn't encrypted shows nobody who wrote it. So where this server's
+backups are encrypted, `restore` asks before it takes one that isn't, and with
+`--key-file` it takes only one that the key opens.
+
 **What is gone afterwards:** every message, account, group and setting made
 since the backup is gone from the server. Messages that people's apps had
 received stay on their devices.
@@ -749,6 +753,8 @@ can show it to someone who helps.
 |---|---|---|
 | The page doesn't open, or the browser warns about it | The name, port 80 or 443, or the certificate | `doctor` says which. After a DNS change, wait a few minutes. |
 | "Back in a moment" | The server is starting, or stopped | If it stays for more than 2 minutes: `doctor`. |
+| `doctor` says a part no longer answered and was started again | Docker starts a part again that ended, and the machine's job that looks each minute one that runs and hasn't answered for some minutes, at most once in ten | Nothing, if it was once. If it happens again, the machine is too small or too busy. To start one yourself: `sudo moose start`. |
+| `doctor` says the last backup is from a time still to come | The machine's clock was ahead when it was made, or is behind now | `sudo timedatectl set-ntp true`, then `sudo moose backup`. A backup from a time to come counts as the oldest, so `restore latest` doesn't take it. |
 | Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `MOOSE_PUBLIC_IP` with `sudo moose set`. |
 | "Your network seems to block calls", for some people only | Their network allows only web pages | [Let calls use port 443](#calls-on-restricted-networks) |
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
