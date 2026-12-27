@@ -4247,8 +4247,9 @@ restore_mark() {
 say_apps_give_back() {
     say "Their apps now give back who joined, left and was removed since, and the"
     say "channels and roles. So, in this order:"
-    say "  1. Open the app yourself, and ask people to open theirs. Changes to members,"
-    say "     channels and roles are refused until the apps gave back what they know:"
+    say "  1. Open the app yourself and leave it open for two minutes, and ask people to"
+    say "     do the same with theirs. Changes to members, channels and roles are"
+    say "     refused until the apps gave back what they know:"
     say "     mostly for a few minutes, for a day where nobody comes who knew it. Then"
     say "     make them again. The app tries a removal or ban for nearly five minutes"
     say "     before it says so. To keep somebody with an account here out at once:"
