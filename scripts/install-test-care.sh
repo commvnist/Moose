@@ -289,8 +289,11 @@ case "\$1" in stop) [ -n "\$("$docker" ps -q --filter name=moose-moosed-1)" ] ||
 exec "$docker" "\$@"
 EOF
 chmod +x "$WORK/stand-in/docker"
-PATH="$WORK/stand-in:$PATH" MOOSE_DIR="$WORK/stack" setsid -w sh -c 'echo $$ > "$1/stopping"; exec sh "$1/stack/install.sh" stop' sh "$WORK" > "$WORK/out" 2>&1 < /dev/null || true
-[ -n "$(docker ps -q --filter name=moose-caddy-1)" ] && [ -z "$(docker ps -q --filter name=moose-moosed-1)" ] || { cat "$WORK/out"; echo "FAIL the stop wasn't cut off there"; exit 1; }
+cut_off_stop() {
+    PATH="$WORK/stand-in:$PATH" MOOSE_DIR="$WORK/stack" setsid -w sh -c 'echo $$ > "$1/stopping"; exec sh "$1/stack/install.sh" stop' sh "$WORK" > "$WORK/out" 2>&1 < /dev/null || true
+    [ -n "$(docker ps -q --filter name=moose-caddy-1)" ] && [ -z "$(docker ps -q --filter name=moose-moosed-1)" ] || { cat "$WORK/out"; echo "FAIL the stop wasn't cut off there"; exit 1; }
+}
+cut_off_stop
 minute
 check "a stop that was cut off half way is finished" "stays_stopped && [ ! -e '$WORK/stack/.stopping' ]"
 docker start moose-postgres-1 >/dev/null
@@ -300,6 +303,19 @@ docker ps -aq --filter label=com.docker.compose.project=moose | xargs docker sta
 minute
 check "one that was started by hand is looked after again" "[ ! -e '$WORK/stack/.stopped' ]"
 does_here start
+# While the job each minute finishes a stop, which takes a while.
+cut_off_stop
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$1" in stop) : > "$WORK/finishing"; sleep 4 ;; esac
+exec "$docker" "\$@"
+EOF
+(PATH="$WORK/stand-in:$PATH"; moose_here --asked) > "$WORK/asked-out" 2>&1 < /dev/null &
+i=0
+until [ -e "$WORK/finishing" ]; do [ "$i" -lt 100 ] || { cat "$WORK/asked-out"; echo "FAIL the job didn't finish the stop"; exit 1; }; i=$((i + 1)); sleep 0.1; done
+does_here start
+wait $!
+check "a start waits for the job that finishes a stop, and isn't refused" "runs_with yes && [ ! -e '$WORK/stack/.stopped' ]"
 
 # Calls don't work, so there is always something to start. It can be hidden.
 cp "$WORK/stack/livekit.yaml" "$WORK/livekit.yaml"
@@ -621,4 +637,4 @@ check "a power cut brings back no readable backup that was encrypted" none_reada
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 109 110
+ends_well care 110 111

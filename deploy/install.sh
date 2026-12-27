@@ -313,10 +313,10 @@ lock() { # lock [<seconds to wait>]
     if ! flock -n 9; then
         # What the machine does by itself makes way for this one: see `makes_way`.
         if [ -z "$MAKES_WAY" ] && [ -r "$DIR/.wanted" ]; then exec 6< "$DIR/.wanted"; flock -w 2 -s 6 || :; fi
-        if [ "$wait" -lt 120 ] && is_minding; then wait=120; doing "Waiting for the machine, which is just starting a part of the server again"; fi
+        if [ "$wait" -lt 120 ] && is_minding; then wait=120; doing "Waiting for the machine, which is just starting or stopping a part of the server"; fi
         flock -w "$wait" 9 || {
             WHY_WORD=busy
-            ! is_minding || fail "The machine is just starting the server again by itself. Run this again in some minutes. $SAFE"
+            ! is_minding || fail "The machine is just starting or stopping the server by itself. Run this again in some minutes. $SAFE"
             fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. $SAFE"
         }
         exec 6>&-
@@ -1256,11 +1256,11 @@ each_minute() {
     [ ! -e "$DIR/.stopping" ] || [ -e "$DIR/.stopped" ] || is_locked "$DIR/.lock" || rm -f "${DIR:?}/.stopping"
     if [ -e "$DIR/.stopped" ] && ! is_locked "$DIR/.lock"; then
         if ! any_runs; then
-            [ ! -e "$DIR/.stopping" ] || (exec 9> "$DIR/.lock" && flock -n 9 && end_stop) || :
+            [ ! -e "$DIR/.stopping" ] || (MAKES_WAY=1; lock; end_stop) || :
             return 0
         fi
         # With the lock, as `moose stop` may be about to stop it.
-        (exec 9> "$DIR/.lock" && flock -n 9 && started_by_hand) || :
+        (MAKES_WAY=1; lock; started_by_hand) || :
     fi
     end_cut_off
     restart_stuck
@@ -1824,9 +1824,10 @@ to_be_started() {
 # The server first: a stop that is cut off before that didn't stop it, and one
 # that is cut off after did. Where Docker doesn't stop that, the rest runs on
 # for it.
+PARTS="moosed caddy front livekit valkey postgres"
 stop_parts() {
     local s
-    for s in moosed caddy front livekit valkey postgres; do
+    for s in $PARTS; do
         containers "$s" | xargs -r docker stop -t 60 >> "$LOG" 2>&1 || :
         [ "$s" != moosed ] || ! any_runs || return 1
     done
@@ -1840,9 +1841,12 @@ end_stop() {
     stop_is_done
 }
 stop_is_done() {
-    local seen
-    seen="$(docker ps -q --filter label=com.docker.compose.project=moose --filter label=com.docker.compose.oneoff=False 2>> "$LOG")" || return 0
-    [ -n "$seen" ] || rm -f "${DIR:?}/.stopping"
+    local s seen
+    # Not what its owner runs beside them, by a compose file of their own.
+    for s in $PARTS; do
+        seen="$(docker ps -q --filter label=com.docker.compose.project=moose --filter "label=com.docker.compose.service=$s" --filter label=com.docker.compose.oneoff=False 2>> "$LOG")" && [ -z "$seen" ] || return 0
+    done
+    rm -f "${DIR:?}/.stopping"
 }
 
 # Every mark there is, in this folder. Whatever stops the script, power or a
@@ -4237,7 +4241,7 @@ need_clock() { # need_clock <the backup's folder>
     elif [ -n "$b" ] && [ "$(made_at "$DIR/backups/$b")" -gt "$now" ]; then what="the backup $b here is from $(backup_time "$DIR/backups/$b")"
     elif [ -f "$DIR/.env" ] && [ "$(stat -c %Y "$DIR/.env")" -gt "$now" ]; then what="the settings here, $DIR/.env, are from $(date -u -r "$DIR/.env" '+%-d %b %Y at %H:%M UTC')"
     else return 0; fi
-    fail "This machine's clock says $(date -u '+%-d %b %Y at %H:%M UTC'), and $what, a time still to come. With a wrong clock, people could miss messages written after the restore. To have the clock set itself: sudo timedatectl set-ntp true. Then run this again. If the clock is right and that date is wrong, run it with --wrong-date added. $SAFE"
+    fail "This machine's clock says $(date -u '+%-d %b %Y at %H:%M UTC'), and $what, a time still to come. With a wrong clock, people could miss messages written after the restore. To have the clock set itself: sudo timedatectl set-ntp true. Without internet, set it yourself, in UTC: sudo date -u -s '2027-01-31 18:30'. Then run this again. If the clock is right and that date is wrong, run it with --wrong-date added. An older install.sh takes that for the name of a backup: then download it anew first, with curl -fLO $RELEASES/latest/download/install.sh. $SAFE"
 }
 
 # The SQL a restore runs, which each update brings.
