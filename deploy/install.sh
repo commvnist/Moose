@@ -1176,7 +1176,7 @@ start_stack() {
         && restart_ill \
         && wait_healthy \
         && use_caddyfile \
-        && use_file livekit livekit.yaml /etc/livekit.yaml
+        && { use_file livekit livekit.yaml /etc/livekit.yaml || case " $BROKEN " in *' livekit '*) ;; *) false ;; esac; }
 }
 
 # The database and the link between processes, where they run but aren't well
@@ -1249,7 +1249,7 @@ end_cut_off() {
     (TRY_AGAIN=1 MAKES_WAY=1; begin) || :
 }
 TRY_AGAIN=""
-# "stop" or "start" for these two commands: what a cut-off change needs differs.
+# "stop", "start" or "private" for these commands: what a cut-off change needs differs.
 DOES=""
 is_time_again() {
     local tries since
@@ -1462,12 +1462,23 @@ released_on() { sed -n 's/^date \([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\)$/\1/p' "$NE
 # Waits for each of the server's containers to be well: up to 10 minutes, for a version
 # that has much to change in a big database, but not for one that keeps
 # stopping.
+#
+# BROKEN names parts that didn't run before either, and that a change of who
+# sees the server doesn't wait for.
+BROKEN=""
+needed() {
+    local c
+    for c in $(compose ps -aq 2>/dev/null); do
+        [ -z "$BROKEN" ] || case " $BROKEN " in *" $(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$c" 2>/dev/null) "*) continue ;; esac
+        echo "$c"
+    done
+}
 wait_healthy() {
     local until_then restarts ill c
     until_then=$(($(date +%s) + 600)) restarts="$(count_restarts)"
     while :; do
         ill=""
-        for c in $(compose ps -aq); do is_healthy "$c" || ill=1; done
+        for c in $(needed); do is_healthy "$c" || ill=1; done
         [ -n "$ill" ] || return 0
         [ "$(count_restarts)" -lt $((restarts + 4)) ] && [ "$(date +%s)" -lt "$until_then" ] && ! makes_way || return 1
         sleep 2
@@ -1477,7 +1488,7 @@ wait_healthy() {
 # How often Docker started the containers again because they stopped.
 count_restarts() {
     # shellcheck disable=SC2086 # setsid and its option, or nothing
-    compose ps -aq 2>/dev/null | xargs -r $HELD docker inspect -f '{{.RestartCount}}' 2>/dev/null \
+    needed | xargs -r $HELD docker inspect -f '{{.RestartCount}}' 2>/dev/null \
         | awk '{ n += $1 } END { print n + 0 }'
 }
 
@@ -1803,6 +1814,7 @@ recover() {
     fi
     cut="$(cut_at)"
     if is_only_start; then
+        [ "$DOES" != private ] || return 0
         doing "Starting the server, which was stopped on $cut"
         no_interrupt
         read_tls
@@ -4512,10 +4524,12 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
     case "$what" in '' | on | off | link | new-link | forget-old) ;; *) fail "sudo $MOOSE private takes on, off, link, new-link or forget-old. Nothing was changed." ;; esac
     need_tools
     need_server
-    # After a change that was cut off, .env may not say what runs.
-    if was_cut_off; then
+    DOES=private
+    # After a change that was cut off, .env may not say what runs. A server that
+    # only has a part to be started yet can be hidden: people may reach it.
+    if was_cut_off && ! is_only_start; then
         begin
-        ! was_cut_off || fail "A change of this server was cut off half way. First: sudo $MOOSE start. Nothing was changed."
+        ! was_cut_off || is_only_start || fail "A change of this server was cut off half way. First: sudo $MOOSE start. Nothing was changed."
         unlock
     fi
     read_tls
@@ -4679,8 +4693,8 @@ back_up_change() {
 # Has the server run with other settings of private mode, or none for one
 # whose value is empty.
 change_private() { # change_private <what to call it> <name> <value>...
-    local what
-    what="$1"
+    local called what
+    called="$1"
     shift
     # Between the halves of `new-link --now` another run may go first: the
     # nightly backup, say.
@@ -4697,7 +4711,12 @@ change_private() { # change_private <what to call it> <name> <value>...
     done
     ensure_env "$domain" "$NEXT/.env"
     forget_environment
-    apply_next "$domain" "$what"
+    # Those that decide who sees the server aren't among them.
+    for what in livekit front; do [ -z "$(container "$what")" ] || is_healthy "$(container "$what")" || BROKEN="$BROKEN $what"; done
+    apply_next "$domain" "$called"
+    # That part is still to be started.
+    [ -z "$BROKEN" ] || all_run || only_start || :
+    BROKEN=""
 }
 
 agree() { # agree <question>
