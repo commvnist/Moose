@@ -1399,7 +1399,13 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
     fi
     if [ -z "$WHY" ]; then
         keep_good
-        if [ -f "$DIR/.restoring" ]; then drop_database moose_before || :; rm -f "${DIR:?}/.restoring"; fi
+        if [ -f "$DIR/.restoring" ]; then
+            # The way back ends before what it leads to goes: a power cut between
+            # the two leaves a database too many (forget_loaded), not one too few.
+            rm -f "${DIR:?}/.restoring"
+            write_names "$DIR"
+            drop_database moose_before || :
+        fi
         rm -f "${DIR:?}/.changing" "${DIR:?}/.env.failed"
         write_names "$DIR"
         return 0
@@ -1982,6 +1988,8 @@ drop_database() { query "DROP DATABASE IF EXISTS $1 WITH (FORCE)" postgres; }
 # one may be.
 forget_loaded() {
     [ -f "$DIR/.loading" ] || return 0
+    # The one from before a restore has no use either once that is done.
+    [ -f "$DIR/.restoring" ] || drop_database moose_before 2>/dev/null || return 0
     ! drop_database moose_restore 2>/dev/null || rm -f "${DIR:?}/.loading"
 }
 
@@ -2072,7 +2080,9 @@ swap_back() {
     [ -f "$DIR/.restoring" ] || return 0
     stop_server
     ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || return 1
-    waits="$(count_database moose_before)" || return 1
+    # One that was being deleted when the power went is there by name only. It
+    # goes once the restored one runs, so that one stays.
+    waits="$(query "SELECT count(*) FROM pg_database WHERE datname = 'moose_before' AND datconnlimit <> -2" postgres)" || return 1
     if [ "$waits" = 1 ]; then
         drop_database moose_restore && rename_databases moose moose_restore moose_before moose || return 1
         drop_database moose_restore || :

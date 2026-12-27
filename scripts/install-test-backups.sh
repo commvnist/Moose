@@ -221,6 +221,17 @@ types "Type yes" yes
 ends || { show_screen; echo "FAIL a backup wasn't put back with its key"; exit 1; }
 check "an encrypted backup is put back with its key, which isn't shown" "[ \"\$(of_note)\" = findme-new ] && ! grep -aq '$key' '$WORK/screen' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "what there was before is kept encrypted" "[ -s '$(newest)/postgres.dump.age' ] && [ ! -e '$(newest)/postgres.dump' ]"
+# The power goes while the database from before a restore is being deleted:
+# PostgreSQL then has its name and nothing in it.
+half_deleted() { query "CREATE DATABASE moose_before" postgres && query "UPDATE pg_database SET datconnlimit = -2 WHERE datname = 'moose_before'" postgres && date > "$WORK/stack/.loading"; }
+half_deleted
+date > "$WORK/stack/.changing"; date > "$WORK/stack/.restoring"
+does_here start
+only_one() { [ "$(query "SELECT string_agg(datname, ' ') FROM pg_database WHERE datname LIKE 'moose%'")" = moose ] && [ ! -e "$WORK/stack/.restoring" ]; }
+check "a power cut at a restore's very end leaves what was restored" "[ \"\$(of_note)\" = findme-new ] && only_one && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+half_deleted
+does_here start
+check "or only a leftover, which the next command deletes" "[ \"\$(of_note)\" = findme-new ] && only_one"
 if moose_here restore "$WORK/by-092" > "$WORK/oute" 2>&1 < /dev/null; then echo "FAIL a readable backup was put back without a word"; exit 1; fi
 check "with a key set, a backup that isn't encrypted is asked about first" "grep -q \"This backup isn't encrypted, though this server's have been since\" '$WORK/oute' && grep -q 'needs an answer typed at a terminal' '$WORK/oute'"
 moose_here restore "$WORK/by-092" --yes > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
@@ -279,4 +290,4 @@ MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" >
 check "a restore asks nothing about private mode, but says that strangers will see the server" "grep -q 'strangers will see it' '$WORK/outb5a' && grep -q 'sudo .* private on' '$WORK/outb5a'"
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
-ends_well backups 57
+ends_well backups 59
