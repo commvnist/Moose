@@ -731,6 +731,14 @@ export class StorageClosed extends Error {
   }
 }
 
+/// The browser doesn't answer for this device's storage at all.
+class StorageStuck extends StorageClosed {
+  constructor(message = "This device's storage doesn't open. Close the app everywhere on this device, or restart the device, then open the app again. Nothing stored here was deleted.") {
+    super();
+    this.message = message;
+  }
+}
+
 /// What browsers say where their databases fail, by the disk, the quota or
 /// a connection they closed, and not what was asked of them.
 const STORAGE_FAILS = ["QuotaExceededError", "UnknownError", "NotReadableError", "InvalidStateError", "TransactionInactiveError"];
@@ -911,6 +919,11 @@ function randomId(): string {
 /// How long a database that was closed may take to open again before what
 /// asked for it fails; it may still open then, for what asks next.
 const OPEN_AGAIN_MS = 5_000;
+/// How long a database may take to open at first, and to be deleted: a
+/// browser whose storage hangs never says so, and one that another tab holds
+/// open waits for that one, which may sleep.
+const OPEN_MS = 20_000;
+const DELETE_MS = 10_000;
 /// How long after one was closed it is opened again by itself, to learn
 /// whether it was deleted.
 const CLOSED_WAIT_MS = 500;
@@ -934,9 +947,21 @@ class Connection {
   static open(name: string, make: (db: IDBDatabase) => void): Promise<Connection> {
     return new Promise((resolve, reject) => {
       const opening = indexedDB.open(name, 1);
+      let given = false;
+      const late = setTimeout(() => {
+        given = true;
+        reject(new StorageStuck());
+      }, OPEN_MS);
       opening.onupgradeneeded = () => make(opening.result);
-      opening.onsuccess = () => resolve(new Connection(name, opening.result));
-      opening.onerror = () => reject(opening.error);
+      opening.onsuccess = () => {
+        clearTimeout(late);
+        if (given) opening.result.close();
+        else resolve(new Connection(name, opening.result));
+      };
+      opening.onerror = () => {
+        clearTimeout(late);
+        reject(opening.error);
+      };
     });
   }
 
@@ -1017,6 +1042,26 @@ class Connection {
       opening.then(resolve, reject).finally(() => clearTimeout(late));
     });
   }
+}
+
+/// Deletes the database `name`. Where another tab holds it, that is said
+/// after a while; it is still deleted once that one lets go.
+function dropDatabase(name: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const deleting = indexedDB.deleteDatabase(name);
+    const late = setTimeout(
+      () => reject(new StorageStuck("What is stored on this device isn't deleted yet, as the app is open elsewhere. Close the app everywhere else on this device, then try again.")),
+      DELETE_MS,
+    );
+    deleting.onsuccess = () => {
+      clearTimeout(late);
+      resolve();
+    };
+    deleting.onerror = () => {
+      clearTimeout(late);
+      reject(deleting.error);
+    };
+  });
 }
 
 function call<T>(db: Connection, mode: IDBTransactionMode, run: (s: IDBObjectStore) => IDBRequest): Promise<T> {
@@ -1271,11 +1316,7 @@ export class Store {
   /// The same where nothing opened.
   static async erase(): Promise<void> {
     await History.erase();
-    await new Promise<void>((resolve, reject) => {
-      const deleting = indexedDB.deleteDatabase(DB);
-      deleting.onsuccess = () => resolve();
-      deleting.onerror = () => reject(deleting.error);
-    });
+    await dropDatabase(DB);
     await forgetPushNames();
   }
 
@@ -3210,13 +3251,7 @@ export class History {
   /// Deletes every kept message, of every account this browser had, and
   /// their search index.
   static async erase(): Promise<void> {
-    for (const name of [HISTORY_DB, SEARCH_DB]) {
-      await new Promise<void>((resolve, reject) => {
-        const deleting = indexedDB.deleteDatabase(name);
-        deleting.onsuccess = () => resolve();
-        deleting.onerror = () => reject(deleting.error);
-      });
-    }
+    for (const name of [HISTORY_DB, SEARCH_DB]) await dropDatabase(name);
   }
 
   /// The kept messages of `places` that hold every word of `query` and
@@ -4592,12 +4627,7 @@ async function openSearch(): Promise<Connection> {
     return await open();
   } catch (error) {
     console.warn("moose: the search index doesn't open and is made anew:", error);
-    await new Promise<void>((resolve, reject) => {
-      const late = setTimeout(() => reject(error), OPEN_AGAIN_MS);
-      const deleting = indexedDB.deleteDatabase(SEARCH_DB);
-      deleting.onsuccess = () => (clearTimeout(late), resolve());
-      deleting.onerror = () => (clearTimeout(late), reject(deleting.error));
-    });
+    await dropDatabase(SEARCH_DB);
     return open();
   }
 }

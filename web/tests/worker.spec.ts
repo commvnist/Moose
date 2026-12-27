@@ -3956,3 +3956,39 @@ for (const name of ["moose-history", "moose-search"]) {
     await expect.poll(() => keeps(next)).toEqual(["from before", "meanwhile"]);
   });
 }
+
+/// Has the browser never answer what `does` to the database `name`.
+const silent = ({ worker }: Tab, does: "open" | "deleteDatabase", name: string) =>
+  worker.evaluate(
+    ([does, name]) => {
+      const g = globalThis as any;
+      const later = g.setTimeout;
+      // The waits for a disk pass in a moment.
+      g.setTimeout = (run: any, ms: number, ...rest: unknown[]) => later(run, ms === 20_000 || ms === 10_000 ? 100 : ms, ...rest);
+      const real = (indexedDB as any)[does].bind(indexedDB);
+      (indexedDB as any)[does] = (of: string, ...rest: unknown[]) => (of === name ? {} : real(of, ...rest));
+    },
+    [does, name] as const,
+  );
+const starts = ({ worker }: Tab) => worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }).then((r: any) => r.account, (e: Error) => e.message));
+
+test("a start says so where the device's storage never opens, and goes on where only the messages don't", async ({ context }) => {
+  test.setTimeout(30_000);
+  await device(context);
+  const app = await loaded(context);
+  await silent(app, "open", "moose");
+  expect(await starts(app)).toContain("Nothing stored here was deleted.");
+  await app.page.close();
+  const next = await loaded(context);
+  await silent(next, "open", "moose-history");
+  expect(await starts(next)).toBe(true);
+});
+
+test("erasing a device ends with a word where another tab holds what is stored", async ({ context }) => {
+  test.setTimeout(30_000);
+  await device(context);
+  const app = await tab(context);
+  await silent(app, "deleteDatabase", "moose-history");
+  const said = await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "eraseDevice" }).then(() => "erased", (e: Error) => e.message));
+  expect(said).toContain("Close the app everywhere else on this device");
+});
