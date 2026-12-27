@@ -1,6 +1,8 @@
 package io.github.commvnist.moose;
 
 import android.app.UiModeManager;
+import android.content.ComponentCallbacks;
+import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
@@ -25,12 +27,20 @@ import androidx.core.view.WindowCompat;
 final class Buttons extends View {
     private static final int LIGHT = 0xffffffff;
     private static final int DARK = 0xff16161b;
-    /** Either kind of button can be seen on it. */
-    private static final int BETWEEN = 0xff73738a;
 
     private final Window window;
     private Insets at = Insets.NONE;
     private int ground;
+    /** Hears of a phone that changes by the hour, which the activity doesn't where the app goes by a theme of its own. */
+    private final ComponentCallbacks phone = new ComponentCallbacks() {
+        @Override
+        public void onConfigurationChanged(Configuration now) {
+            look();
+        }
+
+        @Override
+        public void onLowMemory() {}
+    };
 
     private Buttons(Window window) {
         super(window.getContext());
@@ -48,20 +58,25 @@ final class Buttons extends View {
         buttons.requestApplyInsets();
     }
 
-    /** What is drawn behind the buttons: 0, nothing, where the app looks as the phone does. `phone`: UiModeManager's night mode; one that changes by the hour doesn't say what it is now. */
-    static int ground(boolean appDark, boolean asPhone, int phone) {
-        if (asPhone) return 0;
-        if (phone == UiModeManager.MODE_NIGHT_YES) return appDark ? 0 : DARK;
-        if (phone == UiModeManager.MODE_NIGHT_NO) return appDark ? LIGHT : 0;
-        return BETWEEN;
+    /** What is drawn behind the buttons: 0, nothing, where the app looks as the phone does. */
+    static int ground(boolean appDark, boolean asPhone, boolean phoneDark) {
+        if (asPhone || appDark == phoneDark) return 0;
+        return phoneDark ? DARK : LIGHT;
+    }
+
+    /** `mode`: UiModeManager's night mode; one that changes by the hour doesn't say what it is now, but what Android gives the app to go by does (Themes.told). */
+    static boolean phoneDark(int mode, boolean given) {
+        return mode == UiModeManager.MODE_NIGHT_YES || (mode != UiModeManager.MODE_NIGHT_NO && given);
     }
 
     /** The app's theme or the phone's may be another. */
     private void look() {
+        Context app = getContext().getApplicationContext();
+        Themes.tell(app);
         boolean dark = getResources().getConfiguration().isNightModeActive();
         boolean asPhone = AppCompatDelegate.getDefaultNightMode() == AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM;
-        int phone = getContext().getSystemService(UiModeManager.class).getNightMode();
-        int now = at.bottom + at.left + at.right == 0 ? 0 : ground(dark, asPhone, phone);
+        boolean phoneDark = phoneDark(app.getSystemService(UiModeManager.class).getNightMode(), app.getResources().getConfiguration().isNightModeActive());
+        int now = at.bottom + at.left + at.right == 0 ? 0 : ground(dark, asPhone, phoneDark);
         // For launchers that do heed the app: as that ground wants them.
         WindowCompat.getInsetsController(window, this).setAppearanceLightNavigationBars(now == 0 ? !dark : now == LIGHT);
         if (now == ground) return;
@@ -81,6 +96,24 @@ final class Buttons extends View {
     @Override
     protected void onConfigurationChanged(Configuration now) {
         look();
+    }
+
+    /** Back from the phone's settings, which tell nobody of all that was changed there. */
+    @Override
+    public void onWindowFocusChanged(boolean focused) {
+        if (focused) look();
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        getContext().getApplicationContext().registerComponentCallbacks(phone);
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        getContext().getApplicationContext().unregisterComponentCallbacks(phone);
+        super.onDetachedFromWindow();
     }
 
     /** The ground itself, over all else in the window. */
