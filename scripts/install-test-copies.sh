@@ -105,6 +105,10 @@ odd_copy; ln -s "$WORK/beside" "$WORK/odd/files/x"; echo '5 x/m2' >> "$odd/files
 check "and one whose files lie elsewhere than beside it" "refuses 'some of members. files are missing'"
 odd_copy; chown "$OTHER" "$odd"
 check "one that another account can change meanwhile is refused" "refuses 'belongs to another account'"
+odd_copy; chown "$OTHER" "$WORK/odd"
+check "so is one in a folder where another account can put another in its place" "refuses 'belongs to another account'"
+odd_copy; chmod 777 "$WORK/odd"
+check "or in one that all can write in" "refuses 'can be changed by one'"
 rm -rf "$WORK/odd" "$WORK/beside"
 
 # The lines of the guide that clear out old ones.
@@ -188,4 +192,4 @@ check "turned off, nothing of it stays here" "[ ! -e '$WORK/stack/backups/.out' 
 does_here backup-copy off
 check "also when it is off already" "grep -q 'copied to another machine' '$WORK/out'"
 
-ends_well copies 26
+ends_well copies 28
