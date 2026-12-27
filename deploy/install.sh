@@ -2009,6 +2009,12 @@ open_backup() { # open_backup <the backup's folder>
         done
     else
         [ -z "$KEY_FILE" ] || fail "You named a key, but $1 isn't encrypted, so it isn't a backup that this key was made for. If it is the one you mean, give the command without --key-file. $SAFE"
+        if has_key; then
+            warn "This backup isn't encrypted, though this server's have been since $(day_of "$(head -n 1 "$RECIPIENT" | grep -o '20[0-9]*-[0-9]*-[0-9]*' || echo now)")"
+            say "It is one from before, or somebody else's: nothing shows who wrote it. So put it"
+            say "back only if you know where it was all the time."
+            agree "Go on with it?"
+        fi
         SETTINGS="$(cat "$1/.env")"
     fi
     [ -n "$(backup_setting MOOSE_DOMAIN)" ] || fail "The backup $1 is from 0.7.0 or earlier, or its .env was changed: it doesn't name its server as MOOSE_DOMAIN. This version can't read such a backup. $SAFE"

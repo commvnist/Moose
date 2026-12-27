@@ -221,6 +221,8 @@ types "Type yes" yes
 ends || { show_screen; echo "FAIL a backup wasn't put back with its key"; exit 1; }
 check "an encrypted backup is put back with its key, which isn't shown" "[ \"\$(of_note)\" = findme-new ] && ! grep -aq '$key' '$WORK/screen' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "what there was before is kept encrypted" "[ -s '$(newest)/postgres.dump.age' ] && [ ! -e '$(newest)/postgres.dump' ]"
+if moose_here restore "$WORK/by-092" > "$WORK/oute" 2>&1 < /dev/null; then echo "FAIL a readable backup was put back without a word"; exit 1; fi
+check "with a key set, a backup that isn't encrypted is asked about first" "grep -q \"This backup isn't encrypted, though this server's have been since\" '$WORK/oute' && grep -q 'needs an answer typed at a terminal' '$WORK/oute'"
 moose_here restore "$WORK/by-092" --yes > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
 check "a backup of 0.9.2 is put back without a key" "[ \"\$(of_note)\" = findme-092 ]"
 
@@ -277,4 +279,4 @@ MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" >
 check "a restore asks nothing about private mode, but says that strangers will see the server" "grep -q 'strangers will see it' '$WORK/outb5a' && grep -q 'sudo .* private on' '$WORK/outb5a'"
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
-ends_well backups 56
+ends_well backups 57
