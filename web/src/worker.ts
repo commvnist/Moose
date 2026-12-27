@@ -15815,7 +15815,7 @@ function splitInvite(secret: string): {
     (root !== undefined && !KEY32.test(root)) ||
     (names !== undefined && !KEY32.test(names))
   ) {
-    throw new Problem("That invite link is incomplete. Copy the whole link and try again.");
+    throw new Problem("That invite link is incomplete. Copy the whole link and try again.", "MALFORMED");
   }
   return { code, root: root ?? null, space: space ?? null, names: names ?? null };
 }
@@ -17734,7 +17734,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "join": {
       if (!saved) throw new Problem("Make an account first.");
       const host = parseHost(request.host);
-      if (!host) throw new Problem("That isn't an invite link.");
+      if (!host) throw new Problem("That isn't an invite link.", "MALFORMED");
       // A community hosted there that it didn't found is kept by its own
       // key.
       const hosted = hostedJoin(host, request.inviteCode);
@@ -17751,13 +17751,13 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           push();
           return null;
         }
-        if (host !== saved.home && !intent.root) throw new Problem(LINK_WITHOUT_ROOT);
+        if (host !== saved.home && !intent.root) throw new Problem(LINK_WITHOUT_ROOT, "MALFORMED");
         await rejoin(c, kept, JSON.stringify(intent));
         return null;
       }
       // Without the root there is no member key to join with, only the
       // account itself. The home knows that one, and signs it in.
-      if (host !== saved.home && !intent.root) throw new Problem(LINK_WITHOUT_ROOT);
+      if (host !== saved.home && !intent.root) throw new Problem(LINK_WITHOUT_ROOT, "MALFORMED");
       // Away from home, the community gets a member key of its own, once
       // the vault holds it for this account's other devices, wherever it
       // is hosted. Whoever closes the invite meanwhile doesn't join.
