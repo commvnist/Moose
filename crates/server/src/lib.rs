@@ -65,6 +65,7 @@ pub mod spaces;
 pub mod status;
 pub mod takeovers;
 pub mod tickets;
+mod told;
 pub mod trouble;
 mod turns;
 pub mod upkeep;
@@ -236,7 +237,7 @@ pub const LARGE_REPLIES_PER_MEMBER: usize = 2;
 pub struct App {
     pub config: Config,
     pub pool: PgPool,
-    pub community: CommunityService,
+    pub community: Arc<CommunityService>,
     /// Conversations hosted here, each a space beside the community.
     pub spaces: crate::spaces::Spaces,
     pub delivery: crate::delivery::Delivery,
@@ -318,8 +319,8 @@ pub struct App {
     pub relay_ip_limits: Limiter<String>,
     /// Relayed requests per device, once verified: as one connection's.
     pub relay_limits: Limiter<moose_core::keys::PublicKey>,
-    /// Posts to each incoming webhook.
-    pub webhook_posts: Limiter<u64>,
+    /// Posts to each incoming webhook, by its space.
+    pub webhook_posts: Limiter<(u64, u64)>,
 
     /// The documents kept of people new here.
     pub newcomers: identity::Newcomers,
@@ -934,7 +935,7 @@ pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
     let listing: Vec<&community::CommunityService> = spaces
         .iter()
         .map(|space| &**space)
-        .chain([&app.community])
+        .chain([&*app.community])
         .collect();
     identity::expire(&app.pool, &listing).await?;
     reports::expire_keys(&app.pool, &listing).await?;
@@ -1056,6 +1057,11 @@ pub async fn serve(
                     )
                     .await;
                 }
+                step(
+                    "deleting posts of webhooks that are gone",
+                    webhooks::forget_removed(&expiring),
+                )
+                .await;
                 step(
                     "expiring commits and messages",
                     expiring.delivery.expire(&expiring.community),

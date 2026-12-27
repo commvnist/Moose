@@ -2,9 +2,11 @@
 
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Instant;
 
 use futures_util::TryStreamExt;
+use futures_util::future::BoxFuture;
 use moose_core::identity::{self, Document, IdentityError, KnownIdentity};
 use moose_core::keys::{PublicKey, Purpose};
 use moose_proto::Message;
@@ -15,6 +17,7 @@ use crate::bus::Events;
 use crate::community::CommunityService;
 use crate::error::{ApiError, ServerError};
 use crate::limits::{Episodes, Limiter};
+use crate::told;
 
 /// How many documents of people not seen here before are kept, per site
 /// (an IPv6 /56, else the IPv4 address) and in all: of one past either,
@@ -145,7 +148,7 @@ pub(crate) fn read_login<'a>(
 /// whether the document of someone new here is stored.
 pub async fn login(
     pool: &PgPool,
-    events: &Events,
+    events: &Arc<Events>,
     server_name: &str,
     nonce: &[u8],
     auth: &pb::Auth,
@@ -253,14 +256,16 @@ impl From<sqlx::Error> for LoginError {
 
 /// Stores a member's own newer document, sent by the device `publisher`
 /// names. Returns it when it changed what is stored, so members can be
-/// told; an unchanged or older one returns `None`.
+/// told; an unchanged or older one returns `None`. Where it fails and the
+/// document was stored all the same, `late` runs.
 pub async fn publish(
     pool: &PgPool,
-    events: &Events,
+    events: &Arc<Events>,
     server_name: &str,
     publisher: &Session,
     presented: &Signed,
     known: KnownIdentity,
+    late: BoxFuture<'static, ()>,
 ) -> Result<Option<Signed>, LoginError> {
     let document =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
@@ -270,14 +275,8 @@ pub async fn publish(
             "You can only publish your own identity.",
         )));
     }
-    let (_, changed) = accept_document(
-        pool,
-        events,
-        presented,
-        Some(known),
-        Some((&publisher.device, server_name)),
-    )
-    .await?;
+    let device = Some((&publisher.device, server_name));
+    let (_, changed) = accept(pool, events, presented, Some(known), device, late).await?;
     Ok(changed)
 }
 
@@ -294,15 +293,30 @@ pub async fn publish(
 /// answered for, and not stored.
 pub async fn accept_document(
     pool: &PgPool,
-    events: &Events,
+    events: &Arc<Events>,
     presented: &Signed,
     known: Option<KnownIdentity>,
     device: Option<(&PublicKey, &str)>,
 ) -> Result<(Document, Option<Signed>), LoginError> {
+    let late = Box::pin(std::future::ready(()));
+    accept(pool, events, presented, known, device, late).await
+}
+
+/// `accept_document`, with `late` as [`publish`] says.
+async fn accept(
+    pool: &PgPool,
+    events: &Arc<Events>,
+    presented: &Signed,
+    known: Option<KnownIdentity>,
+    device: Option<(&PublicKey, &str)>,
+    late: BoxFuture<'static, ()>,
+) -> Result<(Document, Option<Signed>), LoginError> {
+    let mut late = Some(late);
     loop {
         // Decided again on the document stored meanwhile, if any was.
+        let known = known.clone();
         if let Some(accepted) =
-            accept_over_stored(pool, events, presented, known.clone(), device).await?
+            accept_over_stored(pool, events, presented, known, device, &mut late).await?
         {
             return Ok(accepted);
         }
@@ -313,10 +327,11 @@ pub async fn accept_document(
 /// reading the stored one and writing over it.
 async fn accept_over_stored(
     pool: &PgPool,
-    events: &Events,
+    events: &Arc<Events>,
     presented: &Signed,
     known: Option<KnownIdentity>,
     device: Option<(&PublicKey, &str)>,
+    late: &mut Option<BoxFuture<'static, ()>>,
 ) -> Result<Option<(Document, Option<Signed>)>, LoginError> {
     let document =
         identity::verify_document(presented).map_err(|_| LoginError::Api(bad_signature()))?;
@@ -436,16 +451,25 @@ async fn accept_over_stored(
         }
     }
     forget_other_move(&mut *tx, &newest).await?;
-    tx.commit().await.map_err(ServerError::from)?;
     // Removals new against the stored document; the rest were closed
     // when their removal was stored. With none stored, every removal:
     // a device may have signed in on the community's copy, which is
     // not stored, or alongside another first sign-in.
-    let newly_revoked = match &was_revoked {
+    let newly_revoked: Vec<PublicKey> = match &was_revoked {
         Some(was) => newest.revoked.difference(was).copied().collect(),
         None => newest.revoked.iter().copied().collect(),
     };
-    events.devices_revoked(newest.identity_key, newly_revoked);
+    let (identity, removed, to) = (newest.identity_key, newly_revoked.clone(), events.clone());
+    let late = late.take();
+    told::commit(pool, tx, async move {
+        to.devices_revoked(identity, removed);
+        if let Some(late) = late {
+            late.await;
+        }
+    })
+    .await
+    .map_err(ServerError::from)?;
+    events.devices_revoked(identity, newly_revoked);
     Ok(Some((newest, Some(presented.clone()))))
 }
 

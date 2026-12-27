@@ -6,6 +6,7 @@ mod common;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use common::unanswered::{Unanswered, told, ways};
 use common::*;
 use moose_core::address::Host;
 use moose_core::inbox::{Kind, open_item, sign_item};
@@ -189,6 +190,29 @@ fn contact_path(person: &Person) -> String {
     format!("/v1/inbox/contacts/{}", B64.encode(person.id().as_bytes()))
 }
 
+fn changed(e: pb::event::Event) -> Option<()> {
+    matches!(e, pb::event::Event::InboxChanged(_)).then_some(())
+}
+
+/// The same for all that an account's devices are told of.
+#[tokio::test]
+async fn an_item_stored_or_cleared_without_the_databases_answer_is_told() {
+    for (lost, unanswered) in ways().await {
+        let unanswered: Unanswered = unanswered;
+        let server = TestServer::start_on(unanswered.pool.clone()).await;
+        let (alice, bob) = (Person::new(), Person::new());
+        let (mut bob_client, bob_token) = home(&server, &bob, "bob").await;
+        let http = Http::new(&server);
+        unanswered.lose_next();
+        http.post_item("bob", &request(&alice, &bob, 1)).await;
+        told(&mut bob_client, changed, &format!("the item: {lost:?}")).await;
+        let id = http.inbox(&bob_token).await[0].0;
+        unanswered.lose_next();
+        http.delete(&format!("/v1/inbox/{id}"), &bob_token).await;
+        told(&mut bob_client, changed, &format!("its end: {lost:?}")).await;
+    }
+}
+
 #[tokio::test]
 async fn a_request_is_kept_once_however_often_retried_and_its_recipient_told() {
     let server = TestServer::start_on(fresh_database().await).await;
@@ -209,6 +233,12 @@ async fn a_request_is_kept_once_however_often_retried_and_its_recipient_told() {
         waiting[0].1.kind,
         Kind::FriendRequest { dms_at_home: false }
     );
+
+    // Sent again while it waits: its sender never heard that it was stored,
+    // so nor may the recipient have.
+    let again = http.post_item("bob", &request(&alice, &bob, 1)).await;
+    assert_eq!(again.status, 204);
+    told(&mut bob_client, changed, "the item that still waits").await;
 
     // A retry, signed again later, is the same item. The name's case is
     // not significant.

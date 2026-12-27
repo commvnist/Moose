@@ -5,6 +5,7 @@
 
 mod common;
 
+use common::unanswered::{founded_on, told, ways};
 use common::*;
 
 // -- Helpers ----------------------------------------------------------------
@@ -2459,6 +2460,8 @@ async fn an_upload_left_unattached_is_refused_after_23_hours_and_swept_after_24(
     let stored = server.app.config.media_dir.join(hex(&blob));
     assert!(stored.exists());
     started(24 * 3600).await.unwrap();
+    // While the clock may be wrong.
+    assert_eq!(server.app.media.sweep(0).await.unwrap(), 0);
     assert_eq!(server.app.media.sweep(now()).await.unwrap(), 1);
     assert!(!stored.exists());
     assert_eq!(media_bytes(&server).await, 0);
@@ -4419,7 +4422,8 @@ async fn fetch_tokens(
             if issued.evaluated.is_empty() {
                 return vec![];
             }
-            let info = moose_core::tokens::info(0, class, channel, answer.rights, answer.period);
+            let (rights, period) = (answer.rights, answer.period);
+            let info = moose_core::tokens::info(client.space, class, channel, rights, period);
             b.finish(&key, &info, &issued.evaluated, &issued.proof)
                 .unwrap()
         })
@@ -4443,9 +4447,13 @@ fn payment(answer: &pb::SendTokens, tokens: &[Token]) -> pb::TokenPayment {
 
 /// Posts `request` to `/v1/sealed` with no session.
 async fn sealed(server: &TestServer, request: Request) -> Result<Reply, pb::Error> {
+    sealed_in(server, 0, request).await
+}
+
+async fn sealed_in(server: &TestServer, space: u64, request: Request) -> Result<Reply, pb::Error> {
     let frame = pb::ClientFrame {
         request_id: 5,
-        space: 0,
+        space,
         request: Some(request),
     };
     let response = reqwest::Client::new()
@@ -6080,102 +6088,11 @@ async fn a_message_whose_sender_hangs_up_while_it_is_stored_still_reaches_everyo
     assert_eq!(told_of(&mut client).await.envelope, vec![7; 64]);
 }
 
-/// A database whose answer to a commit gets lost, on the way to the real one.
-struct Unanswered {
-    pool: PgPool,
-    lose_next: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Unanswered {
-    /// Before the database of `pool`. Once an answer was lost, nobody gets
-    /// through for `away_for`.
-    async fn before(pool: &PgPool, away_for: std::time::Duration) -> Self {
-        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let options = pool.connect_options();
-        let to = (options.get_host().to_owned(), options.get_port());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = listener.local_addr().unwrap();
-        let lose_next = std::sync::Arc::new(AtomicBool::new(false));
-        let away = std::sync::Arc::new(AtomicBool::new(false));
-        let (losing, gone) = (lose_next.clone(), away);
-        tokio::spawn(async move {
-            loop {
-                let (mut near, _) = listener.accept().await.unwrap();
-                if gone.load(SeqCst) {
-                    continue;
-                }
-                let mut far = tokio::net::TcpStream::connect(&to).await.unwrap();
-                let (losing, gone) = (losing.clone(), gone.clone());
-                tokio::spawn(async move {
-                    let (mut asked, mut said) = (vec![0; 65536], vec![0; 65536]);
-                    let mut lost = false;
-                    loop {
-                        tokio::select! {
-                            n = near.read(&mut asked) => {
-                                let Ok(n @ 1..) = n else { return };
-                                let commits = asked[..n].windows(6).any(|w| w == b"COMMIT");
-                                lost |= commits && losing.swap(false, SeqCst);
-                                far.write_all(&asked[..n]).await.unwrap();
-                            }
-                            n = far.read(&mut said) => {
-                                let Ok(n @ 1..) = n else { return };
-                                if lost {
-                                    gone.store(true, SeqCst);
-                                    drop(near);
-                                    tokio::time::sleep(away_for).await;
-                                    gone.store(false, SeqCst);
-                                    return;
-                                }
-                                if near.write_all(&said[..n]).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        let options = (*options).clone().host("127.0.0.1").port(at.port());
-        let options = options.ssl_mode(sqlx::postgres::PgSslMode::Disable);
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(20)
-            .acquire_timeout(std::time::Duration::from_secs(1))
-            .connect_with(options)
-            .await
-            .unwrap();
-        Self { pool, lose_next }
-    }
-
-    fn lose_next(&self) {
-        self.lose_next
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-async fn founded_on(pool: PgPool) -> (TestServer, Person, Client) {
-    let server = TestServer::start_on(pool).await;
-    let owner = Person::new();
-    let (mut client, _) = Client::login(&server, &owner).await;
-    let token = server.claim_token.clone().unwrap();
-    let founding = found(&owner);
-    client.submit_with_token(founding, &token).await.unwrap();
-    (server, owner, client)
-}
-
 /// Stored, but the database's answer never came: whoever sends it again is
 /// told that it is there, so everyone else has to be told by then.
 #[tokio::test]
 async fn a_message_stored_without_the_databases_answer_reaches_everyone_once() {
-    let database = fresh_database().await;
-    for away_for in [0, 3000] {
-        let away_for = std::time::Duration::from_millis(away_for);
-        let own = if away_for.is_zero() {
-            database.clone()
-        } else {
-            fresh_database().await
-        };
-        let unanswered = Unanswered::before(&own, away_for).await;
+    for (lost, unanswered) in ways().await {
         let (_server, owner, mut client) = founded_on(unanswered.pool.clone()).await;
         let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
         unanswered.lose_next();
@@ -6190,23 +6107,35 @@ async fn a_message_stored_without_the_databases_answer_reaches_everyone_once() {
                 .await;
         }
         let id = sent.unwrap().id;
-        assert_eq!(told_of(&mut client).await.id, id);
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(told_of(&mut client).await.id, id, "{lost:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
         client.head().await;
         let again = client
             .events
             .iter()
             .filter(|e| matches!(&e.event, Some(pb::event::Event::Message(_))));
-        assert_eq!(again.count(), 0, "told once");
+        assert_eq!(again.count(), 0, "told once: {lost:?}");
+    }
+}
+
+/// Nor does it wait for its sender, who may never try again.
+#[tokio::test]
+async fn a_message_whose_commit_is_read_late_reaches_everyone_though_nobody_sends_it_again() {
+    for (_, unanswered) in ways().await {
+        let (_server, owner, mut client) = founded_on(unanswered.pool.clone()).await;
+        let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+        unanswered.lose_next();
+        let _ = client
+            .send_with_id(channel, group.epoch(), vec![9; 64], vec![3; 16])
+            .await;
+        assert_eq!(told_of(&mut client).await.envelope, vec![9; 64]);
     }
 }
 
 /// The same for a change to a channel's encryption.
 #[tokio::test]
 async fn a_commit_stored_without_the_databases_answer_is_told_to_the_channels_readers() {
-    for away_for in [0, 3000] {
-        let away_for = std::time::Duration::from_millis(away_for);
-        let unanswered = Unanswered::before(&fresh_database().await, away_for).await;
+    for (lost, unanswered) in ways().await {
         let (_server, owner, mut client) = founded_on(unanswered.pool.clone()).await;
         let (channel, me, mut group, _) = channel_with_group(&owner, &mut client).await;
         let entries = client.entries().await.unwrap();
@@ -6223,11 +6152,557 @@ async fn a_commit_stored_without_the_databases_answer_is_told_to_the_channels_re
                 ..Default::default()
             })
             .await;
-        let told = client.event_where(|e| match e {
+        let ordered = |e| match e {
             pb::event::Event::Commit(c) if c.epoch == epoch => Some(()),
             _ => None,
-        });
-        let told = tokio::time::timeout(std::time::Duration::from_secs(20), told).await;
-        told.expect("told of the commit");
+        };
+        told(&mut client, ordered, &format!("the commit: {lost:?}")).await;
+    }
+}
+
+/// And for a change to the community: with one process nothing else would
+/// have it taken in, and whoever it removes would go on being let in.
+#[tokio::test]
+async fn an_entry_stored_without_the_databases_answer_is_taken_in_and_told() {
+    for (lost, unanswered) in ways().await {
+        let (_server, owner, mut client) = founded_on(unanswered.pool.clone()).await;
+        let entry = client.entry(&owner.identity, invite(b"late")).await;
+        let hash = entry_hash(&entry);
+        unanswered.lose_next();
+        let _ = client.submit(entry).await;
+        let appended = |e| match e {
+            pb::event::Event::EntryAppended(s) if entry_hash(&s) == hash => Some(()),
+            _ => None,
+        };
+        told(&mut client, appended, &format!("the entry: {lost:?}")).await;
+        assert_eq!(client.head().await.hash, hash.to_vec());
+    }
+}
+
+// -- A community under another number ---------------------------------------
+
+/// What came of each request, by what it asked for.
+type Outcomes = Vec<(&'static str, String)>;
+
+/// The kind of answer, or why it was refused.
+fn outcome(answer: &Result<Reply, pb::Error>) -> String {
+    match answer {
+        Ok(reply) => {
+            let said = format!("{reply:?}");
+            said.split('(').next().unwrap().to_owned()
+        }
+        Err(e) => format!("refused: {:?}", code(e)),
+    }
+}
+
+/// Every kind of request at a community, by its owner, a member, someone
+/// banned and nobody known. `elsewhere`: it lives under that number, as
+/// after it came here from another server.
+async fn every_request(elsewhere: Option<u64>) -> Outcomes {
+    let (config, pool) = (|c: &mut Config| c.bots = true, fresh_database().await);
+    let server = TestServer::start_configured(pool.clone(), config).await;
+    let (owner, member, banned) = (Person::new(), Person::new(), Person::new());
+    let (mut client, _) = Client::login(&server, &owner).await;
+    let token = server.claim_token.clone().unwrap();
+    let founding = found(&owner);
+    client.submit_with_token(founding, &token).await.unwrap();
+    drop(client);
+    server.stop().await;
+    let space = elsewhere.unwrap_or(0);
+    if elsewhere.is_some() {
+        sqlx::query("INSERT INTO spaces (id, creator, kind) VALUES ($1, $2, 0)")
+            .bind(space as i64)
+            .bind(owner.identity.public().to_vec())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE governance_log SET space = $1")
+            .bind(space as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let server = TestServer::start_configured(pool, config).await;
+    let mut there = Vec::new();
+    for person in [&owner, &member, &banned] {
+        let (mut client, _) = Client::login(&server, person).await;
+        if elsewhere.is_some() {
+            client.open_space(space).await.unwrap();
+            client.space = space;
+        }
+        there.push(client);
+    }
+    let [mut o, mut m, mut b] = <[Client; 3]>::try_from(there).ok().unwrap();
+    let (channel, me, mut group, _) = channel_with_group(&owner, &mut o).await;
+    let entry = o.entry(&owner.identity, invite(b"in")).await;
+    o.submit(entry).await.unwrap();
+    for (person, client) in [(&member, &mut m), (&banned, &mut b)] {
+        let entry = client.entry(&person.identity, join(person, b"in")).await;
+        client.submit(entry).await.unwrap();
+    }
+    let ban = Change::Ban(pb::Ban {
+        member: banned.id().to_vec(),
+        ..Default::default()
+    });
+    let entry = o.entry(&owner.identity, ban).await;
+    o.submit(entry).await.unwrap();
+    let hook = Change::CreateWebhook(pb::CreateWebhook {
+        channel,
+        name: "CI".into(),
+        token_hash: Sha256::digest(b"token").to_vec(),
+        relay_bot: vec![],
+    });
+    let entry = o.entry(&owner.identity, hook).await;
+    let hook = o.submit(entry).await.unwrap().sequence;
+    let entries = o.entries().await.unwrap();
+    let head = entries.len() as u64 - 1;
+    let readers = readers_at(&entries, channel, head);
+    let commit = spare_commit(&me, &mut group, &readers);
+    let mut out = Outcomes::new();
+
+    let text = |epoch: u64| pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![7; 64],
+        send_id: moose_server::random_bytes::<16>().to_vec(),
+        ..Default::default()
+    };
+    // A change of the group first: the rest is sent at its epoch.
+    let submitted = o
+        .request(Request::SubmitCommit(pb::SubmitCommit {
+            channel,
+            epoch: group.epoch(),
+            commit,
+            head_sequence: head,
+            ..Default::default()
+        }))
+        .await;
+    out.push(("SubmitCommit", outcome(&submitted)));
+    let Ok(Reply::CommitAccepted(taken)) = submitted else {
+        panic!("{submitted:?}");
+    };
+    let epoch = taken.epoch;
+    let sent = |answer: &Result<Reply, pb::Error>| match answer {
+        Ok(Reply::MessageAccepted(m)) => m.id,
+        _ => 0,
+    };
+    let root = o.request(Request::SendMessage(text(epoch))).await;
+    out.push(("SendMessage", outcome(&root)));
+    let root = sent(&root);
+    let wake = wake_everyone();
+    let sends = [
+        (
+            "a reply",
+            pb::SendMessage {
+                thread: root,
+                ..text(epoch)
+            },
+        ),
+        (
+            "a pin list",
+            pb::SendMessage {
+                pins: true,
+                ..text(epoch)
+            },
+        ),
+        (
+            "a control message",
+            pb::SendMessage {
+                control: true,
+                ..text(epoch)
+            },
+        ),
+        (
+            "a mention",
+            pb::SendMessage {
+                wake: Some(wake),
+                ..text(epoch)
+            },
+        ),
+        (
+            "a message that disappears",
+            pb::SendMessage {
+                disappears_after: Some(86_400),
+                ..text(epoch)
+            },
+        ),
+    ];
+    for (what, message) in sends {
+        let request = Request::SendMessage(message);
+        out.push((what, outcome(&o.request(request).await)));
+    }
+    let listed = |request| {
+        Request::GetHistory(pb::GetHistory {
+            channel,
+            limit: 50,
+            ..request
+        })
+    };
+    for (what, request) in [
+        (
+            "the thread",
+            pb::GetHistory {
+                thread: root,
+                ..Default::default()
+            },
+        ),
+        (
+            "the pin lists",
+            pb::GetHistory {
+                pins: true,
+                ..Default::default()
+            },
+        ),
+        ("the channel", pb::GetHistory::default()),
+    ] {
+        let Ok(Reply::Messages(page)) = o.request(listed(request)).await else {
+            panic!("no page of {what}");
+        };
+        let replies: u64 = page.messages.iter().map(|m| u64::from(m.replies)).sum();
+        out.push((
+            what,
+            format!("{} and {replies} replies", page.messages.len()),
+        ));
+    }
+
+    // With a file, and sealed.
+    let file = File::of(b"file");
+    let blob = uploaded(&server, &mut o, channel, &file).await;
+    let with_file = pb::SendMessage {
+        attachments: vec![blob],
+        ..text(epoch)
+    };
+    let with_file = o.request(Request::SendMessage(with_file)).await;
+    out.push(("a file", outcome(&with_file)));
+    let wanted = [
+        (Class::Send, channel, 2),
+        (Class::SendFiles, channel, 1),
+        (Class::Control, channel, 1),
+        (Class::Mention, 0, 1),
+        (Class::MentionAll, channel, 1),
+    ];
+    let (answer, tokens) = fetch_tokens(&mut o, &wanted).await;
+    for (of, (class, ..)) in tokens.iter().zip(wanted) {
+        assert!(!of.is_empty(), "no token of {class:?} in {elsewhere:?}");
+    }
+    let paid = |tokens: &[Token]| Some(payment(&answer, tokens));
+    let message = pb::SendMessage {
+        payment: paid(&tokens[0][..1]),
+        ..text(epoch)
+    };
+    let sealed_text = sealed_in(&server, space, Request::SendMessage(message.clone())).await;
+    out.push(("a sealed message", outcome(&sealed_text)));
+    let again = pb::SendMessage {
+        send_id: vec![9; 16],
+        ..message
+    };
+    let again = sealed_in(&server, space, Request::SendMessage(again)).await;
+    out.push(("a token spent twice", outcome(&again)));
+    if elsewhere.is_some() {
+        // Those of one community are worth nothing in another.
+        let other = pb::SendMessage {
+            payment: paid(&tokens[0][1..]),
+            ..text(epoch)
+        };
+        let other = sealed_in(&server, 0, Request::SendMessage(other)).await;
+        assert!(other.is_err());
+    }
+    let mention = pb::SendMessage {
+        payment: paid(&tokens[0][1..]),
+        mention_payment: paid(&tokens[4]),
+        wake: Some(wake_everyone()),
+        ..text(epoch)
+    };
+    let mention = sealed_in(&server, space, Request::SendMessage(mention)).await;
+    out.push(("a sealed mention", outcome(&mention)));
+
+    // A webhook's post, from outside to the channel.
+    use base64::Engine as _;
+    let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"token");
+    let posted = reqwest::Client::new()
+        .post(format!("http://{}/v1/hooks/{hook}/{token}", server.addr))
+        .body(r#"{"content":"built"}"#)
+        .send()
+        .await
+        .unwrap();
+    out.push(("a webhook's post", posted.status().to_string()));
+    let waits = |e| matches!(e, pb::event::Event::WebhookPostsWaiting(_)).then_some(());
+    told(&mut o, waits, "a post that waits").await;
+    let Ok(Reply::WebhookPosts(posts)) = o
+        .request(Request::GetWebhookPosts(pb::GetWebhookPosts {}))
+        .await
+    else {
+        panic!("no posts");
+    };
+    out.push(("GetWebhookPosts", posts.posts.len().to_string()));
+    let relayed = pb::SendMessage {
+        webhook_post: posts.posts.first().map_or(0, |p| p.id),
+        ..text(epoch)
+    };
+    let relayed = o.request(Request::SendMessage(relayed)).await;
+    out.push(("a post relayed", outcome(&relayed)));
+
+    // Changes to it.
+    let state = Community::replay(&o.entries().await.unwrap()).unwrap();
+    let attestation = sign_attestation(&owner.identity, &state, now());
+    let attest = Request::Attest(pb::Attest {
+        attestation: Some(attestation),
+    });
+    out.push(("Attest", outcome(&o.request(attest).await)));
+    let changes = [
+        (
+            "a channel made",
+            Change::CreateChannel(pb::CreateChannel {
+                name: "forum".into(),
+                forum: true,
+                ..Default::default()
+            }),
+        ),
+        (
+            "a message deleted",
+            Change::DeleteMessage(pb::DeleteMessage {
+                channel,
+                message_id: root.to_be_bytes().to_vec(),
+            }),
+        ),
+        (
+            "a webhook ended",
+            Change::DeleteWebhook(pb::DeleteWebhook { webhook: hook }),
+        ),
+    ];
+    for (what, change) in changes {
+        let entry = o.entry(&owner.identity, change).await;
+        let taken = o.submit(entry).await.map(Reply::EntryAccepted);
+        out.push((what, outcome(&taken)));
+    }
+
+    // The rest as it comes, by each.
+    let upload = File::of(b"more").create(channel);
+    let code_hash = invite_code_hash(b"in").to_vec();
+    let rest = [
+        ("GetHead", Request::GetHead(Default::default())),
+        (
+            "GetEntries",
+            Request::GetEntries(pb::GetEntries {
+                from_start: true,
+                limit: 500,
+                ..Default::default()
+            }),
+        ),
+        (
+            "PublishIdentity",
+            Request::PublishIdentity(Default::default()),
+        ),
+        (
+            "PreviewInvite",
+            Request::PreviewInvite(pb::PreviewInvite { code_hash }),
+        ),
+        (
+            "PublishKeyPackages",
+            Request::PublishKeyPackages(Default::default()),
+        ),
+        (
+            "ClaimKeyPackage",
+            Request::ClaimKeyPackage(pb::ClaimKeyPackage {
+                device_key: owner.device.public().to_vec(),
+                call: false,
+            }),
+        ),
+        (
+            "GetCommits",
+            Request::GetCommits(pb::GetCommits {
+                channel,
+                limit: 10,
+                ..Default::default()
+            }),
+        ),
+        ("GetHistory", listed(pb::GetHistory::default())),
+        (
+            "ClaimKeyringRequest",
+            Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
+                channel,
+                message_id: root,
+            }),
+        ),
+        (
+            "GetWelcome",
+            Request::GetWelcome(pb::GetWelcome {
+                channel,
+                ..Default::default()
+            }),
+        ),
+        (
+            "GetAttestations",
+            Request::GetAttestations(Default::default()),
+        ),
+        ("GetPresence", Request::GetPresence(Default::default())),
+        (
+            "JoinVoice",
+            Request::JoinVoice(pb::JoinVoice {
+                channel,
+                ..Default::default()
+            }),
+        ),
+        ("GetVoice", Request::GetVoice(Default::default())),
+        ("CreateUpload", Request::CreateUpload(upload)),
+        (
+            "RemoveUpload",
+            Request::RemoveUpload(pb::RemoveUpload {
+                blob: vec![1; 16],
+                ..Default::default()
+            }),
+        ),
+        (
+            "SubmitCommitPart",
+            Request::SubmitCommitPart(pb::SubmitCommitPart {
+                last: true,
+                bytes: vec![1],
+                ..Default::default()
+            }),
+        ),
+        (
+            "ClaimCommit",
+            Request::ClaimCommit(pb::ClaimCommit {
+                group: channel,
+                head_sequence: channel,
+                ..Default::default()
+            }),
+        ),
+        (
+            "GetSegments",
+            Request::GetSegments(pb::GetSegments {
+                channel,
+                ..Default::default()
+            }),
+        ),
+        ("GetGroups", Request::GetGroups(Default::default())),
+        (
+            "CallPresence",
+            Request::CallPresence(pb::CallPresence {
+                channel,
+                here: true,
+            }),
+        ),
+        (
+            "SetWake",
+            Request::SetWake(pb::SetWake {
+                token: vec![1; 16],
+                ..Default::default()
+            }),
+        ),
+        ("SetReportKey", Request::SetReportKey(Default::default())),
+        (
+            "GetReportKeys",
+            Request::GetReportKeys(pb::GetReportKeys { channel }),
+        ),
+        (
+            "SubmitReport",
+            Request::SubmitReport(pb::SubmitReport {
+                channel,
+                message: root,
+                ..Default::default()
+            }),
+        ),
+        ("GetReports", Request::GetReports(Default::default())),
+        (
+            "CloseReport",
+            Request::CloseReport(pb::CloseReport { id: 1 }),
+        ),
+        ("LeaveReport", Request::LeaveReport(Default::default())),
+        ("GatherReports", Request::GatherReports(Default::default())),
+        (
+            "SetStatus",
+            Request::SetStatus(pb::SetStatus {
+                sealed: Some(vec![1; 100]),
+                ..Default::default()
+            }),
+        ),
+        ("GetStatuses", Request::GetStatuses(Default::default())),
+        ("GetHostState", Request::GetHostState(Default::default())),
+        ("AskHost", Request::AskHost(Default::default())),
+        ("AddAnew", Request::AddAnew(pb::AddAnew { group: channel })),
+        ("GetSendTokens", Request::GetSendTokens(Default::default())),
+        (
+            "GetWebhookPosts",
+            Request::GetWebhookPosts(pb::GetWebhookPosts {}),
+        ),
+        ("SendMessage", Request::SendMessage(text(epoch))),
+    ];
+    let mut stranger = Client::login(&server, &Person::new()).await.0;
+    if elsewhere.is_some() {
+        stranger.open_space(space).await.unwrap();
+        stranger.space = space;
+    }
+    for (what, request) in rest {
+        for (who, client) in [
+            ("the owner", &mut o),
+            ("a member", &mut m),
+            ("someone banned", &mut b),
+            ("a stranger", &mut stranger),
+        ] {
+            let mut answer = client.request(request.clone()).await;
+            // So many at once are more than an app asks.
+            for _ in 0..20 {
+                if !matches!(&answer, Err(e) if code(e) == ErrorCode::RateLimited) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                answer = client.request(request.clone()).await;
+            }
+            out.push((what, format!("{who}: {}", outcome(&answer))));
+        }
+    }
+
+    // Whoever manages it is asked to end the tokens of an account that ended.
+    make_strangers_account(&server, &member, "eve").await;
+    moose_server::operator::suspend(&server.pool, "eve")
+        .await
+        .unwrap();
+    let asked = |e| matches!(e, pb::event::Event::RenewRights(_)).then_some(());
+    told(&mut o, asked, "tokens to end").await;
+    out
+}
+
+fn wake_everyone() -> pb::Wake {
+    pb::Wake {
+        everyone: true,
+        ..Default::default()
+    }
+}
+
+/// A community taken over by another server has a number there, and loses
+/// nothing by it.
+#[tokio::test]
+async fn a_community_under_another_number_does_all_that_one_at_home_does() {
+    let (home, elsewhere) = tokio::join!(every_request(None), every_request(Some(7)));
+    assert_eq!(home.len(), elsewhere.len());
+    let differ: Vec<_> = home
+        .iter()
+        .zip(&elsewhere)
+        .filter(|(a, b)| a != b)
+        // Asked of the server and not of a community.
+        .filter(|(a, _)| !["GetHostState", "AskHost"].contains(&a.0))
+        .collect();
+    assert!(differ.is_empty(), "{differ:#?}");
+    for (what, came_of_it) in &home[..24] {
+        assert!(
+            !came_of_it.starts_with("refused") || what.contains("twice"),
+            "{what}: {came_of_it}"
+        );
+    }
+}
+
+/// A sealed file is nobody's, so beside the server's own community, where
+/// each has a share of the space, it goes signed in; and a conversation,
+/// also one that isn't there, takes nothing sealed.
+#[tokio::test]
+async fn beside_the_servers_community_no_file_is_uploaded_sealed() {
+    let (server, owner, mut client) = founded().await;
+    make_home_account(&server, &owner, "owner").await;
+    let conversation = client.create_space(pb::SpaceKind::Group).await.unwrap();
+    let upload = || Request::CreateUpload(File::of(b"x").create(1));
+    for space in [conversation, 99] {
+        let refused = sealed_in(&server, space, upload()).await.unwrap_err();
+        assert_eq!(code(&refused), ErrorCode::Malformed);
     }
 }

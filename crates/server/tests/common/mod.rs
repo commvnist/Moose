@@ -26,6 +26,7 @@ pub use tokio_tungstenite::tungstenite::Message as WsMessage;
 pub use moose_core::encryption::{Device, Group, Head, Readers};
 
 pub mod kept;
+pub mod unanswered;
 
 pub const DOMAIN: &str = "chat.example";
 
@@ -959,11 +960,11 @@ pub async fn stored_traffic(server: &TestServer, space: u64, first_id: i64, tag:
     std::fs::write(server.app.config.media_dir.join(hex), [tag, 1, 2, 3]).unwrap();
 }
 
-/// As [`make_home_account`], for `person` who is in no space here.
+/// As [`make_home_account`], for `person` who may have come here only once.
 pub async fn make_strangers_account(server: &TestServer, person: &Person, name: &str) {
     sqlx::query(
         "INSERT INTO identities (identity_key, document, version, recovery_key, address)
-         VALUES ($1, '', 1, $2, $3)",
+         VALUES ($1, '', 1, $2, $3) ON CONFLICT DO NOTHING",
     )
     .bind(person.id().to_vec())
     .bind(person.recovery.public().sign_key.to_vec())

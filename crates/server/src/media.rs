@@ -370,6 +370,9 @@ impl Media {
                 None
             }
             Uploader::Sealed(tokens) => {
+                // A conversation sends signed in; and files beside this
+                // server's community count in their sender's share, below,
+                // while nobody knows whose a sealed one is.
                 if community.space() != 0 {
                     return Err(ApiError::malformed().into());
                 }

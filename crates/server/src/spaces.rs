@@ -68,7 +68,7 @@ async fn load_one(
     events: &Arc<Events>,
     here: &Host,
     (space, creator, kind, copied_from): Row,
-) -> Result<CommunityService, ServerError> {
+) -> Result<Arc<CommunityService>, ServerError> {
     let space = space as u64;
     let creator = PublicKey::from_bytes(&creator)
         .map_err(|_| ServerError::Corrupt(format!("space {space} has a bad creator")))?;
@@ -147,7 +147,7 @@ impl Spaces {
     async fn replay(&self, row: Row) -> Result<Arc<CommunityService>, ServerError> {
         let space = row.0 as u64;
         match load_one(&self.pool, &self.events, &self.here, row).await {
-            Ok(service) => Ok(Arc::new(service)),
+            Ok(service) => Ok(service),
             Err(ServerError::Corrupt(why)) => {
                 tracing::error!(
                     space,
@@ -354,6 +354,32 @@ impl Spaces {
         self.map.read().await.get(&space).cloned()
     }
 
+    /// The community numbered `space`, this server's own for 0; None for a
+    /// conversation, or where there is none.
+    pub(crate) async fn community(
+        &self,
+        app: &crate::App,
+        space: u64,
+    ) -> Result<Option<Arc<CommunityService>>, ServerError> {
+        if space == 0 {
+            return Ok(Some(app.community.clone()));
+        }
+        Ok(self.get(space).await?.filter(|s| !s.is_conversation()))
+    }
+
+    /// The communities beside this server's own that live here.
+    pub(crate) async fn communities(&self) -> Vec<Arc<CommunityService>> {
+        let mut all = self.all().await;
+        all.retain(|s| !s.is_conversation());
+        let mut hosted = Vec::with_capacity(all.len());
+        for space in all {
+            if !space.is_deleted() && space.is_hosted_community().await {
+                hosted.push(space);
+            }
+        }
+        hosted
+    }
+
     /// Every space now.
     pub async fn all(&self) -> Vec<Arc<CommunityService>> {
         self.map.read().await.values().cloned().collect()
@@ -473,7 +499,7 @@ impl Spaces {
             None,
         )
         .await?;
-        self.map.write().await.insert(space, Arc::new(service));
+        self.map.write().await.insert(space, service);
         self.events.membership_changed();
         Ok(space)
     }

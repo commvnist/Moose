@@ -10919,6 +10919,9 @@ async fn the_sweep_keeps_only_fresh_posts_of_live_webhooks() {
         .unwrap();
     }
     moose_server::webhooks::expire(&server.app).await.unwrap();
+    moose_server::webhooks::forget_removed(&server.app)
+        .await
+        .unwrap();
     let left: Vec<String> =
         sqlx::query_scalar("SELECT content FROM webhook_posts ORDER BY content")
             .fetch_all(&server.pool)

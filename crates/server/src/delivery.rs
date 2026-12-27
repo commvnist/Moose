@@ -36,6 +36,7 @@ use crate::community::{CommunityService, Failure, MayMention};
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::limits::{Episodes, Limiter};
+use crate::told::{self, Stamp};
 
 /// An envelope's largest encoded size: 64 KiB of ciphertext and its header.
 pub const MAX_ENVELOPE_BYTES: usize = 66 * 1024;
@@ -108,11 +109,6 @@ fn commit_every(devices: usize) -> f64 {
 /// leaves some for everything else; the rest wait here, as long as it takes.
 const STORED_AT_ONCE: usize = 8;
 
-/// How often, and for how long, the database is asked whether it stored what
-/// it gave no answer for.
-const ASKED_EVERY: Duration = Duration::from_secs(1);
-const ASKED_FOR: Duration = Duration::from_secs(600);
-
 /// What a commit to the database was to store.
 enum Row {
     Message {
@@ -129,7 +125,16 @@ enum Row {
 }
 
 impl Row {
-    async fn is_stored(&self, pool: &PgPool) -> Result<bool, sqlx::Error> {
+    /// Whether it was stored; None while its transaction, `stamp`, is under
+    /// way. Looked for, since a crash may have the number given out again.
+    async fn stored(&self, stamp: &Stamp, pool: &PgPool) -> Result<Option<bool>, sqlx::Error> {
+        match stamp.stored(pool).await? {
+            None => Ok(None),
+            Some(_) => self.is_there(pool).await.map(Some),
+        }
+    }
+
+    async fn is_there(&self, pool: &PgPool) -> Result<bool, sqlx::Error> {
         match self {
             Self::Message { space, id } => {
                 sqlx::query_scalar(
@@ -159,6 +164,52 @@ impl Row {
                 .fetch_one(pool)
                 .await
             }
+        }
+    }
+}
+
+/// What follows a message once it is stored.
+struct After {
+    events: Arc<Events>,
+    community: Option<Arc<CommunityService>>,
+    message: pb::StoredMessage,
+    now: u64,
+    /// What it adds to its sender's files, and when it goes.
+    sending: Option<(crate::shares::Sending, Option<i64>)>,
+    /// The files its sender took back.
+    freed: Option<(
+        Arc<crate::shares::Shares>,
+        PublicKey,
+        Vec<crate::shares::Freed>,
+    )>,
+    deleted: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl After {
+    async fn told(self) {
+        if let Some((sending, expires_at)) = self.sending {
+            sending.stored(expires_at, self.now);
+        }
+        if let Some((shares, identity, freed)) = self.freed {
+            shares.deleted(&identity, freed, self.now);
+        }
+        if let Some(deleted) = self.deleted {
+            deleted.notify_one();
+        }
+        let Some(community) = self.community else {
+            return;
+        };
+        // A removal stored through another process meanwhile leaves the
+        // removed device out of the audience. The message is stored, so a
+        // failure here is logged rather than refused, which would make the
+        // client send it again.
+        if let Err(e) = community.catch_up().await {
+            tracing::warn!(error = %e, "catching up before announcing a message failed");
+        }
+        if let Some(readers) = community.readers(self.message.channel) {
+            let event = pb::event::Event::Message(self.message);
+            self.events
+                .send(Outgoing::to_readers(community.space(), &readers, event));
         }
     }
 }
@@ -195,7 +246,7 @@ pub struct Delivery {
     timed_out_refused: Episodes<PublicKey>,
     /// Told when a message its sender deleted may have left files to
     /// delete.
-    pub deleted: tokio::sync::Notify,
+    pub deleted: Arc<tokio::sync::Notify>,
     /// Told when a device claimed a keyring request ([`forget_claims`]).
     claimed: tokio::sync::Notify,
     pub clock: crate::expiry::Clock,
@@ -934,7 +985,7 @@ impl Delivery {
             bot_sends: crate::webhooks::bot_send_limits(),
             timed_out_bytes: Limiter::new(TIMED_OUT_BYTES / 3600.0, TIMED_OUT_BYTES),
             timed_out_refused: Episodes::default(),
-            deleted: tokio::sync::Notify::new(),
+            deleted: Arc::default(),
             claimed: tokio::sync::Notify::new(),
             clock,
             posts_kept_back: Default::default(),
@@ -996,15 +1047,24 @@ impl Delivery {
         )
         .await
         .map_err(ServerError::from)?;
-        tx.commit().await.map_err(ServerError::from)?;
         // Only a device's first last-resort package is news, since claims
         // never remove it: announcing every publish, or one after its
         // other packages were claimed, would let any member make every
         // reader ask again at will. Call packages only serve calls, which
         // add devices as they join.
-        if !call && !had && !last_resort.is_empty() {
-            community.announce_device(&session.device).await;
+        if call || had || last_resort.is_empty() {
+            tx.commit().await.map_err(ServerError::from)?;
+            return Ok(());
         }
+        let (service, device) = (community.handle(), session.device);
+        let tell = async move {
+            if let Some(service) = service {
+                service.announce_device(&device).await;
+            }
+        };
+        told::commit_and_tell(&self.pool, tx, tell)
+            .await
+            .map_err(ServerError::from)?;
         Ok(())
     }
 
@@ -1309,10 +1369,11 @@ impl Delivery {
             Kind::Channel => "",
             Kind::Call => ", updated_at = clock_timestamp()",
         };
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        let stamp: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {groups} (space, channel, epoch, head_sequence, start_epoch) VALUES ($5, $1, $2, $3, $4)
              ON CONFLICT (space, channel) DO UPDATE SET epoch = EXCLUDED.epoch,
-                 head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch{moved}",
+                 head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch{moved}
+             RETURNING pg_current_xact_id()::text",
             groups = kind.groups()
         )))
         .bind(i(group))
@@ -1320,7 +1381,7 @@ impl Delivery {
         .bind(i(c.head_sequence))
         .bind(i(frame_start))
         .bind(sp(community))
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(ServerError::from)?;
         let welcome = (!c.welcome.is_empty()).then_some(c.welcome.as_slice());
@@ -1369,7 +1430,7 @@ impl Delivery {
                 .await
                 .map_err(ServerError::from)?;
         }
-        let stored = tx.commit().await;
+        let committed = tx.commit().await;
         let event = pb::CommitOrdered {
             channel: c.channel,
             epoch,
@@ -1393,22 +1454,27 @@ impl Delivery {
                 pb::event::Event::Commit(event),
             ));
         }
-        if let Err(lost) = stored {
-            let there = Row::Commit {
-                kind,
-                space: sp(community),
-                group: i(group),
-                epoch: i(epoch),
-                hash: Sha256::digest(&c.commit).into(),
-            };
-            self.stored_all_the_same(lost, there, told.as_ref()).await?;
-        }
-        if kind == Kind::Channel {
-            community.committed(group, c.head_sequence);
-        }
-        if let Some(told) = told {
-            self.events.send(told);
-        }
+        let there = Row::Commit {
+            kind,
+            space: sp(community),
+            group: i(group),
+            epoch: i(epoch),
+            hash: Sha256::digest(&c.commit).into(),
+        };
+        let (events, service) = (self.events.clone(), community.handle());
+        let head = c.head_sequence;
+        let tell = async move {
+            if kind == Kind::Channel
+                && let Some(service) = service
+            {
+                service.committed(group, head);
+            }
+            if let Some(told) = told {
+                events.send(told);
+            }
+        };
+        self.once_stored(committed, Stamp::given(stamp), there, tell)
+            .await?;
         Ok(pb::CommitAccepted { epoch: epoch + 1 })
     }
 
@@ -1998,7 +2064,7 @@ impl Delivery {
                 if m.payment.is_some()
                     || m.mention_payment.is_some()
                     || !(secrets.is_empty()
-                        || community.space() == 0 && secrets.len() == m.attachments.len())
+                        || !community.is_conversation() && secrets.len() == m.attachments.len())
                 {
                     return Err(ApiError::malformed().into());
                 }
@@ -2015,7 +2081,7 @@ impl Delivery {
                 (session.device.to_vec(), uploaders)
             }
             Sender::Sealed(_) => {
-                if community.space() != 0 || m.attach_secrets.len() != m.attachments.len() {
+                if community.is_conversation() || m.attach_secrets.len() != m.attachments.len() {
                     return Err(ApiError::malformed().into());
                 }
                 let uploaders = m
@@ -2041,7 +2107,7 @@ impl Delivery {
             || files.iter().any(|b| b.len() != 16)
             || (m.control && !files.is_empty())
             || ((m.thread != 0 || m.pins)
-                && (community.space() != 0 || m.control || (m.pins && m.thread != 0)))
+                && (community.is_conversation() || m.control || (m.pins && m.thread != 0)))
             || (m.pins && !files.is_empty())
             || !(m.delete_tag.is_empty() || m.delete_tag.len() == 32)
             || m.deletes.len() > moose_core::deletion::MAX_DELETIONS
@@ -2183,7 +2249,10 @@ impl Delivery {
         id: u64,
         now: u64,
     ) -> Result<(), ServerError> {
-        let Some(webhook) = crate::webhooks::give_up(&self.pool, device, id).await? else {
+        let mut tx = self.pool.begin().await?;
+        let Some(webhook) =
+            crate::webhooks::give_up(&mut tx, community.space(), device, id).await?
+        else {
             return Ok(());
         };
         self.posts_kept_back.add(id, device, now);
@@ -2191,11 +2260,11 @@ impl Delivery {
             .inspect(|c| c.relayers(webhook, now))
             .await
             .unwrap_or_default();
-        self.events.send(crate::Outgoing::to_these(
-            0,
-            relayers,
-            pb::event::Event::WebhookPostsWaiting(pb::WebhookPostsWaiting {}),
-        ));
+        let (events, space) = (self.events.clone(), community.space());
+        told::commit_and_tell(&self.pool, tx, async move {
+            events.send(crate::webhooks::waiting(space, relayers));
+        })
+        .await?;
         Ok(())
     }
 
@@ -2438,11 +2507,11 @@ impl Delivery {
         let stored_device = if nameless { &[] } else { sender_device };
         let send_id =
             control_id(community, sender_device, m).or_else(|| stored_send_id(stored_device, m));
-        let id: Option<i64> = sqlx::query_scalar(
+        let row: Option<(i64, String)> = sqlx::query_as(
             "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes, expires_at)
              VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (space, sender_device, send_id) WHERE send_id IS NOT NULL DO NOTHING
-             RETURNING id",
+             RETURNING id, pg_current_xact_id()::text",
         )
         .bind(i(m.channel))
         .bind(stored_device)
@@ -2460,7 +2529,7 @@ impl Delivery {
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
-        let Some(id) = id else {
+        let Some((id, stamp)) = row else {
             // An earlier try of it was stored meanwhile, by another process.
             drop(tx);
             let before = self.sent_before(community, sender_device, m).await?;
@@ -2521,39 +2590,27 @@ impl Delivery {
             deletion: !m.deletes.is_empty(),
             deleted_hash: Vec::new(),
         };
-        let message = |readers: &moose_core::encryption::Readers| {
-            let event = pb::event::Event::Message(stored.clone());
-            Outgoing::to_readers(community.space(), readers, event)
+        let after = After {
+            events: self.events.clone(),
+            deleted: (!deleted.is_empty()).then(|| self.deleted.clone()),
+            community: community.handle(),
+            sending: sending.map(|s| (s, expires_at)),
+            freed: match sender {
+                Sender::Signed(session) if !freed.is_empty() => {
+                    Some((self.shares.clone(), session.identity, freed))
+                }
+                _ => None,
+            },
+            message: stored,
+            now,
         };
-        if let Err(lost) = tx.commit().await {
-            let told = community.readers(m.channel).map(|r| message(&r));
-            let there = Row::Message {
-                space: sp(community),
-                id,
-            };
-            self.stored_all_the_same(lost, there, told.as_ref()).await?;
-        }
-        if let Some(sending) = sending {
-            sending.stored(expires_at, now);
-        }
-        if let Sender::Signed(session) = sender
-            && !freed.is_empty()
-        {
-            self.shares.deleted(&session.identity, freed, now);
-        }
-        if !deleted.is_empty() {
-            self.deleted.notify_one();
-        }
-        // A removal stored through another process meanwhile leaves the
-        // removed device out of the audience. The message is stored, so a
-        // failure here is logged rather than refused, which would make the
-        // client send it again.
-        if let Err(e) = community.catch_up().await {
-            tracing::warn!(error = %e, "catching up before announcing a message failed");
-        }
-        if let Some(readers) = community.readers(m.channel) {
-            self.events.send(message(&readers));
-        }
+        let there = Row::Message {
+            space: sp(community),
+            id,
+        };
+        let committed = tx.commit().await;
+        self.once_stored(committed, Stamp::given(stamp), there, after.told())
+            .await?;
         let accepted = pb::MessageAccepted {
             id: u(id),
             server_time: now,
@@ -2562,36 +2619,41 @@ impl Delivery {
         Ok((accepted, paid.map(|p| p.mentions).unwrap_or_default()))
     }
 
-    /// Whether `there` was stored though committing it failed with `lost`:
-    /// the database may have stored it and only its answer not arrived, as
-    /// when it stops just then. If so, all is well. If it can't be asked yet,
-    /// `told` goes out once it says so: the sender's next try is answered as
-    /// a repeat, which nobody else would hear of.
-    async fn stored_all_the_same(
+    /// Runs `tell` once `there`, which `stamp`'s transaction stores, is
+    /// stored: that `committed` failed doesn't say that it isn't, as the
+    /// database's answer may have been lost, or the commit be yet to be read.
+    /// Where it can't say at once, it is asked on, and the sender is told of
+    /// the failure: their next try is answered as a repeat, which nobody else
+    /// would hear of.
+    async fn once_stored(
         &self,
-        lost: sqlx::Error,
+        committed: Result<(), sqlx::Error>,
+        stamp: Stamp,
         there: Row,
-        told: Option<&Arc<Outgoing>>,
+        tell: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServerError> {
-        match there.is_stored(&self.pool).await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(_) => {
-                if let Some(told) = told {
-                    let (pool, events, told) =
-                        (self.pool.clone(), self.events.clone(), told.clone());
-                    tokio::spawn(async move {
-                        let until = tokio::time::Instant::now() + ASKED_FOR;
-                        while tokio::time::Instant::now() < until {
-                            tokio::time::sleep(ASKED_EVERY).await;
-                            match there.is_stored(&pool).await {
-                                Ok(true) => return events.send(told),
-                                Ok(false) => return,
-                                Err(_) => {}
-                            }
+        let Err(lost) = committed else {
+            tell.await;
+            return Ok(());
+        };
+        match there.stored(&stamp, &self.pool).await {
+            Ok(Some(true)) => {
+                tell.await;
+                return Ok(());
+            }
+            Ok(Some(false)) => {}
+            Ok(None) | Err(_) => {
+                let pool = self.pool.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(told::ASKED_EVERY).await;
+                        match there.stored(&stamp, &pool).await {
+                            Ok(Some(true)) => return tell.await,
+                            Ok(Some(false)) => return,
+                            Ok(None) | Err(_) => {}
                         }
-                    });
-                }
+                    }
+                });
             }
         }
         Err(lost.into())
