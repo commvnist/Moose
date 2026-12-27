@@ -1114,9 +1114,10 @@ address. Your server sends pushes to no other, as anyone with an account could
 otherwise aim it at machines in your network. An ntfy your server finds no
 public address for is refused, and the app says so in its settings. That goes
 by the DNS your server asks: one of your own that gives such a name an address
-in your network, or blocks it, has the same effect. The refusal tells whoever
-has an account here that the name exists in your network; your server looks up
-ten names for each of them, then one a minute.
+in your network, or blocks it, has the same effect. A name that doesn't exist
+gets the same answer after the same time, so nobody learns by it which names
+your network has; your server looks up ten names for each person, then one a
+minute.
 
 A push carries no message: only which of the device's wake tokens woke it
 and whether it was a message or a mention, encrypted to the device and

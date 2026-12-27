@@ -335,6 +335,19 @@ impl reqwest::dns::Resolve for PublicOnly {
 /// as long as the name server takes.
 const LOOKED_UP: usize = 8;
 
+/// That a name leads nowhere public is said at a whole one of these after it
+/// was asked, so that the time doesn't tell a name in this server's own
+/// network from one that nobody has.
+const SAID_EACH: Duration = Duration::from_secs(1);
+
+/// Whether a look-up failed because no name server answered, which says
+/// nothing about the name. Rust passes on only the C library's words: the
+/// first are glibc's, the others musl's.
+fn unanswered(e: &std::io::Error) -> bool {
+    let said = e.to_string();
+    said.contains("Temporary failure") || said.contains("Try again")
+}
+
 /// The names people whom this server serves give as their push service's,
 /// looked up as they give them.
 pub(crate) struct Names {
@@ -359,9 +372,11 @@ impl Default for Names {
 }
 
 impl Names {
-    /// Whether the name `host`, which `person` gave, leads only to addresses
-    /// that aren't public, where [`PublicOnly`] never connects; no while it
-    /// can't be told, as where too many are being looked up.
+    /// Whether the name `host`, which `person` gave, leads to no public
+    /// address, and [`PublicOnly`] never connects to another; no while it
+    /// can't be told, as where too many are being looked up. A name that
+    /// leads nowhere counts like one in this server's own network, or the
+    /// answer would tell which names there are.
     pub(crate) async fn only_private(&self, person: &str, host: &str) -> bool {
         let name = host.to_string();
         self.only_private_by(person, host, async move {
@@ -377,7 +392,7 @@ impl Names {
         host: &str,
         look: impl Future<Output = std::io::Result<Vec<IpAddr>>> + Send + 'static,
     ) -> bool {
-        let person = person.to_string();
+        let (person, asked) = (person.to_string(), tokio::time::Instant::now());
         let before = || {
             let private = self.private.lock().expect("names lock");
             private.get(&person).is_some_and(|h| h == host)
@@ -398,13 +413,23 @@ impl Names {
         let Ok(looked) = tokio::time::timeout(self.wait, looked).await else {
             return before();
         };
-        let found = looked.ok().and_then(Result::ok).unwrap_or_default();
-        let nowhere = !found.is_empty() && !found.into_iter().any(public_address);
-        let mut private = self.private.lock().expect("names lock");
+        let nowhere = match looked {
+            Ok(Ok(found)) => !found.into_iter().any(public_address),
+            Ok(Err(e)) => !unanswered(&e),
+            Err(_) => false,
+        };
+        {
+            let mut private = self.private.lock().expect("names lock");
+            if nowhere {
+                private.insert(person, host.to_string());
+            } else {
+                private.remove(&person);
+            }
+        }
         if nowhere {
-            private.insert(person, host.to_string());
-        } else {
-            private.remove(&person);
+            let steps = asked.elapsed().as_nanos() / SAID_EACH.as_nanos() + 1;
+            let steps = u32::try_from(steps).unwrap_or(u32::MAX);
+            tokio::time::sleep_until(asked + SAID_EACH * steps).await;
         }
         nowhere
     }
@@ -1436,6 +1461,34 @@ mod tests {
         // What was found of a name holds meanwhile.
         assert!(names.only_private_by("ada", "a.example", private()).await);
         assert!(names.only_private_by("bo", "b.example", private()).await);
+    }
+
+    /// Whoever has an account can't tell which names the server's own network
+    /// has: neither by the answer nor by how long it takes.
+    #[tokio::test(start_paused = true)]
+    async fn a_name_in_the_servers_network_is_answered_like_one_that_nobody_has() {
+        let failed = |why: &str| Err(std::io::Error::other(why.to_string()));
+        let private = || Ok(vec!["10.0.0.1".parse().unwrap()]);
+        let none = || failed("failed to lookup address information: Name or service not known");
+        for (found, takes) in [
+            (private(), 1),
+            (none(), 40),
+            (none(), 900),
+            (Ok(vec![]), 3),
+        ] {
+            let (names, asked) = (Names::default(), tokio::time::Instant::now());
+            let look = async move {
+                tokio::time::sleep(Duration::from_millis(takes)).await;
+                found
+            };
+            assert!(names.only_private_by("ada", "a.example", look).await);
+            let took = asked.elapsed();
+            assert!(took >= SAID_EACH && took < SAID_EACH + Duration::from_millis(5), "{took:?}");
+        }
+        // Where no name server answers, nothing is known of the name.
+        let again = "failed to lookup address information: Temporary failure in name resolution";
+        let look = async move { failed(again) };
+        assert!(!Names::default().only_private_by("ada", "a.example", look).await);
     }
 
     /// Whether anything connects to `listener` within 200 ms.
