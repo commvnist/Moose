@@ -592,6 +592,19 @@ test("the microphone and speaker chosen are used whenever they are there", async
   expect(await app.lk((lk) => [lk.captures, lk.asked.deviceId, lk.sink])).toEqual([1, { exact: "headset" }, "headset"]);
 });
 
+test("a call goes back to the system's speaker where the browser has none by the name of default", async ({ page }) => {
+  // As Firefox lists them.
+  await devices(page, { speaker: "headset" }, { audioinput: ["microphone"], audiooutput: ["speakers", "headset"] });
+  const app = await open(page);
+  await ringing(app);
+  await expect.poll(() => app.lk((lk) => lk.sink)).toBe("headset");
+  await headset(app, false);
+  await expect.poll(() => app.lk((lk) => lk.sink)).toBe("");
+  await expect(app.bar).not.toContainText("can't choose where call sound plays");
+  await headset(app, true);
+  await expect.poll(() => app.lk((lk) => lk.sink)).toBe("headset");
+});
+
 test("push to talk is heard through strong noise suppression, and only while the key is held", async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("moose.voice", JSON.stringify({ mode: "ptt", talkKey: "F8", noise: "strong" })));
   const app = await open(page);

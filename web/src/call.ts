@@ -301,6 +301,10 @@ interface Live {
   microphone: Promise<void>;
   /// Changes of device, one at a time, in order.
   devices: Promise<void>;
+  /// The speaker last gone over to in this call, null for the system's
+  /// default. What LiveKit has as the active one may never have been there,
+  /// and then sound plays on the default.
+  speaker: string | null | undefined;
   /// The microphone as captured, held here so it can be silenced while
   /// LiveKit is still publishing it, or publishing it again.
   captured: LocalAudioTrack | null;
@@ -426,9 +430,15 @@ export class Calls {
 
   /// Goes over to `device`, or to the system's default for null.
   private async use(live: Live, room: Room, kind: MediaDeviceKind, device: string | null) {
+    if (kind === "audiooutput") live.speaker = undefined;
+    // Firefox has no output by the name of "default".
+    const standard = kind === "audiooutput" ? "" : "default";
     try {
-      await room.switchActiveDevice(kind, device ?? "default", device !== null);
-      if (kind === "audiooutput") await this.speakerFor(live.context, device);
+      await room.switchActiveDevice(kind, device ?? standard, device !== null);
+      if (kind === "audiooutput") {
+        live.speaker = device;
+        await this.speakerFor(live.context, device);
+      }
       if (kind === "audioinput") void this.microphone(live, () => this.denoise(live, false));
     } catch (e) {
       console.error(`the call couldn't switch to the chosen ${kind}`, e);
@@ -477,8 +487,11 @@ export class Calls {
     }
     if (!speaker) return;
     const to = isThere("audiooutput", speaker) ? speaker : null;
-    if (room.getActiveDevice("audiooutput") !== (to ?? "default")) await this.use(live, room, "audiooutput", to);
-    else await this.speakerFor(live.context, to);
+    // LiveKit may have gone over to another since, where this one was gone
+    // for a moment only.
+    const active = room.getActiveDevice("audiooutput");
+    const moved = to ? active !== to : !["", "default"].includes(active ?? "");
+    if (to !== live.speaker || moved) await this.use(live, room, "audiooutput", to);
   }
 
   /// Sends the screen being shared as the setting now chooses.
@@ -713,6 +726,7 @@ export class Calls {
       answerTimer: null,
       since: rejoin?.since ?? null,
       declined: false,
+      speaker: undefined,
       met: new Set(),
     };
     this.live = live;
