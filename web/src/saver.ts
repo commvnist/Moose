@@ -79,6 +79,10 @@ export class Saver {
   private failed = 0;
   /// What the last whole save took (ms).
   private lasted = 0;
+  /// Whether one runs, and whether something changed meanwhile that nothing
+  /// waits for: how long that may wait goes by how long this one takes.
+  private saving = false;
+  private owing = false;
   /// Somebody asked for the whole save to come, so it is made even where no
   /// engine's state changed: what else is saved may have.
   private asked = false;
@@ -107,7 +111,9 @@ export class Saver {
       this.save().then(send, failed);
       return;
     }
-    if (keep !== "nothing") this.soon(keep === "now" ? 0 : Math.max(this.soonMs, Math.min(REST * this.lasted, LATEST_MS)));
+    if (keep === "now") this.soon(0);
+    else if (keep !== "nothing" && this.saving) this.owing = true;
+    else if (keep !== "nothing") this.soon(this.rest());
     // What asks for a whole save from here on goes after this, so it can't
     // join one that comes before.
     if (texts.length > 0 || this.running > 0) this.next = null;
@@ -118,6 +124,8 @@ export class Saver {
     } else if (this.running === 0) send();
     else this.run(async () => undefined).then(send, failed);
   }
+
+  private rest = () => Math.max(this.soonMs, Math.min(REST * this.lasted, LATEST_MS));
 
   /// Saves everything.
   save(): Promise<void> {
@@ -157,6 +165,7 @@ export class Saver {
   forget() {
     this.changed.clear();
     this.texts = [];
+    this.owing = false;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }
@@ -176,6 +185,17 @@ export class Saver {
   }
 
   private async whole() {
+    this.saving = true;
+    this.owing = false;
+    try {
+      await this.saveWhole();
+      if (this.owing) this.soon(this.rest());
+    } finally {
+      this.saving = false;
+    }
+  }
+
+  private async saveWhole() {
     this.next = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
