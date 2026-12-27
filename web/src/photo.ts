@@ -910,7 +910,7 @@ export function jxl(b: Bytes): Bytes[] {
     if (box.kind === "jxlp") picture.push(b.subarray(box.from + 4, box.end));
   }
   let [one] = picture;
-  need(one);
+  need(one !== undefined);
   if (picture.length > 1) {
     one = new Uint8Array(picture.reduce((n, piece) => n + piece.length, 0));
     let at = 0;
