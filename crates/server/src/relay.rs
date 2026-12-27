@@ -1004,13 +1004,13 @@ impl Relays {
                 crate::doors::opened(&self.app, &replica, &self.session.identity).await;
             }
             Ok(_) => return Some(to.error(id, &not_kept(), "not a member of the replica")),
-            Err(e) => return Some(to.error(id, &ApiError::internal(), &e.to_string())),
+            Err(e) => return Some(to.error(id, &ApiError::failed(&e), &e.to_string())),
         }
         let document = match identity::stored_document(&self.app.pool, &self.session.identity).await
         {
             Ok(Some(document)) => document,
             Ok(None) => return Some(to.error(id, &ApiError::internal(), "no stored document")),
-            Err(e) => return Some(to.error(id, &ApiError::internal(), &e.to_string())),
+            Err(e) => return Some(to.error(id, &ApiError::failed(&e), &e.to_string())),
         };
         // A conversation opened again replaces its relay.
         self.open.remove(&space);

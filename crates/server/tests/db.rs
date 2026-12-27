@@ -313,3 +313,27 @@ async fn a_process_waits_for_another_s_migrations_while_it_lives() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn who_changes_something_while_the_disk_is_full_is_told_so() {
+    let (server, owner, mut client) = founded().await;
+    // As PostgreSQL answers then.
+    for full in [
+        "CREATE FUNCTION full_disk() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'no room' USING ERRCODE = 'disk_full'; END $$",
+        "CREATE TRIGGER full_disk BEFORE INSERT ON governance_log
+         FOR EACH ROW EXECUTE FUNCTION full_disk()",
+    ] {
+        sqlx::query(full).execute(&server.pool).await.unwrap();
+    }
+    let entry = client.entry(&owner.identity, invite(b"room")).await;
+    let refused = client.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Internal);
+    assert!(refused.message.contains("disk is full"), "{refused:?}");
+    sqlx::query("DROP TRIGGER full_disk ON governance_log")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let entry = client.entry(&owner.identity, invite(b"room")).await;
+    client.submit(entry).await.unwrap();
+}

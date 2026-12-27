@@ -678,7 +678,7 @@ impl To {
     pub(crate) fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
         match failure {
             Failure::Refused(e) => self.error(request_id, &e, "refused"),
-            Failure::Server(e) => self.error(request_id, &ApiError::internal(), &e.to_string()),
+            Failure::Server(e) => self.error(request_id, &ApiError::failed(&e), &e.to_string()),
         }
     }
 }
@@ -937,7 +937,7 @@ async fn run(
         }
         Err(LoginError::Server(e)) => {
             let _ = tx
-                .send(COMMUNITY.error(request_id, &ApiError::internal(), &e.to_string()))
+                .send(COMMUNITY.error(request_id, &ApiError::failed(&e), &e.to_string()))
                 .await;
             return Err("login failed");
         }
@@ -1162,7 +1162,7 @@ async fn run(
                             continue;
                         }
                         Err(e) => {
-                            tx.send(to.error(request.request_id, &ApiError::internal(), &e.to_string())).await?;
+                            tx.send(to.error(request.request_id, &ApiError::failed(&e), &e.to_string())).await?;
                             continue;
                         }
                     }
@@ -1741,7 +1741,7 @@ async fn handle(
             match preview {
                 Ok(Ok(preview)) => to.reply(id, Reply::InvitePreview(preview)),
                 Ok(Err(e)) => to.error(id, &e, "preview"),
-                Err(e) => to.error(id, &ApiError::internal(), &e.to_string()),
+                Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
             }
         }
         Request::GetEntries(g) => match community.entries(&session.identity, &g).await {
@@ -1879,7 +1879,7 @@ async fn handle(
             }
             match crate::webhooks::claim(app, &session.identity, &session.device).await {
                 Ok(posts) => to.reply(id, Reply::WebhookPosts(posts)),
-                Err(e) => to.error(id, &ApiError::internal(), &e.to_string()),
+                Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
             }
         }
         Request::SendMessage(m) => {
@@ -2089,7 +2089,7 @@ async fn handle(
             }
             match app.calls.voice(app, community, &session.device).await {
                 Ok(voice) => to.reply(id, Reply::Voice(voice)),
-                Err(e) => to.error(id, &ApiError::internal(), &e.to_string()),
+                Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
             }
         }
         Request::GetPresence(_) => {
@@ -2140,7 +2140,7 @@ async fn handle(
                 }
                 Ok(None) => to.reply(id, Reply::Ok(pb::Empty {})),
                 Err(LoginError::Api(e)) => to.error(id, &e, "document refused"),
-                Err(LoginError::Server(e)) => to.error(id, &ApiError::internal(), &e.to_string()),
+                Err(LoginError::Server(e)) => to.error(id, &ApiError::failed(&e), &e.to_string()),
             }
         }
     }

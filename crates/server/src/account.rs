@@ -279,9 +279,9 @@ impl Failure {
 
 impl From<ServerError> for Failure {
     fn from(e: ServerError) -> Self {
-        let (status, error) = match e {
+        let (status, error) = match &e {
             ServerError::SetAside(_) => (StatusCode::SERVICE_UNAVAILABLE, ApiError::set_aside()),
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal()),
+            e => (StatusCode::INTERNAL_SERVER_ERROR, ApiError::failed(e)),
         };
         Self {
             status,
