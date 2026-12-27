@@ -644,7 +644,7 @@ for (const [what, community, left] of [
       await page.keyboard.press(key === " " ? "Space" : key);
       await page.waitForTimeout(20);
     }
-    await expect(page.getByText("so your change went with it")).toBeVisible();
+    await expect(page.getByText("so your change isn't kept")).toBeVisible();
     await expect(page.getByRole("textbox", { name: "Message #general" })).toHaveValue("");
     await expect(page.locator(".composing, .emoji-picker, .edit-box")).toHaveCount(0);
     expect(await page.locator("body").innerText()).not.toContain("better");
@@ -654,6 +654,72 @@ for (const [what, community, left] of [
     });
     expect(kept).not.toMatch(/better|so ?rete/);
   });
+
+/// Has one's own messages with these words arrive, and answers how to edit one.
+async function own(page: Page, ...words: string[]) {
+  await open(page, "n=30&kind=plain");
+  await page.evaluate((words) => {
+    const { fake } = window as unknown as { fake: Fake };
+    for (const text of words) fake.arrive({ sender: fake.screen.view!.me, text, ...(text.startsWith("for a while") ? { disappearsAfter: 60 } : {}) });
+  }, words);
+  return async (text: string) => {
+    const row = page.locator("[data-message]", { hasText: text });
+    const field = page.getByRole("textbox", { name: "Edit your message" });
+    await expect(async () => {
+      await row.hover({ timeout: 2_000 });
+      await row.getByRole("button", { name: "Edit message" }).click({ timeout: 2_000 });
+    }).toPass();
+    await expect(field.last()).toBeFocused();
+    return field;
+  };
+}
+
+test("an edit given up for another message's isn't there once its message is deleted", async ({ page }) => {
+  const edit = await own(page, "the one", "another");
+  await (await edit("another")).fill("given up");
+  await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake };
+    document.querySelector<HTMLElement>(`[data-message="${fake.screen.messages[1].find((m) => m.text === "the one")!.id}"]`)!.focus();
+  });
+  await page.keyboard.press("e");
+  const field = page.getByRole("textbox", { name: "Edit your message" });
+  await expect(field).toHaveCount(1);
+  await expect(field).toHaveValue("the one");
+  await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake };
+    fake.set({ messages: { ...fake.screen.messages, 1: fake.screen.messages[1].filter((m) => m.text !== "another") } });
+  });
+  await expect(page.locator("[data-message]", { hasText: "another" })).toHaveCount(0);
+  await page.waitForTimeout(200);
+  await expect(page.getByRole("textbox", { name: "Message #general" })).toHaveValue("");
+});
+
+test("an edit under way when its channel is left is there again, but not of a message that disappears", async ({ page }) => {
+  const edit = await own(page, "to be changed", "for a while only");
+  const [general, design] = ["general", "design"].map((name) => page.getByRole("button", { name, exact: true }));
+  const field = page.getByRole("textbox", { name: "Edit your message" });
+  await (await edit("to be changed")).fill("half of a cha");
+  await design.click();
+  await expect(page.getByRole("log", { name: "Messages in design" })).toBeVisible();
+  await expect(field).toHaveCount(0);
+  await general.click();
+  await expect(field).toHaveValue("half of a cha");
+  // It takes no letters by itself.
+  await expect(field).not.toBeFocused();
+  await field.press("Escape");
+  await expect(field).toHaveCount(0);
+  await design.click();
+  await general.click();
+  await expect(page.locator("[data-message]", { hasText: "to be changed" })).toBeVisible();
+  await expect(field).toHaveCount(0);
+
+  await (await edit("for a while only")).fill("for a while and no longer");
+  await design.click();
+  await expect(page.getByText("so your change isn't kept")).toBeVisible();
+  await general.click();
+  await expect(page.locator("[data-message]", { hasText: "for a while only" })).toBeVisible();
+  await expect(field).toHaveCount(0);
+});
 
 test("a message that goes while a search is open goes from what was found", async ({ page }) => {
   await open(page);
@@ -824,6 +890,54 @@ test("a notice shows two lines of what it says before its buttons, however littl
     await page.locator(".left-open > .notice").evaluate((e) => e.scrollTo(0, 0));
     await holds(`a new URL at ${width} x ${height}`);
   }
+});
+
+test("a notice leaves the message field and a line of the messages on a phone on its side", async ({ page }) => {
+  await page.setViewportSize({ width: 568, height: 320 });
+  await open(page, "n=30");
+  await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
+  for (const kind of ["invite", "joining", "webhookAddress"]) {
+    await showOpen(page, [kind, "webhook"]);
+    await expect(page.locator(".left-open .says")).toBeVisible();
+    const [box, says, log, field] = await Promise.all([".left-open", ".left-open .says", ".messages", ".composer"].map(async (q) => (await page.locator(q).boundingBox())!));
+    expect(field.y + field.height, `${kind}: the field`).toBeLessThanOrEqual(320);
+    expect(log.height, `${kind}: the messages`).toBeGreaterThan(20);
+    expect(Math.min(says.y + says.height, box.y + box.height) - says.y, `${kind}: what it says`).toBeGreaterThan(45);
+  }
+});
+
+test("on a phone a question about the account waits beside what stands open, only there, and what must be acted on doesn't", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await open(page, "n=30");
+  await showOpen(page, ["invite"]);
+  await page.evaluate(() => document.querySelector(".shell > .banner")?.remove());
+  // One as src/NoticeBar.tsx makes it.
+  const puts = (level: string) =>
+    page.evaluate((level) => {
+      document.querySelector("#put")?.remove();
+      const bar = Object.assign(document.createElement("div"), { id: "put", className: "banner", innerHTML: "<p>About the account</p>" });
+      bar.dataset.level = level;
+      document.querySelector(".shell")!.prepend(bar);
+    }, level);
+  const bar = page.locator("#put");
+  const fits = async () => {
+    const { y, height } = (await page.locator(".composer").boundingBox())!;
+    expect(y + height).toBeLessThanOrEqual(800);
+  };
+  await expect(page.locator(".left-open")).toBeVisible();
+  for (const level of ["ask", "tip"]) {
+    await puts(level);
+    await expect(bar).toBeHidden();
+    await fits();
+  }
+  await puts("act");
+  await expect(bar).toBeVisible();
+  await expect(page.locator(".left-open")).toBeVisible();
+  await fits();
+  await puts("ask");
+  await page.locator(".channel-header .back").or(page.getByRole("button", { name: "Channels", exact: true })).first().click();
+  await expect(page.locator(".left-open")).toBeHidden();
+  await expect(bar).toBeVisible();
 });
 
 test("a forum's list says of a post that its deletion was lost", async ({ page }) => {

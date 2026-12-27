@@ -64,7 +64,7 @@ export function NoticeBar() {
   }, [item?.id, text]);
   if (!item) return null;
   return (
-    <div ref={bar} className="banner" role="region" aria-label={item.name}>
+    <div ref={bar} className="banner" data-level={item.level} role="region" aria-label={item.name}>
       <p role={item.level === "act" ? "alert" : "status"}>{item.text}</p>
       <NoticeAnswers key={item.id} item={item} over />
     </div>

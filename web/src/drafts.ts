@@ -67,7 +67,14 @@ document.addEventListener("visibilitychange", () => {
 client.onDrafts((kept) => {
   for (const [key, draft] of Object.entries(kept)) if (!drafts.has(key)) drafts.set(key, draft);
 });
+/// Edits under way when their channel was left, by place and message:
+/// they are there again when the person comes back, and only for as long as the
+/// page is open.
+export const leftEdits = new Map<string, string>();
+export const editAt = (where: string, id: number) => `${where}\u0000${id}`;
+
 client.onRemoved(() => {
+  leftEdits.clear();
   drafts.clear();
   changed.clear();
 });

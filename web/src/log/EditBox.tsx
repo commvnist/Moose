@@ -10,12 +10,14 @@ import { Notice, say } from "../ui/Notice";
 import { useMentionOptions } from "./writing";
 import { MentionPicker } from "./MentionPicker";
 
-/// Opens with the edit that wasn't taken, where there is one, and why.
+/// Opens with the edit that wasn't taken, where there is one, and why, or with
+/// `left`, what was in it when its channel was left.
 /// `asked`: the person opened it; `onDone`: the edit was taken; `onTyped`: what
 /// is in the field, null while that is what the message says.
 export function EditBox({
   shown,
   asked,
+  left,
   onTyped,
   onSave,
   onDone,
@@ -23,6 +25,7 @@ export function EditBox({
 }: {
   shown: Shown;
   asked: boolean;
+  left: string | undefined;
   onTyped: (text: string | null) => void;
   onSave: (text: string, previews: LinkPreview[]) => Promise<void>;
   onDone: () => void;
@@ -37,7 +40,7 @@ export function EditBox({
   const previewsFor = useLinkPreviews(draft);
   const box = useRef<HTMLTextAreaElement>(null);
   useLayoutEffect(() => {
-    setDraft(mentions.restore(unsaved?.text ?? shown.text));
+    setDraft(mentions.restore(left ?? unsaved?.text ?? shown.text));
   }, []);
   // One that opens by itself leaves the person where they are.
   useLayoutEffect(() => {
@@ -54,6 +57,8 @@ export function EditBox({
     box.current?.setSelectionRange(draft.length, draft.length);
   }, [draft]);
   useEffect(() => {
+    // Not before the message's words are in it.
+    if (!placed.current) return;
     const text = mentions.sent(draft.trim());
     onTyped(text && text !== shown.text.trim() ? text : null);
   }, [draft]);

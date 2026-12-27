@@ -106,10 +106,27 @@
    be, all of it scrolls, from what it says on: nobody agrees to what they
    were never shown. */
 .conversation > .left-open {
-  flex: none;
+  flex: 0 1 auto;
+  min-height: 0;
   display: flex;
   max-height: 40%;
   margin: var(--space-8) var(--space-16);
+}
+
+/* A line of the messages stays, and all of the field below them. */
+.conversation:has(> .left-open) > .log {
+  min-height: 1.25rem;
+}
+
+/* A phone on its side. */
+@media (max-height: 24em) {
+  .conversation > .left-open {
+    margin-block: 0;
+  }
+
+  .left-open > .notice {
+    padding-block: var(--space-4);
+  }
 }
 
 .left-open > .notice {

@@ -25,6 +25,7 @@ import { DeletedRow } from "../Deleting";
 import { ArrowDownIcon } from "../icons";
 import { plain } from "../markdown";
 import { mentionNames } from "../mentions";
+import { editAt, leftEdits } from "../drafts";
 import type { ChatMessage, Member, Role, Span, StillThere, Webhook } from "../protocol";
 import type { Counts } from "../folding";
 import type { Shown } from "../rich";
@@ -318,9 +319,16 @@ export function Messages({
   }
   const tools = holding ?? pointed ?? tapped?.key ?? (keyed ? inside : null);
 
-  /// What is written in editors and not yet saved, by row, and whether the
-  /// message disappears.
-  const edits = useRef(new Map<string, { text: string; timed: boolean }>());
+  /// The open editors by row: what is written there and not yet saved, null
+  /// while that is what the message says, and whether the message disappears.
+  const edits = useRef(new Map<string, { id: number; text: string | null; timed: boolean }>());
+  /// Opened again, as its channel was left with it open.
+  const isLeft = (m: ChatMessage) => !m.disappearsAfter && leftEdits.has(editAt(common.where, m.id));
+  const forgetEdit = (key: string) => {
+    const edit = edits.current.get(key);
+    if (edit) leftEdits.delete(editAt(common.where, edit.id));
+    edits.current.delete(key);
+  };
   /// The focus came from an editor that went with its row: what is typed on was
   /// meant for that, until the person goes to a message or presses something.
   const typing = useRef(false);
@@ -337,9 +345,9 @@ export function Messages({
         log.current?.hold(key);
         actions.edit(key);
       },
-      typed: (key, text, timed) => void (text === null ? edits.current.delete(key) : edits.current.set(key, { text, timed })),
+      typed: (key, text, { id, disappearsAfter }) => void edits.current.set(key, { id, text, timed: !!disappearsAfter }),
       stopEdit: (key) => {
-        edits.current.delete(key);
+        forgetEdit(key);
         actions.stopEdit(key);
       },
       tools: (key) => {
@@ -348,7 +356,7 @@ export function Messages({
         requestAnimationFrame(() => log.current?.row(key)?.querySelector<HTMLElement>(".message-action")?.focus());
       },
     }),
-    [actions],
+    [actions, common.where],
   );
 
   // Under a finger its tools stand below a message, and a field is taller
@@ -392,10 +400,33 @@ export function Messages({
         edit.timed ||= !!entries[places.indexOf(key)].shown.message.disappearsAfter;
         continue;
       }
-      edits.current.delete(key);
-      onKeep(edit.timed ? null : edit.text);
+      forgetEdit(key);
+      if (edit.text !== null) onKeep(edit.timed ? null : edit.text);
     }
   }, [entries]);
+
+  // Another message's editor closes the one before, and its words are given up.
+  const edited = useRef(editing);
+  useEffect(() => {
+    const was = edited.current;
+    edited.current = editing;
+    if (was === null || was === editing || isGone(was)) return;
+    const { message } = entries[places.indexOf(was)].shown;
+    if (!message.unsaved && !isLeft(message)) edits.current.delete(was);
+  }, [editing]);
+
+  // The channel is left: what is being edited waits for the person here.
+  useEffect(
+    () => () => {
+      for (const { id, text, timed } of edits.current.values()) {
+        const at = editAt(common.where, id);
+        if (text === null || timed) leftEdits.delete(at);
+        else leftEdits.set(at, text);
+        if (text !== null && timed) onKeep(null);
+      }
+    },
+    [],
+  );
 
   const rowAt = (target: EventTarget) => (target as Element).closest<HTMLElement>("[data-key]")?.dataset.key ?? null;
   const go = (i: number) => {
@@ -543,6 +574,7 @@ export function Messages({
     if (inside !== null) out.add(inside);
     if (editing !== null) out.add(editing);
     for (const e of unsaved) out.add(rowKey(e.shown.message));
+    for (const key of edits.current.keys()) out.add(key);
     if (selected) {
       const [a, b] = selected.map((k) => places.indexOf(k)).sort((x, y) => x - y);
       if (a >= 0) for (let i = a; i <= b; i++) out.add(keys[i]);
@@ -677,7 +709,7 @@ export function Messages({
                 stop={key === stop}
                 tools={key === tools && ((tapped?.key === key && tapped.open) || true)}
                 editing={key === editing}
-                reopened={!!entry.shown.message.unsaved}
+                reopened={!!entry.shown.message.unsaved || isLeft(entry.shown.message)}
               />
             )}
           </ErrorBoundary>
