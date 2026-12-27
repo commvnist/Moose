@@ -237,8 +237,12 @@ rm "$WORK/stack/filler"
 does_here backup
 
 # A part that runs and no longer answers: Docker starts only one that ended.
+# What is first in the link's container only starts the program that does the work.
+hangs() { # hangs <service>
+    if [ "$1" = valkey ]; then docker exec moose-valkey-1 killall -STOP valkey-server; else docker kill -s STOP "moose-$1-1" > /dev/null; fi
+}
 stops_answering() { # stops_answering [<service>]
-    docker kill -s STOP "moose-${1:-moosed}-1" > /dev/null
+    hangs "${1:-moosed}"
     i=0
     until [ "$(docker inspect -f '{{.State.Health.Status}}' "moose-${1:-moosed}-1")" = unhealthy ]; do i=$((i + 1)); [ "$i" -lt 300 ] || { echo "FAIL a stopped ${1:-moosed} passes for a healthy one"; exit 1; }; sleep 1; done
 }
@@ -251,7 +255,7 @@ sed 's/restart_ill 6 600/restart_ill 3 1/' "$WORK/stack/install.sh" > "$WORK/soo
 MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
 check "one that goes on not answering is started again, and doctor says so" "docker exec moose-moosed-1 moosed status | grep -q 'database: ok' && told restarted | grep -q 'Z moosed\$' && doctor_says 'a part no longer answered and was started again: moosed'"
 # The one door to everything, which needs neither the server nor the database to be well.
-docker kill -s STOP moose-valkey-1 > /dev/null
+hangs valkey
 stops_answering caddy
 stops_answering valkey
 check "doctor says that the web server doesn't answer" "doctor_says 'The web server (HTTPS) runs but doesn.t answer (caddy)'"
@@ -262,7 +266,7 @@ stops_answering
 check "doctor says how to start one that doesn't answer" "doctor_says 'The server runs but doesn.t answer (moosed)' && doctor_says 'To start it again: sudo moose start'"
 does_here start
 check "and that works" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
-docker kill -s STOP moose-valkey-1 > /dev/null
+hangs valkey
 stops_answering postgres
 stops_answering valkey
 does_here start
