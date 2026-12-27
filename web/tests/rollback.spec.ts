@@ -536,9 +536,9 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
         const vera = await person(browser, "Vera", contexts);
         await joins(vera, await inviteOf(ada), "Vera");
         const entries = () => Number(a.sql("SELECT count(*) FROM governance_log WHERE space = 0"));
-        const before = entries();
+        const entriesBefore = entries();
         a.accounts("new", "suspend", "vera");
-        await expect.poll(entries, { timeout: 90_000 }).toBeGreaterThan(before);
+        await expect.poll(entries, { timeout: 90_000 }).toBeGreaterThan(entriesBefore);
         await vera.context().close();
       },
       async "rolled back"() {
