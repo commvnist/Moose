@@ -146,7 +146,7 @@ import { forgetOldNames, useTypedName } from "./typedName";
 import { finger, NoFinger } from "./finger";
 import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
-import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
+import { known, lastActivities, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
 import { nameExactly, NameInList } from "./unnamed";
 import type {
   Admission,
@@ -5250,6 +5250,12 @@ function Posts({
   name: string;
   onOpen: (id: number) => void;
 }) {
+  const counts = useMemo(() => replyCounts(all), [all]);
+  const last = useMemo(() => lastActivities(all), [all]);
+  const moved = (m: ChatMessage) => last.get(m.id) ?? m.serverTime;
+  const latest = useRef(onOpen);
+  latest.current = onOpen;
+  const open = useCallback((id: number) => latest.current(id), []);
   return (
     <ul className="posts" aria-label={`Posts in ${name}`}>
       {pending.map((p) => (
@@ -5273,50 +5279,84 @@ function Posts({
         </li>
       ))}
       {[...messages]
-        .sort((a, b) => lastActivity(b.message, all) - lastActivity(a.message, all) || b.message.id - a.message.id)
-        .map(({ message: m, text, held, gone }) => {
-          const count = replyCount(m, all);
-          const by = webhookName(m, webhooks);
-          const sender = label(members.get(m.sender));
+        .sort((a, b) => moved(b.message) - moved(a.message) || b.message.id - a.message.id)
+        .map((shown) => {
+          const m = shown.message;
           return (
             <li key={m.id}>
-              <button type="button" className="post" onClick={() => onOpen(m.id)}>
-                {gone || m.deleting ? (
-                  <span className="muted">{!gone ? "Waiting to delete" : m.disappeared ? "This post disappeared." : "Post deleted"}</span>
-                ) : blocked.has(m.sender) && m.webhook == null ? (
-                  <strong>Blocked post</strong>
-                ) : held && !reveal ? (
-                  <>
-                    <strong>Hidden post</strong>
-                    <span className="muted snippet">Hidden by this server's rule "{held}".</span>
-                  </>
-                ) : (
-                  <>
-                    <strong dir="auto">{m.title || plain(text).split("\n")[0] || "Untitled post"}</strong>
-                    {held && <span className="muted snippet">Hidden from members by this server's rule "{held}".</span>}
-                    {text && (
-                      <span className="muted snippet" dir="auto">
-                        {plain(text, true)}
-                      </span>
-                    )}
-                  </>
-                )}
-                <small className="muted">
-                  {!gone && (
-                    <>
-                      {by && <><bdi>{by}</bdi>, relayed by </>}
-                      <bdi>{sender}</bdi> ·{" "}
-                    </>
-                  )}
-                  <span>{count === 1 ? "1 reply" : `${count} replies`}</span> · {time(lastActivity(m, all))} {!gone && <TimerMark message={m} />}
-                </small>
-              </button>
+              <Row what={`post ${m.id}`} reset={shown}>
+                <Post
+                  shown={shown}
+                  replies={counts.get(m.id) ?? 0}
+                  when={time(moved(m))}
+                  by={webhookName(m, webhooks)}
+                  sender={label(members.get(m.sender))}
+                  blocked={blocked.has(m.sender) && m.webhook == null}
+                  reveal={reveal}
+                  onOpen={open}
+                />
+              </Row>
             </li>
           );
         })}
     </ul>
   );
 }
+
+const Post = memo(function Post({
+  shown: { message: m, text, held, gone },
+  replies,
+  when,
+  by,
+  sender,
+  blocked,
+  reveal,
+  onOpen,
+}: {
+  shown: Shown;
+  replies: number;
+  /// When its thread last moved, in words: they change with the day.
+  when: string;
+  by: string | undefined;
+  sender: string;
+  blocked: boolean;
+  reveal: boolean;
+  onOpen: (id: number) => void;
+}) {
+  return (
+    <button type="button" className="post" onClick={() => onOpen(m.id)}>
+      {gone || m.deleting ? (
+        <span className="muted">{!gone ? "Waiting to delete" : m.disappeared ? "This post disappeared." : "Post deleted"}</span>
+      ) : blocked ? (
+        <strong>Blocked post</strong>
+      ) : held && !reveal ? (
+        <>
+          <strong>Hidden post</strong>
+          <span className="muted snippet">Hidden by this server's rule "{held}".</span>
+        </>
+      ) : (
+        <>
+          <strong dir="auto">{m.title || plain(text).split("\n")[0] || "Untitled post"}</strong>
+          {held && <span className="muted snippet">Hidden from members by this server's rule "{held}".</span>}
+          {text && (
+            <span className="muted snippet" dir="auto">
+              {plain(text, true)}
+            </span>
+          )}
+        </>
+      )}
+      <small className="muted">
+        {!gone && (
+          <>
+            {by && <><bdi>{by}</bdi>, relayed by </>}
+            <bdi>{sender}</bdi> ·{" "}
+          </>
+        )}
+        <span>{replies === 1 ? "1 reply" : `${replies} replies`}</span> · {when} {!gone && <TimerMark message={m} />}
+      </small>
+    </button>
+  );
+});
 
 const NO_MESSAGES: ChatMessage[] = [];
 const NONE_UNHIDDEN: ReadonlySet<string> = new Set();
