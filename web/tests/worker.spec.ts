@@ -2723,6 +2723,27 @@ test("a thread whose first message isn't here is asked for, and is gone only onc
     return [before, roots()];
   }, HOME);
   expect(waiting).toEqual([[4, 5], [4]]);
+  // Deleted, but its replies keep it in the list: people get back to it, so
+  // what waits there stays. Without replies nothing leads there.
+  const deleted = (id: number, more: object) => ({ ...message(id, ""), deleted: true, ...more });
+  const left = await app.worker.evaluate(
+    async ([home, answered, bare, going]) => {
+      const { serve, uploadsFor, conns, goneThread } = (globalThis as any).inside;
+      const c = conns.get(home);
+      const kept: [number, boolean, boolean][] = [];
+      for (const m of [answered, bare, going] as any[]) {
+        await serve({ op: "openThread", community: home, channel: 1, root: m.id });
+        c.screen = { ...c.screen, messages: { ...c.screen.messages, 1: [...c.screen.messages[1], m] } };
+        await serve({ op: "attach", community: home, channel: 1, root: m.id, file: new File(["x"], "b.txt", { type: "text/plain" }) });
+        const gone = !!goneThread(c);
+        await serve({ op: "closeThread", community: home, channel: 1, root: m.id });
+        kept.push([m.id, gone, uploadsFor(home).some((u: any) => u.root === m.id)]);
+      }
+      return kept;
+    },
+    [HOME, deleted(6, { replies: 2 }), deleted(7, {}), { ...message(8, "mine"), deleting: true }] as const,
+  );
+  expect(left).toEqual([[6, true, true], [7, true, false], [8, true, true]]);
 });
 
 test("a community read from a copy goes back to its server, however often that couldn't be reached", async ({ context }) => {

@@ -176,7 +176,7 @@ import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } f
 import { editsMessage } from "./rich";
 import { judgeStarts, risen } from "./starts";
 import { SEALED_PLACEHOLDERS, claimedName, hasUnread, lacksNames, readable, unnamedGroup, withNames } from "./names";
-import { takesNaming } from "./threads";
+import { replyCount, takesNaming } from "./threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
 import { channelPlace, FOR_GOOD, isMuted, levelIn, nextEnd, threadPlace, type PlaceEntry } from "./levels";
@@ -17304,8 +17304,12 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const c = conns.get(request.community);
       // Another may have been opened since.
       if (c?.thread?.channel !== request.channel || c.thread.root !== request.root) return null;
-      // Nobody gets back to one that is gone: what waits there would for ever.
-      if (goneThread(c)) for (const u of [...uploads.values()]) if (u.where === c.host && u.channel === request.channel && u.root === request.root) dropUpload(u);
+      // Nobody gets back to one whose first message shows no more: what waits
+      // there would for ever. With replies it keeps its place, and one still
+      // being deleted may come back.
+      const first = threadRoot(c, c.thread);
+      const shows = !!first && (!!first.deleting || replyCount(first, c.screen.messages[request.channel] ?? []) > 0);
+      if (goneThread(c) && !shows) for (const u of [...uploads.values()]) if (u.where === c.host && u.channel === request.channel && u.root === request.root) dropUpload(u);
       c.thread = null;
       push();
       return null;
