@@ -265,6 +265,21 @@ impl Failure {
         )
     }
 
+    /// Of an invite: for good, or while a server put back to a backup
+    /// collects what changed since.
+    fn invite_refused(error: ApiError) -> Self {
+        let waits = error.code == ErrorCode::RateLimited;
+        Self {
+            status: match waits {
+                true => StatusCode::TOO_MANY_REQUESTS,
+                false => StatusCode::FORBIDDEN,
+            },
+            error,
+            cause: String::new(),
+            retry_after: waits.then_some(crate::collecting::ASK_AGAIN),
+        }
+    }
+
     pub(crate) fn limited(wait: u64) -> Self {
         Self {
             retry_after: Some(wait),
@@ -1171,12 +1186,7 @@ async fn admit(
                 code_hash,
                 max_uses,
             }),
-            Err(error) => Err(Failure {
-                status: StatusCode::FORBIDDEN,
-                error,
-                cause: String::new(),
-                retry_after: None,
-            }),
+            Err(error) => Err(Failure::invite_refused(error)),
         };
     }
     if admission.open && app.config.open_signup {
@@ -2825,12 +2835,7 @@ pub async fn invite_preview(
                 .map(|step| B64.encode(step.encode_to_vec()))
                 .collect(),
         })),
-        Err(error) => Err(Failure {
-            status: StatusCode::FORBIDDEN,
-            error,
-            cause: String::new(),
-            retry_after: None,
-        }),
+        Err(error) => Err(Failure::invite_refused(error)),
     }
 }
 

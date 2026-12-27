@@ -13675,8 +13675,8 @@ async fn members_talk_again_once_the_server_lost_texts_alone() {
     assert_eq!(group_step(&server).await - before, 1, "started once in all");
 }
 
-/// The owner kicked Cleo after the backup; before the owner's app is back,
-/// someone new joins the restored server.
+/// The owner kicked Cleo after the backup; nobody's app is back in the day
+/// that the restored server waits for them, and someone new joins it.
 #[tokio::test]
 async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     let (server, owner, mut a, mut b, general) = with_bob().await;
@@ -13698,6 +13698,16 @@ async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     raw.submit(kick).await.unwrap();
     together(&mut [&mut a], 2).await;
     let server = put_back(server, true).await;
+    sqlx::query(
+        "UPDATE server_settings SET value = convert_to(jsonb_set(
+             convert_from(value, 'UTF8')::jsonb, '{at}', to_jsonb($1::bigint))::text, 'UTF8')
+         WHERE name = 'restored'",
+    )
+    .bind(now_ms() as i64 / 1000 - 2 * 24 * 60 * 60)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let server = server.restart_with(|_| {}).await;
     let mut n = Peer::of(&server, &Person::new(), joining()).await;
     together(&mut [&mut n], 1).await;
 
