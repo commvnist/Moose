@@ -1252,8 +1252,13 @@ is_ill() { # is_ill <container> <checks that failed in a row> <seconds it runs a
 
 # What the machine does each minute.
 each_minute() {
+    # Left by what was cut off as it had the server start again.
+    [ ! -e "$DIR/.stopping" ] || [ -e "$DIR/.stopped" ] || is_locked "$DIR/.lock" || rm -f "${DIR:?}/.stopping"
     if [ -e "$DIR/.stopped" ] && ! is_locked "$DIR/.lock"; then
-        any_runs || return 0
+        if ! any_runs; then
+            [ ! -e "$DIR/.stopping" ] || (exec 9> "$DIR/.lock" && flock -n 9 && end_stop) || :
+            return 0
+        fi
         # With the lock, as `moose stop` may be about to stop it.
         (exec 9> "$DIR/.lock" && flock -n 9 && started_by_hand) || :
     fi
@@ -1813,6 +1818,7 @@ no_longer_stopped() {
 # the one becomes the other by its name, and at no moment there is neither.
 to_be_started() {
     if was_cut_off; then rm -f "${DIR:?}/.stopped"; else mv -f "$DIR/.stopped" "$DIR/.changing" 2>> "$LOG" || return 1; fi
+    rm -f "${DIR:?}/.stopping"
     write_names "$DIR"
 }
 # The server first: a stop that is cut off before that didn't stop it, and one
@@ -1826,6 +1832,18 @@ stop_parts() {
     done
     return 0
 }
+# Of a stopped server, what a command that was cut off left running for nothing.
+# Without .stopping its owner started that, to look into the database, say.
+end_stop() {
+    is_stopped && surely_down || return 0
+    stop_parts || return 0
+    stop_is_done
+}
+stop_is_done() {
+    local seen
+    seen="$(docker ps -q --filter label=com.docker.compose.project=moose --filter label=com.docker.compose.oneoff=False 2>> "$LOG")" || return 0
+    [ -n "$seen" ] || rm -f "${DIR:?}/.stopping"
+}
 
 # Every mark there is, in this folder. Whatever stops the script, power or a
 # kill, the next command, the job each minute and the one at a start go by
@@ -1835,6 +1853,9 @@ stop_parts() {
 #   .stopped          stop, before it stops anything  start, and what changes what runs: by its new name,
 #                                                     .changing. Also where the server runs all the same,
 #                                                     and by stop, where Docker doesn't stop it or say so
+#   .stopping         stop, before .stopped;          stop, once no part runs; the job each minute, which
+#                     ensure_postgres, for a backup   stops them where that was cut off. It counts only
+#                     or restore of a stopped one     beside .stopped, and goes with it or a minute later
 #   .changing         switch, before the first file   switch, once it is seen to run; go_back likewise
 #     "edits" in      likewise, where .env was
 #     its 2nd line    changed by hand
@@ -1859,7 +1880,8 @@ stop_parts() {
 #                     was cut off waits for that too. One that only had to be
 #                     started is over, so that mark goes
 #   .stopped, and it runs: that is .changing with "start"
-#   .stopped, and Docker doesn't say: it stays, and nothing is started
+#   .stopped, and Docker doesn't say: it stays, and nothing is started. A `stop` that
+#                     can't tell leaves it too, if it was there before
 #   .restoring, or .changing without "start": all goes back to good/
 #   .changing with "start": what is there is started. No command waits for that
 #                     where the server runs or where it was tried before
@@ -2213,6 +2235,7 @@ ensure_postgres() {
     c="$(container postgres)"
     [ -n "$c" ] || return 1
     ! is_healthy "$c" || return 0
+    ! is_stopped || (umask 077; : > "$DIR/.stopping") 2>> "$LOG" || :
     docker start "$c" >> "$LOG" 2>&1 || return 1
     i=0
     until docker exec "$c" pg_isready -q -U moose -d moose 2>/dev/null; do
@@ -2526,7 +2549,7 @@ open_backup() { # open_backup <the backup's folder>
 }
 
 load_database() { # load_database <the backup's folder>
-    local need size free said numbered dump
+    local need size free said numbered dump made
     # The server's own database must not run out of room meanwhile. A dump
     # is packed: unpacked it's a few times its size.
     dump="$1/postgres.dump"
@@ -2539,13 +2562,16 @@ load_database() { # load_database <the backup's folder>
     # The last message number in use here, which may be past the backup's.
     numbered="$(query "SELECT coalesce(max(last_value), 0) FROM pg_sequences WHERE sequencename = 'messages_id_seq'")" \
         || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
+    # A date that is wrong says less than the backup's newest message.
+    made="$(made_at "$1")"
+    [ -z "${wrong_date:-}" ] || [ "$made" -le "$(date +%s)" ] || made=""
     : > "$DIR/.loading"
     rm -f "${NEXT:?}/.read"
     # A pipe says only how its last part ended: .read says all was read.
     drop_database moose_restore && query "CREATE DATABASE moose_restore" postgres \
         && { dump_of "$1" 2>> "$LOG" && : > "$NEXT/.read"; } | postgres pg_restore -U moose -d moose_restore --no-owner --exit-on-error 2>> "$LOG" \
         && [ -f "$NEXT/.read" ] \
-        && postgres psql -U moose -d moose_restore -v ON_ERROR_STOP=1 -q -c "SET moose.backup_made = '$(made_at "$1")'" -c "SET moose.numbered = '$numbered'" -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
+        && postgres psql -U moose -d moose_restore -v ON_ERROR_STOP=1 -q -c "SET moose.backup_made = '$made'" -c "SET moose.numbered = '$numbered'" -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 && return 0
     said="$(grep -i 'error:' "$LOG" | last_line)"
     fail "The backup's database couldn't be loaded: ${said:-$(last_line < "$LOG")}. $SAFE"
 }
@@ -4135,9 +4161,9 @@ is_our_nightly() {
 
 # Puts a backup's messages, accounts and files back, on the version that
 # runs here now; on a new machine, sets the server up again from it.
-restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--skip-dns-check] [--releases]
-    local which yes folder domain installed to_releases
-    which=latest yes="" to_releases=""
+restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--skip-dns-check] [--releases] [--wrong-date]
+    local which yes folder domain installed to_releases wrong_date
+    which=latest yes="" to_releases="" wrong_date=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --yes) yes=1 ;;
@@ -4145,6 +4171,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--sk
             --key-file) need_key_file "$#"; KEY_FILE="$2"; shift ;;
             --skip-dns-check) SKIP_DNS_CHECK=1 ;;
             --releases) to_releases=1 ;;
+            --wrong-date) wrong_date=1 ;;
             *) which="$1" ;;
         esac
         shift
@@ -4196,6 +4223,22 @@ made_at() { # made_at <folder>: in seconds since 1970
     esac
 }
 backup_time() { date -u -d "@$(made_at "$1")" '+%-d %b %Y at %H:%M UTC'; } # backup_time <folder>
+
+# The numbers given after a restore go by how long ago the backup is
+# (after-restore.sql): with the clock behind, a second one could give some again
+# that people's apps have seen. Where the database is still here, its own last
+# number counts. What an earlier restore left tells of a clock set back since.
+need_clock() { # need_clock <the backup's folder>
+    local now b what
+    [ -z "$wrong_date" ] || return 0
+    now="$(date +%s)" what=""
+    b="$(backups | head -n 1)" # those to come are first
+    if [ "$(made_at "$1")" -gt "$now" ]; then what="this backup is from $(backup_time "$1")"
+    elif [ -n "$b" ] && [ "$(made_at "$DIR/backups/$b")" -gt "$now" ]; then what="the backup $b here is from $(backup_time "$DIR/backups/$b")"
+    elif [ -f "$DIR/.env" ] && [ "$(stat -c %Y "$DIR/.env")" -gt "$now" ]; then what="the settings here, $DIR/.env, are from $(date -u -r "$DIR/.env" '+%-d %b %Y at %H:%M UTC')"
+    else return 0; fi
+    fail "This machine's clock says $(date -u '+%-d %b %Y at %H:%M UTC'), and $what, a time still to come. With a wrong clock, people could miss messages written after the restore. To have the clock set itself: sudo timedatectl set-ntp true. Then run this again. If the clock is right and that date is wrong, run it with --wrong-date added. $SAFE"
+}
 
 # The SQL a restore runs, which each update brings.
 get_after_restore() {
@@ -4373,6 +4416,7 @@ restore_new() { # restore_new <folder>
     TLS="${TLS:-public}"
     SAFE="Nothing was changed."
     is_half_restored || [ -f "$DIR/.env" ] || refuse_second_server
+    need_clock "$1"
     image="$(backup_setting MOOSE_IMAGE)" follows="$image" keeps=""
     if [ -n "$to_releases" ]; then
         follows=""
@@ -4396,7 +4440,7 @@ restore_new() { # restore_new <folder>
     if ! is_handed_over; then
         # shellcheck disable=SC2086 # a version or nothing
         get_newest $ran
-        hand_over restore "$1" ${yes:+--yes} ${SKIP_DNS_CHECK:+--skip-dns-check} ${to_releases:+--releases}
+        hand_over restore "$1" ${yes:+--yes} ${SKIP_DNS_CHECK:+--skip-dns-check} ${to_releases:+--releases} ${wrong_date:+--wrong-date}
     fi
     get_rest
     clear_line
@@ -4657,7 +4701,7 @@ start() { # start [--at-boot]
 # server that can't be started, or a change that can't be undone, is no reason
 # to refuse that.
 stop() {
-    local said
+    local said code before
     need_tools
     need_server
     DOES=stop
@@ -4667,6 +4711,9 @@ stop() {
     ! is_half_restored || fail "A restore on this machine didn't finish, so there's no server to stop yet. Nothing was changed."
     SAFE="Messages and files are untouched."
     no_interrupt
+    before=""
+    [ ! -e "$DIR/.stopped" ] || before=1
+    (umask 077; : > "$DIR/.stopping") 2>> "$LOG" || :
     # Before anything stops, so that nothing starts it again meanwhile. An empty
     # file needs no room.
     is_stopped || put_text "$DIR/.stopped" "$(date -u +%FT%TZ)
@@ -4675,15 +4722,22 @@ start
         || fail "It couldn't be noted that the server is to stay stopped, so it wasn't stopped. $(no_room)"
     doing "Stopping the server"
     stop_parts || :
-    surely_down 20 || {
-        # Part of it may be stopped by now, or was before.
+    docker_is_up 20 || :
+    code=0
+    any_runs || code=$?
+    [ "$code" = 1 ] || {
         said="Docker didn't stop the server"
-        docker_is_up || said="Docker doesn't answer, so whether the server stopped can't be told"
+        if [ "$code" != 0 ]; then
+            said="Docker doesn't answer, so whether the server stopped can't be told"
+            [ -z "$before" ] || fail "$said. It was to stay stopped before, and that is still so. Once Docker runs (sudo systemctl start docker), run this again to be sure. $SAFE"
+        fi
+        # Part of it may be stopped by now, or was before.
         to_be_started || :
         fail "$said. $(last_line < "$LOG") It isn't kept stopped: whatever of it is down is started again by itself, or at once with: sudo $MOOSE start. To stop it, run this again. $SAFE"
     }
     # It only had to be started. One that says more is for `start` to undo.
     ! is_only_start || rm -f "${DIR:?}/.changing"
+    stop_is_done
     write_names "$DIR"
     # Docker's own note that these stay stopped has to be on the disk too.
     sync -f "$(docker info -f '{{.DockerRootDir}}')" 2>> "$LOG" || :
@@ -5462,7 +5516,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .wanted .minding .auto-update .seen asked .asked-backup .first .stopped .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .wanted .minding .auto-update .seen asked .asked-backup .first .stopped .stopping .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi

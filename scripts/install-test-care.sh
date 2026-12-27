@@ -282,7 +282,20 @@ fails_here backup
 check "and other commands say so" "grep -q 'stopped on purpose. To put back' '$WORK/out' && stays_stopped"
 does_here start
 check "which undoes it" "runs_with yes && [ ! -e '$WORK/stack/.changing' ] && [ ! -e '$WORK/stack/.stopped' ]"
-does_here stop
+# The power goes once the server itself is stopped, and nothing else is yet.
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$1" in stop) [ -n "\$("$docker" ps -q --filter name=moose-moosed-1)" ] || { kill -KILL "-\$(cat "$WORK/stopping")"; exit 1; } ;; esac
+exec "$docker" "\$@"
+EOF
+chmod +x "$WORK/stand-in/docker"
+PATH="$WORK/stand-in:$PATH" MOOSE_DIR="$WORK/stack" setsid -w sh -c 'echo $$ > "$1/stopping"; exec sh "$1/stack/install.sh" stop' sh "$WORK" > "$WORK/out" 2>&1 < /dev/null || true
+[ -n "$(docker ps -q --filter name=moose-caddy-1)" ] && [ -z "$(docker ps -q --filter name=moose-moosed-1)" ] || { cat "$WORK/out"; echo "FAIL the stop wasn't cut off there"; exit 1; }
+minute
+check "a stop that was cut off half way is finished" "stays_stopped && [ ! -e '$WORK/stack/.stopping' ]"
+docker start moose-postgres-1 >/dev/null
+minute
+check "but not what its owner started by hand of a stopped server" "[ -n \"\$(docker ps -q --filter name=moose-postgres-1)\" ] && [ -e '$WORK/stack/.stopped' ]"
 docker ps -aq --filter label=com.docker.compose.project=moose | xargs docker start >/dev/null
 minute
 check "one that was started by hand is looked after again" "[ ! -e '$WORK/stack/.stopped' ]"
@@ -587,6 +600,11 @@ says_clock 'jumped by 8 days on 19 Dec 2026 at 05:00 UTC, or the server was off 
 check "doctor tells of a clock that jumped, and what to do" "(PATH='$WORK/stand-in:$PATH'; doctor_says ' ! .*clock jumped by 8 days') && grep -q 'timedatectl set-ntp true' '$WORK/out'"
 says_clock ok
 check "and says nothing of one that didn't" "(PATH='$WORK/stand-in:$PATH'; doctor_says 'The database answers') && ! grep -q 'server.s clock' '$WORK/out'"
+# And what it says itself, where the server under test has that line.
+if grep -q '"clock"' crates/server/src/health.rs; then
+    docker exec moose-postgres-1 psql -U moose -qc "INSERT INTO server_settings (name, value) SELECT 'expiry_clock', convert_to(json_build_object('at', n, 'held_since', NULL, 'rest', json_build_object('by', 691200, 'on', n, 'ran', 0))::text, 'UTF8') FROM (SELECT extract(epoch FROM now())::bigint AS n) AS t ON CONFLICT (name) DO UPDATE SET value = excluded.value"
+    check "it tells of what the server itself says of a jump" "doctor_says ' ! The server.s clock jumped by 8 days on .* UTC'"
+fi
 
 chmod 644 "$WORK/stack/.lock"
 does_here backup
@@ -603,4 +621,4 @@ check "a power cut brings back no readable backup that was encrypted" none_reada
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 107 108
+ends_well care 109 110

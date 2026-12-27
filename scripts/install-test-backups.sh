@@ -290,7 +290,25 @@ printf '%s\n' 'MOOSE_X="1" COMPOSE_FILE=compose.yaml:other.yaml' ' export COMPOS
 (cd "$WORK/copy-docker" && sed -i '/ .env$/d' SHA256SUMS && sha256sum .env >> SHA256SUMS)
 if new_here deploy/install.sh restore "$WORK/copy-docker"; then echo "FAIL a readable backup from elsewhere was put back without a word"; exit 1; fi
 check "a readable backup from elsewhere is asked about first" "grep -q 'nothing shows who wrote it' '$WORK/outv' && [ ! -e '$WORK/new/.env' ]"
-(export MOOSE_IMAGE="$IMAGE"; new_here deploy/install.sh restore "$WORK/copy-docker" --yes) || { hide "$WORK/outv"; exit 1; }
+# With the clock behind, numbers given after an earlier restore could come again.
+# One dated later than now stands for that, and so does what was left here.
+mkdir "$WORK/later"
+cp -a "$WORK/copy-docker" "$WORK/later/20990101T000000Z"
+if new_here deploy/install.sh restore "$WORK/later/20990101T000000Z" --yes; then echo "FAIL a backup from a time to come was put back without a word"; exit 1; fi
+check "a backup dated later than now isn't put back where no database is, and what to do is said" "grep -q 'this backup is from 1 Jan 2099.*still to come.*timedatectl set-ntp true.*--wrong-date' '$WORK/outv' && [ ! -e '$WORK/new/.env' ] && ! docker volume inspect moose_postgres >/dev/null 2>&1"
+mkdir -p "$WORK/new/backups"
+cp -a "$WORK/later/20990101T000000Z" "$WORK/new/backups/"
+cp -a "$WORK/copy" "$WORK/new/backups/$(basename "$backup")"
+if new_here deploy/install.sh restore "$WORK/copy-docker" --yes; then echo "FAIL a backup was put back though a later one is here"; exit 1; fi
+check "nor is any where another one here is" "grep -q 'the backup 20990101T000000Z here is from 1 Jan 2099' '$WORK/outv' && [ ! -e '$WORK/new/.env' ]"
+rm -rf "$WORK/new/backups"
+cp "$WORK/copy/.env" "$WORK/new/.env"
+touch -d '2099-01-01 00:00:00 UTC' "$WORK/new/.env"
+if new_here deploy/install.sh restore "$WORK/copy-docker" --yes; then echo "FAIL a backup was put back though the settings are later"; exit 1; fi
+check "nor where the settings here are" "grep -q 'the settings here, .*, are from 1 Jan 2099' '$WORK/outv' && ! docker volume inspect moose_postgres >/dev/null 2>&1"
+rm -f "$WORK/new/.env"
+(export MOOSE_IMAGE="$IMAGE"; new_here deploy/install.sh restore "$WORK/later/20990101T000000Z" --yes --wrong-date) || { hide "$WORK/outv"; exit 1; }
+check "where its owner says that the date is wrong it is, and the numbers don't go by it" "[ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8')::json->>'backup' IS NULL FROM server_settings WHERE name = 'restored'\")\" = t ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "settings for Docker itself aren't taken from a backup" "! grep -q COMPOSE_ '$WORK/new/.env' && grep -q 'settings for Docker itself' '$WORK/outv'"
 gone
 cp -a "$WORK/copy" "$WORK/copy-named"
@@ -307,4 +325,4 @@ MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" >
 check "a restore asks nothing about private mode, but says that strangers will see the server" "grep -q 'strangers will see it' '$WORK/outb5a' && grep -q 'sudo .* private on' '$WORK/outb5a'"
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
-ends_well backups 64
+ends_well backups 68

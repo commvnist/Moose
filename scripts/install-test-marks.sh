@@ -133,6 +133,7 @@ before() { # before <case>
         stop | change | change-fails | restore | restore-fails | *-full-disk) ;;
         stop-refused | restore-refused) : > "$M/refuses" ;;
         stop-refused-with-a-part-down) down caddy; to_start .changing; : > "$M/refuses" ;;
+        stop-again-as-docker-goes-away) down; to_start .stopped; : > "$M/goes-away" ;;
         stop-as-docker-goes-away) : > "$M/goes-away" ;;
         boot-of-one-cut-off-*) down moosed; half ;;
         boot-of-one-to-start-*) down moosed; to_start .changing ;;
@@ -212,7 +213,7 @@ runs_all() { for s in postgres valkey livekit moosed caddy; do [ "$(cat "$M/c/$s
 run() { KILL="$1" MOOSE_DIR="$M/moose" setsid -w sh "$WORK/run.sh" "$2" > "$M/out" 2>&1 < /dev/null; } # run <killed before which step> <case>
 is_well() { # nothing is left to be done, and what runs belongs together
     runs_all || return 1
-    for f in .changing .restoring .stopped .loading good/late; do [ ! -e "$M/moose/$f" ] || { echo "$f is left"; return 1; }; done
+    for f in .changing .restoring .stopped .stopping .loading good/late; do [ ! -e "$M/moose/$f" ] || { echo "$f is left"; return 1; }; done
     [ -e "$M/moose/good/ran" ] || { echo "what runs is noted as never seen running, so no rollback goes to it"; return 1; }
     with="$(cat "$M/runs") $(cat "$M/moose/compose.yaml") $(cat "$M/moose/good/compose.yaml") $(cat "$M/db/moose") $(ls "$M/db" | tr '\n' ' ')"
     case "$1/$with" in
@@ -227,6 +228,7 @@ goes_on() { # goes_on <case>: after what stopped it
     # Before anything goes on: it runs, or a mark says that it doesn't.
     runs_all > /dev/null || [ "$(cat "$M/c/moosed")" = hung ] || [ -e "$M/moose/.changing" ] || [ -e "$M/moose/.stopped" ] || [ -e "$M/moose/.restoring" ] || { echo "it is down, and no mark says so"; runs_all; return 1; }
     case "$1" in *-stopped-meanwhile) [ -e "$M/moose/.stopped" ] && [ "$(cat "$M/c/moosed")" = exited ] || { echo "its owner stopped it, and it isn't"; return 1; } ;; esac
+    case "$1" in stop-again-*) [ -e "$M/moose/.stopped" ] || { echo "it was stopped before, and no longer is"; return 1; } ;; esac
     rm -f "$M/silent" "$M/goes-away" "$M/refuses" "$M/fills"
     if [ "$then" = boot ]; then
         # Docker starts what ran, which takes a moment. A full disk is still full.
@@ -242,6 +244,7 @@ goes_on() { # goes_on <case>: after what stopped it
     if [ -e "$M/moose/.stopped" ]; then
         case "$1" in *stop*) ;; *) echo "nobody stopped it"; return 1 ;; esac
         [ "$(cat "$M/c/moosed")" != running ] || { echo "it was stopped, and runs"; return 1; }
+        ! grep -l running "$M"/c/* || { echo "it was stopped, and that runs on for nothing"; return 1; }
         run 0 start || { echo "it can't be started"; return 1; }
     fi
     run 0 another || { echo "no other command can be given"; return 1; }
@@ -255,7 +258,7 @@ cut_at_each() { # cut_at_each <case>
     ran=0
     PATH="$WORK/bin:$PATH" run 0 "$1" || ran=$?
     steps="$(cat "$M/steps")"
-    case "$1" in *-fails | *-refused* | *-goes-away) [ "$ran" != 0 ] ;; *) [ "$ran" = 0 ] ;; esac && case "$1" in *-meanwhile) ;; *) [ "$steps" -gt 2 ] ;; esac || { cat "$M/out"; echo "FAIL $1 ended with $ran after $steps steps"; return 1; }
+    case "$1" in *-fails | *-refused* | *-goes-away) [ "$ran" != 0 ] ;; *) [ "$ran" = 0 ] ;; esac && case "$1" in *-meanwhile | stop-again-*) ;; *) [ "$steps" -gt 2 ] ;; esac || { cat "$M/out"; echo "FAIL $1 ended with $ran after $steps steps"; return 1; }
     case "$1" in *-refused* | *-goes-away | *-full-disk | *-meanwhile) then=minute; (PATH="$WORK/bin:$PATH"; goes_on "$1") > "$M/why" 2>&1 || { cat "$M/out" "$M/why"; echo "FAIL $1 without a cut"; return 1; } ;; stop*) [ -e "$M/moose/.stopped" ] || { echo "FAIL $1 left no mark"; return 1; } ;; *hangs) ;; *) is_well "$1" > "$M/why" || { cat "$M/out" "$M/why"; echo "FAIL $1 without a cut"; return 1; } ;; esac
     n_cut=1
     while [ "$n" -lt "$steps" ]; do
@@ -280,7 +283,7 @@ cut_at_each() { # cut_at_each <case>
 [ "$#" -gt 0 ] || set -- stop stop-of-one-to-start stop-of-one-cut-off start-of-one-stopped start-of-one-stopped-without-room start-of-one-to-start \
     start-of-one-cut-off start-of-one-cut-off-and-stopped change change-fails change-of-one-stopped restore restore-fails restore-of-one-stopped \
     minute-of-one-to-start minute-of-one-cut-off minute-of-one-that-hangs minute-of-one-started-by-hand another-of-one-started-by-hand minute-of-a-restore minute-of-a-restore-that-was-to-stay \
-    boot-of-one-cut-off-and-stopped-meanwhile boot-of-one-to-start-and-stopped-meanwhile stop-refused stop-refused-with-a-part-down stop-as-docker-goes-away \
+    boot-of-one-cut-off-and-stopped-meanwhile boot-of-one-to-start-and-stopped-meanwhile stop-refused stop-refused-with-a-part-down stop-as-docker-goes-away stop-again-as-docker-goes-away \
     restore-refused restore-on-a-full-disk change-on-a-full-disk
 # Four at a time.
 cases="$*" bad=""
