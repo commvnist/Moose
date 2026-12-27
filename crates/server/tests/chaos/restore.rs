@@ -17,17 +17,17 @@
 //! - Someone who changed their keys since makes their account again.
 //! - Until the owner says that a disk was put back, nothing written in the
 //!   meantime is promised to arrive. Afterwards all of the above holds.
-//!
-//! Nobody changes members, channels or roles before the record is back, as
-//! that page asks.
+//! - Whoever joins or changes something before the record is back waits, and
+//!   gets in or has it done afterwards.
 
 use std::collections::BTreeMap;
 
-use moose_client::{Intent, Restored};
+use moose_client::Restored;
 
+use super::breaker::Breaker;
 use super::clock;
 use super::device::Seat;
-use super::world::World;
+use super::world::{COMMUNITY_CODE, World};
 
 const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -65,7 +65,6 @@ impl World {
     pub async fn put_back(&mut self, host: usize, declared: bool, down: u64, meanwhile: u64) {
         self.let_everyone_in().await;
         self.find_places();
-        let late = self.keep_waiting(host);
         if declared {
             self.hosts[host].stop().await;
         } else {
@@ -97,30 +96,49 @@ impl World {
         // They make their accounts again.
         let homes = (0..self.people.len()).filter(|&p| self.people[p].home == host);
         self.new_keys.extend(homes.collect::<Vec<_>>());
+        let stranger = self.a_stranger_is_first(host).await;
         self.get_the_record_back(host).await;
-        for device in self.devices.iter_mut().filter(|d| late.contains(&d.number)) {
-            device.lines[host].retry_at = 0;
+        if let Some(stranger) = stranger {
+            self.the_stranger_gets_in(stranger).await;
         }
     }
 
-    /// The devices that would still join something at `host` have to wait
-    /// until its record is back.
-    fn keep_waiting(&mut self, host: usize) -> Vec<u64> {
-        let places = &self.places;
-        let joins = |s: &Seat| {
-            s.place.is_some_and(|p| places[p].host == host)
-                && s.is_on_its_way()
-                && !matches!(s.intent, Some(Intent::SignIn))
-        };
-        let mut late = Vec::new();
-        for d in &mut self.devices {
-            if d.seats.iter().any(joins) {
-                d.drop_line(host);
-                d.lines[host].retry_at = u64::MAX;
-                late.push(d.number);
-            }
+    /// Somebody opens an invite to the community before any member's app is
+    /// back. Whatever the server answers, no change may be lost by it.
+    async fn a_stranger_is_first(&mut self, host: usize) -> Option<Breaker> {
+        if host != 0 || self.places[0].gone {
+            return None;
         }
-        late
+        let mut stranger = Breaker::new(format!("new{}", self.told.len()));
+        for _ in 0..3 {
+            let server = self.hosts[0].door().unwrap();
+            stranger.open(server, &self.hosts[0].domain).await;
+            stranger.join(COMMUNITY_CODE).await;
+            self.run(300).await;
+        }
+        Some(stranger)
+    }
+
+    /// Whoever had to wait is let in a few minutes later.
+    async fn the_stranger_gets_in(&mut self, mut stranger: Breaker) {
+        let until = clock::now_ms() + 12 * 60_000;
+        loop {
+            let server = self.hosts[0].door().unwrap();
+            stranger.open(server, &self.hosts[0].domain).await;
+            if stranger.channels().await.is_some() {
+                break;
+            }
+            if clock::now_ms() > until {
+                let name = &stranger.name;
+                self.wrong
+                    .push(format!("{name} isn't let in long after the restore"));
+                break;
+            }
+            stranger.join(COMMUNITY_CODE).await;
+            self.run(5_000).await;
+        }
+        stranger.close();
+        self.breakers.push(stranger);
     }
 
     /// Notes which conversations nothing is promised for any more.
@@ -242,7 +260,7 @@ impl World {
             .flat_map(|d| &d.seats);
         seats
             .filter(|s| s.place.is_some_and(|p| places.contains(&p)))
-            .any(|s| s.restored != Restored::Over)
+            .any(|s| s.restored != Restored::Over && !s.engine.is_removed())
     }
 
     /// Those whom no other app saw join are invited again.

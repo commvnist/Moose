@@ -5,7 +5,7 @@
 import { Folding } from "../folding";
 import type { ChatMessage, Span } from "../protocol";
 import type { Shown } from "../rich";
-import { Made, replaced } from "../sorted";
+import { Made, patched } from "../sorted";
 import { apart, known } from "../threads";
 import { Rows } from "./rows";
 
@@ -23,7 +23,7 @@ export class Listing<E extends { shown: Shown }> {
   /// All of a channel's messages as shown: its `pages`, and those `loaded`
   /// by id.
   shown(pages: ChatMessage[], loaded: ChatMessage[], me: string | undefined, online: boolean, blocked: ReadonlySet<string>): Shown[] {
-    this.fetched = replaced(this.fetched, 0, this.fetched.length, apart(pages, loaded));
+    this.fetched = patched(this.fetched, [{ from: 0, to: this.fetched.length, by: apart(pages, loaded) }]);
     this.all = known(pages, this.fetched);
     return this.folding.take(this.all, me, online, blocked);
   }

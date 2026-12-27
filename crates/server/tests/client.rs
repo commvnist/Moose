@@ -3002,7 +3002,13 @@ async fn a_members_app_giving_back_what_a_suspended_admin_signs_goes_on_sending(
         meddler.pass_on(&mut bob_peer, general, entry).await;
         alongside(&mut owner_peer, bob_peer.run_for(Duration::from_secs(5))).await;
         assert!(!notices(&bob_peer).contains(&&Notice::HidingChanges));
-        assert_eq!(admin.head().await.sequence, head);
+        // The owner's app may have ended what the suspended account could
+        // still send meanwhile, which changes nothing else.
+        let log = admin.entries().await.unwrap();
+        let since = log.iter().skip(head as usize + 1);
+        let mut changes = since.map(|e| pb::CommunityEntry::decode(&e.body[..]).unwrap().change);
+        let renewed = Some(Change::SetCommunity(pb::SetCommunity::default()));
+        assert!(changes.all(|change| change == renewed));
         bob_peer.send(general, case).await;
         // The log goes on without it, and Bob's app with the log.
         head = submitted(&mut admin, &owner, create_channel(case)).await;
@@ -4753,6 +4759,18 @@ impl Meddler {
         this
     }
 
+    /// Has the change ordered, as soon as the server takes one more.
+    async fn submit(&mut self, change: pb::SubmitCommit) {
+        loop {
+            let asked = Request::SubmitCommit(change.clone());
+            let Err(refused) = self.raw.request(asked).await else {
+                return;
+            };
+            assert!(refused.wait_ms > 0, "{refused:?}");
+            tokio::time::sleep(Duration::from_millis(refused.wait_ms.into())).await;
+        }
+    }
+
     async fn commits(&mut self, channel: u64, from_epoch: u64) -> pb::Commits {
         let ask = pb::GetCommits {
             channel,
@@ -4768,10 +4786,15 @@ impl Meddler {
     /// Brings its group to the server's epoch, joining it first if it is in
     /// none.
     async fn follow(&mut self, channel: u64) {
+        let page = self.commits(channel, 0).await;
+        if self.group.as_ref().is_some_and(|g| g.start() != page.start) {
+            // Somebody started it again.
+            self.group = None;
+        }
         let entries = self.raw.entries().await.unwrap();
         let readers =
             |h: moose_core::encryption::Head| Ok(readers_at(&entries, channel, h.sequence));
-        for c in self.commits(channel, 0).await.commits {
+        for c in page.commits {
             if let Some(group) = &mut self.group {
                 if c.epoch == group.epoch() {
                     self.device
@@ -4850,6 +4873,57 @@ impl Meddler {
         p.package
     }
 
+    /// Adds the device of somebody who isn't a member.
+    async fn let_in_a_stranger(&mut self, channel: u64) {
+        self.follow(channel).await;
+        let entries = self.raw.entries().await.unwrap();
+        let mut readers = readers_at(&entries, channel, entries.len() as u64 - 1);
+        let stranger = Person::new();
+        let package = device(&stranger).key_package().unwrap();
+        let (_, key) = moose_core::encryption::key_package_owner(&package).unwrap();
+        readers.devices.insert(key, stranger.id());
+        let mut group = self.group.take().unwrap();
+        let packages = |d: &PublicKey| (*d == key).then(|| package.clone());
+        let commit = self
+            .device
+            .reconcile(&mut group, &readers, &packages, false)
+            .unwrap()
+            .unwrap();
+        let submit = pb::SubmitCommit {
+            channel,
+            epoch: group.epoch(),
+            commit: commit.commit,
+            head_sequence: readers.head.sequence,
+            ..Default::default()
+        };
+        self.submit(submit).await;
+        group.delete(&self.device).unwrap();
+    }
+
+    /// Joins the newest group that has a welcome for it.
+    async fn join_again(&mut self, channel: u64) {
+        let entries = self.raw.entries().await.unwrap();
+        let readers =
+            |h: moose_core::encryption::Head| Ok(readers_at(&entries, channel, h.sequence));
+        for c in self.commits(channel, 0).await.commits.iter().rev() {
+            let ask = pb::GetWelcome {
+                channel,
+                epoch: c.epoch,
+                ..Default::default()
+            };
+            let Ok(Reply::Welcome(w)) = self.raw.request(Request::GetWelcome(ask)).await else {
+                continue;
+            };
+            let hint = moose_core::encryption::commit_head_hint(&c.commit);
+            let joined = self
+                .device
+                .join_shared_at(&w.welcome, &w.tree, hint, readers);
+            self.group = Some(joined.unwrap());
+            return;
+        }
+        panic!("never added");
+    }
+
     /// Takes `victim` out of the group and adds it again by `package`, in
     /// one commit, leaving the welcome out unless `welcome`.
     async fn renew(&mut self, channel: u64, victim: PublicKey, package: &[u8], welcome: bool) {
@@ -4882,10 +4956,7 @@ impl Meddler {
             head_sequence: readers.head.sequence,
             ..Default::default()
         };
-        self.raw
-            .request(Request::SubmitCommit(submit))
-            .await
-            .unwrap();
+        self.submit(submit).await;
     }
 
     /// Answers each request for keys stored in the channel (whose group is
@@ -5011,10 +5082,7 @@ impl Meddler {
             head_sequence: self.raw.head().await.sequence,
             ..Default::default()
         };
-        self.raw
-            .request(Request::SubmitCommit(submit))
-            .await
-            .unwrap();
+        self.submit(submit).await;
     }
 
     /// Replaces the group by one that no device can join.
@@ -5032,10 +5100,7 @@ impl Meddler {
             head_sequence: self.raw.head().await.sequence,
             ..Default::default()
         };
-        self.raw
-            .request(Request::SubmitCommit(submit))
-            .await
-            .unwrap();
+        self.submit(submit).await;
     }
 }
 
@@ -5102,6 +5167,94 @@ async fn a_device_a_member_took_out_is_back_within_seconds_and_is_heard() {
             assert!(!told_unopened(peer), "{:?}", peer.events);
         }
     }
+}
+
+#[tokio::test]
+async fn a_member_who_keeps_letting_strangers_into_a_group_is_named_and_lets_none_in() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    for times in 1..=2 {
+        meddler.let_in_a_stranger(general).await;
+        pass(&mut owner_peer, &mut bob_peer, 1).await;
+        let body = format!("after {times}");
+        alongside(&mut bob_peer, owner_peer.send(general, &body)).await;
+        alongside(&mut owner_peer, bob_peer.text(general, &body)).await;
+        for peer in [&owner_peer, &bob_peer] {
+            let named = told_of_place(peer, general).1;
+            assert_eq!(named, [(meddler.id, 2)][..times - 1]);
+        }
+        meddler.join_again(general).await;
+    }
+}
+
+/// The first evening of a new community: whoever founded it is away, and one
+/// member, who manages nothing, is online as thirty people join, one each
+/// EVERY_MS (500). The server lets one member make only so many changes to a
+/// group's encryption at once. Each stays, or closes the app once they said
+/// hello, so that the one member lets everybody in.
+#[tokio::test]
+async fn a_crowd_that_joins_beside_one_member_reads_and_writes_within_seconds() {
+    for stay in [true, false] {
+        crowd_beside_one_member(stay).await;
+    }
+}
+
+async fn crowd_beside_one_member(stay: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const PEOPLE: usize = 30;
+    let every = std::env::var("EVERY_MS").map_or(500, |v| v.parse().unwrap());
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let mut alice_peer = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    away(owner_peer).await;
+
+    let last = if stay { PEOPLE } else { 0 };
+    let text = |n: usize| format!("from {n}");
+    let (ready, done) = (AtomicUsize::new(1), AtomicUsize::new(0));
+    let waits = std::sync::Mutex::new(vec![]);
+    let (ready, done, waits) = (&ready, &done, &waits);
+    // Each says something once everybody is in, and hears everybody.
+    let talks = async move |n: usize, mut peer: Peer| {
+        let hellos = |p: &Peer| (1..=PEOPLE).all(|n| p.heard(&format!("hello {n}")));
+        while ready.load(Ordering::Relaxed) <= PEOPLE || (n == 0 && !hellos(&peer)) {
+            peer.run_for(Duration::from_millis(100)).await;
+        }
+        peer.send(general, &text(n)).await;
+        while !(0..=last).all(|other| other == n || peer.heard(&text(other))) {
+            peer.run_for(Duration::from_millis(100)).await;
+        }
+        done.fetch_add(1, Ordering::Relaxed);
+        while done.load(Ordering::Relaxed) <= last {
+            peer.run_for(Duration::from_millis(100)).await;
+        }
+        peer.double.commits
+    };
+    let joins = async |n: usize| {
+        tokio::time::sleep(Duration::from_millis(every * n as u64)).await;
+        let began = std::time::Instant::now();
+        let mut peer = Peer::of(&server, &Person::new(), joining()).await;
+        peer.ready(general).await;
+        peer.send(general, &format!("hello {n}")).await;
+        waits.lock().unwrap().push(began.elapsed());
+        ready.fetch_add(1, Ordering::Relaxed);
+        if stay {
+            return talks(n, peer).await;
+        }
+        away(peer).await;
+        0
+    };
+    let crowd = futures_util::future::join_all((1..=PEOPLE).map(joins));
+    let all = futures_util::future::join(talks(0, alice_peer), crowd);
+    let within = Duration::from_millis(every * PEOPLE as u64) + Duration::from_secs(60);
+    let (alices, others) = tokio::time::timeout(within, all).await.expect("all talk");
+    let mut waits = waits.lock().unwrap().clone();
+    waits.sort_unstable();
+    println!(
+        "all stay: {stay}; written after {:?} in the middle, {:?} at most; {alices} changes by the one online, {others:?} by the others",
+        waits[PEOPLE / 2],
+        waits[PEOPLE - 1]
+    );
+    assert!(waits[PEOPLE - 1] < Duration::from_secs(15), "{waits:?}");
 }
 
 /// Also where more devices may read than a group may have for a device that
@@ -5539,7 +5692,7 @@ async fn absent_members(server: &TestServer, members: usize) {
 
 /// To the others it is in the group still: nobody would add it.
 #[tokio::test]
-async fn a_device_taken_out_of_a_large_group_is_back_within_seconds_too() {
+async fn a_device_taken_out_of_a_large_group_is_added_anew_and_later_starts_it_itself() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     absent_members(&server, 4).await;
     let bob = Person::new();
@@ -5549,22 +5702,23 @@ async fn a_device_taken_out_of_a_large_group_is_back_within_seconds_too() {
     let device = owner_peer.engine.device_key();
     let package = meddler.claim(device).await;
     let before = owner_peer.double.commits;
-    for round in 0..4 {
+    // Somebody adds a device anew once an hour.
+    for (round, within) in [20, 75, 90].into_iter().enumerate() {
         meddler.renew(general, device, &package, false).await;
         pass(&mut owner_peer, &mut bob_peer, 0).await;
         let text = format!("while out, round {round}");
         bob_peer.send(general, &text).await;
-        for _ in 0..3 {
-            pass(&mut owner_peer, &mut bob_peer, 3).await;
+        let mut secs = 0;
+        while !owner_peer.heard(&text) {
+            assert!(secs < within, "round {round}: out after {secs} s");
+            pass(&mut owner_peer, &mut bob_peer, 5).await;
+            secs += 5;
         }
-        assert!(owner_peer.heard(&text), "{:?}", owner_peer.events);
-        alongside(
-            &mut bob_peer,
-            owner_peer.send(general, &format!("back {round}")),
-        )
-        .await;
+        println!("round {round}: {secs} s");
+        let text = format!("back {round}");
+        alongside(&mut bob_peer, owner_peer.send(general, &text)).await;
+        assert_eq!(owner_peer.double.commits, before + round, "round {round}");
     }
-    assert_eq!(owner_peer.double.commits, before + 4, "one start each time");
 }
 
 /// Its app state is gone, and the group still lists it. The owner is asked
@@ -13612,10 +13766,21 @@ async fn members_talk_again_once_the_server_went_back_to_before_one_joined() {
 }
 
 /// A restore puts every device out at once. One holds the claim to start
-/// the group again, and is never heard of.
+/// the group again, and is never heard of. In a group small enough that the
+/// server bounds each member's changes, nobody waits for it.
 #[tokio::test]
-async fn a_group_another_device_starts_again_is_left_to_it_for_a_minute() {
+async fn a_large_group_another_device_starts_again_is_left_to_it_for_a_minute() {
+    for large in [false, true] {
+        println!("large: {large}");
+        another_starts_it_again(large).await;
+    }
+}
+
+async fn another_starts_it_again(large: bool) {
     let (server, _owner, mut owner_peer, general) = set_up().await;
+    if large {
+        absent_members(&server, 4).await;
+    }
     let mut other = Meddler::join(&server, &mut owner_peer, general).await;
     owner_peer.engine.disconnected();
     sqlx::query("UPDATE groups SET epoch = epoch + (1 << 20)")
@@ -13633,12 +13798,13 @@ async fn a_group_another_device_starts_again_is_left_to_it_for_a_minute() {
     assert!(!lease.other);
 
     let mut owner_peer = back(&server, owner_peer).await;
-    for ahead in [0, 10_000, 50_000] {
+    let left_alone: &[u64] = if large { &[0, 10_000, 50_000] } else { &[0] };
+    for &ahead in left_alone {
         owner_peer.clock_ahead_ms = ahead;
         owner_peer.run_for(Duration::from_secs(1)).await;
         assert_eq!(owner_peer.double.commits, 0, "{ahead} ms on");
     }
-    owner_peer.clock_ahead_ms = 80_000;
+    owner_peer.clock_ahead_ms = if large { 80_000 } else { 10_000 };
     owner_peer.ready(general).await;
     assert_eq!(owner_peer.double.commits, 1);
 }
@@ -13837,8 +14003,8 @@ async fn members_talk_again_once_the_server_lost_texts_alone() {
     assert_eq!(group_step(&server).await - before, 1, "started once in all");
 }
 
-/// The owner kicked Cleo after the backup; before the owner's app is back,
-/// someone new joins the restored server.
+/// The owner kicked Cleo after the backup; nobody's app is back in the day
+/// that the restored server waits for them, and someone new joins it.
 #[tokio::test]
 async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     let (server, owner, mut a, mut b, general) = with_bob().await;
@@ -13860,6 +14026,16 @@ async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     raw.submit(kick).await.unwrap();
     together(&mut [&mut a], 2).await;
     let server = put_back(server, true).await;
+    sqlx::query(
+        "UPDATE server_settings SET value = convert_to(jsonb_set(
+             convert_from(value, 'UTF8')::jsonb, '{at}', to_jsonb($1::bigint))::text, 'UTF8')
+         WHERE name = 'restored'",
+    )
+    .bind(now_ms() as i64 / 1000 - 2 * 24 * 60 * 60)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let server = server.restart_with(|_| {}).await;
     let mut n = Peer::of(&server, &Person::new(), joining()).await;
     together(&mut [&mut n], 1).await;
 
@@ -13874,6 +14050,62 @@ async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     assert!(!n.heard("for nobody"));
     let community = a.engine.community().unwrap();
     assert!(!community.is_member(&cleo.id()), "the kick stands here");
+}
+
+/// A channel made after the backup, and closed to Cleo, has a group of which
+/// the backup holds nothing. Bob is away until it has begun again.
+#[tokio::test]
+async fn a_group_begun_since_the_backup_begins_again_past_its_lost_steps() {
+    for shared in [true, false] {
+        println!("shared: {shared}");
+        let (server, owner, mut a, mut b, _) = match shared {
+            true => with_bob().await,
+            false => with_bob_per_channel().await,
+        };
+        let cleo = Person::new();
+        let mut c = Peer::of(&server, &cleo, joining()).await;
+        together(&mut [&mut a, &mut b, &mut c], 2).await;
+        back_up(&server).await;
+        let mut admin = Client::login(&server, &owner).await.0;
+        submitted(&mut admin, &owner, create_channel("second")).await;
+        let second = a.channel_after("second").await;
+        let close = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(second)),
+            subject: Some(pb::set_overwrite::Subject::Member(cleo.id().to_vec())),
+            allow: 0,
+            deny: moose_core::permissions::Permissions::VIEW_CHANNEL.0,
+        });
+        submitted(&mut admin, &owner, close).await;
+        together(&mut [&mut a, &mut b, &mut c], 3).await;
+        a.send(second, "lost").await;
+        together(&mut [&mut a, &mut b], 1).await;
+        assert!(b.heard("lost"));
+        let step = async |server: &TestServer| -> Option<i64> {
+            sqlx::query_scalar("SELECT epoch FROM groups WHERE space = 0 AND channel = $1")
+                .bind(second as i64)
+                .fetch_optional(&server.pool)
+                .await
+                .unwrap()
+        };
+        let lost = step(&server).await.expect("a group of its own");
+        b.engine.disconnected();
+
+        let server = put_back(server, true).await;
+        assert_eq!(step(&server).await, None);
+        let mut a = back(&server, a).await;
+        together(&mut [&mut a], 10).await;
+        assert!(step(&server).await.expect("begun again") > lost);
+        let mut b = back(&server, b).await;
+        together(&mut [&mut a, &mut b], 10).await;
+        a.engine.send_text(second, "from a", a.clock());
+        b.engine.send_text(second, "from b", b.clock());
+        together(&mut [&mut a, &mut b], 5).await;
+        for (name, peer) in [("a", &a), ("b", &b)] {
+            for text in ["from a", "from b"] {
+                assert!(peer.heard(text), "{name}, {text}: {:?}", peer.events);
+            }
+        }
+    }
 }
 
 /// As [`history_read_from_a_replica_is_checked_and_nothing_is_sent_to_it`],

@@ -541,3 +541,17 @@ test("the Android app is told the theme as the page opens and whenever it is cho
   await page.reload();
   await expect.poll(themes).toEqual(["dark"]);
 });
+
+test("an invite whose server is still collecting what changed since its backup opens by itself later", async ({ page }) => {
+  await page.clock.install();
+  const says = "This server was put back to a backup and is still collecting what changed since. Try again in a few minutes.";
+  await open(page, "/invite#abc", false, true, { preview: { fails: says, code: "RATE_LIMITED" } });
+  await expect(page.getByRole("heading", { name: "This invite can't be opened right now" })).toBeVisible();
+  await expect(page.getByText(says)).toBeVisible();
+  await page.clock.runFor(31_000);
+  await expect.poll(async () => (await asked(page, "preview")).length).toBe(2);
+  await expect(page.getByText(says)).toBeVisible();
+  await page.workers()[0].evaluate(() => void ((self as unknown as { later: unknown }).later = { name: "Book club", member_count: 3 }));
+  await page.clock.runFor(31_000);
+  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+});

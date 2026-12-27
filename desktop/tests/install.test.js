@@ -379,6 +379,18 @@ test("a version that was put off is still ready, and isn't taken for one that fa
   assert.ok(await next.take(() => false));
 });
 
+test("a look while a version is tried leaves the folder it is tried in, and the next start takes away what is left", async () => {
+  const page = { "1.1.0": offered("1.1.0") };
+  const { installs, dir } = app(page);
+  await installs.open();
+  await installs.look("1.1.0");
+  mkdirSync(path.join(dir, "try-x"));
+  await installs.look();
+  assert.ok(readdirSync(dir).includes("try-x"));
+  await app(page, dir).installs.open();
+  assert.ok(!readdirSync(dir).includes("try-x"));
+});
+
 test("only the app people install for themselves updates itself", () => {
   const image = { platform: "linux", arch: "x64", appImage: "/home/a/Moose.AppImage", appDir: "/tmp/.mount_a", resources: "/tmp/.mount_a/resources" };
   assert.equal(ownFile(image), "moose-linux-x64.AppImage");

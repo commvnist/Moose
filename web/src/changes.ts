@@ -9,14 +9,12 @@
 // was sent is never written to either. The rest is compared by its JSON.
 
 import type { ChatMessage, Screen } from "./protocol";
+import { changes, patched, type Patch } from "./sorted";
 
-/// A list of messages as it changed: the first `keep` and the last `tail`
-/// the page has stay, with `items` between them.
-export interface ListChange {
-  keep: number;
-  items: ChatMessage[];
-  tail: number;
-}
+/// A list of messages as it changed: what comes in the place of what the
+/// page has. An answer in an old thread changes the thread's first message
+/// too: what lies between stays.
+export type ListChange = Patch<ChatMessage>[];
 
 type Lists = Record<number, ChatMessage[]>;
 
@@ -169,14 +167,9 @@ class Memory {
 
 /// How `now` differs from `was`, or null where it doesn't.
 export function listChange(was: ChatMessage[] | undefined, now: ChatMessage[]): ListChange | null {
-  if (!was) return { keep: 0, items: now, tail: 0 };
-  const most = Math.min(was.length, now.length);
-  let keep = 0;
-  while (keep < most && was[keep] === now[keep]) keep += 1;
-  if (keep === was.length && keep === now.length) return null;
-  let tail = 0;
-  while (tail < most - keep && was[was.length - 1 - tail] === now[now.length - 1 - tail]) tail += 1;
-  return { keep, items: now.slice(keep, now.length - tail), tail };
+  if (!was) return [{ from: 0, to: 0, by: now }];
+  const parts = changes(was, now, (m) => m.id);
+  return parts.length === 0 ? null : parts.map((p) => ({ from: p.from, to: p.was, by: now.slice(p.at, p.now) }));
 }
 
 /// The worker's memory of the page: what it has of the server shown.
@@ -205,8 +198,7 @@ function applyTo(was: Record<string, unknown>, change: Change): Record<string, u
         delete all[channel];
         continue;
       }
-      const had = all[channel] ?? [];
-      all[channel] = [...had.slice(0, list.keep), ...list.items, ...had.slice(had.length - list.tail)];
+      all[channel] = patched(all[channel] ?? [], list);
     }
     next[field] = all;
   }

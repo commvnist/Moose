@@ -6,13 +6,13 @@
 import type { ChatMessage } from "./protocol";
 import { editsMessage, fold, shownOf, type Shown } from "./rich";
 import { keepSame, sameShown } from "./log/rows";
-import { byId, changed, placeOf } from "./sorted";
+import { byId, changes, patched, placeOf, type Patch } from "./sorted";
 import { replyCount, replyCounts } from "./threads";
 
 /// How many replies each message has, by its id.
 export type Counts = Pick<ReadonlyMap<number, number>, "get" | "has">;
 
-/// Messages to work out anew from which going through all is no more work.
+/// Changed messages up to which a list is never read anew.
 const MANY = 1000;
 
 const idOf = (m: ChatMessage) => m.id;
@@ -64,27 +64,25 @@ export class Folding {
 
   take(list: ChatMessage[], me: string | undefined, online: boolean, blocked: ReadonlySet<string>): Shown[] {
     const same = me === this.me && online === this.online && blocked === this.blocked;
-    let c = changed(this.list, list);
-    if (same && !c) return this.shown;
+    let parts = changes(this.list, list, idOf);
+    if (same && parts.length === 0) return this.shown;
     // Where most of it is another list, it is read anew.
-    const anew = !this.ordered || me !== this.me || (!!c && c.was - c.from + c.now - c.from > Math.max(MANY, list.length / 2));
+    const anew = !this.ordered || me !== this.me || parts.reduce((n, p) => n + p.was - p.from + p.now - p.at, 0) > Math.max(MANY, list.length / 2);
     if (anew) {
       this.forget();
-      c = changed(this.list, list);
+      parts = changes(this.list, list, idOf);
     }
     const was = this.list;
     this.list = list;
     this.me = me;
     this.online = online;
     this.blocked = blocked;
-    if (c && !inOrder(list, c.from, c.now)) return this.plain();
+    if (!parts.every((p) => inOrder(list, p.at, p.now))) return this.plain();
     const touched = new Set<number>();
-    if (c) {
-      for (let i = c.from; i < c.was; i++) this.note(was[i], "remove", touched);
-      for (let i = c.from; i < c.now; i++) this.note(list[i], "add", touched);
-      this.count(touched);
-    }
-    if (!same || anew || touched.size > MANY) {
+    for (const p of parts) for (let i = p.from; i < p.was; i++) this.note(was[i], "remove", touched);
+    for (const p of parts) for (let i = p.at; i < p.now; i++) this.note(list[i], "add", touched);
+    this.count(touched);
+    if (!same || anew) {
       const next: Shown[] = [];
       for (const m of list) {
         const s = this.one(m);
@@ -202,19 +200,16 @@ export class Folding {
 
   /// What is shown, with messages `ids` worked out anew.
   private renewed(ids: number[]): Shown[] {
-    const parts: Shown[][] = [];
-    let done = 0;
+    const patches: Patch<Shown>[] = [];
     for (const id of ids) {
-      const at = placeOf(this.shown, id, idIn);
-      const old = this.shown[at]?.message.id === id ? this.shown[at] : undefined;
+      const from = placeOf(this.shown, id, idIn);
+      const old = this.shown[from]?.message.id === id ? this.shown[from] : undefined;
       const m = byId(this.list, id, idOf);
       const now = m && this.one(m);
-      if (now ? old && sameShown(old, now) : !old) continue;
-      parts.push(this.shown.slice(done, at));
-      if (now) parts.push([now]);
-      done = old ? at + 1 : at;
+      if (old && now && sameShown(old, now)) continue;
+      patches.push({ from, to: old ? from + 1 : from, by: now ? [now] : [] });
     }
-    return parts.length === 0 ? this.shown : ([] as Shown[]).concat(...parts, this.shown.slice(done));
+    return patched(this.shown, patches);
   }
 }
 

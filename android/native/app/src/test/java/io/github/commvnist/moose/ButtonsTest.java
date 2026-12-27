@@ -32,6 +32,13 @@ public class ButtonsTest {
     }
 
     @Test
+    public void onlyTheAppsOwnProcessTellsAndroidTheTheme() {
+        assertTrue(Themes.knows("io.github.commvnist.moose", "io.github.commvnist.moose"));
+        assertFalse(Themes.knows("io.github.commvnist.moose:room", "io.github.commvnist.moose"));
+        assertFalse(Themes.knows(null, "io.github.commvnist.moose"));
+    }
+
+    @Test
     public void thereAndroidIsntToldTheAppsOwnThemeOnAndroid15() {
         int dark = AppCompatDelegate.MODE_NIGHT_YES, light = AppCompatDelegate.MODE_NIGHT_NO, system = AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM;
         assertEquals(AUTO, Themes.told(dark, AUTO, 35));

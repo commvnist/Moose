@@ -12,6 +12,7 @@ pub mod budget;
 pub mod bus;
 pub mod calls;
 pub mod came_back;
+pub mod collecting;
 pub mod community;
 pub mod config;
 pub mod crashed_calls;
@@ -417,6 +418,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     if !config.network_bans {
         CommunityService::forget_networks(&pool).await?;
     }
+    collecting::forget_old(&pool).await?;
     let community =
         CommunityService::load(pool.clone(), events.clone(), config.domain.clone()).await?;
     doors::note_links(&pool, &config).await?;

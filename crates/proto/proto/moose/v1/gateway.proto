@@ -491,6 +491,10 @@ message Commits {
   // `epoch` once the call has ended (or none began): the next commit must
   // start a new group there.
   uint64 start = 5;
+  // The server bounds how many changes one member may make to this group, so
+  // apps may replace a broken one without waits of their own. Not set by
+  // servers up to 0.17.1, nor for a group of more than 40 devices.
+  bool paced = 6;
 }
 
 // A sealed message (an Envelope) at the group's current epoch. Refused with
@@ -962,6 +966,10 @@ message Error {
   // With DEVICE_REVOKED at sign-in: the newest document this server knows
   // of the identity, which leaves the device out. Absent up to 0.6.2.
   Signed newest_document = 92;
+  // With RATE_LIMITED to a change of a group (SubmitCommit) past what one
+  // member may make or store: when to come back with one, in milliseconds from now.
+  // The change itself is dropped, since the group may move on meanwhile.
+  uint32 wait_ms = 93;
 }
 
 enum ErrorCode {

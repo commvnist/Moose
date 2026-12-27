@@ -107,14 +107,13 @@ export class Rows<E extends { shown: Shown }> {
       [...by, hidden, gap?.after, gap?.before, rooted],
       (part, at) =>
         foldBlocked(part.map(entry), hidden, (above, below, i) => (rooted && at + i === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before)),
-      (c) => {
+      (at, now) => {
         // A run of hidden ones is one row, made whole; the root and the one
         // after it go by their places.
-        if (rooted && c.from < 2) return { from: 0, was: c.was + list.length - c.now, now: list.length };
-        let { from, now } = c;
-        while (from > 0 && hidden(list[from - 1].message)) from -= 1;
+        if (rooted && at < 2) return [0, list.length];
+        while (at > 0 && hidden(list[at - 1].message)) at -= 1;
         while (now < list.length && hidden(list[now].message)) now += 1;
-        return { from, was: c.was + now - c.now, now };
+        return [at, now];
       },
     );
   }
