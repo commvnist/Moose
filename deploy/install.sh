@@ -3673,12 +3673,13 @@ get_after_restore() {
 }
 
 # The server here runs on while the backup is loaded beside it.
+IF_DAMAGED="https://github.com/commvnist/Moose/blob/main/docs/self-hosting.md#if-the-database-itself-is-damaged"
 restore_here() { # restore_here <folder>, with next/ holding what to run then
     local before answer waits
     https_now "$domain"
     before="$HTTPS" BACKUP=""
-    ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || fail "The database doesn't start. $(why_not) $SAFE"
-    waits="$(count_database moose_before)" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
+    ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || fail "The database doesn't start. $(why_not) $SAFE If it is damaged: $IF_DAMAGED"
+    waits="$(count_database moose_before)" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE If it is damaged: $IF_DAMAGED"
     [ "$waits" = 0 ] || fail "The database from before an earlier restore is still here, as moose_before, and would be in the way. The backup made just before that restore holds the same. To delete it: sudo docker exec $(container postgres) dropdb -U moose --force moose_before. $SAFE"
     check_settings
     # What there is now is backed up first, once the server is stopped.
@@ -3701,7 +3702,7 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
         start_stack || say "The server doesn't start again: $(why_not)"
         say "What there is now has to be backed up before a backup takes its place. If that"
         say "can't be done because the database itself is damaged:"
-        say "https://github.com/commvnist/Moose/blob/main/docs/self-hosting.md#if-the-database-itself-is-damaged"
+        say "$IF_DAMAGED"
         ! all_run || say "Your server runs again as it was."
         exit 1
     fi
