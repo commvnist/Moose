@@ -292,9 +292,13 @@ impl TestServer {
         config.media_dir = media_dir();
         // Which may still read the files of this one.
         configure(&mut config);
+        // The link shown first goes on working.
+        let shown = self.claim_token.take();
         drop(self);
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-        Self::start_listening(listener, pool, |c| *c = config).await
+        let mut server = Self::start_listening(listener, pool, |c| *c = config).await;
+        server.claim_token = server.claim_token.take().or(shown);
+        server
     }
 
     /// As [`TestServer::restart_with`] with nothing changed but what
