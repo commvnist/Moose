@@ -692,6 +692,40 @@ test("whoever speaks into a microphone that is gone is told, and speaks again on
   await expect(app.bar).not.toContainText("isn't available");
 });
 
+test("whoever is seen by a camera that is gone is told, and not when it is turned off by hand", async ({ page }) => {
+  const app = await open(page);
+  await talking(app);
+  const camera = app.bar.getByRole("button", { name: "Camera" });
+  /// LiveKit turns the camera off, its picture over either way.
+  const off = () =>
+    app.lk((lk) => {
+      const me = lk.room.localParticipant;
+      lk.camera.stop();
+      me.isCameraEnabled = false;
+      lk.room.handlers.TrackMuted({ source: "camera", track: lk.camera }, me);
+    });
+  const on = async () => {
+    await app.lk((lk) => { lk.room.localParticipant.isCameraEnabled = true; });
+    await camera.click();
+    await expect(camera).toHaveAttribute("aria-pressed", "true");
+  };
+  await app.lk((lk) => {
+    const me = lk.room.localParticipant;
+    me.setCameraEnabled = async (on: boolean) => { me.isCameraEnabled = on; };
+  });
+  await on();
+  await off();
+  await expect(app.bar).toContainText("Your camera isn't available.");
+  await expect(camera).toHaveAttribute("aria-pressed", "false");
+  // On again, it is no longer said to be gone.
+  await on();
+  await expect(app.bar).not.toContainText("isn't available");
+  await camera.click();
+  await off();
+  await expect(camera).toHaveAttribute("aria-pressed", "false");
+  await expect(app.bar).not.toContainText("isn't available");
+});
+
 test("whoever speaks while the system has the microphone is told, until it is back", async ({ page }) => {
   const app = await open(page);
   await talking(app);
