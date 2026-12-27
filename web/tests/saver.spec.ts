@@ -20,6 +20,7 @@ function slowDisk() {
     full: false,
     /// Another tab saved since this one did.
     otherTab: false,
+    waits: () => waiting.length > 0,
     async step() {
       for (let i = 0; i < 100 && waiting.length === 0; i++) await Promise.resolve();
       const write = waiting.shift();
@@ -304,14 +305,16 @@ test("what leaves an engine's state as it was isn't written, unless the save was
   const saver = new Saver(io, () => undefined, 0);
   let how: boolean | "same" = true;
   const soon = () => saver.took(saver, "a", () => how, "soon", [], () => undefined, () => undefined);
-  const later = () => new Promise((resolve) => setTimeout(resolve, 5));
+  // It waits many times as long as the last save took, which is some while
+  // on a busy computer.
+  const later = () => expect.poll(disk.waits).toBe(true);
   soon();
   await later();
   await disk.step();
   expect(disk.whole).toBe(1);
   how = "same";
   soon();
-  await later();
+  await new Promise((resolve) => setTimeout(resolve, 100));
   await expect(disk.step(), "nothing changed").rejects.toThrow("Nothing is being written.");
   soon();
   void saver.save();
