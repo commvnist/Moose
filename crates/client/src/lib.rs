@@ -2444,6 +2444,37 @@ impl Engine {
         self.pump();
     }
 
+    /// Whether an answer is due that may be large, so that nothing else comes
+    /// for a while on a slow line. A call's own don't count: they are small,
+    /// and one is always due where a call is just back.
+    #[must_use]
+    pub fn awaits_much(&self) -> bool {
+        self.requests.values().any(|(pending, _)| {
+            matches!(
+                pending,
+                Pending::MoveSpace { .. }
+                    | Pending::KeepReplica { .. }
+                    | Pending::GatherReports { .. }
+                    | Pending::Entries
+                    | Pending::LogAhead
+                    | Pending::Attestations
+                    | Pending::Statuses { .. }
+                    | Pending::Commits { .. }
+                    | Pending::Welcome { .. }
+                    | Pending::Segments { .. }
+                    | Pending::LeftSegments { .. }
+                    | Pending::Groups
+                    | Pending::ControlRows { .. }
+                    | Pending::History { .. }
+                    | Pending::PinLists { .. }
+                    | Pending::Reports
+                    | Pending::ReportMessage(_)
+                    | Pending::WebhookPosts
+                    | Pending::Deletions { .. }
+            )
+        })
+    }
+
     /// Whether this member, reading a copy, may report its hub out of
     /// reach since `since` (Unix seconds).
     fn may_report(&self, since: u64) -> bool {

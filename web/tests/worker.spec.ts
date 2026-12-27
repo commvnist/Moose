@@ -2789,6 +2789,65 @@ test("a call that is back asks at once whether its server still answers, on what
   expect(await tells(true)).toEqual({ waited: 1, closed: true });
 });
 
+test("a call that is back hurries only its own connection, not one with much on its way, and not twice in a row", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const seen = await app.worker.evaluate(async (home) => {
+    const g = globalThis as any;
+    const own = g.inside.conns.get(home);
+    // Another server's connection, as this one's but for its name.
+    const other = { ...own, host: "other.example", socket: { readyState: 1, bufferedAmount: 0, send() {}, close() {} }, spaces: new Map() };
+    const { setTimeout: wait } = g;
+    let waits: [number, () => void][] = [];
+    g.setTimeout = (act: () => void, ms: number) => (ms >= 4_000 ? waits.push([ms, act]) : wait(act, ms));
+    own.session.call_room = () => {};
+    let much = false;
+    own.session.awaits_much = () => much;
+    /// How long each is given; `dies`: the call's own says nothing.
+    const back = async (dies: boolean) => {
+      waits = [];
+      own.socket.readyState = 1;
+      await g.inside.serve({ op: "callRoom", where: home, channel: 1, devices: [], back: true });
+      await new Promise((done) => wait(done, 50));
+      const given = waits.map(([ms]) => ms);
+      const { socket } = own;
+      if (!dies) own.heard += 1;
+      for (const [, act] of waits) act();
+      await new Promise((done) => wait(done, 50));
+      own.socket = socket;
+      own.signedIn = true;
+      return given;
+    };
+    const seen: Record<string, number[]> = {};
+    g.inside.conns.set("other.example", other);
+    seen.both = await back(false);
+    g.inside.conns.delete("other.example");
+    seen.dead = await back(true);
+    seen.again = await back(true);
+    seen.thrice = await back(false);
+    seen.answered = await back(false);
+    much = true;
+    seen.much = await back(true);
+    seen.muchAgain = await back(true);
+    seen.muchStill = await back(true);
+    seen.muchLast = await back(false);
+    g.setTimeout = wait;
+    return seen;
+  }, HOME);
+  expect(seen).toEqual({
+    both: [4_000, 10_000],
+    dead: [4_000],
+    again: [10_000],
+    thrice: [30_000],
+    answered: [4_000],
+    much: [10_000],
+    muchAgain: [30_000],
+    muchStill: [90_000],
+    muchLast: [160_000],
+  });
+});
+
 test("a call that is back has a connection that waits, or was begun before, made at once", async ({ context }) => {
   await device(context);
   const app = await tab(context);

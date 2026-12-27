@@ -2007,6 +2007,11 @@ interface Conn extends Wakeful {
   /// next frame out asks that, how long the answer may take (`sayWhere`).
   askedAt: number;
   asks: number | null;
+  /// The wait after which it was last taken for dead, unless an answer came
+  /// since: 0 (`patienceWith`). And when it was last begun anew as the
+  /// network changed.
+  gaveUpAfter: number;
+  begunAnewAt: number;
   /// Until when its server asked this device to stay away.
   awayUntil: number;
   /// How this server's machine is doing, told to the owner of its own
@@ -2796,6 +2801,7 @@ function connect(c: Conn) {
     if (c.socket !== ws) return;
     c.heard += 1;
     c.heardAt = Date.now();
+    if (c.gaveUpAfter > 0 && isSound(c)) c.gaveUpAfter = 0;
     clearTimeout(signingIn);
     if (!c.signedIn) signingIn = setTimeout(quiet, SIGN_IN_MS);
     afterKept(() => take(event.data as ArrayBuffer));
@@ -5406,6 +5412,8 @@ function newConn(host: string, into = conns, key = host): Conn {
     heardAt: 0,
     askedAt: 0,
     asks: null,
+    gaveUpAfter: 0,
+    begunAnewAt: 0,
     awayUntil: 0,
     signedInAt: 0,
     spaces: new Map(),
@@ -7616,6 +7624,7 @@ function uploadWaiting(where: string) {
 /// The session that sends for `where`, with what runs after a call on it.
 function sessionOf(where: string): {
   session: Session;
+  conn: Conn;
   host: string;
   screen: { pending: PendingMessage[]; notice: string | null; failures: number };
   flush(): void;
@@ -7624,12 +7633,13 @@ function sessionOf(where: string): {
     const s = findSpace(where);
     const c = s && connOf(s);
     if (!s?.session || !c) return null;
-    return { session: s.session, host: hubOf(s).host, screen: s.screen, flush: () => afterSpace(c, s) };
+    return { session: s.session, conn: c, host: hubOf(s).host, screen: s.screen, flush: () => afterSpace(c, s) };
   }
   const c = conns.get(where);
   const session = c && engineOf(c);
   if (!c || !session) return null;
-  return { session, host: c.community?.host ?? c.host, screen: c.screen, flush: () => flush(c) };
+  const conn = (c.community && connOf(c.community)) ?? c;
+  return { session, conn, host: c.community?.host ?? c.host, screen: c.screen, flush: () => flush(c) };
 }
 
 function uploadAnswered(
@@ -10897,12 +10907,12 @@ function keepOpen() {
   sayWhere((c) => ago(0, c.sentAt, c.signedInAt) >= KEEP_OPEN_MS || ago(0, c.heardAt, c.askedAt, c.signedInAt) >= KEEP_OPEN_MS);
 }
 
-function sayWhere(due: (c: Conn) => boolean, within = ANSWER_MS) {
+function sayWhere(due: (c: Conn) => boolean, within: (c: Conn) => number = () => ANSWER_MS) {
   const now = Date.now();
   for (const c of allConns()) {
     if (!c.signedIn || !c.session || c.socket?.readyState !== WebSocket.OPEN || !due(c)) continue;
     c.sentAt = c.askedAt = now;
-    c.asks = within;
+    c.asks = within(c);
     apart(c.host, c.session, (session) => session.keep_open(now));
     after(c);
   }
@@ -10918,7 +10928,30 @@ const ANSWER_BACK_MS = 10_000;
 /// The same where a call's own connection was just made again: the network
 /// carries, and without its new keys the call is silent.
 const ANSWER_CALL_MS = 4_000;
+/// The waits after one that wasn't enough; from the third on only where an
+/// answer is due that may be large.
+const ANSWER_LONGER_MS = [ANSWER_BACK_MS, 30_000, 90_000, ANSWER_MS];
+/// How long a connection has to stand to count as working.
+const SOUND_AFTER_MS = 30_000;
 const DRAIN_MS = 5_000;
+
+const awaitsMuch = (c: Conn) => sessionsOf(c).some((session) => session.awaits_much());
+
+/// How long `c`, which should answer within `ms`, is given: no less than
+/// `ANSWER_BACK_MS` where something large may be on its way, which counts only
+/// once it is here, and longer than the last time where that wasn't enough. A
+/// slow line would bring the same again and again, and never to its end.
+function patienceWith(c: Conn, ms: number): number {
+  const much = awaitsMuch(c);
+  const wait = much ? Math.max(ms, ANSWER_BACK_MS) : ms;
+  if (wait > c.gaveUpAfter) return wait;
+  const longer = much ? ANSWER_LONGER_MS : ANSWER_LONGER_MS.slice(0, 2);
+  return longer.find((after) => after > c.gaveUpAfter) ?? longer.at(-1)!;
+}
+
+/// Whether the connection made since `c` was last taken for dead has shown
+/// that it works: it stood a while, and brought what was asked of it.
+const isSound = (c: Conn) => c.signedIn && Date.now() - c.signedInAt >= SOUND_AFTER_MS && !awaitsMuch(c);
 
 /// Closes `ws`, just asked something, unless anything comes over it in time,
 /// or what waits to be sent still gets less.
@@ -10929,9 +10962,16 @@ function expectAnswer(c: Conn, ws: WebSocket) {
   const { heard, asks: within } = c;
   c.asks = null;
   const look = (before: number) => {
-    if (c.socket !== ws || c.heard !== heard) return;
+    if (c.socket !== ws) return;
+    if (c.heard !== heard) {
+      c.gaveUpAfter = 0;
+      return;
+    }
     const left = ws.bufferedAmount;
-    if (left >= before || (left === 0 && before === Infinity)) return hangUp(ws);
+    if (left >= before || (left === 0 && before === Infinity)) {
+      if (within < ANSWER_MS) c.gaveUpAfter = within;
+      return hangUp(ws);
+    }
     // All of it sent, the answer may take its time from here.
     setTimeout(() => look(left), left > 0 ? DRAIN_MS : within);
   };
@@ -10940,11 +10980,16 @@ function expectAnswer(c: Conn, ws: WebSocket) {
 
 /// The network is back, or the device awake: connects at once where a wait
 /// is left from before, and asks whether the open connections still work.
-function networkBack(within = ANSWER_BACK_MS) {
+/// `call` is the one whose call was just connected again.
+function networkBack(call?: Conn) {
+  const now = Date.now();
   for (const c of allConns()) {
     if (c.socket) {
       if (c.socket.readyState !== WebSocket.CONNECTING) continue;
-      // Begun on the network that is gone, it could take minutes to fail.
+      // Begun on the network that is gone, it could take minutes to fail;
+      // one begun since then is given its time.
+      if (now >= c.begunAnewAt && now - c.begunAnewAt < ANSWER_BACK_MS) continue;
+      c.begunAnewAt = now;
       c.backoff = 1000;
       closedAnew.add(c.socket);
       hangUp(c.socket);
@@ -10955,7 +11000,7 @@ function networkBack(within = ANSWER_BACK_MS) {
     c.backoff = 1000;
     connect(c);
   }
-  sayWhere(() => true, within);
+  sayWhere(() => true, (c) => patienceWith(c, c === call ? ANSWER_CALL_MS : ANSWER_BACK_MS));
 }
 addEventListener("online", () => networkBack());
 
@@ -17393,7 +17438,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // The call's own connection broke and is back, so the network may be
       // another: the browser doesn't always say so, and without the server
       // the call gets no new keys.
-      if (request.op === "callRoom" && request.back) networkBack(ANSWER_CALL_MS);
+      if (request.op === "callRoom" && request.back) networkBack(at.conn);
       return null;
     }
     case "callNote": {

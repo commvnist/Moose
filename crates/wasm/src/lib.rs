@@ -1938,6 +1938,12 @@ impl Session {
         self.engine.keep_open(now_ms as u64);
     }
 
+    /// Whether an answer is due that may be large: a slow line may bring
+    /// nothing else for a while.
+    pub fn awaits_much(&self) -> bool {
+        self.engine.awaits_much()
+    }
+
     /// When to call [`Session::tick`] next (Unix ms), or undefined.
     pub fn next_wakeup(&self) -> Option<f64> {
         self.engine.next_wakeup().map(|t| t as f64)

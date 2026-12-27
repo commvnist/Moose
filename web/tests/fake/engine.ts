@@ -261,6 +261,9 @@ class Engine {
   view_pending() {
     return false;
   }
+  awaits_much() {
+    return false;
+  }
   /// It wakes for nothing.
   next_wakeup(): number | undefined {
     return undefined;
