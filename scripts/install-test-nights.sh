@@ -268,6 +268,22 @@ check "and is made after" "made"
 : > "$ASKED/backup"
 check "none is made that wasn't asked for" "! made"
 
+# How often a part is asked whether it is well, by a Docker that knows
+# start_interval and by one that doesn't.
+fits() { # fits <version of Docker's API> <whether Compose takes the setting>: what compose.yaml says then
+    cp deploy/compose.yaml "$WORK/compose.yaml"
+    (
+        api="$1" knows="$2"
+        docker() { case "$1" in version) echo "$api" ;; *) cat > /dev/null; [ "$knows" = yes ] ;; esac; }
+        fit_docker "$WORK/compose.yaml"
+    )
+    sed -n '/^x-check:/,/^$/p' "$WORK/compose.yaml" | sed 1d | tr -d '\n'
+}
+often='  interval: 5s  timeout: 5s  retries: 20  start_period: 5m'
+check "a Docker from before start_interval isn't given it, and asks often all the time" "[ \"\$(fits 1.43 yes)\" = '$often' ]"
+check "nor is a Compose from before it" "[ \"\$(fits 1.44 no)\" = '$often' ]"
+check "a newer one takes the file as it is" "fits 1.52 yes > /dev/null && cmp -s deploy/compose.yaml '$WORK/compose.yaml'"
+
 # Backups from while the clock was wrong. They are named by the time.
 at() { date -u -d "$1" +%Y%m%dT%H%M%SZ; }
 made() { rm -rf "$DIR/backups"; for t in "$@"; do mkdir -p "$DIR/backups/$(at "$t")"; echo x > "$DIR/backups/$(at "$t")/postgres.dump"; done; }

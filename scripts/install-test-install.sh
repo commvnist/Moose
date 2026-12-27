@@ -54,6 +54,7 @@ docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 "$CADDY" caddy res
 
 # A resolving domain: installed, served over HTTPS, and a claim link shown.
 MOOSE_DIR="$WORK/stack" sh deploy/install.sh "$DOMAIN" > "$WORK/out2" 2>&1 || { cat "$WORK/out2"; exit 1; }
+check "each part is asked often until it is up, and seldom from then on" "[ \"\$(docker ps -q --filter name=moose- | xargs docker inspect -f '{{if .Config.Healthcheck}}{{.Config.Healthcheck.Interval}} {{.Config.Healthcheck.StartInterval}}{{end}}' | grep . | sort -u)\" = '30s 1s' ]"
 check "the database takes the connections of many server processes" "[ \"\$(query 'SHOW max_connections')\" -ge 300 ]"
 check "claim link printed" "grep -Eq 'https://$DOMAIN/claim#[a-z2-9]{32}\$' '$WORK/out2'"
 check "the script is kept for updates" "[ -f '$WORK/stack/install.sh' ]"
@@ -282,4 +283,4 @@ done
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update --newest > "$WORK/out8b" 2>&1 || { cat "$WORK/out8b"; exit 1; }
 check "update --newest follows new versions again" "[ \"\$(runs)\" = \"\$(docker image inspect -f '{{.Id}}' moose:test-next)\" ]"
 
-ends_well install 84
+ends_well install 85

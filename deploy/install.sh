@@ -876,8 +876,21 @@ fetch() { # fetch <name>
         download "$1" "$NEXT/$1.new" "${size:-1000000}"
         [ "$(sha256sum < "$NEXT/$1.new" | cut -d ' ' -f 1)" = "$sum" ] || not_the_signed "$1"
     fi
+    [ "$1" != compose.yaml ] || fit_docker "$NEXT/$1.new"
     chmod 644 "$NEXT/$1.new"
     mv "$NEXT/$1.new" "$NEXT/$1"
+}
+
+# A Docker before 25, or a Compose of then, doesn't take a file with
+# start_interval. There a part is asked every 5 seconds all the time.
+fit_docker() { # fit_docker <compose.yaml>
+    local api
+    grep -q '^  start_interval:' "$1" || return 0
+    api="$(docker version -f '{{.Server.APIVersion}}' 2>> "$LOG")" || api=""
+    if [ -n "$api" ] && [ "$(printf '%s\n' 1.44 "$api" | sort -V | head -n 1)" = 1.44 ] \
+        && printf 'services:\n  a:\n    image: a\n    healthcheck:\n      test: ["CMD", "a"]\n      start_period: 1m\n      start_interval: 1s\n' \
+        | docker compose -f - config -q >> "$LOG" 2>&1; then return 0; fi
+    sed -i -e '/^  start_interval:/d' -e 's/^  interval: 30s$/  interval: 5s/' -e 's/^  retries: 4$/  retries: 20/' "$1" 2>> "$LOG" || fail "$(no_room) $SAFE"
 }
 
 # The newest version's own script, which knows best which files that version
@@ -1093,7 +1106,7 @@ restart_stuck() {
     (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
     ! was_cut_off || return 0
     lock
-    restart_ill 20 600
+    restart_ill 6 600
     unlock
     [ -z "$RESTARTED" ] || { tell restarted "$(date -u +%FT%TZ)$RESTARTED"; ok "Started again, as it no longer answered:$RESTARTED"; }
 }
@@ -3706,6 +3719,7 @@ restore_new() { # restore_new <folder>
     [ -n "$ran$SOURCE" ] || warn "The backup doesn't say which version ran, so whether $VERSION, which it gets now, is older couldn't be told. If $RELEASES shows a newer one, stop this now with Ctrl-C"
     if [ -n "$keeps" ]; then
         for f in $STACK; do cp "$1/$f" "$NEXT/$f" || fail "The backup has no $f. $SAFE"; done
+        fit_docker "$NEXT/compose.yaml"
     fi
     if ! knows_door "$NEXT" || [ "$(backup_setting MOOSE_PRIVATE)" != true ]; then
         say "The server won't be private, so strangers will see it. You can hide it once"

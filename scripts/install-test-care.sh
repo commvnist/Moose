@@ -162,14 +162,14 @@ does_here backup
 stops_answering() {
     docker kill -s STOP moose-moosed-1 > /dev/null
     i=0
-    until [ "$(docker inspect -f '{{.State.Health.Status}}' moose-moosed-1)" = unhealthy ]; do i=$((i + 1)); [ "$i" -lt 120 ] || { echo "FAIL a stopped server passes for a healthy one"; exit 1; }; sleep 1; done
+    until [ "$(docker inspect -f '{{.State.Health.Status}}' moose-moosed-1)" = unhealthy ]; do i=$((i + 1)); [ "$i" -lt 300 ] || { echo "FAIL a stopped server passes for a healthy one"; exit 1; }; sleep 1; done
 }
 started="$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)"
 stops_answering
 minute
 check "a server that didn't answer for a moment is left alone" "[ \"\$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)\" = '$started' ]"
 # As if that had gone on for minutes.
-sed 's/restart_ill 20 600/restart_ill 3 1/' "$WORK/stack/install.sh" > "$WORK/sooner.sh"
+sed 's/restart_ill 6 600/restart_ill 3 1/' "$WORK/stack/install.sh" > "$WORK/sooner.sh"
 MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
 check "one that goes on not answering is started again, and doctor says so" "docker exec moose-moosed-1 moosed status | grep -q 'database: ok' && told restarted | grep -q 'Z moosed\$' && doctor_says 'a part no longer answered and was started again: moosed'"
 stops_answering
