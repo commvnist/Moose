@@ -133,7 +133,7 @@ test("what a friend is written to by stays in its place once it shows, while the
 
 test("a second press where a row was answered doesn't answer the next one, by mouse or by key", async ({ page }) => {
   const person = (n: number, name: string) => ({ id: n, identity: `${n}`, hex: `0${n}`, name, address: `${name}@here.example`, waiting: false });
-  const people = [person(1, "Ann"), person(2, "Bea"), person(3, "Cem")];
+  const people = [person(1, "Ann"), person(2, "Bea"), person(3, "Cem"), person(4, "Dov")];
   const home = { ...screen.home!, requests: people as never, asked: people.map((p) => ({ ...p, identity: `a${p.id}` })) as never };
   await open(page, { home, atHome: true }, {}, "Your friends");
   // The server takes a while over each answer, and the row goes.
@@ -180,7 +180,11 @@ test("a second press where a row was answered doesn't answer the next one, by mo
     await page.waitForTimeout(300);
     expect(await said(), "key").toBe(++done);
     expect(await page.evaluate(() => document.activeElement!.matches("li, ul"))).toBe(true);
-    await button.click();
+    await press();
+    await expect.poll(said).toBe(++done);
+    await page.waitForTimeout(200);
+    // A screen reader's own press names its button, with no place or another: it counts at once.
+    await button.evaluate((b) => b.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 })));
     await expect.poll(said).toBe(++done);
     await expect(button).toHaveCount(0);
   }

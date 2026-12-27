@@ -494,6 +494,39 @@ test("on a phone, the channel opened has the focus at its name, and the list aga
   await expect(page.getByRole("heading", { name: "design" })).toBeFocused();
 });
 
+test("a second press where a message not sent was removed keeps the next one, and quick presses elsewhere all count", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  await tell(page, (fake) => fake.fail(true));
+  const field = page.locator(".composer textarea");
+  const unsent = page.locator(".message").filter({ has: page.getByRole("button", { name: "Remove" }) });
+  for (const [i, words] of ["first of these", "second of these", "third of these"].entries()) {
+    await field.fill(words);
+    await field.press("Enter");
+    await expect(unsent).toHaveCount(i + 1);
+  }
+  await settled(page);
+  const { x, y, width, height } = (await unsent.last().getByRole("button", { name: "Remove" }).boundingBox())!;
+  const press = () => page.mouse.click(x + width / 2, y + height / 2);
+  await press();
+  await expect(unsent).toHaveCount(2);
+  await press();
+  await page.waitForTimeout(100);
+  await expect(unsent).toHaveCount(2);
+  // One of a row that stays.
+  const row = page.locator('[data-message="29"]');
+  const sent = () => page.evaluate(() => (window as unknown as { pressed: number }).pressed);
+  await page.evaluate(() => {
+    const at = window as unknown as { pressed: number };
+    at.pressed = 0;
+    // Bubbling: only what wasn't dropped.
+    document.addEventListener("click", () => at.pressed++);
+  });
+  await row.hover();
+  const react = (await row.getByRole("button", { name: "Reply", exact: true }).boundingBox())!;
+  for (let i = 1; i <= 4; i++) await page.mouse.click(react.x + react.width / 2, react.y + react.height / 2);
+  await expect.poll(sent).toBe(4);
+});
+
 /// Types while the channels become what `goes` makes of them, and then `back`.
 async function typesOn(page: Page, channel: string, thread: boolean, goes: string, back: string | null) {
   await open(page, "n=30&kind=plain");
