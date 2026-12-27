@@ -355,7 +355,11 @@ export const attachment_sealed_len = (size: number) => size + 16 * Math.max(1, M
 export const attachment_fetch_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
 export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });
 export const public_key_of = () => "device";
-export const recovery_public = (key: string) => `public of ${key}`;
+/// One with a "?" in it is mistyped.
+export const recovery_public = (key: string) => {
+  if (key.includes("?")) throw new Error("not a recovery key");
+  return `public of ${key}`;
+};
 /// What is sealed can be read by a test, and by the worker again.
 const readable = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringify(of)))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
 const readAgain = (text: string) => JSON.parse(decodeURIComponent(escape(atob(text.replaceAll("-", "+").replaceAll("_", "/")))));

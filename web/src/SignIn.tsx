@@ -251,7 +251,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
               <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} autoFocus />
               {first && needs.keyHere && <small className="muted">{KEY_HERE}</small>}
             </label>
-            <Compared client={client} value={compared} disabled={busy} onChange={setCompared} />
+            <Compared client={client} recovery={recovery} value={compared} disabled={busy} onChange={setCompared} />
           </>
         )}
         {first && !byPasskey && (
