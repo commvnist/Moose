@@ -699,47 +699,6 @@ test("on a phone a warning about the account counts as seen once it is in sight,
   await context.close();
 });
 
-/// Has `count` messages arrive in the open channel, as in a busy hour.
-const talk = (page: Page, count: number) =>
-  page.evaluate(async (count) => {
-    const { fake } = window as unknown as { fake: Fake };
-    for (let i = 1; i <= count; i++) {
-      fake.arrive({ text: `talk ${i}` });
-      if (i % 50 === 0) await new Promise((done) => setTimeout(done, 20));
-    }
-  }, count);
-const held = (page: Page) => page.evaluate(() => (window as unknown as { fake: Fake }).fake.held());
-
-test("a conversation left open holds no more than its newest messages, whatever comes, and the others are there to read back", async ({ page }) => {
-  test.slow();
-  await open(page, "n=300&kind=plain");
-  await talk(page, 3000);
-  const newest = page.locator(".message").last();
-  await expect(newest).toContainText("talk 3000");
-  await expect(newest).toBeInViewport();
-  await expect.poll(() => held(page)).toBeLessThanOrEqual(1050);
-  // What went is read again from what the device kept, in its place.
-  await page.locator(".messages").hover();
-  const top = () => page.evaluate(() => {
-    const view = document.querySelector(".messages")!.getBoundingClientRect();
-    const row = [...document.querySelectorAll<HTMLElement>(".log-row")].find((r) => r.getBoundingClientRect().bottom > view.top + 40);
-    return Number(/talk (\d+)/.exec(row?.textContent ?? "")?.[1] ?? 0);
-  });
-  const read: number[] = [];
-  for (let i = 0; i < 60 && (read.at(-1) ?? 3000) > 1500; i++) {
-    await scroll(page, -1500);
-    read.push(await top());
-  }
-  expect(read.at(-1)).toBeLessThanOrEqual(1500);
-  expect(read.every((n, i) => n > 0 && (i === 0 || n < read[i - 1]))).toBe(true);
-
-  // Nobody who reads further up loses the rows they read.
-  const before = await places(page);
-  await talk(page, 1200);
-  await settled(page);
-  expect(await places(page)).toEqual(before);
-});
-
 test("nothing moves once it is drawn as a conversation opens, and the browser counts nothing as having moved", async ({ page }) => {
   await page.addInitScript(() => {
     const seen: { shifts: string[]; moved: string[] } = { shifts: [], moved: [] };
