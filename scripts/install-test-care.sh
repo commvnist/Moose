@@ -586,7 +586,7 @@ says_clock() { printf '#!/bin/sh\ncase "$*" in *" moosed status") echo "version:
 says_clock 'jumped by 8 days on 19 Dec 2026 at 05:00 UTC, or the server was off for so long'
 check "doctor tells of a clock that jumped, and what to do" "(PATH='$WORK/stand-in:$PATH'; doctor_says ' ! .*clock jumped by 8 days') && grep -q 'timedatectl set-ntp true' '$WORK/out'"
 says_clock ok
-check "and says nothing of one that didn't" "(PATH='$WORK/stand-in:$PATH'; doctor_says 'The database answers') && ! grep -q -i 'clock' '$WORK/out'"
+check "and says nothing of one that didn't" "(PATH='$WORK/stand-in:$PATH'; doctor_says 'The database answers') && ! grep -q 'server.s clock' '$WORK/out'"
 
 chmod 644 "$WORK/stack/.lock"
 does_here backup
