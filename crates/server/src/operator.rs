@@ -416,6 +416,8 @@ async fn erase_from_spaces(
         "DELETE FROM member_presence WHERE identity_key = ANY($1)",
         "DELETE FROM attestations WHERE signer = ANY($1)",
         "DELETE FROM member_statuses WHERE member = ANY($1)",
+        "DELETE FROM commit_senders WHERE identity = ANY($1)",
+        "DELETE FROM commit_pace WHERE identity = ANY($1)",
         "INSERT INTO closed_identities (key_hash) SELECT sha256(key) FROM unnest($1::bytea[]) key
          ON CONFLICT DO NOTHING",
         "DELETE FROM identity_rotations WHERE old_identity_key = ANY($1)",

@@ -3907,7 +3907,7 @@ function breaking(
   const who = screen.view?.community?.members.find((m) => m.id === event.by);
   const name = who?.nickname || who?.name || "a member";
   if (!event.signed) {
-    screen.notice = `The encryption of a channel broke ${event.times} times today, each time after a change that this server says was sent by ${name}'s app. Messages there wait until it's repaired. That is only the server's word, and it can be a fault in their app: an update may help. If it goes on, you can remove them.`;
+    screen.notice = `The encryption of a channel broke ${event.times} times today, each time with a change that this server says ${name}'s app sent. Messages there wait until it's repaired. Only the server says who sent it, and the app may simply be faulty. Ask them first whether it's up to date, and see whether this stops while they're offline.`;
     return;
   }
   if (event.times & (event.times - 1)) return;

@@ -48,6 +48,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rustix.workspace = true
 
 [dev-dependencies]
+moose-core = { workspace = true, features = ["spoiling"] }
 moose-client.workspace = true
 moose-bot.workspace = true
 tokio-tungstenite.workspace = true

@@ -1387,13 +1387,15 @@ impl Delivery {
     }
 
     /// Notes whose device sends the change to `group` at `epoch`, and says in
-    /// the server's log whose the last one before a new group was. It may have
-    /// broken the group; nobody can tell here.
+    /// the server's log, of a group that another replaces (`replaced`: the
+    /// epoch it began at), who had started it and whose its last change was.
+    /// Either may have broken it, or neither; nobody can tell here.
     async fn note_sender(
         &self,
         community: &CommunityService,
         session: &Session,
-        (group, epoch, replaces): (u64, u64, bool),
+        (group, epoch): (u64, u64),
+        replaced: Option<u64>,
         tx: &mut sqlx::PgConnection,
     ) -> Result<(), ServerError> {
         let me = session.identity.as_bytes().as_slice();
@@ -1409,41 +1411,45 @@ impl Delivery {
         .bind(me)
         .execute(&mut *tx)
         .await?;
-        if !replaces || epoch == 0 {
+        let Some(start) = replaced.filter(|_| epoch > 0) else {
             return Ok(());
-        }
-        let before: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT identity FROM commit_senders
-             WHERE space = $1 AND group_name = $2 AND epoch = $3 AND identity <> $4",
+        };
+        let before: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT epoch, identity FROM commit_senders
+             WHERE space = $1 AND group_name = $2 AND epoch IN ($3, $4)",
         )
         .bind(sp(community))
         .bind(i(group))
         .bind(i(epoch - 1))
-        .bind(me)
-        .fetch_optional(&mut *tx)
+        .bind(i(start))
+        .fetch_all(&mut *tx)
         .await?;
-        if let Some(sent_by) = before.and_then(|b| PublicKey::from_bytes(&b).ok()) {
-            let name = community
-                .inspect(|c| {
-                    Some(
-                        c.members
-                            .get(&sent_by)?
-                            .identity
-                            .document()
-                            .address
-                            .to_string(),
-                    )
-                })
-                .await
-                .flatten();
-            tracing::warn!(
-                space = community.space(),
-                group,
-                sent_by = name.as_deref().unwrap_or("somebody who left"),
-                "a group's encryption was started anew; if that happens again and again, \
-                 whoever sent the last change before it may have a broken or a changed app"
-            );
+        let of = |epoch: u64| {
+            let (_, by) = before.iter().find(|(e, _)| *e == i(epoch))?;
+            PublicKey::from_bytes(by).ok()
+        };
+        let (started_by, last) = (of(start), of(epoch - 1));
+        let others = [started_by, last].into_iter().flatten();
+        if others.filter(|by| *by != session.identity).count() == 0 {
+            return Ok(());
         }
+        let names = community
+            .inspect(|c| {
+                [started_by, last].map(|by| {
+                    let member = c.members.get(&by?)?;
+                    Some(member.identity.document().address.to_string())
+                })
+            })
+            .await;
+        let [started_by, last_change_by] = names.unwrap_or_default();
+        tracing::warn!(
+            space = community.space(),
+            group,
+            started_by = started_by.as_deref().unwrap_or("unknown"),
+            last_change_by = last_change_by.as_deref().unwrap_or("unknown"),
+            "a group's encryption was started anew; if that happens again and again, one of \
+             these two may have a faulty or a changed app, more likely whoever is named each time"
+        );
         Ok(())
     }
 
@@ -1617,8 +1623,14 @@ impl Delivery {
             }
         })?;
         if kind == Kind::Channel {
-            self.note_sender(community, session, (group, epoch, replaces), &mut tx)
-                .await?;
+            self.note_sender(
+                community,
+                session,
+                (group, epoch),
+                replaces.then_some(start),
+                &mut tx,
+            )
+            .await?;
             self.record_segments(
                 community,
                 &mut tx,

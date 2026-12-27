@@ -200,6 +200,10 @@ pub enum EncryptionError {
     TooLarge,
     #[error("this device holds no epoch key the keyring request asks for")]
     NothingToShare,
+    #[error("this device's part of the welcome lacks keys that the group's tree gives it")]
+    KeysWithheld,
+    #[error("the welcome is for no key package this device holds")]
+    NotWelcomed,
     #[error("MLS: {0}")]
     Mls(String),
 }
@@ -698,6 +702,15 @@ pub fn parse_call_group_id(id: &[u8]) -> Option<(Id, u64)> {
 
 /// One device's MLS state: its keys and every group it is in.
 pub struct Device {
+    /// A changed app: what only adds devices renews the keys above it as well.
+    #[cfg(any(test, feature = "spoiling"))]
+    pub renews: bool,
+    /// Then its welcomes lack the keys above whoever they add.
+    #[cfg(any(test, feature = "spoiling"))]
+    pub withholds: bool,
+    /// And one of them opens by the second of these keys, not the first.
+    #[cfg(any(test, feature = "spoiling"))]
+    pub misdirects: Option<(Vec<u8>, Vec<u8>)>,
     provider: Provider,
     key: SigningKey,
     certificate: Signed,
@@ -724,6 +737,12 @@ impl Device {
             return Err(EncryptionError::BadCredential);
         }
         Ok(Self {
+            #[cfg(any(test, feature = "spoiling"))]
+            renews: false,
+            #[cfg(any(test, feature = "spoiling"))]
+            withholds: false,
+            #[cfg(any(test, feature = "spoiling"))]
+            misdirects: None,
             provider: Provider::new().map_err(mls)?,
             key,
             certificate,
@@ -1036,7 +1055,10 @@ impl Device {
         // device first commits, which in a quiet channel may be never. It says
         // when a package may be used, not who is a member: that says the log.
         let mut join = StagedWelcome::build_from_welcome(&self.provider, &config, welcome)
-            .map_err(mls)?
+            .map_err(|e| match e {
+                WelcomeError::NoMatchingKeyPackage => EncryptionError::NotWelcomed,
+                e => mls(e),
+            })?
             .skip_lifetime_validation();
         // Its signature is checked with the tree.
         let opened = join.processed_welcome();
@@ -1045,7 +1067,10 @@ impl Device {
         if let Some(tree) = tree {
             join = join.with_ratchet_tree(tree);
         }
-        let staged = join.build().map_err(mls)?;
+        let staged = join.build().map_err(|e| match e {
+            WelcomeError::GroupAlreadyExists => EncryptionError::NotWelcomed,
+            e => mls(e),
+        })?;
         let by = staged.welcome_sender().map_err(mls)?;
         let by = self
             .verified
@@ -1072,6 +1097,12 @@ impl Device {
             group.delete(self)?;
             return Err(EncryptionError::Malformed);
         }
+        // Else the first commit that renews the keys above can't be read here,
+        // though whoever makes it does nothing wrong.
+        if !self.holds_its_keys(&group) {
+            group.delete(self)?;
+            return Err(EncryptionError::KeysWithheld);
+        }
         group.head = Some(head);
         group.names_keys = by.ok().zip(names_keys).map(|((by, _), keys)| {
             let one = |which| {
@@ -1086,6 +1117,29 @@ impl Device {
         });
         group.keep_epoch_key(&self.provider)?;
         Ok(group)
+    }
+
+    /// Whether this device holds the key of its own leaf in `group`, and of
+    /// every node above it that doesn't say it lacks it: what others seal the
+    /// group's next secrets to. MLS leaves it to whoever welcomes a device to
+    /// give it those, and OpenMLS takes a welcome that doesn't. A device that
+    /// holds them once goes on doing so with every commit it takes.
+    pub fn holds_its_keys(&self, group: &Group) -> bool {
+        let Some(due) = keys_due(&group.mls) else {
+            return false;
+        };
+        let held: Vec<HeldPair> = (self.provider.storage())
+            .encryption_epoch_key_pairs(
+                group.mls.group_id(),
+                &group.mls.epoch(),
+                group.mls.own_leaf_index().u32(),
+            )
+            .unwrap_or_default();
+        let held = held
+            .iter()
+            .filter_map(|p| p.public_key.tls_serialize_detached().ok());
+        let held: BTreeSet<_> = held.collect();
+        due.iter().all(|key| held.contains(key))
     }
 
     /// The names keys this device carries, as a welcome tells them.
@@ -1249,6 +1303,8 @@ impl Device {
         // and needs no update path; one that removes (which needs a path
         // anyway) or only moves the head sets it in the group context.
         let add_only = removals.is_empty() && !adds.is_empty();
+        #[cfg(any(test, feature = "spoiling"))]
+        let add_only = add_only && !self.renews;
         let aad = if add_only { head_aad(head) } else { vec![] };
         group.mls.set_aad(aad);
         let builder = (group.mls.commit_builder())
@@ -1270,10 +1326,18 @@ impl Device {
                 .map_err(mls)?,
             None => builder,
         };
+        #[cfg(any(test, feature = "spoiling"))]
+        let crypto = &spoiling::Spoiling {
+            withholds: self.withholds,
+            misdirects: self.misdirects.clone(),
+            ..spoiling::Spoiling::of(self)
+        };
+        #[cfg(not(any(test, feature = "spoiling")))]
+        let crypto = self.provider.crypto();
         builder
             .build(
                 self.provider.rand(),
-                self.provider.crypto(),
+                crypto,
                 &DeviceSigner(&self.key),
                 |_| true,
             )
@@ -1822,6 +1886,66 @@ fn leaf_key(leaf: &LeafNode) -> Option<Vec<u8>> {
     Some(key.as_slice().to_vec())
 }
 
+/// A key pair that OpenMLS keeps for a group's epoch: the public half.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HeldPair {
+    public_key: openmls::treesync::EncryptionKey,
+}
+
+impl openmls_traits::storage::Entity<{ openmls_traits::storage::CURRENT_VERSION }> for HeldPair {}
+impl openmls_traits::storage::traits::HpkeKeyPair<{ openmls_traits::storage::CURRENT_VERSION }>
+    for HeldPair
+{
+}
+
+/// The encoded public keys whose private halves this device should hold in
+/// `group`: its leaf's, and those above it that don't list it as unmerged
+/// (RFC 9420, 7.5 and 7.9). `None` for a tree that can't be read.
+fn keys_due(group: &MlsGroup) -> Option<Vec<Vec<u8>>> {
+    let own = group.own_leaf_index().u32();
+    let tree = group.export_ratchet_tree();
+    // OpenMLS lists only the filled nodes: which places those are, only the
+    // encoded tree tells. Leaves stand at even ones, each parent between its
+    // children.
+    let encoded = tree.tls_serialize_detached().ok()?;
+    let encoded = VLBytes::tls_deserialize_exact(&encoded).ok()?;
+    let mut rest = encoded.as_slice();
+    let mut nodes = tree.nodes();
+    let mut there = BTreeMap::new();
+    let mut place = 0u32;
+    while let Some((filled, after)) = rest.split_first() {
+        rest = after;
+        if *filled == 1 {
+            let node = nodes.next()?;
+            rest = rest.get(node.tls_serialized_len()..)?;
+            there.insert(place, node);
+        }
+        place += 1;
+    }
+    let mut at = own * 2;
+    let Some(Node::LeafNode(leaf)) = there.get(&at) else {
+        return None;
+    };
+    let mut due = vec![leaf.encryption_key().tls_serialize_detached().ok()?];
+    let mut level = 0;
+    while (1 << level) < place {
+        at = (at | (1 << level)) & !(1 << (level + 1));
+        level += 1;
+        let Some(Node::ParentNode(parent)) = there.get(&at) else {
+            continue;
+        };
+        let encoded = parent.tls_serialize_detached().ok()?;
+        let (key, mut rest) =
+            encoded.split_at_checked(ENCODED_KEY_SIZE_BYTES + HPKE_PUBLIC_KEY_BYTES)?;
+        VLBytes::tls_deserialize(&mut rest).ok()?;
+        let unmerged = Vec::<u32>::tls_deserialize(&mut rest).ok()?;
+        if !unmerged.contains(&own) {
+            due.push(key.to_vec());
+        }
+    }
+    Some(due)
+}
+
 /// The keys of a group's nodes above its leaves.
 fn parent_keys(group: &MlsGroup) -> Vec<Vec<u8>> {
     let tree = group.export_ratchet_tree();
@@ -1854,6 +1978,11 @@ pub const COMMITS_KEPT_DAYS: u64 = 30;
 /// has published new ones. The groups that hold it go on holding it.
 const PACKAGE_VALID_FOR: u64 = (COMMITS_KEPT_DAYS + 1) * 24 * 60 * 60;
 
+/// For how many seconds a package has to be valid already, for the same
+/// reason: a member whose clock is behind refuses the commit that adds one
+/// from the future. Apps make theirs valid from an hour before.
+const CLOCKS_OFF: u64 = 10 * 60;
+
 /// Whether a commit can add `package` beside leaves and packages with the
 /// keys in `used`, which gets its own if so. MLS refuses a whole commit for
 /// one package that can't be added, so such a package is left out.
@@ -1866,8 +1995,10 @@ fn fits_beside(provider: &Provider, package: &KeyPackage, used: &mut BTreeSet<Ve
     };
     let own = [leaf_key, package.hpke_init_key().as_slice().to_vec()];
     let until = Lifetime::new(PACKAGE_VALID_FOR).not_after();
+    let since = Lifetime::new(0).not_after().saturating_sub(CLOCKS_OFF);
     let fits = package.ciphersuite() == CIPHERSUITE
         && package.life_time().not_after() >= until
+        && package.life_time().not_before() <= since
         && able.versions().contains(&ProtocolVersion::Mls10)
         && able.ciphersuites().contains(&CIPHERSUITE.into())
         && able.credentials().contains(&CredentialType::Basic)
@@ -3761,6 +3892,8 @@ pub use assignment::{
     Assignment, AssignmentChange, GroupMode, NamesMismatch, Placement, SharedGroup, committer_order,
 };
 
+#[cfg(any(test, feature = "spoiling"))]
+mod spoiling;
 #[cfg(test)]
 mod tests;
 
