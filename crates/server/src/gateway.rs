@@ -1949,6 +1949,14 @@ async fn handle(
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },
+        Request::CommitRefused(r) => match app
+            .delivery
+            .commit_refused(community, session, &r, now_seconds())
+            .await
+        {
+            Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
+            Err(f) => to.failure(id, f),
+        },
         Request::GetSegments(g) => match app.delivery.segments(community, session, &g).await {
             Ok(segments) => to.reply(id, Reply::Segments(segments)),
             Err(f) => to.failure(id, f),

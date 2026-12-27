@@ -60,6 +60,7 @@ pub mod sent;
 pub mod servers;
 pub mod shares;
 pub mod spaces;
+pub mod spoiled;
 pub mod status;
 pub mod tickets;
 pub mod trouble;

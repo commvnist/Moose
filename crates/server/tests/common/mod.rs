@@ -45,6 +45,8 @@ pub struct TestServer {
     pub app: std::sync::Arc<moose_server::App>,
     pub stop: Option<tokio::sync::oneshot::Sender<()>>,
     pub task: tokio::task::JoinHandle<()>,
+    /// Someone in the test breaks groups.
+    pub breaks: std::sync::atomic::AtomicBool,
 }
 
 /// A fresh folder for a test server's files, under the system's temporary
@@ -248,6 +250,7 @@ impl TestServer {
             app: started.app,
             stop: Some(stop),
             task,
+            breaks: Default::default(),
         }
     }
 
@@ -314,6 +317,12 @@ impl Drop for TestServer {
     /// Removes the server's media folder, so test runs leave no files.
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.app.config.media_dir);
+        // Whatever else a test does to honest apps (restores, forks, lost
+        // states), none may have a change held against its member.
+        let struck = self.app.events.spoiled.strikes();
+        if !std::thread::panicking() && !self.breaks.load(std::sync::atomic::Ordering::Relaxed) {
+            assert!(struck.is_empty(), "held against honest members: {struck:?}");
+        }
     }
 }
 

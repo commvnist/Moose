@@ -34,6 +34,9 @@ A server takes requests from people and servers nobody vouched for, and what it 
 | Landing a moved conversation | 2 a server; 1 for files | 16 answers read at once, 8 more from slow servers; 4 files, at most 30 seconds each | a slow server, everyone moving here | waits its turn |
 | Keeping copies up to date | 4 a server, 1 if it is slow; 2 a person | 16, 4 more from slow servers | a slow server, other copies | waits its turn |
 | Files | a quarter of what is free, for people who aren't members | 3/4 of the space for conversations outside the community, a quarter of that for members only | anyone in a conversation here, the community's | refused |
+| Saying that a change of a channel's encryption is wrong | 30 a device, then 30 an hour | what 4,096 groups had lately | a member, others' channels | the group untouched for longest is forgotten |
+| Changes to a channel's encryption that most people online refused | 3 a day a member and group | none | a member with a changed app, that channel's readers | the others change it for the rest of the day |
+| Starting a channel's encryption again | 20 a day a member and group | none | the same | the others start it |
 
 ## Who counts as a member when connecting
 

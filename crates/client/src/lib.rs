@@ -60,9 +60,9 @@ use moose_core::community::{
 };
 use moose_core::deletion::{self, MAX_DELETIONS};
 use moose_core::encryption::{
-    Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
+    Assignment, AssignmentChange, Device, EncryptionError, Fault, Group, GroupMode, Head, HeldKey,
     KeyringSecret, LeavingChannel, Opened, ReaderTracker, Readers, WelcomedNamesKeys, commit_frame,
-    group_id, parse_call_group_id, parse_group_id,
+    commit_hash, group_id, parse_call_group_id, parse_group_id,
 };
 use moose_core::identity::Document;
 use moose_core::keys::{PublicKey, Purpose, SigningKey};
@@ -226,6 +226,7 @@ struct Candidate {
     group: Vec<u8>,
     /// The head an add-only commit names, unverified.
     head: Option<Head>,
+    hash: [u8; 32],
 }
 
 impl Candidate {
@@ -241,6 +242,7 @@ impl Candidate {
             epoch: commit.epoch,
             group,
             head: moose_core::encryption::commit_head_hint(&commit.commit),
+            hash: commit_hash(&commit.commit),
         })
     }
 }
@@ -947,6 +949,7 @@ enum Pending {
     },
     /// Asking to be added anew to a slot's group.
     AddAnew,
+    CommitRefused,
     /// Taking the slot's group to start it again.
     RestartLease {
         slot: Id,
@@ -1440,6 +1443,7 @@ fn kept_for(request: &Request) -> Keep {
         | Request::ClaimKeyPackage(_)
         | Request::ClaimCommit(_)
         | Request::AddAnew(_)
+        | Request::CommitRefused(_)
         | Request::ClaimKeyringRequest(_)
         | Request::CallPresence(_)
         | Request::SendMessage(_) => Keep::Soon,
@@ -1496,6 +1500,9 @@ const WEBHOOK_POSTS_PAGE: usize = 20;
 #[derive(Default)]
 struct Slot {
     group: Option<Group>,
+    /// The last commit this device applied, made or was added by, since the
+    /// app opened: its epoch and hash.
+    followed: Option<(u64, [u8; 32])>,
     /// While `group` replaces it (unordered): the group it replaces, kept
     /// in case another commit is ordered first.
     previous: Option<Group>,
@@ -5645,6 +5652,8 @@ impl Engine {
                 let s = self.slots.entry(slot).or_default();
                 if let Some(group) = &mut s.group {
                     group.merge_own_commit(&self.device)?;
+                    let sent = s.sent_commit.as_ref();
+                    s.followed = sent.map(|c| (group.epoch() - 1, commit_hash(c)));
                 }
                 if let Some(previous) = s.previous.take() {
                     previous.delete(&self.device)?;
@@ -5827,7 +5836,7 @@ impl Engine {
                 });
             }
             (Pending::RemoveUpload, Reply::Ok(_)) => {}
-            (Pending::SetWake | Pending::AddAnew, Reply::Ok(_)) => {}
+            (Pending::SetWake | Pending::AddAnew | Pending::CommitRefused, Reply::Ok(_)) => {}
             (Pending::ReportKey, Reply::Ok(_)) => {}
             (Pending::Reports, Reply::Reports(r)) => self.reports(r.reports),
             (Pending::CloseReport, Reply::Ok(_)) => self.fetch_reports(true),
@@ -5979,7 +5988,7 @@ impl Engine {
             Pending::RemoveUpload => {}
             // Asked again later, also of an older server, which may be a
             // newer one by then.
-            Pending::AddAnew => {}
+            Pending::AddAnew | Pending::CommitRefused => {}
             // A server that doesn't take it (an older one) gives this
             // device no wakes until it connects again.
             Pending::SetWake => self.events.push(Event::WakeRefused {
@@ -8171,6 +8180,7 @@ impl Engine {
                 let group = s.group.as_mut().expect("checked above");
                 if sent == commit.commit {
                     group.merge_own_commit(&self.device)?;
+                    s.followed = Some((commit.epoch, commit_hash(&sent)));
                     moved = true;
                     self.added_anew(slot);
                     came.extend(self.hand_on_left(slot));
@@ -8227,10 +8237,13 @@ impl Engine {
                 .and_then(|s| s.group.take())
                 .expect("checked above");
             let before = group.head().map_or(0, |h| h.sequence);
-            let result = self.device.process_commit(&mut group, &commit.commit, |h| {
+            let mut fault = Fault::Unknown;
+            let readers = |h: Head| {
                 self.slot_readers_at(slot, h.sequence)
                     .ok_or(EncryptionError::UnknownHead)
-            });
+            };
+            let result =
+                (self.device).judge_commit(&mut group, &commit.commit, readers, &mut fault);
             // Reading a commit uses up the secret it was sealed with, also
             // where it is refused.
             self.keep(Keep::Now);
@@ -8239,6 +8252,7 @@ impl Engine {
             let by = match result {
                 Ok(by) => by,
                 Err(e) => {
+                    self.refuse_commit(slot, commit, fault);
                     // A group that replaced this one later on is joined; else
                     // this device replaces it, if it may send.
                     if let Some(later) = page
@@ -8269,6 +8283,7 @@ impl Engine {
                 }
             };
             moved = true;
+            s.followed = Some((commit.epoch, commit_hash(&commit.commit)));
             s.beyond = None;
             s.refusals = 0;
             if let Some(group) = s.group.take_if(|g| !g.is_active()) {
@@ -8306,6 +8321,37 @@ impl Engine {
             return Ok(());
         }
         self.follow_log(slot)
+    }
+
+    /// Tells the server that `commit` is wrong for everybody, which counts
+    /// against its author once most say so. Nothing is said by a device that
+    /// may itself be what is wrong: one whose log isn't the server's, or that
+    /// didn't follow the group to that commit since it opened.
+    fn refuse_commit(&mut self, slot: Id, commit: &pb::GroupCommit, fault: Fault) {
+        let followed = self.slots.get(&slot).and_then(|s| s.followed);
+        let Some((epoch, before)) = followed else {
+            return;
+        };
+        if fault == Fault::Unknown
+            || Some(epoch) != commit.epoch.checked_sub(1)
+            || self.is_reading()
+            || self.log_differs()
+            || self.contested()
+        {
+            return;
+        }
+        let Some(c) = &self.community else {
+            return;
+        };
+        let refused = pb::CommitRefused {
+            group: slot,
+            epoch: commit.epoch,
+            before: before.to_vec(),
+            head_sequence: c.head_sequence,
+            head_hash: c.head_hash.to_vec(),
+            unreadable: fault == Fault::Unreadable,
+        };
+        self.request(Pending::CommitRefused, Request::CommitRefused(refused));
     }
 
     /// Drops a group started here whose first commit another commit beat
@@ -8649,6 +8695,7 @@ impl Engine {
                 let told = group.take_names_keys();
                 let s = self.slots.entry(slot).or_default();
                 s.group = Some(group);
+                s.followed = Some((candidate.epoch, candidate.hash));
                 s.unordered = false;
                 s.busy = false;
                 s.traced.clear();

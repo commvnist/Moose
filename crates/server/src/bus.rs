@@ -126,6 +126,8 @@ pub struct Events {
     /// Devices whose connections close so that they publish key packages.
     rejoined: broadcast::Sender<Arc<Rejoined>>,
     shared: Option<Shared>,
+    /// Commits that members refused, of the devices connected here.
+    pub spoiled: crate::spoiled::Spoiled,
 }
 
 /// Devices an identity's newest document removed, or an identity whose
@@ -246,6 +248,7 @@ impl Events {
             revoked,
             rejoined,
             shared,
+            spoiled: Default::default(),
         }
     }
 

@@ -547,6 +547,7 @@ async fn connected(app: &App) -> Vec<(PublicKey, Vec<PublicKey>)> {
 async fn close_ended(app: &App) -> Result<(), sqlx::Error> {
     for (identity, keys) in connected(app).await {
         if shut_out(&app.pool, &keys).await?.is_some() {
+            app.events.spoiled.withdraw(&identity);
             app.events.shut_out(identity);
         }
     }
@@ -585,9 +586,11 @@ pub(crate) async fn watch(app: &App) {
                 .and_then(|k| PublicKey::from_bytes(&k).ok());
             if let Some(ended) = identity {
                 app.doors.changed();
+                app.events.spoiled.withdraw(&ended);
                 app.events.shut_out(ended);
                 for (identity, keys) in connected(app).await {
                     if identity != ended && keys.contains(&ended) {
+                        app.events.spoiled.withdraw(&identity);
                         app.events.shut_out(identity);
                     }
                 }
