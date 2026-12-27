@@ -42,6 +42,8 @@ enum Break {
 /// and of one who may remove members.
 const PACE: (u64, u64) = (10, 10_000);
 const PACE_MANAGING: (u64, u64) = (30, 5_000);
+/// The same for changes that follow somebody else's entry.
+const PACE_FOLLOWING: (u64, u64) = (20, 5_000);
 const PACED_DEVICES: usize = 40;
 /// How long a new group stands against whoever used more of theirs.
 const STANDS_MS: u64 = 3_000;
@@ -86,6 +88,12 @@ struct Setting {
     paced: bool,
     /// So many more members open their app only now and then.
     returning: usize,
+    /// One of the breakers makes entries for the others' changes to follow.
+    fed: bool,
+    /// Each breaker lists devices that nobody has.
+    listing: bool,
+    /// What a page of commits holds.
+    page: usize,
     minutes: u64,
 }
 
@@ -100,6 +108,9 @@ impl Setting {
             managing: false,
             paced: true,
             returning: 0,
+            fed: false,
+            listing: false,
+            page: PAGE_BYTES,
             minutes,
         }
     }
@@ -139,6 +150,10 @@ struct Server {
     answered: BTreeMap<u64, u64>,
     /// When each member's allowance of changes is full again.
     full_at: BTreeMap<usize, u64>,
+    /// The same for changes that follow somebody else's entry.
+    following_full_at: BTreeMap<usize, u64>,
+    /// The newest entry that changed the readers, and whose.
+    entry: (u64, usize),
     refused: usize,
     /// Who started the group, and when.
     started: Option<(usize, u64)>,
@@ -179,6 +194,27 @@ struct World {
     trace: bool,
     /// The breakers have begun.
     armed: bool,
+    /// The server bounds the changes to a group as large as it counts.
+    paced: bool,
+    /// Whom each app names as whose changes broke the group.
+    named: BTreeSet<(usize, PublicKey)>,
+}
+
+/// `e`'s person lists `more` devices that nobody has beside its own.
+fn listing(e: &Engine, version: u64, more: usize) -> (SigningKey, Change) {
+    use moose_core::identity::{issue_device_certificate, next_document};
+    let who = SigningKey::from_seed(&e.keys.identity.to_seed());
+    let nobodys = |_| {
+        let device = SigningKey::generate().public();
+        issue_device_certificate(&who, device, "Phone", 1)
+    };
+    let document = next_document(&who, &e.keys.document, |content| {
+        content.devices.extend((0..more).map(nobodys));
+        content.version = version;
+    });
+    let document = Some(document.unwrap());
+    let change = Change::UpdateIdentity(pb::UpdateIdentity { document });
+    (who, change)
 }
 
 impl World {
@@ -200,6 +236,13 @@ impl World {
             };
             r.write(&who, Change::Join(join), None);
         }
+        if s.listing {
+            for breaker in &others[s.online - s.breakers - 1..s.online - 1] {
+                let (who, change) = listing(breaker, 2, 30);
+                r.write(&who, change, None);
+            }
+        }
+        let counted = r.e.current_readers(r.channel).unwrap().counted();
         let (channel, now) = (r.channel, r.e.now_ms);
         let mut server = Server::default();
         for e in others.iter().chain([&r.e]) {
@@ -251,6 +294,8 @@ impl World {
             returns: vec![],
             starts_back: 0,
             armed: false,
+            paced: s.paced && counted <= PACED_DEVICES,
+            named: BTreeSet::new(),
             trace: std::env::var("TRACE").is_ok(),
         }
     }
@@ -279,6 +324,12 @@ impl World {
                 && let Some(t) = self.texts.iter_mut().find(|t| t.body == m.text)
             {
                 t.heard.entry(n).or_insert(self.now);
+            }
+            if let Event::TakenOut {
+                by, signed: false, ..
+            } = &event
+            {
+                self.named.insert((n, *by));
             }
             if let (true, Event::Failed { message, .. }) = (self.trace, &event) {
                 println!("{:8} {n}: {message}", self.now - self.began());
@@ -359,15 +410,16 @@ impl World {
     }
 
     /// How long one more change of `by`'s waits, if there were too many.
-    fn too_many(&mut self, by: usize) -> Option<u64> {
-        if !self.s.paced || self.s.members > PACED_DEVICES {
+    fn too_many(&mut self, by: usize, starts: bool) -> Option<u64> {
+        if !self.paced {
             return None;
         }
+        let (entry, whose) = self.server.entry;
+        let follows = !starts && entry > self.server.head && whose != by;
         let pace = |n: usize| match n == 0 || (self.s.managing && self.breakers().contains(&n)) {
             true => PACE_MANAGING,
             false => PACE,
         };
-        let (most, each) = pace(by);
         let used = |n: usize, one: u64| {
             let (most, each) = pace(n);
             let left = self
@@ -380,18 +432,27 @@ impl World {
         if let Some((who, at)) = self.server.started
             && who != by
             && self.now < at + STANDS_MS
-            && used(who, 1) <= used(by, 0)
+            && (follows || used(who, 1) <= used(by, 0))
         {
             return Some(at + STANDS_MS - self.now);
         }
-        let full_at = self.server.full_at.entry(by).or_default();
-        let next = (*full_at).max(self.now) + each;
-        if next > self.now + most * each {
-            self.server.refused += 1;
-            return Some(next - self.now - most * each);
+        let ordinary = pace(by);
+        let mut wait = u64::MAX;
+        let own = follows.then_some((&mut self.server.following_full_at, PACE_FOLLOWING));
+        let all = own
+            .into_iter()
+            .chain([(&mut self.server.full_at, ordinary)]);
+        for (allowance, (most, each)) in all {
+            let full_at = allowance.entry(by).or_default();
+            let next = (*full_at).max(self.now) + each;
+            if next <= self.now + most * each {
+                *full_at = next;
+                return None;
+            }
+            wait = wait.min(next - self.now - most * each);
         }
-        *full_at = next;
-        None
+        self.server.refused += 1;
+        Some(wait)
     }
 
     fn stores(&mut self, by: usize, bytes: usize) -> bool {
@@ -413,7 +474,7 @@ impl World {
         {
             return Err((ErrorCode::StaleEpoch, 0));
         }
-        if let Some(wait) = self.too_many(by) {
+        if let Some(wait) = self.too_many(by, start != self.server.start) {
             return Err((ErrorCode::RateLimited, wait));
         }
         let bytes = c.commit.len() + c.welcome.len() + c.tree.len();
@@ -437,6 +498,7 @@ impl World {
             has_welcome: !c.welcome.is_empty(),
             call: false,
             group: 0,
+            sent_by: self.apps[by].identity().to_vec(),
         });
         if !c.welcome.is_empty() {
             let (welcome, tree) = (c.welcome.clone(), c.tree.clone());
@@ -488,14 +550,19 @@ impl World {
                 let fits = |c: &&pb::GroupCommit| {
                     let first = bytes == 0;
                     bytes += c.commit.len();
-                    first || bytes <= PAGE_BYTES
+                    first || bytes <= self.s.page
+                };
+                // The owner is told who sent each.
+                let told = |c: &pb::GroupCommit| pb::GroupCommit {
+                    sent_by: if n == 0 { c.sent_by.clone() } else { vec![] },
+                    ..c.clone()
                 };
                 Reply::Commits(pb::Commits {
-                    commits: from.take(most).take_while(fits).cloned().collect(),
+                    commits: from.take(most).take_while(fits).map(told).collect(),
                     epoch: s.epoch,
                     head_sequence: s.head,
                     start: s.start,
-                    paced: self.s.paced && self.s.members <= PACED_DEVICES,
+                    paced: self.paced,
                     ..Default::default()
                 })
             }
@@ -633,6 +700,21 @@ impl World {
         }
     }
 
+    /// `n` lists one more device, or one less.
+    fn feed(&mut self, n: usize) {
+        let log = self.apps[0].community.as_ref().unwrap();
+        let (sequence, head) = (log.head_sequence + 1, log.head_hash);
+        if self.server.entry.0 >= sequence {
+            // The apps haven't heard of the last one yet.
+            return;
+        }
+        let (who, change) = listing(&self.apps[n], sequence, sequence as usize % 2);
+        let at = self.now / 1000;
+        let entry = moose_core::community::sign_entry(&who, sequence, Some(head), at, change);
+        self.server.entry = (sequence, n);
+        self.tell_all(E::EntryAppended(entry));
+    }
+
     /// One change by the breaker `n`, from what the server told it.
     fn breaks(&mut self, n: usize) {
         if self.s.how == Break::TakeOut {
@@ -640,6 +722,12 @@ impl World {
         }
         if self.s.how == Break::Each && self.server.by_breaker {
             return;
+        }
+        if self.s.fed {
+            if n + 1 == self.s.online {
+                return;
+            }
+            self.feed(self.s.online - 1);
         }
         let (epoch, start) = (self.server.epoch, self.server.start);
         let nothing = self.breaks % 2 == 1;
@@ -652,7 +740,7 @@ impl World {
             channel: self.channel,
             epoch,
             commit,
-            head_sequence: self.server.head,
+            head_sequence: self.server.head.max(self.server.entry.0),
             ..Default::default()
         };
         match self.order(n, &submit) {
@@ -867,6 +955,11 @@ struct Told {
     /// many of them started a new one.
     back_ms: u64,
     starts_back: usize,
+    breaks: usize,
+    /// New groups, the breakers' own too.
+    starts: usize,
+    /// Every breaker was named to the owner, and nobody to anybody else.
+    named: bool,
     /// How often the first app was back, and the longest it was out.
     outs: usize,
     out_ms: u64,
@@ -910,6 +1003,13 @@ fn broken(s: Setting) -> Told {
             .max()
             .unwrap_or(0),
         starts_back: w.starts_back,
+        breaks: w.breaks,
+        starts: w.starts.len(),
+        named: {
+            let breaking = w.breakers().take(s.breakers - usize::from(s.fed));
+            let who = breaking.map(|n| (0, w.apps[n].identity()));
+            who.collect::<BTreeSet<_>>() == w.named
+        },
         outs: w.outs.len(),
         out_ms: (w.outs.iter().copied())
             .chain(w.out_since.map(|since| end - since))
@@ -959,6 +1059,9 @@ fn how_long_texts_wait_while_a_group_is_broken_all_the_time() {
         managing: number("MANAGING", 0) == 1,
         paced: number("PACED", 1) == 1,
         returning: number("RETURNING", 0) as usize,
+        fed: number("FED", 0) == 1,
+        listing: number("LISTING", 0) == 1,
+        page: number("PAGE", PAGE_BYTES as u64) as usize,
         ..Setting::of(
             members,
             number("BREAKERS", 1) as usize,
@@ -975,6 +1078,38 @@ fn a_member_who_breaks_a_group_all_the_time_delays_texts_and_stops_none() {
         let told = broken(Setting::of(members, breakers, Break::Each, 10));
         // One that was never sent counts until the end.
         assert!(told.sent_ms <= most_ms, "a text waited {} ms", told.sent_ms);
+    }
+}
+
+/// Neither by entries that one of two makes for the other's changes to follow,
+/// nor by devices listed that nobody has.
+#[test]
+fn a_member_who_breaks_a_group_has_no_way_round_the_bound() {
+    for (fed, listing) in [(true, false), (false, true)] {
+        let told = broken(Setting {
+            fed,
+            listing,
+            ..Setting::of(12, 1 + usize::from(fed), Break::Each, 10)
+        });
+        assert!(told.sent_ms <= 90_000, "a text waited {} ms", told.sent_ms);
+        assert!(told.named);
+    }
+}
+
+/// As a new group's first commit is where the group is large.
+#[test]
+fn a_group_whose_commits_are_a_page_each_is_started_once_for_each_break() {
+    for paced in [true, false] {
+        let told = broken(Setting {
+            page: 1,
+            paced,
+            ..Setting::of(12, 1, Break::Each, 10)
+        });
+        // Every second break is a new group itself.
+        let most = told.breaks + told.breaks.div_ceil(2) + 1;
+        assert!(told.breaks > 1 && told.starts <= most, "{}", told.starts);
+        assert!(!paced || told.sent_ms <= 45_000, "{} ms", told.sent_ms);
+        assert!(told.named);
     }
 }
 

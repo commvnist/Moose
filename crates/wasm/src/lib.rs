@@ -3320,7 +3320,8 @@ fn host_state_json(s: &pb::HostState) -> Value {
 /// "changed"}`, `{type: "ready", channel}`, `{type: "historyRead", channel,
 /// newest}`, `{type: "place", channel, place: "in" | "out" | "waiting" |
 /// "contested", by}` (`by`, the members who list this device too, only with
-/// "contested"; none once they are gone), `{type: "takenOut", channels, by, times}`,
+/// "contested"; none once they are gone), `{type: "takenOut", channels, by, times,
+/// signed}`,
 /// `{type: "lacksKeys", channel, lacks}`, `{type: "awaits", channel, what:
 /// "ownDevice" | "others" | null}`, `{type: "changeLost", message}`,
 /// `{type: "hostState", ...}` ([`host_state_json`]),
@@ -3360,7 +3361,10 @@ fn event_json(event: &Event) -> Value {
             channels,
             by,
             times,
-        } => json!({"type": "takenOut", "channels": channels, "by": hex(by), "times": times}),
+            signed,
+        } => {
+            json!({"type": "takenOut", "channels": channels, "by": hex(by), "times": times, "signed": signed})
+        }
         Event::HistoryRead { channel, newest } => {
             json!({"type": "historyRead", "channel": channel, "newest": newest})
         }

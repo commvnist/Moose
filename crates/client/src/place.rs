@@ -168,6 +168,9 @@ pub(crate) struct Outside {
     /// The epoch where the group that replaced this device's began, if that
     /// is how it came to be out: everybody may be.
     pub(crate) replaced_at: Option<u64>,
+    /// Who the server says started that group, the log this device's stood at,
+    /// and the epoch: noted if it lets this device in nowhere.
+    pub(crate) started_by: Option<(PublicKey, u64, u64)>,
     /// A member took this device alone out of a group past
     /// [`RESTART_DEVICES`].
     put_out: bool,
@@ -177,8 +180,12 @@ pub(crate) struct Outside {
     ask_at: Option<u64>,
     asked_ms: Option<u64>,
     /// Who took this device out without a reason in the log, or made a change
-    /// everybody must refuse, and when.
-    taken: Vec<(PublicKey, u64)>,
+    /// everybody must refuse, when, and at which epoch: one that waits to be
+    /// replaced is read again and again.
+    taken: Vec<(PublicKey, u64, u64)>,
+    /// Who the server says sent a change the group was given up for, as
+    /// above.
+    sent: Vec<(PublicKey, u64, u64)>,
     /// Told once this device is back: by whom, and how often.
     untold: Option<(PublicKey, usize)>,
 }
@@ -307,6 +314,51 @@ pub(crate) struct Seek {
     pub(crate) found: Vec<Candidate>,
     /// If there is none, this device starts a group.
     pub(crate) starts: bool,
+    pub(crate) unread: Option<Unread>,
+}
+
+/// Who the server says sent the change that this device gave its group up
+/// for: groups given up after further ones of theirs, while this device was
+/// away, count as well.
+pub(crate) struct Unread {
+    pub(crate) by: PublicKey,
+    /// The log the group stood at.
+    pub(crate) before: u64,
+    /// Who sent the last commit looked at.
+    last: Vec<u8>,
+    /// A new group was seen: the first one is for the change counted already.
+    first_seen: bool,
+}
+
+impl Unread {
+    pub(crate) fn of(by: PublicKey, before: u64) -> Self {
+        Self {
+            by,
+            before,
+            last: vec![],
+            first_seen: false,
+        }
+    }
+
+    /// The changes of theirs after which others started further groups.
+    pub(crate) fn more<'a>(
+        &mut self,
+        slot: Id,
+        commits: impl Iterator<Item = &'a pb::GroupCommit>,
+    ) -> Vec<u64> {
+        let mut more = vec![];
+        for commit in commits {
+            let by = self.by.as_bytes().as_slice();
+            if crate::replaces(slot, commit) && commit.sent_by != by {
+                let first = !std::mem::replace(&mut self.first_seen, true);
+                if !first && self.last == by {
+                    more.push(commit.epoch - 1);
+                }
+            }
+            self.last.clone_from(&commit.sent_by);
+        }
+        more
+    }
 }
 
 impl Seek {
@@ -318,6 +370,7 @@ impl Seek {
             log,
             found: vec![],
             starts,
+            unread: None,
         }
     }
 }
@@ -405,7 +458,7 @@ impl Engine {
 
     fn devices(&self, slot: Id) -> usize {
         let readers = self.current_readers(self.lead(slot));
-        readers.map_or(0, |r| r.devices.len())
+        readers.map_or(0, |r| r.counted())
     }
 
     /// Whether the server bounds how many changes one member makes to the
@@ -716,6 +769,7 @@ impl Engine {
             out.start_at = None;
             out.group_head = None;
             out.replaced_at = None;
+            out.started_by = None;
             out.put_out = false;
             out.look_at = None;
             out.ask_at = None;
@@ -757,7 +811,7 @@ impl Engine {
     /// the change's own head, hold it: it keeps the keys it held.
     pub(crate) fn taken_out(&mut self, slot: Id, group: &Group, readers: &Readers) {
         Self::keep_keys(&mut self.channels, group);
-        if readers.devices.len() > RESTART_DEVICES {
+        if readers.counted() > RESTART_DEVICES {
             // Kept to read by, and no reason to start a group this large
             // before others were asked to add it.
             for channel in group.channels() {
@@ -772,23 +826,67 @@ impl Engine {
     /// the group it leads to: kept to tell the person, unless there was a
     /// reason. A member who came back since has their devices added anew, and
     /// an app may take a device that another member lists for that member's.
-    pub(crate) fn note_meddling(&mut self, slot: Id, by: PublicKey, before: u64) {
+    pub(crate) fn note_meddling(&mut self, slot: Id, by: PublicKey, before: u64, epoch: u64) {
+        if self.has_reason(by, before) {
+            return;
+        }
+        let now = self.now_ms;
+        let out = &mut self.slots.entry(slot).or_default().outside;
+        out.taken.retain(|(_, at, _)| now < at + DAY_MS);
+        if out.taken.iter().any(|(_, _, e)| *e == epoch) {
+            return;
+        }
+        out.taken.push((by, now, epoch));
+        let times = out.taken.iter().filter(|(who, ..)| *who == by).count();
+        if times >= TAKEN_OUT_TOLD {
+            out.untold = Some((by, times));
+        }
+    }
+
+    /// Whether there may be a good reason for what `by` did to a group that
+    /// stood at the log entry `before`.
+    fn has_reason(&self, by: PublicKey, before: u64) -> bool {
         let me = self.identity();
         let returned = self
             .community
             .as_ref()
             .and_then(|c| c.members.get(&me))
             .is_none_or(|m| m.joined_sequence > before);
-        if by == me || returned || self.contested_since(before) {
+        by == me || returned || self.contested_since(before)
+    }
+
+    /// The slot's group was given up for changes at `epochs` that nobody can
+    /// read and that the server says `by` sent. It says so only to those who may
+    /// remove members, who are told at once: until somebody does, the group may
+    /// be broken more than it works.
+    pub(crate) fn note_sent(&mut self, slot: Id, by: PublicKey, before: u64, epochs: &[u64]) {
+        if self.has_reason(by, before) {
             return;
         }
         let now = self.now_ms;
-        let out = &mut self.slots.entry(slot).or_default().outside;
-        out.taken.retain(|(_, at)| now < at + DAY_MS);
-        out.taken.push((by, now));
-        let times = out.taken.iter().filter(|(who, _)| *who == by).count();
-        if times >= TAKEN_OUT_TOLD {
-            out.untold = Some((by, times));
+        let sent = &mut self.slots.entry(slot).or_default().outside.sent;
+        sent.retain(|(_, at, _)| now < at + DAY_MS);
+        let count = |sent: &[(PublicKey, u64, u64)]| {
+            let theirs = sent.iter().filter(|(who, ..)| *who == by);
+            theirs.count()
+        };
+        let earlier = count(sent);
+        for epoch in epochs {
+            if !sent.iter().any(|(_, _, e)| e == epoch) {
+                sent.push((by, now, *epoch));
+            }
+        }
+        let times = count(sent);
+        // The second time, the fourth, the eighth and so on.
+        let due = |t: usize| t >= TAKEN_OUT_TOLD && t.is_power_of_two();
+        if (earlier + 1..=times).any(due) {
+            let channels = self.slot_channels(slot);
+            self.events.push(Event::TakenOut {
+                channels,
+                by,
+                times,
+                signed: false,
+            });
         }
     }
 
@@ -973,6 +1071,7 @@ impl Engine {
                 channels,
                 by,
                 times,
+                signed: true,
             });
         }
     }
@@ -999,10 +1098,16 @@ impl Engine {
         let readers = self
             .readers_with_me(self.lead(slot))
             .filter(|r| may && self.holds_me(r));
-        let Some(devices) = readers.map(|r| r.devices.len()) else {
+        let Some((devices, large)) =
+            readers.map(|r| (r.devices.len(), r.counted() > RESTART_DEVICES))
+        else {
             self.ask_to_add_anew(slot);
             return self.idle(slot);
         };
+        let s = self.slots.entry(slot).or_default();
+        if let Some((by, before, epoch)) = s.outside.started_by.take() {
+            self.note_sent(slot, by, before, &[epoch]);
+        }
         // No other device may read here, so none will ever add this one: an
         // identity that was the channel's only reader moved to new keys,
         // say.
@@ -1053,7 +1158,7 @@ impl Engine {
         s.outside.start_at = Some((wait, at));
         self.tell_awaits(slot);
         let others = matches!(wait, WaitFor::Turns | WaitFor::Own);
-        if others && devices > RESTART_DEVICES {
+        if others && large {
             // To the others it may be in there still. That one of them adds it
             // anew costs everybody far less than a new group.
             if !self.log_differs() {
@@ -1712,6 +1817,87 @@ pub(crate) mod tests {
         for bounded in [false, true] {
             nobody_can_change_it(bounded);
         }
+    }
+
+    #[test]
+    fn a_device_let_in_by_a_commit_past_the_page_finds_it() {
+        let (mut r, _) = four();
+        let channel = r.channel;
+        r.e.slots.entry(channel).or_default().group = None;
+        r.e.sync_slot(channel);
+        r.e.pump();
+        let mut page = |commits: Vec<pb::GroupCommit>| {
+            r.requests();
+            r.answer(
+                |p| matches!(p, Pending::Commits { .. }),
+                Reply::Commits(pb::Commits {
+                    epoch: 9,
+                    start: 6,
+                    commits,
+                    ..Default::default()
+                }),
+            );
+            r.e.pump();
+            let asked = r.requests().into_iter().filter_map(|(_, q)| match q {
+                Request::GetCommits(g) => Some((g.from_epoch, "commits")),
+                Request::GetWelcome(w) => Some((w.epoch, "welcome")),
+                _ => None,
+            });
+            asked.collect::<Vec<_>>()
+        };
+        let commit = |epoch: u64, start: u64, has_welcome: bool| {
+            let mut commit = vec![0, 1, 0, 2, 16];
+            commit.extend(moose_core::encryption::group_id(channel, start));
+            commit.extend((epoch - start).to_be_bytes());
+            commit.extend([3, 0, 0, 0]);
+            pb::GroupCommit {
+                epoch,
+                commit,
+                has_welcome,
+                ..Default::default()
+            }
+        };
+        assert_eq!(page(vec![commit(0, 0, true)]), [(6, "commits")]);
+        assert_eq!(page(vec![commit(6, 6, true)]), [(7, "commits")]);
+        assert_eq!(page(vec![commit(7, 6, false)]), [(8, "commits")]);
+        assert_eq!(page(vec![commit(8, 6, true)]), [(8, "welcome")]);
+    }
+
+    #[test]
+    fn groups_given_up_after_one_persons_changes_are_counted_while_a_device_is_away() {
+        let [one, two, three] = [1, 2, 3].map(|n| SigningKey::from_seed(&[n; 32]).public());
+        let commit = |epoch: u64, starts: bool, by: PublicKey| {
+            let start = if starts { epoch } else { 0 };
+            let mut commit = vec![0, 1, 0, 2, 16];
+            commit.extend(moose_core::encryption::group_id(7, start));
+            commit.extend((epoch - start).to_be_bytes());
+            commit.extend([3, 0, 0, 0]);
+            pb::GroupCommit {
+                epoch,
+                commit,
+                sent_by: by.to_vec(),
+                ..Default::default()
+            }
+        };
+        let mut unread = Unread::of(one, 0);
+        // The first new group is for the change that this device met.
+        let first = [commit(5, false, one), commit(6, true, two)];
+        assert_eq!(unread.more(7, first.iter()), [0; 0]);
+        let then = [
+            commit(7, false, one),
+            commit(8, true, three),
+            commit(9, true, one),
+        ];
+        assert_eq!(unread.more(7, then.iter()), [7]);
+        // On another page, and one after somebody else's change.
+        let last = [
+            commit(10, true, two),
+            commit(11, false, three),
+            commit(12, true, two),
+            commit(13, false, one),
+            commit(14, false, two),
+        ];
+        assert_eq!(unread.more(7, last.iter()), [9]);
     }
 
     #[test]

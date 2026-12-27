@@ -5975,6 +5975,148 @@ async fn a_new_group_stands_for_seconds_against_who_changed_as_much_and_not_agai
     unreadable_change_of(carol, channel, 6, 7).await.unwrap();
 }
 
+/// `who` lists `more` devices that nobody has beside their own.
+async fn lists_devices(who: &Person, client: &mut Client, version: u64, more: usize) {
+    use moose_core::identity::{issue_device_certificate, next_document};
+    let nobodys = |_| {
+        let device = SigningKey::generate().public();
+        issue_device_certificate(&who.identity, device, "Phone", 1)
+    };
+    let document = next_document(&who.identity, &who.document(1, vec![]), |content| {
+        content.devices.extend((0..more).map(nobodys));
+        content.version = version;
+    });
+    let document = Some(document.unwrap());
+    let change = Change::UpdateIdentity(pb::UpdateIdentity { document });
+    client.submit_change(&who.identity, change).await;
+}
+
+/// Where one person makes them for another's changes to follow.
+#[tokio::test]
+async fn changes_that_follow_somebody_elses_entries_are_bounded_as_well() {
+    let mut room = Room::of(2).await;
+    let (channel, mut epoch) = (room.channel, 1);
+    let [(_, bob), (carol, carols)] = &mut room.others[..] else {
+        panic!("two others");
+    };
+    let started = std::time::Instant::now();
+    let refused = loop {
+        lists_devices(carol, carols, epoch + 1, (epoch % 2) as usize).await;
+        match unreadable_change(bob, channel, epoch).await {
+            Ok(()) => epoch += 1,
+            Err(refused) => break refused,
+        }
+        assert!(epoch < 60, "no bound");
+    };
+    assert_eq!(refused.code(), ErrorCode::RateLimited);
+    assert!((1..=5_000).contains(&refused.wait_ms), "{refused:?}");
+    use moose_server::delivery::{COMMITS_AT_ONCE, FOLLOWING_AT_ONCE};
+    let both = (COMMITS_AT_ONCE + FOLLOWING_AT_ONCE) as u64;
+    let more = started.elapsed().as_secs() * 3 / 10 + 2;
+    assert!((both..=both + more).contains(&(epoch - 1)), "{epoch}");
+}
+
+#[tokio::test]
+async fn a_new_group_stands_against_changes_that_follow_an_entry_but_its_starters() {
+    let mut room = Room::of(2).await;
+    let channel = room.channel;
+    let [(bobs, bob), (_, carol)] = &mut room.others[..] else {
+        panic!("two others");
+    };
+    // Carol made more changes than Bob, who could end her group at once.
+    for epoch in 1..4 {
+        unreadable_change(carol, channel, epoch).await.unwrap();
+    }
+    unreadable_change_of(carol, channel, 4, 4).await.unwrap();
+    lists_devices(&room.owner, &mut room.client, 2, 1).await;
+    let answer = unreadable_change_of(bob, channel, 4, 5).await;
+    let refused = answer.unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::RateLimited);
+    assert!((1..=3_000).contains(&refused.wait_ms), "{refused:?}");
+    lists_devices(bobs, bob, 2, 1).await;
+    unreadable_change_of(carol, channel, 4, 5).await.unwrap();
+}
+
+#[tokio::test]
+async fn what_was_counted_before_the_clock_was_set_back_holds_nobody_up() {
+    let mut room = Room::of(2).await;
+    let (channel, at_once) = (room.channel, moose_server::delivery::COMMITS_AT_ONCE as u64);
+    let [(_, bob), (_, carol)] = &mut room.others[..] else {
+        panic!("two others");
+    };
+    unreadable_change_of(carol, channel, 1, 1).await.unwrap();
+    // An hour back: Carol's group began in the future.
+    let back = "UPDATE commit_pace SET full_at = full_at + interval '1 hour',
+                    following_full_at = following_full_at + interval '1 hour',
+                    counted_at = counted_at + interval '1 hour',
+                    started_at = started_at + interval '1 hour'";
+    sqlx::raw_sql(back)
+        .execute(&room.server.pool)
+        .await
+        .unwrap();
+    for epoch in 2..2 + at_once {
+        unreadable_change_of(bob, channel, 1, epoch).await.unwrap();
+    }
+    let answer = unreadable_change_of(bob, channel, 1, 2 + at_once).await;
+    assert_eq!(answer.unwrap_err().code(), ErrorCode::RateLimited);
+    // By less than a full allowance, too.
+    let back = back.replace("1 hour", "20 seconds");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(back))
+        .execute(&room.server.pool)
+        .await
+        .unwrap();
+    let at = 2 + at_once;
+    unreadable_change_of(bob, channel, 1, at).await.unwrap();
+}
+
+#[tokio::test]
+async fn devices_one_member_lists_do_not_take_a_channel_over_the_line() {
+    let mut room = Room::of(3).await;
+    let channel = room.channel;
+    let (who, client) = &mut room.others[0];
+    lists_devices(who, client, 2, 30).await;
+    let (who, client) = &mut room.others[1];
+    lists_devices(who, client, 2, 30).await;
+    assert!(room_paced(client, channel).await);
+    // Many people do.
+    for _ in 0..moose_server::delivery::PACED_DEVICES - 5 {
+        room.join().await;
+    }
+    assert!(!room_paced(&mut room.client, channel).await);
+}
+
+/// Whose device sent a change is told to those who may remove members, and
+/// kept for a week.
+#[tokio::test]
+async fn who_sent_a_change_is_told_to_those_who_may_remove_members_only() {
+    let mut room = Room::of(2).await;
+    let channel = room.channel;
+    let bobs = room.others[0].0.id().to_vec();
+    let told = async |client: &mut Client| {
+        let ask = pb::GetCommits {
+            channel,
+            ..Default::default()
+        };
+        match client.request(Request::GetCommits(ask)).await.unwrap() {
+            Reply::Commits(page) => (page.commits.last().unwrap()).sent_by.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    unreadable_change(&mut room.others[0].1, channel, 1)
+        .await
+        .unwrap();
+    assert_eq!(told(&mut room.client).await, bobs);
+    for (_, client) in &mut room.others {
+        assert_eq!(told(client).await, [0; 0]);
+    }
+    // A server of before stored none.
+    sqlx::query("DELETE FROM commit_senders")
+        .execute(&room.server.pool)
+        .await
+        .unwrap();
+    assert_eq!(told(&mut room.client).await, [0; 0]);
+}
+
 // -- Tokens of an account that ended ----------------------------------------
 
 #[tokio::test]
