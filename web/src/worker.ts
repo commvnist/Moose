@@ -624,7 +624,7 @@ function hearDoorSoon(c: Conn) {
   setTimeout(() => {
     if (c.socket !== socket || !c.signedIn || doorOf(c.host)) return;
     closedForDoor.add(socket);
-    socket.close();
+    hangUp(socket);
   }, HEAR_DOOR_MS);
 }
 
@@ -2694,6 +2694,18 @@ function afterKept(act: () => void) {
 /// How long a server may say nothing while a connection is made and signed in.
 const SIGN_IN_MS = 45_000;
 
+/// What each connection does as it ends.
+const endings = new WeakMap<WebSocket, () => void>();
+
+/// Closes `ws` and takes it as ended at once: the browser waits for the other
+/// side to agree, a minute and more where that is gone, and nothing would
+/// connect until then. Not within the caller's own step, which may still be
+/// at work on what the connection brought.
+function hangUp(ws: WebSocket) {
+  ws.close();
+  queueMicrotask(() => endings.get(ws)?.());
+}
+
 function connect(c: Conn) {
   if (!c.session || c.closed) return;
   c.retryTimer = null;
@@ -2724,30 +2736,36 @@ function connect(c: Conn) {
     }
     // Each conversation's session takes only its own space's frames. One
     // that refuses a frame, or breaks on it, keeps it from no other.
+    let bad = false;
     for (const session of sessionsOf(c)) {
       try {
         session.receive(frame, Date.now());
       } catch (error) {
         console.warn(`moose: closing the connection to ${c.host} after a bad frame:`, error);
-        ws.close();
+        bad = true;
       }
     }
     // Also after a bad one: what another session took of it is in its state,
     // and a save due now would count it as handled.
     after(c);
+    if (bad) hangUp(ws);
   };
   // One that says nothing before this device is signed in is closed: the
   // browser may never notice that it is dead, and nothing is asked of it yet.
-  const quiet = () => c.socket === ws && !c.signedIn && ws.close();
+  const quiet = () => {
+    if (c.socket === ws && !c.signedIn) hangUp(ws);
+  };
   let signingIn = setTimeout(quiet, SIGN_IN_MS);
   ws.onmessage = (event) => {
+    // One that ended may still bring something.
+    if (c.socket !== ws) return;
     c.heard += 1;
     c.heardAt = Date.now();
     clearTimeout(signingIn);
     if (!c.signedIn) signingIn = setTimeout(quiet, SIGN_IN_MS);
     afterKept(() => take(event.data as ArrayBuffer));
   };
-  const ended = (closed: CloseEvent) => {
+  const ended = (closed: Pick<CloseEvent, "code" | "reason">) => {
     clearTimeout(signingIn);
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
@@ -2802,6 +2820,7 @@ function connect(c: Conn) {
     if (!wasSignedIn) void lookForDoor(c);
   };
   ws.onclose = (closed) => afterKept(() => ended(closed));
+  endings.set(ws, () => afterKept(() => ended({ code: 1006, reason: "" })));
   c.socket = ws;
 }
 
@@ -3027,7 +3046,7 @@ function unsaved(ws: WebSocket | null, error: unknown) {
     // `stored` connects again: the server is there, so nothing says it isn't.
     if (ws) closedUnstored.add(ws);
   } else console.error("moose: couldn't save; reconnecting instead of sending:", error);
-  ws?.close();
+  if (ws) hangUp(ws);
 }
 
 /// The connections closed as what rested on them couldn't be stored.
@@ -5412,6 +5431,7 @@ function joinRefused(c: Conn, kept: SavedServer | undefined, message: string): b
   if (/^You're no longer a member/.test(message)) return false;
   const engine = engineOf(c);
   if (engine && viewOf(engine).member) return false;
+  // Its server, which just spoke, may say as it closes how long to wait.
   if (PASSING.test(message)) (c.community ? connOf(c.community) : c)?.socket?.close();
   else fail(c, message);
   return true;
@@ -10364,7 +10384,7 @@ function expectAnswer(c: Conn, ws: WebSocket) {
   const look = (before: number) => {
     if (c.socket !== ws || c.heard !== heard) return;
     const left = ws.bufferedAmount;
-    if (left >= before || (left === 0 && before === Infinity)) return ws.close();
+    if (left >= before || (left === 0 && before === Infinity)) return hangUp(ws);
     // All of it sent, the answer may take its time from here.
     setTimeout(() => look(left), left > 0 ? DRAIN_MS : within);
   };
@@ -10380,7 +10400,7 @@ function networkBack() {
       // Begun on the network that is gone, it could take minutes to fail.
       c.backoff = 1000;
       closedAnew.add(c.socket);
-      c.socket.close();
+      hangUp(c.socket);
       continue;
     }
     if (!c.retryTimer || c.closed || c.halted || c.awayUntil > Date.now()) continue;

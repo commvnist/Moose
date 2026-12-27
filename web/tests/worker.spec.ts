@@ -3122,12 +3122,44 @@ test("a connection on which nothing is said before it is signed in is closed and
   await expect.poll(() => connections(app, HOME)).toBe(1);
   await app.worker.evaluate(() => (globalThis as any).quiet());
   expect(await closed(app)).toBe(1);
-  await app.worker.evaluate((home) => (globalThis as any).sockets.findLast((s: any) => s.host === home).onclose({ code: 1006, reason: "" }), HOME);
+  // The browser says nothing of its end, as it waits for the other side.
   await expect.poll(() => connections(app, HOME)).toBe(2);
   await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
   await app.worker.evaluate(() => (globalThis as any).quiet());
   expect(await closed(app)).toBe(1);
 });
+
+for (const [what, made] of [["found dead", true], ["still being made as the network changes", false]] as const)
+  test(`a connection ${what} is made again before the browser says it ended, and brings nothing any more`, async ({ context }) => {
+    await device(context);
+    const app = await tab(context);
+    await expect.poll(() => connections(app, HOME)).toBe(1);
+    if (made) await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+    await app.worker.evaluate(
+      ([home, made]) => {
+        const g = globalThis as any;
+        const wait = g.setTimeout;
+        g.setTimeout = (act: () => void, ms: number, ...rest: unknown[]) => wait(act, ms === 10_000 ? 0 : ms, ...rest);
+        g.old = g.sockets.findLast((s: any) => s.host === home);
+        g.old.readyState = made ? 1 : 0;
+        dispatchEvent(new Event("online"));
+      },
+      [HOME, made] as const,
+    );
+    // Its close is never told of.
+    await expect.poll(() => connections(app, HOME)).toBe(2);
+    expect(await closed(app)).toBe(1);
+    await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+    await app.worker.evaluate((late) => {
+      const { old } = globalThis as any;
+      old.onmessage({ data: new TextEncoder().encode(late).buffer });
+      old.onclose({ code: 1006, reason: "" });
+    }, JSON.stringify([{ space: "7", events: [message(9, "too late")] }]));
+    await says(app, HOME, { space: "7", events: [message(1, "in time")] });
+    await expect.poll(() => shows(app)).toEqual(["in time"]);
+    await app.page.waitForTimeout(2_000);
+    expect(await connections(app, HOME)).toBe(2);
+  });
 
 test("a connection that died is noticed though its person goes on writing, and by a clock that was put back too", async ({ context }) => {
   await device(context);
