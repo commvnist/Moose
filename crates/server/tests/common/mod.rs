@@ -296,6 +296,21 @@ impl TestServer {
         Self::start_listening(listener, pool, |c| *c = config).await
     }
 
+    /// As [`TestServer::restart_with`] with nothing changed but what
+    /// `meanwhile` does to the database while no server uses it.
+    pub async fn restart_after(mut self, meanwhile: impl AsyncFnOnce(&PgPool)) -> Self {
+        let (addr, pool, config) = (self.addr, self.pool.clone(), self.app.config.clone());
+        self.end().await;
+        meanwhile(&pool).await;
+        let config = Config {
+            media_dir: media_dir(),
+            ..config
+        };
+        drop(self);
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        Self::start_listening(listener, pool, |c| *c = config).await
+    }
+
     /// Stops this server, its background work included.
     pub async fn stop(mut self) {
         self.end().await;

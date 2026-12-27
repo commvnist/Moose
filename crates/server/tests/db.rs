@@ -178,7 +178,9 @@ async fn a_database_put_back_from_a_backup_is_made_ready_once() {
     start().await;
     let (id, packages) = state().await;
     assert_eq!(packages, 1, "only the last-resort package is kept");
-    assert!(id > 1 << 24, "{id}");
+    // Past all a failover may have left free since, and what it gave then.
+    let most = 2 * moose_server::moves::FAILOVER_GAP as i64;
+    assert!(id >= 2 * most, "{id}");
     start().await;
     assert_eq!(state().await, (id, 1), "done once");
     let mark = moose_server::db::setting(&pool, "restored").await.unwrap();

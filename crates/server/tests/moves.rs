@@ -928,7 +928,11 @@ async fn a_conversation_opens_where_it_moved_though_its_old_server_is_gone() {
     }
     cut.send_replace(true);
     landed(b, id).await;
-    assert_eq!(messages(b, id).await, copied(a, chat.space).await);
+    // Past what the old hub may have given since, one place is kept.
+    let mut here = messages(b, id).await;
+    let kept = here.pop().unwrap();
+    assert_eq!((kept.1, kept.2.len()), (0, 0), "in no channel: {kept:?}");
+    assert_eq!(here, copied(a, chat.space).await);
     open_once_landed(&mut at_b_bob, id).await;
     let entry = at_b_bob
         .entry(&chat.bob.identity, invite(b"after the move"))
@@ -1883,20 +1887,23 @@ async fn a_deleted_copys_members_do_not_answer_for_the_next_under_its_id() {
     let (a, b) = (&all[0], &all[1]);
     let chat = conversation(a).await;
     let other = conversation(&c).await;
-    for sql in [
-        "UPDATE spaces SET id = $1 WHERE id = $2",
-        "UPDATE governance_log SET space = $1 WHERE space = $2",
-    ] {
-        sqlx::query(sql)
-            .bind(chat.space as i64)
-            .bind(other.space as i64)
-            .execute(&c.pool)
-            .await
-            .unwrap();
-    }
+    let number_again = async |server: &TestServer, from: u64, to: u64| {
+        for sql in [
+            "UPDATE spaces SET id = $1 WHERE id = $2",
+            "UPDATE governance_log SET space = $1 WHERE space = $2",
+        ] {
+            sqlx::query(sql)
+                .bind(to as i64)
+                .bind(from as i64)
+                .execute(&server.pool)
+                .await
+                .unwrap();
+        }
+    };
+    number_again(&c, other.space, chat.space).await;
     let c = c.restart_with(|_| {}).await;
-    let ask = async |from: &TestServer| {
-        let path = format!("/v1/peer/moves/{}?from={}", chat.space, chat.space);
+    let ask = async |from: &TestServer, copy: u64| {
+        let path = format!("/v1/peer/moves/{copy}?from={}", chat.space);
         let host = Host::parse(B).unwrap();
         peer::pull::<pb::PeerMoveReady>(&from.app, &host, &path, Duration::from_secs(10), 1 << 20)
             .await
@@ -1905,12 +1912,11 @@ async fn a_deleted_copys_members_do_not_answer_for_the_next_under_its_id() {
     // Nobody in c's conversation has an account at b by the time c asks.
     let mut at_b_other = bob_at_home(b, &other).await;
     let copy = until_ready(&mut at_b_other, C, chat.space, &other.root).await;
-    assert_eq!(copy, chat.space);
     sqlx::query("DELETE FROM home_accounts")
         .execute(&b.pool)
         .await
         .unwrap();
-    ask(&c).await.unwrap_err();
+    ask(&c, copy).await.unwrap_err();
     for sql in [
         "DELETE FROM spaces WHERE id = $1",
         "DELETE FROM governance_log WHERE space = $1",
@@ -1923,7 +1929,8 @@ async fn a_deleted_copys_members_do_not_answer_for_the_next_under_its_id() {
     }
 
     let mut at_b_bob = bob_at_home(b, &chat).await;
-    let copy = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
-    assert_eq!(copy, chat.space);
-    ask(a).await.unwrap();
+    let next = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    // As by chance, or as an earlier version gave them.
+    number_again(b, next, copy).await;
+    ask(a, copy).await.unwrap();
 }

@@ -6,6 +6,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use common::kept::*;
@@ -2960,6 +2961,7 @@ async fn an_id_the_lost_hub_gave_never_names_another_message() {
         .await;
     }
     until_whole(&all[1], at_b, early[2]).await;
+    until_whole(&all[2], at_c, early[2]).await;
 
     // Cut off, the hub takes three more, and is never seen again.
     cut.send_replace(true);
@@ -3136,8 +3138,7 @@ async fn an_id_the_lost_hub_gave_never_names_another_message() {
 
 /// The gap a failover leaves counts from the copy and from what its hub
 /// last named, not from the ids given here, so many conversations taken over
-/// at once share one; a hub's word past what is taken from another counts
-/// for nothing; and 128 failovers in a row still land anywhere.
+/// at once share one; a hub's word counts for no more than another gap; and 128 failovers in a row still land anywhere.
 #[tokio::test]
 async fn the_gap_a_failover_leaves_neither_runs_out_nor_collides() {
     use moose_server::moves::{LAST_ID_GIVEN, leave_gap};
@@ -3156,6 +3157,14 @@ async fn the_gap_a_failover_leaves_neither_runs_out_nor_collides() {
         sqlx::query("UPDATE spaces SET hub_through = $2 WHERE id = $1")
             .bind(at_b as i64)
             .bind(id)
+            .execute(tx)
+            .await
+            .unwrap();
+    };
+    // As if the place that keeps the gap weren't there, nor the ids given.
+    let unmark = async |tx: &mut sqlx::PgConnection| {
+        sqlx::query("DELETE FROM messages WHERE space = $1 AND channel = 0")
+            .bind(at_b as i64)
             .execute(tx)
             .await
             .unwrap();
@@ -3180,9 +3189,11 @@ async fn the_gap_a_failover_leaves_neither_runs_out_nor_collides() {
     assert!(first > 3000 + GAP && first <= 3000 + 2 * GAP, "{first}");
     assert_eq!(given(&mut tx).await + 1, first);
     // Another with ids as low, soon after: past its own gap at most.
+    unmark(&mut tx).await;
     let again = leave_gap(&mut tx, at_b).await.unwrap();
     assert!(again >= first && again <= 3000 + 2 * GAP, "{again}");
     // Where ids here are past the gap already, none is left.
+    unmark(&mut tx).await;
     let far = 3000 + 5 * GAP;
     sqlx::query("SELECT setval('messages_id_seq', $1)")
         .bind(far as i64)
@@ -3190,8 +3201,17 @@ async fn the_gap_a_failover_leaves_neither_runs_out_nor_collides() {
         .await
         .unwrap();
     assert_eq!(leave_gap(&mut tx, at_b).await.unwrap(), far + 1);
-    heard(&mut tx, i64::MAX).await;
-    assert_eq!(leave_gap(&mut tx, at_b).await.unwrap(), far + 1);
+    tx.rollback().await.unwrap();
+
+    // The hub's word alone moves nobody further than another gap.
+    let mut tx = b.pool.begin().await.unwrap();
+    store(&mut tx, 1000).await;
+    for said in [3000 + (1 << 31), i64::MAX] {
+        heard(&mut tx, said).await;
+        let first = leave_gap(&mut tx, at_b).await.unwrap();
+        assert!(first > 1000 + 2 * GAP && first <= 1000 + 3 * GAP, "{first}");
+        unmark(&mut tx).await;
+    }
     tx.rollback().await.unwrap();
 
     // Each hub in the row gives one id of its own, and is lost.
@@ -3206,4 +3226,759 @@ async fn the_gap_a_failover_leaves_neither_runs_out_nor_collides() {
     assert!(*firsts.last().unwrap() < 1 << 32);
     let gaps: std::collections::HashSet<u64> = firsts.windows(2).map(|w| w[1] - w[0]).collect();
     assert!(gaps.len() > 100, "the gaps are alike");
+}
+
+/// The texts `server` holds of `space`, by id.
+async fn texts(server: &TestServer, space: u64) -> BTreeMap<u64, Vec<u8>> {
+    let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, envelope FROM messages
+         WHERE space = $1 AND channel <> 0 AND deleted_hash IS NULL AND deletes IS NULL",
+    )
+    .bind(space as i64)
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    rows.into_iter().map(|(id, m)| (id as u64, m)).collect()
+}
+
+/// As if the copy `space` at `server` had stopped at `through`.
+async fn copied_to(server: &TestServer, space: u64, through: u64) {
+    for sql in [
+        "DELETE FROM messages WHERE space = $1 AND id > $2",
+        "UPDATE spaces SET replica_checked = $2, hub_through = NULL WHERE id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(space as i64)
+            .bind(through as i64)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// Bob's home b takes the conversation over from a, of whose five texts it
+/// copied two; Carol's home c copied all, and is told only once `cut` is.
+struct TookOver {
+    all: Vec<TestServer>,
+    chat: Conversation,
+    carol: Person,
+    dave: Person,
+    at_b_bob: Client,
+    at_b: u64,
+    at_c: u64,
+    epoch: u64,
+    given: Vec<u64>,
+    taken: pb::Takeover,
+}
+
+/// The text numbered `n`, which its sender's device stands behind where
+/// `named`: a conversation keeps the device then.
+fn a_text(channel: u64, epoch: u64, n: u8, named: bool) -> pb::SendMessage {
+    let mut text = text_of(channel, epoch, n);
+    if named {
+        text.delete_tag.clear();
+    }
+    text
+}
+
+async fn took_over(named: bool) -> TookOver {
+    let links = [(B, A), (C, A)];
+    let (all, cut) = servers_linking(&[A, B, C, D], &links).await;
+    let Split {
+        mut chat,
+        carol,
+        mut at_b_bob,
+        at_b,
+        at_c,
+    } = split_conversation(&all).await;
+    let dave = Person::new();
+    let (inviter, alice) = (&mut chat.at_a_alice, &chat.alice);
+    join_by_invite(&all[0], inviter, alice, &dave, "dave@d.example").await;
+    let epoch = start_group(&mut chat.at_a_alice, &chat.alice, chat.channel).await;
+    // Bob's own, from the device he has at home.
+    let (mut at_a_bob, _) =
+        Client::login_with(&all[0], &chat.bob, chat.bob.document_at("bob@b.example", 1)).await;
+    at_a_bob.open_space(chat.space).await.unwrap();
+    let mut given = Vec::new();
+    for n in 1..=5 {
+        let text = a_text(chat.channel, epoch, n, named);
+        given.push(sent(&mut at_a_bob, text).await.unwrap());
+    }
+    let head = log_head(&all[0], chat.space).await;
+    for (server, id) in [(&all[1], at_b), (&all[2], at_c)] {
+        until("a replica to take all", || async {
+            log_head(server, id).await == head && highest(server, id).await == given[4]
+        })
+        .await;
+    }
+    until_whole(&all[2], at_c, given[4]).await;
+    cut.send_replace(true);
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(&all[1], at_b).await;
+    until_out_of_reach(&all[2], at_c).await;
+    copied_to(&all[1], at_b, given[1]).await;
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    at_b_bob.submit(moved).await.unwrap();
+    let ready = at_b_bob.open_space(at_b).await.unwrap();
+    let [taken] = ready.takeovers.as_slice() else {
+        panic!("one failover: {:?}", ready.takeovers);
+    };
+    assert_eq!(taken.copied, given[1]);
+    TookOver {
+        taken: *taken,
+        all,
+        chat,
+        carol,
+        dave,
+        at_b_bob,
+        at_b,
+        at_c,
+        epoch,
+        given,
+    }
+}
+
+async fn until_open(client: &mut Client, space: u64) -> pb::Ready {
+    loop {
+        match client.open_space(space).await {
+            Ok(ready) => return ready,
+            Err(e) => assert_eq!(code(&e), ErrorCode::SpaceMoving, "{e:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Where nobody wrote since a failover, or all that was written is gone by
+/// its age, the server the conversation is moved to next goes on past what
+/// the lost hub gave all the same.
+#[tokio::test]
+async fn a_conversation_moved_on_after_a_failover_goes_on_past_what_was_lost() {
+    for wrote in [false, true] {
+        let mut t = took_over(false).await;
+        if wrote {
+            let text = text_of(t.chat.channel, t.epoch, 9);
+            let id = sent(&mut t.at_b_bob, text).await.unwrap();
+            assert!(id >= t.taken.first);
+            // As one that disappeared, or was deleted, and all before it.
+            sqlx::query("UPDATE messages SET deleted_hash = sha256(envelope) WHERE space = $1")
+                .bind(t.at_b as i64)
+                .execute(&t.all[1].pool)
+                .await
+                .unwrap();
+            let app = &t.all[1].app;
+            let service = app.spaces.get(t.at_b).await.unwrap().unwrap();
+            app.delivery.expire(&service).await.unwrap();
+            assert!(texts(&t.all[1], t.at_b).await.is_empty());
+        }
+        let last = highest(&t.all[1], t.at_b).await;
+        let mut at_d_dave = at_home(&t.all[3], &t.dave, "dave@d.example").await;
+        let at_d = until_ready_to_move(&mut at_d_dave, B, t.at_b, &t.chat.root).await;
+        a_week_on(&t.all[1]).await;
+        move_there(&mut t.at_b_bob, &t.chat.bob, D, at_d).await;
+        let ready = until_open(&mut at_d_dave, at_d).await;
+        assert_eq!(ready.takeovers, [t.taken]);
+        let text = text_of(t.chat.channel, t.epoch, 10);
+        let id = sent(&mut at_d_dave, text).await.unwrap();
+        assert!(id >= t.taken.first, "{id} was free since {:?}", t.taken);
+        assert!(id > last, "{id} was given by b, up to {last}");
+    }
+}
+
+/// A copy that follows a failover lets go of what the new hub never got.
+/// Sent again there by its app, under the send id it had, such a text stands
+/// once, and the copy goes on.
+#[tokio::test]
+async fn a_copy_that_follows_a_failover_holds_what_the_new_hub_does() {
+    for named in [false, true] {
+        let mut t = took_over(named).await;
+        for n in 3..=5 {
+            let text = a_text(t.chat.channel, t.epoch, n, named);
+            let id = sent(&mut t.at_b_bob, text).await.unwrap();
+            assert!(id >= t.taken.first);
+        }
+        let last = highest(&t.all[1], t.at_b).await;
+        // One a doesn't have, so that it shows whether c goes on.
+        until("c's copy to follow b", || async {
+            followed_from(&t.all[2], t.at_c).await.as_deref() == Some(B)
+                && highest(&t.all[2], t.at_c).await == last
+        })
+        .await;
+        assert_eq!(
+            texts(&t.all[2], t.at_c).await,
+            texts(&t.all[1], t.at_b).await,
+            "named: {named}"
+        );
+        let checked: i64 = sqlx::query_scalar("SELECT replica_checked FROM spaces WHERE id = $1")
+            .bind(t.at_c as i64)
+            .fetch_one(&t.all[2].pool)
+            .await
+            .unwrap();
+        assert!(
+            checked as u64 <= t.given[1] || checked as u64 >= last,
+            "{checked}"
+        );
+        until_whole(&t.all[2], t.at_c, last).await;
+        let _ = &t.carol;
+    }
+}
+
+/// A hub that took over says of the failovers before only what its own copy
+/// showed: one that followed keeps how far they had come, whatever their hub
+/// says, and one that came later says nothing, but gives no number they left.
+#[tokio::test]
+async fn what_a_hub_said_of_its_failover_outlives_it_only_where_a_copy_showed_it() {
+    for (to, followed) in [(2usize, true), (3, false)] {
+        let mut t = took_over(false).await;
+        // As if b said it had nothing, so that all is sent again.
+        sqlx::query("UPDATE takeovers SET copied = 0 WHERE space = $1")
+            .bind(t.at_b as i64)
+            .execute(&t.all[1].pool)
+            .await
+            .unwrap();
+        let (person, address) = if followed {
+            (&t.carol, "carol@c.example")
+        } else {
+            (&t.dave, "dave@d.example")
+        };
+        let server = &t.all[to];
+        let mut client = if followed {
+            Client::login_with(server, person, person.document_at(address, 1))
+                .await
+                .0
+        } else {
+            at_home(server, person, address).await
+        };
+        let copy = if followed {
+            t.at_c
+        } else {
+            until_kept(&mut client, B, t.at_b, &t.chat.root).await
+        };
+        until("the copy to follow b", || async {
+            followed_from(server, copy).await.as_deref() == Some(B)
+        })
+        .await;
+        assert_ne!(copy, t.at_b, "a number of its own");
+        let text = text_of(t.chat.channel, t.epoch, 9);
+        let id = sent(&mut t.at_b_bob, text).await.unwrap();
+        until_whole(server, copy, id).await;
+        let said: Vec<(i64, i16)> =
+            sqlx::query_as("SELECT copied, trust FROM takeovers WHERE space = $1 AND compared")
+                .bind(copy as i64)
+                .fetch_all(&server.pool)
+                .await
+                .unwrap();
+        let shown = if followed {
+            (t.given[1] as i64, 1)
+        } else {
+            (0, 0)
+        };
+        assert_eq!(said, [shown]);
+        t.all.remove(1).stop().await;
+        let server = &t.all[to - 1];
+        until_out_of_reach(server, copy).await;
+        a_week_on(server).await;
+        client.open_space(copy).await.unwrap();
+        let moved = failover_entry_naming(&mut client, person, WHERE[to], copy, B).await;
+        client.submit(moved).await.unwrap();
+        let ready = client.open_space(copy).await.unwrap();
+        let (own, before) = ready.takeovers.split_last().unwrap();
+        assert!(own.first > id && own.first > t.taken.first);
+        if followed {
+            assert_eq!(before, [t.taken]);
+        } else {
+            assert_eq!(before, []);
+        }
+    }
+}
+
+/// A deletion of a text the new hub has and one that was lost takes the one
+/// away and says that both are gone; one of lost ones alone is refused.
+#[tokio::test]
+async fn a_deletion_of_some_that_were_lost_deletes_the_others() {
+    let mut t = took_over(false).await;
+    let deletion = |ids: &[usize]| pb::SendMessage {
+        channel: t.chat.channel,
+        epoch: t.epoch,
+        envelope: vec![9; 32],
+        send_id: vec![100 + ids.len() as u8; 16],
+        deletes: ids
+            .iter()
+            .map(|n| pb::Deletion {
+                id: t.given[*n],
+                secret: vec![*n as u8 + 1; 32],
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let (lost, some) = (deletion(&[2, 3]), deletion(&[1, 2, 4]));
+    let e = sent(&mut t.at_b_bob, lost).await.unwrap_err();
+    assert_eq!(code(&e), ErrorCode::NotFound, "{e:?}");
+    assert_eq!(texts(&t.all[1], t.at_b).await.len(), 2);
+    for _ in 0..2 {
+        let answer = t.at_b_bob.request(Request::SendMessage(some.clone())).await;
+        let Ok(Reply::MessageAccepted(accepted)) = answer else {
+            panic!("{answer:?}");
+        };
+        let mut deleted = accepted.deleted.clone();
+        deleted.sort_unstable();
+        assert_eq!(deleted, [t.given[1], t.given[2], t.given[4]]);
+    }
+    let left: Vec<u64> = texts(&t.all[1], t.at_b).await.into_keys().collect();
+    assert_eq!(left, [t.given[0]]);
+}
+
+/// Whatever a server that took over tells of how far its copy went, it is the
+/// same number: to its members, to other servers, and where it gives way.
+#[tokio::test]
+async fn how_far_a_copy_went_is_one_number_to_all() {
+    let (all, cut) = three_linking(&[B]).await;
+    let Split {
+        mut chat,
+        mut at_b_bob,
+        at_b,
+        ..
+    } = split_conversation(&all).await;
+    let epoch = start_group(&mut chat.at_a_alice, &chat.alice, chat.channel).await;
+    let mut given = Vec::new();
+    for n in 1..=3 {
+        let text = text_of(chat.channel, epoch, n);
+        given.push(sent(&mut chat.at_a_alice, text).await.unwrap());
+    }
+    let head = log_head(&all[0], chat.space).await;
+    until("b's copy to take all", || async {
+        log_head(&all[1], at_b).await == head && highest(&all[1], at_b).await == given[2]
+    })
+    .await;
+    cut.send_replace(true);
+    let text = text_of(chat.channel, epoch, 4);
+    sent(&mut chat.at_a_alice, text).await.unwrap();
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(&all[1], at_b).await;
+    // The second came to a's list late, and b never got it.
+    sqlx::query("DELETE FROM messages WHERE space = $1 AND id = $2")
+        .bind(at_b as i64)
+        .bind(given[1] as i64)
+        .execute(&all[1].pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE spaces SET replica_checked = $2 WHERE id = $1")
+        .bind(at_b as i64)
+        .bind(given[0] as i64)
+        .execute(&all[1].pool)
+        .await
+        .unwrap();
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    at_b_bob.submit(moved.clone()).await.unwrap();
+    let ready = at_b_bob.open_space(at_b).await.unwrap();
+    assert_eq!(ready.takeovers[0].copied, given[0]);
+    cut.send_replace(false);
+    tell_now(&all[1]).await;
+    gives_way_to_a(&all[1], at_b, &mut at_b_bob, &chat.bob, &moved, &[]).await;
+    let told = at_b_bob.open_space(at_b).await.unwrap().superseded.unwrap();
+    assert_eq!(told.messages_after, given[0]);
+}
+
+/// A server put back from a backup gives none of the numbers it gave since,
+/// also where it had taken a conversation over since, and takes it over again.
+#[tokio::test]
+async fn a_server_put_back_gives_no_number_it_gave_when_it_had_taken_over() {
+    let (mut all, cut) = three().await;
+    let Split {
+        mut chat,
+        mut at_b_bob,
+        at_b,
+        ..
+    } = split_conversation(&all).await;
+    let epoch = start_group(&mut chat.at_a_alice, &chat.alice, chat.channel).await;
+    // As on a server that gave far more numbers than b.
+    let far = 1i64 << 31;
+    sqlx::query("SELECT setval('messages_id_seq', $1)")
+        .bind(far)
+        .execute(&all[0].pool)
+        .await
+        .unwrap();
+    let text = text_of(chat.channel, epoch, 1);
+    let first = sent(&mut chat.at_a_alice, text).await.unwrap();
+    let head = log_head(&all[0], chat.space).await;
+    until("b's copy to take all", || async {
+        log_head(&all[1], at_b).await == head && highest(&all[1], at_b).await == first
+    })
+    .await;
+    cut.send_replace(true);
+    until_out_of_reach(&all[1], at_b).await;
+    kept_aside(&all[1].pool).await;
+    let mut given = std::collections::BTreeSet::new();
+    for round in 0..3u8 {
+        at_b_bob.open_space(at_b).await.unwrap();
+        let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+        at_b_bob.submit(moved).await.unwrap();
+        for n in 0..3 {
+            let text = text_of(chat.channel, epoch, 10 + round * 10 + n);
+            let id = sent(&mut at_b_bob, text).await.unwrap();
+            assert!(given.last().is_none_or(|last| id > *last), "{id} again");
+            given.insert(id);
+        }
+        // `moose restore` reads the last number of the database it replaces.
+        let b = all.remove(1).restart_after(async |pool| {
+            put_back(pool, round > 0).await;
+        });
+        let b = b.await;
+        all.insert(1, b);
+        let document = chat.bob.document_at("bob@b.example", 1);
+        (at_b_bob, _) = Client::login_with(&all[1], &chat.bob, document).await;
+        until_out_of_reach(&all[1], at_b).await;
+    }
+}
+
+/// Copies every table of the database beside it, as a backup.
+async fn kept_aside(pool: &sqlx::PgPool) {
+    sqlx::raw_sql(
+        "DO $$ DECLARE t TEXT; BEGIN
+             DROP SCHEMA IF EXISTS backup CASCADE;
+             CREATE SCHEMA backup;
+             FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+                 EXECUTE format('CREATE TABLE backup.%I AS TABLE public.%I', t, t);
+             END LOOP;
+             CREATE TABLE backup.numbers AS
+                 SELECT sequencename::text AS name, last_value FROM pg_sequences
+                 WHERE schemaname = 'public';
+         END $$",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Puts the database back to when it was [`kept_aside`], as `moose restore`
+/// does, which reads the last number given where it can (`numbered`).
+async fn put_back(pool: &sqlx::PgPool, numbered: bool) {
+    let mut db = pool.acquire().await.unwrap().detach();
+    let last: Option<i64> = sqlx::query_scalar("SELECT pg_sequence_last_value('messages_id_seq')")
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "SET session_replication_role = replica;
+         DO $$ DECLARE t TEXT; columns TEXT; n RECORD; BEGIN
+             FOR t IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+                 EXECUTE format('DELETE FROM public.%I', t);
+                 SELECT string_agg(quote_ident(attname), ', ') INTO columns FROM pg_attribute
+                     WHERE attrelid = format('public.%I', t)::regclass AND attnum > 0
+                       AND NOT attisdropped AND attgenerated = '';
+                 EXECUTE format('INSERT INTO public.%I (%s) OVERRIDING SYSTEM VALUE SELECT %s FROM backup.%I',
+                                t, columns, columns, t);
+             END LOOP;
+             FOR n IN SELECT name, last_value FROM backup.numbers LOOP
+                 PERFORM setval(format('public.%I', n.name), coalesce(n.last_value, 1), n.last_value IS NOT NULL);
+             END LOOP;
+         END $$;
+         SET session_replication_role = DEFAULT;",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let numbered = last.filter(|_| numbered).map(|n| n.to_string());
+    for sql in [
+        "SET moose.went_back = 'yes'",
+        &format!("SET moose.numbered = '{}'", numbered.unwrap_or_default()),
+        include_str!("../../../deploy/after-restore.sql"),
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&mut db)
+            .await
+            .unwrap();
+    }
+}
+
+/// A conversation of four people, each at home on one of four servers, on its
+/// way between them ([`Wandering::step`]).
+struct Wandering {
+    servers: Vec<Option<TestServer>>,
+    people: Vec<Person>,
+    root: Vec<u8>,
+    channel: u64,
+    epoch: u64,
+    /// Which server is its hub, and its number there.
+    hub: usize,
+    space: u64,
+    /// Which text each number was given to, by any server.
+    given: BTreeMap<u64, u16>,
+    next: u16,
+    /// Texts whose hub is gone or went back, to be sent again.
+    lost: Vec<u16>,
+    /// Whether a restore lost what copies may still have.
+    restored: bool,
+    story: Vec<String>,
+}
+
+const WHERE: [&str; 4] = [A, B, C, D];
+
+impl Wandering {
+    /// Said at once too, for a run that ends in between.
+    fn tell(&mut self, what: String) {
+        self.story.push(what);
+        println!("{}", self.story.join("; "));
+    }
+
+    async fn start() -> Self {
+        let servers = common::servers_with(&WHERE, |c| {
+            c.failover_after = Duration::from_secs(1);
+        });
+        let servers = servers.await;
+        let mut chat = conversation(&servers[0], pb::SpaceKind::Group).await;
+        let carol = Person::new();
+        let dave = Person::new();
+        for (person, address) in [(&carol, "p2@c.example"), (&dave, "p3@d.example")] {
+            let (client, alice) = (&mut chat.at_a_alice, &chat.alice);
+            join_by_invite(&servers[0], client, alice, person, address).await;
+        }
+        let epoch = start_group(&mut chat.at_a_alice, &chat.alice, chat.channel).await;
+        let people = vec![chat.alice, chat.bob, carol, dave];
+        for (i, person) in people.iter().enumerate().skip(1) {
+            at_home(&servers[i], person, &Self::address(i)).await;
+        }
+        Self {
+            servers: servers.into_iter().map(Some).collect(),
+            people,
+            root: chat.root,
+            channel: chat.channel,
+            epoch,
+            hub: 0,
+            space: chat.space,
+            given: BTreeMap::new(),
+            next: 0,
+            lost: vec![],
+            restored: false,
+            story: vec![],
+        }
+    }
+
+    fn at(&self, i: usize) -> &TestServer {
+        self.servers[i].as_ref().unwrap()
+    }
+
+    fn address(i: usize) -> String {
+        let name = ["alice", "bob", "p2", "p3"][i];
+        format!("{name}@{}", WHERE[i])
+    }
+
+    /// Person `i` on server `on`, with the conversation open there.
+    async fn seat(&self, i: usize, on: usize, space: u64) -> Client {
+        let document = self.people[i].document_at(&Self::address(i), 1);
+        let (mut client, _) = Client::login_with(self.at(on), &self.people[i], document).await;
+        if space != 0 {
+            until_open(&mut client, space).await;
+        }
+        client
+    }
+
+    fn text(&self, n: u16) -> pb::SendMessage {
+        let mut send_id = vec![0; 14];
+        send_id.extend(n.to_be_bytes());
+        let mut envelope = vec![1; 30];
+        envelope.extend(n.to_be_bytes());
+        pb::SendMessage {
+            channel: self.channel,
+            epoch: self.epoch,
+            envelope,
+            send_id,
+            delete_tag: moose_core::deletion::tag(&[1; 32]).to_vec(),
+            ..Default::default()
+        }
+    }
+
+    async fn write(&mut self, texts: Vec<u16>) {
+        let mut client = self.seat(self.hub, self.hub, self.space).await;
+        // A restore moves it on.
+        let epoch: i64 = sqlx::query_scalar("SELECT epoch FROM groups WHERE space = $1")
+            .bind(self.space as i64)
+            .fetch_one(&self.at(self.hub).pool)
+            .await
+            .unwrap();
+        self.epoch = epoch as u64;
+        for n in texts {
+            let id = sent(&mut client, self.text(n)).await.unwrap();
+            let before = self.given.insert(id, n);
+            assert!(
+                before.is_none_or(|b| b == n),
+                "{id} was given to {before:?} and {n}: {:#?}",
+                self.story
+            );
+        }
+    }
+
+    async fn write_new(&mut self, count: u16) {
+        let texts = (self.next..self.next + count).collect();
+        self.next += count;
+        self.write(texts).await;
+    }
+
+    /// The copy at server `to`, which follows the hub.
+    async fn copy_at(&self, to: usize) -> u64 {
+        let mut client = self.seat(to, to, 0).await;
+        until_kept(&mut client, WHERE[self.hub], self.space, &self.root).await
+    }
+
+    /// The texts the hub holds of those it gave numbers.
+    async fn held(&self) -> std::collections::BTreeSet<u16> {
+        let texts = texts(self.at(self.hub), self.space).await;
+        let number = |m: &Vec<u8>| u16::from_be_bytes(m[30..].try_into().unwrap());
+        texts.values().map(number).collect()
+    }
+
+    /// Notes what the hub lacks of what was accepted anywhere.
+    async fn look_for_lost(&mut self) {
+        let held = self.held().await;
+        self.lost = (0..self.next).filter(|n| !held.contains(n)).collect();
+        self.tell(format!("lost {}", self.lost.len()));
+    }
+
+    async fn failover(&mut self, to: usize, late: u16, back: bool) {
+        let copy = self.copy_at(to).await;
+        // What is written last is seldom copied.
+        self.write_new(late).await;
+        let was = self.hub;
+        let old = self.servers[was].take().unwrap();
+        let old_space = self.space;
+        let (listener, pool, config) = (old.addr, old.pool.clone(), old.app.config.clone());
+        old.stop().await;
+        until_out_of_reach(self.at(to), copy).await;
+        a_week_on(self.at(to)).await;
+        let mut client = self.seat(to, to, copy).await;
+        let person = &self.people[to];
+        let moved = failover_entry_naming(&mut client, person, WHERE[to], copy, WHERE[was]).await;
+        client.submit(moved).await.unwrap();
+        (self.hub, self.space) = (to, copy);
+        self.look_for_lost().await;
+        if back {
+            // Nobody was there since, by all it can see.
+            for sql in [
+                "UPDATE messages SET server_time = server_time - 3600",
+                "DELETE FROM peer_contact",
+                "UPDATE governance_log SET appended_at = appended_at - interval '8 days'",
+            ] {
+                sqlx::query(sql).execute(&pool).await.unwrap();
+            }
+        } else {
+            a_week_on(self.at(to)).await;
+        }
+        let config = Config {
+            media_dir: media_dir(),
+            ..config
+        };
+        let listener = tokio::net::TcpListener::bind(listener).await.unwrap();
+        let old = TestServer::start_listening(listener, pool, |c| *c = config).await;
+        self.servers[was] = Some(old);
+        if back {
+            tell_now(self.at(to)).await;
+            until("the old hub to give way", || async {
+                let gone: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM governance_log l WHERE l.space = $1
+                                    AND l.sequence > (SELECT max(entry) - 1 FROM takeovers))
+                         OR (SELECT superseded IS NOT NULL FROM spaces WHERE id = $1)",
+                )
+                .bind(old_space as i64)
+                .fetch_one(&self.at(was).pool)
+                .await
+                .unwrap_or(false);
+                gone || log_head(self.at(was), old_space).await >= log_head(self.at(to), copy).await
+            })
+            .await;
+        }
+    }
+
+    async fn planned(&mut self, to: usize) {
+        let mut client = self.seat(to, to, 0).await;
+        let root = self.root.clone();
+        let from = WHERE[self.hub];
+        let copy = until_ready_to_move(&mut client, from, self.space, &root).await;
+        a_week_on(self.at(self.hub)).await;
+        let mut there = self.seat(self.hub, self.hub, self.space).await;
+        move_there(&mut there, &self.people[self.hub], WHERE[to], copy).await;
+        until_open(&mut client, copy).await;
+        (self.hub, self.space) = (to, copy);
+        self.look_for_lost().await;
+    }
+
+    async fn restore(&mut self, of: usize, numbered: bool) {
+        let server = self.servers[of].take().unwrap();
+        let back = server.restart_after(async |pool| put_back(pool, numbered).await);
+        self.servers[of] = Some(back.await);
+        self.restored |= of == self.hub;
+        self.look_for_lost().await;
+    }
+
+    async fn step(&mut self, random: &mut impl FnMut(usize) -> usize) {
+        let others: Vec<usize> = (0..4).filter(|i| *i != self.hub).collect();
+        let to = others[random(3)];
+        let what = random(10);
+        self.tell(format!("{what} from {} to {to}", self.hub));
+        match what {
+            0..=2 => self.failover(to, random(4) as u16, random(2) == 0).await,
+            3 | 4 => self.planned(to).await,
+            5..=7 => {
+                let (of, numbered) = (random(4), random(2) == 0);
+                kept_aside(&self.at(of).pool).await;
+                self.write_new(1 + random(4) as u16).await;
+                self.tell(format!("{of} put back, {numbered}"));
+                self.restore(of, numbered).await;
+            }
+            _ => {
+                let texts: Vec<u16> = std::mem::take(&mut self.lost);
+                self.write(texts.into_iter().filter(|_| random(3) > 0).collect())
+                    .await;
+                self.write_new(1 + random(4) as u16).await;
+            }
+        }
+    }
+
+    /// All servers copy it, and each comes to hold what the hub does.
+    async fn caught_up(&mut self) {
+        self.write_new(2).await;
+        let theirs = texts(self.at(self.hub), self.space).await;
+        let last = *theirs.last_key_value().unwrap().0;
+        for to in (0..4).filter(|i| *i != self.hub) {
+            let copy = self.copy_at(to).await;
+            until("a copy to catch up", || async {
+                highest(self.at(to), copy).await == last
+            })
+            .await;
+            until_whole(self.at(to), copy, last).await;
+            let mut held = texts(self.at(to), copy).await;
+            // What a hub lost to a restore, its copies may still have.
+            if self.restored {
+                held.retain(|id, _| theirs.contains_key(id));
+            }
+            assert_eq!(held, theirs, "server {to}: {:#?}", self.story);
+        }
+    }
+}
+
+/// Failovers, moves, restores and hubs that come back, in any order on four
+/// servers: no number is given to two messages, and every copy catches up.
+/// `MOOSE_TEST_SEEDS` says how many orders; each is told by its seed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wherever_a_conversation_goes_no_number_names_two_messages() {
+    let read = |name: &str| std::env::var(name).ok().and_then(|n| n.parse::<u64>().ok());
+    let first = read("MOOSE_TEST_SEED").unwrap_or(1);
+    let count = read("MOOSE_TEST_SEEDS").unwrap_or(2);
+    let stories = (first..first + count).map(|seed| async move {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        let mut story = Wandering::start().await;
+        story.tell(format!("seed {seed}"));
+        story.write_new(3).await;
+        for _ in 0..10 {
+            story.step(&mut random).await;
+        }
+        story.caught_up().await;
+    });
+    // Each has four servers, with 20 connections to the database each.
+    let stories = futures_util::stream::iter(stories).buffer_unordered(3);
+    stories.collect::<Vec<()>>().await;
 }

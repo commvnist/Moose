@@ -793,8 +793,18 @@ async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages()
     assert_eq!(per_channel("groups", next).await, 1, "a new channel kept");
     for table in ["messages", "group_commits"] {
         assert_eq!(per_channel(table, channels[0]).await, 1, "{table} kept");
-        assert_eq!(per_channel(table, channels[1]).await, 0, "{table} dropped");
     }
+    assert_eq!(per_channel("group_commits", channels[1]).await, 0);
+    // The newest message of all leaves its place, so that its number stays
+    // known as given.
+    let left: Vec<(Vec<u8>, bool)> = sqlx::query_as(
+        "SELECT envelope, deleted_hash IS NOT NULL FROM messages WHERE channel = $1",
+    )
+    .bind(channels[1] as i64)
+    .fetch_all(&server.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, [(vec![], true)]);
     // A deleted channel's group row stays, so its name never starts a
     // group at an epoch already used.
     assert_eq!(per_channel("groups", channels[1]).await, 1, "groups kept");
@@ -4089,7 +4099,16 @@ async fn deleting_a_root_deletes_its_thread_and_retention_keeps_a_root_while_its
             .fetch_all(&server.pool)
             .await
             .unwrap();
-    assert_eq!(left, [kept as i64, kept_reply as i64]);
+    // Of the newest its place stays, so that its number is known as given.
+    assert_eq!(left, [kept as i64, kept_reply as i64, old_reply as i64]);
+    let emptied: bool = sqlx::query_scalar(
+        "SELECT envelope = '' AND deleted_hash IS NOT NULL FROM messages WHERE id = $1",
+    )
+    .bind(old_reply as i64)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap();
+    assert!(emptied);
 }
 
 /// A server whose clock was set far ahead by mistake deletes nothing by its

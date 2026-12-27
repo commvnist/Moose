@@ -277,7 +277,8 @@ pub(crate) async fn delete_message(
 /// asker's, signed in). Only that message goes: the replies in a thread it
 /// roots are others'. A message the server knows the sending device of is
 /// deleted by that device's member alone, secret or not. Refused, in words
-/// for them, when one isn't shown to be the sender's.
+/// for them, when one isn't shown to be the sender's, or a failover lost all
+/// of them ([`crate::takeovers::lost`]): one of some is gone like any other.
 pub(crate) async fn delete_own(
     conn: &mut sqlx::PgConnection,
     space: i64,
@@ -286,6 +287,7 @@ pub(crate) async fn delete_own(
     own: Own<'_>,
 ) -> Result<Gone, Failure> {
     let mut gone = Gone::default();
+    let (named, mut lost) = (deletions.len(), 0);
     // In one order, so two at once wait for each other rather than lock up.
     let mut deletions: Vec<&pb::Deletion> = deletions.iter().collect();
     deletions.sort_by_key(|d| d.id);
@@ -307,10 +309,14 @@ pub(crate) async fn delete_own(
         .map_err(ServerError::from)?;
         let times = found.as_ref().map(|(.., stored, goes)| (*stored, *goes));
         match found {
-            None if !matches!(own, Own::Copy) => {
-                crate::takeovers::refuse_lost(&mut *conn, space, i(d.id))
+            None if !matches!(own, Own::Copy)
+                && crate::takeovers::lost(&mut *conn, space, i(d.id))
                     .await
-                    .map_err(ServerError::from)??;
+                    .map_err(ServerError::from)? =>
+            {
+                lost += 1;
+                gone.ids.push(d.id);
+                continue;
             }
             None | Some((_, _, true, ..)) => {}
             Some((device, Some(tag), ..)) => {
@@ -382,6 +388,9 @@ pub(crate) async fn delete_own(
                 expires_at,
             });
         }
+    }
+    if lost > 0 && lost == named {
+        return Err(crate::takeovers::was_lost().into());
     }
     Ok(gone)
 }
@@ -684,6 +693,29 @@ pub(crate) async fn clear_deleted(
             .await?;
     }
     tx.commit().await
+}
+
+/// Marks the newest message of `space` deleted where `goes`, with `by`, says
+/// that it goes: its place stays, as [`clear_deleted`] leaves it.
+async fn keep_newest<'a, T>(
+    conn: &mut sqlx::PgConnection,
+    space: i64,
+    goes: &str,
+    by: T,
+) -> Result<(), sqlx::Error>
+where
+    T: sqlx::Encode<'a, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send + 'a,
+{
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE messages m SET deleted_hash = sha256(m.envelope)
+         WHERE m.space = $1 AND m.id = (SELECT max(id) FROM messages WHERE space = $1)
+           AND m.deleted_hash IS NULL AND {goes}"
+    )))
+    .bind(space)
+    .bind(by)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// A page size asked for: 0 asks for the most, 100.
@@ -2863,10 +2895,12 @@ impl Delivery {
         let mut conn = self.pool.acquire().await?;
         if sure && days > 0 {
             let cutoff = now.saturating_sub(u64::from(days) * 86_400);
+            keep_newest(&mut conn, sp(community), "m.server_time < $2", i(cutoff)).await?;
             // A thread's root stays while a reply in it is within
             // retention, so the thread still shows.
             sqlx::query(
                 "DELETE FROM messages m WHERE m.space = $2 AND m.server_time < $1
+                 AND m.id <> (SELECT max(id) FROM messages WHERE space = $2)
                  AND NOT (m.thread = 0 AND EXISTS (
                      SELECT 1 FROM messages r
                      WHERE r.space = m.space AND r.channel = m.channel
@@ -2876,15 +2910,6 @@ impl Delivery {
             .bind(sp(community))
             .execute(&mut *conn)
             .await?;
-        }
-        let any_deleted: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND deleted_hash IS NOT NULL)",
-        )
-        .bind(sp(community))
-        .fetch_one(&mut *conn)
-        .await?;
-        if any_deleted {
-            clear_deleted(&mut conn, sp(community), 0).await?;
         }
         // Every text channel that ever held a message has segments, so the
         // deleted ones are found there rather than by scanning messages.
@@ -2898,8 +2923,10 @@ impl Delivery {
         .fetch_all(&mut *conn)
         .await?;
         if !gone.is_empty() {
+            keep_newest(&mut conn, sp(community), "m.channel = ANY($2)", &gone).await?;
             for delete in [
-                "DELETE FROM messages WHERE space = $2 AND channel = ANY($1)",
+                "DELETE FROM messages WHERE space = $2 AND channel = ANY($1)
+                   AND id <> (SELECT max(id) FROM messages WHERE space = $2)",
                 "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
             ] {
                 sqlx::query(delete)
@@ -2908,6 +2935,15 @@ impl Delivery {
                     .execute(&mut *conn)
                     .await?;
             }
+        }
+        let any_deleted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND deleted_hash IS NOT NULL)",
+        )
+        .bind(sp(community))
+        .fetch_one(&mut *conn)
+        .await?;
+        if any_deleted {
+            clear_deleted(&mut conn, sp(community), 0).await?;
         }
         // A group's commits go once no channel belongs to it (deleting the
         // channel it is named by alone keeps them) and no channel's current

@@ -384,7 +384,7 @@ async fn another_members_home_cannot_alter_a_new_replica() {
     }
     let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
     let at_b = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
-    assert_eq!(at_b, chat.space, "kept under the hub's id, which is free");
+    assert_ne!(at_b, chat.space, "kept under a number of its own");
     // Bob's home alters its copy of one message.
     let marked = stored(b, at_b).await[10].0;
     sqlx::query("UPDATE messages SET envelope = '\\xbb' WHERE space = $1 AND id = $2")
@@ -1469,7 +1469,9 @@ async fn a_replica_lands_where_its_conversation_moved_though_the_old_hub_is_gone
             }
         }
     }
-    assert_eq!(stored(&b, id).await, stored(a, chat.space).await);
-    let highest = stored(&b, id).await.last().unwrap().0;
+    // Past what the old hub may have given since, one place is kept.
+    let mut here = stored(&b, id).await;
+    let highest = here.pop().unwrap().0;
+    assert_eq!(here, stored(a, chat.space).await);
     assert!(store_message(&b, id, chat.channel, b"new").await > highest);
 }
