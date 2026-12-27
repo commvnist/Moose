@@ -48,7 +48,8 @@ export interface RowActions {
   /// Closes the row's editor.
   stopEdit(key: string): void;
   /// What is in the row's editor, null while that is what the message says.
-  typed(key: string, text: string | null): void;
+  /// `timed`: the message disappears.
+  typed(key: string, text: string | null, timed: boolean): void;
   /// Gives up an edit that wasn't taken.
   dropEdit(m: ChatMessage): void;
   saveEdit(m: Shown, text: string, previews: LinkPreview[]): Promise<void>;
@@ -256,7 +257,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
             <EditBox
               shown={shown}
               asked={editing}
-              onTyped={(text) => actions.typed(k, text)}
+              onTyped={(text) => actions.typed(k, text, !!message.disappearsAfter)}
               onSave={(text, previews) => actions.saveEdit(shown, text, previews)}
               onDone={() => actions.stopEdit(k)}
               onCancel={() => {

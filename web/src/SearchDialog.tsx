@@ -72,6 +72,16 @@ export function SearchDialog({
     return () => clearTimeout(timer);
   }, [query, conversation, everywhere, limit]);
 
+  // One that disappears or is deleted meanwhile goes from what was found.
+  useEffect(
+    () =>
+      client.onNotice((n) => {
+        if (n.type !== "unnotify") return;
+        setResult((was) => was && { ...was, hits: was.hits.filter((h) => h.pending || h.where !== n.place || h.id !== n.message) });
+      }),
+    [client],
+  );
+
   const marked = terms(searched);
   return (
     <Dialog title={everywhere ? "Search all your places" : `Search ${scope}`} onClose={onClose} wide>

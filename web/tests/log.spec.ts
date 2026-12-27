@@ -610,6 +610,65 @@ test("what somebody types on in an edit whose message is deleted is sent nowhere
   await expect(field).toBeFocused();
 });
 
+for (const [what, community, left] of [
+  ["goes by its own timer", false, false],
+  ["goes by the community's", true, false],
+  ["goes by its timer and leaves its place to its replies", false, true],
+] as const)
+  test(`an edit whose message ${what} goes with it, and what is typed on does nothing`, async ({ page }) => {
+    await open(page, "n=30&kind=plain");
+    await page.evaluate((community) => {
+      const { fake } = window as unknown as { fake: Fake };
+      const { view } = fake.screen;
+      if (community) fake.set({ view: { ...view!, community: { ...view!.community!, messageTimer: 60 } } });
+      fake.arrive({ sender: view!.me, text: "my own words", disappearsAfter: 60 });
+      fake.arrive({ text: "the one after it" });
+    }, community);
+    const mine = page.locator("[data-message]", { hasText: "my own words" });
+    await mine.focus();
+    await page.keyboard.press("e");
+    const editing = page.getByRole("textbox", { name: "Edit your message" });
+    await editing.fill("my own better words");
+    await page.evaluate((left) => {
+      const { fake } = window as unknown as { fake: Fake };
+      // As the worker leaves it (src/deletions.ts, disappeared).
+      const over = fake.screen.messages[1].flatMap((m) => {
+        if (m.text !== "my own words") return [m];
+        const { id, channel, sender, sentAt, serverTime, ref } = m;
+        return left ? [{ id, channel, sender, sentAt, serverTime, ref, text: "", attachments: [], deleted: true, disappeared: true }] : [];
+      });
+      fake.set({ messages: { ...fake.screen.messages, 1: over as never } });
+    }, left);
+    await expect(editing).toHaveCount(0);
+    for (const key of [..."so rete+", "Enter", "Enter"]) {
+      await page.keyboard.press(key === " " ? "Space" : key);
+      await page.waitForTimeout(20);
+    }
+    await expect(page.getByText("so your change went with it")).toBeVisible();
+    await expect(page.getByRole("textbox", { name: "Message #general" })).toHaveValue("");
+    await expect(page.locator(".composing, .emoji-picker, .edit-box")).toHaveCount(0);
+    expect(await page.locator("body").innerText()).not.toContain("better");
+    const kept = await page.evaluate(() => {
+      const { fake } = window as unknown as { fake: Fake };
+      return JSON.stringify([fake.screen.messages, fake.screen.pending]);
+    });
+    expect(kept).not.toMatch(/better|so ?rete/);
+  });
+
+test("a message that goes while a search is open goes from what was found", async ({ page }) => {
+  await open(page);
+  const hit = { channel: 1, sender: "aa", serverTime: 1_700_000_000, title: "", files: [], where: "https://chat.example", conversation: false, place: "Night owls", channelName: "general", name: "Bea", relayed: null };
+  const hits = [{ ...hit, id: 1, text: "far too long" }, { ...hit, id: 2, text: "far enough" }, { ...hit, where: "https://other.example", id: 1, text: "far away" }];
+  await page.evaluate((hits) => (window as unknown as { fake: Fake }).fake.answer({ search: { hits, since: null, others: false } }), hits);
+  await page.getByRole("button", { name: "Search messages" }).first().click();
+  await page.getByRole("searchbox").fill("far");
+  const found = page.getByRole("list", { name: "Matches" }).getByRole("listitem");
+  await expect(found).toHaveCount(3);
+  await tell(page, (fake) => fake.notice({ type: "unnotify", place: "https://chat.example", message: 1 }));
+  await expect(found).toHaveCount(2);
+  await expect(found).toContainText(["far enough", "far away"]);
+});
+
 test("what is chosen in a menu counts however soon after a press at the same place", async ({ page }) => {
   await open(page, "n=30&kind=plain");
   const row = page.locator('[data-message="29"]');
