@@ -108,6 +108,10 @@ pub(crate) struct Call {
     /// Since when (ms) this device has had no group while the call has a
     /// live one: waiting for a welcome.
     waiting_since: Option<u64>,
+    /// Without a group: where the look for a welcome goes on, as a page ended
+    /// before the newest commit, and the commits with one it found so far.
+    look_from: Option<u64>,
+    found: Vec<pb::GroupCommit>,
     /// Since when (ms) a commit has been needed and not sent here.
     need_since: Option<u64>,
     /// When (ms) it is this device's turn to send that commit, where the
@@ -171,8 +175,15 @@ impl Call {
         let mut before = page.commits.iter().filter(|c| c.epoch + 1 == at);
         let another = |led: &Vec<u8>| before.any(|c| c.commit != *led);
         page.epoch < at
-            || (page.epoch > at && !follows)
+            || (page.epoch > at && !follows && !self.ends_before(page))
             || self.led_here.as_ref().is_some_and(another)
+    }
+
+    /// Whether `page`, begun one commit back, ends before the group's step.
+    fn ends_before(&self, page: &pb::Commits) -> bool {
+        let at = self.group.as_ref().map(Group::epoch);
+        let last = page.commits.last().map(|c| c.epoch);
+        last.is_some_and(|last| last + 1 < page.epoch && at.is_some_and(|at| last < at))
     }
 
     /// When this call's group next has something to do (Unix ms): no
@@ -439,6 +450,7 @@ impl Engine {
             call.claims.clear();
             call.published = false;
             call.checked = false;
+            call.look_from = None;
         }
         self.welcomes_overdue(u64::MAX);
     }
@@ -519,10 +531,12 @@ impl Engine {
         call.read_again_at = None;
         // Once on each connection with the commit that led there.
         let back = u64::from(!call.checked && call.led_here.is_some());
-        let from_epoch = call
-            .group
-            .as_ref()
-            .map_or(0, |g| g.epoch().saturating_sub(back));
+        let look_from = call.look_from.take();
+        if look_from.is_none() {
+            call.found.clear();
+        }
+        let from_epoch = (call.group.as_ref())
+            .map_or(look_from.unwrap_or(0), |g| g.epoch().saturating_sub(back));
         self.request(
             Pending::CallCommits { channel },
             Request::GetCommits(pb::GetCommits {
@@ -724,6 +738,11 @@ impl Engine {
         };
         let call = self.calls.get_mut(&channel).expect("syncing a call");
         let mut lost = call.server_lost(&page);
+        if !lost && call.ends_before(&page) {
+            (call.checked, call.again) = (true, true);
+            self.call_idle(channel);
+            return Ok(());
+        }
         call.out_at = call.out_at.filter(|at| !lost && at.stands(&page));
         let mut out_at = None;
         let mut replaced = false;
@@ -799,13 +818,15 @@ impl Engine {
                 }
                 Err(_) => {
                     out_at = Some(OutAt::of(commit));
-                    // A group that replaced this one later on is joined.
+                    // A group that replaced this one later on is joined, also
+                    // where this page ends before it.
                     let later =
                         |c: &&pb::GroupCommit| c.epoch > commit.epoch && replaces_call(channel, c);
-                    if let Some(later) = commits.iter().rfind(later) {
+                    let later = commits.iter().rfind(later);
+                    if later.is_some() || page.start > commit.epoch {
                         lost = true;
                         replaced = true;
-                        out_at = Some(OutAt::of(later));
+                        out_at = Some(OutAt::of(later.unwrap_or(commit)));
                     } else {
                         refused = true;
                     }
@@ -880,6 +901,16 @@ impl Engine {
                 self.call_idle(channel);
                 return Ok(());
             }
+            let last = page.commits.last().map(|c| c.epoch + 1);
+            let welcoming = page.commits.into_iter().filter(|c| c.has_welcome);
+            call.found.extend(welcoming);
+            if let Some(last) = last.filter(|last| *last < page.epoch) {
+                // On with those of the group that stands.
+                call.look_from = Some(last.max(page.start));
+                call.again = true;
+                self.call_idle(channel);
+                return Ok(());
+            }
             if !call.in_room {
                 call.waiting_since = None;
             }
@@ -887,8 +918,7 @@ impl Engine {
             if waited.is_some_and(|t| now >= t + ADD_WAIT_MS) {
                 return self.replace_call_group(channel, page.epoch, &readers);
             }
-            let mut candidates = page.commits;
-            candidates.retain(|c| c.has_welcome);
+            let candidates = std::mem::take(&mut call.found);
             return self.try_call_welcomes(channel, candidates);
         }
         call.waiting_since = None;
@@ -1608,6 +1638,8 @@ mod tests {
         package: Vec<u8>,
         commits: Vec<pb::GroupCommit>,
         welcomes: BTreeMap<u64, pb::Welcome>,
+        /// How many commits the server puts in a page.
+        page: usize,
     }
 
     impl Held {
@@ -1633,6 +1665,7 @@ mod tests {
                 package,
                 commits: vec![],
                 welcomes: BTreeMap::new(),
+                page: 100,
             };
             let group = held.start(0, true);
             held.r.e.sync_call(channel);
@@ -1701,15 +1734,22 @@ mod tests {
             });
         }
 
+        fn page_from(&self, from: u64) -> pb::Commits {
+            let commits = self.commits.iter().filter(|c| c.epoch >= from);
+            let mut starts = self.commits.iter().rev();
+            let start = starts.find(|c| replaces_call(self.r.channel, c));
+            pb::Commits {
+                commits: commits.take(self.page).cloned().collect(),
+                epoch: self.commits.last().unwrap().epoch + 1,
+                start: start.unwrap().epoch,
+                ..Default::default()
+            }
+        }
+
         /// This device reads the call's commits, and no welcome yet.
         fn commits_read(&mut self) {
             let from = self.call().group.as_ref().map_or(0, Group::epoch);
-            let commits = self.commits.iter().filter(|c| c.epoch >= from);
-            let page = pb::Commits {
-                commits: commits.cloned().collect(),
-                epoch: self.commits.last().unwrap().epoch + 1,
-                ..Default::default()
-            };
+            let page = self.page_from(from);
             let channel = self.r.channel;
             self.r.e.call_commits(channel, page).unwrap();
         }
@@ -1727,12 +1767,7 @@ mod tests {
                 });
                 match request {
                     Some((Some(from), _)) => {
-                        let commits = self.commits.iter().filter(|c| c.epoch >= from);
-                        let page = pb::Commits {
-                            commits: commits.cloned().collect(),
-                            epoch: self.commits.last().unwrap().epoch + 1,
-                            ..Default::default()
-                        };
+                        let page = self.page_from(from);
                         let of = |p: &Pending| matches!(p, Pending::CallCommits { .. });
                         self.r.answer(of, Reply::Commits(page));
                     }
@@ -1778,6 +1813,37 @@ mod tests {
             // Spoiled once more, it waits longer.
             let waits = &place::ROUND_WAITS_MS;
             assert_eq!(call.rounds.begin(now, waits, 0), now + 15_000);
+        }
+    }
+
+    #[test]
+    fn a_calls_later_group_is_found_where_a_page_ends_before_it() {
+        for held_before in [true, false] {
+            println!("in the group before: {held_before}");
+            let (mut held, group) = Held::new();
+            let channel = held.r.channel;
+            held.page = 1;
+            held.spoil(&group);
+            let mut other = held.start(2, false);
+            let both = held.readers.clone();
+            held.change(&mut other, &both, false);
+            let me = held.r.e.device.device_key();
+            let again = Renew {
+                regardless: [me].into(),
+                ..Default::default()
+            };
+            held.renew(&mut other, &both, &again, true);
+            if !held_before {
+                let gone = held.call().group.take();
+                drop_group(&held.r.e.call_device, gone);
+                held.call().led_here = None;
+            }
+            let at = other.epoch() - 1;
+            held.r.e.sync_call(channel);
+            assert_eq!(held.read().last(), Some(&at));
+            let call = held.call();
+            assert_eq!(call.group.as_ref().unwrap().start(), 2);
+            assert!(!call.unordered && call.found.is_empty());
         }
     }
 
