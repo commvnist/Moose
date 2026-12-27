@@ -659,7 +659,8 @@ one, which then couldn't come back. So these are refused for now:
 - leaving, and so deleting an account: the app says so at once and doesn't
   delete the account, though it may have left other places already;
 - changing keys, and listing a new device: until it is listed, that device
-  can't read anything. Its app goes on trying;
+  can't read anything. If it still can't once changes are taken again, close
+  its app and open it again;
 - joining. Whoever opens an invite reads that the server was put back to a
   backup and is still collecting what changed since. Friends added to a group
   get in by themselves later.
@@ -671,7 +672,9 @@ wait. Nor does anything where the server only noticed that its database was
 put in place by hand, until you say `sudo moose restored yes`.
 
 **To keep somebody out at once meanwhile,** suspend their account:
-`sudo moose accounts suspend <name>`. That works at any time for accounts on
+`sudo moose accounts suspend <name>`. Don't wait for the app first: it tries a
+removal or a ban for nearly five minutes before it says that it can't be done
+yet. Suspending works at any time for accounts on
 this server. But look at "Before you delete or suspend an account again" below
 first.
 
@@ -691,8 +694,9 @@ it.
 
 **What to do, in this order:**
 
-1. Open the app yourself, and ask people to open theirs. The app of someone
-   who was away since the backup can't tell that others know more. If only
+1. Open the app yourself, and ask people to open theirs and to leave it open
+   for two minutes: some of what it gives back is only taken after a minute.
+   The app of someone who was away since the backup can't tell that others know more. If only
    such apps connect within that time, and something is changed then, what
    the others know can't come back. Their apps say so. Taking the restore
    back cures that. Otherwise each of them has to remove the community from
@@ -702,7 +706,9 @@ it.
    still there.
 
 Someone who joined after the backup can't get in until the app of another
-member who saw them join has connected. If none has it, invite them again.
+member who saw them join has connected. That takes up to two minutes, unless
+it is your app or that of someone who manages the community. If none has it,
+invite them again.
 
 **Tell people who made their account here after the backup to open the app and
 press "Make it again…", and not to clear its data before.** Their account is

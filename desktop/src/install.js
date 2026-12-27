@@ -30,13 +30,20 @@ export const FILE_MS = 6 * 3600_000;
  * @typedef {{ version: string, sums: string, urgent: boolean, waited: number, at: number }} Waiting */
 /** A file that is here and checked, ready to be put in place.
  * @typedef {{ version: string, sums: string, file: string, hash: string }} Ready */
-/** What is kept from one look to the next. `auto` is null until the person has chosen; `trying` is written before a version is put in place, `hidden` whether the app was in the tray then. `asked`: the version with which the person was last asked for `auto`; `offered`: the one they were last asked when to install.
- * @typedef {{ auto: boolean | null, waiting: Waiting[], ready: Ready | null, trying: string | null, hidden: boolean, failed: string | null, asked: string | null, offered: string | null }} Kept */
+/** What is kept from one look to the next. `auto` is null until the person has chosen; `trying` is written before a version is put in place, `hidden` whether the app was in the tray then. `asked`: the version with which the person was last asked for `auto`; `offered`: the one they were last asked when to install. `late`: the version that came to nothing as the app started (trial.js) or was cut short, and how often; 0.17.1 passes over it.
+ * @typedef {{ auto: boolean | null, waiting: Waiting[], ready: Ready | null, trying: string | null, hidden: boolean, failed: string | null, asked: string | null, offered: string | null, late: { version: string, times: number } | null }} Kept */
 /** What the releases page says of one version: its list, "gone", or null for no answer that counts.
  * @typedef {{ sums: string, urgent: boolean } | "gone" | null} Said */
 
 /** @returns {Kept} */
-export const nothingKept = () => ({ auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null, asked: null, offered: null });
+export const nothingKept = () => ({ auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null, asked: null, offered: null, late: null });
+
+/// So often a version is tried as the app starts, which holds that back; then the person is asked.
+const STARTS = 2;
+/** Whether the version that is ready had its tries at the app's start. @param {Kept} kept */
+export const triedOften = ({ ready, late }) => !!ready && late?.version === ready.version && late.times >= STARTS;
+/** Whether it isn't tried by itself at all any more: it was cut short once more after that, and may be what takes the computer down. @param {Kept} kept */
+export const cutAgain = ({ ready, late }) => !!ready && late?.version === ready.version && late.times > STARTS;
 
 /** The versions that wait after a look at `now`. Every one is asked for: one
  * taken back goes, one whose files changed waits from the start, and one
@@ -75,17 +82,18 @@ export function due(waiting, failed) {
 
 /** What the person is to be told or asked about updates, or null. `failed`:
  * the version that couldn't be installed. `asks`: each one is installed only
- * once they said when.
+ * once they said when; else only one that came to nothing at the app's start.
  * @param {Kept} kept
  * @param {{ failed: string | null, asks: boolean }} now
  * @returns {{ what: "failed" | "choose" | "tell" | "ready", version: string } | null}
  */
-export function toSay({ auto, waiting, ready, asked, offered }, { failed, asks }) {
+export function toSay(kept, { failed, asks }) {
+  const { auto, waiting, ready, asked, offered } = kept;
   if (failed) return { what: "failed", version: failed };
   const newest = waiting[0]?.version;
   if (auto === null) return newest && newest !== asked ? { what: "choose", version: newest } : null;
   if (!auto) return newest ? { what: "tell", version: newest } : null;
-  return asks && ready && ready.version !== offered ? { what: "ready", version: ready.version } : null;
+  return (asks || triedOften(kept)) && ready && ready.version !== offered ? { what: "ready", version: ready.version } : null;
 }
 
 /** The first of `folders` whose drive hasn't `bytes` free, or null. One that can't be asked counts as having them. */
@@ -131,6 +139,9 @@ export class Installs {
   /** @type {Kept} */
   kept = nothingKept();
   #busy = false;
+  /// The hash of the version that was to be put in place when the app last ended.
+  /** @type {string | null} */
+  #tried = null;
   /// Ends with what is under way.
   #done = Promise.resolve();
   /// Ends what is under way before it is done.
@@ -157,24 +168,37 @@ export class Installs {
 
   /** Reads what was kept, and works out how the last try went: true where a
    * version was to be put in place and isn't what runs. Never throws: with
-   * a full disk, or a folder it can't write to, the app opens all the same. */
-  async open() {
+   * a full disk, or a folder it can't write to, the app opens all the same.
+   * `own`: the AppImage that runs. As long as it is the old one the try was
+   * only cut short, by a power cut or a disk that hung: that says nothing
+   * about the version, which stays ready. One that doesn't start is marked by
+   * `failed`. On Windows nothing tells the two apart. */
+  async open(/** @type {string | undefined} */ own = undefined) {
     try {
       this.kept = readKept(JSON.parse(await readFile(this.#state, "utf8")));
     } catch (error) {
       if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") console.error(`couldn't read what is known of updates: ${error}`);
     }
     const { trying, ready } = this.kept;
-    const failed = trying !== null && isNewer(trying, this.io.current);
+    const cut = trying !== null && isNewer(trying, this.io.current);
+    const short = cut && own !== undefined && ready?.version === trying && (await sha256Of(own).catch(() => null)) !== ready.hash;
+    const failed = cut && !short;
+    if (short) this.#cameToNothing(trying);
     if (trying !== null) {
       this.kept.trying = null;
       if (failed) this.kept.failed = trying;
     }
+    this.#tried = failed && ready?.version === trying ? ready.hash : null;
     if (ready && (failed || !isNewer(ready.version, this.io.current))) this.kept.ready = null;
     // First, as that is what makes room on a full disk.
     await this.#clear(true);
     if (trying !== null || ready !== this.kept.ready) await this.#save().catch((error) => console.error(`couldn't keep what is known of updates: ${error}`));
     return failed;
+  }
+
+  /** Whether the version that `open` took for failed is in place at `file` all the same: this start of the old one began just before it was. */
+  async placed(/** @type {string} */ file) {
+    return this.#tried !== null && (await sha256Of(file).catch(() => null)) === this.#tried;
   }
 
   /// One after another, as each writes the same file first.
@@ -367,10 +391,19 @@ export class Installs {
     }
   }
 
-  /** The version taken isn't put in place now, and stays ready. */
-  async putOff() {
+  /** The version taken isn't put in place now, and stays ready. `late`: it came to nothing as the app started. */
+  async putOff(late = false) {
+    const { trying } = this.kept;
+    if (late && trying) this.#cameToNothing(trying);
     this.kept.trying = null;
     await this.#save();
+  }
+
+  #cameToNothing(/** @type {string} */ version) {
+    const times = (this.kept.late?.version === version ? this.kept.late.times : 0) + 1;
+    this.kept.late = { version, times };
+    // Whatever they said of it before, they are asked about it now.
+    if (times === STARTS) this.kept.offered = null;
   }
 
   /** The version taken couldn't be put in place. */
@@ -392,20 +425,31 @@ export class WontStart extends Error {}
  * all, and only once `starts` says of the copy beside it that it runs here
  * (WontStart if not): until then the old one is as it was, whatever happens.
  * `may` says whether it still may after that, which takes some seconds. Where
- * it answers true, nothing else runs between that and the end.
+ * it answers true, nothing else runs between that and the end. `ended` gives
+ * the copy up, which a slow or dead disk may hold for as long as it likes.
  * @param {string} from
  * @param {string} to
  * @param {() => Promise<boolean>} may
  * @param {(beside: string) => Promise<boolean>} starts
+ * @param {Promise<unknown>} ended
  */
-export async function replaceAppImage(from, to, may = async () => true, starts = async () => true) {
+export async function replaceAppImage(from, to, may = async () => true, starts = async () => true, ended = new Promise(() => {})) {
   const beside = besideOf(to);
-  try {
+  const copy = async () => {
     const { mode } = await stat(to);
     await copyFile(from, beside);
     await chmod(beside, mode | 0o100);
     const file = await open(beside, "r+");
     await file.sync().finally(() => file.close());
+    return true;
+  };
+  try {
+    const copied = copy();
+    if (!(await Promise.race([copied, ended.then(() => false)]))) {
+      // What is still written goes once it is, or as the app starts again.
+      void copied.catch(() => {}).then(() => rm(beside, { force: true })).catch(() => {});
+      return false;
+    }
     if (!(await starts(beside))) throw new WontStart("the new version doesn't start here");
     const goes = await may();
     if (goes) renameSync(beside, to);
@@ -449,5 +493,6 @@ function readKept(/** @type {any} */ said) {
     failed: version(said?.failed) ? said.failed : null,
     asked: version(said?.asked) ? said.asked : null,
     offered: version(said?.offered) ? said.offered : null,
+    late: version(said?.late?.version) && count(said.late.times) ? { version: said.late.version, times: said.late.times } : null,
   };
 }

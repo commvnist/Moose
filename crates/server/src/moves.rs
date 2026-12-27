@@ -71,6 +71,7 @@ use crate::media::{CopiedFile, Noted, lacked};
 use crate::network::Shared;
 use crate::peer::{self, PullError};
 use crate::shares::Taken;
+use crate::told::Stamp;
 
 /// Copies one process runs at once.
 pub const COPIES_AT_ONCE: usize = 4;
@@ -1473,7 +1474,7 @@ async fn insert(
 pub(crate) async fn given_way_to(app: &App, id: u64) -> Result<Option<Hub>, ServerError> {
     let found;
     let service = if id == 0 {
-        &app.community
+        &*app.community
     } else {
         let row: Option<(bool, Option<Vec<u8>>)> =
             sqlx::query_as("SELECT landed, superseded FROM spaces WHERE id = $1")
@@ -3770,6 +3771,7 @@ pub(crate) async fn land(
 ) -> Result<(), Copying> {
     let id = source.id;
     let mut tx = app.pool.begin().await?;
+    let stamp = Stamp::of(&mut tx).await?;
     let landed = sqlx::query(
         "UPDATE spaces SET landed = true, replica = false, kind = $2
          WHERE id = $1 AND NOT landed AND copier = $3",
@@ -3799,7 +3801,11 @@ pub(crate) async fn land(
         });
     }
     crate::takeovers::vouch(&mut tx, id, true).await?;
-    tx.commit().await?;
+    if let Err(lost) = tx.commit().await
+        && !stamp.settled(&app.pool).await
+    {
+        return Err(lost.into());
+    }
     // Stored as landed, it is no copier's to try again: a process serving it
     // as a copy goes on refusing writes until it has read that itself.
     while let Err(e) = app.spaces.land(id).await {

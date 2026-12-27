@@ -194,7 +194,8 @@ three days (one day if the release is marked urgent).
   being sent, or a PIN to type after it. The new one is first started once,
   unseen and without your data; one that doesn't start here never takes the old
   one's place, and the app tells you. That holds the app's start back for some
-  seconds; a new one that needs longer is tried again later.
+  seconds; after two starts at which the new one needed longer, or was kept from
+  starting, the app asks you instead when to try it.
 - **On Windows** the app downloads the version and asks once whether to install
   it now or at the next start. The installer shows a window of its own while it
   works.

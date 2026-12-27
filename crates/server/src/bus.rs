@@ -53,6 +53,7 @@ use moose_proto::v1 as pb;
 use redis::aio::ConnectionManager;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::hearing::Waiting;
 use crate::upkeep::keep_running;
 use crate::{App, Audience, Outgoing};
 
@@ -64,6 +65,11 @@ const CALL_TIMEOUT: Duration = Duration::from_millis(500);
 const BEAT: Duration = Duration::from_secs(5);
 /// A process silent this long is taken as gone.
 const PROCESS_TTL: Duration = Duration::from_secs(15);
+/// The keys of an audience, while an event names them.
+type Audienced = std::sync::Weak<std::collections::BTreeSet<PublicKey>>;
+
+/// How many of them are looked through for those no event waits for any more.
+const AUDIENCES: usize = 1024;
 /// Events waiting to be published; past this a burst is dropped, which
 /// the other processes see as a gap.
 const PUBLISH_QUEUE: usize = 4096;
@@ -106,6 +112,10 @@ const HEADER: usize = 1 + 16 + 8;
 /// shares the community with other processes, to theirs.
 pub struct Events {
     local: broadcast::Sender<Arc<Outgoing>>,
+    /// Whom the last event went to, by its space, whether devices were named
+    /// and how many: for as long as one of them waits.
+    audiences: Mutex<HashMap<(u64, bool, usize), Audienced>>,
+    waiting: Waiting,
     /// How spaces loaded in this process give text channels groups.
     group_mode: std::sync::OnceLock<moose_core::encryption::GroupMode>,
     /// Devices with a connection to this process that opened each space,
@@ -239,6 +249,8 @@ impl Events {
         let (rejoined, _) = broadcast::channel(REVOKED_QUEUE);
         Self {
             local,
+            audiences: Mutex::default(),
+            waiting: Arc::default(),
             group_mode: std::sync::OnceLock::new(),
             connected: std::sync::Mutex::new(std::collections::HashMap::new()),
             withheld: std::sync::RwLock::default(),
@@ -367,9 +379,34 @@ impl Events {
 
     /// To the event's audience connected to this process: for events every
     /// process derives itself, from the log.
-    pub fn send_here(&self, out: Arc<Outgoing>) {
+    pub fn send_here(&self, mut out: Arc<Outgoing>) {
+        if let Some(out) = Arc::get_mut(&mut out) {
+            self.share_audience(out);
+        }
         // No receiver is no one to tell.
         let _ = self.local.send(out);
+    }
+
+    /// Has `out` name its audience in the memory an earlier event does that
+    /// still waits: each of thousands who sign in at once is told of to
+    /// thousands.
+    fn share_audience(&self, out: &mut Outgoing) {
+        let of_devices = matches!(out.audience, Audience::Devices(_));
+        let keys = out.audience.keys_mut();
+        let mut audiences = self.audiences.lock().expect("audiences lock");
+        if audiences.len() >= AUDIENCES {
+            audiences.retain(|_, waiting| waiting.strong_count() > 0);
+        }
+        if audiences.len() >= AUDIENCES {
+            audiences.clear();
+        }
+        let last = audiences
+            .entry((out.space, of_devices, keys.len()))
+            .or_default();
+        match last.upgrade() {
+            Some(same) if same == *keys => *keys = same,
+            _ => *last = Arc::downgrade(keys),
+        }
     }
 
     /// Asks the other processes to send `event` to the members, connected
@@ -466,8 +503,8 @@ impl Events {
         self.rejoined.subscribe()
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Outgoing>> {
-        self.local.subscribe()
+    pub(crate) fn subscribe(&self) -> (broadcast::Receiver<Arc<Outgoing>>, Waiting) {
+        (self.local.subscribe(), self.waiting.clone())
     }
 
     /// Changes when every connection here must reconnect and catch up.
@@ -511,7 +548,7 @@ fn encode_event(out: &Outgoing) -> Vec<u8> {
     let mut body = Vec::with_capacity(5 + keys.len() * 32 + out.frame.len());
     body.push(kind);
     body.extend_from_slice(&(keys.len() as u32).to_be_bytes());
-    for key in keys {
+    for key in keys.iter() {
         body.extend_from_slice(key.as_bytes());
     }
     body.extend_from_slice(&out.frame);
@@ -530,8 +567,8 @@ fn decode_event(body: &[u8]) -> Option<Arc<Outgoing>> {
         .collect::<Result<_, _>>()
         .ok()?;
     let audience = match kind {
-        0 => Audience::Members(keys),
-        1 => Audience::Devices(keys),
+        0 => Audience::Members(Arc::new(keys)),
+        1 => Audience::Devices(Arc::new(keys)),
         _ => return None,
     };
     let decoded = pb::ServerFrame::decode(frame).ok()?;
@@ -544,6 +581,7 @@ fn decode_event(body: &[u8]) -> Option<Arc<Outgoing>> {
         event,
         audience,
         frame: axum::body::Bytes::copy_from_slice(frame),
+        weighed: Default::default(),
     }))
 }
 

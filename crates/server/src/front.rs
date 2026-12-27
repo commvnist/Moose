@@ -563,19 +563,32 @@ fn choose(
 /// system counts what waits in connections. Where it doesn't say how much
 /// there may be, it doesn't end the program for it either.
 async fn watch_memory(places: &Places) {
-    let read = |name: &str| -> Option<u64> {
-        let text = std::fs::read_to_string(format!("/sys/fs/cgroup/memory.{name}")).ok()?;
-        text.trim().parse().ok()
-    };
+    let text = |name: &str| std::fs::read_to_string(format!("/sys/fs/cgroup/memory.{name}")).ok();
+    let read = |name: &str| -> Option<u64> { text(name)?.trim().parse().ok() };
     let Some(most) = read("max") else {
         return;
     };
+    let enough = most / ENOUGH.1 * ENOUGH.0;
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
-        if read("current").is_some_and(|now| now > most / ENOUGH.1 * ENOUGH.0) {
+        let Some(now) = read("current").filter(|now| *now > enough) else {
+            continue;
+        };
+        let files = text("stat").map_or(0, |stat| of_files(&stat));
+        if now.saturating_sub(files) > enough {
             places.make_room(For::Memory);
         }
     }
+}
+
+/// What of the memory in use, as `stat` lists it, holds files read before.
+/// The system takes that back by itself before it ends anything.
+fn of_files(stat: &str) -> u64 {
+    stat.lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(name, _)| matches!(*name, "active_file" | "inactive_file"))
+        .filter_map(|(_, bytes)| bytes.parse::<u64>().ok())
+        .sum()
 }
 
 /// The address this container reaches others through.
@@ -956,6 +969,13 @@ mod tests {
         assert_eq!(choose(&held(&all), now, For::Memory, None), [5]);
         assert_eq!(choose(&held(&all[..3]), now, For::Memory, None), [0]);
         assert!(choose(&held(&[]), now, For::Memory, None).is_empty());
+    }
+
+    #[test]
+    fn files_read_before_count_for_nothing() {
+        let stat = "anon 4096\nfile 9000\nshmem 1000\ninactive_file 5000\nactive_file 3000\n";
+        assert_eq!(of_files(stat), 8000);
+        assert_eq!(of_files(""), 0);
     }
 
     #[test]

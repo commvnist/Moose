@@ -60,11 +60,21 @@ function kept(text: Text, done = false): Uint8Array {
 }
 /// What `kept` was given.
 function textIn(from: Uint8Array): { text: Text; done: boolean } {
-  const said = new TextDecoder("latin1").decode(from);
-  const end = from.at(-2) === 24 && from.at(-1) === 1 ? from.length - 2 : from.length;
-  // Its send id, with its field and length, is the last there.
-  const json = from.subarray(said.indexOf('{"'), end - 18);
-  return { text: read<Text>(json), done: end < from.length };
+  let at = 0;
+  // The number of the field that starts here.
+  const number = () => {
+    at += 1;
+    for (let value = 0, unit = 1; ; unit *= 128) {
+      const byte = from[at++];
+      value += (byte & 127) * unit;
+      if (byte < 128) return value;
+    }
+  };
+  number();
+  const length = number();
+  const end = at + length;
+  const json = number();
+  return { text: read<Text>(from.subarray(at, at + json)), done: end < from.length };
 }
 
 class Engine {
@@ -345,7 +355,7 @@ function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
+      if (name === "texts" || name === "heardAgain" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");
@@ -397,7 +407,7 @@ export const identity_of = (document?: Uint8Array) => {
 export const document_info = (document = "") => {
   const g = globalThis as { documentsRead?: number; documents?: Record<string, object> };
   g.documentsRead = (g.documentsRead ?? 0) + 1;
-  return JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], recovery: "", ...g.documents?.[document] });
+  return JSON.stringify({ identity: "me", version: 1, displayName: "Ada", address: "ada@here.example", devices: [], revoked: [], recovery: "", ...g.documents?.[document] });
 };
 /// A file is sealed by 16 bytes more in each chunk, which say its place.
 const CHUNK = 65_536;

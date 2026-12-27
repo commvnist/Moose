@@ -9,6 +9,7 @@ use moose_core::account::DeviceOrder;
 use moose_core::address::Host;
 
 use super::*;
+use crate::push::Kind;
 
 /// A device that showed its key comes back for so long after its last use.
 pub(crate) const RETURN_DAYS: i32 = 180;
@@ -529,9 +530,8 @@ pub async fn password_request(
     .await?;
     let session = bearer_hash(&headers)?;
     note(&mut tx, &name, "password", &session, Some(&device), true).await?;
-    tx.commit().await?;
     // The asking one too: it may have been in other hands for a moment.
-    tell(&app, &name, &[]).await;
+    commit_telling(&app, tx, &name, Kind::Account, &[]).await?;
     Ok(Json(PasswordRequest {
         at,
         due,
@@ -548,8 +548,8 @@ pub async fn password_request_cancel(
     let mut tx = app.pool.begin().await?;
     lock_account(&mut tx, &name, &headers).await?;
     drop_password(&mut tx, &name).await?;
-    tx.commit().await?;
-    tell(&app, &name, &bearer_hash(&headers)?).await;
+    let session = bearer_hash(&headers)?;
+    commit_telling(&app, tx, &name, Kind::Account, &session).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -620,9 +620,10 @@ pub async fn password_waiting(
         if dropped {
             drop_password(&mut tx, &name).await?;
         }
-        tx.commit().await?;
         if dropped {
-            tell(&app, &name, &[]).await;
+            commit_telling(&app, tx, &name, Kind::Account, &[]).await?;
+        } else {
+            tx.commit().await?;
         }
         return Ok(Json(WaitingPassword {
             request: request.filter(|_| !dropped),
@@ -946,8 +947,7 @@ async fn password_due(app: &App, name: &str) -> Result<(), Failure> {
         note(&mut tx, name, "password", &[], Some(&device), false).await?;
         end_unproved(&mut tx, name, &session).await?;
     }
-    tx.commit().await?;
-    tell(app, name, &[]).await;
+    commit_telling(app, tx, name, Kind::Account, &[]).await?;
     Ok(())
 }
 
@@ -1027,24 +1027,6 @@ async fn note(
     .execute(conn)
     .await?;
     Ok(())
-}
-
-/// Has the account's devices read its notices again, open or not, but the
-/// one of `session`.
-async fn tell(app: &App, name: &str, session: &[u8]) {
-    let identity: Result<Option<Vec<u8>>, _> =
-        sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
-            .bind(name)
-            .fetch_optional(&app.pool)
-            .await;
-    if let Ok(Some(identity)) = identity
-        && let Ok(identity) = PublicKey::from_bytes(&identity)
-    {
-        account_changed(app, identity);
-    }
-    app.push
-        .wake_account_but(&app.pool, name, crate::push::Kind::Account, session)
-        .await;
 }
 
 // -- Passkeys of an account ----------------------------------------------------
@@ -1202,11 +1184,10 @@ pub async fn passkey_add_finish(
         .execute(&mut *tx)
         .await?;
         note(&mut tx, &name, "passkey-added", &session, Some(&device), false).await?;
-        tx.commit().await?;
+        commit_telling(&app, tx, &name, Kind::Account, &session).await?;
         Ok(())
     })
     .await?;
-    tell(&app, &name, &session).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1279,10 +1260,9 @@ pub async fn passkey_remove(
             )
             .await?;
         }
-        tx.commit().await?;
+        commit_telling(&app, tx, &name, Kind::Account, &session).await?;
         Ok(())
     })
     .await?;
-    tell(&app, &name, &session).await;
     Ok(StatusCode::NO_CONTENT)
 }

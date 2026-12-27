@@ -11346,6 +11346,9 @@ async fn the_sweep_keeps_only_fresh_posts_of_live_webhooks() {
         .unwrap();
     }
     moose_server::webhooks::expire(&server.app).await.unwrap();
+    moose_server::webhooks::forget_removed(&server.app)
+        .await
+        .unwrap();
     let left: Vec<String> =
         sqlx::query_scalar("SELECT content FROM webhook_posts ORDER BY content")
             .fetch_all(&server.pool)
@@ -13977,6 +13980,18 @@ async fn a_change_one_member_cannot_give_back_is_left_to_the_others() {
     assert_eq!(told_of_restore(&a), [Restored::SettingUp]);
     assert_eq!(a.double.commits, 0);
 
+    // Bob manages nothing, and vouches for somebody the backup doesn't know:
+    // that waits a minute from the first app on (src/collecting.rs).
+    sqlx::query(
+        "UPDATE server_settings SET value = convert_to(jsonb_set(j, '{first}',
+             to_jsonb((j->>'first')::bigint - 60))::text, 'UTF8')
+         FROM (SELECT convert_from(value, 'UTF8')::jsonb AS j
+               FROM server_settings WHERE name = 'collecting/0') AS heard
+         WHERE name = 'collecting/0' AND j->>'first' IS NOT NULL",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
     let mut b = back(&server, b).await;
     together(&mut [&mut a, &mut b], 5).await;
     a.clock_ahead_ms += 60_000;

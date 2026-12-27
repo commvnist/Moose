@@ -1037,14 +1037,76 @@ pub(crate) async fn let_in(app: &App, member: &PublicKey) -> Result<(), sqlx::Er
     Ok(())
 }
 
-/// A post for `webhook` came through this server's door.
-pub(crate) async fn posted(app: &App, webhook: u64) -> Result<(), sqlx::Error> {
+async fn members_of(community: &CommunityService) -> HashSet<Vec<u8>> {
+    community
+        .inspect(|c| c.members.keys().map(PublicKey::to_vec).collect())
+        .await
+        .unwrap_or_default()
+}
+
+/// The links to this server that communities here made and that still work,
+/// by their entries.
+#[derive(Default)]
+struct Made {
+    webhook_spaces: Vec<i64>,
+    webhooks: Vec<i64>,
+    webhook_keys: Vec<i64>,
+    invite_spaces: Vec<i64>,
+    invites: Vec<i64>,
+}
+
+impl Made {
+    async fn add(&mut self, community: &CommunityService, now: u64) {
+        let space = community.space();
+        let signed = |id: u64| i64::try_from(id).unwrap_or(i64::MAX);
+        let add = |c: &Community| {
+            for &webhook in c.webhooks.keys() {
+                self.webhook_spaces.push(signed(space));
+                self.webhooks.push(signed(webhook));
+                self.webhook_keys.push(webhook_key(space, webhook));
+            }
+            for i in c.invites.values() {
+                if !i.revoked
+                    && (i.expires_at == 0 || i.expires_at >= now)
+                    && (i.max_uses == 0 || i.uses < i.max_uses)
+                    && !c.maker_banned(i)
+                {
+                    self.invite_spaces.push(signed(space));
+                    self.invites.push(signed(i.created));
+                }
+            }
+        };
+        community.inspect(add).await;
+    }
+}
+
+/// Where it is kept what door the service behind `webhook` of `space` knows:
+/// webhooks are numbered within their space, and those of this server's own
+/// community by that alone.
+fn webhook_key(space: u64, webhook: u64) -> i64 {
+    if space == 0 {
+        return i64::try_from(webhook).unwrap_or(i64::MAX);
+    }
+    let mut hash = Sha256::new();
+    hash.update(space.to_be_bytes());
+    hash.update(webhook.to_be_bytes());
+    let hash = hash.finalize();
+    i64::from_be_bytes(hash[..8].try_into().expect("8 bytes")) | i64::MIN
+}
+
+/// The keys of all of `space`'s.
+pub(crate) fn webhook_keys(space: u64, c: &Community) -> impl Iterator<Item = i64> {
+    c.webhooks.keys().map(move |w| webhook_key(space, *w))
+}
+
+/// A post for `webhook` of `space` came through this server's door.
+pub(crate) async fn posted(app: &App, space: u64, webhook: u64) -> Result<(), sqlx::Error> {
     let door = app.config.door.as_ref().map(Door::hash);
     sqlx::query(
         "INSERT INTO webhook_doors (webhook, door_known) VALUES ($1, $2)
          ON CONFLICT (webhook) DO UPDATE SET door_known = $2 WHERE webhook_doors.door_known <> $2",
     )
-    .bind(i64::try_from(webhook).unwrap_or(i64::MAX))
+    .bind(webhook_key(space, webhook))
     .bind(door)
     .execute(&app.pool)
     .await?;
@@ -1131,30 +1193,9 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     .fetch_one(&pool)
     .await?;
     let now = now_seconds();
-    let (mut members, webhooks, invites) = community
-        .inspect(|c| {
-            let open = |i: &&moose_core::community::Invite| {
-                !i.revoked
-                    && (i.expires_at == 0 || i.expires_at >= now)
-                    && (i.max_uses == 0 || i.uses < i.max_uses)
-                    && !c.maker_banned(i)
-            };
-            let signed = |id: &u64| i64::try_from(*id).unwrap_or(i64::MAX);
-            (
-                c.members
-                    .keys()
-                    .map(PublicKey::to_vec)
-                    .collect::<HashSet<_>>(),
-                c.webhooks.keys().map(signed).collect::<Vec<_>>(),
-                c.invites
-                    .values()
-                    .filter(open)
-                    .map(|i| signed(&i.created))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .await
-        .unwrap_or_default();
+    let mut members = members_of(&community).await;
+    let mut links = Made::default();
+    links.add(&community, now).await;
     // Nor would the people of other servers who only share a conversation
     // hosted here.
     let hosted: Vec<i64> = sqlx::query_scalar("SELECT id FROM spaces WHERE landed ORDER BY id")
@@ -1170,9 +1211,10 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
         if service.moved_refusal().await.is_some() {
             continue;
         }
-        let theirs =
-            service.inspect(|c| c.members.keys().map(PublicKey::to_vec).collect::<Vec<_>>());
-        members.extend(theirs.await.unwrap_or_default());
+        members.extend(members_of(&service).await);
+        if !service.is_conversation() {
+            links.add(&service, now).await;
+        }
     }
     for key in &barred {
         members.remove(key);
@@ -1196,30 +1238,36 @@ pub async fn check_in(config: &Config, pool: PgPool) -> Result<Vec<String>, Serv
     .bind(members)
     .fetch_one(&pool)
     .await?;
-    let links = crate::db::setting(&pool, LINKS).await?;
-    let links: Option<Links> = links.and_then(|kept| serde_json::from_slice(&kept).ok());
+    let kept = crate::db::setting(&pool, LINKS).await?;
+    let kept: Option<Links> = kept.and_then(|kept| serde_json::from_slice(&kept).ok());
     // Made while links carried this door; none, if they don't yet.
-    let since = links
+    let since = kept
         .filter(|links| links.door.as_ref() == Some(&door))
         .map(|links| links.since as f64);
     let webhooks: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM governance_log l LEFT JOIN webhook_doors d ON d.webhook = l.sequence
-         WHERE l.space = 0 AND l.sequence = ANY($1) AND d.door_known IS DISTINCT FROM $2
-           AND ($3::float8 IS NULL OR l.appended_at < to_timestamp($3))",
+        "SELECT count(*) FROM unnest($1::bigint[], $4::bigint[], $5::bigint[]) AS made (space, at, key)
+         JOIN governance_log l ON l.space = made.space AND l.sequence = made.at
+         LEFT JOIN webhook_doors d ON d.webhook = made.key
+         WHERE d.door_known IS DISTINCT FROM $2
+           AND ($3::float8 IS NULL OR l.appended_at < to_timestamp($3)) AND $6",
     )
-    // With bots off none is served as it is.
-    .bind(if config.bots { webhooks } else { Vec::new() })
+    .bind(&links.webhook_spaces)
     .bind(&door)
     .bind(since)
+    .bind(&links.webhooks)
+    .bind(&links.webhook_keys)
+    // With bots off none is served as it is.
+    .bind(config.bots)
     .fetch_one(&pool)
     .await?;
     let invites: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM unnest($1::bigint[]) AS made (at)
-         JOIN governance_log l ON l.space = 0 AND l.sequence = made.at
+        "SELECT count(*) FROM unnest($1::bigint[], $3::bigint[]) AS made (space, at)
+         JOIN governance_log l ON l.space = made.space AND l.sequence = made.at
          WHERE $2::float8 IS NULL OR l.appended_at < to_timestamp($2)",
     )
-    .bind(invites)
+    .bind(&links.invite_spaces)
     .bind(since)
+    .bind(&links.invites)
     .fetch_one(&pool)
     .await?;
     type Row = (String, Option<Vec<u8>>, bool, bool, bool);

@@ -958,10 +958,14 @@ impl Peers {
         let _ = self.app.set(Arc::downgrade(app));
     }
 
+    pub(crate) fn owner(&self) -> Option<Arc<App>> {
+        self.app.get()?.upgrade()
+    }
+
     /// This server's door, if a request going to `domain` now carries it.
     async fn door_for(&self, domain: &Host, give: Give<'_>) -> Option<&Door> {
         let door = self.door.as_ref()?;
-        let app = self.app.get()?.upgrade()?;
+        let app = self.owner()?;
         crate::doors::given(&app, domain, give)
             .await
             .then_some(door)

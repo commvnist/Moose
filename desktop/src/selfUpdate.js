@@ -12,7 +12,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { app, BrowserWindow, dialog, powerMonitor } from "electron";
-import { argsAgain, besideOf, NoRoom, replaceAppImage, toSay, UPDATED_ARG, WontStart, withoutRoom } from "./install.js";
+import { argsAgain, besideOf, cutAgain, NoRoom, replaceAppImage, toSay, triedOften, UPDATED_ARG, WontStart, withoutRoom } from "./install.js";
 import { APP } from "./name.js";
 import { starts } from "./trial.js";
 
@@ -112,6 +112,8 @@ export function selfUpdate(installs, on) {
 
   async function applied(/** @type {() => boolean} */ hidden, /** @type {boolean} */ starting, /** @type {() => boolean} */ still, /** @type {boolean} */ asked) {
     leaving = true;
+    // What takes long isn't waited for once the app ends: a releases page or a disk may never answer.
+    const ended = once(ending.signal, "abort").then(() => null);
     let release = () => {};
     /// Asked at the last moment: from its true on until the app ends no page can begin a call.
     const goes = async () => {
@@ -122,11 +124,10 @@ export function selfUpdate(installs, on) {
     };
     try {
       const own = process.env.APPIMAGE ?? "";
-      const folder = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own), app.getPath("userData")], ROOM_GB * 1e9);
+      const folders = WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own), app.getPath("userData")];
+      const folder = await Promise.race([withoutRoom(folders, ROOM_GB * 1e9), ended]);
       full = folder ? { folder, kept: true } : null;
-      // Not waited for once the app ends: a releases page may be long in answering.
-      const ended = once(ending.signal, "abort").then(() => null);
-      const file = full ? null : await Promise.race([installs.take(hidden, starting ? START_MS : 30_000, still, asked), ended]);
+      const file = full || ending.signal.aborted ? null : await Promise.race([installs.take(hidden, starting ? START_MS : 30_000, still, asked), ended]);
       if (!file) {
         // Marked as tried just before the app was told to end.
         if (ending.signal.aborted && installs.kept.trying) await installs.putOff();
@@ -137,6 +138,7 @@ export function selfUpdate(installs, on) {
         return none;
       }
       let gone;
+      let late = false;
       if (WINDOWS) {
         gone = await goes();
         // The app's own installer: it waits for the app's end, installs for this person alone, and opens it again.
@@ -154,15 +156,17 @@ export function selfUpdate(installs, on) {
           if (ending.signal.aborted) return true;
           const how = await starts(beside, { version, dir: installs.io.dir, args, within: starting ? START_TRIAL_MS : undefined, ended: ending.signal });
           runs = how === "runs";
-          if (how === "untried" && !ending.signal.aborted) untried = version;
-          return ending.signal.aborted || (how !== "fails" && (how !== "late" || starting));
-        });
+          if (ending.signal.aborted) return true;
+          if (how === "untried") untried = version;
+          late = starting && (how === "late" || how === "untried");
+          return how !== "fails" && (how !== "late" || starting);
+        }, ended);
         if (gone) app.relaunch({ execPath: own, args: argsAgain(process.argv) });
       }
       if (gone) on.quit();
       else {
         release();
-        await installs.putOff().catch((error) => console.error(`couldn't keep that the update waits: ${error}`));
+        await installs.putOff(late).catch((error) => console.error(`couldn't keep that the update waits: ${error}`));
         stays();
         return false;
       }
@@ -217,7 +221,9 @@ export function selfUpdate(installs, on) {
   /// its way.
   function tell() {
     if (asking || leaving || ending.signal.aborted) return;
-    if (theirs || notice || wanted || failed ? on.inCall() : on.busy()) return tellOnceFree();
+    // One that no start of the app tries any more has no other way in, and a message that failed may stay for good.
+    const only = !full && !WINDOWS && triedOften(installs.kept) && toSay(installs.kept, { failed, asks: ASKS })?.what === "ready";
+    if (theirs || notice || wanted || failed || only ? on.inCall() : on.busy()) return tellOnceFree();
     const over = on.window();
     if (notice) {
       const say = notice;
@@ -253,12 +259,15 @@ export function selfUpdate(installs, on) {
       });
     }
     if (what === "ready") {
+      const often = !WINDOWS && triedOften(installs.kept);
       return ask(over, {
         type: "question",
         // Without the person's yes to updates, a start installs none.
-        buttons: ["Install Now", installs.kept.auto ? "At the Next Start" : "Later"],
+        buttons: often ? ["Restart to Update", "Later"] : ["Install Now", installs.kept.auto ? "At the Next Start" : "Later"],
         message: `${APP} ${version} is ready`,
-        detail: `${APP} closes, installs it and opens again. This takes about a minute.`,
+        detail: often
+          ? `It couldn't be tried while ${APP} started, so it isn't tried then any more. ${APP} can try it now, which may take a minute, and then opens again as the new version. If it doesn't start, you keep ${app.getVersion()}.`
+          : `${APP} closes, installs it and opens again. This takes about a minute.`,
       }, async (answer) => {
         wanted = null;
         await answered("offered", version);
@@ -367,14 +376,22 @@ export function selfUpdate(installs, on) {
     async start(/** @type {() => boolean} */ may, /** @type {() => boolean} */ hidden) {
       let before = false;
       try {
-        const cut = await installs.open();
+        const own = process.env.APPIMAGE;
+        const cut = await installs.open(WINDOWS ? undefined : own);
+        if (cut && !WINDOWS && own && (await installs.placed(own))) {
+          leaving = true;
+          // As the person started it, with its window and its link.
+          app.relaunch({ execPath: own, args: process.argv.slice(1).filter((one) => one !== UPDATED_ARG) });
+          on.quit();
+          return { hidden: false, leaving };
+        }
         if (cut) failed = installs.kept.failed;
-        // Left where the computer went off as a version was tried.
-        if (cut && !WINDOWS && process.env.APPIMAGE) await rm(besideOf(process.env.APPIMAGE), { force: true });
+        // Left where the computer went off as a version was tried, or the app ended as one was copied.
+        if (!WINDOWS && own) await rm(besideOf(own), { force: true }).catch(() => {});
         before = installs.kept.hidden;
         const { auto, ready, offered } = installs.kept;
         // On Windows, the one the person left for this start.
-        const agreed = auto && ready && (!ASKS || ready.version === offered);
+        const agreed = auto && ready && (ASKS ? ready.version === offered : !triedOften(installs.kept));
         // Opened at login, there is nobody to see the installer: asked again once they are there.
         if (agreed && ASKS && hidden()) await answered("offered", null);
         else if (agreed && may()) await apply(hidden, { starting: true, still: may });
@@ -385,7 +402,7 @@ export function selfUpdate(installs, on) {
       setInterval(() => {
         if (seen()) unseenSince = Date.now();
         // The computer in use is no matter; asleep, it would be cut off.
-        else if (!ASKS && installs.kept.auto && installs.kept.ready && installs.kept.ready.version !== untried && Date.now() - unseenSince >= HIDDEN_MS && on.restartable()) {
+        else if (!ASKS && installs.kept.auto && installs.kept.ready && installs.kept.ready.version !== untried && !cutAgain(installs.kept) && Date.now() - unseenSince >= HIDDEN_MS && on.restartable()) {
           // If it can't be now, not again before as long.
           unseenSince = Date.now();
           void apply(() => true, { still: () => !seen() && on.restartable() });

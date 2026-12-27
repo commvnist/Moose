@@ -56,8 +56,8 @@ const MENTIONS_PER_HOUR: f64 = 30.0;
 /// hold some: which are whose can't be told.
 pub(crate) const HOUR_BEFORE_SECONDS: u64 = 5 * 60;
 
-/// A member, channel and class whose free tokens are counted.
-type FreeKey = (PublicKey, u64, Class);
+/// A member, space, channel and class whose free tokens are counted.
+type FreeKey = (PublicKey, u64, u64, Class);
 
 /// The server's token key and the free batches given out this period.
 pub struct Tokens {
@@ -115,7 +115,7 @@ impl Tokens {
     fn take_free(
         &self,
         member: PublicKey,
-        channel: u64,
+        (space, channel): (u64, u64),
         class: Class,
         period: u64,
         count: u32,
@@ -124,7 +124,9 @@ impl Tokens {
         if free.len() > 200_000 {
             free.retain(|_, (p, _)| *p == period);
         }
-        let given = free.entry((member, channel, class)).or_insert((period, 0));
+        let given = free
+            .entry((member, space, channel, class))
+            .or_insert((period, 0));
         if given.0 != period {
             *given = (period, 0);
         }
@@ -169,8 +171,11 @@ async fn entitled(
             community.is_reader(channel, &session.device)
                 && !community.timed_out(&session.identity, now).await
         }
+        // Beside this server's own community a file goes signed in
+        // ([`crate::media::Media::create`]).
         Class::Upload => {
             channel == 0
+                && community.space() == 0
                 && community
                     .is_member_device_of(&session.identity, &session.device)
                     .await
@@ -206,9 +211,10 @@ pub async fn issue(
     g: &pb::GetSendTokens,
     now: u64,
 ) -> Result<pb::SendTokens, Failure> {
-    if community.space() != 0 {
+    if community.is_conversation() {
         return Err(ApiError::malformed().into());
     }
+    let space = community.space();
     if g.batches.len() > MAX_BATCHES
         || g.batches
             .iter()
@@ -241,7 +247,7 @@ pub async fn issue(
         let charged = count
             - app
                 .tokens
-                .take_free(session.identity, b.channel, class, period, count);
+                .take_free(session.identity, (space, b.channel), class, period, count);
         let paid = charged == 0
             || match class {
                 Class::Upload => {
@@ -255,7 +261,7 @@ pub async fn issue(
                     .delivery
                     .charge_bytes(&session.identity, charged as usize * token::TOKEN_BYTES),
             };
-        evaluate.push(paid.then(|| token::info(0, class, b.channel, rights, period)));
+        evaluate.push(paid.then(|| token::info(space, class, b.channel, rights, period)));
     }
     let key = app.tokens.key.clone();
     let batches: Vec<Vec<Vec<u8>>> = g.batches.iter().map(|b| b.blinded.clone()).collect();
@@ -352,7 +358,13 @@ pub(crate) async fn check(
     if payment.rights != community.rights().await || !token::period_open(payment.period, now) {
         return Err(stale().into());
     }
-    let info = token::info(0, class, channel, payment.rights, payment.period);
+    let info = token::info(
+        community.space(),
+        class,
+        channel,
+        payment.rights,
+        payment.period,
+    );
     let key = tokens.key.clone();
     let valid = tokio::task::spawn_blocking(move || shown.iter().all(|t| key.check(&info, t)))
         .await
@@ -460,7 +472,7 @@ pub async fn expire(pool: &PgPool, now: u64) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// `POST /v1/sealed`: one encoded `ClientFrame` in space 0 (`SendMessage`,
+/// `POST /v1/sealed`: one encoded `ClientFrame` in a community (`SendMessage`,
 /// `CreateUpload` or `RemoveUpload`) paid with tokens, answered with an
 /// encoded `ServerFrame` holding its `Response`, from the app at any
 /// origin.
@@ -471,7 +483,7 @@ pub async fn post(
     body: Bytes,
 ) -> Response {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
-    let to = To(0);
+    let mut to = To(0);
     if let Err(wait) = app.tokens.limits.take(ip, Instant::now()) {
         return answer(to.error(
             0,
@@ -486,10 +498,16 @@ pub async fn post(
         return answer(to.error(0, &ApiError::malformed(), "sealed frame"));
     };
     let id = frame.request_id;
-    if frame.space != 0 {
-        return answer(to.error(id, &ApiError::malformed(), "sealed outside space 0"));
-    }
-    let community = &app.community;
+    to = To(frame.space);
+    let community = match app.spaces.community(&app, frame.space).await {
+        Ok(Some(community)) => community,
+        // Nobody signed in asks: whether a conversation is here isn't told.
+        Ok(None) => {
+            return answer(to.error(id, &ApiError::malformed(), "sealed outside a community"));
+        }
+        Err(e) => return answer(to.error(id, &ApiError::failed(&e), &e.to_string())),
+    };
+    let community = &*community;
     let now = now_seconds();
     use pb::client_frame::Request;
     let reply = match frame.request {

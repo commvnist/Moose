@@ -1,7 +1,7 @@
 // The app's window itself: what the person does and sees
 // around the page.
 
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -247,8 +247,8 @@ test("the number of unread messages goes with the page that counted them", async
 });
 
 /// The app as the AppImage `own`, with `newOne` checked and ready to take its
-/// place, and what it did since: `restart` is the person's word for it.
-async function updating(newOne: string, auto = false) {
+/// place; `more`: what else it knows of updates.
+function updatable(newOne: string, more: object, auto = false) {
   const dir = home();
   const signing = keys();
   const [own, release, updates] = [path.join(dir, "Moose.AppImage"), path.join(dir, "release"), path.join(dir, "Moose", "updates")];
@@ -261,17 +261,24 @@ async function updating(newOne: string, auto = false) {
   writeFileSync(own, "the old one", { mode: 0o755 });
   writeFileSync(path.join(updates, "new.AppImage"), newOne);
   const one = { version: "9.9.9", sums: hash(sums) };
-  writeFileSync(path.join(updates, "updates.json"), JSON.stringify({ auto, asked: "9.9.9", offered: "9.9.9", waiting: [{ ...one, urgent: false, waited: 0, at: Date.now() }], ready: { ...one, file: "new.AppImage", hash: hash(newOne) } }));
+  writeFileSync(path.join(updates, "updates.json"), JSON.stringify({ ...more, auto, asked: "9.9.9", offered: "9.9.9", waiting: [{ ...one, urgent: false, waited: 0, at: Date.now() }], ready: { ...one, file: "new.AppImage", hash: hash(newOne) } }));
   Object.assign(process.env, { MOOSE_TEST_APPIMAGE: own, MOOSE_TEST_RELEASE: release });
-  const { app, page } = await launch(dir, ["-r", "./tests/update-start.cjs"]);
-  await expect.poll(() => seen(app)).toBe(true);
-  await app.evaluate(({ app, dialog }) => {
-    const did: string[] = [];
-    Object.assign(globalThis, { did, quit: app.quit.bind(app) });
-    app.relaunch = () => void did.push("opens again");
-    app.quit = () => void did.push("ends");
-    dialog.showMessageBox = (async (_over: unknown, { message }: { message: string }) => (did.push(message), { response: 0, checkboxChecked: false })) as unknown as typeof dialog.showMessageBox;
-  });
+  return { dir, own, kept: () => JSON.parse(readFileSync(path.join(updates, "updates.json"), "utf8")) };
+}
+
+/// The same once it is open, and what it did since: `restart` is the person's word for the update.
+/// `auto`: by itself, as it starts; `answer`: the button pressed at each question.
+async function updating(newOne: string, { auto = false, answer = 0, more = {} } = {}) {
+  const { dir, own, kept } = updatable(newOne, more, auto);
+  const open = async () => {
+    process.env.MOOSE_TEST_ANSWER = `${answer}`;
+    const opened = await launch(dir, ["-r", "./tests/update-start.cjs"]).finally(() => delete process.env.MOOSE_TEST_ANSWER);
+    await expect.poll(() => seen(opened.app)).toBe(true);
+    return opened;
+  };
+  let { app, page } = await open();
+  // What it says of a version that is out is no matter here.
+  if (!auto) await app.evaluate(() => void (globalThis as unknown as { did: string[] }).did.splice(0));
   const did = () => app.evaluate(() => (globalThis as unknown as { did: string[] }).did);
   const copied = async () => {
     await expect.poll(() => app.evaluate(() => "copied" in globalThis)).toBe(true);
@@ -286,8 +293,13 @@ async function updating(newOne: string, auto = false) {
       const file = Menu.getApplicationMenu()!.items.find((i) => i.label === "File")!;
       file.submenu!.items.find((i) => i.label === "Restart to Update to 9.9.9")!.click();
     });
-  const kept = () => JSON.parse(readFileSync(path.join(updates, "updates.json"), "utf8"));
-  return { app, page, own, did, copied, restart, kept };
+  /// Its next start, as the person makes it.
+  const next = async (ended = false) => {
+    if (!ended) await app.evaluate(({ app }) => app.exit());
+    ({ app, page } = await open());
+    return app;
+  };
+  return { app, page, own, did, copied, restart, kept, next };
 }
 /// A version that starts once, before it takes the old one's place.
 const RUNS = `#!/bin/sh\nfor one; do case "$one" in --try=*) printf 9.9.9 > "\${one#--try=}/ran";; esac; done\n`;
@@ -311,43 +323,154 @@ test("one whose start ended without a word stays ready, as something else may ha
   await app.evaluate(({ app }) => app.exit());
 });
 
-test("a new version that hangs holds the app's start back for seconds only, and is tried again later", async () => {
-  const since = Date.now();
-  const { app, own, did, kept } = await updating("#!/bin/sh\nsleep 100\n", true);
-  expect(Date.now() - since).toBeGreaterThan(14_000);
-  expect(Date.now() - since).toBeLessThan(30_000);
-  expect([readFileSync(own, "utf8"), existsSync(`${own}.new`), await did()]).toEqual(["the old one", false, []]);
-  expect([kept().failed, kept().trying, kept().ready.version]).toEqual([null, null, "9.9.9"]);
+for (const [what, script, least] of [
+  ["hangs", "sleep 100", 14_000],
+  ["is kept from starting by something else", "exit 0", 0],
+] as const) {
+  test(`a new version that ${what} as the app starts is tried at two starts, for seconds only, and then the person is asked once`, async () => {
+    const starts = path.join(mkdtempSync(path.join(tmpdir(), "moose-starts-")), "starts");
+    const since = Date.now();
+    const { own, did, kept, next } = await updating(`#!/bin/sh\necho >> ${starts}\n${script}\n`, { auto: true, answer: 1 });
+    expect(Date.now() - since).toBeGreaterThan(least);
+    expect(Date.now() - since).toBeLessThan(30_000);
+    expect([readFileSync(own, "utf8"), existsSync(`${own}.new`), await did()]).toEqual(["the old one", false, []]);
+    expect([kept().failed, kept().trying, kept().ready.version, kept().late]).toEqual([null, null, "9.9.9", { version: "9.9.9", times: 1 }]);
+    let app = await next();
+    await expect.poll(did).toEqual(["Moose 9.9.9 is ready"]);
+    expect(await app.evaluate(() => (globalThis as unknown as { buttons: string[][] }).buttons)).toEqual([["Restart to Update", "Later"]]);
+    await expect.poll(() => kept().offered).toBe("9.9.9");
+    const third = Date.now();
+    app = await next();
+    expect(Date.now() - third).toBeLessThan(8_000);
+    await new Promise((later) => setTimeout(later, 2_000));
+    expect([await did(), readFileSync(starts, "utf8").length, kept().failed, kept().ready.version]).toEqual([[], 2, null, "9.9.9"]);
+    await app.evaluate(({ app }) => app.exit());
+  });
+}
+
+test("the old version, started just as the new one took its place, gives way to it", async () => {
+  const { dir, own } = updatable(RUNS, { trying: "9.9.9" });
+  writeFileSync(own, RUNS);
+  const app = await electron.launch({ args: ["-r", "./tests/update-start.cjs", ".", LINK], cwd: root, env: { ...process.env, XDG_CONFIG_HOME: dir } });
+  await expect.poll(() => app.evaluate(() => (globalThis as unknown as { did: string[] }).did)).toEqual([`opens again with ${LINK}`, "ends"]);
+  expect(readFileSync(own, "utf8")).toBe(RUNS);
   await app.evaluate(({ app }) => app.exit());
 });
 
-test("the app ends at once while the releases page doesn't answer", async () => {
-  process.env.MOOSE_TEST_SILENT = "1";
-  const { app, restart, kept } = await updating(RUNS).finally(() => delete process.env.MOOSE_TEST_SILENT);
-  await restart();
+test("a version too slow for the app's start gets in once the person says so, and a link opened meanwhile isn't lost", async () => {
+  const slow = RUNS.replace("\n", "\nsleep 20\n");
+  const { app, own, did, copied } = await updating(slow, { auto: true, more: { late: { version: "9.9.9", times: 1 } } });
+  await expect.poll(did).toEqual(["Moose 9.9.9 is ready"]);
+  await copied();
+  await expect.poll(did, { timeout: 40_000 }).toEqual(["Moose 9.9.9 is ready", "opens again", "ends"]);
+  expect(readFileSync(own, "utf8")).toBe(slow);
+  await app.evaluate(({ app }, link) => {
+    app.emit("will-quit", { preventDefault() {} });
+    app.emit("second-instance", {}, ["moose"]);
+    app.emit("quit", {}, 0);
+    app.emit("second-instance", {}, ["moose", link]);
+    app.emit("quit", {}, 0);
+  }, LINK);
+  expect((await did()).slice(3)).toEqual([`opens again with ${LINK}`]);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+for (const slowly of [false, true]) {
+  test(`the app ends at once while ${slowly ? "the disk doesn't say how much room it has for an update" : "the releases page doesn't answer"}`, async () => {
+    process.env.MOOSE_TEST_SILENT = "1";
+    const { app, restart, kept } = await updating(RUNS).finally(() => delete process.env.MOOSE_TEST_SILENT);
+    if (slowly) {
+      await app.evaluate(() => {
+        process.getBuiltinModule("node:fs").promises.statfs = () => new Promise<never>(() => {});
+        process.getBuiltinModule("node:module").syncBuiltinESMExports();
+      });
+    }
+    await restart();
+    const closed = app.waitForEvent("close");
+    const since = Date.now();
+    await app.evaluate(({ app }) => {
+      app.quit = (globalThis as unknown as { quit: () => void }).quit;
+      setTimeout(app.quit, 100);
+    });
+    await closed;
+    expect(Date.now() - since).toBeLessThan(5_000);
+    expect([kept().failed ?? null, kept().trying ?? null, kept().ready.version]).toEqual([null, null, "9.9.9"]);
+  });
+}
+
+for (const where of ["as it looks for room for an update", "in the middle of an update's copy"]) {
+  test(`a disk that stops answering ${where} doesn't keep the app from ending, and the old version stays`, async () => {
+    test.skip(process.platform === "win32", "needs a file that never answers");
+    const { app, own, restart, kept, next, did } = await updating(RUNS);
+    const dir = path.dirname(own);
+    // Reading it waits in the system itself, as for a disk that is gone.
+    const [never, relaunched] = [path.join(dir, "never"), path.join(dir, "relaunched")];
+    execFileSync("mkfifo", [never]);
+    await app.evaluate(({ app }, { never, relaunched, copies }) => {
+      const { appendFileSync, writeFileSync, promises } = process.getBuiltinModule("node:fs");
+      const { readFile } = promises;
+      if (copies) promises.copyFile = (async (_from: string, to: string) => (writeFileSync(to, "half"), readFile(never))) as unknown as typeof promises.copyFile;
+      else promises.statfs = (() => readFile(never)) as unknown as typeof promises.statfs;
+      process.getBuiltinModule("node:module").syncBuiltinESMExports();
+      app.relaunch = (how) => appendFileSync(relaunched, `${how?.args?.at(-1)}\n`);
+      app.quit = (globalThis as unknown as { quit: () => void }).quit;
+    }, { never, relaunched, copies: where.includes("copy") });
+    await restart();
+    await new Promise((later) => setTimeout(later, 1_000));
+    if (where.includes("copy")) expect(readFileSync(`${own}.new`, "utf8")).toBe("half");
+    const closed = app.waitForEvent("close");
+    const since = Date.now();
+    await app.evaluate(({ app }, link) => {
+      setTimeout(app.quit, 100);
+      setTimeout(() => app.emit("second-instance", {}, ["moose", link]), 2_000);
+    }, LINK);
+    await closed;
+    expect(Date.now() - since).toBeLessThan(15_000);
+    expect([readFileSync(own, "utf8"), readFileSync(relaunched, "utf8")]).toEqual(["the old one", `${LINK}\n`]);
+    expect([kept().failed ?? null, kept().trying ?? null, kept().ready.version]).toEqual([null, null, "9.9.9"]);
+    const again = await next(true);
+    expect([await did(), existsSync(`${own}.new`)]).toEqual([[], false]);
+    await again.evaluate(({ app }) => app.exit());
+  });
+}
+
+test("a choice made just before the app ends is kept", async () => {
+  const dir = home({ closeToTray: false });
+  const { app } = await launch(dir);
+  await expect.poll(() => seen(app)).toBe(true);
   const closed = app.waitForEvent("close");
-  const since = Date.now();
-  await app.evaluate(({ app }) => {
-    app.quit = (globalThis as unknown as { quit: () => void }).quit;
-    setTimeout(app.quit, 100);
+  await app.evaluate(({ app, Menu }) => {
+    const all = Menu.getApplicationMenu()!.items.flatMap((i) => i.submenu?.items ?? []);
+    all.find((i) => i.label.startsWith("Keep Running"))!.click();
+    app.quit();
   });
   await closed;
-  expect(Date.now() - since).toBeLessThan(5_000);
-  expect([kept().failed ?? null, kept().trying ?? null, kept().ready.version]).toEqual([null, null, "9.9.9"]);
+  expect(JSON.parse(readFileSync(path.join(dir, "Moose", "state.json"), "utf8")).closeToTray).toBe(true);
+});
+
+test("a message that couldn't be sent doesn't hold back the question about a version no start tries any more", async () => {
+  process.env.MOOSE_TEST_BUSY = "1";
+  const { app, did } = await updating("#!/bin/sh\nexit 0\n", { auto: true, answer: 1, more: { late: { version: "9.9.9", times: 1 } } }).finally(() => delete process.env.MOOSE_TEST_BUSY);
+  await expect.poll(did).toEqual(["Moose 9.9.9 is ready"]);
+  await app.evaluate(({ app }) => app.exit());
 });
 
 const LINK = "moose://a.example/invite#x";
-test("opened as it ends, the app opens again, once and with its link", async () => {
+test("opened as it ends, the app opens again, once and with the last link", async () => {
   const { app } = await launch(home());
   await expect.poll(() => seen(app)).toBe(true);
   const again = await app.evaluate(({ app }, link) => {
     const again: { args?: string[] }[] = [];
+    app.quit = () => {};
     app.relaunch = (how) => void again.push(how ?? {});
     app.emit("second-instance", {}, ["moose"]);
     const before = again.length;
     app.emit("will-quit", { preventDefault() {} });
+    app.emit("second-instance", {}, ["moose"]);
+    app.emit("second-instance", {}, ["moose", "moose://b.example/invite#y"]);
     app.emit("second-instance", {}, ["moose", link]);
     app.emit("second-instance", {}, ["moose"]);
+    app.emit("quit", {}, 0);
     return { before, args: again.map(({ args }) => args) };
   }, LINK);
   expect([again.before, again.args.length]).toEqual([0, 1]);
@@ -408,6 +531,20 @@ for (const [when, more, arg] of [
     await app.close();
   });
 }
+
+test("a click on its icon while it still starts opens no window before its settings are read", async () => {
+  const cwd = path.resolve(import.meta.dirname, "..");
+  const app = await electron.launch({ args: ["-r", "./tests/slow-start.cjs", "."], cwd, env: { ...process.env, XDG_CONFIG_HOME: home() } });
+  // As macOS tells it.
+  const windows = await app.evaluate(({ app, BrowserWindow }) => (app.emit("activate", {}, false), BrowserWindow.getAllWindows().length));
+  expect(windows).toBe(0);
+  const page = await app.firstWindow();
+  await page.waitForURL(`${SERVER}/**`, { waitUntil: "domcontentloaded" });
+  // Not within the call: as its window comes up it can be gone before that is answered.
+  const closed = app.waitForEvent("close");
+  await app.evaluate(({ app }) => void setTimeout(() => app.exit(), 100));
+  await closed;
+});
 
 // The start of a new version before it is put in place, and what keeps the
 // app from being the only one: both end, or begin, without this test's hands.

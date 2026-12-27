@@ -16,7 +16,7 @@ use sqlx::PgPool;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::peer::Served;
-use crate::{App, random_bytes};
+use crate::{App, random_bytes, told};
 
 /// Rows in one page, and tags one request may name.
 pub(crate) const PAGE: usize = 500;
@@ -370,7 +370,8 @@ pub(crate) async fn hide(
         .bind(identity.as_bytes().as_slice())
         .fetch_one(&mut *tx)
         .await?;
-        tx.commit().await?;
+        let late = told_anew(app, space.space(), *identity, false);
+        told::commit(&app.pool, tx, late).await?;
         hidden
     };
     space.statuses.put(identity, Some(hidden));
@@ -510,8 +511,53 @@ async fn store(
             (kept, changed)
         }
     };
-    tx.commit().await?;
+    let late = told_anew(app, space.space(), *identity, changed);
+    told::commit(&app.pool, tx, late).await?;
     Ok((kept, changed, s.hidden.unwrap_or(was)))
+}
+
+/// Takes in and tells what is stored of `identity` in `space`, whose commit
+/// the database gave no answer to: whether they appear offline, and with
+/// `sealed` what they say of themselves.
+fn told_anew(
+    app: &App,
+    space: u64,
+    identity: PublicKey,
+    sealed: bool,
+) -> impl Future<Output = ()> + Send + 'static {
+    let owner = app.peers.owner();
+    async move {
+        let Some(app) = owner else { return };
+        let here = online(&app, &identity).await;
+        heard(&app, space, identity, here).await;
+        app.events.status_stored(space, &identity, here);
+        if sealed && let Some(space) = loaded(&app, space).await {
+            let _turn = space.statuses.turn.lock().await;
+            type Said = (Option<Vec<u8>>, Option<Vec<u8>>);
+            let row: Result<Option<Said>, _> = sqlx::query_as(
+                "SELECT tag, sealed FROM member_statuses WHERE space = $1 AND member = $2",
+            )
+            .bind(space.space() as i64)
+            .bind(identity.as_bytes().as_slice())
+            .fetch_optional(&app.pool)
+            .await;
+            match row {
+                Ok(Some((tag, sealed))) => {
+                    let row = pb::StatusRow {
+                        member: identity.to_vec(),
+                        tag: tag.unwrap_or_default(),
+                        sealed: sealed.unwrap_or_default(),
+                    };
+                    let event = pb::StatusChanged { row: Some(row) };
+                    space.announce(pb::event::Event::StatusChanged(event)).await;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, "reading a member's status to tell the others failed; they read it when they next connect");
+                }
+            }
+        }
+    }
 }
 
 /// Takes in that `identity` appears offline in `space` or doesn't, and

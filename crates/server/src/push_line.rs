@@ -38,7 +38,7 @@ use crate::gateway::client_ip;
 use crate::json::Json;
 use crate::limits::{ClientLimiter, Limiter};
 use crate::push::Kind;
-use crate::{App, random_bytes};
+use crate::{App, random_bytes, told};
 
 /// What a line's endpoint begins with.
 const SCHEME: &str = "moose-line:";
@@ -189,6 +189,7 @@ pub(crate) async fn keep(
     kind: Kind,
     place: &[u8],
 ) -> Result<(), sqlx::Error> {
+    let mut tx = app.pool.begin().await?;
     sqlx::query(
         "INSERT INTO push_waiting (session, place, kind, id, at) VALUES ($1, $2, $3, $4, now())
          ON CONFLICT (session, place, kind) DO UPDATE SET id = $4, at = now()",
@@ -197,10 +198,15 @@ pub(crate) async fn keep(
     .bind(place)
     .bind(kind.name())
     .bind(random_bytes::<16>().as_slice())
-    .execute(&app.pool)
+    .execute(&mut *tx)
     .await?;
-    tell(app, line, News::Look);
-    Ok(())
+    let (owner, line) = (app.peers.owner(), *line);
+    told::commit_and_tell(&app.pool, tx, async move {
+        if let Some(app) = owner {
+            tell(&app, &line, News::Look);
+        }
+    })
+    .await
 }
 
 pub(crate) fn tell(app: &App, line: &Line, news: News) {

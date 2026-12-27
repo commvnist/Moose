@@ -49,7 +49,7 @@ use crate::identity::{LoginError, accept_document, holds_account};
 use crate::json::Json;
 use crate::limits::{Charge, ClientLimiter, Episodes, Limiter};
 use crate::spaces::Lookup;
-use crate::{App, Outgoing, community, db, random_bytes};
+use crate::{App, Outgoing, community, db, random_bytes, told};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -2025,9 +2025,8 @@ pub async fn passkey_login_finish(
     let session = token_hash(&token)?;
     way_in_shown(&mut tx, &name).await?;
     note_sign_in(&mut tx, &name, &session, device).await?;
-    tx.commit().await?;
+    commit_sign_in(&app, tx, &name, &session).await?;
     remember_place(&app, peer, &headers, &name).await;
-    tell_sign_in(&app, &name, &session).await;
     Ok(Json(SessionBody { token, name }))
 }
 
@@ -2297,8 +2296,7 @@ async fn password_finish(
     let session = token_hash(&token)?;
     way_in_shown(&mut tx, name).await?;
     note_sign_in(&mut tx, name, &session, device).await?;
-    tx.commit().await?;
-    tell_sign_in(app, name, &session).await;
+    commit_sign_in(app, tx, name, &session).await?;
     Ok(Json(SessionBody {
         token,
         name: name.to_owned(),
@@ -2373,21 +2371,11 @@ pub async fn password_change_finish(
         signin::set_password(&mut tx, &name, &record, &wrapped).await?;
         note_password_change(&mut tx, &name, &session).await?;
         signin::end_unproved(&mut tx, &name, &session).await?;
-        let identity: Vec<u8> =
-            sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
-                .bind(&name)
-                .fetch_one(&mut *tx)
-                .await?;
-        tx.commit().await?;
-        Ok(identity)
+        let kind = crate::push::Kind::Account;
+        commit_telling(&app, tx, &name, kind, &session).await?;
+        Ok(())
     };
-    let identity = signin::guessed(&app, peer, &headers, &name, &proof, changed).await?;
-    if let Ok(identity) = PublicKey::from_bytes(&identity) {
-        account_changed(&app, identity);
-    }
-    app.push
-        .wake_account_but(&app.pool, &name, crate::push::Kind::Account, &session)
-        .await;
+    signin::guessed(&app, peer, &headers, &name, &proof, changed).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2483,9 +2471,8 @@ pub async fn recovery_login_finish(
     let session = token_hash(&token)?;
     way_in_shown(&mut tx, &name).await?;
     note_sign_in(&mut tx, &name, &session, device).await?;
-    tx.commit().await?;
+    commit_sign_in(&app, tx, &name, &session).await?;
     remember_place(&app, peer, &headers, &name).await;
-    tell_sign_in(&app, &name, &session).await;
     Ok(Json(SessionBody { token, name }))
 }
 
@@ -2654,13 +2641,36 @@ async fn note_sign_in(
     Ok(())
 }
 
-async fn tell_sign_in(app: &App, name: &str, session: &[u8]) {
-    tell_account(app, name, crate::push::Kind::SignIn, session).await;
+async fn commit_sign_in(
+    app: &App,
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    name: &str,
+    session: &[u8],
+) -> Result<(), sqlx::Error> {
+    commit_telling(app, tx, name, crate::push::Kind::SignIn, session).await
+}
+
+/// Commits `tx`, which stores a notice for the account, and has
+/// [`tell_account`] run once it is stored.
+pub(crate) async fn commit_telling(
+    app: &App,
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    name: &str,
+    kind: crate::push::Kind,
+    session: &[u8],
+) -> Result<(), sqlx::Error> {
+    let (owner, name, session) = (app.peers.owner(), name.to_owned(), session.to_vec());
+    let tell = async move {
+        if let Some(app) = owner {
+            tell_account(&app, &name, kind, &session).await;
+        }
+    };
+    told::commit_and_tell(&app.pool, tx, tell).await
 }
 
 /// Has the devices of the account but the one of `session` read its notices
 /// again: those connected now, and those closed through a notification.
-pub(crate) async fn tell_account(app: &App, name: &str, kind: crate::push::Kind, session: &[u8]) {
+async fn tell_account(app: &App, name: &str, kind: crate::push::Kind, session: &[u8]) {
     let identity: Result<Option<Vec<u8>>, _> =
         sqlx::query_scalar("SELECT identity_key FROM home_accounts WHERE name = $1")
             .bind(name)
@@ -2756,11 +2766,8 @@ pub async fn notices_seen(
     .bind(&body.ids)
     .execute(&app.pool)
     .await?;
-    if let Some(signature) = &body.signature
-        && let Some(identity) =
-            answer_for_all(&app, &name, &headers, &body.ids, &decode_b64(signature)?).await?
-    {
-        account_changed(&app, identity);
+    if let Some(signature) = &body.signature {
+        answer_for_all(&app, &name, &headers, &body.ids, &decode_b64(signature)?).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2768,25 +2775,25 @@ pub async fn notices_seen(
 /// Has the sign-ins among `ids` answered for every device of `name`, as the
 /// asking session's device signed: only those of devices listed after it, or
 /// not at all, as whoever signed in could otherwise answer for the person. One that isn't on
-/// the account any more answers nothing. Gives the account's key where that
-/// changed what the others are told.
+/// the account any more answers nothing. The others are told where that
+/// changed something.
 async fn answer_for_all(
-    app: &App,
+    app: &Arc<App>,
     name: &str,
     headers: &HeaderMap,
     ids: &[i64],
     signature: &[u8],
-) -> Result<Option<PublicKey>, Failure> {
+) -> Result<(), Failure> {
     let mut tx = app.pool.begin().await?;
     lock_account(&mut tx, name, headers).await?;
     let Some(device) = proved_device(&mut tx, name, headers).await? else {
-        return Ok(None);
+        return Ok(());
     };
     let key = PublicKey::from_bytes(&device).map_err(|_| Failure::malformed())?;
     verify_notice_answer(&key, signature, &app.config.domain, ids)
         .map_err(|_| Failure::malformed())?;
     let Some(document) = account_document(&mut tx, name).await? else {
-        return Ok(None);
+        return Ok(());
     };
     let answered = sqlx::query(
         "UPDATE account_notices n SET answered_by = $2 FROM listed_devices l
@@ -2803,8 +2810,10 @@ async fn answer_for_all(
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    tx.commit().await?;
-    Ok((answered > 0).then_some(document.identity_key))
+    if answered > 0 {
+        commit_changed(app, tx, document.identity_key).await?;
+    }
+    Ok(())
 }
 
 // -- Signed-in account -----------------------------------------------------
@@ -3082,9 +3091,9 @@ pub async fn session_prove(
     .execute(&mut *tx)
     .await?;
     let changed = settle_own_sign_in(&mut tx, &name, &session, &device).await?;
-    tx.commit().await?;
-    if let Some(identity) = changed {
-        account_changed(&app, identity);
+    match changed {
+        Some(identity) => commit_changed(&app, tx, identity).await?,
+        None => tx.commit().await?,
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -3446,10 +3455,13 @@ pub async fn remove_device(
         .bind(device.to_vec())
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
     let identity =
         PublicKey::from_bytes(&identity).map_err(|e| ServerError::Corrupt(e.to_string()))?;
-    app.events.devices_revoked(identity, vec![device]);
+    let events = app.events.clone();
+    told::commit_and_tell(&app.pool, tx, async move {
+        events.devices_revoked(identity, vec![device]);
+    })
+    .await?;
     Ok(Json(DeviceRemoved { erases }))
 }
 
@@ -3840,6 +3852,19 @@ fn account_changed(app: &App, identity: PublicKey) {
     ));
 }
 
+/// Commits `tx`, and has [`account_changed`] run once it is stored.
+async fn commit_changed(
+    app: &Arc<App>,
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    identity: PublicKey,
+) -> Result<(), sqlx::Error> {
+    let owner = app.clone();
+    told::commit_and_tell(&app.pool, tx, async move {
+        account_changed(&owner, identity);
+    })
+    .await
+}
+
 pub async fn vault_put(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -3925,9 +3950,9 @@ pub async fn vault_put(
                 .bind(&name)
                 .fetch_one(&mut *tx)
                 .await?;
-        tx.commit().await?;
-        if let Ok(identity) = PublicKey::from_bytes(&identity) {
-            account_changed(&app, identity);
+        match PublicKey::from_bytes(&identity) {
+            Ok(identity) => commit_changed(&app, tx, identity).await?,
+            Err(_) => tx.commit().await?,
         }
         return Ok(Json(VaultPutResult { version }).into_response());
     }
@@ -4020,8 +4045,7 @@ pub async fn session_for_device(
         .await?;
     let session = bearer_hash(&headers)?;
     note_sign_in(&mut tx, &name, &session, Some(device)).await?;
-    tx.commit().await?;
-    tell_sign_in(&app, &name, &session).await;
+    commit_sign_in(&app, tx, &name, &session).await?;
     Ok(Json(SessionBody { token, name }))
 }
 
@@ -4201,16 +4225,14 @@ pub async fn identity_put(
                 .await?;
         }
     }
-    tx.commit().await?;
-    app.events.devices_revoked(
-        document.identity_key,
-        document
-            .revoked
-            .difference(&current.revoked)
-            .copied()
-            .collect(),
-    );
-    account_changed(&app, document.identity_key);
+    let (identity, owner) = (document.identity_key, app.clone());
+    let removed = document.revoked.difference(&current.revoked);
+    let removed: Vec<PublicKey> = removed.copied().collect();
+    told::commit_and_tell(&app.pool, tx, async move {
+        owner.events.devices_revoked(identity, removed);
+        account_changed(&owner, identity);
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

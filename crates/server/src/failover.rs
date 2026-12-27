@@ -76,6 +76,7 @@ use crate::community::{CommunityService, Failure};
 use crate::doors::Give;
 use crate::error::{ApiError, ServerError};
 use crate::peer;
+use crate::told;
 
 /// How often due notices are sent.
 pub const TELL_EVERY: Duration = Duration::from_secs(5);
@@ -808,12 +809,17 @@ async fn supersede(
             .execute(&mut *tx)
             .await?;
     }
-    tx.commit().await?;
-    tracing::info!(
-        space = service.space(),
-        "a split of a conversation's log went the other way; this copy gave way"
-    );
-    service.supersede(side).await;
+    let gives_way = service.handle();
+    told::commit_and_tell(&app.pool, tx, async move {
+        if let Some(service) = gives_way {
+            tracing::info!(
+                space = service.space(),
+                "a split of a conversation's log went the other way; this copy gave way"
+            );
+            service.supersede(side).await;
+        }
+    })
+    .await?;
     Ok(())
 }
 
