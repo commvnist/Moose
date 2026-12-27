@@ -49,10 +49,29 @@ final class Saves {
     /** Opens a save of `name` (made safe to use as a file name) and `type`; answers its handle. */
     synchronized String open(String name, String type) throws IOException {
         if (open.size() >= OPEN_AT_ONCE) throw new IOException("Too many files are being saved at once.");
-        Target target = store.create(safeName(name), safeType(type));
+        Target target = create(safeName(name), safeType(type));
         String handle = UUID.randomUUID().toString();
         open.put(handle, target);
         return handle;
+    }
+
+    /**
+     * Android numbers files of one name, and at the 32nd it fails instead: that
+     * one gets the time in its name. It tells such things, and what else ails
+     * its Downloads, by exceptions of any kind.
+     */
+    private Target create(String name, String type) throws IOException {
+        try {
+            return store.create(name, type);
+        } catch (RuntimeException e) {
+            int dot = name.lastIndexOf('.');
+            String stem = dot > 0 ? name.substring(0, dot) : name, extension = dot > 0 ? name.substring(dot) : "";
+            try {
+                return store.create(stem + " " + System.currentTimeMillis() + extension, type);
+            } catch (RuntimeException again) {
+                throw new IOException("Downloads aren't available.", again);
+            }
+        }
     }
 
     /** Appends a piece; a piece too long, not base64, or failing to write aborts the save. */
@@ -68,10 +87,9 @@ final class Saves {
             }
             if (bytes.length > PIECE) throw new IOException("A piece is too long.");
             target.stream().write(bytes);
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             open.remove(handle);
-            target.abort();
-            throw e;
+            throw ended(target, e);
         }
     }
 
@@ -81,10 +99,19 @@ final class Saves {
         open.remove(handle);
         try {
             return target.finish();
-        } catch (IOException e) {
-            target.abort();
-            throw e;
+        } catch (IOException | RuntimeException e) {
+            throw ended(target, e);
         }
+    }
+
+    /** Leaves nothing of a save that failed; answers why, as the page can be told. */
+    private static IOException ended(Target target, Exception why) {
+        try {
+            target.abort();
+        } catch (RuntimeException e) {
+            why.addSuppressed(e);
+        }
+        return why instanceof IOException known ? known : new IOException("The file couldn't be saved.", why);
     }
 
     /** Gives a save up, leaving nothing of it. */
