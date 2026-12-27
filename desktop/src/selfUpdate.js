@@ -112,6 +112,8 @@ export function selfUpdate(installs, on) {
 
   async function applied(/** @type {() => boolean} */ hidden, /** @type {boolean} */ starting, /** @type {() => boolean} */ still, /** @type {boolean} */ asked) {
     leaving = true;
+    // What takes long isn't waited for once the app ends: a releases page may never answer.
+    const ended = once(ending.signal, "abort").then(() => null);
     let release = () => {};
     /// Asked at the last moment: from its true on until the app ends no page can begin a call.
     const goes = async () => {
@@ -124,9 +126,7 @@ export function selfUpdate(installs, on) {
       const own = process.env.APPIMAGE ?? "";
       const folder = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own), app.getPath("userData")], ROOM_GB * 1e9);
       full = folder ? { folder, kept: true } : null;
-      // Not waited for once the app ends: a releases page may be long in answering.
-      const ended = once(ending.signal, "abort").then(() => null);
-      const file = full ? null : await Promise.race([installs.take(hidden, starting ? START_MS : 30_000, still, asked), ended]);
+      const file = full || ending.signal.aborted ? null : await Promise.race([installs.take(hidden, starting ? START_MS : 30_000, still, asked), ended]);
       if (!file) {
         // Marked as tried just before the app was told to end.
         if (ending.signal.aborted && installs.kept.trying) await installs.putOff();
