@@ -8,6 +8,104 @@ doesn't exist.
 
 ## [Unreleased]
 
+**Before you update a server,** see that it has about 2 GB of free space.
+
+### Added
+
+- **`sudo moose stop`** stops the server until `sudo moose start`. Nothing else
+  starts it again meanwhile, not even a restart of the machine.
+- **After a server failed for good,** the app says what stands open again on the
+  one that took over, and offers to close it or delete it again.
+- **A recovery key says which account it is for,** so signing in with it alone
+  can't end in another account. The app says where a key can't tell yet.
+- **The owner is told** when the server's certificate wasn't renewed, and
+  `sudo moose doctor` tells of a clock that jumped.
+- **The desktop app tries a new version once** beside the old one before it
+  takes its place, and asks you about one that didn't start.
+
+### Fixed
+
+Messages and history
+
+- **A connection that died without a word** holds nothing up for ever: the app
+  notices and connects again.
+- **The account opens** also where its kept messages or search index don't, and
+  damaged messages are repaired when you ask for it.
+- **Edits and answers stay where they belong.** An edit under way waits for you
+  while you look at another channel, and what you write in a thread never lands
+  in the channel.
+- **A second press** on a button that moved doesn't answer, delete or send
+  something else, and a change is made once however often you press.
+- **A closed tab's unsent messages** are sent by one that stays open.
+- **What can't be shown** takes only its own part of the page with it, and can be
+  tried again.
+- **When the storage never answers or a file is too large** for the device's
+  memory, the app says so.
+- **Downloads that break off** go on where they stopped.
+- **If a channel's encryption keeps breaking,** it goes on within seconds each
+  time, and one member can no longer change it without pause.
+
+Calls
+
+- **You hear each other sooner:** within about a second of joining or coming
+  back, also while more people come.
+- **A call says what is wrong:** a microphone or camera that is gone or taken by
+  another program, a connection that is too weak, and within some three seconds
+  that nothing comes through any more.
+- **Your chosen microphone, speaker and camera** are used whenever they are
+  there, and none is opened once the call is over.
+- **A call goes on** when another of your devices declines it, and when the
+  phone's language or text size changes.
+
+Desktop and Android
+
+- **Desktop:** settings and updates survive a power cut, a page that hangs can be
+  opened again, a window whose screen is gone comes back, and a file that
+  couldn't be saved is said.
+- **Android:** new messages show also with fifty others unread, a page that hangs
+  can be opened again, more than 32 files of one name can be saved, and the
+  three buttons stay in sight.
+
+Servers
+
+- **A message once stored reaches everyone,** also if its sender's connection or
+  the database went away at that moment.
+- **After a restore,** new changes wait until members' apps gave back what the
+  backup lacks.
+- **A clock that jumped** deletes nothing by its age, and no backup from a wrong
+  clock counts as the newest.
+- **A power cut or full disk** during an update, restore, install or stop leaves
+  a server that comes back.
+- **A part that hangs** is started again by itself, and a database that no longer
+  answers is noticed within about a minute.
+- **Thousands who sign in at once** after a restart are let in without closing
+  connections.
+
+### Faster
+
+- Forums, long member lists, channel permissions and thousands of reactions
+  open without a wait, and each connection takes about a third less memory on
+  the server.
+
+### Security
+
+- A stolen session alone can no longer overwrite what opens the account's vault.
+- Suspending somebody ends what they could still send within seconds, once the
+  app of somebody who manages the community is online.
+- An invite or new conversation can't take the place of one your device has.
+- A restore takes only plain files and folders that no other account can change,
+  and with a key only an encrypted backup.
+- More hidden data is taken out of HEIC, AVIF, WebP, WebM, MKV and MP3 files, and
+  a JPEG XL with hidden data is refused.
+- Requests relayed in parts, waiting webhook posts and keys made without end are
+  bounded, and more kinds of private network address are refused.
+
+### Known
+
+- **A device whose disk runs completely full** can lose what Moose stored on it,
+  as with earlier versions. Keep a few GB free and your recovery key at hand. A
+  repair is being tested for the next version.
+
 ## [0.17.1] - 2026-12-26
 
 ### Fixed
