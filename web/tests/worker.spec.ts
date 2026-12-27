@@ -165,9 +165,10 @@ async function loaded(context: BrowserContext, script = "/src/worker.ts"): Promi
     const { cleaners } = await import(cleaning);
     const worker = new Worker(url, { type: "module" });
     const clean = cleaners((id: string, answer: unknown) => worker.postMessage({ id: -1, request: { op: "cleanAnswer", id, answer } }), "not loaded");
-    // As the page of a browser, which can't say how much of the disk is free.
+    // As the page of a browser, which can't say how much of the disk is free,
+    // unless a test says so.
     worker.addEventListener("message", ({ data }) => {
-      if (data.type === "system" && data.call === "freeSpace") worker.postMessage({ id: -1, request: { op: "systemAnswer", id: data.id, answer: { error: "none" } } });
+      if (data.type === "system" && data.call === "freeSpace") worker.postMessage({ id: -1, request: { op: "systemAnswer", id: data.id, answer: (globalThis as any).free === undefined ? { error: "none" } : { bytes: (globalThis as any).free } } });
       if (data.type === "clean") clean(data);
     });
   }, script);
@@ -5327,6 +5328,15 @@ async function withDamage(context: BrowserContext, torn: number | "shut", stops:
   await expect.poll(() => warns(app), { timeout: 10_000 }).toContain("are damaged");
   return app;
 }
+
+test("damaged messages are left as they are where the device lacks the room to save them", async ({ context }) => {
+  const app = await withDamage(context, 2);
+  await app.page.evaluate(() => void ((globalThis as any).free = 100_000_000));
+  expect(await repairs(app)).toContain("on this device first. Nothing was changed.");
+  expect(await app.worker.evaluate(() => (globalThis as any).deletes)).toBeUndefined();
+  await app.page.evaluate(() => void ((globalThis as any).free = 1e12));
+  expect(await repairs(app)).toBe(2);
+});
 
 for (const [torn, saved, left] of [[2, 3, ["later", "meanwhile", "one", "three"]], ["shut", 0, ["later", "meanwhile"]]] as const) {
   test(`damaged messages are made anew as the person asks, with ${saved} of 4 that can still be read`, async ({ context }) => {

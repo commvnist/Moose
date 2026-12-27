@@ -12151,6 +12151,11 @@ async function lookForDamage(error: unknown) {
 async function repairMessages(): Promise<number | null> {
   if (!damage || !saved) throw new Problem("There's nothing to repair. Reload the page to see how things stand.");
   if (await othersRun()) throw new Problem("Moose is open elsewhere on this device. Close it there, then try again. Nothing was deleted.");
+  // What can be read is written once more before the old goes. A browser can't
+  // tell the room, and goes on.
+  const room = await roomToSeal();
+  if (room === "later") throw new Problem(ROOM_UNKNOWN);
+  if (room !== "none" && room.short > 0) throw new Problem(`${freeUp(room.short)} on this device first. Nothing was changed.`);
   if (history) {
     await history.idle();
     held = globalStore().holdInstead();

@@ -473,9 +473,9 @@ impl Spaces {
             .into());
         }
         // A random id: a conversation's number says nothing of how many
-        // others this server hosts. Positive, as stored.
+        // others this server hosts. Below 2^53, which a browser reads exactly.
         let space = loop {
-            let id = u64::from_be_bytes(crate::random_bytes::<8>()) >> 1;
+            let id = u64::from_be_bytes(crate::random_bytes::<8>()) >> 11;
             if id != 0 && !self.map.read().await.contains_key(&id) {
                 break id;
             }

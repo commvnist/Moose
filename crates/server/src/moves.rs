@@ -1421,8 +1421,9 @@ async fn insert(
     loop {
         // Not the one at its hub: a server set up anew, or put back to before
         // it had the conversation, would come to serve it under the number it
-        // had there, and apps would take it for never having been away.
-        let id = (u64::from_be_bytes(crate::random_bytes::<8>()) >> 1).max(1);
+        // had there, and apps would take it for never having been away. Below
+        // 2^53, as a browser rounds what is above: a link would lead nowhere.
+        let id = (u64::from_be_bytes(crate::random_bytes::<8>()) >> 11).max(1);
         let mut tx = app.pool.begin().await.map_err(ServerError::from)?;
         let inserted: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
             "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root, progress_at, copier, replica, moved_grant)

@@ -244,9 +244,10 @@ pub async fn post(
     };
     if waits.is_some() {
         // Whoever sends it again never heard that it was stored, so nor may
-        // the recipient have: this server may have stopped in between.
+        // the recipient's open apps have: this server may have stopped in
+        // between. Their phone isn't woken, or anyone could ring it so.
         drop(tx);
-        tell.await;
+        app.events.send(changed(item.recipient));
         return Ok(StatusCode::NO_CONTENT);
     }
     match item.kind {
