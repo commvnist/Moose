@@ -4196,6 +4196,9 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     ok "What there was is in $DIR/backups/$BACKUP"
     doing "Starting the server with the backup"
     WHY=""
+    # People went on writing until now, and not only until it was loaded: that is
+    # from when their apps give back what is missing.
+    query "UPDATE server_settings SET value = convert_to(jsonb_set(convert_from(value, 'UTF8')::jsonb, '{at}', to_jsonb(floor(extract(epoch FROM now()))::bigint))::text, 'UTF8') WHERE name = 'restored'" moose_restore || :
     rename_databases moose moose_before moose_restore moose || WHY="the databases couldn't be swapped: $(last_line < "$LOG")"
     [ -n "$WHY" ] || put_files_back "$1" || WHY="members' files couldn't be put back: $(last_line < "$LOG")"
     if [ -n "$WHY" ]; then go_back "$domain"; else switch "$domain" "$before" && return 0; fi
@@ -4247,7 +4250,8 @@ say_apps_give_back() {
     say "  1. Open the app yourself, and ask people to open theirs. Changes to members,"
     say "     channels and roles are refused until the apps gave back what they know:"
     say "     mostly for a few minutes, for a day where nobody comes who knew it. Then"
-    say "     make them again. To keep somebody with an account here out at once:"
+    say "     make them again. The app tries a removal or ban for nearly five minutes"
+    say "     before it says so. To keep somebody with an account here out at once:"
     say "     sudo $MOOSE accounts suspend <name>"
     say "  2. People and devices you removed after the backup may be back until an app"
     say "     that saw it connects. Look, and remove again whoever is still there."
