@@ -78,9 +78,11 @@ const worker = (screen: Screen, names: object) => `
 /// and while `lk.again` is set it changes the microphone only once that is
 /// over, as LiveKit does while it gets its connection back. `lk.fails` ends
 /// what is being published, and `lk.gone` is set where there is no microphone,
-/// `lk.refuses` where this device may no longer speak.
+/// `lk.refuses` where this device may no longer speak. `lk.missing` is set
+/// while the device asked for isn't connected; `lk.uses` and `lk.plays` are
+/// those in use, and `lk.busy` those another app has.
 const livekit = `
-  const lk = (window.lk = { hold: null, asks: null, camera: null, again: null, room: null, microphone: null, asked: null, joins: 0, there: [], old: [], bitrates: [], fails: null, gone: false, refuses: false, captures: 0, publishing: 0, published: 0 });
+  const lk = (window.lk = { hold: null, asks: null, camera: null, again: null, room: null, microphone: null, asked: null, joins: 0, there: [], old: [], bitrates: [], fails: null, gone: false, missing: false, uses: "default", plays: "default", busy: [], switched: [], refuses: false, captures: 0, publishing: 0, published: 0 });
   export const RoomEvent = new Proxy({}, { get: (_, name) => name });
   export const Track = { Source: { Microphone: "microphone", Camera: "camera", ScreenShare: "screen_share", ScreenShareAudio: "screen_share_audio" }, Kind: { Audio: "audio", Video: "video" } };
   export const DisconnectReason = { CLIENT_INITIATED: 1, 1: "CLIENT_INITIATED", SIGNAL_CLOSE: 9, 9: "SIGNAL_CLOSE" };
@@ -93,9 +95,10 @@ const livekit = `
     lk.asked = options;
     lk.captures += 1;
     if (lk.gone) throw new DOMException("none", "NotFoundError");
+    if (options.deviceId && lk.missing) throw new DOMException("deviceId", "OverconstrainedError");
     const track = new AudioContext().createMediaStreamDestination().stream.getAudioTracks()[0];
     const microphone = {
-      mediaStreamTrack: track, mediaStreamID: track.id, isMuted: false, stop() { track.stop(); }, getProcessor() {}, async getSenderStats() {}, async stopProcessor() {},
+      mediaStreamTrack: track, mediaStreamID: track.id, isMuted: false, stop() { track.stop(); }, getProcessor() {}, async getSenderStats() {}, async getDeviceId() { return lk.uses; }, async stopProcessor() {},
       async mute() { this.isMuted = true; track.enabled = false; },
       async unmute() { this.isMuted = false; track.enabled = true; },
     };
@@ -124,6 +127,12 @@ const livekit = `
     async setE2EEEnabled() {}
     async connect() { await lk.hold; }
     async disconnect() {}
+    getActiveDevice(kind) { return kind === "audiooutput" ? lk.plays : lk.uses; }
+    async switchActiveDevice(kind, device, exact) {
+      lk.switched.push([kind, device, exact]);
+      if (lk.busy.includes(device)) throw new DOMException("busy", "NotReadableError");
+      lk[kind === "audiooutput" ? "plays" : "uses"] = device;
+    }
     leave(identity) { this.remoteParticipants.delete(identity); this.handlers.ParticipantDisconnected({ identity }); }
     enter(identity) { this.remoteParticipants.set(identity, new Person(identity, identity)); this.handlers.ParticipantConnected(); }
   }`;
@@ -393,6 +402,62 @@ test("a call through which nothing comes says so before LiveKit does, and that i
   await page.clock.runFor(500);
   await expect(app.state).toHaveText("Connected");
   await expect.poll(() => heard(app)).toBe(true);
+});
+
+test("the microphone and speaker chosen are used whenever they are there", async ({ page }) => {
+  await page.addInitScript(() => {
+    localStorage.setItem("moose.voice", JSON.stringify({ microphone: "headset", speaker: "headset" }));
+    const there = ((window as any).there = ["default"]);
+    navigator.mediaDevices.enumerateDevices = async () =>
+      there.flatMap((deviceId) => ["audioinput", "audiooutput"].map((kind) => ({ deviceId, kind, label: deviceId, groupId: "" }) as MediaDeviceInfo));
+  });
+  const app = await open(page);
+  /// The headset is plugged in or taken out, as LiveKit says of it.
+  const plug = async (isIn: boolean) => {
+    await page.evaluate((isIn) => { (window as any).there.splice(1, 1, ...(isIn ? ["headset"] : [])); }, isIn);
+    await app.lk((lk) => { lk.switched = []; return lk.room.handlers.MediaDevicesChanged(); });
+    await page.clock.runFor(500);
+  };
+  const switched = () => app.lk((lk) => lk.switched);
+
+  // Not there as the call begins: the default does.
+  await app.call();
+  await app.lk((lk) => { lk.missing = true; });
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await expect.poll(() => heard(app)).toBe(true);
+  expect(await app.lk((lk) => [lk.captures, lk.asked.deviceId ?? null])).toEqual([2, null]);
+
+  await plug(true);
+  await expect.poll(switched).toEqual([["audioinput", "headset", true], ["audiooutput", "headset", true]]);
+  // Something else is plugged in: what is heard isn't broken off.
+  await plug(true);
+  expect(await switched()).toEqual([]);
+  // Gone: LiveKit has seen to the microphone by itself.
+  await app.lk((lk) => { lk.uses = "default"; });
+  await plug(false);
+  await expect.poll(switched).toEqual([["audiooutput", "default", false]]);
+
+  // Back, but another app has it: the default again, and that is said.
+  await app.lk((lk) => { lk.busy = ["headset"]; });
+  await plug(true);
+  await expect.poll(switched).toContainEqual(["audioinput", "default", false]);
+  await expect(app.bar).toContainText("That device isn't available.");
+  await expect(app.mute).toHaveAttribute("aria-pressed", "false");
+  // Nor is there a default: nobody speaks unheard.
+  await app.lk((lk) => { lk.busy = ["headset", "default"]; });
+  await plug(true);
+  await expect(app.bar).toContainText("Your microphone isn't available.");
+  await expect(app.mute).toHaveAttribute("aria-pressed", "true");
+  await app.bar.getByRole("button", { name: "Leave call" }).click();
+
+  // There from the start: asked for as the only one that will do.
+  await app.lk((lk) => { Object.assign(lk, { missing: false, busy: [], captures: 0, room: null, microphone: null }); });
+  await app.call();
+  await token(app);
+  await keys(app, ["mine", ME]);
+  await expect.poll(() => heard(app)).toBe(true);
+  expect(await app.lk((lk) => [lk.captures, lk.asked.deviceId])).toEqual([1, { exact: "headset" }]);
 });
 
 test("with push to talk a microphone published again after a break stays silent until the key is held", async ({ page }) => {

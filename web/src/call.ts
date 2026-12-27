@@ -34,7 +34,7 @@ import { NoiseFilter } from "./noise";
 import { loadFailed, replaced } from "./offline";
 import type { CallEvent } from "./protocol";
 import { quietly } from "./ui/Notice";
-import { AUDIO_BITRATE, onVoiceSettings, TALK_RELEASE_MS, voiceSettings, type ScreenQuality, type VoiceSettings } from "./voice";
+import { AUDIO_BITRATE, onDevice, onVoiceSettings, TALK_RELEASE_MS, voiceSettings, type ScreenQuality, type VoiceSettings } from "./voice";
 
 /// Each screen sharing choice (voice.ts): its size and frame rate, the
 /// bitrate it is sent at, and whether the encoder keeps detail (text
@@ -83,8 +83,8 @@ export const canShareScreens = typeof navigator !== "undefined" && !!navigator.m
 /// The microphone's processing for this device's noise setting (voice.ts):
 /// the browser's own noise suppression only at "standard"; at "strong",
 /// RNNoise does that job instead (noise.ts).
-function microphoneOptions(): AudioCaptureOptions {
-  const { noise, microphone } = voiceSettings();
+function microphoneOptions(deviceId?: AudioCaptureOptions["deviceId"]): AudioCaptureOptions {
+  const { noise } = voiceSettings();
   const standard = noise === "standard";
   return {
     echoCancellation: true,
@@ -96,9 +96,7 @@ function microphoneOptions(): AudioCaptureOptions {
     // track with two channels LiveKit makes a stereo one, whatever
     // forceStereo says, and others would hear the voice in one ear.
     channelCount: 1,
-    // A device id alone is a preference: a microphone since unplugged
-    // falls back to the system's default.
-    ...(microphone ? { deviceId: microphone } : {}),
+    ...(deviceId ? { deviceId } : {}),
   };
 }
 
@@ -295,6 +293,8 @@ interface Live {
   drops: number;
   /// Changes to the microphone, one at a time, in order.
   microphone: Promise<void>;
+  /// Changes of device, one at a time, in order.
+  devices: Promise<void>;
   /// The microphone as captured, held here so it can be silenced while
   /// LiveKit is still publishing it, or publishing it again.
   captured: LocalAudioTrack | null;
@@ -406,20 +406,73 @@ export class Calls {
       ["videoinput", was.camera, now.camera],
     ];
     for (const [kind, from, to] of switches) {
-      if (from === to) continue;
-      try {
-        await room.switchActiveDevice(kind, to ?? "default", false);
-        if (kind === "audiooutput") await this.speakerFor(live.context, to);
-        if (kind === "audioinput") void this.microphone(live, () => this.denoise(live, false));
-      } catch (e) {
-        console.error(`the call couldn't switch to the chosen ${kind}`, e);
-        this.error =
-          kind === "audiooutput" ? "This browser can't choose where call sound plays." : "That device isn't available.";
-        this.changed();
-      }
+      if (from !== to) await this.inTurn(live, () => this.use(live, room, kind, to));
     }
     if (now.quality !== was.quality) await this.suit(live, 0);
     if (now.screen !== was.screen) await this.reshare(live);
+  }
+
+  /// Runs `change` once the changes of device before it are done.
+  private inTurn(live: Live, change: () => Promise<void>): Promise<void> {
+    live.devices = live.devices.then(() => (this.live === live ? change() : undefined));
+    return live.devices;
+  }
+
+  /// Goes over to `device`, or to the system's default for null.
+  private async use(live: Live, room: Room, kind: MediaDeviceKind, device: string | null) {
+    try {
+      await room.switchActiveDevice(kind, device ?? "default", device !== null);
+      if (kind === "audiooutput") await this.speakerFor(live.context, device);
+      if (kind === "audioinput") void this.microphone(live, () => this.denoise(live, false));
+    } catch (e) {
+      console.error(`the call couldn't switch to the chosen ${kind}`, e);
+      if (this.live !== live) return;
+      this.error = kind === "audiooutput" ? "This browser can't choose where call sound plays." : "That device isn't available.";
+      // LiveKit let go of the one before it asked for this one.
+      if (kind !== "audiooutput") {
+        await room.switchActiveDevice(kind, "default", false).catch((e: unknown) => this.none(live, room, kind, e));
+      }
+      this.changed();
+    }
+  }
+
+  /// No microphone or camera can be had, though one was on.
+  private none(live: Live, room: Room, kind: MediaDeviceKind, e: unknown) {
+    console.error(`the call has no ${kind} left`, e);
+    if (this.live !== live) return;
+    if (kind === "audioinput") {
+      live.state.muted = true;
+      this.silence(live);
+      this.error = NO_MICROPHONE;
+    } else {
+      live.showing.camera = false;
+      this.error = NO_CAMERA;
+      void room.localParticipant.setCameraEnabled(false);
+    }
+  }
+
+  /// A device was plugged in or taken out. LiveKit goes over to another when
+  /// the one in use is gone, and never back: what the settings choose is used
+  /// again as soon as it is there.
+  private async plugged(live: Live, room: Room) {
+    const there = await navigator.mediaDevices.enumerateDevices();
+    const { microphone, speaker, camera } = voiceSettings();
+    const { Microphone, Camera } = live.lk.Track.Source;
+    const isThere = (kind: MediaDeviceKind, id: string) => there.some((d) => d.kind === kind && d.deviceId === id);
+    for (const [kind, chosen, source] of [["audioinput", microphone, Microphone], ["videoinput", camera, Camera]] as const) {
+      const track = chosen && (room.localParticipant.getTrackPublication(source)?.track as LocalTrack | undefined);
+      if (!track) continue;
+      const to = isThere(kind, chosen) ? chosen : null;
+      const captured = this.capturedBy(track).readyState === "live";
+      // One that is on and has lost its device LiveKit sees to. One that is
+      // off is captured anew as it comes on, from what is there now.
+      if (captured ? !to || (await track.getDeviceId(false)) === to : !track.isMuted) continue;
+      await this.use(live, room, kind, to);
+    }
+    if (!speaker) return;
+    const to = isThere("audiooutput", speaker) ? speaker : null;
+    if (room.getActiveDevice("audiooutput") !== (to ?? "default")) await this.use(live, room, "audiooutput", to);
+    else await this.speakerFor(live.context, to);
   }
 
   /// Sends the screen being shared as the setting now chooses.
@@ -623,6 +676,7 @@ export class Calls {
       taken: false,
       drops: 0,
       microphone: Promise.resolve(),
+      devices: Promise.resolve(),
       captured: null,
       saving: null,
       savingTimer: null,
@@ -891,7 +945,7 @@ export class Calls {
         if (state.canSpeak && !state.muted && !published()) {
           live.captured?.stop();
           live.captured = null;
-          const track = await live.lk.createLocalAudioTrack(microphoneOptions());
+          const track = await onDevice(voiceSettings().microphone, (id) => live.lk.createLocalAudioTrack(microphoneOptions(id)));
           live.captured = track;
           try {
             if (!this.sends(live)) this.silence(live);
@@ -1003,7 +1057,7 @@ export class Calls {
     const track = live.room?.localParticipant.getTrackPublication(live.lk.Track.Source.Microphone)?.track as LocalAudioTrack | undefined;
     if (!track) return;
     try {
-      if (recapture) await track.restartTrack(microphoneOptions());
+      if (recapture) await onDevice(voiceSettings().microphone, (id) => track.restartTrack(microphoneOptions(id)));
     } catch (e) {
       console.error("the microphone couldn't be captured again", e);
       live.state.muted = true;
@@ -1128,7 +1182,7 @@ export class Calls {
     if (me.getTrackPublication(live.lk.Track.Source.Camera)) return void (await me.setCameraEnabled(true));
     if (live.asksCamera) return live.asksCamera;
     live.asksCamera = (async () => {
-      const [track] = await me.createTracks({ video: true });
+      const [track] = await onDevice(voiceSettings().camera, (deviceId) => me.createTracks({ video: deviceId ? { deviceId } : true }));
       live.startsCamera = track;
       try {
         if (this.live !== live) throw new Error("the call ended");
@@ -1229,14 +1283,14 @@ export class Calls {
   private async connect(live: Live, url: string, token: string) {
     live.since ??= validFrom(token);
     const { Room, RoomEvent, Track, DisconnectReason } = live.lk;
-    const { camera, speaker } = voiceSettings();
+    const { microphone, camera, speaker } = voiceSettings();
     const worker = new Worker(new URL("./callWorker.ts", import.meta.url), { type: "module" });
     live.worker = worker;
     // The owner's test is to find the call server's own ports shut.
     byWeb = live.state.place.test ? null : webPort(url);
     live.saving = saving = new Saving((form) => worker.postMessage(form));
     const room = new Room({
-      audioCaptureDefaults: microphoneOptions(),
+      audioCaptureDefaults: microphoneOptions(microphone ?? undefined),
       ...(camera ? { videoCaptureDefaults: { deviceId: camera } } : {}),
       ...(speaker ? { audioOutput: { deviceId: speaker } } : {}),
       // Simulcast layers no one watches aren't sent. adaptiveStream stays
@@ -1293,6 +1347,10 @@ export class Calls {
       .on(RoomEvent.TrackUnmuted, () => this.roster(live))
       .on(RoomEvent.TrackPublished, () => this.roster(live))
       .on(RoomEvent.ConnectionQualityChanged, () => this.roster(live))
+      .on(RoomEvent.MediaDevicesChanged, () => {
+        const failed = (e: unknown) => console.error("the call couldn't see to a changed device", e);
+        void this.inTurn(live, () => this.plugged(live, room).catch(failed));
+      })
       .on(RoomEvent.AudioPlaybackStatusChanged, () => {
         if (this.live !== live || room.canPlaybackAudio) return;
         live.state.audioBlocked = true;
@@ -1515,8 +1573,7 @@ export class Calls {
     const track = live.room?.localParticipant.getTrackPublication(live.lk.Track.Source.Microphone)?.track as
       | LocalAudioTrack
       | undefined;
-    const processor = track?.getProcessor();
-    const source = processor instanceof NoiseFilter ? processor.input : track?.mediaStreamTrack;
+    const source = track && this.capturedBy(track);
     if (live.own?.source !== source) {
       this.stopOwnLevel(live);
       if (source && source.readyState === "live") {
@@ -1550,6 +1607,12 @@ export class Calls {
     if (mutedSpeech === live.state.mutedSpeech) return told;
     live.state.mutedSpeech = mutedSpeech;
     return true;
+  }
+
+  /// What `track` captures, before the noise filter.
+  private capturedBy(track: LocalTrack): MediaStreamTrack {
+    const processor = track.getProcessor();
+    return (processor instanceof NoiseFilter && processor.input) || track.mediaStreamTrack;
   }
 
   private stopOwnLevel(live: Live) {
