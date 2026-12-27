@@ -166,7 +166,7 @@ test("someone with only a passkey is told in the app to set a password, once a m
   await page.screenshot({ path: "test-results/phone-set-password.png" });
   await dialog.getByRole("button", { name: "Set password" }).click();
   await expect(dialog).toHaveCount(0);
-  expect(await asked(page, "changePassword")).toEqual([{ op: "changePassword", current: "", next: "lantern harbour quiet 9", recovery: "the key" }]);
+  expect(await asked(page, "changePassword")).toEqual([{ op: "changePassword", current: "", next: "lantern harbour quiet 9", recovery: "the key", compared: false }]);
   await banner.getByRole("button", { name: "Not now" }).click();
   await expect(banner).toHaveCount(0);
   await page.reload();

@@ -134,8 +134,11 @@ test("a WebP loses its notes, and says so in its head", async ({ page }) => {
     const body = cat(text("WEBP"), moves, part("ANIM", Buffer.alloc(6)), ...frames);
     return cat(text("RIFF"), le32(body.length), body);
   };
-  const left = await cleans(page, whole(frame(part("ABCD", text(SECRET))), frame(part("EXIF", text(`${SECRET}!`)), Buffer.alloc(3))), "image/webp");
+  const left = await cleans(page, whole(frame(part("ABCD", text(SECRET))), frame(part("EXIF", text(`${SECRET}!`)))), "image/webp");
   expect(left.equals(whole(frame(), frame()))).toBe(true);
+  // Chromium draws none that has bytes behind its parts: they go all the same.
+  const loose = await clean(whole(frame(), frame(part("ABCD", text(SECRET)), text(SECRET.slice(0, 3)))), "a photo", "image/webp");
+  expect(loose.equals(whole(frame(), frame()))).toBe(true);
 });
 
 test("a GIF goes on moving, without its comments", async ({ page }) => {

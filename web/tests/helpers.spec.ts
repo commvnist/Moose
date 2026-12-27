@@ -10,6 +10,8 @@ import { sharedHome } from "../src/majority";
 import type { FriendEntry } from "../src/store";
 import { helper_answer, helper_pass, helper_set, helper_token, initSync, new_recovery_key, public_key_of } from "../src/wasm/moose_wasm.js";
 
+test.beforeAll(() => void initSync({ module: readFileSync(`${process.cwd()}/src/wasm/moose_wasm_bg.wasm`) }));
+
 const NAMES = ["Ann", "Ben", "Cho", "Dan"];
 const friend = (name: string): FriendEntry => ({ identity: name.toLowerCase(), address: `${name.toLowerCase()}@x.example`, name, addedAt: 1 });
 const set = (names: string[]): ChosenEntry => ({ id: "set", addedAt: 2, set: "S", friends: names.map(friend) });
@@ -369,7 +371,6 @@ const HOME = "home.example";
 /// Mira's set of four friends, made by the app's own core, and a device that
 /// asks for the account.
 function mira() {
-  initSync({ module: readFileSync(`${process.cwd()}/src/wasm/moose_wasm_bg.wasm`) });
   Object.assign(globalThis, { location: { hostname: HOME } });
   const address = `mira@${HOME}`;
   const recovery = new_recovery_key();

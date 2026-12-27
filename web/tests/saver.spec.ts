@@ -277,7 +277,12 @@ test("a log entry doesn't overtake a text that still waits", async () => {
   took("state", "leave");
   await disk.step();
   await before;
-  for (let i = 0; i < 3; i++) await disk.step();
+  await disk.step();
+  expect(log).toEqual(["commit"]);
+  // That save took along all there was by then, so none comes after the text's.
+  expect(disk.state).toBe("leaving");
+  await disk.step();
+  await saver.settled();
   expect(log).toEqual(["commit", "text", "leave"]);
 });
 
