@@ -4106,6 +4106,39 @@ test("erasing a device ends with a word where another tab holds what is stored",
   expect(said).toContain("Close the app everywhere else on this device");
 });
 
+test("erasing a device deletes all but what another tab holds, and tells the other tabs", async ({ context }) => {
+  test.setTimeout(30_000);
+  await device(context);
+  const app = await tab(context);
+  const other = await context.newPage();
+  await other.goto(origin);
+  await other.evaluate(async () => {
+    const g = globalThis as any;
+    // It holds on to the messages, whoever wants them deleted.
+    g.held = await new Promise((done) => {
+      const opening = indexedDB.open("moose-history");
+      opening.onsuccess = () => done(opening.result);
+    });
+    new BroadcastChannel("moose-lock").onmessage = ({ data }) => (g.heard = data);
+  });
+  const names = () => other.evaluate(async () => (await indexedDB.databases()).map(({ name }) => name).filter((name) => name?.startsWith("moose")).sort());
+  await app.worker.evaluate(
+    () =>
+      new Promise<void>((done) => {
+        const opening = indexedDB.open("moose-push", 1);
+        opening.onupgradeneeded = () => opening.result.createObjectStore("names", { keyPath: "id" });
+        opening.onsuccess = () => (opening.result.close(), done());
+      }),
+  );
+  expect(await names()).toEqual(expect.arrayContaining(["moose", "moose-history", "moose-push"]));
+  const said = await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "eraseDevice" }).then(() => "erased", (e: Error) => e.message));
+  expect(said).toContain("Close the app everywhere else on this device");
+  expect(await names()).toEqual(["moose-history"]);
+  expect(await other.evaluate(() => (globalThis as any).heard)).toBe("signed out");
+  await other.evaluate(() => (globalThis as any).held.close());
+  await expect.poll(names).toEqual([]);
+});
+
 for (const [what, silentOne] of [["refuses its storage", false], ["never answers for it", true]] as const)
   test(`the app reaches its own server where the browser ${what}`, async ({ context }) => {
     const page = await context.newPage();

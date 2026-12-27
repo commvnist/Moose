@@ -16889,8 +16889,12 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       saved = null;
       saver.forget();
       await saver.settled();
-      await (store ? store.erase() : Store.erase()).catch(staleThrows);
+      const failed: unknown = await (store ? store.erase() : Store.erase()).then(() => null, (error: unknown) => error);
+      if (failed instanceof StaleKey) staleThrows(failed);
+      // Also where something isn't deleted yet: another tab may hold it, and
+      // lets go of it as it hears this.
       lockChannel.postMessage("signed out");
+      if (failed) throw failed;
       return null;
     }
     case "preview": {

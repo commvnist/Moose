@@ -1076,6 +1076,12 @@ function dropDatabase(name: string): Promise<void> {
   });
 }
 
+/// Waits for all of `jobs`, and throws what the first that failed did.
+async function everyOne(jobs: Promise<void>[]): Promise<void> {
+  const failed = (await Promise.allSettled(jobs)).find((job) => job.status === "rejected");
+  if (failed) throw failed.reason;
+}
+
 function call<T>(db: Connection, mode: IDBTransactionMode, run: (s: IDBObjectStore) => IDBRequest): Promise<T> {
   return db.begin(
     STORE,
@@ -1373,11 +1379,10 @@ export class Store {
     await Store.erase();
   }
 
-  /// The same where nothing opened.
+  /// The same where nothing opened. All of it is asked for at once, so that
+  /// what another tab holds keeps nothing else here.
   static async erase(): Promise<void> {
-    await History.erase();
-    await dropDatabase(DB);
-    await forgetPushNames();
+    await everyOne([History.erase(), dropDatabase(DB), forgetPushNames()]);
   }
 
   /// Hears that the browser closed what this has open, and that it doesn't
@@ -3492,7 +3497,7 @@ export class History {
   /// Deletes every kept message, of every account this browser had, and
   /// their search index.
   static async erase(): Promise<void> {
-    for (const name of [HISTORY_DB, SEARCH_DB]) await dropDatabase(name);
+    await everyOne([HISTORY_DB, SEARCH_DB].map(dropDatabase));
   }
 
   /// The kept messages of `places` that hold every word of `query` and
