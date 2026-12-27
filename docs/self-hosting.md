@@ -712,6 +712,22 @@ that was off. If more than a day and a half is missing, the app and `moose
 doctor` ask the owner which it was. If it's less, nobody asks: say
 `restored yes` by yourself. A backup from 0.7.0 or earlier can't be put back.
 
+### If the database itself is damaged
+
+`restore` first backs up what there is, so it stops where the disk or the
+database is so damaged that this fails. Then set the server up anew from the
+backup, on this machine. What was written since the backup is lost with it.
+
+```sh
+sudo cp -a /opt/moose /root/moose-before
+sudo cp /opt/moose/install.sh /root/install.sh
+sudo moose uninstall --delete-data
+sudo sh /root/install.sh restore /root/moose-before/backups/20261219T101500Z
+```
+
+The first line keeps all backups and settings, so look that it worked before
+you go on. Where the disk is failing, move to a new machine instead.
+
 ## Moving to a new machine
 
 1. On the old machine: `sudo moose backup`, then `sudo moose uninstall`,

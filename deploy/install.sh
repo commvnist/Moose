@@ -3638,8 +3638,11 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     # In a process of its own, so a failure starts the server again.
     if ! (take_backup && printf '%s' "$BACKUP" > "$NEXT/.backup"); then
         rm -f "${DIR:?}/.restoring"
-        start_stack || fail "The server doesn't start again: $(why_not)"
-        say "Your server runs again as it was."
+        start_stack || say "The server doesn't start again: $(why_not)"
+        say "What there is now has to be backed up before a backup takes its place. If that"
+        say "can't be done because the database itself is damaged:"
+        say "https://github.com/commvnist/Moose/blob/main/docs/self-hosting.md#if-the-database-itself-is-damaged"
+        ! all_run || say "Your server runs again as it was."
         exit 1
     fi
     BACKUP="$(cat "$NEXT/.backup")"

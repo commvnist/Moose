@@ -167,6 +167,8 @@ docker="$(command -v docker)"
 printf '%s\n' '#!/bin/sh' "case \"\$*\" in *' pg_dump '*) '$docker' \"\$@\"; echo 'pg_dump: error: no room' >&2; exit 1 ;; esac" "exec '$docker' \"\$@\"" > "$WORK/stand-in/docker"
 chmod +x "$WORK/stand-in/docker"
 no_backup "a pg_dump that fails at its end" "Couldn't back up the database. pg_dump: error: no room"
+if PATH="$WORK/stand-in:$PATH" moose_here restore "$WORK/by-092" --yes > "$WORK/oute" 2>&1; then echo "FAIL a restore began that can't keep what there was"; exit 1; fi
+check "a restore that can't back up a damaged database runs on as it was, and says where the way is" "grep -q 'self-hosting.md#if-the-database-itself-is-damaged' '$WORK/oute' && grep -q 'Your server runs again as it was' '$WORK/oute' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 rm "$WORK/stand-in/docker"
 cp "$WORK/stack/backup-recipient" "$WORK/recipient"
 sed -i '2s/qq*/p/' "$WORK/stack/backup-recipient"
@@ -290,4 +292,4 @@ MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" >
 check "a restore asks nothing about private mode, but says that strangers will see the server" "grep -q 'strangers will see it' '$WORK/outb5a' && grep -q 'sudo .* private on' '$WORK/outb5a'"
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
-ends_well backups 59
+ends_well backups 60
