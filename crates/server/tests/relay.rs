@@ -807,6 +807,135 @@ async fn a_home_relays_a_conversation_only_for_its_members() {
     assert_eq!(refused.code, pb::ErrorCode::NotFound as i32, "{refused:?}");
 }
 
+/// Sends one part of request `id` as a `ToHub` frame on `client.space`.
+async fn send_part(client: &mut Client, id: u64, part: &[u8], more: bool) {
+    let frame = pb::ClientFrame {
+        request_id: id,
+        space: client.space,
+        request: Some(Request::ToHub(pb::ToHub {
+            request: None,
+            part: part.to_vec(),
+            more,
+        })),
+    };
+    client
+        .socket
+        .send(WsMessage::Binary(frame.encode_to_vec().into()))
+        .await
+        .unwrap();
+}
+
+/// The code the home itself refuses request `id` with, within 5 seconds.
+async fn refused_here(client: &mut Client, id: u64) -> Option<i32> {
+    let answer = async {
+        loop {
+            match client.frame().await {
+                Frame::Response(r) if r.request_id == id => match r.result.unwrap() {
+                    Reply::Error(e) => return e.code,
+                    other => panic!("unexpected reply {other:?}"),
+                },
+                // What the hub's stream passes on meanwhile.
+                Frame::FromHub(_) => {}
+                other => panic!("unexpected frame {other:?}"),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), answer)
+        .await
+        .ok()
+}
+
+/// Waits up to 5 seconds until `server` has `free` places to assemble in.
+async fn until_free(server: &TestServer, free: usize) {
+    let all = async {
+        while server.app.assembling.available_permits() != free {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let in_time = tokio::time::timeout(Duration::from_secs(5), all).await;
+    let now = server.app.assembling.available_permits();
+    assert!(in_time.is_ok(), "{now} places free, not {free}");
+}
+
+#[tokio::test]
+async fn a_request_relayed_in_parts_is_taken_in_on_an_open_relay_and_within_its_time() {
+    const PART: usize = 4096;
+    let all = servers_each(&[A, B], |_, _, c| {
+        // An upload in parts not finished within about a second lapses.
+        c.large_reply_timeout = Duration::from_secs(1);
+        c.slowest_link_bytes_per_second = u64::MAX;
+        c.commit_part_bytes = PART;
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Group).await;
+    let mut bob = at_home(b, &chat.bob, "bob@b.example").await;
+    bob.space = until_kept(&mut bob, A, chat.space, &chat.root).await;
+    let part = [7; PART];
+
+    // No relay is open yet: nothing is taken in.
+    send_part(&mut bob, 900, &part, true).await;
+    assert_eq!(
+        refused_here(&mut bob, 900).await,
+        Some(pb::ErrorCode::NotFound as i32)
+    );
+    until_free(b, 4).await;
+
+    let open = Request::OpenSpace(pb::OpenSpace::default());
+    through_home(&mut bob, &chat.bob, chat.space, open)
+        .await
+        .unwrap();
+    // One that stops gives its place back, and what still comes of it is
+    // refused.
+    send_part(&mut bob, 901, &part, true).await;
+    until_free(b, 3).await;
+    until_free(b, 4).await;
+    for more in [true, false] {
+        send_part(&mut bob, 901, &part, more).await;
+        assert_eq!(
+            refused_here(&mut bob, 901).await,
+            Some(pb::ErrorCode::RateLimited as i32)
+        );
+    }
+    until_free(b, 4).await;
+    // Every part but the last is full size.
+    send_part(&mut bob, 902, &part[1..], true).await;
+    assert_eq!(
+        refused_here(&mut bob, 902).await,
+        Some(pb::ErrorCode::Malformed as i32)
+    );
+    until_free(b, 4).await;
+
+    // A whole one reaches the hub, which answers it.
+    let inner = pb::ClientFrame {
+        request_id: 903,
+        space: chat.space,
+        request: Some(Request::SubmitCommit(pb::SubmitCommit {
+            tree: vec![7; 3 * PART],
+            ..Default::default()
+        })),
+    };
+    let signed = hub_request(&chat.bob.device, A, chat.space, inner, now()).encode_to_vec();
+    let count = signed.chunks(PART).count();
+    assert!(count > 2);
+    for (n, part) in signed.chunks(PART).enumerate() {
+        send_part(&mut bob, 903, part, n + 1 < count).await;
+    }
+    loop {
+        match bob.frame().await {
+            Frame::FromHub(bytes) => {
+                let inner = pb::ServerFrame::decode(bytes.as_slice()).unwrap();
+                if let Some(Frame::Response(r)) = inner.frame {
+                    assert_eq!(r.request_id, 903);
+                    break;
+                }
+            }
+            other => panic!("the hub didn't answer: {other:?}"),
+        }
+    }
+    until_free(b, 4).await;
+}
+
 /// The head of a relayed request to conversation 1 whose body is `length`
 /// bytes, carrying `peer_header` and `x-forwarded-for: forwarded` if given.
 fn relay_head(length: usize, peer_header: Option<&str>, forwarded: Option<&str>) -> String {

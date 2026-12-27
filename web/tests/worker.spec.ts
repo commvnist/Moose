@@ -43,10 +43,13 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed };
+globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
+/// Whether a founding invite of this secret is shown, and what a link's relay
+/// gives; and signing in with a recovery key.
+Object.assign(inside, { signInRecovery, sureOfAccount, invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret), relayed: (link) => relayGet((linking = link), 1) });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -2792,19 +2795,25 @@ test("a conversation is reached at a server whose own community moved away", asy
   expect(await connections(app, OLD)).toBe(1);
 });
 
+/// An invite to the community at the hub, and the member key this account has
+/// for it already.
+const ROOT_THERE = Buffer.alloc(32, 9).toString("base64url");
+const INVITE_THERE = `code.${ROOT_THERE}`;
+const MEMBER_THERE = { root: ROOT_THERE, seed: "AA", recovery: "AA", addedAt: 1 };
+
 test("joining is tried again while many join from one network, and ends at once when it is refused", async ({ context }) => {
   test.setTimeout(60_000);
-  await device(context);
+  await device(context, false, { members: [MEMBER_THERE] });
   const app = await tab(context);
   const join = () =>
-    app.worker.evaluate((host) => {
+    app.worker.evaluate(([host, inviteCode]) => {
       const g = globalThis as any;
       g.joined = "waiting";
-      g.inside.serve({ op: "join", host, inviteCode: "code" }).then(
+      g.inside.serve({ op: "join", host, inviteCode }).then(
         () => (g.joined = "in"),
         (e: any) => (g.joined = [e.message, e.code]),
       );
-    }, HUB);
+    }, [HUB, INVITE_THERE] as const);
   const joined = () => app.worker.evaluate(() => (globalThis as any).joined);
   const waits = () => app.worker.evaluate((host) => (globalThis as any).inside.conns.get(host)?.screen.joinWaits ?? null, HUB);
   const refused = async (message: string) => {
@@ -2835,7 +2844,7 @@ test("joining is tried again while many join from one network, and ends at once 
   await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(2);
   // Cancelled: not tried again.
   await refused(full);
-  await ask(app, { op: "cancelJoin", host: HUB, inviteCode: "code" });
+  await ask(app, { op: "cancelJoin", host: HUB, inviteCode: INVITE_THERE });
   expect(await waits()).toBe(null);
   // A slow machine may have tried once more before it was cancelled.
   const tried = await connections(app, HUB);
@@ -2871,13 +2880,13 @@ test("joining is tried again while many join from one network, and ends at once 
 });
 
 test("a join begun again as the network changed doesn't speak of others joining", async ({ context }) => {
-  await device(context);
+  await device(context, false, { members: [MEMBER_THERE] });
   const app = await tab(context);
-  await app.worker.evaluate((host) => {
+  await app.worker.evaluate(([host, inviteCode]) => {
     const g = globalThis as any;
     g.fetch = async () => new Response("card");
-    g.inside.serve({ op: "join", host, inviteCode: "code" }).catch(() => undefined);
-  }, HUB);
+    g.inside.serve({ op: "join", host, inviteCode }).catch(() => undefined);
+  }, [HUB, INVITE_THERE] as const);
   await expect.poll(() => connections(app, HUB)).toBe(1);
   const closed = await app.worker.evaluate((host) => {
     const g = globalThis as any;
@@ -2908,21 +2917,21 @@ test("a join closed for those signing in from everywhere says the server is busy
   context,
 }) => {
   test.setTimeout(60_000);
-  await device(context);
+  await device(context, false, { members: [MEMBER_THERE] });
   const app = await tab(context);
   await app.worker.evaluate(() => {
     globalThis.fetch = async () => {
       throw new TypeError("away");
     };
   });
-  await app.worker.evaluate((host) => {
+  await app.worker.evaluate(([host, inviteCode]) => {
     const g = globalThis as any;
     g.joined = "waiting";
-    g.inside.serve({ op: "join", host, inviteCode: "code" }).then(
+    g.inside.serve({ op: "join", host, inviteCode }).then(
       () => (g.joined = "in"),
       (e: any) => (g.joined = [e.message, e.code]),
     );
-  }, HUB);
+  }, [HUB, INVITE_THERE] as const);
   const joined = () => app.worker.evaluate(() => (globalThis as any).joined);
   const waits = () => app.worker.evaluate((host) => (globalThis as any).inside.conns.get(host)?.screen.joinWaits ?? null, HUB);
   const evicted = () =>
@@ -3377,6 +3386,88 @@ test("what was written to rid the files of an old key goes though there is no ro
   await expect.poll(() => filler(false)).toBe(0);
 });
 
+for (const [what, said, more, goes] of [
+  ["the account it was made for", {}, {}, "on"],
+  ["another account than the one it was made for", { identity: "another" }, {}, "made for another account"],
+  ["another than the one it was made for, which the person takes", { identity: "another" }, { anyway: true }, "on"],
+  ["one that nobody with the key named", { forged: true }, {}, "wasn't written with your recovery key"],
+  ["one that nobody with the key named, which the person takes", { forged: true }, { anyway: true }, "on"],
+  ["one that nobody with the key named, which friends know", { forged: true }, { identity: "device" }, "on"],
+  ["another than the one friends know", { forged: true }, { identity: "other", anyway: true }, "another account than the one your friends know"],
+  ["one nothing names, with another warning taken", null, { anyway: "another warning" }, "UNCONFIRMED"],
+  ["one nothing names", null, {}, "UNCONFIRMED"],
+  ["one nothing names, which the person takes", null, { anyway: true }, "on"],
+  ["one an earlier recovery key named", { by: "key before" }, {}, "UNCONFIRMED"],
+  ["one named for another server", { home: "b.example" }, {}, "UNCONFIRMED"],
+  ["one of another name", { name: "bob" }, {}, "UNCONFIRMED"],
+] as const) {
+  test(`a recovery key given ${what} ${goes === "on" ? "sets a password" : "sets nothing"}`, async ({ context }) => {
+    const app = await tab(context);
+    const after = await app.worker.evaluate(
+      async ([said, more]) => {
+        const g = globalThis as any;
+        const sealed = (of: unknown) => btoa(JSON.stringify(of)).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+        const items = [
+          { item: "wrap/recovery", ciphertext: "AAAA", version: 1 },
+          { item: "identity", ciphertext: sealed(JSON.stringify({ identitySeed: "seed", document: "" })), version: 1 },
+          ...(said ? [{ item: "wrap/recovery/identity", ciphertext: sealed({ by: "key one", home: location.hostname, name: "ada", identity: "device", number: 1, ...said }), version: 1 }] : []),
+        ];
+        const asked: string[] = [];
+        g.fetch = async (url: string, init: RequestInit = {}) => {
+          const { pathname } = new URL(url, "http://home.example");
+          asked.push(pathname);
+          if (pathname.endsWith("/recovery/login/start")) return Response.json({ ceremony: "c", challenge: "AA" });
+          if (pathname.endsWith("/recovery/login/finish")) return Response.json({ token: "t", name: "ada" });
+          if (pathname === "/v1/account/vault" && init.method === "GET") return Response.json({ items });
+          return Response.json({ message: "closed" }, { status: 503 });
+        };
+        const { identity, anyway } = more as { identity?: string; anyway?: string | true };
+        const signIn = (warned?: string) => g.inside.signInRecovery("ada", "key one", "correct horse battery staple", undefined, identity, warned);
+        const why = await signIn(anyway === true ? undefined : anyway)
+          .catch((e: any) => {
+            if (anyway === true && e.code === "UNCONFIRMED") return signIn(e.message);
+            throw e;
+          })
+          .then(
+            () => "signed in",
+            (e: any) => `${e.code ?? ""} ${e.message}`,
+          );
+        return { why, sets: asked.includes("/v1/account/password/change/start") };
+      },
+      [said, more] as const,
+    );
+    expect(after.sets).toBe(goes === "on");
+    if (goes !== "on") expect(after.why).toContain(goes);
+  });
+}
+
+test("a recovery key just typed says which account it is for, once", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [] }, {});
+  const said = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    g.documents = { AQ: { recovery: "public of key one" } };
+    g.inside.saved().identity = JSON.stringify({ document: "AQ" });
+    const { fetch } = g;
+    const said: any[] = [];
+    g.fetch = async (url: string, init: RequestInit = {}) => {
+      if (String(url).includes("/id/")) return new Response(new Uint8Array([1]));
+      if (String(url).endsWith("/v1/account/vault/wrap/recovery/identity"))
+        said.push(JSON.parse(atob(JSON.parse(init.body as string).ciphertext.replaceAll("-", "+").replaceAll("_", "/"))));
+      return fetch(url, init);
+    };
+    await g.inside.lockToRecovery("key other");
+    await g.inside.lockToRecovery();
+    // Nor while nothing showed whose account it is.
+    g.inside.saved().accountUnsure = true;
+    await g.inside.lockToRecovery("key one");
+    const before = said.length;
+    await g.inside.sureOfAccount(true);
+    for (let i = 0; i < 2; i++) await g.inside.lockToRecovery("key one");
+    return { before, said: said.map(({ number, ...rest }) => ({ ...rest, dated: number > 1 })), here: location.hostname };
+  });
+  expect(said).toEqual({ before: 0, said: [{ by: "key one", home: said.here, name: "ada", identity: "me", dated: true }], here: said.here });
+});
+
 test("a profile just saved isn't replaced by an answer from before", async ({ context }) => {
   await device(context);
   const app = await tab(context);
@@ -3477,10 +3568,12 @@ test("an invite made before the server was found private has its door", async ({
   await walled(app, FIRST);
   const link = await app.worker.evaluate((home) => {
     const { conns, serve } = (globalThis as any).inside;
-    conns.get(home).session.create_invite = () => "code";
+    const { session, screen } = conns.get(home);
+    session.create_invite = () => "code";
+    screen.view = { ...screen.view, community: { ...screen.view?.community, root: "root" } };
     return serve({ op: "createInvite", hours: null, maxUses: null });
   }, HOME);
-  expect(link).toContain(`/${FIRST}/invite#code`);
+  expect(link).toContain(`/${FIRST}/invite#code.root`);
 });
 
 /// A friend's key, as an entry has it.
@@ -3638,6 +3731,179 @@ test("a friend's invites never mark a group, or a conversation with somebody els
     expect(after.dms.Bob).toBe(`${HOME}/8`);
     await app.page.close();
   }
+});
+
+test("a friend's invite takes no other log to the place of one known here, nor another friend's conversation", async ({ context }) => {
+  const app = await amongFriends(context, {
+    friends: [friendOf(1, "Ann"), friendOf(2, "Bob", { dm: `${HOME}/8` })],
+    conversations: [
+      { conversation: `${HOME}/7`, host: HOME, space: "7", kind: "group", name: "one", root: "root 7", addedAt: 1 },
+      { conversation: `${HOME}/8`, host: HOME, space: "8", kind: "direct", name: "", root: "root 8", addedAt: 1 },
+    ],
+  });
+  const after = await app.worker.evaluate(
+    ([ann, home]) => {
+      const { joinConversation, saved } = (globalThis as any).inside;
+      const invite = (space: string, kind: string, root: string) => {
+        const from = saved().friends.find((f: any) => f.identity === ann);
+        joinConversation(from, { host: home, space, root, inviteCode: "AA", kind, name: "" }, 2000);
+        return saved().spaces[`${home}/${space}`].intent;
+      };
+      const other = [invite("7", "group", "AA"), invite("8", "group", "AA"), invite("8", "direct", "AA"), invite("8", "direct", "root 8")];
+      const dm = saved().friends.find((f: any) => f.identity === ann).dm ?? null;
+      // Added again to the group this device knows.
+      return { other, dm, again: JSON.parse(invite("7", "group", "root 7")).root };
+    },
+    [key(1), HOME] as const,
+  );
+  expect(after).toEqual({ other: [null, null, null, null], dm: null, again: "root 7" });
+});
+
+test("a new conversation given the number of one there is leaves that one as it is and invites nobody", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")] });
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const start = (given: string) =>
+    app.worker.evaluate(
+      async ([ann, home, given]) => {
+        const g = globalThis as any;
+        const { startConversation, saved, saver } = g.inside;
+        g.spaceGiven = given;
+        const friend = saved().friends.find((f: any) => f.identity === ann);
+        const said = await startConversation("direct", [friend], "chat").catch((e: Error) => e.message);
+        await saver.settled();
+        const { snapshot, intent, invites } = saved().spaces[`${home}/${given}`];
+        return { said, kept: !!snapshot, intent: !!intent, invites: invites.length, dm: saved().friends.find((f: any) => f.identity === ann).dm ?? null };
+      },
+      [key(1), HOME, given] as const,
+    );
+  expect(await start("7")).toEqual({ said: expect.stringContaining("the place of one you have already"), kept: true, intent: false, invites: 0, dm: null });
+  expect(await start("50")).toMatchObject({ said: `${HOME}/50`, intent: true, dm: `${HOME}/50` });
+});
+
+test("a community this device was in stays with its messages where it is joined again at another server", async ({ context }) => {
+  const kept = { snapshot: null, intent: JSON.stringify({ rotate: { statement: "s" } }), inviteLink: null, inherit: "{}" };
+  await device(context, false, { servers: { [HOME]: kept }, list: [{ server: HOME, root: "its root", addedAt: 1 }] });
+  const app = await tab(context);
+  const after = await app.worker.evaluate((home) => {
+    const { joinAt, conns, saved } = (globalThis as any).inside;
+    joinAt(conns.get(home), "b.example", "5");
+    return { places: Object.keys(saved().servers), at: saved().servers[home]?.at, root: JSON.parse(saved().servers[home]?.intent ?? "{}").root };
+  }, HOME);
+  expect(after).toEqual({ places: [HOME], at: { host: "b.example", space: "5" }, root: "its root" });
+});
+
+test("a file of a community that moved is asked of the server it is at", async ({ context }) => {
+  await device(context, true);
+  const app = await tab(context);
+  const asked = await app.worker.evaluate(async (home) => {
+    const { inside } = globalThis as any;
+    const asked: string[] = [];
+    globalThis.fetch = (url) => (asked.push(String(url)), Promise.resolve(new Response(null, { status: 404 })));
+    inside.fileSecrets.set(home, 1, 2, 0, { blob: "AAAA", readSecret: "s", key: "k", type: "text/plain", size: 3 });
+    const said = await inside.serve({ op: "openFile", where: home, channel: 1, message: 2, index: 0 }).catch((e: Error) => e.message);
+    if (said !== "This file is no longer available.") throw new Error(said);
+    return asked.filter((url) => url.includes("/v1/media/")).map((url) => url.replace(/^\w+:/, ""));
+  }, HOME);
+  expect(asked).toEqual([`//${HUB}/v1/media/000000?space=9`]);
+});
+
+test("a network's list that isn't one, or names what is no server, is passed over", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const lists = await app.worker.evaluate(async () => {
+    const { inside } = globalThis as any;
+    const lists = [];
+    for (const [i, servers] of [5, null, ["b.example", 7, { a: 1 }, "no server/", "c.example"]].entries()) {
+      globalThis.fetch = () => Promise.resolve(Response.json({ servers }));
+      const host = `n${i}.example`;
+      inside.networkOf(host);
+      await new Promise((r) => setTimeout(r, 100));
+      lists.push(inside.networkOf(host));
+    }
+    return lists;
+  });
+  expect(lists).toEqual([[], [], ["b.example", "c.example"]]);
+});
+
+test("a profile key is kept only from whom the address's home names", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [] });
+  const keys = await app.worker.evaluate(
+    async ([ann, bob, annKey]) => {
+      const g = globalThis as any;
+      g.published = { identity: annKey, address: "ann@here.example", name: "Ann" };
+      g.fetch = async () => new Response(new Uint8Array([1]));
+      const learn = async (identity: string, key: string) => {
+        await g.inside.learnProfileKey("ann@here.example", identity, key);
+        return g.inside.profileKeys()["ann@here.example"] ?? null;
+      };
+      return [await learn(bob, "KB"), await learn(ann, "KA"), await learn(bob, "KB")];
+    },
+    [hex(1), hex(2), key(1)] as const,
+  );
+  expect(keys).toEqual([null, "KA", "KA"]);
+});
+
+test("whoever asks to be a friend is shown by a name that can be read", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [] });
+  const names = await app.worker.evaluate(
+    async ([one, identity]) => {
+      const g = globalThis as any;
+      const sealed = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringify(of)))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+      const asks = (name: string) => sealed({ sender: identity, senderHex: one, address: "eve@here.example", name, sentAt: 1, recipient: "me", kind: { type: "friendRequest" }, door: null });
+      g.published = { identity, address: "eve@here.example", name: "Eve" };
+      const { fetch } = g;
+      g.fetch = (url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/v1/inbox")) return Promise.resolve(Response.json({ items: [{ id: 1, item: asks("\u202Eecila") }, { id: 2, item: asks(" ") }] }));
+        if (String(url).includes("/id/")) return Promise.resolve(new Response(new Uint8Array([1])));
+        return fetch(url, init);
+      };
+      await g.inside.syncInbox();
+      await new Promise((r) => setTimeout(r, 300));
+      return g.inside.requests().map((r: any) => r.name);
+    },
+    [hex(3), key(3)] as const,
+  );
+  expect(names).toEqual(["ecila", "No name"]);
+});
+
+test("an invite link without its community's root joins at home alone, and none is shown", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [] });
+  const after = await app.worker.evaluate(async () => {
+    const { serve, saved, invitesShown } = (globalThis as any).inside;
+    const said = (host: string) =>
+      serve({ op: "join", host, inviteCode: "code" }).then(
+        () => "joined",
+        (e: Error) => e.message,
+      );
+    const away = await said("b.example");
+    const servers = Object.keys(saved().servers);
+    // At home it goes on until that answers.
+    void said(saved().home);
+    for (let i = 0; i < 100 && !saved().servers[saved().home]; i++) await new Promise((next) => setTimeout(next, 20));
+    return { away, servers, home: !!saved().servers[saved().home], shown: ["code", `code.${"A".repeat(43)}`].map(invitesShown) };
+  });
+  expect(after).toEqual({
+    away: "This link is from an old version of Moose, or its end was cut off. Ask for a new one.",
+    servers: [],
+    home: true,
+    shown: [false, true],
+  });
+});
+
+test("a link's relay that answers at once with nothing isn't asked without a pause", async ({ context }) => {
+  const app = await tab(context);
+  const asked = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const link = { id: "a", ended: false };
+    let asked = 0;
+    g.fetch = async () => (asked++, g.sent ? Response.json({ data: "sealed" }) : new Response(null, { status: 204 }));
+    const got = g.inside.relayed(link);
+    await new Promise((next) => setTimeout(next, 1500));
+    const before = asked;
+    g.sent = true;
+    return { got: await got, before };
+  });
+  expect(asked).toEqual({ got: "sealed", before: 2 });
 });
 
 test("what is on its way to the home a friend left as their new address is learnt goes to the new one too", async ({ context }) => {

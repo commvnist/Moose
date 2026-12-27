@@ -134,6 +134,9 @@ pub(crate) struct Upload {
 
 /// Times a file's tokens may be refused before it goes signed in.
 const UPLOAD_REFUSALS: u8 = 2;
+/// Token keys other than this device's told of per connection: more say
+/// nothing new, and a member could name any number.
+const MAX_OTHER_KEYS_TOLD: usize = 8;
 
 /// How a text goes out.
 #[derive(Debug, PartialEq, Eq)]
@@ -1024,7 +1027,10 @@ impl Engine {
         let (Some(theirs), Some(mine)) = (key, self.sealing.key) else {
             return;
         };
-        if theirs != mine && self.sealing.told.insert(theirs) {
+        if theirs != mine
+            && self.sealing.told.len() < MAX_OTHER_KEYS_TOLD
+            && self.sealing.told.insert(theirs)
+        {
             self.events.push(Event::Notice(Notice::TrackingSenders));
         }
     }

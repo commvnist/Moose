@@ -3915,12 +3915,10 @@ test("a device that missed a move removes another device at the old home, and bo
       .toBe(true);
     // The move reaches the laptop through Book club's log, which names
     // only members' identities that joined by them: Eve joins with hers,
-    // by an invite from before links named their community's root.
+    // as before communities away from home had member keys.
     const rail = eve.getByRole("navigation", { name: "Servers" });
-    await rail.getByRole("button", { name: "Add a server" }).click();
-    await eve.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(withoutRoot(club.invite));
-    await eve.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
-    await eve.getByRole("dialog", { name: "Join Book club" }).getByRole("button", { name: "Join Book club" }).click();
+    await joinsByIdentity(eve, club.invite);
+    await rail.getByRole("button", { name: /^Book club/ }).click({ timeout: 30_000 });
     await expect(eve.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
 
     // Her laptop signs in at her home too, then goes off.
@@ -5094,15 +5092,9 @@ test("a conversation's call runs on the server nearest its callers, which admits
     await hana.page.getByRole("button", { name: "Create community" }).click();
     await expect(hana.page.getByRole("heading", { name: "Harbour" })).toBeVisible({ timeout: 30_000 });
     // Valley's server counts only identities for the calls it hosts for
-    // its community's members, so Hana joins with hers, by an invite from
-    // before links named their community's root.
-    await hana.page.goto(withoutRoot(invite));
-    await hana.page.getByRole("button", { name: "Already have a Moose account?" }).click();
-    await hana.page.getByLabel("Your Moose address").fill(`hana@${domainH}`);
-    await hana.page.getByRole("button", { name: "Continue" }).click();
-    const join = hana.page.getByRole("dialog", { name: "Join Valley" });
-    await join.getByRole("button", { name: "Join Valley" }).click();
-    await expect(join).toHaveCount(0, { timeout: 30_000 });
+    // its community's members, so Hana joins with hers, as before
+    // communities away from home had member keys.
+    await joinsByIdentity(hana.page, invite);
     await expect(vera.page.getByRole("complementary", { name: "Members" }).locator(`button[title="hana@${domainH}"]`)).toBeVisible({
       timeout: 30_000,
     });
@@ -7520,6 +7512,10 @@ interface Core {
   with_address(seed: string, document: string, address: string): string;
   without_device(seed: string, document: string, device: string): string;
   new_recovery_key(): string;
+  new_identity(displayName: string, name: string, host: string, label: string, now: number): string;
+  with_recovery(seed: string, document: string, recovery: string, next: string, now: number): string;
+  vault_key(): string;
+  wrap_for_recovery(key: string, document: string): string;
   recovery_public(recovery: string): string;
   helper_set(seed: string, address: string, friends: string, recovery: string): string;
   helper_tie(typed: string, address: string, id: string, key: string, asked: number): string | undefined;
@@ -8965,6 +8961,104 @@ test("a device the person lost is signed out, and new keys are offered or its da
     await expect(keys).toHaveCount(0, { timeout: 60_000 });
     expect(sql("SELECT encode(identity_key, 'hex') FROM home_accounts")).not.toBe(old);
   } finally {
+    await end();
+  }
+});
+
+test("the recovery key alone sets a password only for the account it was made for", async ({ browser }) => {
+  test.setTimeout(300_000);
+  const { page: owner, origin, sql, end } = await oneHome(browser, 301, "mk");
+  const { context, page: phone } = await person(browser);
+  const { context: second, page: laptop } = await person(browser);
+  try {
+    const recovery = (await keptAccount(owner)).recovery as string;
+    const items = () => sql("SELECT string_agg(item, ' ' ORDER BY item) FROM vault_items WHERE item LIKE 'wrap/%'");
+    await expect.poll(items, { timeout: 30_000 }).toBe("wrap/password wrap/recovery wrap/recovery/identity");
+    // Another account.
+    const keys = await core();
+    const host = new URL(origin).hostname;
+    const other = JSON.parse(keys.new_identity("Quinn", "quinn", host, "phone", Date.now())) as Record<"identitySeed" | "document" | "recovery", string>;
+    const document = keys.with_recovery(other.identitySeed, other.document, other.recovery, recovery, Date.now());
+    const key = keys.vault_key();
+    const identity = keys.vault_seal(key, "identity", new TextEncoder().encode(JSON.stringify({ ...other, document })));
+    let serves: "another, named" | "another" | "its own" = "another, named";
+    let sets = 0;
+    await context.route("**/v1/account/password/change/**", (route) => {
+      sets++;
+      return route.continue();
+    });
+    await context.route(
+      (url) => url.pathname === "/v1/account/vault",
+      async (route) => {
+        const response = await route.fetch({ url: route.request().url().replace(host, "127.0.0.1") });
+        const answer = (await response.json()) as { items: { item: string; ciphertext: string }[] };
+        if (serves !== "its own") {
+          const named = answer.items.filter((i) => i.item === "wrap/recovery/identity");
+          answer.items = [
+            { ...answer.items[0], item: "identity", ciphertext: identity },
+            { ...answer.items[0], item: "wrap/recovery", ciphertext: keys.wrap_for_recovery(key, document) },
+            ...(serves === "another" ? [] : named),
+          ];
+        }
+        await route.fulfill({ response, json: answer });
+      },
+    );
+    await context.route("**/.well-known/moose/id/quinn", (route) =>
+      serves === "its own" ? route.continue() : route.fulfill({ body: Buffer.from(document, "base64url"), contentType: "application/octet-stream" }),
+    );
+    await phone.goto(origin);
+    await phone.getByRole("button", { name: "Forgot your password?" }).click();
+    await phone.getByRole("button", { name: "Use your recovery key" }).click();
+    await phone.getByLabel("Your name here").fill("quinn");
+    await phone.getByLabel("Recovery key").fill(recovery);
+    await phone.getByLabel("New password").fill("a horse of another colour");
+    const signIn = phone.getByRole("button", { name: "Sign in", exact: true });
+    await signIn.click();
+    await expect(phone.getByText("made for another account than the one your server gave")).toBeVisible({ timeout: 30_000 });
+    serves = "another";
+    // It was another warning that they go on from.
+    await phone.getByRole("button", { name: "Sign in anyway" }).click();
+    await expect(phone.getByText("has nothing that shows that this is the account your recovery key was made for")).toBeVisible({ timeout: 30_000 });
+    await expect(phone.getByRole("button", { name: "Sign in anyway" })).toBeEnabled();
+    await phones(phone, phone.locator("form.sign-in"), "61-phone-recovery-unconfirmed");
+    expect(sets).toBe(0);
+    serves = "its own";
+    // Typed anew, it is asked about anew.
+    await phone.getByLabel("Recovery key").fill("");
+    await phone.getByLabel("Recovery key").fill(recovery);
+    await signIn.click();
+    await expect(phone.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+    expect(sets).toBe(2);
+
+    // Nothing says whose it is any more: once in, the key says so again only
+    // after they compared safety numbers. No device that has the key is open.
+    await owner.goto("about:blank");
+    await phone.goto("about:blank");
+    sql("DELETE FROM vault_items WHERE item = 'wrap/recovery/identity'");
+    await laptop.goto(origin);
+    await laptop.getByRole("button", { name: "Forgot your password?" }).click();
+    await laptop.getByRole("button", { name: "Use your recovery key" }).click();
+    await laptop.getByLabel("Your name here").fill("quinn");
+    await laptop.getByLabel("Recovery key").fill(recovery);
+    await laptop.getByLabel("New password").fill("a horse of a third colour");
+    await laptop.getByRole("button", { name: "Sign in", exact: true }).click();
+    await laptop.getByRole("button", { name: "Sign in anyway" }).click({ timeout: 30_000 });
+    await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+    const settings = await settingsOf(laptop, "Recovery");
+    for (const compared of [false, true]) {
+      await settings.getByRole("button", { name: "Check recovery key…" }).click();
+      const check = laptop.getByRole("dialog", { name: "Check your recovery key" });
+      await check.getByLabel("Recovery key").fill(recovery);
+      if (compared) await check.getByRole("checkbox", { name: "I compared safety numbers" }).check();
+      await check.getByRole("button", { name: "Check", exact: true }).click();
+      await expect(check.getByRole("status")).toContainText("it opens what your server keeps for you", { timeout: 30_000 });
+      await check.getByRole("button", { name: "Done" }).click();
+      await expect.poll(items, { timeout: 30_000 }).toBe(`wrap/password wrap/recovery${compared ? " wrap/recovery/identity" : ""}`);
+    }
+  } finally {
+    await second.close();
+    await context.unrouteAll({ behavior: "ignoreErrors" });
+    await context.close();
     await end();
   }
 });
@@ -11045,9 +11139,19 @@ async function homeAndRooks(browser: Browser, port: number, name: string, peers 
   }
 }
 
-/// `invite` as links were before they named their community's root, by which
-/// a community away from home is joined with the identity.
-const withoutRoot = (invite: string) => invite.replace(/(#[^.]+)\..*$/, "$1");
+/// Joins `page`'s account by `invite` with its identity, as an app did before
+/// communities away from home had member keys: this one goes on with what that
+/// one kept.
+async function joinsByIdentity(page: Page, invite: string) {
+  const { origin } = new URL(page.url());
+  const { host, hash } = new URL(invite);
+  // The app isn't running meanwhile, so it saves nothing over this.
+  await page.goto(`${origin}/healthz`);
+  const { list, servers } = (await keptAccount(page)) as { list: object[]; servers: object };
+  const intent = JSON.stringify({ join: { inviteCode: hash.slice(1).split(".")[0] } });
+  await keptAccount(page, { set: { list: [...list, { server: host, addedAt: Date.now() }], servers: { ...servers, [host]: { snapshot: null, intent, inviteLink: null } } } });
+  await page.goto(origin);
+}
 
 /// Has the page's engine worker keep what it sends on each gateway
 /// connection, for `sentTo`.

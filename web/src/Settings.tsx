@@ -40,7 +40,7 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, quietly, say, wordsOf } from "./ui/Notice";
 import { canScan, Scanner } from "./ui/Scanner";
-import { KEY_HERE, keyHere } from "./recovery";
+import { Compared, KEY_HERE, keyHere } from "./recovery";
 import { RemoveDevice } from "./RemoveDevice";
 import { showLast } from "./Setup";
 import { DeleteAccount, SignOut } from "./SignIn";
@@ -431,6 +431,7 @@ export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onC
   /// The server left out some of the account's lists: asked again, the
   /// change goes on without them.
   const [lost, setLost] = useState(false);
+  const [compared, setCompared] = useState(false);
   const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
   const [chosen] = useState(() => !!screen?.home?.helpers?.set || !!screen?.home?.helpers?.ended);
   /// The new keys ended what the friends had, while the recovery key is here.
@@ -455,6 +456,7 @@ export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onC
       const options = await client.request<Parameters<typeof makePasskey>[0] | null>({
         op: "changeKeysStart",
         recovery,
+        compared,
         passkey: needs.passkey,
         password: needs.password ? password : null,
         anyway: lost,
@@ -516,6 +518,7 @@ export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onC
             provider's and password's own security.
           </small>
         </label>
+        <Compared client={client} value={compared} disabled={busy} onChange={setCompared} />
         {needs?.password && (
           <>
             <label>

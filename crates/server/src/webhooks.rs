@@ -193,6 +193,13 @@ async fn queue(
     content: &str,
     now: u64,
 ) -> Result<bool, ServerError> {
+    let mut tx = pool.begin().await?;
+    // One at a time for each webhook, or those that come together would each
+    // count without the others.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("webhook posts {webhook}"))
+        .execute(&mut *tx)
+        .await?;
     let stored = sqlx::query(
         "INSERT INTO webhook_posts (webhook, channel, content, received_at)
          SELECT $1, $2, $3, $4
@@ -203,8 +210,9 @@ async fn queue(
     .bind(content)
     .bind(now as i64)
     .bind(MAX_WAITING)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(stored.rows_affected() == 1)
 }
 

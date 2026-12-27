@@ -23,8 +23,8 @@ use moose_core::attachment;
 use moose_core::community::{Channel, Community, Id, Joined, Subject};
 use moose_core::encryption::HeldKey;
 use moose_core::identity::{
-    DocumentContent, RecoveryKey, add_device, issue_device_certificate, issue_own_certificate,
-    next_document, revoke_device, sign_document, verify_document,
+    DocumentContent, RecoveryAccount, RecoveryKey, add_device, issue_device_certificate,
+    issue_own_certificate, next_document, revoke_device, sign_document, verify_document,
 };
 use moose_core::keys::{self, CodeCheck, PublicKey, SigningKey};
 use moose_core::permissions::{Overwrite, Permissions};
@@ -759,7 +759,8 @@ pub fn notice_answer(device_seed: &str, host: &str, ids: &str) -> Result<String,
 /// challenge, and `token` the account's name as it is written. `move`: the
 /// account may move to the server `subject`, a host. `add-passkey` and
 /// `remove-passkey`: of the credential id `subject`. `helpers` and
-/// `drop-helpers`: `subject` is their digest. All else but the order,
+/// `drop-helpers`: `subject` is their digest. `account`: the vault keeps
+/// `subject` as the key's word on whose it is. All else but the order,
 /// the key and the host is unpadded base64url.
 #[wasm_bindgen]
 pub fn recovery_order(
@@ -784,6 +785,7 @@ pub fn recovery_order(
         "erase" => signed(RecoveryOrder::Erase(&key()?), &unb64(token)?),
         "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
         "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
+        "account" => signed(RecoveryOrder::Account(&subject), &unb64(token)?),
         "add-passkey" => signed(RecoveryOrder::AddPasskey(&subject), &unb64(token)?),
         "remove-passkey" => signed(RecoveryOrder::RemovePasskey(&subject), &unb64(token)?),
         "helpers" => signed(
@@ -1249,6 +1251,45 @@ pub fn unwrap_for_recovery(wrapped: &str, recovery: &str) -> Result<String, JsEr
     let recovery = RecoveryKey::parse(recovery).map_err(err)?;
     let key = VaultKey::open_with_recovery(&recovery, &unb64(wrapped)?).map_err(err)?;
     Ok(b64(key.as_bytes()))
+}
+
+/// The vault's `wrap/recovery/identity`: the holder of the recovery key
+/// `recovery` says that it is for the account `name` at `home` with the
+/// identity key `identity` (base64url). `number` rises with each identity.
+#[wasm_bindgen]
+pub fn recovery_account(
+    recovery: &str,
+    home: &str,
+    name: &str,
+    identity: &str,
+    number: f64,
+) -> Result<String, JsError> {
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
+    let account = RecoveryAccount {
+        home: Host::parse(home).map_err(err)?,
+        name: name.to_owned(),
+        identity: PublicKey::from_bytes(&unb64(identity)?).map_err(err)?,
+        number: number as u64,
+    };
+    Ok(b64(&recovery.say_account(&account)))
+}
+
+/// What [`recovery_account`] made says, as `{home, name, identity, number}`;
+/// `null` where another recovery key's holder said it. Fails where nobody
+/// did.
+#[wasm_bindgen]
+pub fn recovery_account_read(recovery: &str, said: &str) -> Result<String, JsError> {
+    let recovery = RecoveryKey::parse(recovery).map_err(err)?;
+    let account = recovery.read_account(&unb64(said)?).map_err(err)?;
+    let shown = account.map(|a| {
+        json!({
+            "home": a.home.as_str(),
+            "name": a.name,
+            "identity": b64(a.identity.as_bytes()),
+            "number": a.number,
+        })
+    });
+    Ok(json!(shown).to_string())
 }
 
 /// `plaintext` sealed as vault item `item`.

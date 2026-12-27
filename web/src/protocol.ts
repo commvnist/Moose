@@ -53,6 +53,11 @@ export interface Handover {
   /// Member keys (the vault's `members`), so a community the account took
   /// part in under one admits the move.
   members?: MemberEntry[];
+  /// What the recovery key's holder says of the account, for its new home
+  /// (the vault's `wrap/recovery/identity`), where the key was at hand.
+  recoverySays?: string;
+  /// `Saved.accountUnsure`, for the new home's device.
+  accountUnsure?: true;
   /// Its device asks for a PIN or a passkey, which stays with that page.
   locked?: true;
   /// Notifications are on in the Android app, which shows them for the new
@@ -341,7 +346,9 @@ export type Request =
   | { op: "refreshRecovery" }
   /// Opens what the home keeps for the account with the recovery key, and
   /// brings `stuckIn` up to date.
-  | { op: "checkRecovery"; recovery: string }
+  /// `compared`, here and with a password or keys changed by the recovery
+  /// key: the person compared safety numbers, where `accountUnsure` asks.
+  | { op: "checkRecovery"; recovery: string; compared?: boolean }
   /// Offers the community shown, its owner's, to `member`. `recovery` is the
   /// account's recovery key, which signs the offer; empty uses the one this
   /// device still holds.
@@ -376,7 +383,9 @@ export type Request =
     }
   | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
   /// Signs in with the recovery key, as typed, and sets `password`.
-  | { op: "signInRecovery"; name: string; recovery: string; password: string; inviteCode?: string }
+  /// `anyway`: the warning they go on from, that nothing shows it to be the
+  /// key's account (`UNCONFIRMED`).
+  | { op: "signInRecovery"; name: string; recovery: string; password: string; inviteCode?: string; anyway?: string }
   /// Makes this device's account again, with the same keys, at a home that
   /// went back to before it was made. Answers its new address where its
   /// name was taken.
@@ -600,6 +609,7 @@ export type Request =
       current: string;
       next: string;
       recovery?: string;
+      compared?: boolean;
       passkey?: { ceremony: string; credential: unknown; prfOutput: string | null; credentialId: string };
     }
   /// Joins the community shown again, as `Screen.joinsAgain` says.
@@ -655,7 +665,7 @@ export type Request =
   /// Starts a key change: checks the recovery key and asks the home for
   /// the new credentials' ceremonies; answers the passkey's creation
   /// options, or null when no passkey is made.
-  | { op: "changeKeysStart"; recovery: string; passkey: boolean; password: string | null; anyway?: boolean }
+  | { op: "changeKeysStart"; recovery: string; compared?: boolean; passkey: boolean; password: string | null; anyway?: boolean }
   /// Answers the recovery key where nobody saved it and this device couldn't
   /// keep a copy for the new sign-in: string | null.
   | {
@@ -1428,6 +1438,8 @@ export interface Screen {
   /// The person typed it here while this device could show it, so it may come
   /// from here.
   recoveryTyped?: boolean;
+  /// Nothing showed whose account this is as they signed in with the key.
+  accountUnsure?: boolean;
   /// The person wrote a message since their account was made here.
   wrote: boolean;
   /// The last copy of it here came to its end, and nobody was told yet.

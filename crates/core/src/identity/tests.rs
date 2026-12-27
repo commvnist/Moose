@@ -1,5 +1,5 @@
 use super::*;
-use crate::address::Address;
+use crate::address::{Address, Host};
 
 struct Fixture {
     identity: SigningKey,
@@ -1129,4 +1129,39 @@ fn names_a_document_gave_to_anyone_are_hidden_by_its_next_version() {
     assert_eq!(device_starts(&hidden).unwrap(), vec![(phone, vec![7; 48])]);
     // A second time there is nothing to hide.
     assert_eq!(hide_details(&f.identity, &hidden), Ok(None));
+}
+
+#[test]
+fn a_recovery_key_tells_its_own_account_from_any_other() {
+    let recovery = RecoveryKey::generate();
+    let account = RecoveryAccount {
+        home: Host::parse("chat.example").unwrap(),
+        name: "ana".into(),
+        identity: SigningKey::generate().public(),
+        number: 7,
+    };
+    let said = recovery.say_account(&account);
+    assert_eq!(recovery.read_account(&said), Ok(Some(account.clone())));
+    // Said by the key before this one, or the one after.
+    assert_eq!(RecoveryKey::generate().read_account(&said), Ok(None));
+    // Any byte changed: another key's word, or nobody's.
+    for at in 0..said.len() {
+        let mut other = said.clone();
+        other[at] ^= 1;
+        match recovery.read_account(&other) {
+            Ok(None) => assert!(at < 32, "{at}"),
+            read => assert!(at >= 32 && read.is_err(), "{at}: {read:?}"),
+        }
+    }
+    for len in 0..said.len() {
+        assert!(!matches!(recovery.read_account(&said[..len]), Ok(Some(_))));
+    }
+    // The key's other signatures say nothing of an account, even over the
+    // same bytes, and its public half doesn't check this one.
+    let body = said[..said.len() - 64].to_vec();
+    for purpose in [Purpose::RecoveryAccount, Purpose::RecoveryOrder] {
+        let signed = recovery.signing_key().sign(purpose, body.clone());
+        let other = [signed.body, signed.signature].concat();
+        assert!(recovery.read_account(&other).is_err());
+    }
 }

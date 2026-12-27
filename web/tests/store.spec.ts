@@ -1383,6 +1383,28 @@ test("a message that finds the browser's storage full is kept in place of the ol
   expect(kept).toEqual(Array.from({ length: 19 }, (_, i) => i + 13));
 });
 
+test("a message its server dates in years to come goes for room no later than the others", async ({ tab }) => {
+  const kept = await (await tab()).evaluate(
+    async ([place, first, last]) => {
+      const history = await store.openHistory(() => {});
+      const now = Math.floor(Date.now() / 1000);
+      history.keep(place, { ...first, id: 11, serverTime: now * 1000 });
+      for (let id = 12; id <= 30; id++) history.keep(place, { ...first, id, serverTime: now + 200 + id * 10 });
+      await history.newest(place, 1);
+      const { put } = IDBObjectStore.prototype;
+      let refused = 0;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (this.name === "messages" && refused++ === 0) throw new DOMException("full", "QuotaExceededError");
+        return put.call(this, value, key);
+      };
+      history.keep(place, last);
+      return (await history.newest(place, 50)).messages.map((m: any) => m.id);
+    },
+    [place, message(11, "one of many"), message(31, "one of many")] as const,
+  );
+  expect(kept).not.toContain(11);
+});
+
 for (const [what, drops] of [["a message is kept", null], ["a lock is set", true], ["a lock is set that may drop no messages", false]] as const) {
   test(`pictures go before messages where the storage is full as ${what}`, async ({ tab }) => {
     const found = await (await tab()).evaluate(
