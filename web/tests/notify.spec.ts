@@ -21,9 +21,10 @@ const screen = {
 } as unknown as Screen;
 
 /// Opens the app where it may notify and has a subscription at the browser's
-/// push service. `keyless`: the home can't be reached at first; `refuses`:
-/// turning notifications on or off fails.
-async function open(page: Page, notify: Partial<NotifyState>, how: { keyless?: boolean; refuses?: boolean } = {}) {
+/// push service. `keyless`: the home can't be reached at first; `unfound`: it
+/// doesn't find the push service at first; `refuses`: turning notifications
+/// on or off fails.
+async function open(page: Page, notify: Partial<NotifyState>, how: { keyless?: boolean; unfound?: boolean; refuses?: boolean } = {}) {
   await page.clock.install();
   await page.addInitScript(() => {
     const key = new Uint8Array(65).fill(4).buffer;
@@ -44,6 +45,7 @@ async function open(page: Page, notify: Partial<NotifyState>, how: { keyless?: b
       contentType: "text/javascript",
       body: `self.asked = [];
         self.keyless = ${how.keyless === true};
+        self.unfound = ${how.unfound === true};
         const screen = ${JSON.stringify({ ...screen, notify: { on: true, text: true, levels: {}, push: null, refused: [], ...notify } })};
         const show = () => postMessage({ type: "screen", change: { set: screen } });
         onmessage = ({ data: { id, request } }) => {
@@ -54,8 +56,8 @@ async function open(page: Page, notify: Partial<NotifyState>, how: { keyless?: b
           if (request.op === "lockState") value = { pin: null, passkey: null, idle: 0, remote: false };
           if (request.op === "pushKey") value = self.keyless ? null : "${KEY}";
           if (request.op === "notify") screen.notify = { ...screen.notify, on: request.on };
-          if (request.op === "pushSubscription") screen.notify = { ...screen.notify, push: request.subscription ? { on: true } : { on: false, problem: request.problem } };
-          if (request.op === "pushSubscription") value = "yes";
+          if (request.op === "pushSubscription") screen.notify = { ...screen.notify, push: self.unfound ? { on: false, problem: "Not found." } : request.subscription ? { on: true } : { on: false, problem: request.problem } };
+          if (request.op === "pushSubscription") value = self.unfound ? "no" : "yes";
           if (["init", "notify", "pushSubscription"].includes(request.op)) show();
           postMessage({ id, reply: { ok: true, value } });
         };`,
@@ -79,6 +81,19 @@ test("pushes that came so far aren't ended by a start without the home, which is
   // Taken: nothing more is asked.
   await page.clock.runFor(180_000);
   expect(await asked(page, "pushKey")).toHaveLength(2);
+});
+
+test("a push service the home doesn't find just now is given to it again, until it takes it", async ({ page }) => {
+  await open(page, { push: null }, { unfound: true });
+  await expect.poll(async () => (await asked(page, "pushSubscription")).length).toBe(1);
+  await page.clock.runFor(61_000);
+  await expect.poll(async () => (await asked(page, "pushSubscription")).length).toBe(2);
+  await page.workers()[0].evaluate(() => ((self as unknown as { unfound: boolean }).unfound = false));
+  await page.clock.runFor(61_000);
+  await expect.poll(async () => (await asked(page, "pushSubscription")).length).toBe(3);
+  // Taken: nothing more is asked.
+  await page.clock.runFor(180_000);
+  expect(await asked(page, "pushSubscription")).toHaveLength(3);
 });
 
 test("notifications that couldn't be turned off are still shown as on, and why", async ({ page }) => {

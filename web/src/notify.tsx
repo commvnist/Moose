@@ -294,7 +294,8 @@ export function useNotifications(client: Client, notify: NotifyState | null | un
 /// Subscribes this browser to pushes with the home's key and gives the
 /// home the subscription; or tells the worker why it can't. `comes`: pushes
 /// came so far, which a home out of reach now doesn't end. False where the
-/// home couldn't be asked, so that it is worth another try.
+/// home couldn't be asked or didn't take it, so that it is worth another
+/// try: the name of the push service may be one it can't find just now.
 async function subscribe(client: Client, comes: boolean): Promise<boolean> {
   const fail = async (problem: string) => {
     await client.request({ op: "pushSubscription", subscription: null, problem }).catch(() => {});
@@ -325,7 +326,7 @@ async function subscribe(client: Client, comes: boolean): Promise<boolean> {
       op: "pushSubscription",
       subscription: { endpoint: subscription.endpoint, p256dh: keys.p256dh, auth: keys.auth },
     });
-    return took !== "later";
+    return took === "yes";
   } catch (e) {
     const why = e instanceof Error ? e.message : String(e);
     return fail(`The browser couldn't set up pushes (${why}), so notifications show only while ${APP} is open.`);
