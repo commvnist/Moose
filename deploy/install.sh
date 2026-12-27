@@ -904,7 +904,7 @@ fit_docker() { # fit_docker <compose.yaml>
     api="$(docker version -f '{{.Server.APIVersion}}' 2>> "$LOG")" || api=""
     if [ -n "$api" ] && [ "$(printf '%s\n' 1.44 "$api" | sort -V | head -n 1)" = 1.44 ] \
         && printf 'services:\n  a:\n    image: a\n    healthcheck:\n      test: ["CMD", "a"]\n      start_period: 1m\n      start_interval: 1s\n' \
-        | docker compose -f - config -q >> "$LOG" 2>&1; then return 0; fi
+        | docker compose -p moose -f - config -q >> "$LOG" 2>&1; then return 0; fi
     sed -i -e '/^  start_interval:/d' -e 's/^  interval: 30s$/  interval: 5s/' -e 's/^  retries: 4$/  retries: 20/' "$1" 2>> "$LOG" || fail "$(no_room) $SAFE"
 }
 
