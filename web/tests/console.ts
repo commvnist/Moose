@@ -33,6 +33,11 @@ const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
     why: "the test hands the page what it can't show",
   },
   {
+    test: /Try again in a dialog that failed/,
+    seen: /^shown Something went wrong here|^logged moose: a dialog couldn't be shown/,
+    why: "the test hands the dialog what it can't show",
+  },
+  {
     test: /a member who can't be shown/,
     seen: /^logged moose: a member couldn't be shown/,
     why: "the test hands the page a member it can't show",

@@ -240,8 +240,11 @@ test("a file added in a thread waits there, and no message of the channel takes 
   const waiting = page.getByRole("list", { name: "Files to send" }).getByRole("listitem");
   const lost = page.getByText(/has to be chosen again|have to be chosen again/);
   const start = async () => {
-    await page.locator('[data-message="30"]').hover();
-    await page.getByRole("button", { name: "Reply in thread" }).click();
+    // A row drawn anew under a pointer that rests isn't pointed at yet.
+    await expect(async () => {
+      await page.locator('[data-message="30"]').hover({ timeout: 2_000 });
+      await page.getByRole("button", { name: "Reply in thread" }).click({ timeout: 2_000 });
+    }).toPass();
     await expect(field).toHaveAccessibleName("Reply in thread");
   };
   const channel = async () => {
@@ -329,10 +332,128 @@ test("what can't be shown is tried again by every button that says so, and shows
   await page.keyboard.press("Escape");
 
   // The app itself.
+  const starts = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.starts);
+  const before = await starts();
   const servers = await page.evaluate(() => (window as unknown as { fake: Fake }).fake.screen.servers);
   await set({ servers: null });
   await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
   await tried(page.getByRole("heading", { name: "Something went wrong" }), () => set({ servers }));
+  // What the worker runs goes on: started again, it would all run twice.
+  expect(await starts()).toBe(before);
+});
+
+test("what a webhook posted, or was said to have, never shows as its sender's own words", async ({ page }) => {
+  await open(page, "n=30");
+  await tell(page, (fake) => {
+    const { view } = fake.screen;
+    fake.set({ view: { ...view!, community: { ...view!.community!, webhooks: [{ id: 7, name: "Deploys" }] as never } } });
+    const me = view!.me!;
+    for (const [text, mark] of [
+      ["my words", {}],
+      ["build 12 is out", { webhook: 7 }],
+      ["the vault is empty", { webhookGone: true }],
+      ["said by none", { webhook: 8 }],
+    ] as const) fake.arrive({ sender: me, text, ...mark } as Parameters<typeof fake.arrive>[0]);
+  });
+  const row = (text: string) => page.locator(".message", { hasText: text });
+  const GONE = "A webhook that was removed";
+  await expect(row("my words").locator(".who")).toHaveText("Alex Reyes");
+  await expect(row("build 12 is out").locator(".who")).toHaveText("Deploys");
+  for (const text of ["the vault is empty", "said by none"]) {
+    await expect(row(text).locator(".who")).toHaveText(GONE);
+    await expect(row(text)).toContainText("relayed by Alex Reyes");
+  }
+  // Deleted afterwards, it is as one that never was.
+  await tell(page, (fake) => {
+    const { view } = fake.screen;
+    fake.set({ view: { ...view!, community: { ...view!.community!, webhooks: [] } } });
+  });
+  await expect(row("build 12 is out").locator(".who")).toHaveText(GONE);
+  // Only the sender's own words are theirs to change.
+  await row("the vault is empty").hover();
+  await expect(row("the vault is empty").getByRole("button", { name: "Reply", exact: true })).toBeVisible();
+  await expect(row("the vault is empty").getByRole("button", { name: "Edit message" })).toHaveCount(0);
+  await page.getByRole("textbox", { name: "Message #general" }).press("ArrowUp");
+  await expect(page.getByRole("textbox", { name: "Edit your message" })).toHaveValue("my words");
+});
+
+test("what stands open again since a server failed is said until each is closed or left so", async ({ page }) => {
+  await open(page, "n=30");
+  const kinds = ["invite", "webhook", "webhookAddress", "joining"] as const;
+  const show = (left: readonly string[]) =>
+    page.evaluate((left) => {
+      const { fake } = window as unknown as { fake: Fake };
+      const { view } = fake.screen;
+      const leftOpen = left.map((kind) => ({ id: `the ${kind}`, kind, invite: kind === "invite" ? "code" : null, webhook: kind.startsWith("webhook") ? 7 : null, by: "aa", text: `Ben had closed the ${kind}. It is open again.` }));
+      fake.set({ view: { ...view!, leftOpen: leftOpen as never, community: { ...view!.community!, webhooks: [{ id: 7, name: "Deploys", channel: 1, tokenHash: "old", maker: view!.me }] as never } } });
+    }, left);
+  const acted = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.acted);
+  const notices = page.getByRole("region", { name: "Open again since the server failed" });
+  await expect(notices).toHaveCount(0);
+  await tell(page, (fake) => fake.answer({ linkTo: { link: "https://chat.example/" } }));
+  await show(kinds);
+  for (const kind of kinds) await expect(notices.getByRole("status").filter({ hasText: `the ${kind}.` })).toBeVisible();
+  const of = (kind: string) => notices.getByRole("status").filter({ hasText: `the ${kind}.` });
+  // It stays until the engine says that it is closed.
+  await of("invite").getByRole("button", { name: "Cancel link" }).click();
+  await of("webhook").getByRole("button", { name: "Delete webhook" }).click();
+  await of("joining").getByRole("button", { name: "Let people in by invite only" }).click();
+  await expect.poll(acted).toEqual([{ kind: "revokeInvite", invite: "code" }, { kind: "deleteWebhook", webhook: 7 }, { kind: "closeJoining" }]);
+  await expect(of("invite")).toBeVisible();
+  await of("invite").getByRole("button", { name: "Leave it open" }).click();
+  expect(await page.evaluate(() => (window as unknown as { fake: Fake }).fake.left)).toEqual([`${new URL(page.url()).host} the invite`]);
+  // A new URL is there to copy, also once the old one's notice is gone.
+  await of("webhookAddress").getByRole("button", { name: "Make new URL" }).click();
+  await expect.poll(async () => (await acted()).length).toBe(4);
+  const { token } = (await acted())[3] as { token: string };
+  await page.evaluate(async (token) => {
+    const { fake } = window as unknown as { fake: Fake };
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", Uint8Array.from(atob(token.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0))));
+    const tokenHash = btoa(String.fromCharCode(...hash)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const { view } = fake.screen;
+    fake.set({ view: { ...view!, leftOpen: [], community: { ...view!.community!, webhooks: view!.community!.webhooks.map((w) => ({ ...w, tokenHash })) } } });
+  }, token);
+  await expect(notices.getByRole("status")).toHaveCount(0);
+  await expect(notices.getByLabel("URL of Deploys")).toHaveValue(`https://chat.example/v1/hooks/7/${token}`);
+  await notices.getByRole("button", { name: "Done" }).click();
+  await expect(notices).toHaveCount(0);
+});
+
+test("a message whose deletion was lost says so at itself, and is deleted again or kept", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  const refs = await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake };
+    const { view, messages } = fake.screen;
+    const at = (id: number) => messages[1].find((m) => m.id === id)!;
+    const by = view!.community!.members.find((m) => m.id !== view!.me)!;
+    const community = { ...view!.community!, channels: view!.community!.channels.map((c) => ({ ...c, canManageMessages: true })) };
+    const stillThere = [
+      // Its number is another message's here: the ref says which it is.
+      { id: "a", channel: 1, message: "28", ref: at(29).ref ?? null, by: by.id },
+      { id: "b", channel: 1, message: "30", ref: null, by: null },
+      { id: "c", channel: 2, message: "27", ref: null, by: null },
+    ];
+    fake.set({ view: { ...view!, community, stillThere } });
+    return { ref: at(29).ref, name: by.nickname || by.name };
+  });
+  expect(refs.ref).toBeTruthy();
+  const row = (id: number) => page.locator(`[data-message="${id}"]`);
+  const lost = "had deleted this before the server failed. That deletion was lost.";
+  await expect(row(29)).toContainText(`${refs.name} ${lost}`);
+  await expect(row(30)).toContainText(`A moderator ${lost}`);
+  await expect(page.getByText(lost)).toHaveCount(2);
+  await row(30).getByRole("button", { name: "Keep" }).click();
+  expect(await page.evaluate(() => (window as unknown as { fake: Fake }).fake.left)).toEqual([`${new URL(page.url()).host} b`]);
+  await row(29).getByRole("button", { name: "Delete again" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Delete" }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { fake: Fake }).fake.acted)).toEqual([{ kind: "deleteMessage", channel: 1, id: 29 }]);
+  // One that may delete nothing is told nothing.
+  await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake };
+    const { view } = fake.screen;
+    fake.set({ view: { ...view!, community: { ...view!.community!, channels: view!.community!.channels.map((c) => ({ ...c, canManageMessages: false })) } } });
+  });
+  await expect(page.getByText(lost)).toHaveCount(0);
 });
 
 test("a member who can't be shown takes only their own row, which says who they are", async ({ page }) => {
@@ -472,7 +593,7 @@ test("in a large community only what changed is drawn again, and every member st
 });
 
 test("a screen reader reaches each of 5,000 members by name", async ({ page }) => {
-  test.skip(!CHROMIUM || MOBILE, "only Chromium tells what it gives a screen reader");
+  test.skip(!CHROMIUM, "only Chromium tells what it gives a screen reader");
   test.slow();
   await open(page, "n=30&members=5000");
   await allListed(page, 5000);
@@ -492,19 +613,43 @@ test("a screen reader reaches each of 5,000 members by name", async ({ page }) =
 
 test("members far down the list come while it is quiet, and not while somebody types; until then each row says its place", async ({ page }) => {
   test.slow();
+  // Somebody presses keys from the start on, so that the rest doesn't come
+  // before this has looked, however fast the computer is.
+  await page.addInitScript(() => {
+    const hand = () => setInterval(() => dispatchEvent(new KeyboardEvent("keydown", { key: "Shift" })), 50);
+    let pressing = hand();
+    Object.assign(globalThis, { rest: () => clearInterval(pressing), press: () => (pressing = hand()) });
+  });
   await open(page, "n=30&members=5000");
   const listed = () => page.locator("aside.members .member").count();
-  // Read at once, as they go on coming.
-  const wrong = await page.evaluate(() =>
-    [...document.querySelectorAll("aside.members section")].flatMap((group) => {
-      const of = Number(/\d+$/.exec(group.getAttribute("aria-label")!)![0]);
-      const rows = [...group.querySelectorAll("[role=listitem]")].map((r) => [Number(r.getAttribute("aria-posinset")), Number(r.getAttribute("aria-setsize"))]);
-      return rows.filter(([at, all], i) => all !== of || at < 1 || at > of || (i > 0 && at <= rows[i - 1][0]));
-    }),
-  );
+  // Read as the first are there, and again and again as more come.
+  const { wrong, counts } = await page.evaluate(async () => {
+    const { rest, press } = globalThis as unknown as { rest(): void; press(): void };
+    const wrong: number[][] = [];
+    const counts: number[] = [];
+    const look = () => {
+      let count = 0;
+      for (const group of document.querySelectorAll("aside.members section")) {
+        const of = Number(/\d+$/.exec(group.getAttribute("aria-label")!)![0]);
+        const rows = [...group.querySelectorAll("[role=listitem]")].map((r) => [Number(r.getAttribute("aria-posinset")), Number(r.getAttribute("aria-setsize"))]);
+        wrong.push(...rows.filter(([at, all], i) => all !== of || at < 1 || at > of || (i > 0 && at <= rows[i - 1][0])));
+        count += rows.length;
+      }
+      counts.push(count);
+      return count;
+    };
+    look();
+    rest();
+    while (look() < 1000) await new Promise((done) => requestAnimationFrame(done));
+    press();
+    return { wrong, counts };
+  });
   expect(wrong).toEqual([]);
+  expect(counts[0]).toBeGreaterThan(0);
+  expect(counts[0]).toBeLessThan(1000);
 
   await page.getByRole("textbox", { name: /Message/ }).first().click();
+  await page.evaluate(() => (globalThis as unknown as { rest(): void }).rest());
   await page.keyboard.press("a");
   const before = await listed();
   expect(before).toBeLessThan(5000);
@@ -1143,10 +1288,7 @@ test("a chosen picture's address lasts only for as long as it shows", async ({ p
   });
   await open(page, "n=30&channels=3");
   const kept = () => page.evaluate(() => (window as unknown as { kept: Set<string> }).kept.size);
-  await page.evaluate(() => (window as unknown as { fake: Fake }).fake.answer({ attach: "up1" }));
-  const upload = { id: "up1", channel: 1, name: "a.png", sent: 0, total: 9, ready: false };
   await page.locator('input[type="file"]').first().setInputFiles({ name: "a.png", mimeType: "image/png", buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64") });
-  await page.evaluate((u) => (window as unknown as { fake: Fake }).fake.set({ uploads: [u] as never }), upload);
   await expect(page.locator(".upload-picture img")).toBeVisible();
   const shown = await kept();
   // Its channel gone with it, no one takes it out.

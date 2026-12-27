@@ -53,6 +53,8 @@ export interface RowActions {
   pin(m: ChatMessage): void;
   report(m: Shown, name: string): void;
   remove(m: Shown, name: string, how: Removal): void;
+  /// Leaves one there that a moderator had deleted.
+  keep(stillThere: string): void;
   person(id: string): void;
   /// Goes to message `id`.
   jump(id: number): void;
@@ -102,6 +104,10 @@ export interface RowProps {
   /// Replies in the thread it roots, shown as a link that opens it.
   replies: number;
   pinned: boolean;
+  /// A moderator had deleted it, and it is there again: what `keep` takes,
+  /// and that moderator's name where known.
+  stillThere?: string;
+  deletedBy?: string;
   /// Gone to from a search, a pin or a reply.
   focused: boolean;
   /// The one row the Tab key comes to.
@@ -311,6 +317,19 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
           <small className="muted pinned-mark">
             <PinIcon size={16} aria-hidden="true" /> Pinned
           </small>
+        )}
+        {props.stillThere !== undefined && (
+          <div className="row-end">
+            <span className="undone">{props.deletedBy ?? "A moderator"} had deleted this before the server failed. That deletion was lost.</span>
+            <div className="actions">
+              <button type="button" tabIndex={-1} onClick={() => actions.remove(shown, name, "moderate")}>
+                Delete again
+              </button>
+              <button type="button" tabIndex={-1} onClick={() => actions.keep(props.stillThere!)}>
+                Keep
+              </button>
+            </div>
+          </div>
         )}
         {replies > 0 && Boolean(may & MAY.thread) && (
           <button type="button" tabIndex={-1} className="link replies" onClick={() => actions.openThread(message.id)}>

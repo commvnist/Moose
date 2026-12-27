@@ -5,8 +5,8 @@
 // asks; whoever tests with it drives the rest through `window.fake`.
 
 import { strictOf } from "../../src/strict";
-import { apply, Sent } from "../../src/changes";
-import type { Channel, ChatMessage, Draft, FileInfo, Member, Push, Request, Screen } from "../../src/protocol";
+import { apply, Sent, tell } from "../../src/changes";
+import type { Action, Channel, ChatMessage, Draft, FileInfo, Member, Push, Request, Screen } from "../../src/protocol";
 import { roomFor } from "../../src/pictures";
 import { Reading } from "../../src/reading";
 import type { History, KeptMessage } from "../../src/store";
@@ -291,7 +291,7 @@ function push() {
   const copy = structuredClone(change);
   setTimeout(() => {
     told = apply(told, copy);
-    for (const l of listeners) l(told);
+    tell(listeners, told);
   }, 0);
 }
 
@@ -365,6 +365,7 @@ async function serve(r: Request): Promise<unknown> {
   if (held && (r.op === "edit" || r.op === "report")) await new Promise<void>((done) => held!.push(done));
   switch (r.op) {
     case "init":
+      fake.starts++;
       setTimeout(push);
       return { account: true };
     case "lockState":
@@ -467,6 +468,8 @@ export class Client {
   requests: Request[] = [];
   request<T = unknown>(request: Request): Promise<T> {
     this.requests.push(request);
+    if (request.op === "act") fake.acted.push(request.action);
+    if (request.op === "letBe") fake.left.push(`${request.host} ${request.id}`);
     if (request.op === "sendAgain") fake.again.push(request.key);
     if (request.op === "warningSeen") fake.warned.push(request.warning);
     const why = lost[request.op];
@@ -503,6 +506,12 @@ const stored: { at: number; drafts: Record<string, Draft | null> }[] = [];
 const fake = {
   /// Tells the page what the worker would.
   notice: (notice: Notice) => noticed.forEach((listener) => listener(notice)),
+  /// How often the page had the worker open the account.
+  starts: 0,
+  /// What the page asked to change in the community.
+  acted: [] as Action[],
+  /// What the person left as it is, by host and id.
+  left: [] as string[],
   /// The messages the page asked to send again.
   again: [] as string[],
   /// The warnings the page said were on screen.

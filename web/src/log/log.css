@@ -370,6 +370,10 @@
   color: var(--danger);
 }
 
+:is(.message, .post) .undone {
+  color: var(--warning);
+}
+
 :is(.message, .post) .unsent + .actions {
   width: fit-content;
 }
@@ -1139,8 +1143,9 @@ div.replied {
 /* -- Very large text on a phone --------------------------------------------------------- */
 
 /* Words get the width: a picture has the text go around it, and the field
-   stands above its buttons. */
-@media (max-width: 17em) {
+   stands above its buttons. By the text size chosen here too, which a query
+   of the window can't tell. */
+@container shell (max-width: 17rem) {
   .messages {
     padding-inline: var(--space-4);
   }

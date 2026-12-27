@@ -85,7 +85,8 @@
   flex: 1 1 16rem;
 }
 
-.notice.answered > button {
+.notice.answered > button,
+.left-open > .notice button {
   color: var(--text);
 }
 
@@ -98,6 +99,22 @@
 
 .friends-body > .notice {
   margin-inline: 0;
+}
+
+/* Several of them leave the conversation its room. */
+.conversation > .left-open {
+  flex: 0 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  max-height: 40%;
+  margin: var(--space-8) var(--space-16);
+  overflow-y: auto;
+}
+
+.left-open > .notice {
+  flex: none;
+  margin: 0;
 }
 
 /* A word on something in a row, in the colour of what it means. */

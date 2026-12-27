@@ -5,7 +5,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import type { CallEvent, Channel, Member, Screen, View } from "../src/protocol";
 import { watchConsole } from "./console";
-import { MOBILE } from "./engine";
+import { FIREFOX, MOBILE } from "./engine";
 import { permissionsOf } from "./fake/permissions";
 import { baseScreen } from "./fake/screen";
 
@@ -220,6 +220,8 @@ async function open(page: Page, shown = screen, where = PLACE, names = {}) {
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: worker(shown, names) }));
   await page.route(/\/assets\/livekit-client[\w.-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: livekit }));
   await page.goto("/");
+  // Until it has said its first word, the worker hears none.
+  await expect(page.locator(".app")).toBeVisible();
   const bar = page.getByRole("region", { name: "Call", exact: true });
   return {
     bar,
@@ -270,6 +272,7 @@ const heard = (app: App) =>
     return !!microphone && !microphone.isMuted && [microphone.raw, microphone.mediaStreamTrack].every((t) => t.readyState === "live" && t.enabled);
   });
 
+const UNFILTERED = "Firefox filters nothing on a machine without a sound device";
 /// Lets the noise filter take its place, where that is chosen.
 const filtered = (app: App) => expect.poll(() => app.lk((lk) => !!lk.microphone?.getProcessor()?.processedTrack), "the noise filter runs").toBe(true);
 
@@ -662,6 +665,7 @@ test("no microphone opens once the call is over, whatever the browser says of th
 });
 
 test("push to talk is heard through strong noise suppression, and only while the key is held", async ({ page }) => {
+  test.skip(FIREFOX, UNFILTERED);
   await page.addInitScript(() => localStorage.setItem("moose.voice", JSON.stringify({ mode: "ptt", talkKey: "F8", noise: "strong" })));
   const app = await open(page);
   await app.call();
@@ -1036,6 +1040,7 @@ test("a device out of its call's group says that it reconnects until it is let i
 
 for (const noise of ["standard", "strong"]) {
   test(`whoever speaks into a microphone that is gone is told, and speaks again once it is back, with ${noise} noise suppression`, async ({ page }) => {
+    test.skip(FIREFOX && noise === "strong", UNFILTERED);
     await page.addInitScript((noise) => localStorage.setItem("moose.voice", JSON.stringify({ noise })), noise);
     const app = await open(page);
     await talking(app);

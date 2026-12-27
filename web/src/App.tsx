@@ -20,6 +20,7 @@ import { calls, useCallSounds, useInCall } from "./calls/live";
 import { Ringing } from "./calls/Ringing";
 import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { seedSteps, useOnePane, usePlace } from "./steps";
+import { LeftOpenNotices, letBe } from "./TakenOver";
 import { stepAtStart, useBack } from "./ui/back";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { useTitle } from "./title";
@@ -133,7 +134,7 @@ import { Composer, type ComposerHandle, type Written } from "./log/Composer";
 import { deliver, forget, ownOf, useOwn, type Own } from "./log/own";
 import { FileCard } from "./log/Files";
 import { Asking, failureOf, NotSent, type RowActions } from "./log/MessageRow";
-import { LoneMessage, Messages, webhookName, type Common, type Entry, type MessagesHandle } from "./log/Messages";
+import { LoneMessage, Messages, ownWords, webhookName, type Common, type Entry, type MessagesHandle } from "./log/Messages";
 import type { FileRef } from "./log/opened";
 import { Listing } from "./log/listing";
 import { pendingShown, rowKey } from "./log/rows";
@@ -279,7 +280,11 @@ function SignedOut({ children }: { children: React.ReactNode }) {
 
 export function App() {
   const [account, setAccount] = useState<boolean | null>(null);
-  const [screen, setScreen] = useState<Screen | null>(null);
+  /// Null as the page opens, or with no account. Drawn anew after it failed,
+  /// the app goes on with what the worker runs: opened a second time there,
+  /// the account's sessions would run twice.
+  const [going] = useState(() => (client.screen()?.home ? client.screen() : null));
+  const [screen, setScreen] = useState(going);
   const [failure, setFailure] = useState<Error | null>(null);
   const [removed, setRemoved] = useState<{ keysChanged: boolean } | null>(null);
   const [moved, setMoved] = useState(false);
@@ -314,8 +319,8 @@ export function App() {
       setAccount(false);
       setScreen(null);
     });
-    client
-      .open<InitReply>({ op: "init", step: stepAtStart() }, setFailure)
+    const start = going ? Promise.resolve<InitReply>({ account: true }) : client.open<InitReply>({ op: "init", step: stepAtStart() }, setFailure);
+    start
       .then((r) => {
         setFailure(null);
         if ("locked" in r) {
@@ -3126,6 +3131,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     <>
       {/* Each server its own: a lost connection is one that server had. */}
       {!screen.storageFails && <ConnectionBanner key={screen.host} connection={screen.connection} shutOut={screen.shutOut} />}
+      <LeftOpenNotices key={`open ${screen.host}`} screen={screen} community={community} />
     </>
   );
   const remove =
@@ -5065,7 +5071,7 @@ function Conversation({
   }
 
   function editLast(): boolean {
-    const mine = messages.findLast((m) => m.message.sender === me && m.message.webhook == null && m.text && m.message.ref && !m.message.call);
+    const mine = messages.findLast((m) => m.message.sender === me && ownWords(m.message) && m.text && m.message.ref && !m.message.call);
     if (!mine) return false;
     setEditing(rowKey(mine.message));
     list.current?.reveal(mine.message.id, "least");
@@ -5094,6 +5100,7 @@ function Conversation({
     report: (m, name) => openReport?.(m.current, name),
     remove: (m, name, how) =>
       orSay(how === "moderate" ? deleteMessage(m.message, name) : takeBack(client, m.message, where, how === "here")),
+    keep: (id) => letBe(where, id),
     person: (id) => onPerson?.(id),
     jump: goTo,
     openPicture: setPicture,
@@ -5128,6 +5135,7 @@ function Conversation({
   const mayThread = threaded && !root && !readOnly;
   const people = !!onPerson;
   const canDelete = channel.canManageMessages;
+  const stillThere = canDelete && !conversation ? screen.view?.stillThere : undefined;
   const common = useMemo<Common>(
     () => ({
       members,
@@ -5137,6 +5145,7 @@ function Conversation({
       me,
       maySend,
       canDelete,
+      stillThere,
       takesBack: true,
       reportAs,
       threads: mayThread,
@@ -5147,7 +5156,7 @@ function Conversation({
       blocked,
       actions,
     }),
-    [blocked, members, roleById, webhooks, where, me, maySend, canDelete, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
+    [blocked, members, roleById, webhooks, where, me, maySend, canDelete, stillThere, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
   );
 
   // A file dragged anywhere over the window can be dropped here.
@@ -5181,7 +5190,7 @@ function Conversation({
   }, [mayAttach]);
 
   const here = title ?? (isUnread(channel.name) ? "this channel" : `#${channel.name}`);
-  const pinCommon = { ...common, maySend: false, canDelete: false, takesBack: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined, blocked: undefined };
+  const pinCommon = { ...common, maySend: false, canDelete: false, stillThere: undefined, takesBack: false, threads: threaded && !readOnly, people: false, pins: false, pinned: undefined, blocked: undefined };
 
   const lock = (
     <span className="lock" title="End-to-end encrypted">
@@ -6307,6 +6316,10 @@ function Friends({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const { befriend, asking } = useBefriend();
+  // The request being accepted goes as its friend comes, not once the server
+  // has forgotten it too: what stands below would move under a press.
+  const [accepting, setAccepting] = useState<number | null>(null);
+  const requests = home.requests.filter((r) => r.id !== accepting || !home.friends.some((f) => f.hex === r.hex));
 
   async function run(action: () => Promise<unknown>) {
     setError(null);
@@ -6358,11 +6371,11 @@ function Friends({
         )}
         <YourFriendLink />
         {asking}
-        {home.requests.length > 0 && (
+        {requests.length > 0 && (
           <section aria-label="Friend requests">
             <h3>Friend requests</h3>
             <ul className="people">
-              {home.requests.map((r) => (
+              {requests.map((r) => (
                 <li key={r.id} className="asks">
                   <Avatar name={r.name} of={r.address} />
                   <span className="who">
@@ -6379,7 +6392,10 @@ function Friends({
                     </button>
                     <button
                       disabled={busy}
-                      onClick={() => void run(() => befriend({ op: "answerRequest", id: r.id, identity: r.hex, accept: true }))}
+                      onClick={() => {
+                        setAccepting(r.id);
+                        void run(() => befriend({ op: "answerRequest", id: r.id, identity: r.hex, accept: true })).then(() => setAccepting(null));
+                      }}
                     >
                       Accept
                     </button>

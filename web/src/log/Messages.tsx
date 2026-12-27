@@ -25,12 +25,13 @@ import { DeletedRow } from "../Deleting";
 import { ArrowDownIcon } from "../icons";
 import { plain } from "../markdown";
 import { mentionNames } from "../mentions";
-import type { Member, Role, Span, Webhook } from "../protocol";
+import type { ChatMessage, Member, Role, Span, StillThere, Webhook } from "../protocol";
 import type { Counts } from "../folding";
 import type { Shown } from "../rich";
 import { changes, Made, patched, placeOf, Places } from "../sorted";
 import { Log, type LogHandle } from "./Log";
 import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State, wasNotSent } from "./MessageRow";
+import { stillThereOf } from "../TakenOver";
 import { useToday } from "../ui/today";
 import { dayOf, groupedWith, rowKey } from "./rows";
 
@@ -79,6 +80,8 @@ export interface Common {
   pinned?: Set<number>;
   /// Replies under each root, by id; none in a thread.
   counts?: Counts;
+  /// Those a moderator had deleted that are there again.
+  stillThere?: StillThere[];
   /// Who is blocked; unset where no one can be from here.
   blocked?: ReadonlySet<string>;
   actions: RowActions;
@@ -89,8 +92,16 @@ const nameIn = (members: Map<string, Member>, id: string) => {
   return m ? m.nickname || m.name : "Someone";
 };
 
-export function webhookName(message: { webhook?: number | null } | undefined, webhooks: Webhook[]): string | undefined {
-  return message?.webhook != null ? webhooks.find((w) => w.id === message.webhook)?.name : undefined;
+type Relayed = Pick<ChatMessage, "webhook" | "webhookGone">;
+
+/// Whether `message` is its sender's own words, not what a webhook posted, or
+/// what they said one did.
+export const ownWords = (message: Relayed) => message.webhook == null && !message.webhookGone;
+
+/// Who a message that a webhook posted shows under; undefined for its sender.
+export function webhookName(message: Relayed | undefined, webhooks: Webhook[]): string | undefined {
+  if (!message || ownWords(message)) return undefined;
+  return webhooks.find((w) => w.id === message.webhook)?.name ?? "A webhook that was removed";
 }
 
 /// What a message's row shows of it, whatever list it is in.
@@ -103,6 +114,7 @@ export function rowOf({ shown, state, saving }: Entry, common: Common) {
   const bot = message.commandFor ? members.get(message.commandFor) : undefined;
   // One that stands for a call is no one's words to act on.
   const canAct = common.maySend && !!message.ref && !message.call;
+  const again = shown.gone || message.deleting || state ? undefined : stillThereOf(common.stillThere, message);
   const mine = message.sender === common.me;
   const replied = shown.replied && typeof shown.replied === "object" ? shown.replied.message : undefined;
   let may = 0;
@@ -110,12 +122,12 @@ export function rowOf({ shown, state, saving }: Entry, common: Common) {
     if (common.threads && message.hash && !message.thread) may |= MAY.thread;
   } else if (!state) {
     if (canAct) may |= MAY.react | MAY.reply;
-    if (canAct && mine && message.webhook == null && shown.text) may |= MAY.edit;
+    if (canAct && mine && ownWords(message) && shown.text) may |= MAY.edit;
     if (common.threads && message.hash && !message.thread && !message.call) may |= MAY.thread;
     if (common.pins && message.hash && !message.call) may |= MAY.pin;
     if (common.reportAs !== undefined && !mine) may |= MAY.report;
     if (common.canDelete) may |= MAY.remove;
-    if (common.takesBack && message.ref) may |= mine && message.webhook == null ? MAY.own | MAY.here : MAY.here;
+    if (common.takesBack && message.ref) may |= mine && ownWords(message) ? MAY.own | MAY.here : MAY.here;
     if (common.blocked && !mine && !hook && !common.blocked.has(message.sender)) may |= MAY.block;
   }
   if (!shown.gone && common.people && sender && !sender.former && !hook) may |= MAY.person;
@@ -138,6 +150,8 @@ export function rowOf({ shown, state, saving }: Entry, common: Common) {
     may,
     replies: common.counts?.get(message.id) ?? 0,
     pinned: common.pinned?.has(message.id) ?? false,
+    stillThere: again?.id,
+    deletedBy: again?.by ? nameIn(members, again.by) : undefined,
     actions: common.actions,
   };
 }

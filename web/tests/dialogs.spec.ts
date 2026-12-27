@@ -100,6 +100,37 @@ async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<s
   await expect(page.getByRole("heading", { name: heading })).toBeVisible();
 }
 
+test("what a friend is written to by stays in its place once it shows, while the server forgets their request", async ({ page }) => {
+  const cora = { identity: "cora", hex: "cc", name: "Cora", address: "cora@here.example" };
+  const home = { ...screen.home!, requests: [{ ...cora, id: 1 }] as never };
+  await open(page, { home, atHome: true }, {}, "Your friends");
+  // The answer to the request waits for the server.
+  await page.workers()[0].evaluate(() => {
+    const own = self.onmessage!;
+    self.onmessage = (e) => (e.data.request.op === "answerRequest" ? void ((self as any).answered = (reply: unknown) => postMessage({ id: e.data.id, reply })) : own.call(self as never, e));
+  });
+  const show = (home: unknown) => page.workers()[0].evaluate((home) => postMessage({ type: "screen", change: { set: { home } } }), home);
+  const answer = (reply: unknown) => page.workers()[0].evaluate((reply) => (self as any).answered(reply), reply);
+  const asks = page.getByRole("region", { name: "Friend requests" });
+  // One that can't be accepted stands there again.
+  await asks.getByRole("button", { name: "Accept" }).click();
+  await expect.poll(() => page.workers()[0].evaluate(() => "answered" in self)).toBe(true);
+  await answer({ ok: false, message: "Try again." });
+  await expect(page.getByText("Try again.")).toBeVisible();
+  await expect(asks.getByText("Cora", { exact: true })).toBeVisible();
+
+  await asks.getByRole("button", { name: "Accept" }).click();
+  await expect(asks.getByRole("button", { name: "Accept" })).toBeDisabled();
+  const friends = [{ ...cora, conversation: "home.example/7", waiting: false }];
+  await show({ ...home, friends });
+  const write = page.getByRole("region", { name: "Your friends" }).getByRole("button", { name: "Message" });
+  const at = (await write.boundingBox())!.y;
+  await show({ ...home, friends, requests: [] });
+  await answer({ ok: true, value: null });
+  await expect(asks).toHaveCount(0);
+  expect((await write.boundingBox())!.y).toBe(at);
+});
+
 test("in a tab copied without its history, going back still closes a dialog", async ({ page }) => {
   await page.addInitScript(() => history.replaceState({ layers: 40 }, ""));
   await open(page);

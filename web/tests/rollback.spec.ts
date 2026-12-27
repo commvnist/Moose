@@ -379,7 +379,7 @@ test("a server goes from 0.17.1 to this version and back, twice, and nobody on i
     await expect(rail(ada, /^Rook club/)).toBeVisible();
     await befriends(ada, "Ada", "ben@ra.localhost", ben, "Ben");
     await befriends(ada, "Ada", "dot@ra.localhost", dot, "Dot");
-    await ada.getByRole("button", { name: "Disappearing messages", exact: true }).click();
+    await ada.getByRole("button", { name: "Conversation details", exact: true }).click();
     const timer = ada.getByRole("dialog");
     await timer.getByLabel("Disappearing messages").selectOption("7 days");
     await timer.locator("form", { has: ada.getByLabel("Disappearing messages") }).getByRole("button", { name: "Save" }).click();
@@ -397,9 +397,7 @@ test("a server goes from 0.17.1 to this version and back, twice, and nobody on i
     await says(ada, "the quilt");
 
     // Ben's device opens with his PIN.
-    await ben.getByRole("button", { name: "Settings", exact: true }).click();
-    const devices = ben.getByRole("dialog", { name: "Settings", exact: true });
-    await devices.getByRole("button", { name: "Devices", exact: true }).click();
+    const devices = await privacy(ben);
     await devices.getByRole("button", { name: "Lock with a PIN or password…" }).click();
     await devices.getByLabel("PIN or password").fill(pin);
     await devices.getByLabel("Again").fill(pin);
@@ -594,14 +592,12 @@ test("a server goes from 0.17.1 to this version and back, twice, and nobody on i
         await signsIn(adas, a.origin, "ada", OTHER_PASSWORD);
         await expect(box(adas)).toBeVisible();
         await comesBack(pam, a.origin);
-        await ben.getByRole("button", { name: "Settings", exact: true }).click();
-        const its = ben.getByRole("dialog", { name: "Settings", exact: true });
-        await its.getByRole("button", { name: "Devices", exact: true }).click();
+        const its = await privacy(ben);
         await its.getByRole("button", { name: "Change PIN or password…" }).click();
         await its.getByLabel("Current PIN or password").fill(pin);
         pin = "775201";
         await its.getByLabel("New PIN or password").fill(pin);
-        await its.getByLabel("Again").fill(pin);
+        await its.getByLabel("Again", { exact: true }).fill(pin);
         await its.getByRole("button", { name: "Change", exact: true }).click();
         await expect(its.getByRole("button", { name: "Change PIN or password…" })).toBeVisible();
         await shutSettings(ben);
@@ -720,7 +716,7 @@ test("a recovery key that 0.17.1 changed something about still signs in, once th
     // Other keys: 0.17.1 leaves nothing.
     await c.run("new", "old");
     await opens(ada, "old");
-    await (await privacy(ada)).getByRole("button", { name: "Change keys…" }).click();
+    await (await privacy(ada)).getByRole("region", { name: "How you're protected" }).getByRole("button", { name: "Change keys…" }).click();
     const change = ada.getByRole("dialog", { name: "Change keys" });
     await change.getByLabel("Recovery key").fill(key);
     await change.getByLabel("New password").fill(OTHER_PASSWORD);
