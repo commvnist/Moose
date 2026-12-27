@@ -539,6 +539,8 @@ const fake = {
   /// What the requests this doesn't know are answered from here on.
   answer: (which: typeof answers) => void (answers = which),
   held: () => screen.messages[1].length,
+  /// How many on the page hear of each change to the screen.
+  listeners: () => listeners.size,
 };
 export type Fake = typeof fake;
 (window as unknown as { fake: Fake }).fake = fake;

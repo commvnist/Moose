@@ -256,6 +256,11 @@ test("in a large community only what changed is drawn again, and the browser goe
   expect(seen).toMatchObject({ rows: 1000, bare: 0 });
   expect(Math.min(seen.skipped, seen.after)).toBeGreaterThan(800);
   expect(seen.moved).toBeLessThan(40);
+  // What costs time for each: in every frame, one the browser skips by
+  // itself, and at every change to the screen, one that hears of it.
+  const skipping = await list.evaluate((el) => [...el.querySelectorAll("*")].filter((e) => getComputedStyle(e).contentVisibility === "auto").length);
+  expect(skipping).toBeLessThan(60);
+  expect(await tell(page, (fake) => fake.listeners())).toBeLessThan(200);
 
   // Others come and go: whoever goes through the list by the keyboard stays where they are.
   const row = list.getByRole("region", { name: /^Offline/ }).locator(".member").nth(40);
