@@ -222,6 +222,16 @@ test("an AVIF or HEIC has its notes written over where they stand", async ({ pag
   await cleans(page, cat(dirty, box("mdat", text(SECRET))), "image/avif");
   const left = await cleans(page, cat(dirty, more, text(SECRET)), "image/avif");
   expect(left.length).toBe(dirty.length + more.length);
+  // Where it moves, its frames stay, and what neither they nor the picture name goes.
+  const frames = Buffer.alloc(40, "frame");
+  const track = (at: number, kind = "pict") =>
+    box("trak", box("mdia", full("hdlr", 0, u32(0), text(kind), Buffer.alloc(13)), box("minf", box("stbl", full("stsc", 0, u32(1), u32(1), u32(2), u32(1)), full("stsz", 0, u32(20), u32(2)), full("stco", 0, u32(1), u32(at))))));
+  const old = text(`${SECRET} by nobody`);
+  const places = text(`a place: ${SECRET}`);
+  const moov = (at: number) => box("moov", track(at + old.length), track(at + old.length + frames.length, "meta"));
+  const moving = cat(dirty, moov(dirty.length + moov(0).length + 8), box("mdat", old, frames, places));
+  const still = await cleans(page, moving, "image/avif");
+  expect([still.includes(frames), still.includes("by nobody"), still.length]).toEqual([true, false, moving.length]);
   for (const brand of ["heic", "MiHE"]) expect((await clean(await avif(page, brand), "IMG_1.HEIC", "image/heic")).includes(SECRET), brand).toBe(false);
   // Cut short in the picture, as by a download that broke off.
   const { length } = dirty;

@@ -6,6 +6,7 @@
 // listed what goes.
 
 import { clearCoder, onlyColours, onlyColoursIn, onlyColoursOf, packed, unpacked } from "./profile";
+import { framesOf } from "./film";
 import { ascii, type Box, boxes, boxesAndRest, type Bytes, bytesOf, clearName, clearTimes, Damaged, keep, MOST_NUMBERS, MOST_PIECES, need, overwriteBetween, viewOf } from "./bytes";
 
 // -- Which way up -------------------------------------------------------------------
@@ -374,8 +375,9 @@ export function heif(b: Bytes): Bytes[] {
   for (const top of tops) {
     if (top.kind === "meta") {
       const drawn = overwriteItems(kept, top);
-      // Frames of a moving picture are found otherwise.
-      if (!tops.some((t) => t.kind === "moov")) overwriteBetween(kept, tops.filter((t) => t.kind === "mdat"), drawn);
+      // One that moves has frames besides.
+      for (const film of tops) if (film.kind === "moov") for (const frame of framesOf(kept, film)) drawn.push(frame);
+      overwriteBetween(kept, tops.filter((t) => t.kind === "mdat"), drawn);
     }
     // Frames of a moving picture, with notes of their own.
     else if (top.kind === "moov") overwriteNotes(b, top);

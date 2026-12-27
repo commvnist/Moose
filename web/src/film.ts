@@ -3,7 +3,7 @@
 // written over where it stands, so nothing the film is played from moves or
 // is compressed anew.
 
-import { ascii, type Box, boxes, type Bytes, bytesOf, clearName, clearTimes, Damaged, MOST_NUMBERS, need, overwriteBetween, viewOf } from "./bytes";
+import { ascii, type Box, boxes, boxesAndRest, type Bytes, bytesOf, clearName, clearTimes, Damaged, MOST_NUMBERS, need, overwriteBetween, viewOf } from "./bytes";
 import { clearCoder, onlyColoursOf } from "./profile";
 import { emptyFlac, emptyNotesOf } from "./sound";
 
@@ -270,6 +270,32 @@ function chunksOf(b: Uint8Array, { table, one }: Track, most: number): [number, 
   }
   // Samples no place is given for: the tables don't fit each other.
   need(sample === samples);
+  return out;
+}
+
+/// Where in the file the frames lie of a picture that moves, whose film `film`
+/// (a `moov`) is: those of its pictures and sound. A track that names none
+/// has none.
+export function framesOf(b: Uint8Array, film: Box): [number, number][] {
+  const v = viewOf(b);
+  const find = (box: Box | undefined, kind: string) => box && [...boxesAndRest(b, box.from, box.end)].find((p) => p.kind === kind);
+  const out: [number, number][] = [];
+  for (const track of boxesAndRest(b, film.from, film.end)) {
+    if (track.kind !== "trak") continue;
+    const media = find(track, "mdia");
+    const head = find(media, "hdlr");
+    const tables = find(find(media, "minf"), "stbl");
+    const kind = head ? ascii(b, head.from + 8, 4) : "pict";
+    if (!tables || !PLAYED.includes(kind)) continue;
+    const table = [...boxesAndRest(b, tables.from, tables.end)];
+    if (!table.some((t) => t.kind === "stco" || t.kind === "co64")) continue;
+    const sizes = table.find((t) => t.kind === "stsz");
+    const one = sizes ? sizeOfEach(b, kind, table, v.getUint32(sizes.from + 4)) : { bytes: 0, sure: true };
+    need(one.sure);
+    const frames = chunksOf(b, { box: track, id: 0, played: true, one, table }, MOST_NUMBERS - out.length);
+    need(frames.every(([, to]) => to <= b.length));
+    for (const each of frames) out.push(each);
+  }
   return out;
 }
 
