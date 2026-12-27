@@ -357,15 +357,17 @@ test("a TIFF keeps its pages and nothing said of them", async () => {
 });
 
 /// Pictures of 8 by 8, written by libjxl 0.7: a grey one, one stored less
-/// exactly, one of colours told by numbers, one that moves, one with a further
-/// layer, that one and the first with the layer or the frame named "Anna", and
-/// one in colour with a profile.
+/// exactly, one of colours told by numbers, one that moves, the same with a
+/// time of day in both frames, one with a further layer, that one and the first
+/// with the layer or the frame named "Anna", and one in colour with a profile.
 const jxls = {
   plain: "ff0a414050dc0808020100b8004b188b150a9d80a7fa4ec388888888ce810ae45100b47be502c87ee2140c1cf5b76b5f56fff4993c64666bcaec1c",
   lossy: "ff0a414052dc084013880600c000895f1000800a9551c60d5ecef57cf9a1c362dac67586b6dab6b084b1d95e182424941be5378718d262a82451c8804301",
   colours: "ff0a414050b40808020100b8004b188b150a9d80a7fa4ec388888888ce810ae45100b47be502c87ee2140c1cf5b76b5f56fff4993c64666bcaec1c",
   moves:
     "ff0a41044d0020286e090802000000b8004b188b150a9d80a7fa4ec388888888ce810ae45100b47be502c87ee2140c1cf5b76b5f56fff4993c64666bcaec1c08020500c0004b188b150a1d82dbf4a5c3e0f311111111ed0021f23108e80e8d0b20fb13a7e0c051af4dfbb25a69993c6466d794d938",
+  timed:
+    "ff0a41044d0022286e09080280000000000000b8004b188b150a9d80a7fa4ec388888888ce810ae45100b47be502c87ee2140c1cf5b76b5f56fff4993c64666bcaec1c0802810000000400c0004b188b150a1d82dbf4a5c3e0f311111111ed0021f23108e80e8d0b20fb13a7e0c051af4dfbb25a69993c6466d794d938",
   layer:
     "ff0a41c0044071230808100050014b2824c6b714144c800233c61822809cc6181b116344440c46abd9827c00506e7571070080cc65111b09516f7bf2d21b374203500381ae7ba113b7d1260000485c7db1919017b827028d71233c105511e880ad02",
   namedLayer:
@@ -387,6 +389,10 @@ test("a JPEG XL keeps its picture alone", async () => {
     // What stands behind the picture goes.
     expect(await clean(cat(plain, text(SECRET)), "b.jxl", "image/jxl"), kind).toEqual(plain);
   }
+  // With room for times of day, and none in it.
+  const untold = jxlOf("timed");
+  [untold[12], untold[69]] = [0, untold[69] & 0x7f];
+  expect(await clean(untold, "b.jxl", "image/jxl")).toEqual(untold);
 });
 
 test("a JPEG XL whose picture has words in it, or isn't understood, counts as one that can't be cleaned", async () => {
@@ -394,6 +400,7 @@ test("a JPEG XL whose picture has words in it, or isn't understood, counts as on
     ["a named layer", jxlOf("namedLayer")],
     ["a named frame", jxlOf("namedFrame")],
     ["a colour profile", jxlOf("profile")],
+    ["a time of day", jxlOf("timed")],
     ["one cut off", jxlOf("moves").subarray(0, -1)],
     ["one cut off in its head", jxlOf("moves").subarray(0, 5)],
   ];

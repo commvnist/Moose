@@ -1085,6 +1085,11 @@ minutes at the latest, or as soon as someone removes the person from the
 community. The same goes for a device removed from an account that has had more
 than 100 devices removed, twice an hour at most.
 
+Suspensions of the same moment end together. An app writes at most six such
+changes an hour in a community, so where you suspend members of it at more
+than six different times within an hour, the seventh may wait for up to an
+hour. Removing the person from the community needs no such change.
+
 What the person's friends were asked for, to get the account back, ends, and
 nothing new is taken while the account is suspended. The friends stay chosen.
 

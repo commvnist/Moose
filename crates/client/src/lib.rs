@@ -51,7 +51,7 @@ pub use moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
 use opened::Openings;
 pub use opened::{HOLDS_OPENED, Opening};
-use place::{Anew, OutAt, Outside, Restarts, Rounds};
+use place::{Anew, Looked, OutAt, Outside, Restarts, Rounds, Seek};
 pub use place::{Awaits, Place};
 pub use restored::Restored;
 use restored::Restoring;
@@ -130,6 +130,8 @@ const REQUEST_BURST: f64 = 40.0;
 const READS_ONE_IN: u32 = 4;
 /// How long a request the server refused as too fast waits to go again.
 const RATE_LIMITED_WAIT_MS: u64 = 1_000;
+/// How long at most a change of a group waits where the server says how long.
+const NOT_BEFORE_MOST_MS: u64 = 60_000;
 /// How long a member's grant to copy a conversation for a move runs: as
 /// long as a copy is kept waiting for its move, a day short of the most a
 /// server takes (`GRANT_FOR` there), for clocks that differ.
@@ -187,12 +189,6 @@ const SEGMENTS_FAILED_WAITS_MS: [u64; 3] = [1_000, 2_000, 5_000];
 /// How many of a group's newest commits are searched for a welcome that
 /// adds this device.
 const WELCOME_SEARCH: u64 = 20;
-/// How many devices a commit adds to a group at most where more are to be
-/// added ([`Engine::first_of`]), about what an app may ask for at once; or one
-/// of so many parts of a larger group's, so that it isn't many commits.
-const FIRST_DEVICES: usize = 40;
-const BATCHES: usize = 8;
-const BATCH_AGAIN_MS: u64 = 1_000;
 /// Messages kept per channel while its group can't open them yet; past
 /// this the oldest are dropped (history brings them back once it can).
 const MAX_EARLY: usize = 500;
@@ -467,9 +463,10 @@ pub enum Event {
     /// What keeps this device out of a channel it may read, for the person
     /// to see while it lasts; [`Place::In`] once nothing does.
     Place { channel: Id, place: Place },
-    /// This device is back in `channels`, which the app of member `by` took
-    /// it out of `times` times within a day, none of them called for by the
-    /// log: either that app is broken or they mean to.
+    /// This device is in the group of `channels` again. Within a day the app
+    /// of member `by` changed that group `times` times as the log doesn't
+    /// allow, taking this device out or letting in one that may not read
+    /// there: either that app is broken or they mean to.
     TakenOut {
         channels: Vec<Id>,
         by: PublicKey,
@@ -966,6 +963,10 @@ enum Pending {
     },
     /// Asking to be added anew to a slot's group.
     AddAnew,
+    /// Taking the slot's group to start it again.
+    RestartLease {
+        slot: Id,
+    },
     /// Where `channel` ran in every group so far, for the slot's group, which
     /// is left once this is known ([`Engine::before_switch`]); `tries` failed.
     LeftSegments {
@@ -1516,15 +1517,19 @@ struct Slot {
     /// While `group` replaces it (unordered): the group it replaces, kept
     /// in case another commit is ordered first.
     previous: Option<Group>,
-    /// The group that replaced this device's admits it nowhere: the next
-    /// page of commits starts another group at the slot's epoch.
-    orphan: bool,
+    /// The look through the commits that is under way, and the last one.
+    seek: Option<Seek>,
+    looked: Option<Looked>,
+    /// Where the server said last that the group began, and stands.
+    seen: (u64, u64),
+    /// The server bounds each member's changes to this group.
+    bounded: bool,
+    /// It ordered too many of this member's: the next one goes from this time
+    /// on, unless an entry after this one changes the readers.
+    not_before: Option<(u64, u64)>,
     /// The group was created here and its first commit isn't ordered yet;
     /// losing that race drops it.
     unordered: bool,
-    /// The start of the group this device last began, to which it adds those
-    /// it began without ([`Engine::first_of`]).
-    rest_of: Option<u64>,
     /// A step (fetching commits, claiming packages, committing, sending)
     /// is in flight; another sync waits for it.
     busy: bool,
@@ -1583,6 +1588,9 @@ struct Slot {
     lease: Option<u64>,
     /// Another device holds the claim: not tried for again before then.
     lease_held_until: Option<u64>,
+    /// The server was asked for the group, to start it again, and this
+    /// device may do so from this time on.
+    restart_from: Option<u64>,
     /// A commit the server gave names this log head, past this device's;
     /// the log was fetched again this many times for it, and is fetched
     /// next (or the server taken for hiding) at this time.
@@ -5312,6 +5320,9 @@ impl Engine {
                         if e.code == ErrorCode::RateLimited as i32
                             && (!matches!(pending, Pending::Auth) || self.opens_own_space())
                             && !self.refusal_stands(&request)
+                            // A change of a group: the group may move on
+                            // meanwhile, and this one says for how long.
+                            && !(e.wait_ms > 0 && matches!(pending, Pending::Commit { .. }))
                             // Any answer to it will do.
                             && !matches!(pending, Pending::TokensOverdue(_))
                             // Made anew: there may be a newer one by then.
@@ -5758,7 +5769,7 @@ impl Engine {
                 self.added_anew(slot);
                 self.moved_on(slot);
                 self.keep(Keep::Now);
-                if started && self.sending(slot) {
+                if started && self.is_bounded(slot) && self.sending(slot) {
                     // What waits goes at once: a member who ends each new
                     // group has heard of this one by now.
                     self.slots.entry(slot).or_default().again = false;
@@ -5932,6 +5943,9 @@ impl Engine {
                 s.lease = Some(head);
                 s.again = true;
                 self.idle(slot);
+            }
+            (Pending::RestartLease { slot }, Reply::CommitLease(lease)) => {
+                self.restart_claimed(slot, lease.other);
             }
             (Pending::Groups, Reply::Groups(groups)) => self.named(groups),
             (Pending::Upload { handle, .. }, Reply::UploadReady(u)) => {
@@ -6340,6 +6354,14 @@ impl Engine {
                         }
                         self.refused_as_behind(slot);
                     }
+                    ErrorCode::RateLimited => {
+                        let at = self.now_ms + u64::from(e.wait_ms).min(NOT_BEFORE_MOST_MS);
+                        let newest = self.slot_newest(slot);
+                        let s = self.slots.entry(slot).or_default();
+                        s.not_before = Some((at, newest));
+                        s.turn_at = Some(at);
+                        self.idle(slot);
+                    }
                     _ => {
                         self.idle(slot);
                         self.fail(Some(self.lead(slot)), e.message);
@@ -6489,6 +6511,10 @@ impl Engine {
                     self.group_refused(slot, code, e.message);
                 }
             },
+            // A server from before such claims, or nothing to claim any
+            // more: the group is looked at again, and the server orders
+            // one start of it whoever claims.
+            Pending::RestartLease { slot } => self.restart_claimed(slot, false),
             // Entries wait meanwhile: asked again after a pause that
             // doubles with each refusal (a process behind another's head
             // refuses a sequence past its own).
@@ -8156,15 +8182,18 @@ impl Engine {
     }
 
     /// Fetches the commits this device goes on by. In no group it looks for a
-    /// welcome, from where it came to be out: each commit that starts a group
-    /// is as large as the group.
+    /// welcome, from where it came to be out.
     fn get_next_commits(&mut self, slot: Id) {
         let s = self.slots.entry(slot).or_default();
-        let (from_epoch, limit) = match &s.group {
-            Some(group) => (group.epoch(), 0),
-            None => (s.out_at.map_or(0, |at| at.epoch), WELCOME_SEARCH as u32),
-        };
-        self.get_commits(slot, from_epoch, limit, false);
+        s.seek = None;
+        if let Some(group) = &s.group {
+            let from = group.epoch();
+            self.get_commits(slot, from, 0, false);
+        } else if s.out_at.is_some() {
+            self.look_through(slot, false);
+        } else {
+            self.get_commits(slot, 0, WELCOME_SEARCH as u32, false);
+        }
     }
 
     fn get_commits(&mut self, slot: Id, from_epoch: u64, limit: u32, searching: bool) {
@@ -8255,7 +8284,10 @@ impl Engine {
             commits: page,
             mut moved,
         } = page;
-        let has_group = self.slots.get(&slot).is_some_and(|s| s.group.is_some());
+        let s = self.slots.entry(slot).or_default();
+        s.seen = (page.start, page.epoch);
+        s.bounded = page.paced;
+        let has_group = s.group.is_some();
         if !has_group {
             if page.epoch == 0 {
                 return self.start_group(slot);
@@ -8264,20 +8296,9 @@ impl Engine {
             let s = self.slots.entry(slot).or_default();
             s.outside.group_head = Some(page.head_sequence);
             // A replica is only behind its hub.
-            let from = s.out_at.map_or(0, |at| at.epoch);
             let was_out = s.out_at.is_some();
             s.out_at = s.out_at.filter(|at| reading || at.stands(&page));
-            let from_there = was_out && s.out_at.is_some();
-            let whole = page.commits.first().is_some_and(|c| c.epoch <= from)
-                && (page.commits.last()).is_some_and(|c| c.epoch + 1 == page.epoch);
-            let more = if from_there {
-                !whole
-            } else {
-                was_out || page.epoch > WELCOME_SEARCH
-            };
-            if std::mem::take(&mut self.slots.entry(slot).or_default().orphan) {
-                return self.restart_group(slot, page.epoch);
-            }
+            let elsewhere = was_out && s.out_at.is_none();
             // A name formed again: the group the server keeps under it is
             // the one that ended before the log formed this one, which no
             // commit carries yet.
@@ -8288,7 +8309,11 @@ impl Engine {
             {
                 return self.restart_group(slot, page.epoch);
             }
-            if !searching && more {
+            let s = self.slots.get_mut(&slot).expect("present");
+            if let Some(seek) = s.seek.take().filter(|_| !elsewhere) {
+                return self.looked_at(slot, seek, &page);
+            }
+            if !searching && (elsewhere || page.epoch > WELCOME_SEARCH) {
                 // Look among the newest commits for the one that added
                 // this device.
                 let from = page.epoch.saturating_sub(WELCOME_SEARCH);
@@ -8346,7 +8371,7 @@ impl Engine {
                 .expect("checked above")
                 .start();
             if replaces(slot, commit) && commit.epoch != start {
-                return self.group_replaced(slot, commit, &page.commits);
+                return self.group_replaced(slot, commit, &page);
             }
             if commit.head_sequence > head {
                 // The commit names entries this device hasn't replayed yet:
@@ -8381,10 +8406,13 @@ impl Engine {
                 .and_then(|s| s.group.take())
                 .expect("checked above");
             let before = group.head().map_or(0, |h| h.sequence);
-            let result = self.device.process_commit(&mut group, &commit.commit, |h| {
+            let mut wrong_by = None;
+            let readers = |h: Head| {
                 self.slot_readers_at(slot, h.sequence)
                     .ok_or(EncryptionError::UnknownHead)
-            });
+            };
+            let result =
+                (self.device).judge_commit(&mut group, &commit.commit, readers, &mut wrong_by);
             // Reading a commit uses up the secret it was sealed with, also
             // where it is refused.
             self.keep(Keep::Now);
@@ -8393,10 +8421,13 @@ impl Engine {
             let by = match result {
                 Ok(by) => by,
                 Err(e) => {
+                    if let Some(by) = wrong_by {
+                        self.note_meddling(slot, by, before);
+                    }
                     // A group that replaced this one later on is joined; else
                     // this device replaces it, if it may send.
                     if (page.commits.iter()).any(|c| c.epoch > commit.epoch && replaces(slot, c)) {
-                        return self.group_replaced(slot, commit, &page.commits);
+                        return self.group_replaced(slot, commit, &page);
                     }
                     if self.may_commit(slot) {
                         return self.replace_in_turn(slot, page.epoch);
@@ -8430,11 +8461,9 @@ impl Engine {
                     .head()
                     .and_then(|h| self.slot_readers_at(slot, h.sequence))
                     .filter(|r| self.holds_me(r));
-                if readers.is_some() {
-                    // It starts a group again, however large: to the others it
-                    // is in there still, and nobody would add it.
-                    Self::keep_keys(&mut self.channels, &group);
-                    self.note_taken_out(slot, by, before);
+                if let Some(readers) = readers {
+                    self.taken_out(slot, &group, &readers);
+                    self.note_meddling(slot, by, before);
                 }
                 group.delete(&self.device)?;
                 self.unready(slot);
@@ -8515,7 +8544,7 @@ impl Engine {
     /// device refuses doesn't come here ([`Engine::replace_in_turn`]): the
     /// claim is keyed by log head, which the refused commit already covers.
     /// It and an orphaned group's start have turns of their own
-    /// ([`Engine::start_turn`]).
+    /// ([`Engine::start_turn`], [`Engine::claim_restart`]).
     ///
     /// The only device that reads there waits for nobody and claims nothing:
     /// a claim still held is one of a device that reads there no more, such
@@ -8685,16 +8714,16 @@ impl Engine {
     }
 
     /// Another device replaced the slot's group, which ended for this device
-    /// at `commit`, one of `commits`: it leaves the group, keeps its keys, and
+    /// at `commit`, one of the page's: it leaves the group, keeps its keys, and
     /// joins the newest one that lets it in, by its welcome (or waits to be
     /// added). The very newest may be one that nobody can join.
     fn group_replaced(
         &mut self,
         slot: Id,
         commit: &pb::GroupCommit,
-        commits: &[pb::GroupCommit],
+        page: &pb::Commits,
     ) -> Result<(), ClientError> {
-        let now = self.now_ms;
+        let (now, log) = (self.now_ms, self.log_head());
         let s = self.slots.get_mut(&slot).expect("synced slot");
         s.rounds.over(now);
         s.out_at = Some(OutAt::of(commit));
@@ -8705,7 +8734,64 @@ impl Engine {
             self.keep(Keep::Now);
         }
         self.unready(slot);
-        self.try_welcomes(slot, Candidate::among(commits));
+        let seek = Seek::new(commit.epoch, log, false);
+        self.looked_at(slot, seek, page)
+    }
+
+    fn log_head(&self) -> u64 {
+        self.community.as_ref().map_or(0, |c| c.head_sequence)
+    }
+
+    /// Looks through the commits of the slot's group for one that lets this
+    /// device in, however many pages they are: from the one it came to be out
+    /// at, else from the group's first; and `starts` a group itself if there
+    /// is none. Nobody should find a new group where they had a place.
+    fn look_through(&mut self, slot: Id, starts: bool) {
+        let log = self.log_head();
+        let s = self.slots.entry(slot).or_default();
+        let from = s.out_at.map_or(s.seen.0, |at| at.epoch);
+        let looked = s.looked.filter(|l| l.log == log && l.from <= from);
+        let from = looked.map_or(from, |l| l.until.max(from));
+        s.seek = Some(Seek::new(from, log, starts));
+        self.get_commits(slot, from, 0, false);
+    }
+
+    /// One page of such a look.
+    fn looked_at(
+        &mut self,
+        slot: Id,
+        mut seek: Seek,
+        page: &pb::Commits,
+    ) -> Result<(), ClientError> {
+        let there = page.commits.iter().filter(|c| c.epoch >= seek.next);
+        let there: Vec<_> = there.cloned().collect();
+        seek.found.extend(Candidate::among(&there));
+        let s = self.slots.entry(slot).or_default();
+        let last = there.last().map(|c| c.epoch + 1);
+        // The server may order one while it puts the page together, which
+        // then lacks it. Lacking it twice, it is gone.
+        let lacks = last.is_none() && seek.next < page.epoch && !seek.asked_again;
+        if lacks || last.is_some_and(|last| last < page.epoch) {
+            seek.next = last.unwrap_or(seek.next);
+            seek.asked_again = lacks;
+            let next = seek.next;
+            s.seek = Some(seek);
+            self.get_commits(slot, next, 0, false);
+            return Ok(());
+        }
+        // What it went on from was looked through before.
+        let before = s
+            .looked
+            .filter(|l| l.log == seek.log && l.until >= seek.from);
+        s.looked = Some(Looked {
+            from: before.map_or(seek.from, |l| l.from.min(seek.from)),
+            until: page.epoch,
+            log: seek.log,
+        });
+        if seek.starts && seek.found.is_empty() {
+            return self.start_again(slot, page.epoch);
+        }
+        self.try_welcomes(slot, seek.found);
         Ok(())
     }
 
@@ -8862,18 +8948,22 @@ impl Engine {
         let own = (missing.iter()).any(|d| readers.devices.get(d) == Some(&me));
         if s.unordered || extra || behind || !missing.is_empty() {
             let unordered = s.unordered;
-            let many = !unordered && !extra && !behind && missing.len() > FIRST_DEVICES;
-            // With many to add yet, each batch waits for what is to be sent.
-            if many && self.sending(slot) {
-                let at = self.now_ms + BATCH_AGAIN_MS;
+            // Too many changes of this member's: only one that follows a newer
+            // entry isn't counted.
+            let held = s
+                .not_before
+                .filter(|(at, n)| self.now_ms < *at && newest <= *n);
+            if let Some((at, _)) = held.filter(|_| !unordered) {
                 self.slots.get_mut(&slot).expect("synced slot").turn_at = Some(at);
-                return self.in_step(slot);
+                if !behind && !extra {
+                    return self.in_step(slot);
+                }
+                self.idle(slot);
+                return Ok(());
             }
-            let missing = self.first_of(missing, &readers, unordered);
             // A group started here commits its first epoch at once: its
-            // turn was taken before it was made. It adds the rest too.
-            let rest = many && self.slots[&slot].rest_of == self.group_start(slot);
-            if !unordered && !rest {
+            // turn was taken before it was made.
+            if !unordered {
                 match self.my_turn(slot, behind || extra, own) {
                     Turn::Now => {}
                     // Meanwhile a group behind on no entry reads and sends
@@ -8886,9 +8976,7 @@ impl Engine {
                     Turn::Claiming => return Ok(()),
                 }
             }
-            let start = unordered.then(|| self.group_start(slot)).flatten();
             let s = self.slots.get_mut(&slot).expect("synced slot");
-            s.rest_of = start.or(s.rest_of);
             if missing.is_empty() {
                 return self.commit(slot, &readers);
             }
@@ -8915,37 +9003,6 @@ impl Engine {
         s.lease = None;
         s.lease_held_until = None;
         self.in_step(slot)
-    }
-
-    fn group_start(&self, slot: Id) -> Option<u64> {
-        let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
-        group.map(Group::start)
-    }
-
-    /// Of many devices to add, those to add at once. Each takes a request, of
-    /// which an app may make some a second, and nobody can write meanwhile: so
-    /// a group that starts begins with those of people online, and the others
-    /// come after, some at a time.
-    fn first_of(&self, missing: Vec<PublicKey>, readers: &Readers, starts: bool) -> Vec<PublicKey> {
-        let batch = FIRST_DEVICES.max(readers.devices.len() / BATCHES);
-        if missing.len() <= batch {
-            return missing;
-        }
-        let on = |d: &PublicKey| {
-            let who = readers.devices.get(d);
-            who.is_some_and(|who| *who == self.identity() || self.online.contains(who))
-        };
-        let (mut first, others): (Vec<_>, Vec<_>) = missing.into_iter().partition(on);
-        if starts && !self.presence_known {
-            first.extend(others);
-            return first;
-        }
-        let room = batch.saturating_sub(first.len());
-        first.extend(others.into_iter().take(room));
-        if !starts {
-            first.truncate(batch);
-        }
-        first
     }
 
     /// With shared groups: the channels the slot's group ran for where it

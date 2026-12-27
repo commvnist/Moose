@@ -93,14 +93,59 @@ pub const ONE_TIME_CLAIMS_PER_DEVICE: f64 = 10.0;
 pub const ADD_ANEW_ASKS: f64 = 4.0;
 pub const ADD_ANEW_ASKS_PER_MEMBER: f64 = 20.0;
 /// How many changes to one group's encryption one member may have ordered at
-/// once, and how long until one more ([`Delivery::pace_commit`]). An app makes
-/// one for everything the log did since the last, so even while a crowd joins
-/// it needs one each few seconds at most, and only where nobody else is
-/// online. In a large group turns go round among more, and each change that
-/// starts a new group takes longer to follow.
+/// once, and how many seconds until one more ([`Delivery::pace_commit`]); and
+/// the same for whoever may remove members, whose app has more to follow.
+/// Only in a group of at most [`PACED_DEVICES`]: there apps replace a broken
+/// group at once, so this is what bounds how often a changed app has them do
+/// it. In a larger one they wait longer each time instead.
 pub const COMMITS_AT_ONCE: f64 = 10.0;
-fn commit_every(devices: usize) -> f64 {
-    (devices as f64 / 5.0).max(10.0)
+pub const COMMIT_EVERY: f64 = 10.0;
+pub const COMMITS_AT_ONCE_MANAGING: f64 = 30.0;
+pub const COMMIT_EVERY_MANAGING: f64 = 5.0;
+pub const PACED_DEVICES: usize = 40;
+/// How long a new group stands against changes of whoever used as much of
+/// their allowance as the member who started it, or more: enough for everybody
+/// to join it and send what waited. Else a changed app that ends each one as
+/// it hears of it could be faster than all of them.
+pub const NEW_GROUP_STANDS: f64 = 3.0;
+
+/// Whether changes to the group are counted ([`Delivery::pace_commit`]).
+fn is_paced(community: &CommunityService, group: u64) -> bool {
+    let readers = community.group(group).map(|g| g.readers.devices.len());
+    readers.is_some_and(|devices| devices <= PACED_DEVICES)
+}
+
+/// Whether what `commit` makes of a group at `head` follows the log: the
+/// readers changed since, by an entry of somebody else's too. Such a change
+/// isn't counted, so that one member alone online lets a crowd in as it
+/// comes. Each entry is followed once.
+async fn follows_log(
+    community: &CommunityService,
+    session: &Session,
+    group: u64,
+    head: u64,
+    commit: &pb::SubmitCommit,
+    tx: &mut sqlx::PgConnection,
+) -> Result<bool, ServerError> {
+    if community.group(group).is_none_or(|g| g.newest <= head) {
+        return Ok(false);
+    }
+    let since: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT entry FROM governance_log WHERE space = $1 AND sequence > $2 AND sequence <= $3
+         ORDER BY sequence DESC LIMIT 100",
+    )
+    .bind(sp(community))
+    .bind(i(head))
+    .bind(i(commit.head_sequence))
+    .fetch_all(tx)
+    .await?;
+    use moose_proto::Message as _;
+    let author = |entry: &Vec<u8>| {
+        let signed = pb::Signed::decode(entry.as_slice()).ok()?;
+        let entry = pb::CommunityEntry::decode(signed.body.as_slice()).ok()?;
+        Some(entry.author)
+    };
+    Ok((since.iter().filter_map(author)).any(|who| who != session.identity.as_bytes()))
 }
 
 /// Spaces whose commits and messages are stored at once. Each holds one of
@@ -1119,53 +1164,96 @@ impl Delivery {
     }
 
     /// Counts a change to `group` that its member is about to have ordered.
-    /// The server can't tell a change nobody can read from any other, and
-    /// each has everyone fetch a new group, so what one member may have
-    /// ordered in a group is bounded: [`COMMITS_AT_ONCE`], and one more each
-    /// [`commit_every`]. One past that is only late: apps send it again each
-    /// second, and others may make the same change meanwhile. Whoever may
-    /// remove members is let be, since the changes after removals are theirs
-    /// to make. Kept in the database, so that every process counts alike.
+    /// Nobody can read one, so a member with a changed app could end the group
+    /// for everybody by each. So how many of one member are ordered in a group
+    /// is bounded ([`COMMITS_AT_ONCE`]); one past that is told when to come
+    /// back. Kept in the database, so that every process counts alike. A count
+    /// that ends later than any could is from before the clock was set back.
     async fn pace_commit(
         &self,
         community: &CommunityService,
         session: &Session,
         group: u64,
+        // Where the group that stands began, and where this change starts
+        // another.
+        (start, starts): (u64, Option<u64>),
         tx: &mut sqlx::PgConnection,
     ) -> Result<(), Failure> {
-        let removes = Permissions::KICK_MEMBERS.union(Permissions::BAN_MEMBERS);
-        let may = community
-            .inspect(|c| c.base_permissions(&session.identity))
-            .await;
-        if may.is_some_and(|p| p.intersects(removes)) {
-            return Ok(());
-        }
-        let devices = community
-            .group(group)
-            .map_or(0, |g| g.readers.devices.len());
-        let every = commit_every(devices);
-        let taken = sqlx::query(
-            "INSERT INTO commit_pace AS p (space, group_name, identity, full_at)
-             VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
-             ON CONFLICT (space, group_name, identity) DO UPDATE
-                 SET full_at = greatest(p.full_at, clock_timestamp()) + make_interval(secs => $4)
-                 WHERE p.full_at <= clock_timestamp() + make_interval(secs => $5)",
+        let refused = |seconds: f64| {
+            let mut refused = ApiError::new(
+                ErrorCode::RateLimited,
+                "This channel's encryption was changed a lot just now. The app will try again.",
+            );
+            refused.wait_ms = (seconds * 1000.0).ceil() as u32;
+            Failure::from(refused)
+        };
+        // The group's row is locked, so nobody counts beside this.
+        let rows: Vec<(Vec<u8>, f64, Option<f64>)> = sqlx::query_as(
+            "SELECT identity, extract(epoch FROM full_at - clock_timestamp())::float8,
+                    CASE WHEN started = $4
+                         THEN extract(epoch FROM clock_timestamp() - started_at)::float8 END
+             FROM commit_pace
+             WHERE space = $1 AND group_name = $2 AND (identity = $3 OR started = $4)",
         )
         .bind(sp(community))
         .bind(i(group))
         .bind(session.identity.as_bytes().as_slice())
-        .bind(every)
-        .bind(every * (COMMITS_AT_ONCE - 1.0))
+        .bind(i(start))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        let removes = Permissions::KICK_MEMBERS.union(Permissions::BAN_MEMBERS);
+        let me = session.identity.as_bytes().as_slice();
+        // Of each: whether it is this member, what is used of how much, how
+        // much one change takes, and how long the group they started stands.
+        let paces = community
+            .inspect(|c| {
+                let pace = |who: &[u8]| {
+                    let who = PublicKey::from_bytes(who).ok();
+                    match who.is_some_and(|who| c.base_permissions(&who).intersects(removes)) {
+                        true => (COMMITS_AT_ONCE_MANAGING, COMMIT_EVERY_MANAGING),
+                        false => (COMMITS_AT_ONCE, COMMIT_EVERY),
+                    }
+                };
+                let of = |(who, left, stood): &(Vec<u8>, f64, Option<f64>)| {
+                    let (most, every) = pace(who);
+                    let sane = (0.0..=2.0 * COMMITS_AT_ONCE_MANAGING * COMMIT_EVERY_MANAGING)
+                        .contains(left);
+                    let left = if sane { *left } else { 0.0 };
+                    (who == me, left, most * every, every, *stood)
+                };
+                (pace(me), rows.iter().map(of).collect::<Vec<_>>())
+            })
+            .await;
+        let ((most, every), paces) = paces.unwrap_or(((COMMITS_AT_ONCE, COMMIT_EVERY), vec![]));
+        let mine = paces.iter().find(|p| p.0).map_or(0.0, |p| p.1);
+        for (own, left, all, one, stood) in paces {
+            let stands = stood.map_or(0.0, |s| NEW_GROUP_STANDS - s.max(0.0));
+            // Its start itself is counted by now.
+            if !own && stands > 0.0 && (left - one).max(0.0) / all <= mine / (most * every) {
+                return Err(refused(stands));
+            }
+        }
+        let full_in = mine + every;
+        if full_in > most * every {
+            return Err(refused(full_in - most * every));
+        }
+        sqlx::query(
+            "INSERT INTO commit_pace AS p (space, group_name, identity, full_at, started, started_at)
+             VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4), $5,
+                     CASE WHEN $5::bigint IS NOT NULL THEN clock_timestamp() END)
+             ON CONFLICT (space, group_name, identity) DO UPDATE SET full_at = EXCLUDED.full_at,
+                 started = coalesce(EXCLUDED.started, p.started),
+                 started_at = coalesce(EXCLUDED.started_at, p.started_at)",
+        )
+        .bind(sp(community))
+        .bind(i(group))
+        .bind(me)
+        .bind(full_in)
+        .bind(starts.map(i))
         .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?;
-        if taken.rows_affected() == 0 {
-            return Err(ApiError::new(
-                ErrorCode::RateLimited,
-                "Many changes to this channel's encryption came from you just now. The app will try again.",
-            )
-            .into());
-        }
         Ok(())
     }
 
@@ -1280,12 +1368,17 @@ impl Delivery {
             )
             .into());
         }
-        // Charged only once the commit will be stored, so commits that lose
-        // a race cost nothing.
-        self.charge(session, c.commit.len() + c.welcome.len() + c.tree.len())?;
-        if kind == Kind::Channel {
-            self.pace_commit(community, session, group, &mut tx).await?;
+        if kind == Kind::Channel
+            && is_paced(community, group)
+            && (replaces || !follows_log(community, session, group, head, c, &mut tx).await?)
+        {
+            let starts = (start, replaces.then_some(frame_start));
+            self.pace_commit(community, session, group, starts, &mut tx)
+                .await?;
         }
+        // Charged only once the commit will be stored, so commits that lose
+        // a race, or come too soon, cost nothing.
+        self.charge(session, c.commit.len() + c.welcome.len() + c.tree.len())?;
         // A call group's row also says when it last moved, so a call read
         // as ended before this commit never ends the group it carries.
         let moved = match kind {
@@ -1802,6 +1895,7 @@ impl Delivery {
                 Kind::Call => 0,
             },
             start,
+            paced: kind == Kind::Channel && is_paced(community, group),
         })
     }
 
@@ -1895,14 +1989,15 @@ impl Delivery {
         self.stored_bytes
             .take_amount(&session.identity, std::time::Instant::now(), bytes as f64)
             .map_err(|wait| {
-                ApiError::new(
+                let mut refused = ApiError::new(
                     ErrorCode::RateLimited,
                     format!(
                         "That's a lot to store at once. Try again {}.",
                         wait::after(wait)
                     ),
-                )
-                .into()
+                );
+                refused.wait_ms = u32::try_from(wait.saturating_mul(1000)).unwrap_or(u32::MAX);
+                refused.into()
             })
     }
 

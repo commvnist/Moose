@@ -880,7 +880,8 @@ function jxlEnd(b: Uint8Array) {
         }
         if (moves) {
           lasts = number([0, 0], [0, 1], [8, 0], [32, 0]);
-          if (timed) bits(32);
+          // A time of day.
+          if (timed) need(bits(32) === 0);
         }
         last = flag();
       } else last = false;

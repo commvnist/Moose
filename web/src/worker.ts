@@ -3215,8 +3215,8 @@ type EngineEvent =
   /// this member joined, "differs" where it has taken other changes since,
   /// "over" once none of that holds.
   | { type: "restored"; state: "over" | "settingUp" | "joinLost" | "differs" }
-  /// This device is back in `channels`, which the app of `by` took it out
-  /// of `times` times within a day without a reason.
+  /// This device is in the group of `channels` again, which the app of `by`
+  /// changed `times` times within a day as nobody may.
   | { type: "takenOut"; channels: number[]; by: string; times: number }
   | ({ type: "message"; history: boolean; profileKey: string | null } & ArrivedMessage)
   | { type: "uploadReady"; handle: number; blob: string; token: string }
@@ -3723,6 +3723,10 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         editRefused(c.host, c, event.edit, event.message);
         changed = true;
         break;
+      case "takenOut":
+        breaking(screen, event);
+        changed = true;
+        break;
       case "changeLost":
         keepLost(c.host, event.message);
         screen.changesLost = lostIn(c.host);
@@ -3859,6 +3863,18 @@ function notice(
       break;
     }
   }
+}
+
+/// Says whose app keeps breaking a channel's encryption: at the second time
+/// in a day, the fourth, the eighth and so on, so that a notice the person
+/// closed stays closed for a while.
+function breaking(
+  screen: Pick<Screen, "notice"> & { view: View | null },
+  event: Extract<EngineEvent, { type: "takenOut" }>,
+) {
+  if (event.times & (event.times - 1)) return;
+  const who = screen.view?.community?.members.find((m) => m.id === event.by);
+  screen.notice = `${who?.nickname || who?.name || "A member"}'s app broke the encryption here ${event.times} times today. It was repaired each time, and messages may have waited for that. Their app may need an update. If it goes on, whoever may remove members can remove them.`;
 }
 
 /// Where a message of this id is in `list`, or would go.
@@ -8318,6 +8334,10 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         break;
       case "editRefused":
         editRefused(s.key, s, event.edit, (isGroup(s) && groupWords(event.message, false)) || event.message);
+        changed = true;
+        break;
+      case "takenOut":
+        breaking(screen, event);
         changed = true;
         break;
       case "changeLost":

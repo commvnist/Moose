@@ -1,12 +1,13 @@
 //! How long a channel is silent while a member's changed app breaks its
-//! group again and again: apps, a server's part of ordering and passing on,
-//! and the breaker, all in one thread on a clock of their own.
+//! group again and again: apps, a server's part of ordering and passing on
+//! with its limits, and the breaker, all in one thread on a clock of their
+//! own. The numbers of those limits are delivery.rs's in the server.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use moose_core::community::invite_code_hash;
-use moose_core::encryption::{commit_frame, group_id, parse_group_id};
+use moose_core::encryption::{commit_frame, committer_order, group_id, parse_group_id};
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_proto::Message as _;
 use moose_proto::v1::community_entry::Change;
@@ -36,10 +37,42 @@ enum Break {
     TakeOut,
 }
 
-/// The most changes the server orders of one member in a group: so many at
-/// once, and one more after each so many ms.
-#[derive(Clone, Copy, Debug)]
-struct Pace(u64, u64);
+/// The most changes the server orders of one member in a group of up to
+/// [`PACED_DEVICES`]: so many at once, and one more after each so many ms;
+/// and of one who may remove members.
+const PACE: (u64, u64) = (10, 10_000);
+const PACE_MANAGING: (u64, u64) = (30, 5_000);
+const PACED_DEVICES: usize = 40;
+/// How long a new group stands against whoever used more of theirs.
+const STANDS_MS: u64 = 3_000;
+/// What a page of commits holds.
+const PAGE_BYTES: usize = 4 * 1024 * 1024;
+/// What one member may store at once, and in an hour.
+const STORE_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
+/// How often a device may ask to be added anew, at once and in an hour.
+const ANEW_ASKS: f64 = 4.0;
+/// How long a claim to answer a request for keys stands.
+const CLAIM_MS: u64 = 5 * 60_000;
+/// How many one-time packages of a device one member gets at once, and in an
+/// hour.
+const ONE_TIME: f64 = 4.0;
+const HOUR_MS: f64 = 3_600_000.0;
+
+/// An allowance that refills: what is left of it, and when that was.
+#[derive(Clone, Copy)]
+struct Left(f64, u64);
+
+impl Left {
+    fn take(&mut self, most: f64, amount: f64, now: u64) -> bool {
+        let refilled = self.0 + (now - self.1) as f64 * most / HOUR_MS;
+        *self = Self(refilled.min(most), now);
+        let enough = self.0 >= amount;
+        if enough {
+            self.0 -= amount;
+        }
+        enough
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Setting {
@@ -47,8 +80,29 @@ struct Setting {
     online: usize,
     breakers: usize,
     how: Break,
-    pace: Option<Pace>,
+    /// The breakers may remove members.
+    managing: bool,
+    /// The server bounds each member's changes, as those after 0.17.1 do.
+    paced: bool,
+    /// So many more members open their app only now and then.
+    returning: usize,
     minutes: u64,
+}
+
+impl Setting {
+    /// Everybody online.
+    fn of(members: usize, breakers: usize, how: Break, minutes: u64) -> Self {
+        Self {
+            members,
+            online: members,
+            breakers,
+            how,
+            managing: false,
+            paced: true,
+            returning: 0,
+            minutes,
+        }
+    }
 }
 
 enum What {
@@ -57,6 +111,7 @@ enum What {
     Tick(usize),
     Breaks(usize),
     Writes,
+    Returns(usize),
 }
 
 struct Text {
@@ -80,11 +135,17 @@ struct Server {
     /// Of each device, those claimed once and the last resort.
     packages: BTreeMap<Vec<u8>, (Packages, Vec<u8>)>,
     lease: Option<(usize, u64)>,
-    /// The requests for keys that somebody answers.
-    answered: BTreeSet<u64>,
-    /// When each member's allowance is full again.
+    /// The requests for keys that somebody answers, until when.
+    answered: BTreeMap<u64, u64>,
+    /// When each member's allowance of changes is full again.
     full_at: BTreeMap<usize, u64>,
     refused: usize,
+    /// Who started the group, and when.
+    started: Option<(usize, u64)>,
+    stored: BTreeMap<usize, Left>,
+    over_store: usize,
+    anew: BTreeMap<usize, Left>,
+    one_time: BTreeMap<(usize, Vec<u8>), Left>,
     /// Who made the last change.
     by_breaker: bool,
 }
@@ -108,6 +169,13 @@ struct World {
     /// Since when the first app is in no group, and for how long it was.
     out_since: Option<u64>,
     outs: Vec<u64>,
+    /// Those whose app is closed, and since when an open one looks for its
+    /// place in the group.
+    away: BTreeSet<usize>,
+    back: BTreeMap<usize, u64>,
+    returns: Vec<u64>,
+    /// Groups that somebody started who had just come back.
+    starts_back: usize,
     trace: bool,
     /// The breakers have begun.
     armed: bool,
@@ -136,12 +204,12 @@ impl World {
         let mut server = Server::default();
         for e in others.iter().chain([&r.e]) {
             let device = &e.device;
-            let some = (0..5).map(|_| device.key_package().unwrap()).collect();
+            let some = (0..10).map(|_| device.key_package().unwrap()).collect();
             let last = device.last_resort_key_package().unwrap();
             let key = device.device_key().to_vec();
             server.packages.insert(key, (some, last));
         }
-        others.truncate(s.online - 1);
+        others.truncate(s.online + s.returning - 1);
         let first = r.e.first_names_key().unwrap();
         let log = r.e.log.clone();
         for e in &mut others {
@@ -178,6 +246,10 @@ impl World {
             bytes: 0,
             out_since: None,
             outs: vec![],
+            away: BTreeSet::new(),
+            back: BTreeMap::new(),
+            returns: vec![],
+            starts_back: 0,
             armed: false,
             trace: std::env::var("TRACE").is_ok(),
         }
@@ -219,6 +291,14 @@ impl World {
                 self.put(at, What::Tick(n));
             }
         }
+        if let Some(&since) = self.back.get(&n) {
+            let slot = &self.apps[n].slots[&self.channel];
+            let epoch = slot.group.as_ref().map(crate::Group::epoch);
+            if epoch == Some(self.server.epoch) && !slot.unordered {
+                self.returns.push(self.now - since);
+                self.back.remove(&n);
+            }
+        }
         if n == 0 {
             let slot = self.apps[0].slots.get(&self.channel);
             let inside = slot.is_some_and(|s| s.group.is_some() && !s.unordered);
@@ -237,7 +317,20 @@ impl World {
         1_750_000_000_000
     }
 
+    /// The breakers are the last of those always online.
+    fn breakers(&self) -> std::ops::Range<usize> {
+        self.s.online - self.s.breakers..self.s.online
+    }
+
+    /// Those who are always online, with the app as it is.
+    fn honest(&self) -> usize {
+        self.breakers().start
+    }
+
     fn tell(&mut self, n: usize, frame: Frame) {
+        if self.away.contains(&n) {
+            return;
+        }
         let frame = pb::ServerFrame {
             frame: Some(frame),
             ..Default::default()
@@ -256,28 +349,84 @@ impl World {
         }
     }
 
-    /// Orders a change as the server does, or says why not.
-    fn order(&mut self, by: usize, c: &pb::SubmitCommit) -> Result<u64, ErrorCode> {
-        let (id, inner) = commit_frame(&c.commit).ok_or(ErrorCode::Malformed)?;
-        let (_, start) = parse_group_id(&id).ok_or(ErrorCode::Malformed)?;
+    /// Who may commit now, by the order the server names them in.
+    fn ranked(&self, head: u64, but: usize) -> Vec<Vec<u8>> {
+        let on = (0..self.apps.len()).filter(|n| *n != but && !self.away.contains(n));
+        let on = on.filter(|n| !self.armed || !self.breakers().contains(n));
+        let mut on: Vec<_> = on.map(|n| self.apps[n].device.device_key()).collect();
+        on.sort_by_key(|d| committer_order(self.channel, head, d));
+        on.iter().take(8).map(|d| d.to_vec()).collect()
+    }
+
+    /// How long one more change of `by`'s waits, if there were too many.
+    fn too_many(&mut self, by: usize) -> Option<u64> {
+        if !self.s.paced || self.s.members > PACED_DEVICES {
+            return None;
+        }
+        let pace = |n: usize| match n == 0 || (self.s.managing && self.breakers().contains(&n)) {
+            true => PACE_MANAGING,
+            false => PACE,
+        };
+        let (most, each) = pace(by);
+        let used = |n: usize, one: u64| {
+            let (most, each) = pace(n);
+            let left = self
+                .server
+                .full_at
+                .get(&n)
+                .map_or(0, |at| at.saturating_sub(self.now));
+            left.saturating_sub(one * each) as f64 / (most * each) as f64
+        };
+        if let Some((who, at)) = self.server.started
+            && who != by
+            && self.now < at + STANDS_MS
+            && used(who, 1) <= used(by, 0)
+        {
+            return Some(at + STANDS_MS - self.now);
+        }
+        let full_at = self.server.full_at.entry(by).or_default();
+        let next = (*full_at).max(self.now) + each;
+        if next > self.now + most * each {
+            self.server.refused += 1;
+            return Some(next - self.now - most * each);
+        }
+        *full_at = next;
+        None
+    }
+
+    fn stores(&mut self, by: usize, bytes: usize) -> bool {
+        let left = self.server.stored.entry(by);
+        let left = left.or_insert(Left(STORE_BYTES, self.now));
+        let may = left.take(STORE_BYTES, bytes as f64, self.now);
+        self.server.over_store += usize::from(!may);
+        may
+    }
+
+    /// Orders a change as the server does, or says why not, and for how long.
+    fn order(&mut self, by: usize, c: &pb::SubmitCommit) -> Result<u64, (ErrorCode, u64)> {
+        let (id, inner) = commit_frame(&c.commit).ok_or((ErrorCode::Malformed, 0))?;
+        let (_, start) = parse_group_id(&id).ok_or((ErrorCode::Malformed, 0))?;
+        let s = &self.server;
+        if c.epoch != s.epoch
+            || start + inner != c.epoch
+            || (start != s.start && (start != s.epoch || inner != 0))
+        {
+            return Err((ErrorCode::StaleEpoch, 0));
+        }
+        if let Some(wait) = self.too_many(by) {
+            return Err((ErrorCode::RateLimited, wait));
+        }
+        let bytes = c.commit.len() + c.welcome.len() + c.tree.len();
+        if !self.stores(by, bytes) {
+            return Err((ErrorCode::RateLimited, 60_000));
+        }
+        if start != self.server.start && self.back.contains_key(&by) {
+            self.starts_back += 1;
+        }
         let s = &mut self.server;
-        if c.epoch != s.epoch || start + inner != c.epoch {
-            return Err(ErrorCode::StaleEpoch);
-        }
-        if start != s.start && (start != s.epoch || inner != 0) {
-            return Err(ErrorCode::StaleEpoch);
-        }
-        if let Some(Pace(burst, each)) = self.s.pace.filter(|_| by != 0) {
-            let full_at = s.full_at.entry(by).or_default();
-            let next = (*full_at).max(self.now) + each;
-            if next > self.now + burst * each {
-                s.refused += 1;
-                return Err(ErrorCode::RateLimited);
-            }
-            *full_at = next;
-        }
         if start != s.start || s.epoch == 0 {
             self.starts.push(self.now);
+            s.started = Some((by, self.now));
         }
         (s.start, s.head) = (start, c.head_sequence);
         s.commits.push(pb::GroupCommit {
@@ -308,14 +457,14 @@ impl World {
             has_welcome: !c.welcome.is_empty(),
             ..Default::default()
         }));
-        let breaker = by >= self.apps.len() - self.s.breakers;
+        let breaker = self.breakers().contains(&by);
         self.server.by_breaker = breaker;
         if self.armed
             && !breaker
             && self.s.how != Break::TakeOut
             && !matches!(self.s.how, Break::Blind(_))
         {
-            for n in self.apps.len() - self.s.breakers..self.apps.len() {
+            for n in self.breakers() {
                 // It hears of it, and answers.
                 self.put(self.now + Self::way() * 2, What::Breaks(n));
             }
@@ -335,11 +484,18 @@ impl World {
                 let s = &self.server;
                 let from = s.commits.iter().filter(|c| c.epoch >= g.from_epoch);
                 let most = if g.limit == 0 { 100 } else { g.limit as usize };
+                let mut bytes = 0;
+                let fits = |c: &&pb::GroupCommit| {
+                    let first = bytes == 0;
+                    bytes += c.commit.len();
+                    first || bytes <= PAGE_BYTES
+                };
                 Reply::Commits(pb::Commits {
-                    commits: from.take(most).cloned().collect(),
+                    commits: from.take(most).take_while(fits).cloned().collect(),
                     epoch: s.epoch,
                     head_sequence: s.head,
                     start: s.start,
+                    paced: self.s.paced && self.s.members <= PACED_DEVICES,
                     ..Default::default()
                 })
             }
@@ -351,12 +507,18 @@ impl World {
                 }
                 None => refuse(ErrorCode::NotFound),
             },
-            Request::ClaimKeyPackage(c) => match self.server.packages.get_mut(&c.device_key) {
-                Some((some, last)) => Reply::KeyPackage(pb::KeyPackage {
-                    package: some.pop().unwrap_or_else(|| last.clone()),
-                }),
-                None => refuse(ErrorCode::NotFound),
-            },
+            Request::ClaimKeyPackage(c) => {
+                let left = self.server.one_time.entry((n, c.device_key.clone()));
+                let left = left.or_insert(Left(ONE_TIME, self.now));
+                let one = left.take(ONE_TIME, 1.0, self.now);
+                match self.server.packages.get_mut(&c.device_key) {
+                    Some((some, last)) => Reply::KeyPackage(pb::KeyPackage {
+                        package: (one.then(|| some.pop()).flatten())
+                            .unwrap_or_else(|| last.clone()),
+                    }),
+                    None => refuse(ErrorCode::NotFound),
+                }
+            }
             Request::PublishKeyPackages(p) => {
                 let key = self.apps[n].device.device_key().to_vec();
                 self.server
@@ -385,11 +547,18 @@ impl World {
             }
             Request::SubmitCommit(c) => match self.order(n, &c) {
                 Ok(epoch) => Reply::CommitAccepted(pb::CommitAccepted { epoch }),
-                Err(code) => refuse(code),
+                Err((code, wait)) => Reply::Error(pb::Error {
+                    code: code.into(),
+                    wait_ms: u32::try_from(wait).unwrap(),
+                    ..Default::default()
+                }),
             },
             Request::SendMessage(m) => {
                 if m.epoch != self.server.epoch {
                     return refuse(ErrorCode::StaleEpoch);
+                }
+                if !self.stores(n, m.envelope.len()) {
+                    return refuse(ErrorCode::RateLimited);
                 }
                 let id = self.server.messages.len() as u64 + 1;
                 let stored = pb::StoredMessage {
@@ -429,15 +598,31 @@ impl World {
                     ..Default::default()
                 })
             }
-            // Whoever is first answers a request for keys.
+            // Whoever is first answers a request for keys, for a while.
             Request::ClaimKeyringRequest(k) => {
-                if self.server.answered.insert(k.message_id) {
-                    Reply::Ok(pb::Empty {})
-                } else {
-                    refuse(ErrorCode::AlreadyDone)
+                let until = self.server.answered.entry(k.message_id).or_default();
+                if self.now < *until {
+                    return refuse(ErrorCode::AlreadyDone);
                 }
+                *until = self.now + CLAIM_MS;
+                Reply::Ok(pb::Empty {})
             }
-            Request::AddAnew(_) | Request::Attest(_) => Reply::Ok(pb::Empty {}),
+            Request::AddAnew(a) => {
+                let left = self.server.anew.entry(n);
+                let left = left.or_insert(Left(ANEW_ASKS, self.now));
+                if !left.take(ANEW_ASKS, 1.0, self.now) {
+                    return refuse(ErrorCode::RateLimited);
+                }
+                let head_sequence = self.server.head;
+                self.tell_all(E::ToAddAnew(pb::ToAddAnew {
+                    group: a.group,
+                    device: self.apps[n].device.device_key().to_vec(),
+                    head_sequence,
+                    ranked: self.ranked(head_sequence, n),
+                }));
+                Reply::Ok(pb::Empty {})
+            }
+            Request::Attest(_) => Reply::Ok(pb::Empty {}),
             Request::GetAttestations(_) => Reply::Attestations(pb::Attestations::default()),
             other => {
                 if self.trace {
@@ -472,11 +657,9 @@ impl World {
         };
         match self.order(n, &submit) {
             Ok(_) => self.breaks += 1,
-            Err(ErrorCode::RateLimited) => {
+            Err((ErrorCode::RateLimited, wait)) => {
                 if !matches!(self.s.how, Break::Blind(_)) {
-                    let wait = self.server.full_at[&n] - self.now;
-                    let Pace(burst, each) = self.s.pace.unwrap();
-                    self.put(self.now + wait - (burst - 1) * each, What::Breaks(n));
+                    self.put(self.now + wait, What::Breaks(n));
                 }
             }
             // Somebody was faster: again, if that was an honest app.
@@ -550,8 +733,9 @@ impl World {
         self.now = at;
         // The breaker's own app does nothing any more, but where it is what
         // makes the breaks.
-        let honest = self.apps.len() - self.s.breakers;
-        let gone = |n: usize| self.armed && self.s.how != Break::TakeOut && n >= honest;
+        let breaks = |n: &usize| self.armed && self.breakers().contains(n);
+        let gone =
+            |n: usize| self.away.contains(&n) || (self.s.how != Break::TakeOut && breaks(&n));
         if let What::ToServer(n, _) | What::ToApp(n, _) | What::Tick(n) = &self.what[&id]
             && gone(*n)
         {
@@ -585,8 +769,9 @@ impl World {
                     self.after(n);
                 }
             }
+            What::Returns(n) => self.returns(n),
             What::Writes => {
-                let honest = self.apps.len() - self.s.breakers;
+                let honest = self.honest();
                 let by = random_below(honest as u64) as usize;
                 let body = format!("text {}", self.texts.len());
                 self.apps[by].send_text(self.channel, &body, at);
@@ -607,6 +792,43 @@ impl World {
         true
     }
 
+    /// Opens or closes the app of somebody who isn't here all the time.
+    fn returns(&mut self, n: usize) {
+        let who = self.apps[n].identity();
+        let mut online = self.apps[0].online.clone();
+        let opens = self.away.remove(&n);
+        if opens {
+            online.insert(who);
+        } else {
+            online.remove(&who);
+            self.away.insert(n);
+            self.back.remove(&n);
+            self.apps[n].disconnected();
+            self.apps[n].take();
+            self.woken_at[n] = None;
+        }
+        for e in &mut self.apps {
+            e.online.clone_from(&online);
+        }
+        // Open for two minutes, and closed for five to ten.
+        let after = if opens {
+            120_000
+        } else {
+            300_000 + random_below(300_000)
+        };
+        self.put(self.now + after, What::Returns(n));
+        if opens {
+            let e = &mut self.apps[n];
+            e.set_time(self.now);
+            (e.signed_in, e.names_key_looked) = (true, true);
+            (e.presence_known, e.published) = (true, true);
+            e.sync_slot(self.channel);
+            e.pump();
+            self.back.insert(n, self.now);
+            self.after(n);
+        }
+    }
+
     fn run(&mut self, ms: u64) {
         let until = self.now + ms;
         while self.step(until) {}
@@ -614,14 +836,19 @@ impl World {
 
     /// Everyone in the group, and talking.
     fn settle(&mut self) {
+        // Something to say, so that the first starts the group at once,
+        // and time to ask for each device's keys.
+        self.apps[0].send_text(self.channel, "hello", self.now);
+        let first = 60_000 + 100 * self.apps.len() as u64;
         for n in 0..self.apps.len() {
             let channel = self.channel;
             self.apps[n].sync_slot(channel);
             self.apps[n].pump();
             self.after(n);
-            self.run(if n == 0 { 60_000 } else { 100 });
+            self.run(if n == 0 { first } else { 100 });
         }
-        self.run(90_000);
+        // Others may have begun one as well.
+        self.run(first + 30_000);
         let epoch = self.server.epoch;
         for (n, e) in self.apps.iter().enumerate() {
             let group = e.slots[&self.channel].group.as_ref();
@@ -636,6 +863,10 @@ struct Told {
     read_ms: u64,
     middle_ms: u64,
     never: usize,
+    /// The longest somebody who came back took to be in the group, and how
+    /// many of them started a new one.
+    back_ms: u64,
+    starts_back: usize,
     /// How often the first app was back, and the longest it was out.
     outs: usize,
     out_ms: u64,
@@ -646,11 +877,14 @@ fn broken(s: Setting) -> Told {
     let mut w = World::new(s);
     w.settle();
     (w.bytes, w.starts, w.outs) = (0, vec![], vec![]);
-    let honest = w.apps.len() - s.breakers;
+    let honest = w.honest();
     (w.armed, w.server.by_breaker) = (true, false);
     w.put(w.now, What::Writes);
-    for n in honest..w.apps.len() {
+    for n in w.breakers() {
         w.put(w.now + 5_000 + random_below(3_000), What::Breaks(n));
+    }
+    for n in s.online..w.apps.len() {
+        w.put(w.now, What::Returns(n));
     }
     let end = w.now + s.minutes * 60_000;
     w.run(s.minutes * 60_000);
@@ -671,6 +905,11 @@ fn broken(s: Setting) -> Told {
         middle_ms: sent[sent.len() / 2],
         read_ms: texts.iter().map(|t| until(read(t), t)).max().unwrap(),
         never: texts.iter().filter(|t| t.stored.is_none()).count(),
+        back_ms: (w.returns.iter().copied())
+            .chain(w.back.values().map(|since| end - since))
+            .max()
+            .unwrap_or(0),
+        starts_back: w.starts_back,
         outs: w.outs.len(),
         out_ms: (w.outs.iter().copied())
             .chain(w.out_since.map(|since| end - since))
@@ -679,18 +918,22 @@ fn broken(s: Setting) -> Told {
     };
     let late = texts.iter().filter(|t| read(t).is_none()).count();
     println!(
-        "{s:?}\n  {} breaks, {} new groups, {} MB sent and fetched; {} texts: {} changes refused as too many; waited {:.1} s in the middle, {:.1} s at most, {:.1} s to be read by all; not sent {}, not read by all {late}; the first out {} times, {:.1} s at most; {:?}",
+        "{s:?}\n  {} breaks, {} new groups, {} MB sent and fetched; {} texts: {} changes refused as too many, {} for their size; waited {:.1} s in the middle, {:.1} s at most, {:.1} s to be read by all; not sent {}, not read by all {late}; the first out {} times, {:.1} s at most; {} came back, in {:.1} s at most, and started {} groups; {:?}",
         w.breaks,
         w.starts.len(),
         w.bytes / 1_000_000,
         texts.len(),
         w.server.refused,
+        w.server.over_store,
         told.middle_ms as f64 / 1e3,
         told.sent_ms as f64 / 1e3,
         told.read_ms as f64 / 1e3,
         told.never,
         w.outs.len(),
         told.out_ms as f64 / 1e3,
+        w.returns.len(),
+        told.back_ms as f64 / 1e3,
+        told.starts_back,
         started.elapsed()
     );
     told
@@ -701,7 +944,7 @@ fn number(name: &str, or: u64) -> u64 {
     set.unwrap_or(or)
 }
 
-/// `MEMBERS=30 ONLINE=30 BREAKERS=2 HOW=each cargo test … -- --ignored`
+/// `MEMBERS=30 ONLINE=30 BREAKERS=2 HOW=each RETURNING=5 cargo test … -- --ignored`
 #[test]
 #[ignore = "a measurement: run it by hand, in release"]
 fn how_long_texts_wait_while_a_group_is_broken_all_the_time() {
@@ -711,54 +954,34 @@ fn how_long_texts_wait_while_a_group_is_broken_all_the_time() {
         Ok("blind") => Break::Blind(number("EVERY_MS", 300)),
         _ => Break::Each,
     };
-    let burst = number("BURST", 0);
     broken(Setting {
-        members,
         online: number("ONLINE", members as u64) as usize,
-        breakers: number("BREAKERS", 1) as usize,
-        how,
-        pace: (burst > 0).then(|| Pace(burst, number("EACH_S", 10) * 1000)),
-        minutes: number("MINUTES", 60),
+        managing: number("MANAGING", 0) == 1,
+        paced: number("PACED", 1) == 1,
+        returning: number("RETURNING", 0) as usize,
+        ..Setting::of(
+            members,
+            number("BREAKERS", 1) as usize,
+            how,
+            number("MINUTES", 60),
+        )
     });
-}
-
-/// What the server allows one member, as in delivery.rs.
-fn paced(devices: u64) -> Option<Pace> {
-    Some(Pace(10, (devices / 5).max(10) * 1000))
 }
 
 #[test]
 fn a_member_who_breaks_a_group_all_the_time_delays_texts_and_stops_none() {
-    for (members, breakers, most_ms) in [(3, 1, 30_000), (3, 2, 90_000), (12, 1, 45_000)] {
+    for (members, breakers, most_ms) in [(3, 1, 30_000), (4, 2, 90_000), (12, 1, 45_000)] {
         // Those with a changed app are of the group.
-        let told = broken(Setting {
-            members: members + breakers - 1,
-            online: members + breakers - 1,
-            breakers,
-            how: Break::Each,
-            pace: paced(members as u64),
-            minutes: 10,
-        });
+        let told = broken(Setting::of(members, breakers, Break::Each, 10));
         // One that was never sent counts until the end.
         assert!(told.sent_ms <= most_ms, "a text waited {} ms", told.sent_ms);
     }
 }
 
-/// In a group of more than 64 devices too, where nobody else has a reason to
-/// start another: to them, the one taken out is in it.
 #[test]
 fn someone_taken_out_again_and_again_is_back_within_seconds_each_time() {
-    for (members, online) in [(4, 4), (70, 4)] {
-        let told = broken(Setting {
-            members,
-            online,
-            breakers: 1,
-            how: Break::TakeOut,
-            pace: paced(members as u64),
-            minutes: 5,
-        });
-        assert!(told.outs > 5, "back {} times", told.outs);
-        assert!(told.out_ms <= 45_000, "out for {} ms", told.out_ms);
-        assert!(told.sent_ms <= 90_000, "a text waited {} ms", told.sent_ms);
-    }
+    let told = broken(Setting::of(4, 1, Break::TakeOut, 5));
+    assert!(told.outs > 5, "back {} times", told.outs);
+    assert!(told.out_ms <= 45_000, "out for {} ms", told.out_ms);
+    assert!(told.sent_ms <= 90_000, "a text waited {} ms", told.sent_ms);
 }

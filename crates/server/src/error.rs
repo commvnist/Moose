@@ -13,6 +13,8 @@ pub struct ApiError {
     pub moved_to: Option<Hub>,
     /// With `DeviceRevoked` at sign-in: the document that leaves it out.
     pub newest_document: Option<Box<Signed>>,
+    /// With `RateLimited` to a change of a group: when to come back.
+    pub wait_ms: u32,
 }
 
 impl ApiError {
@@ -22,6 +24,7 @@ impl ApiError {
             message: message.into(),
             moved_to: None,
             newest_document: None,
+            wait_ms: 0,
         }
     }
 
@@ -109,6 +112,7 @@ impl ApiError {
                 .unwrap_or_default(),
             moved_space: self.moved_to.as_ref().map_or(0, |h| h.space),
             newest_document: self.newest_document.as_deref().cloned(),
+            wait_ms: self.wait_ms,
         }
     }
 }

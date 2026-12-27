@@ -5819,9 +5819,19 @@ impl Room {
 
 /// A change to `channel`'s group at `epoch` that nobody can read.
 async fn unreadable_change(client: &mut Client, channel: u64, epoch: u64) -> Result<(), pb::Error> {
+    unreadable_change_of(client, channel, 0, epoch).await
+}
+
+/// The same to the group that began at `start`, or the first of one that does.
+async fn unreadable_change_of(
+    client: &mut Client,
+    channel: u64,
+    start: u64,
+    epoch: u64,
+) -> Result<(), pb::Error> {
     let mut commit = vec![0, 1, 0, 2, 16];
-    commit.extend(moose_core::encryption::group_id(channel, 0));
-    commit.extend(epoch.to_be_bytes());
+    commit.extend(moose_core::encryption::group_id(channel, start));
+    commit.extend((epoch - start).to_be_bytes());
     commit.extend([3, 0, 0, 0]);
     let head_sequence = client.head().await.sequence;
     let submit = pb::SubmitCommit {
@@ -5843,28 +5853,47 @@ async fn one_members_changes_to_a_group_are_paced_and_nobody_elses_are() {
     let [(_, bob), (_, carol)] = &mut room.others[..] else {
         panic!("two others");
     };
+    assert!(room_paced(bob, channel).await);
+    // The first follows the members' joins, and isn't counted.
+    unreadable_change(carol, channel, epoch).await.unwrap();
+    epoch += 1;
     for _ in 0..at_once {
         unreadable_change(bob, channel, epoch).await.unwrap();
         epoch += 1;
     }
     let refused = unreadable_change(bob, channel, epoch).await.unwrap_err();
     assert_eq!(refused.code(), ErrorCode::RateLimited);
+    assert!((5_000..=10_000).contains(&refused.wait_ms), "{refused:?}");
     // One that isn't ordered counts for nothing.
     unreadable_change(carol, channel, epoch).await.unwrap();
     let late = unreadable_change(carol, channel, epoch).await.unwrap_err();
     assert_eq!(late.code(), ErrorCode::StaleEpoch);
     epoch += 1;
-    // Whoever may remove members isn't counted.
+    // Whoever may remove members has more.
     for _ in 0..at_once + 3 {
         let owner = &mut room.client;
         unreadable_change(owner, channel, epoch).await.unwrap();
         epoch += 1;
     }
+    let most = moose_server::delivery::COMMITS_AT_ONCE_MANAGING
+        * moose_server::delivery::COMMIT_EVERY_MANAGING;
+    sqlx::query(
+        "UPDATE commit_pace SET full_at = clock_timestamp() + make_interval(secs => $1)
+         WHERE full_at = (SELECT max(full_at) FROM commit_pace WHERE identity = $2)",
+    )
+    .bind(most)
+    .bind(room.owner.id().as_bytes().as_slice())
+    .execute(&room.server.pool)
+    .await
+    .unwrap();
+    let owner = &mut room.client;
+    let refused = unreadable_change(owner, channel, epoch).await.unwrap_err();
+    assert!((1..=5_000).contains(&refused.wait_ms), "{refused:?}");
     let counted: i64 = sqlx::query_scalar("SELECT count(*) FROM commit_pace")
         .fetch_one(&room.server.pool)
         .await
         .unwrap();
-    assert_eq!(counted, 2);
+    assert_eq!(counted, 3);
     // Ten seconds on there is one more.
     sqlx::query("UPDATE commit_pace SET full_at = full_at - interval '10 seconds'")
         .execute(&room.server.pool)
@@ -5878,13 +5907,54 @@ async fn one_members_changes_to_a_group_are_paced_and_nobody_elses_are() {
     assert_eq!(refused.code(), ErrorCode::RateLimited);
 }
 
+async fn room_paced(client: &mut Client, channel: u64) -> bool {
+    let ask = pb::GetCommits {
+        channel,
+        limit: 1,
+        ..Default::default()
+    };
+    match client.request(Request::GetCommits(ask)).await.unwrap() {
+        Reply::Commits(page) => page.paced,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_new_group_stands_for_seconds_against_who_changed_as_much_and_not_against_others() {
+    let mut room = Room::of(2).await;
+    let channel = room.channel;
+    let [(_, bob), (_, carol)] = &mut room.others[..] else {
+        panic!("two others");
+    };
+    unreadable_change(bob, channel, 1).await.unwrap();
+    // Carol's first, which starts a group.
+    unreadable_change_of(carol, channel, 2, 2).await.unwrap();
+    let answer = unreadable_change_of(bob, channel, 2, 3).await;
+    let refused = answer.unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::RateLimited);
+    assert!((1..=3_000).contains(&refused.wait_ms), "{refused:?}");
+    sqlx::query("UPDATE commit_pace SET started_at = started_at - interval '3 seconds'")
+        .execute(&room.server.pool)
+        .await
+        .unwrap();
+    let [(_, bob), (_, carol)] = &mut room.others[..] else {
+        panic!("two others");
+    };
+    for epoch in 3..6 {
+        unreadable_change_of(bob, channel, 2, epoch).await.unwrap();
+    }
+    // Who made fewer changes needn't wait for one that Bob starts.
+    unreadable_change_of(bob, channel, 6, 6).await.unwrap();
+    unreadable_change_of(carol, channel, 6, 7).await.unwrap();
+}
+
 // -- Tokens of an account that ended ----------------------------------------
 
 #[tokio::test]
 async fn who_manages_the_community_is_asked_to_end_the_tokens_of_a_suspended_member() {
     let mut room = Room::of(1).await;
     let (channel, epoch) = (room.channel, 1);
-    make_strangers_account(&room.server, &room.others[0].0, "eve").await;
+    make_home_account(&room.server, &room.others[0].0, "eve").await;
     let (answer, tokens) = fetch_tokens(&mut room.others[0].1, &[(Class::Send, channel, 2)]).await;
     let asked = async |client: &mut Client, within| {
         let ask =
@@ -5922,7 +5992,7 @@ async fn who_manages_the_community_is_asked_to_end_the_tokens_of_a_suspended_mem
     assert!(!asked(&mut room.client, 1_500).await);
     // Nor are members who manage nothing, ever.
     let mut more = Room::of(2).await;
-    make_strangers_account(&more.server, &more.others[0].0, "eve").await;
+    make_home_account(&more.server, &more.others[0].0, "eve").await;
     moose_server::operator::suspend(&more.server.pool, "eve")
         .await
         .unwrap();
@@ -5950,7 +6020,7 @@ async fn devices_a_member_goes_on_removing_leave_room_to_end_a_suspended_members
         DocumentContent, MAX_REVOKED, issue_device_certificate, revoke_device, sign_document,
     };
     let mut room = Room::of(2).await;
-    make_strangers_account(&room.server, &room.others[1].0, "eve").await;
+    make_home_account(&room.server, &room.others[1].0, "eve").await;
     let end = || Change::SetCommunity(pb::SetCommunity::default());
     let lost: Vec<_> = (0..4).map(|_| SigningKey::generate().public()).collect();
     let (who, client) = &mut room.others[0];
