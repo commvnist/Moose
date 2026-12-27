@@ -139,7 +139,7 @@ import { AddFirst, PasteLink } from "./HomeScreen";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
 import { arrivedWith, forgetDoor, openedAt } from "./arrive";
 import { stirred, whenQuiet } from "./quiet";
-import { isRefusedInvite } from "./refusal";
+import { INVITE_AGAIN_MS, isRefusedInvite, isToWait } from "./refusal";
 import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseFriendLink, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./links";
 import { JoinInApp, OfferApp, doorTo } from "./InApp";
 import { SearchDialog } from "./SearchDialog";
@@ -1824,7 +1824,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           : { move: true };
   const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
   /// `refused`: the server turned the invite itself down.
-  const [previewError, setPreviewError] = useState<{ says: string; refused: boolean } | null>(null);
+  const [previewError, setPreviewError] = useState<{ says: string; refused: boolean; waits: boolean } | null>(null);
   const [looking, setLooking] = useState(false);
   // Whether the setup link still works; null until the server said.
   const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
@@ -1855,7 +1855,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           if (p.movedTo) location.replace(p.movedTo);
           else setPreview(p);
         },
-        (e: Error) => setPreviewError({ says: e.message, refused: isRefusedInvite(e) }),
+        (e: Error) => setPreviewError({ says: e.message, refused: isRefusedInvite(e), waits: isToWait(e) }),
       )
       .finally(() => setLooking(false));
   }
@@ -1869,6 +1869,11 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     }
     void passkeysLikely().then(setPasskeyOffered);
   }, [route]);
+  useEffect(() => {
+    if (!previewError?.waits || route.page !== "invite") return;
+    const timer = setTimeout(() => lookUp(route.code), INVITE_AGAIN_MS);
+    return () => clearTimeout(timer);
+  }, [previewError]);
 
   const name = displayName.trim();
   const community = communityName.trim();
@@ -2756,6 +2761,7 @@ function JoinDialog({
   const [working, setWorking] = useState(false);
   const [again, setAgain] = useState(false);
   const [looking, setLooking] = useState(false);
+  const [toWait, setToWait] = useState<Error | null>(null);
   function look() {
     setLooking(true);
     client
@@ -2763,16 +2769,23 @@ function JoinDialog({
       .then(
         (p) => {
           setError(null);
+          setToWait(null);
           setPreview(p);
         },
         (e: Error) => {
           setAgain(!isRefusedInvite(e));
+          setToWait(isToWait(e) ? e : null);
           setError(e.message);
         },
       )
       .finally(() => setLooking(false));
   }
   useEffect(look, [host, code]);
+  useEffect(() => {
+    if (!toWait) return;
+    const timer = setTimeout(look, INVITE_AGAIN_MS);
+    return () => clearTimeout(timer);
+  }, [toWait]);
   async function join() {
     onJoin?.();
     setWorking(true);

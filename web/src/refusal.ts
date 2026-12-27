@@ -34,6 +34,12 @@ export function refusalIn(body: string, who: string, status: number, next?: stri
 const OF_THE_INVITE = new Set(["MALFORMED", "NOT_FOUND", "ENTRY_REFUSED", "NOT_PERMITTED", "BANNED", "SPACE_MOVED"]);
 export const isRefusedInvite = (error: unknown) => OF_THE_INVITE.has((error as { code?: string } | null)?.code ?? "");
 
+/// Whether a server asked to wait with an invite: one put back to a backup
+/// collects what changed since, for some minutes.
+export const isToWait = (error: unknown) => (error as { code?: string } | null)?.code === "RATE_LIMITED";
+/// When such an invite is looked up again.
+export const INVITE_AGAIN_MS = 30_000;
+
 export async function refusalOf(response: Response, who: string, next?: string): Promise<string> {
   return refusalIn(await response.text().catch(() => ""), who, response.status, next);
 }
