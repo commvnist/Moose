@@ -2209,3 +2209,79 @@ async fn a_setup_link_works_after_restarts_until_another_is_made_or_the_server_i
     assert_eq!(server.claim_token, None);
     assert!(!holds(&server, &newer).await);
 }
+
+/// A few thousand people signing in at once wait seconds for the database,
+/// each told of all the others meanwhile. One closed for falling behind
+/// would only come again.
+#[tokio::test]
+async fn a_connection_that_waits_for_the_database_misses_no_event_and_stays_open() {
+    const EVENTS: u64 = 5_000;
+    let (server, owner, mut client) = founded().await;
+    let general = Change::CreateChannel(pb::CreateChannel {
+        name: "general".into(),
+        ..Default::default()
+    });
+    let general = client.entry(&owner.identity, general).await;
+    client.submit(general).await.unwrap();
+    let tell = async |waiting: &str| {
+        let sql = "SELECT count(*) > 0 FROM pg_stat_activity WHERE datname = current_database()
+                     AND wait_event_type = 'Lock' AND query LIKE $1";
+        while !sqlx::query_scalar::<_, bool>(sql)
+            .bind(format!("%{waiting}%"))
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        for id in 1..=EVENTS {
+            let event = pb::StoredMessage {
+                id,
+                ..Default::default()
+            };
+            let event = pb::event::Event::Message(event);
+            let out = moose_server::Outgoing::to_identity(owner.id(), event);
+            server.app.events.send_here(out);
+            if id % 100 == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+    };
+    let held = async |table: &str| {
+        let mut tx = server.pool.begin().await.unwrap();
+        let lock = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        sqlx::query(sqlx::AssertSqlSafe(lock))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    };
+    let all_told = async |client: &mut Client| {
+        for id in 1..=EVENTS {
+            let told = client.event_where(|e| match e {
+                pb::event::Event::Message(m) => Some(m.id),
+                _ => None,
+            });
+            assert_eq!(told.await, id);
+        }
+    };
+    // As it asks for something.
+    let tx = held("messages").await;
+    let ask = Request::GetHistory(pb::GetHistory {
+        channel: 1,
+        ..Default::default()
+    });
+    let (_, ()) = tokio::join!(client.request(ask), async {
+        tell("FROM messages m").await;
+        tx.commit().await.unwrap();
+    });
+    all_told(&mut client).await;
+    drop(client);
+    // As it signs in.
+    let tx = held("key_packages").await;
+    let ((mut client, _), ()) = tokio::join!(Client::login(&server, &owner), async {
+        tell("key_packages").await;
+        tx.commit().await.unwrap();
+    });
+    all_told(&mut client).await;
+}

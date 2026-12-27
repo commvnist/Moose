@@ -29,6 +29,7 @@ pub mod front;
 pub mod fuzzing;
 pub mod gateway;
 pub mod health;
+mod hearing;
 pub mod helpers;
 pub mod host;
 pub mod identity;

@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, oneshot};
 use crate::App;
 use crate::community::{CommunityService, Failure, prefix, site};
 use crate::error::{ApiError, ServerError};
+use crate::hearing::Hearing;
 use crate::identity::{self, LoginError, Session};
 use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::presence::{Connected, InUse};
@@ -986,45 +987,49 @@ async fn run(
     let session_id: [u8; 16] = random_bytes();
     // Subscribed before the head is read, so no entry falls between them; an
     // entry seen both in the head and as an event is harmless.
-    let mut events = app.events.subscribe();
+    let mut events = Hearing::new(app.events.subscribe(), session.identity, session.device);
     let mut resets = app.events.resets();
     let mut returns = app.events.returns();
-    let _connected = Connected::new(&app, session.identity, said).await;
-    let mut in_use = match crate::account::at_home(&app.pool, &session.identity).await {
-        Ok(at_home) => at_home.then(|| InUse::new(&app, session.identity)),
-        Err(e) => {
-            tracing::warn!(error = %e, "whether a connection's account is at home here couldn't be read; it doesn't count as in use");
-            None
+    let greeted = async {
+        let connected = Connected::new(&app, session.identity, said).await;
+        let in_use = match crate::account::at_home(&app.pool, &session.identity).await {
+            Ok(at_home) => at_home.then(|| InUse::new(&app, session.identity)),
+            Err(e) => {
+                tracing::warn!(error = %e, "whether a connection's account is at home here couldn't be read; it doesn't count as in use");
+                None
+            }
+        };
+        let member = app.community.is_member(&session.identity).await;
+        let (last_resort_held, key_packages_held) =
+            crate::delivery::key_packages_held(&app.pool, 0, &session.device).await;
+        let ready = pb::Ready {
+            session: session_id.to_vec(),
+            member,
+            head: app.community.head().await,
+            needs_founding: !app.community.is_founded().await,
+            shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
+            // A failover of this server's own community that won against it,
+            // told only to members, as for a conversation (`opened_ready`).
+            superseded: app.community.superseded().filter(|_| member),
+            lost_branch: None,
+            last_resort_held,
+            key_packages_held,
+            message_timer: true,
+            server_time: now_seconds(),
+            door: door_for(&app, &app.community, member, &session.identity).await,
+            statuses: true,
+            hidden: crate::status::opened(&app, &app.community, &session.identity).await,
+            max_file: app.media.max_file(),
+        };
+        if through_door
+            && member
+            && let Err(e) = crate::doors::let_in(&app, &session.identity).await
+        {
+            tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
         }
+        (connected, in_use, ready)
     };
-    let member = app.community.is_member(&session.identity).await;
-    let (last_resort_held, key_packages_held) =
-        crate::delivery::key_packages_held(&app.pool, 0, &session.device).await;
-    let ready = pb::Ready {
-        session: session_id.to_vec(),
-        member,
-        head: app.community.head().await,
-        needs_founding: !app.community.is_founded().await,
-        shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
-        // A failover of this server's own community that won against it,
-        // told only to members, as for a conversation (`opened_ready`).
-        superseded: app.community.superseded().filter(|_| member),
-        lost_branch: None,
-        last_resort_held,
-        key_packages_held,
-        message_timer: true,
-        server_time: now_seconds(),
-        door: door_for(&app, &app.community, member, &session.identity).await,
-        statuses: true,
-        hidden: crate::status::opened(&app, &app.community, &session.identity).await,
-        max_file: app.media.max_file(),
-    };
-    if through_door
-        && member
-        && let Err(e) = crate::doors::let_in(&app, &session.identity).await
-    {
-        tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
-    }
+    let (_connected, mut in_use, ready) = events.during(greeted).await;
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await?;
 
@@ -1065,12 +1070,12 @@ async fn run(
                 line.heard();
                 // Before each frame, a ping too, so nobody keeps a member's
                 // place long after leaving or being removed.
-                match account.vouches(&app, &session.identity).await {
+                match events.during(account.vouches(&app, &session.identity)).await {
                     Ok(vouched) if socket.recount(&app.sockets, ip, vouched).is_err() => {
                         // First what is on its way, as that it was removed.
                         let told = async {
-                            while let Ok(out) = events.recv().await {
-                                if opened.contains(&out.space) && out.reaches(&session.identity, &session.device) {
+                            while let Ok(out) = events.next().await {
+                                if opened.contains(&out.space) {
                                     tx.send(WsMessage::Binary(out.frame.clone())).await?;
                                 }
                             }
@@ -1137,7 +1142,7 @@ async fn run(
                 let space = if request.space == 0 {
                     None
                 } else if opening || opened.contains(&request.space) {
-                    match app.spaces.lookup(request.space).await {
+                    match events.during(app.spaces.lookup(request.space)).await {
                         Ok(Lookup::Served(space)) => Some(space),
                         // One being moved here is served once its move lands.
                         Ok(Lookup::Landing) => {
@@ -1208,7 +1213,7 @@ async fn run(
                             tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
                         }
                         let ready =
-                            opened_ready(&app, community, &session, session_id.to_vec())
+                            events.during(opened_ready(&app, community, &session, session_id.to_vec()))
                                 .await;
                         to.reply(request.request_id, Reply::Ready(ready))
                     };
@@ -1226,7 +1231,7 @@ async fn run(
                     {
                         let open = matches!(&request.request, Some(Request::GetWelcome(w)) if w.open && !w.call);
                         match LargeReply::reserve(&app, session.identity) {
-                            Some(slot) => Some(slot.acquire(open).await?),
+                            Some(slot) => Some(events.during(slot.acquire(open)).await?),
                             None => {
                                 let busy = ApiError::new(
                                     ErrorCode::RateLimited,
@@ -1246,7 +1251,7 @@ async fn run(
                 );
                 let request_id = request.request_id;
                 let joins = request.space == 0 && matches!(request.request, Some(Request::SubmitEntry(_)));
-                let response = respond(&app, community, &session, ip, request).await;
+                let response = events.during(respond(&app, community, &session, ip, request)).await;
                 // A join this connection made is stored: others behind its
                 // address may be waiting for the place.
                 if joins && app.community.is_member(&session.identity).await {
@@ -1268,10 +1273,10 @@ async fn run(
                 tx.send(frame).await?;
                 drop(held);
             }
-            event = events.recv() => {
+            event = events.next() => {
                 match event {
                     Ok(out) => {
-                        if opened.contains(&out.space) && out.reaches(&session.identity, &session.device) {
+                        if opened.contains(&out.space) {
                             tx.send(WsMessage::Binary(out.frame.clone())).await?;
                         }
                     }

@@ -45,6 +45,7 @@ use crate::community::CommunityService;
 use crate::doors::Give;
 use crate::error::ApiError;
 use crate::gateway::{self, AssemblySlot, To, client_ip, now_seconds};
+use crate::hearing::Hearing;
 use crate::identity::{self, Session};
 use crate::limits::Episodes;
 use crate::presence::Connected;
@@ -485,19 +486,26 @@ pub async fn listen(
     app.missed.back(space, &r.session.device);
     // Subscribed before the head is read, as a connection is, so no
     // event falls between them.
-    let events = app.events.subscribe();
+    let mut events = Hearing::new(app.events.subscribe(), r.session.identity, r.session.device);
     let resets = app.events.resets();
     let returns = app.events.returns();
-    let connected = Connected::new(&app, r.session.identity, pb::Hidden::NotKnown).await;
+    let connected = events
+        .during(Connected::new(
+            &app,
+            r.session.identity,
+            pb::Hidden::NotKnown,
+        ))
+        .await;
     let opened = gateway::Opened::only(app.events.clone(), r.session.device, space);
     let community = &r.service;
-    let ready = gateway::opened_ready(
-        &app,
-        community,
-        &r.session,
-        crate::random_bytes::<16>().to_vec(),
-    )
-    .await;
+    let ready = events
+        .during(gateway::opened_ready(
+            &app,
+            community,
+            &r.session,
+            crate::random_bytes::<16>().to_vec(),
+        ))
+        .await;
     let first = To(space)
         .reply(r.frame.request_id, pb::response::Result::Ready(ready))
         .into_data();
@@ -684,7 +692,7 @@ impl Stream {
     async fn run(
         mut self,
         first: Bytes,
-        mut events: tokio::sync::broadcast::Receiver<Arc<crate::Outgoing>>,
+        mut events: Hearing,
         mut resets: tokio::sync::watch::Receiver<u64>,
         mut returns: tokio::sync::broadcast::Receiver<Arc<crate::bus::Rejoined>>,
         mut revocations: tokio::sync::broadcast::Receiver<Arc<crate::bus::Revoked>>,
@@ -709,10 +717,9 @@ impl Stream {
             tokio::time::interval_at(tokio::time::Instant::now() + KEEPALIVE, KEEPALIVE);
         loop {
             tokio::select! {
-                event = events.recv() => match event {
+                event = events.next() => match event {
                     Ok(out) => {
                         if out.space == self.space
-                            && out.reaches(&self.session.identity, &self.session.device)
                             && !send(framed(&out.frame)).await
                         {
                             return;
