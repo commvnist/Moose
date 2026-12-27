@@ -15963,6 +15963,9 @@ test("in channels a server let someone open, words wait and a call is left, unti
     const speaks = (p: Page, name: string) => p.getByRole("list", { name: "In General" }).locator("li.speaking", { hasText: name });
     await page.getByRole("button", { name: "Join General", exact: true }).click();
     await expect(bar).toContainText("Connected", { timeout: 30_000 });
+    // It came where Mallory pressed on #attic just now: a press within half a
+    // second of that is dropped as the second of a double one (ui/presses.ts).
+    await mallory.page.waitForTimeout(1_000);
     await mallory.page.getByRole("button", { name: "Join General", exact: true }).click();
     await expect(bar).toContainText("You left the call", { timeout: 30_000 });
     await expect(bar).toContainText("Mallory let people into General, a channel Mallory couldn't see. You left, so they don't hear you. Mallory can see it now.");
