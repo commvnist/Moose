@@ -8981,7 +8981,7 @@ test("the recovery key alone sets a password only for the account it was made fo
     const recovery = (await keptAccount(owner)).recovery as string;
     const items = () => sql("SELECT string_agg(item, ' ' ORDER BY item) FROM vault_items WHERE item LIKE 'wrap/%'");
     await expect.poll(items, { timeout: 30_000 }).toBe("wrap/password wrap/recovery wrap/recovery/identity");
-    // Another identity's vault, which the key's public half is enough to seal.
+    // Another account.
     const keys = await core();
     const host = new URL(origin).hostname;
     const other = JSON.parse(keys.new_identity("Quinn", "quinn", host, "phone", Date.now())) as Record<"identitySeed" | "document" | "recovery", string>;

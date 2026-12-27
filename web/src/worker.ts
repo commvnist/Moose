@@ -14804,7 +14804,7 @@ async function signInRecovery(asTyped: string, recovery: string, password: strin
     const held = own && (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "identity", own.ciphertext))) as { identitySeed: string });
     const given = held ? public_key_of(held.identitySeed) : null;
     if (identity && given !== identity) throw new Problem(OTHER_ACCOUNT);
-    // Anyone can seal a vault of their own making to the key's public half.
+    // That it opens doesn't say whose account it is.
     const said = saidOfAccount(items, recovery);
     const here = said !== "wrong" && said?.home === location.hostname && said.name === session.name;
     if (said === "wrong" || (here && said.identity !== given)) throw new Problem(NOT_ITS_ACCOUNT);
