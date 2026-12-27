@@ -240,8 +240,11 @@ test("a file added in a thread waits there, and no message of the channel takes 
   const waiting = page.getByRole("list", { name: "Files to send" }).getByRole("listitem");
   const lost = page.getByText(/has to be chosen again|have to be chosen again/);
   const start = async () => {
-    await page.locator('[data-message="30"]').hover();
-    await page.getByRole("button", { name: "Reply in thread" }).click();
+    // A row drawn anew under a pointer that rests isn't pointed at yet.
+    await expect(async () => {
+      await page.locator('[data-message="30"]').hover({ timeout: 2_000 });
+      await page.getByRole("button", { name: "Reply in thread" }).click({ timeout: 2_000 });
+    }).toPass();
     await expect(field).toHaveAccessibleName("Reply in thread");
   };
   const channel = async () => {
@@ -1206,10 +1209,7 @@ test("a chosen picture's address lasts only for as long as it shows", async ({ p
   });
   await open(page, "n=30&channels=3");
   const kept = () => page.evaluate(() => (window as unknown as { kept: Set<string> }).kept.size);
-  await page.evaluate(() => (window as unknown as { fake: Fake }).fake.answer({ attach: "up1" }));
-  const upload = { id: "up1", channel: 1, name: "a.png", sent: 0, total: 9, ready: false };
   await page.locator('input[type="file"]').first().setInputFiles({ name: "a.png", mimeType: "image/png", buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64") });
-  await page.evaluate((u) => (window as unknown as { fake: Fake }).fake.set({ uploads: [u] as never }), upload);
   await expect(page.locator(".upload-picture img")).toBeVisible();
   const shown = await kept();
   // Its channel gone with it, no one takes it out.

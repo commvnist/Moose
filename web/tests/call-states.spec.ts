@@ -5,7 +5,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import type { CallEvent, Channel, Member, Screen, View } from "../src/protocol";
 import { watchConsole } from "./console";
-import { MOBILE } from "./engine";
+import { FIREFOX, MOBILE } from "./engine";
 import { permissionsOf } from "./fake/permissions";
 import { baseScreen } from "./fake/screen";
 
@@ -641,6 +641,7 @@ test("no microphone opens once the call is over, whatever the browser says of th
 });
 
 test("push to talk is heard through strong noise suppression, and only while the key is held", async ({ page }) => {
+  test.skip(FIREFOX, "Firefox filters nothing on a machine without a sound device");
   await page.addInitScript(() => localStorage.setItem("moose.voice", JSON.stringify({ mode: "ptt", talkKey: "F8", noise: "strong" })));
   const app = await open(page);
   await app.call();
