@@ -4959,11 +4959,12 @@ test("a message tried again gives back the room of its files where one of them f
 });
 
 /// Has the messages' database say it is damaged until it is deleted: it
-/// doesn't open ("shut"), or the message `torn` can't be read. `stops`: what
-/// a repair does to it never ends, once it was deleted or before.
-const damaged = ({ worker }: Tab, torn: number | "shut", stops: "after" | "before" | null = null) =>
+/// doesn't open ("shut"), or the message `torn` can't be read, nor with
+/// `keys` any list of keys it is in. `stops`: what a repair does to it never
+/// ends, once it was deleted or before.
+const damaged = ({ worker }: Tab, torn: number | "shut", stops: "after" | "before" | null = null, keys = false) =>
   worker.evaluate(
-    ([torn, stops]) => {
+    ([torn, stops, keys]) => {
       let bad = true;
       const broken = () => {
         const failed: any = { error: new DOMException("Internal error.", "UnknownError") };
@@ -4982,7 +4983,7 @@ const damaged = ({ worker }: Tab, torn: number | "shut", stops: "after" | "befor
         return stops ? ({} as IDBOpenDBRequest) : deleting;
       };
       if (torn === "shut") return;
-      for (const how of ["get", "getAll"] as const) {
+      for (const how of ["get", "getAll", ...(keys ? (["getAllKeys"] as const) : [])] as const) {
         const real = IDBObjectStore.prototype[how] as any;
         (IDBObjectStore.prototype as any)[how] = function (this: IDBObjectStore, of: any, ...more: unknown[]) {
           const covers = (key: unknown[]) => (of instanceof IDBKeyRange ? of.includes(key) : !of || indexedDB.cmp(of, key) === 0);
@@ -4991,14 +4992,14 @@ const damaged = ({ worker }: Tab, torn: number | "shut", stops: "after" | "befor
         };
       }
     },
-    [torn, stops] as const,
+    [torn, stops, keys] as const,
   );
 const warns = ({ worker }: Tab): Promise<string | null> => worker.evaluate(() => (globalThis as any).inside.accountWarning());
 const repairs = ({ worker }: Tab): Promise<number | null | string> =>
   worker.evaluate(() => (globalThis as any).inside.serve({ op: "repairMessages" }).catch((e: Error) => e.message));
 /// An account with three messages kept, in a tab whose database is damaged as
 /// `damaged` says.
-async function withDamage(context: BrowserContext, torn: number | "shut", stops: "after" | "before" | null = null, events = [message(1, "one"), message(2, "two"), message(3, "three")], more: (before: Tab) => Promise<unknown> = async () => {}): Promise<Tab> {
+async function withDamage(context: BrowserContext, torn: number | "shut", stops: "after" | "before" | null = null, events = [message(1, "one"), message(2, "two"), message(3, "three")], more: (before: Tab) => Promise<unknown> = async () => {}, keys = false): Promise<Tab> {
   await device(context);
   const before = await tab(context);
   await says(before, HOME, { space: "7", events });
@@ -5007,7 +5008,7 @@ async function withDamage(context: BrowserContext, torn: number | "shut", stops:
   await save(before);
   await before.page.close();
   const app = await loaded(context);
-  await damaged(app, torn, stops);
+  await damaged(app, torn, stops, keys);
   expect(await starts(app)).toBe(true);
   await expect.poll(() => warns(app), { timeout: 10_000 }).toContain("are damaged");
   return app;
@@ -5054,6 +5055,41 @@ for (const [stops, left] of [["before", ["one", "three", "two"]], ["after", ["on
     await expect.poll(() => keeps(next)).toEqual(left);
   });
 }
+
+test("messages whose keys can't be listed are saved many at a time, and a start that puts them back says how far it is", async ({ context }) => {
+  test.setTimeout(30_000);
+  const events = Array.from({ length: 30 }, (_, i) => message(i + 1, `m${i + 1}`));
+  const app = await withDamage(context, 2, "after", events, undefined, true);
+  await app.worker.evaluate(() => {
+    const all = globalThis as any;
+    all.parts = [];
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (this: IDBObjectStore, value: any, ...key: [IDBValidKey?]) {
+      if (value?.rows) all.parts.push(value.rows.length);
+      return put.call(this, value, ...key);
+    };
+    void all.inside.serve({ op: "repairMessages" }).catch(() => {});
+  });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).deletes), { timeout: 10_000 }).toBe(true);
+  const parts: number[] = await app.worker.evaluate(() => (globalThis as any).parts);
+  expect(parts.reduce((sum, n) => sum + n, 0)).toBe(29);
+  expect(parts.length).toBeLessThan(5);
+  await app.page.waitForTimeout(300);
+  await app.page.close();
+  const next = await loaded(context);
+  await next.worker.evaluate(() => {
+    const all = globalThis as any;
+    all.told = [];
+    const say = all.postMessage.bind(all);
+    all.postMessage = (said: any, ...more: any[]) => {
+      if (said.type === "puttingBack") all.told.push(said.part);
+      return say(said, ...more);
+    };
+  });
+  expect(await starts(next)).toBe(true);
+  expect(await next.worker.evaluate(() => (globalThis as any).told[0])).toBe(0);
+  await expect.poll(() => keeps(next).then((kept) => kept.length)).toBe(29);
+});
 
 test("what a repair cut short brings back was written through, and stays gone where it was deleted meanwhile", async ({ context }) => {
   test.setTimeout(30_000);

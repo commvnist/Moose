@@ -1341,6 +1341,8 @@ export class Store {
   room: (took?: number) => Promise<number | null> = () => Promise.resolve(null);
   /// Hears that something that didn't open was set aside.
   onAside: () => void = () => {};
+  /// Hears how far a repair is with putting the messages back, 0 to 1.
+  onPuttingBack: (part: number) => void = () => {};
   /// The device of the account here, as `deviceMark` names it.
   private device: string | null = null;
 
@@ -2841,7 +2843,9 @@ export class Store {
     const history = await History.open(key, this.lock?.generation ?? null, this.signIn, () => undefined, HISTORY_LIMIT, false, older);
     try {
       await history.claim();
-      for (const name of await this.rescuedParts()) {
+      const parts = await this.rescuedParts();
+      for (const [done, name] of parts.entries()) {
+        this.onPuttingBack(done / parts.length);
         await history.putBack(await call<Rescued>(this.db, "readonly", (s) => s.get(name)));
         await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.delete(name)));
       }
@@ -3717,6 +3721,15 @@ export class History {
         if (sound.length > 0) await rows(sound.map((row) => ({ ...row, n: Number.isFinite(row.n) ? row.n : row.data.byteLength + 64 })));
         return true;
       });
+      let some: Parameters<typeof files>[0] = [];
+      let size = 0;
+      let full = false;
+      const give = async () => {
+        const part = some;
+        [some, size] = [[], 0];
+        full = part.length > 0 && !(await files(part));
+        return !full;
+      };
       await readOut<KeptFile>(db, META, IDBKeyRange.bound([FILES], [FILES, []]), RESCUE_NOTES, async (found) => {
         for (const [key, of] of found) {
           const [, where, root, channel, id, index] = key as FileKey;
@@ -3724,10 +3737,14 @@ export class History {
             if (!saysDamage(error)) throw error;
             return [];
           });
-          if (sealed[0] && !(await files([{ key: [where, root, channel, id], index, of, sealed: sealed[0] }]))) return false;
+          if (!sealed[0]) continue;
+          some.push({ key: [where, root, channel, id], index, of, sealed: sealed[0] });
+          size += sealed[0].byteLength;
+          if (size > RESCUE_BYTES && !(await give())) return false;
         }
         return true;
       });
+      if (!full) await give();
     } finally {
       db.close();
     }
@@ -4959,6 +4976,8 @@ function openMessages(): Promise<Connection> {
 
 /// How many rows are read at a time out of a damaged database.
 const RESCUE_ROWS = 200;
+/// About how many bytes of pictures go in one part of a repair.
+const RESCUE_BYTES = 4_000_000;
 /// The same of what lies beside them, a picture among it.
 const RESCUE_NOTES = 20;
 /// The bytes of a row written, and taken back, to see that one can be.
@@ -5025,11 +5044,16 @@ async function readOut<T>(
         }
       }),
     );
+    let found: [IDBValidKey, T][] = [];
     for (const key of keys) {
       const value = await orNull(ask<T | undefined>((s) => s.get(key)));
-      if (value !== null && value !== undefined && !(await take([[key, value]]))) return false;
+      if (value === null || value === undefined) continue;
+      found.push([key, value]);
+      if (found.length < count) continue;
+      if (!(await take(found))) return false;
+      found = [];
     }
-    return true;
+    return found.length === 0 || take(found);
   };
   const rest = last === null ? range : past(last);
   for (const direction of ["next", "prev"] as const) if (!(await walk((s) => s, rest, direction))) return false;
