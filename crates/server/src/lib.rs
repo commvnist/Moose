@@ -356,8 +356,8 @@ pub struct App {
     unable: health::Outage,
 }
 
-/// A started server and, if no community was founded yet, the one-time
-/// token that founds it.
+/// A started server and, if no community was founded yet and none was made
+/// before, the one-time token that founds it.
 pub struct Started {
     pub app: Arc<App>,
     pub claim_token: Option<String>,
@@ -420,7 +420,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let claim_token = if community.is_founded().await {
         None
     } else {
-        community.new_claim_token().await?
+        community.first_claim_token().await?
     };
     let accounts = Accounts::load(&pool, &config.web_origin).await?;
     let spaces =

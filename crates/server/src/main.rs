@@ -103,8 +103,8 @@ async fn serve(config: Config) -> std::process::ExitCode {
         }
     };
     // The link itself stays out of the log: the install command prints a
-    // fresh one, which replaces any logged earlier.
-    if started.claim_link().is_some() {
+    // fresh one, which replaces any made earlier.
+    if !started.app.community.is_founded().await {
         tracing::info!("Not set up yet: run the install command again for a setup link");
     }
     let listener = match tokio::net::TcpListener::bind(listen).await {

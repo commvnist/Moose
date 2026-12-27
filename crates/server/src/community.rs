@@ -1881,6 +1881,16 @@ impl CommunityService {
     /// same statement that stores it. Whoever presents it may found the
     /// community.
     pub async fn new_claim_token(&self) -> Result<Option<String>, ServerError> {
+        self.make_claim_token(true).await
+    }
+
+    /// As [`Self::new_claim_token`], where there is none yet: the server
+    /// starting mustn't end a setup link that was already shown.
+    pub async fn first_claim_token(&self) -> Result<Option<String>, ServerError> {
+        self.make_claim_token(false).await
+    }
+
+    async fn make_claim_token(&self, replacing: bool) -> Result<Option<String>, ServerError> {
         const ALPHABET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
         // 32 characters from a 32-letter alphabet: 160 bits, uniform.
         let token: String = crate::random_bytes::<32>()
@@ -1891,10 +1901,11 @@ impl CommunityService {
             "INSERT INTO server_settings (name, value)
                SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM governance_log WHERE space = 0)
              ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value
-               WHERE NOT EXISTS (SELECT 1 FROM governance_log WHERE space = 0)",
+               WHERE $3 AND NOT EXISTS (SELECT 1 FROM governance_log WHERE space = 0)",
         )
         .bind(CLAIM_TOKEN)
         .bind(Sha256::digest(token.as_bytes()).as_slice())
+        .bind(replacing)
         .execute(&self.pool)
         .await?;
         Ok((stored.rows_affected() == 1).then_some(token))

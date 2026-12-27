@@ -2177,3 +2177,35 @@ async fn a_client_that_never_finishes_its_request_does_not_hold_up_the_servers_s
         began.elapsed()
     );
 }
+
+/// The link the install command showed is all its owner has: only that
+/// command makes another, and setting the server up ends it.
+#[tokio::test]
+async fn a_setup_link_works_after_restarts_until_another_is_made_or_the_server_is_set_up() {
+    let server = TestServer::start().await;
+    let shown = server.app.community.new_claim_token().await.unwrap();
+    let shown = shown.unwrap();
+    let server = server.restart().await.restart().await;
+    let holds = async |server: &TestServer, token: &str| {
+        let community = &server.app.community;
+        community.claim_token_matches(token).await.unwrap()
+    };
+    assert!(holds(&server, &shown).await, "a restart ended it");
+    let newer = server.app.community.new_claim_token().await.unwrap();
+    let newer = newer.unwrap();
+    assert!(!holds(&server, &shown).await, "replaced, and still good");
+    let owner = Person::new();
+    let (mut client, _) = Client::login(&server, &owner).await;
+    client
+        .submit_with_token(found(&owner), &shown)
+        .await
+        .unwrap_err();
+    client
+        .submit_with_token(found(&owner), &newer)
+        .await
+        .unwrap();
+    assert!(!holds(&server, &newer).await);
+    let server = server.restart().await;
+    assert_eq!(server.claim_token, None);
+    assert!(!holds(&server, &newer).await);
+}
