@@ -2,6 +2,8 @@
 // dies, while they write: once all is well again everybody shows every
 // message once, in one order. What happens is drawn by a seed, so a failure
 // can be had again. For longer: MOOSE_CHAOS_SEEDS=10..40 MOOSE_CHAOS_STEPS=80.
+// A failure names its story's mark: with MOOSE_CHAOS_MARK set to it, a repeat
+// runs only if the seed still tells the same.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
@@ -35,6 +37,48 @@ function dice(seed: number) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) % n;
   };
+}
+
+/// What a step does, and how often of a hundred.
+const ACTS = [
+  ["write", 55],
+  ["reload", 10],
+  ["close", 7],
+  ["open", 7],
+  ["network", 6],
+  ["drop", 6],
+  ["slow", 4],
+  ["cut", 3],
+  ["server", 2],
+] as const;
+
+/// A step: who does it in which of their tabs, one more number for what it
+/// needs one for, and how long until the next (ms). All is drawn before
+/// anything happens, so a seed tells the same story however it goes.
+interface Step {
+  act: (typeof ACTS)[number][0];
+  person: number;
+  tab: number;
+  how: number;
+  wait: number;
+}
+
+function draw(seed: number, steps: number): Step[] {
+  const roll = dice(seed);
+  return Array.from({ length: steps }, () => {
+    const [person, tab, how] = [roll(2), roll(2), roll(6)];
+    let at = roll(100);
+    const act = ACTS.find(([, often]) => (at -= often) < 0)![0];
+    return { act, person, tab, how, wait: [0, 30, 200, 900][roll(4)] };
+  });
+}
+
+/// Tells one story from another: a seed means another one once the acts or
+/// the drawing change (FNV-1a).
+function markOf(story: Step[]) {
+  let hash = 0x811c9dc5;
+  for (const char of JSON.stringify(story)) hash = Math.imul(hash ^ char.charCodeAt(0), 0x01000193);
+  return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
 /// The line between everybody and the server.
@@ -137,7 +181,10 @@ async function opens(person: Person) {
 const isReady = (tab: Page) => box(tab).isVisible().catch(() => false);
 
 async function lives(browser: Browser, seed: number, steps: number) {
-  const roll = dice(seed);
+  const story = draw(seed, steps);
+  const mark = markOf(story);
+  const asked = process.env.MOOSE_CHAOS_MARK;
+  expect(mark, `seed ${seed} tells another story by now: repeat it at the commit it failed on`).toBe(asked ?? mark);
   const told: string[] = [];
   const tell = (what: string) => told.push(`${((Date.now() - began) / 1000).toFixed(1)} ${what}`);
   const began = Date.now();
@@ -177,13 +224,12 @@ async function lives(browser: Browser, seed: number, steps: number) {
 
     const accepted: number[] = [];
     let next = 1;
-    for (let step = 0; step < steps; step++) {
-      const person = people[roll(people.length)];
-      const at = roll(person.tabs.length);
+    for (const { act, how, wait, ...by } of story) {
+      const person = people[by.person];
+      const at = by.tab % person.tabs.length;
       const tab = person.tabs[at];
       const who = `${person.name}'s tab ${at + 1}`;
-      const act = roll(100);
-      if (act < 55) {
+      if (act === "write") {
         if (!(await isReady(tab))) continue;
         const note = next++;
         try {
@@ -199,43 +245,43 @@ async function lives(browser: Browser, seed: number, steps: number) {
         tell(`${who} writes note ${note}`);
         accepted.push(note);
         // Shown before it is stored.
-        if (roll(2)) await pause(300);
-      } else if (act < 65) {
+        if (how % 2) await pause(300);
+      } else if (act === "reload") {
         tell(`${who} is reloaded`);
         await pause(300);
         await tab.reload({ timeout: 30_000 }).catch(() => {});
-      } else if (act < 72) {
+      } else if (act === "close") {
         tell(`${who} is closed`);
         await pause(300);
         await tab.close();
         person.tabs.splice(at, 1);
         if (person.tabs.length === 0) await opens(person);
-      } else if (act < 79) {
+      } else if (act === "open") {
         if (person.tabs.length === 1) {
           tell(`${person.name} opens a second tab`);
           await opens(person);
         }
-      } else if (act < 85) {
-        const off = roll(2) === 0;
+      } else if (act === "network") {
+        const off = how % 2 === 0;
         tell(`${person.name} is ${off ? "offline" : "online"}`);
         await person.context.setOffline(off);
-      } else if (act < 91) {
+      } else if (act === "drop") {
         tell("every connection is dropped");
         line.drop();
-      } else if (act < 95) {
-        line.delay = [0, 60, 400][roll(3)];
+      } else if (act === "slow") {
+        line.delay = [0, 60, 400][how % 3];
         tell(`each piece takes ${line.delay} ms`);
-      } else if (act < 98) {
+      } else if (act === "cut") {
         line.isCut = !line.isCut;
         tell(line.isCut ? "nobody reaches the server" : "everybody reaches the server");
         if (line.isCut) line.drop();
       } else {
-        const hard = roll(2) === 0;
+        const hard = how % 2 === 0;
         tell(`the server is ${hard ? "killed" : "stopped"} and started`);
         await server.stop(hard ? "SIGKILL" : "SIGTERM");
         await server.start();
       }
-      await pause([0, 30, 200, 900][roll(4)]);
+      await pause(wait);
     }
 
     tell("all is well again");
@@ -247,10 +293,12 @@ async function lives(browser: Browser, seed: number, steps: number) {
     }
     const tabs = people.flatMap((p) => p.tabs.map((tab, i) => ({ tab, name: `${p.name}'s tab ${i + 1}` })));
     await expect(async () => {
-      for (const { tab, name } of tabs) {
-        // What couldn't be sent is there to send again.
+      // What couldn't be sent is there to send again, in any of the tabs.
+      for (const { tab } of tabs) {
         const again = log(tab).locator(".message", { hasText: "Not sent" }).getByRole("button", { name: "Try again" });
-        if (await again.first().isVisible()) await again.first().click({ timeout: 1_000 }).catch(() => {});
+        for (let i = 0; i < 20 && (await again.count()) > 0; i++) await again.first().click({ timeout: 1_000 }).catch(() => {});
+      }
+      for (const { tab, name } of tabs) {
         await expect(log(tab).locator(".message.pending"), `${name}: on their way`).toHaveCount(0, { timeout: 1_000 });
         const seen = await shows(tab);
         expect([...seen].sort((a, b) => a - b), `${name}: every note, once`).toEqual(accepted);
@@ -259,7 +307,7 @@ async function lives(browser: Browser, seed: number, steps: number) {
     }).toPass({ timeout: 90_000, intervals: [500] });
     tell("and everybody shows it all");
   } catch (e) {
-    throw new Error(`seed ${seed}, ${steps} steps:\n${told.join("\n")}\n${e instanceof Error ? e.message : e}`, { cause: e });
+    throw new Error(`MOOSE_CHAOS_SEEDS=${seed}..${seed + 1} MOOSE_CHAOS_STEPS=${steps} MOOSE_CHAOS_MARK=${mark}\n${told.join("\n")}\n${e instanceof Error ? e.message : e}`, { cause: e });
   } finally {
     await Promise.all(people.map((p) => p.context.close().catch(() => {})));
     line.close();
