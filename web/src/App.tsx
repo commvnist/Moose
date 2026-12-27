@@ -6316,6 +6316,10 @@ function Friends({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const { befriend, asking } = useBefriend();
+  // The request being accepted goes as its friend comes, not once the server
+  // has forgotten it too: what stands below would move under a press.
+  const [accepting, setAccepting] = useState<number | null>(null);
+  const requests = home.requests.filter((r) => r.id !== accepting || !home.friends.some((f) => f.hex === r.hex));
 
   async function run(action: () => Promise<unknown>) {
     setError(null);
@@ -6367,11 +6371,11 @@ function Friends({
         )}
         <YourFriendLink />
         {asking}
-        {home.requests.length > 0 && (
+        {requests.length > 0 && (
           <section aria-label="Friend requests">
             <h3>Friend requests</h3>
             <ul className="people">
-              {home.requests.map((r) => (
+              {requests.map((r) => (
                 <li key={r.id} className="asks">
                   <Avatar name={r.name} of={r.address} />
                   <span className="who">
@@ -6388,7 +6392,10 @@ function Friends({
                     </button>
                     <button
                       disabled={busy}
-                      onClick={() => void run(() => befriend({ op: "answerRequest", id: r.id, identity: r.hex, accept: true }))}
+                      onClick={() => {
+                        setAccepting(r.id);
+                        void run(() => befriend({ op: "answerRequest", id: r.id, identity: r.hex, accept: true })).then(() => setAccepting(null));
+                      }}
                     >
                       Accept
                     </button>
