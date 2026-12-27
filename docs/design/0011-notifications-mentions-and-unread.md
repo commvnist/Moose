@@ -87,7 +87,7 @@ When the community is on Erin's home itself (a self-hoster's own users), the hom
 **Home: the device's subscription.** Account session (Bearer), for the session's device.
 
 - `GET /v1/push/key` → `{"key": base64url}`: the home's VAPID public key (uncompressed P-256 point), for `PushManager.subscribe`.
-- `PUT /v1/push/subscription` `{"endpoint": "https://…", "p256dh": base64url, "auth": base64url}` → 204. Replaces the session's subscription. 400 for an endpoint that isn't `https`, is over 2,048 bytes, or a `p256dh` that isn't a P-256 point, or an `auth` that isn't 16 bytes. Repeating it changes nothing.
+- `PUT /v1/push/subscription` `{"endpoint": "https://…", "p256dh": base64url, "auth": base64url}` → 204. Replaces the session's subscription. 400 for an endpoint that isn't `https`, is over 2,048 bytes, or a `p256dh` that isn't a P-256 point, or an `auth` that isn't 16 bytes. 403 where the server finds no public address for the endpoint's name; what was stored stays, and the app gives it again later. Repeating it changes nothing.
 - `DELETE /v1/push/subscription` → 204, also when there was none.
 - `POST /v1/push/tokens` → `{"id": base64url (8 bytes), "token": base64url (40 bytes: the id then 32 random bytes)}`: a wake token for this session's device, to give one server. At most 2,000 per session (the oldest dropped past it). The home keeps the id and the SHA-256 of the token, never the token.
 
