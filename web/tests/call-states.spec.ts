@@ -220,6 +220,8 @@ async function open(page: Page, shown = screen, where = PLACE, names = {}) {
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: worker(shown, names) }));
   await page.route(/\/assets\/livekit-client[\w.-]+\.js$/, (route) => route.fulfill({ contentType: "text/javascript", body: livekit }));
   await page.goto("/");
+  // Until it has said its first word, the worker hears none.
+  await expect(page.locator(".app")).toBeVisible();
   const bar = page.getByRole("region", { name: "Call", exact: true });
   return {
     bar,
