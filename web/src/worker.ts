@@ -5419,8 +5419,10 @@ function fail(c: Conn, message: string, code?: string) {
   const kept = saved?.servers[c.host];
   if (kept?.before) {
     // Joining again, refused: as it was before.
-    const { snapshot, intent } = kept.before;
+    const { snapshot, intent, at } = kept.before;
     Object.assign(kept, { snapshot, intent });
+    if (at) kept.at = at;
+    else if (at === null) delete kept.at;
     delete kept.before;
     if (BANNED.test(message)) kept.banned = true;
     c.backoff = 1000;
@@ -5728,6 +5730,21 @@ function joinAt(c: Conn, domain: string, space: string) {
   const host = hostFor(domain);
   const kept = saved?.servers[c.host];
   if (!saved || !host || !kept?.intent) return;
+  // One this device was in before, joined again or with new keys: it stays
+  // where it is kept, with its messages, and only its log's own server is
+  // followed there.
+  const root = present(saved.list).find((e) => e.server === c.host)?.root;
+  const intent = JSON.parse(kept.intent) as { root?: string; rotate?: unknown };
+  const was = kept.before || kept.inherit !== undefined || intent.rotate !== undefined;
+  if (was && (!root || !intent.root || intent.root === root)) {
+    if (kept.before && kept.before.at === undefined) kept.before.at = kept.at ?? null;
+    kept.at = { host, space };
+    kept.intent = JSON.stringify({ ...intent, ...(root && { root }) });
+    void persist();
+    hostCommunity(c, kept.at, null, kept.intent);
+    push();
+    return;
+  }
   const key = communityKey(host, space);
   const joining = c.joining;
   c.joining = null;
@@ -7357,9 +7374,12 @@ function removeBlob(u: Upload) {
 /// no more than that is read. Padding is cut off after opening.
 async function fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
   const f = fileSecrets.get(where, channel, message, index);
-  const host = where.includes("/") ? hostOf(where) : where;
+  // A community that moved has its files at the server it is at now.
+  const moved = where.includes("/") ? null : conns.get(where)?.community;
+  const host = where.includes("/") ? hostOf(where) : (moved?.host ?? where);
   // Its server may keep another conversation's file of the same id too.
-  const named = where.includes("/") ? `?space=${spaceOf(where)}` : "";
+  const space = where.includes("/") ? spaceOf(where) : moved && moved.space !== "0" ? moved.space : null;
+  const named = space === null ? "" : `?space=${space}`;
   if (!f) throw new Problem(UNOPENABLE);
   let expected: number;
   try {
