@@ -11803,6 +11803,16 @@ mod tests {
         let mut e = engine();
         let mut left = Queued::text("left");
         left.tried = true;
+        // Its file was uploaded before the other ended.
+        let Some(pb::content::Kind::Text(text)) = &mut left.content.kind else {
+            panic!("no text");
+        };
+        text.attachments.push(pb::Attachment {
+            blob: vec![1; 16],
+            name: "a.txt".into(),
+            ..Default::default()
+        });
+        let content = left.content.clone();
         let id = left.send_id;
         let since = pb::QueuedSince {
             channel: 1,
@@ -11814,6 +11824,8 @@ mod tests {
         assert!(e.take_over(&since, T0).unwrap());
         let waiting: Vec<[u8; 16]> = e.queued().iter().map(|u| u.send_id).collect();
         assert_eq!(waiting, [id]);
+        assert!(matches!(e.channels[&1].outbox.front(),
+            Some(Outgoing::Text(t)) if t.content == content));
         // The app keeps it as this engine's from now on.
         let kept = e.take_queued();
         assert_eq!(kept.len(), 1);

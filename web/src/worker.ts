@@ -6856,6 +6856,13 @@ async function claim(key: string, remove = false): Promise<boolean> {
   return taken !== false;
 }
 
+/// The server stores a text once, however often it comes, for as long as it
+/// holds the message, and for 180 days after that was deleted. Ten days
+/// before those can be over since `pending` was written, one whose answer
+/// never came isn't sent by itself: deleted meanwhile, it would come back.
+const KNOWN_AGAIN_SECONDS = 170 * 86_400;
+const waitedLong = (pending: PendingMessage) => Date.now() / 1000 - pending.at > KNOWN_AGAIN_SECONDS;
+
 /// Tabs whose end is waited for, for what they were sending.
 const watched = new Set<string>();
 
@@ -6938,7 +6945,7 @@ async function ended(tab: string) {
       const goes =
         !!(saved?.servers[its.place] ?? saved?.spaces[its.place]) &&
         !gone[id] &&
-        (row === null || (!row?.pending.failed && still(row, row?.request.sendId))) &&
+        (row === null || (!!row && !row.pending.failed && !waitedLong(row.pending) && still(row, row.request.sendId))) &&
         (edit === null || (still(edit, edit?.sendId) && !arrivedHere(its.edit!, edit?.sent) && !editedGone(placeOfKey(its.edit!), its.edit!, edit!.ref)));
       if (!goes) {
         delete waits[id];
@@ -7751,12 +7758,22 @@ function openSpace(key: string) {
 /// from another server's log after this snapshot was saved), so it signs
 /// in with that one and the server stores it. The texts queued at `place`
 /// since go on from where they were.
+///
+/// A text too old for the server to know again (`waitedLong`) isn't sent by
+/// itself any more: the person decides.
 function restore(place: string, snapshot: string, host: string, document = keysOf(saved!).document): Session {
   const session = Session.restore(unb64(snapshot), serverName(host));
   for (const text of saver.queuedAt(place)) session.queue_again(unb64(text));
   for (const id of gone.keys()) {
     const done = session.forget_queued(unb64(id));
     if (done) saver.found([{ place, text: b64(done) }]);
+  }
+  for (const { where, pending, request } of [...unsent.values()]) {
+    if (where !== place || pending.failed || !request.sendId || !waitedLong(pending)) continue;
+    const done = session.forget_queued(unb64(request.sendId));
+    if (!done) continue;
+    saver.found([{ place, text: b64(done) }]);
+    keepUnsent(where, { ...pending, failed: true }, request);
   }
   session.set_document(document, Date.now());
   return session;

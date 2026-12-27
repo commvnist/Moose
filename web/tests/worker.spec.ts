@@ -43,7 +43,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, TAB, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -1411,6 +1411,130 @@ test("what a tab that only stands still was sending is left to it", async ({ con
   expect(kept).toBe(1);
   expect(await sends(one)).toEqual(["mine"]);
   expect(await sends(two)).toEqual([]);
+});
+
+test("what a tab was sending is shown as not sent, once, where an older app beside it kept no word of who sends it", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "note");
+  // As 0.17.1 writes the record: with the fields it knows.
+  await two.worker.evaluate(async () => {
+    const store = (globalThis as any).inside.store();
+    await store.changeUnsent("me", (_unsent: any, _drafts: any, _gone: any, waits: any) => {
+      for (const id of Object.keys(waits)) delete waits[id];
+    });
+  });
+  await save(two);
+  await one.page.close();
+  await expect.poll(() => rows(two), { timeout: 20_000 }).toEqual([["note", "not sent"]]);
+  expect(await sends(two)).toEqual([]);
+  // The next to start shows it too, and so does an older app.
+  const three = await tab(context);
+  await expect.poll(() => rows(three)).toEqual([["note", "not sent"]]);
+  await ask(two, { op: "sendAgain", key: "note" });
+  expect([await sends(two), await rows(three)]).toEqual([["note"], []]);
+});
+
+test("a tab taken for gone that goes on sends the same message, and leaves nothing to be sent once it arrived", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "note");
+  const its = (tab: Tab) => tab.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts.map((t: any) => t.sendId), ROOM);
+  const name = await one.worker.evaluate(() => (globalThis as any).inside.TAB as string);
+  await two.worker.evaluate((name) => (globalThis as any).inside.ended(name), name);
+  // The server stores what comes twice under one send id once.
+  expect(await its(two)).toEqual(await its(one));
+  expect(await its(one)).toHaveLength(1);
+  const sent = await one.worker.evaluate((room) => {
+    const [text] = (globalThis as any).inside.sessionOf(room).session.texts;
+    return { ref: text.ref as string };
+  }, ROOM);
+  await says(two, HOME, { space: "7", takes: "note", events: [message(1, "note", { sender: "me", ref: sent.ref })] });
+  // The other wakes, saves what it had, and hears of it last.
+  await save(one);
+  await says(one, HOME, { space: "7", takes: "note", events: [message(1, "note", { sender: "me", ref: sent.ref })] });
+  for (const each of [one, two]) {
+    expect(await rows(each)).toEqual([]);
+    expect(await shows(each)).toEqual(["note"]);
+  }
+  await Promise.all([one, two].map(({ page }) => page.close()));
+  const next = await tab(context);
+  await next.page.waitForTimeout(500);
+  expect([await sends(next), await rows(next)]).toEqual([[], []]);
+});
+
+test("what one tab wrote is sent by another in the order it was written in", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  const names = ["first", "second", "third", "fourth", "fifth"];
+  for (const each of names) await write(one, each);
+  await ask(one, { op: "react", target: 5, targetRef: "r", emoji: "x", channel: 1, remove: false });
+  await write(one, "sixth");
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await write(two, "own");
+  await one.page.close();
+  await expect.poll(() => sends(two), { timeout: 20_000 }).toEqual(["own", ...names, "", "sixth"]);
+  await expect.poll(async () => (await rows(two)).map(([text, how]) => `${text} ${how}`).sort()).toEqual([...names, "own", "sixth"].map((text) => `${text} on its way`).sort());
+});
+
+test("a text whose answer never came isn't sent by itself once the server may no longer know it", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "old");
+  await write(one, "newer");
+  const ages = (tab: Tab, days: number) =>
+    tab.worker.evaluate(async (days) => {
+      await (globalThis as any).inside.store().changeUnsent("me", (unsent: any) => {
+        unsent.old.pending.at -= days * 86_400;
+      });
+    }, days);
+  await ages(two, 171);
+  await one.page.close();
+  await expect.poll(async () => (await rows(two)).sort(), { timeout: 20_000 }).toEqual([["newer", "on its way"], ["old", "not sent"]]);
+  expect(await sends(two)).toEqual(["newer"]);
+  // Nor by the tab that has it itself, once it starts again.
+  await ages(two, -171);
+  await two.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await write(two, "own");
+  await save(two);
+  await two.worker.evaluate(async () => {
+    await (globalThis as any).inside.store().changeUnsent("me", (unsent: any) => {
+      unsent.own.pending.at -= 171 * 86_400;
+    });
+  });
+  await two.page.close();
+  const next = await tab(context);
+  await expect.poll(async () => (await rows(next)).filter(([text]) => text === "own"), { timeout: 20_000 }).toEqual([["own", "not sent"]]);
+  expect(await sends(next)).not.toContain("own");
+});
+
+test("on a full disk a message isn't said to be kept, and is once there is room, for whoever sends it then", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  const long = "long ".repeat(700);
+  for (let i = 0; i < 30; i++) await write(one, `${i} ${long}`);
+  const room = (full: boolean) =>
+    one.worker.evaluate((full) => {
+      const all = globalThis as any;
+      all.put ??= IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = full
+        ? () => {
+            throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+          }
+        : all.put;
+    }, full);
+  await room(true);
+  await write(one, "one more").catch(() => undefined);
+  await expect.poll(() => one.worker.evaluate(() => (globalThis as any).inside.accountWarning())).toMatch(/stor|space/i);
+  // None of those before it is gone from the record.
+  const held = () => two.worker.evaluate(async () => Object.values((await (globalThis as any).inside.store().written("me")).waits as Record<string, { message?: string }>).map((w) => w.message!.slice(0, 8)));
+  expect(await held()).toHaveLength(30);
+  await room(false);
+  await save(one);
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  expect(await held()).toContain("one more");
+  await one.page.close();
+  await expect.poll(async () => (await sends(two)).length, { timeout: 20_000 }).toBe(31);
 });
 
 test("what waits in one tab is sent after a start though another tab saved its account last", async ({ context }) => {
