@@ -246,6 +246,54 @@ test("what takes the place of a record, a key or a copy is written through to th
   expect(loose).toEqual({ seen: ["a message", "account", "account@2", "lock"], loose: [], drafts: [false, true] });
 });
 
+test("many deletions go to the disk together and written through, each with its edits, in the order they came", async ({ tab }) => {
+  const found = await (await tab()).evaluate(
+    async ([place, all, again]) => {
+      const history = await store.openHistory(() => {});
+      const written = async () => {
+        while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
+      };
+      for (const m of all) history.keep(place, m);
+      await written();
+      const seen: string[] = [];
+      const { transaction } = IDBDatabase.prototype;
+      IDBDatabase.prototype.transaction = function (names, mode, options) {
+        const tx = transaction.call(this, names, mode, options);
+        if (this.name === "moose-history" && mode === "readwrite") seen.push(tx.durability);
+        return tx;
+      };
+      const told: boolean[] = [];
+      for (let id = 1; id <= 20; id++) history.dropAnswered(place, 1, id);
+      for (let id = 21; id <= 30; id++) history.empty(place, 1, id, "s", `r${id}`, false, (its: boolean) => told.push(its));
+      history.empty(place, 1, 31, "s", "of another", false, (its: boolean) => told.push(its));
+      await written();
+      const deletions = [...seen];
+      // Kept again after it was deleted, it stays.
+      history.keep(place, again[0]);
+      history.drop(place, 1, 32);
+      history.keep(place, again[1]);
+      await written();
+      IDBDatabase.prototype.transaction = transaction;
+      seen.length = 0;
+      const left = (await history.newest(place, 99)).messages.map((m: any) => (m.deleted ? `(${m.id})` : m.text));
+      return { deletions, told, left };
+    },
+    [
+      place,
+      [
+        ...Array.from({ length: 32 }, (_, i) => ({ ...message(i + 1, `m${i + 1}`), sender: "s", ref: `r${i + 1}` })),
+        { ...message(40, "newer words"), sender: "s", edit: { target: 5 }, targetRef: "r5" },
+        { ...message(41, "newer words too"), sender: "s", edit: { target: 25 }, targetRef: "r25" },
+        { ...message(42, "an edit that stays"), sender: "s", edit: { target: 31 }, targetRef: "r31" },
+      ],
+      [message(50, "first"), message(32, "again")],
+    ] as const,
+  );
+  expect(found.deletions).toEqual(["strict"]);
+  expect(found.told).toEqual([...Array(10).fill(true), false]);
+  expect(found.left).toEqual([...Array.from({ length: 10 }, (_, i) => `(${i + 21})`), "m31", "again", "an edit that stays", "first"]);
+});
+
 test("a message deleted while writing fails stays deleted", async ({ tab }) => {
   const left = await (await tab()).evaluate(
     async ([place, m]) => {
@@ -337,6 +385,22 @@ test("what was written and doesn't open is kept as it is", async ({ tab }) => {
   });
   expect(now).toEqual(["after"]);
   expect(aside).toEqual([was]);
+});
+
+test("something large that doesn't open is written through to the disk where it is set aside", async ({ tab }) => {
+  const how = await (await tab()).evaluate(async () => {
+    const { put } = IDBObjectStore.prototype;
+    const seen: string[] = [];
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (String(key).startsWith("unopened/")) seen.push(this.transaction.durability);
+      return key === undefined ? put.call(this, value) : put.call(this, value, key);
+    };
+    await is.write("long ".repeat(20_000));
+    await is.spoil("drafts");
+    await is.write("after");
+    return seen;
+  });
+  expect(how).toEqual(["strict"]);
 });
 
 test("an account that doesn't open stays where it is when a lock is set", async ({ tab }) => {

@@ -1980,6 +1980,9 @@ export type Push =
   | { type: "reload" }
   /// The server is now asked to make the account that moves here.
   | { type: "making" }
+  /// The start puts messages back that a repair cut short had saved, and is
+  /// that far, 0 to 1.
+  | { type: "puttingBack"; part: number }
   /// Asks the page to call the system's key store, and answer by
   /// `systemAnswer`.
   | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array }

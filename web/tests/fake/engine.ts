@@ -128,6 +128,11 @@ class Engine {
   deleted_by_log() {
     return JSON.stringify((globalThis as { deletedByLog?: [number, number][] }).deletedByLog ?? []);
   }
+  /// From which message on it asked again for the deletions of a channel.
+  heardAgain: [number, number][] = [];
+  hear_deletions_again(channel: number, after: number) {
+    this.heardAgain.push([channel, after]);
+  }
   deletions_queued() {
     return JSON.stringify(this.texts.flatMap((t) => (t.deletes ? [[t.channel, t.deletes]] : [])));
   }

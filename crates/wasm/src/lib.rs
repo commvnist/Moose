@@ -2377,6 +2377,12 @@ impl Session {
         json!(self.engine.deleted_by_log()).to_string()
     }
 
+    /// Asks for every deletion in `channel` after message `after` once more.
+    pub fn hear_deletions_again(&mut self, channel: f64, after: f64) {
+        self.engine
+            .hear_deletions_again(channel as Id, after as u64);
+    }
+
     /// The deletions still to be sent: JSON `[[channel, id]]`.
     pub fn deletions_queued(&self) -> String {
         json!(self.engine.deletions_queued()).to_string()

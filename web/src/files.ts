@@ -2,7 +2,7 @@
 // chunk, uploading the sealed bytes with progress, and opening a fetched
 // file. The sealing itself is the shared core's (attachment_* in wasm).
 
-import { QUIET_MS, refusalIn } from "./refusal";
+import { MOST_REFUSED, QUIET_MS, refusalIn } from "./refusal";
 import { attachment_chunk, attachment_open_chunk, attachment_padme, attachment_seal_chunk } from "./wasm/moose_wasm.js";
 
 export const UNOPENABLE = "This file couldn't be opened.";
@@ -125,6 +125,10 @@ export function putSealed(url: string, token: string, body: Blob, progress: (sen
       clearTimeout(timer);
       timer = setTimeout(quiet, QUIET_MS);
       progress(e.loaded);
+    };
+    // Its answer is short; one without end would fill the memory.
+    xhr.onprogress = (e) => {
+      if (e.loaded > MOST_REFUSED) quiet();
     };
     xhr.onloadend = () => clearTimeout(timer);
     xhr.onload = () => {

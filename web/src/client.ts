@@ -69,6 +69,9 @@ export class Client {
   /// The newest screen, for components that read it outside the tree.
   private last: Screen | null = null;
   private profileListeners = new Set<(profiles: Record<string, Profile>) => void>();
+  /// How far the start is with messages a repair had saved; null before any.
+  private puttingBack: number | null = null;
+  private puttingListeners = new Set<() => void>();
   private noticeListeners = new Set<(notice: Notice) => void>();
   private emojiListeners = new Set<(used: string[]) => void>();
   private draftListeners = new Set<(drafts: Record<string, Draft>) => void>();
@@ -94,6 +97,9 @@ export class Client {
           location.reload();
         } else if (data.type === "making") {
           sayMaking("making");
+        } else if (data.type === "puttingBack") {
+          this.puttingBack = data.part;
+          for (const listener of this.puttingListeners) listener();
         } else if (data.type === "system") {
           const { id, call, bytes } = data;
           quietly(askKeyStore(call, bytes).then((answer) => this.request({ op: "systemAnswer", id, answer })));
@@ -228,6 +234,14 @@ export class Client {
   /// For `useSyncExternalStore`: the newest screen and its changes.
   subscribeScreen = (listener: () => void) => this.onScreen(listener);
   screen = () => this.last;
+
+  readonly whilePuttingBack = {
+    subscribe: (listener: () => void) => {
+      this.puttingListeners.add(listener);
+      return () => void this.puttingListeners.delete(listener);
+    },
+    part: () => this.puttingBack,
+  };
 
   onNotice(listener: (notice: Notice) => void): () => void {
     this.noticeListeners.add(listener);

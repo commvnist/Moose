@@ -1,6 +1,9 @@
 // What the app says when a server didn't do what was asked: the server's
 // own sentence where it sent one, else what happened and what to do next.
 
+/// The most read of an answer that refuses: it holds a sentence or two.
+export const MOST_REFUSED = 1024 * 1024;
+
 /// How long a server may say nothing at all, while something is on its way to
 /// it or from it, before that counts as lost: over a connection that died
 /// without a word, as after a sleep, the browser itself may wait for ever.

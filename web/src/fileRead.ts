@@ -53,7 +53,7 @@ interface Part {
 }
 
 /// Ends an answer nobody reads on: it would hold its connection.
-function letGo(response: Response) {
+export function letGo(response: Response) {
   void response.body?.cancel().catch(() => undefined);
 }
 
@@ -130,6 +130,7 @@ export async function fetchSealed(
       // A server that starts again is waited for, once some of it came.
       const passes = error instanceof Refused ? error.response.status >= 502 && error.response.status <= 504 : error instanceof CutShort || !(error instanceof WrongLength || error instanceof FileTooLarge);
       if (!began || !passes) throw error;
+      if (error instanceof Refused) letGo(error.response);
       if (part.at > most) {
         most = part.at;
         tries = 0;
