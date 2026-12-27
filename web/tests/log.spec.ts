@@ -21,7 +21,7 @@ let origin: string;
 /// channel's, under theirs.
 const COUNTED: [file: string, row: string, key: string][] = [
   ["/log/MessageRow.tsx", "export const MessageRow = memo(function MessageRow(props: RowProps) {", "props.k"],
-  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <li", "m.name"],
+  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <button className={here", "m.name"],
   ["/src/App.tsx", "  onShow: (id: number) => void;\n}) {", "name"],
 ];
 
@@ -258,6 +258,11 @@ test("in a large community only what changed is drawn again, and the browser goe
   expect(seen.moved).toBeLessThan(40);
   // What costs time for each: in every frame, one the browser skips by
   // itself, and at every change to the screen, one that hears of it.
+  // Those skipped aren't told to a screen reader, so each says which it is.
+  const rows = list.getByRole("region", { name: /^Offline/ }).getByRole("listitem");
+  const count = await rows.count();
+  await expect(rows.last()).toHaveAttribute("aria-posinset", String(count));
+  await expect(rows.first()).toHaveAttribute("aria-setsize", String(count));
   const skipping = await list.evaluate((el) => [...el.querySelectorAll("*")].filter((e) => getComputedStyle(e).contentVisibility === "auto").length);
   expect(skipping).toBeLessThan(60);
   expect(await tell(page, (fake) => fake.listeners())).toBeLessThan(200);

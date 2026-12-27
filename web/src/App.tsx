@@ -3442,12 +3442,12 @@ function memberGroups(members: Member[], roles: Role[], viewers: Channel["viewer
 /// screen as one: each it skips by itself costs time in every frame. A run
 /// begins at a member whose id says so, so that when someone comes or goes
 /// no other run changes and its rows stay the same elements.
-function runs(members: Member[]): Member[][] {
-  const out: Member[][] = [];
-  for (const m of members) {
-    if (out.length === 0 || parseInt(m.id.slice(-6), 16) % 50 === 0) out.push([m]);
-    else out[out.length - 1].push(m);
-  }
+function runs(members: Member[]): { from: number; run: Member[] }[] {
+  const out: { from: number; run: Member[] }[] = [];
+  members.forEach((m, from) => {
+    if (from === 0 || parseInt(m.id.slice(-6), 16) % 50 === 0) out.push({ from, run: [m] });
+    else out[out.length - 1].run.push(m);
+  });
   return out;
 }
 
@@ -3488,8 +3488,12 @@ const MemberList = memo(function MemberList({
   const viewers = channel?.viewers;
   const groups = useMemo(() => memberGroups(members, roles, viewers, here), [members, roles, viewers, me, own]);
   const blocked = useBlocked();
-  const row = (m: Member) => (
-    <MemberRow key={m.id} member={m} here={here(m)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
+  // Which of how many each is: a screen reader isn't given those the browser
+  // skips, and would count the others alone.
+  const row = (m: Member, at: number, of: number) => (
+    <div key={m.id} role="listitem" aria-posinset={at} aria-setsize={of}>
+      <MemberRow member={m} here={here(m)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
+    </div>
   );
   return (
     <>
@@ -3498,15 +3502,16 @@ const MemberList = memo(function MemberList({
           <h2>
             {g.role ? <RoleTag role={g.role} /> : g.title} — {g.members.length}
           </h2>
-          <ul>
-            {runs(g.members).map((run, i) => (
+          {/* Not a ul: only li may stand in one, and no run of them. */}
+          <div role="list">
+            {runs(g.members).map(({ from, run }, i) => (
               <div key={i === 0 ? "first" : run[0].id} role="presentation" className="member-run" style={{ containIntrinsicHeight: `auto ${run.length * 2.5}rem` }}>
                 <Row what="some members" reset={run}>
-                  {run.map(row)}
+                  {run.map((m, j) => row(m, from + j + 1, g.members.length))}
                 </Row>
               </div>
             ))}
-          </ul>
+          </div>
         </section>
       ))}
     </>
@@ -3529,18 +3534,16 @@ const MemberRow = memo(function MemberRow({
   onPick: (id: string) => void;
 }) {
   return (
-    <li>
-      <button className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
-        <MemberName member={m} me={me} />
-        <VerifiedBadge identity={m.identity} contacts={contacts} />
-        {blocked && <span className="badge">blocked</span>}
-        {m.owner && (
-          <span className="badge" title="Owner">
-            owner
-          </span>
-        )}
-      </button>
-    </li>
+    <button className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
+      <MemberName member={m} me={me} />
+      <VerifiedBadge identity={m.identity} contacts={contacts} />
+      {blocked && <span className="badge">blocked</span>}
+      {m.owner && (
+        <span className="badge" title="Owner">
+          owner
+        </span>
+      )}
+    </button>
   );
 });
 
