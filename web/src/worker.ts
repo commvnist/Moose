@@ -10506,6 +10506,8 @@ async function moveConversation(key: string, to: string, placement = false) {
   const s = findSpace(key);
   const root = s?.session?.root_hash();
   if (!s || !root) throw new Problem("Open the conversation first.");
+  // It would stay where it is, and who joins it later would be in another.
+  if (conversationCall(s.screen.view)) throw new Problem("There's a call here now. Move the conversation once the call is over.");
   const allowed = placement ? placementCandidates(s) : moveCandidates(s);
   if (!allowed.includes(to)) throw new Problem("A conversation moves only to the home of one of its members.");
   const from = serverName(hubOf(s).host);
@@ -10734,7 +10736,7 @@ async function placeConversation(c: Conn, s: Space, time: (domain: string) => Re
   const contenders = (JSON.parse(s.session.hub_contenders(JSON.stringify(candidates), Date.now())) as string[]).filter(
     (domain) => !s.placementFailed.has(domain),
   );
-  if (contenders.length === 0) return;
+  if (contenders.length === 0 || conversationCall(s.screen.view)) return;
   const cards = await Promise.all(contenders.map((domain) => loadOf(domain, isMemberHome(s, domain))));
   if (!s.session || s.moving || serverName(hubOf(s).host) !== hub) return;
   const to = s.session.hub_choice(

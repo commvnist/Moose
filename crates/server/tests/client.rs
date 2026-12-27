@@ -9440,6 +9440,67 @@ async fn conversation_across(
     (all, alice, alice_a, bob, bob_a, space, chat)
 }
 
+/// The call's devices stay in LiveKit's room where it was held, and share new
+/// keys at the server their conversation is on now.
+#[tokio::test]
+async fn those_in_a_call_go_on_hearing_each_other_once_their_conversation_moved() {
+    let all = servers_with(&[HOME_A, HOME_B], |config| {
+        config.livekit = Some(moose_server::config::LiveKitConfig {
+            public_url: "ws://127.0.0.1:9".into(),
+            api_url: "http://127.0.0.1:9".into(),
+            api_key: "moose".into(),
+            api_secret: "a-test-secret-of-at-least-32-chars".into(),
+        });
+    })
+    .await;
+    let (all, alice, mut alice_a, bob, mut bob_a, space, chat) = conversation_across(all).await;
+    let room = [&mut alice_a, &mut bob_a].map(|p| p.in_space(space).device_key());
+    let both = |e: &Event| match e {
+        Event::CallKeys { keys, .. } => room.iter().all(|d| keys.iter().any(|k| k.device == *d)),
+        _ => false,
+    };
+    for peer in [&mut alice_a, &mut bob_a] {
+        let now = peer.clock();
+        peer.in_space(space).join_call(chat, "", now);
+        peer.until_in(space, |e| matches!(e, Event::CallToken { .. }))
+            .await;
+        peer.in_space(space).call_room(chat, &room, now);
+    }
+    alongside(&mut alice_a, bob_a.until_in(space, both)).await;
+    alongside(&mut bob_a, alice_a.until_in(space, both)).await;
+
+    let b = &all[1];
+    let mut bob_b = Peer::at(b, HOME_B, &bob, "bob@b.example").await;
+    make_home_account(b, &bob, "bob").await;
+    let root = bob_a.in_space(space).root_hash().unwrap();
+    let to = bob_b.copy_ready(HOME_A, space, root).await;
+    let now = bob_a.clock();
+    let manual = pb::MoveReason::Manual;
+    assert!(bob_a.in_space(space).move_hub(HOME_B, to, manual, now));
+    let moved = Event::Moved {
+        domain: HOME_B.into(),
+        space: to,
+    };
+    bob_a.until_in(space, |e| *e == moved).await;
+    alongside(&mut bob_a, alice_a.until_in(space, |e| *e == moved)).await;
+    let began = std::time::Instant::now();
+    let engine = bob_a.take_space(space);
+    bob_b.follow(engine, HOME_B, to).await;
+    let mut alice_b = Peer::at(b, HOME_B, &alice, "alice@a.example").await;
+    let engine = alice_a.take_space(space);
+    alongside(&mut bob_b, alice_b.follow(engine, HOME_B, to)).await;
+    let bobs = alongside(&mut alice_b, bob_b.until_in(to, both)).await;
+    let alices = alongside(&mut bob_b, alice_b.until_in(to, both)).await;
+    println!("in step again after {:?}", began.elapsed());
+    let keys = |e: &Event| match e {
+        Event::CallKeys { epoch, keys, .. } => {
+            (*epoch, keys.iter().map(|k| k.key).collect::<Vec<_>>())
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(keys(&alices), keys(&bobs));
+}
+
 /// Bob moves the conversation to his home: both members follow it there
 /// and keep its history and membership, the next message goes through the
 /// new hub, and a device that was away follows it from the old hub's log;

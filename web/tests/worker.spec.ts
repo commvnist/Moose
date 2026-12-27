@@ -43,7 +43,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
+globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, placeConversation, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
@@ -2456,6 +2456,41 @@ test("a move still reaches the new server when the old one is signed in to again
     return app.worker.evaluate(() => (globalThis as any).moved);
   };
   await expect.poll(moved).toEqual([NEW, "5"]);
+});
+
+test("a conversation isn't moved to another server while a call goes on in it", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const tries = (calls: boolean) =>
+    app.worker.evaluate(
+      async ([home, room, calls]) => {
+        const { inside } = globalThis as any;
+        const c = inside.conns.get(home);
+        const s = c.spaces.get(room);
+        const person = { id: "ana", name: "Ana", nickname: "", address: "ana@there.example" };
+        const channel = { id: 1, kind: "text", canView: true, voice: calls ? [{ identity: "ana", device: "d" }] : [], callStarted: 1 };
+        const lists = { categories: [], roles: [], webhooks: [], bans: [], invited: [], automod: [], replicaServers: [] };
+        s.screen.view = { member: true, me: "me", community: { ...lists, name: "", channels: [channel], members: [person] } };
+        s.screen.messages = { 1: [{ serverTime: Date.now() / 1000 }] };
+        let asked = 0;
+        const own: Record<string, unknown> = {
+          root_hash: () => "root",
+          measure_due: () => false,
+          hub_contenders: () => JSON.stringify(["there.example"]),
+          hub_choice: () => void asked++,
+        };
+        const { session } = s;
+        s.session = new Proxy(session, { get: (at, name) => own[name as string] ?? at[name] });
+        await inside.placeConversation(c, s, async () => null);
+        const refused = await inside.serve({ op: "moveConversation", key: room, to: "nowhere.example" }).catch((e: Error) => e.message);
+        s.session = session;
+        return { asked, refused };
+      },
+      [HOME, ROOM, calls] as const,
+    );
+  expect(await tries(false)).toEqual({ asked: 1, refused: "A conversation moves only to the home of one of its members." });
+  expect(await tries(true)).toEqual({ asked: 0, refused: "There's a call here now. Move the conversation once the call is over." });
 });
 
 test("the engine is told which channel is open", async ({ context }) => {
