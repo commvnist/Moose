@@ -4051,3 +4051,20 @@ test("a message tried again gives back the room of its files where one of them f
   expect(await rows(one)).toEqual([["both", "not sent"]]);
   expect(await one.worker.evaluate(() => (globalThis as any).givenUp)).toBe(2);
 });
+
+test("what a server has due in more than 24 days isn't looked at all the time until then", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const ticks = await app.worker.evaluate(async (room) => {
+    const { session } = (globalThis as any).inside.sessionOf(room);
+    let ticks = 0;
+    const { tick } = session;
+    session.tick = (now: number) => ((ticks += 1), tick?.call(session, now));
+    session.next_wakeup = () => Date.now() + 40 * 86_400_000;
+    // Has it ask when to be woken.
+    await (globalThis as any).inside.serve({ op: "send", conversation: room, key: "k", channel: 1, text: "hello" });
+    await new Promise((done) => setTimeout(done, 300));
+    return ticks;
+  }, ROOM);
+  expect(ticks).toBe(0);
+});

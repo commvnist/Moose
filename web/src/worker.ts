@@ -3069,6 +3069,10 @@ async function postSealed(c: Conn, session: Session, request: Sealed) {
   after(c);
 }
 
+/// The longest a timer can wait: with more, the browser runs it at once,
+/// again and again. What is due later is looked at again then.
+const LONGEST_WAIT_MS = 2 ** 31 - 1;
+
 function schedule(c: Conn) {
   if (c.wakeTimer) clearTimeout(c.wakeTimer);
   c.wakeTimer = null;
@@ -3079,7 +3083,7 @@ function schedule(c: Conn) {
       if (c.session) apart(c.host, c.session, (session) => session.tick(Date.now()));
       after(c);
     },
-    Math.max(0, at - Date.now()),
+    Math.min(Math.max(0, at - Date.now()), LONGEST_WAIT_MS),
   );
 }
 
@@ -7634,7 +7638,7 @@ function afterSpace(c: Conn, s: Space) {
         if (s.session) apart(keptAs(s), s.session, (session) => session.tick(Date.now()));
         afterSpace(c, s);
       },
-      Math.max(0, at - Date.now()),
+      Math.min(Math.max(0, at - Date.now()), LONGEST_WAIT_MS),
     );
   }
 }
