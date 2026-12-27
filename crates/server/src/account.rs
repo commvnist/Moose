@@ -3820,6 +3820,15 @@ pub async fn vault_put(
 ) -> Result<Response, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let item = check_item(&item)?;
+    // Set with the password or passkey they open with, and only with proof
+    // of who does: a session alone may not change them.
+    if item == "wrap/password" || item.starts_with("wrap/passkey/") {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "That changes only with the password or passkey it belongs to.",
+        ));
+    }
     let ciphertext = decode_b64(&body.ciphertext)?;
     if ciphertext.len() > MAX_ITEM_BYTES {
         return Err(Failure::bad_request("A vault item holds at most 256 KiB."));

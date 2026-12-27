@@ -690,6 +690,56 @@ async fn the_identity_document_must_name_the_account_here() {
 }
 
 #[tokio::test]
+async fn what_opens_the_vault_for_a_password_or_passkey_changes_only_with_it() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    let sealed = B64.encode("sealed");
+    sqlx::query(
+        "INSERT INTO vault_items (name, item, ciphertext, version)
+         VALUES ('owner', 'wrap/password', $1, 1), ('owner', 'wrap/passkey/ab', $1, 1)",
+    )
+    .bind(b"sealed".as_slice())
+    .execute(&server.app.pool)
+    .await
+    .unwrap();
+    for (item, version) in [
+        ("wrap/password", 1),
+        ("wrap/passkey/ab", 1),
+        ("wrap/passkey/cd", 0),
+    ] {
+        let put = http
+            .put_as(
+                &format!("/v1/account/vault/{item}"),
+                &token,
+                json!({ "ciphertext": B64.encode("other"), "version": version }),
+            )
+            .await;
+        assert_eq!((put.status, put.code()), (403, "NOT_PERMITTED"), "{item}");
+    }
+    let list = http.get_as("/v1/account/vault", &token).await;
+    let wraps: Vec<_> = list.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["item"].as_str().unwrap().starts_with("wrap/"))
+        .collect();
+    assert_eq!(wraps.len(), 2);
+    assert!(wraps.iter().all(|i| i["ciphertext"] == json!(sealed)));
+    // The recovery key's is written by each device, as the key may change
+    // on another.
+    let recovery = http
+        .put_as(
+            "/v1/account/vault/wrap/recovery",
+            &token,
+            json!({ "ciphertext": sealed, "version": 0 }),
+        )
+        .await;
+    assert_eq!(recovery.status, 200);
+}
+
+#[tokio::test]
 async fn the_vault_keeps_versions_and_returns_the_current_item_on_conflict() {
     let server = server().await;
     let http = Http::new(&server);
