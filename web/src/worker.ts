@@ -17067,8 +17067,6 @@ async function openAccount(step?: string): Promise<Opened> {
   ]);
   // Messages kept while the app flag is off go.
   if (!KEEP_HISTORY) await History.erase();
-  // A start that ends a repair cut short may take a while.
-  store.onPuttingBack = (part) => postMessage({ type: "puttingBack", part } satisfies Push);
   if (KEEP_HISTORY) {
     const forgotten = await store.finishForgetting().then(
       () => true,
@@ -17397,6 +17395,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         store = await Store.open();
         store.room = needRoom;
         store.onClosed = (error) => saved && notStored(error);
+        // A start or an unlock that ends a repair cut short may take a while.
+        store.onPuttingBack = (part) => postMessage({ type: "puttingBack", part } satisfies Push);
         return openOrLocked();
       });
     }

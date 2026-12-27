@@ -4704,6 +4704,7 @@ impl Engine {
             None => after,
         };
         ch.heard_deletions = Some(ch.heard_deletions.map_or(after, |heard| heard.min(after)));
+        ch.deletions_caught_up = false;
         let ready = ch.ready;
         self.keep(Keep::Soon);
         if ready {
@@ -4767,6 +4768,7 @@ impl Engine {
         // gives the same page again would be asked without end.
         let full = known && page.len() >= DELETIONS_PAGE as usize && last > Some(after);
         let unopened = self.read_page(channel, page).unopened;
+        let asked_stuck = stuck;
         let stuck = match stuck {
             0 => u8::from(unopened),
             DELETIONS_STUCK_PAGES => 0,
@@ -4785,6 +4787,12 @@ impl Engine {
                 // Asked for again when an older message next is.
                 _ => {}
             }
+            return;
+        }
+        // Asked for before this device had to hear older ones again
+        // (`hear_deletions_again`), whose answers are still to come and
+        // give these too. One read past what doesn't open is ahead as well.
+        if asked_stuck == 0 && ch.heard_deletions.is_some_and(|heard| after > heard) {
             return;
         }
         if stuck == 0 {
@@ -13412,6 +13420,46 @@ mod tests {
         // A channel that never heard of any asks from there too.
         e.hear_deletions_again(2, 70);
         assert_eq!(e.channels[&2].heard_deletions, Some(70));
+    }
+
+    #[test]
+    fn deletions_asked_for_before_older_ones_are_heard_again_do_not_stand_for_those() {
+        let mut r = crate::names_keys::Read::owned();
+        let channel = r.channel;
+        let head = Head {
+            sequence: 0,
+            hash: [0; 32],
+        };
+        let group = r.e.device.create_shared_group(channel, 1, head).unwrap();
+        r.e.slots.entry(channel).or_default().group = Some(group);
+        let e = &mut r.e;
+        let ch = e.channels.entry(channel).or_default();
+        (ch.heard_deletions, ch.deletions_from, ch.ready) = (Some(9_000), 8_000, true);
+        e.ask_deletions(channel);
+        e.hear_deletions_again(channel, 5_000);
+        let asked = [9_000, 5_000].map(|heard| (heard - DELETIONS_OVERLAP, 0));
+        assert_eq!(deletions_asked(e), asked);
+        // The first is answered, with one that opened before.
+        let one = |id| pb::StoredMessage {
+            id,
+            deletion: true,
+            ..Default::default()
+        };
+        let ch = e.channels.entry(channel).or_default();
+        ch.seen.extend([6_000, 9_500]);
+        e.deletions(channel, vec![one(9_500)], asked[0].0, 0, None);
+        let heard = |e: &Engine| {
+            let ch = &e.channels[&channel];
+            (ch.heard_deletions, ch.deletions_caught_up)
+        };
+        assert_eq!(heard(e), (Some(5_000), false));
+        // The connection drops before the second is: it is asked for again.
+        e.disconnected();
+        e.queue.clear();
+        e.ask_deletions(channel);
+        assert_eq!(deletions_asked(e), asked[1..]);
+        e.deletions(channel, vec![one(6_000), one(9_500)], asked[1].0, 0, None);
+        assert_eq!(heard(e), (Some(9_500), true));
     }
 
     #[test]
