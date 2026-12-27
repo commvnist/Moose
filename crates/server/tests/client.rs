@@ -5235,9 +5235,16 @@ async fn a_member_who_keeps_letting_strangers_into_a_group_is_named_and_lets_non
         let body = format!("after {times}");
         alongside(&mut bob_peer, owner_peer.send(general, &body)).await;
         alongside(&mut owner_peer, bob_peer.text(general, &body)).await;
-        for peer in [&owner_peer, &bob_peer] {
-            let named = told_of_place(peer, general).1;
-            assert_eq!(named, [(meddler.id, 2)][..times - 1]);
+        for peer in [&mut owner_peer, &mut bob_peer] {
+            // Told once in step, which may be after the first text is read.
+            let named = |p: &Peer| told_of_place(p, general).1;
+            for _ in 0..50 {
+                if named(peer).len() == times - 1 {
+                    break;
+                }
+                peer.run_for(Duration::from_millis(100)).await;
+            }
+            assert_eq!(named(peer), [(meddler.id, 2)][..times - 1]);
         }
         meddler.join_again(general).await;
     }
