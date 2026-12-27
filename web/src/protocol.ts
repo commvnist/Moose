@@ -1650,6 +1650,8 @@ export interface HostState {
   backupAsked: boolean;
   updateAsked: boolean;
   askedNothing: number;
+  /// When the certificate ends, once it should have been renewed and wasn't.
+  certificateEnds: number;
 }
 
 /// How a server named to keep a copy of a community says its copy is;

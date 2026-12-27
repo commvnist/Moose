@@ -121,6 +121,46 @@ async fn an_address_is_told_when_new_versions_stay_away_though_they_should_insta
     assert!(said.contains("hasn't installed itself"), "{said}");
 }
 
+/// Weeks before nobody can use the server, once for each certificate, and
+/// again only where it didn't get there.
+#[tokio::test]
+async fn an_address_is_told_once_of_each_certificate_that_is_not_renewed() {
+    let folder = media_dir();
+    std::fs::create_dir_all(&folder).unwrap();
+    let note = |more: &str| {
+        let noted = format!("format: 1\nwritten: 9999-01-01T00:00:00Z\n{more}");
+        std::fs::write(folder.join("state"), noted).unwrap();
+    };
+    note("certificate-ends: 2027-01-20T04:00:00Z\n");
+    let (at, mut heard) = address(200, String::new()).await;
+    let (server, _owner, _client) = founded_with(|c| {
+        c.host_state = Some(folder.join("state"));
+        c.push_any_endpoint = true;
+        c.notice_url = Some(at.parse().unwrap());
+    })
+    .await;
+    let mut told_after = async |past: &'static str| {
+        look(&server).await;
+        sqlx::query(past).execute(&server.pool).await.unwrap();
+        look(&server).await;
+        let said: Vec<String> = std::iter::from_fn(|| heard.try_recv().ok()).collect();
+        said.iter().filter(|s| s.contains("certificate")).count()
+    };
+    let lasts = "UPDATE host_troubles SET since = since - interval '11 minutes'";
+    assert_eq!(told_after(lasts).await, 1);
+    let weeks = "UPDATE host_troubles SET since = since - interval '15 days', told_at = told_at - interval '15 days'";
+    assert_eq!(told_after(weeks).await, 0, "told already");
+    // Renewed, and the next one isn't.
+    note("");
+    look(&server).await;
+    note("certificate-ends: 2027-04-20T04:00:00Z\n");
+    assert_eq!(told_after(lasts).await, 1);
+    // One that didn't get there is due again, as with the others.
+    let missed = "UPDATE host_troubles SET told_at = now() - interval '7 days'";
+    assert_eq!(told_after(missed).await, 1);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// Why it didn't get there is said, and not where that is.
 #[tokio::test]
 async fn a_test_that_fails_says_why_without_the_address() {

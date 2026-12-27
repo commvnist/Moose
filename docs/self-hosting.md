@@ -190,6 +190,7 @@ needed, not why.
 |---|---|
 | The last backup failed, or none was made for two days | `sudo moose doctor` says why and what helps |
 | The disk is 90, 95 or 99% full | Free some space or add a disk: once it's full, nobody can send |
+| The certificate wasn't renewed, with the day it ends | `sudo moose doctor` says why. Once it ends, nobody can use the server. The line goes a minute after it was renewed |
 | The last backup wasn't copied to your other machine | `sudo moose doctor` |
 | The server noted nothing for some days | If it was only switched off: `sudo moose restored no`. If its disk was put back to an earlier state: `sudo moose restored yes` |
 | A change was cut off, so it was undone | `sudo moose doctor` shows how the server is now |
@@ -218,7 +219,8 @@ The first line asks for the address, such as
 `https://ntfy.example.org/a-long-random-name`. The second sends a test. From then on the address gets a sentence of
 plain text, by `POST`, once a backup, the disk, an update, looking for new
 versions or calls have been in trouble for 10 minutes, and again each week
-while that lasts. It says nothing of your server's name, its members or what
+while that lasts. Of a certificate that wasn't renewed it is told once, about
+three weeks before it ends. It says nothing of your server's name, its members or what
 they write, since whoever runs the service at that address can read it. Whoever knows
 the address can too, so make it hard to guess. It has to be `https://` with a
 name, and is only reached on the public internet, never in your own network.

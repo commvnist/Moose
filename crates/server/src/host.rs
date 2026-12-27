@@ -189,6 +189,7 @@ fn parse(text: &str, now: u64) -> pb::HostState {
         backup_asked: false,
         update_asked: false,
         asked_nothing: time("asked-nothing"),
+        certificate_ends: time("certificate-ends"),
     }
 }
 
@@ -282,7 +283,8 @@ mod tests {
              disk-free-mb: 1830\ncopied: 2026-12-22T04:00:00Z\naway: no\nnightly: yes\n\
              encrypted: no\nbackup-at: 02:15\nbackup-weeks: 8\nheld: yes\noverdue: yes\n\
              no-look: 2026-12-20T04:00:00Z\noffer: 0.11.2\noffer-due: 2026-12-24T04:00:00Z\nupdate-days: 3\n\
-             call-nights: 2\nbuttons: on\nasked-nothing: 2026-12-22T04:00:00Z\nlater: something new\n\n\n",
+             call-nights: 2\nbuttons: on\nasked-nothing: 2026-12-22T04:00:00Z\n\
+             certificate-ends: 2026-12-24T04:00:00Z\nlater: something new\n\n\n",
             NOW,
         );
         let expected = pb::HostState {
@@ -323,6 +325,7 @@ mod tests {
             call_nights: 2,
             hears: true,
             asked_nothing: NOW - 86_400,
+            certificate_ends: NOW + 86_400,
             ..Default::default()
         };
         assert_eq!(told, expected);

@@ -3261,7 +3261,7 @@ fn edit_json(u: &UnsentEdit) -> Value {
 /// updateFailed: {at, version}?, updateStuck, undone, goesOnAt,
 /// gap: {from, until}?, diskUsed, copied, away, nightly: bool?, encrypted: bool?, backupAt,
 /// backupWeeks, calls: "ok" | "down" | "off", held, notice, needsOwner, blindSince, offer,
-/// offerDue, updateDays, callNights, hears, backupAsked, updateAsked, askedNothing}`: times in Unix seconds, 0
+/// offerDue, updateDays, callNights, hears, backupAsked, updateAsked, askedNothing, certificateEnds}`: times in Unix seconds, 0
 /// or "" where not known, null where there is nothing to tell or it isn't known; `diskUsed` in
 /// percent.
 fn host_state_json(s: &pb::HostState) -> Value {
@@ -3306,6 +3306,7 @@ fn host_state_json(s: &pb::HostState) -> Value {
         "backupAsked": s.backup_asked,
         "updateAsked": s.update_asked,
         "askedNothing": s.asked_nothing,
+        "certificateEnds": s.certificate_ends,
     })
 }
 

@@ -1444,6 +1444,8 @@ message HostState {
   bool update_asked = 35;   // likewise
   // An update was asked for, and there was none to install by then.
   uint64 asked_nothing = 36;
+  // When the certificate ends, once it should have been renewed and wasn't.
+  uint64 certificate_ends = 37;
 }
 
 // In space 0, on the server itself, never through a relay, by the owner of

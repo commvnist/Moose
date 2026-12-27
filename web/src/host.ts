@@ -91,6 +91,7 @@ export function heardState(said: { [K in keyof HostState]?: unknown }): HostStat
     backupAsked: said.backupAsked === true,
     updateAsked: said.updateAsked === true,
     askedNothing: time(said.askedNothing),
+    certificateEnds: time(said.certificateEnds),
   };
 }
 
@@ -101,6 +102,12 @@ export const because = (why: Map<string, string>, reason: string) => (why.has(re
 const DISK_STEPS = [90, 95, 99];
 const DISK_WELL = 85;
 const DISK = "disk:";
+
+/// Of a certificate that wasn't renewed, before and after its end.
+export const certificate = (h: HostState) =>
+  h.certificateEnds > h.now
+    ? `Your server's certificate wasn't renewed and ends on ${dayOf(h.certificateEnds)}. After that, nobody can use the server.`
+    : `Your server's certificate wasn't renewed and ended on ${dayOf(h.certificateEnds)}. Most people can't use the server now.`;
 
 /// All there is to tell, the most pressing first.
 export function troubles(h: HostState): Trouble[] {
@@ -120,6 +127,7 @@ export function troubles(h: HostState): Trouble[] {
   if (step !== undefined) {
     tell(`${DISK}${step}`, `Your server's disk is ${h.diskUsed}% full. Once it's full, nobody can send messages. To see what helps, type on the server: \`sudo moose doctor\``);
   }
+  if (h.certificateEnds) tell(`certificate:${h.certificateEnds}`, `${certificate(h)} To see why, type on the server: \`sudo moose doctor\``);
   if (h.gap) {
     tell(
       `gap:${h.gap.from}`,
