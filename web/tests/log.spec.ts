@@ -699,6 +699,43 @@ test("on a phone a warning about the account counts as seen once it is in sight,
   await context.close();
 });
 
+test("nothing moves once it is drawn as a conversation opens, and the browser counts nothing as having moved", async ({ page }) => {
+  await page.addInitScript(() => {
+    const seen: { shifts: string[]; moved: string[] } = { shifts: [], moved: [] };
+    Object.assign(window, { seen });
+    if (PerformanceObserver.supportedEntryTypes.includes("layout-shift")) {
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries() as (PerformanceEntry & { value: number; sources: { node?: Element }[] })[]) {
+          if (e.value > 0.005) seen.shifts.push(`${e.value.toFixed(3)} ${e.sources.map((s) => s.node?.className).join(" ")}`);
+        }
+      }).observe({ type: "layout-shift", buffered: true });
+    }
+    let was = new Map<string, number>();
+    // Each row in view once a frame is laid out, before the next.
+    const look = () => {
+      const view = document.querySelector(".messages")?.getBoundingClientRect();
+      const now = new Map<string, number>();
+      for (const row of view ? document.querySelectorAll<HTMLElement>(".log-row") : []) {
+        const r = row.getBoundingClientRect();
+        if (r.bottom > view!.top && r.top < view!.bottom) now.set(row.dataset.key!, r.top);
+      }
+      for (const [key, top] of now) if (was.has(key) && Math.abs(top - was.get(key)!) > 0.5) seen.moved.push(`${key} by ${top - was.get(key)!}`);
+      was = now;
+      requestAnimationFrame(() => setTimeout(look));
+    };
+    look();
+  });
+  await open(page, "n=20600&kind=plain&members=1030&channels=201");
+  await page.waitForTimeout(500);
+  expect(await page.evaluate(() => (window as unknown as { seen: object }).seen)).toEqual({ shifts: [], moved: [] });
+
+  // A call over the whole app still hides them.
+  const newest = page.locator(".message").last();
+  await expect(newest).toBeVisible();
+  await page.evaluate(() => (document.documentElement.dataset.call = "whole"));
+  await expect(newest).toBeHidden();
+});
+
 test("reading back through 100,000 messages moves each row as far as the scroll, and keeps few of them", async ({ page }) => {
   test.slow();
   await open(page);

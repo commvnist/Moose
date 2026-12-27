@@ -267,7 +267,9 @@ export function Log({
       // Under a press the rows stay where they are, as off the end.
       const following = at.following && !at.pressed;
       if (following || wrong) {
-        const by = layout.drift();
+        // By whole pixels at the end: with a part of one, the browser would
+        // round every row to another place.
+        const by = wrong ? layout.drift() : Math.round(layout.drift());
         layout.shift(by);
         if (!following && by !== 0) {
           at.top += by;
@@ -406,8 +408,8 @@ export function Log({
     pixels.current.each = roomEach();
     layout.set(keys, missing.above * pixels.current.each, hole && { ...hole, height: missing.hole!.count * pixels.current.each }, at.tops);
     if (at.to < at.from) return;
-    const by = layout.drift();
-    if (at.following || Math.abs(by) < 1) return;
+    const by = Math.round(layout.drift());
+    if (at.following || by === 0) return;
     layout.shift(by);
     at.top += by;
     place();
