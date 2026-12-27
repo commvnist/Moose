@@ -12,7 +12,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { app, BrowserWindow, dialog, powerMonitor } from "electron";
-import { argsAgain, besideOf, NoRoom, replaceAppImage, toSay, UPDATED_ARG, WontStart, withoutRoom } from "./install.js";
+import { argsAgain, besideOf, NoRoom, replaceAppImage, toSay, triedOften, UPDATED_ARG, WontStart, withoutRoom } from "./install.js";
 import { APP } from "./name.js";
 import { starts } from "./trial.js";
 
@@ -137,6 +137,7 @@ export function selfUpdate(installs, on) {
         return none;
       }
       let gone;
+      let late = false;
       if (WINDOWS) {
         gone = await goes();
         // The app's own installer: it waits for the app's end, installs for this person alone, and opens it again.
@@ -154,15 +155,17 @@ export function selfUpdate(installs, on) {
           if (ending.signal.aborted) return true;
           const how = await starts(beside, { version, dir: installs.io.dir, args, within: starting ? START_TRIAL_MS : undefined, ended: ending.signal });
           runs = how === "runs";
-          if (how === "untried" && !ending.signal.aborted) untried = version;
-          return ending.signal.aborted || (how !== "fails" && (how !== "late" || starting));
+          if (ending.signal.aborted) return true;
+          if (how === "untried") untried = version;
+          late = starting && (how === "late" || how === "untried");
+          return how !== "fails" && (how !== "late" || starting);
         });
         if (gone) app.relaunch({ execPath: own, args: argsAgain(process.argv) });
       }
       if (gone) on.quit();
       else {
         release();
-        await installs.putOff().catch((error) => console.error(`couldn't keep that the update waits: ${error}`));
+        await installs.putOff(late).catch((error) => console.error(`couldn't keep that the update waits: ${error}`));
         stays();
         return false;
       }
@@ -253,12 +256,15 @@ export function selfUpdate(installs, on) {
       });
     }
     if (what === "ready") {
+      const often = !WINDOWS && triedOften(installs.kept);
       return ask(over, {
         type: "question",
         // Without the person's yes to updates, a start installs none.
-        buttons: ["Install Now", installs.kept.auto ? "At the Next Start" : "Later"],
+        buttons: often ? ["Restart to Update", "Later"] : ["Install Now", installs.kept.auto ? "At the Next Start" : "Later"],
         message: `${APP} ${version} is ready`,
-        detail: `${APP} closes, installs it and opens again. This takes about a minute.`,
+        detail: often
+          ? `It couldn't be tried while ${APP} started, so it isn't tried then any more. ${APP} can try it now, which may take a minute, and then opens again as the new version. If it doesn't start, you keep ${app.getVersion()}.`
+          : `${APP} closes, installs it and opens again. This takes about a minute.`,
       }, async (answer) => {
         wanted = null;
         await answered("offered", version);
@@ -374,7 +380,7 @@ export function selfUpdate(installs, on) {
         before = installs.kept.hidden;
         const { auto, ready, offered } = installs.kept;
         // On Windows, the one the person left for this start.
-        const agreed = auto && ready && (!ASKS || ready.version === offered);
+        const agreed = auto && ready && (ASKS ? ready.version === offered : !triedOften(installs.kept));
         // Opened at login, there is nobody to see the installer: asked again once they are there.
         if (agreed && ASKS && hidden()) await answered("offered", null);
         else if (agreed && may()) await apply(hidden, { starting: true, still: may });

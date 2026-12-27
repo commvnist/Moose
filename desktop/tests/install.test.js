@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { argsAgain, due, Installs, look, NoRoom, ownFile, replaceAppImage, toSay, withoutRoom } from "../src/install.js";
+import { argsAgain, due, Installs, look, NoRoom, ownFile, replaceAppImage, toSay, triedOften, withoutRoom } from "../src/install.js";
 import { keys } from "./website.js";
 
 const HOUR = 3600_000;
@@ -258,7 +258,7 @@ test("kept notes that can't be read are left out", async () => {
   writeFileSync(path.join(dir, "updates.json"), JSON.stringify({ auto: "yes", waiting: [{ version: "9.9.9", sums: "x", waited: 1e12 }], ready: { version: "9.9.9", file: "../x" } }));
   const { installs } = app({}, dir);
   await installs.open();
-  assert.deepEqual(installs.kept, { auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null, asked: null, offered: null });
+  assert.deepEqual(installs.kept, { auto: null, waiting: [], ready: null, trying: null, hidden: false, failed: null, asked: null, offered: null, late: null });
 });
 
 test("a folder that can't be written to never keeps the app from opening, and is emptied first", async () => {
@@ -377,6 +377,40 @@ test("a version that was put off is still ready, and isn't taken for one that fa
   assert.equal(await next.open(), false);
   assert.equal(next.kept.ready?.version, "1.1.0");
   assert.ok(await next.take(() => false));
+});
+
+test("how often a version came to nothing at the app's start is kept with it, and begins anew with the next", async () => {
+  const page = /** @type {Record<string, any>} */ ({ "1.1.0": offered("1.1.0") });
+  const { installs, dir } = app(page);
+  await installs.open();
+  await installs.setAuto(true);
+  await installs.look("1.1.0");
+  const now = { failed: null, asks: false };
+  await installs.answered("offered", "1.1.0");
+  const late = async (/** @type {Installs} */ one) => {
+    assert.ok(await one.take(() => false));
+    await one.putOff(true);
+  };
+  await late(installs);
+  assert.deepEqual([triedOften(installs.kept), toSay(installs.kept, now)], [false, null]);
+  const next = app(page, dir).installs;
+  await next.open();
+  // Given up for another reason, it counts for nothing.
+  assert.ok(await next.take(() => false));
+  await next.putOff();
+  assert.deepEqual([next.kept.late, triedOften(next.kept)], [{ version: "1.1.0", times: 1 }, false]);
+  await late(next);
+  assert.deepEqual([triedOften(next.kept), toSay(next.kept, now)], [true, { what: "ready", version: "1.1.0" }]);
+  await next.answered("offered", "1.1.0");
+  assert.deepEqual([triedOften(next.kept), toSay(next.kept, now)], [true, null]);
+
+  delete page["1.1.0"];
+  page["1.2.0"] = offered("1.2.0");
+  await next.look("1.2.0");
+  assert.equal(next.kept.ready?.version, "1.2.0");
+  assert.equal(triedOften(next.kept), false);
+  await late(next);
+  assert.deepEqual(next.kept.late, { version: "1.2.0", times: 1 });
 });
 
 test("a look while a version is tried leaves the folder it is tried in, and the next start takes away what is left", async () => {
