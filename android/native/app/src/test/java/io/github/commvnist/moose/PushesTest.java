@@ -11,7 +11,9 @@ import static org.junit.Assert.assertTrue;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.junit.Before;
 import org.junit.Rule;
@@ -258,5 +260,16 @@ public class PushesTest {
         book.front(ORIGIN);
         assertEquals(ORIGIN, book.front());
         assertTrue(new File(folder.getRoot(), "push/front").exists());
+    }
+
+    @Test
+    public void theOldestMessageMakesRoomForANewOne() {
+        List<Notices.Shown> all = new ArrayList<>();
+        all.add(new Notices.Shown(ORIGIN + " ", Notices.ACCOUNT_ID, 1));
+        for (int i = 1; i < Notices.MOST; i++) all.add(new Notices.Shown(ORIGIN + " p" + i, Notices.MESSAGE_ID, 1_000 - i));
+        assertEquals(List.of(), Notices.tooMany(all.subList(0, Notices.MOST - 1), ORIGIN + " new", Notices.MESSAGE_ID));
+        assertEquals(List.of(all.get(Notices.MOST - 1)), Notices.tooMany(all, ORIGIN + " new", Notices.MESSAGE_ID));
+        assertEquals(List.of(), Notices.tooMany(all, ORIGIN + " p5", Notices.MESSAGE_ID));
+        assertEquals(1, Notices.tooMany(all, ORIGIN + " p5", Notices.ACCOUNT_ID).size());
     }
 }
