@@ -1,7 +1,7 @@
 // The recovery key in the settings: whether it opens what the account's
 // server keeps for it, and trying the one you saved.
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 import type { Client } from "./client";
 import { date } from "./dates";
 import { Setting } from "./Manage";
@@ -98,9 +98,30 @@ export function RecoverySetting({
   );
 }
 
+/// Asks someone whose sign-in with the recovery key showed nothing of whose
+/// account it is whether they know by now: beside each place where the key
+/// can say so for the next time.
+export function Compared({ client, value, disabled, onChange }: { client: Client; value: boolean; disabled: boolean; onChange: (value: boolean) => void }) {
+  const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
+  if (!screen?.accountUnsure) return null;
+  return (
+    <label className="toggle">
+      <input type="checkbox" checked={value} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+      <span>
+        <strong>I compared safety numbers with a friend, and they match</strong>
+        <small className="muted">
+          When you signed in with your recovery key, nothing showed that this is the account it was made for. Once you have compared them, tick this, and
+          the next sign-in with the key won't warn you. It works without this too.
+        </small>
+      </span>
+    </label>
+  );
+}
+
 /// Tries the recovery key someone saved on what their server keeps.
 export function CheckRecoveryKey({ client, onClose }: { client: Client; onClose: () => void }) {
   const [typed, setTyped] = useState("");
+  const [compared, setCompared] = useState(false);
   const [state, setState] = useState<"form" | "checking" | "right">("form");
   const [error, setError] = useState<string | null>(null);
 
@@ -110,7 +131,7 @@ export function CheckRecoveryKey({ client, onClose }: { client: Client; onClose:
     setState("checking");
     setError(null);
     try {
-      await client.request({ op: "checkRecovery", recovery: typed });
+      await client.request({ op: "checkRecovery", recovery: typed, compared });
       setTyped("");
       setState("right");
     } catch (e) {
@@ -144,6 +165,7 @@ export function CheckRecoveryKey({ client, onClose }: { client: Client; onClose:
             disabled={state === "checking"}
           />
         </label>
+        <Compared client={client} value={compared} disabled={state === "checking"} onChange={setCompared} />
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd action="Check" busy={state === "checking" && "Checking…"} disabled={!typed.trim()} onCancel={onClose} />
       </form>

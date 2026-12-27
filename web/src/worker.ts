@@ -2637,6 +2637,7 @@ function pushNow() {
     recovery: unsavedRecovery(),
     recoveryState: recoveryState(),
     recoveryTyped: recoverySays() === "typed",
+    ...(saved?.accountUnsure ? { accountUnsure: true } : {}),
     wrote: saved?.wrote !== false,
     recoveryLost: copyEndUntold(),
     recoveryCopied: copies.length === 0 || copiesOpen === false ? null : copies.at(-1)!.by.startsWith("wrap/password") ? "password" : "passkey",
@@ -13446,7 +13447,7 @@ async function moveAllow(host: string, way: WayIn): Promise<boolean> {
   // The new home's page never has the recovery key.
   const { document } = keysOf(saved);
   const key = "recovery" in way ? way.recovery.trim() : (unsavedRecovery() ?? "");
-  saidForMove = isRecoveryKey(key) ? sayAccount(key, document, homeName(saved), null, to) : null;
+  saidForMove = isRecoveryKey(key) && !saved.accountUnsure ? sayAccount(key, document, homeName(saved), null, to) : null;
   if (!(await fetch("/.well-known/moose/server", { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) }).catch(() => null))) return false;
   await proveSession();
   const response = await stillHome("POST", "/v1/account/move/allow", { to, proof: await wayShown(way, "move", to) });
@@ -13719,8 +13720,10 @@ async function finishKeyChange(
       sealed.push({ item, ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(text)) });
     }
     sealed.push({ item: "wrap/recovery", ciphertext: wrap_for_recovery(vaultKey, keys.document) });
-    const last = saidOfAccount(listing!.items, change.recovery);
-    sealed.push({ item: SAID_OF_ACCOUNT, ciphertext: sayAccount(change.recovery, keys.document, homeName(s), last === "wrong" ? null : last) });
+    if (!s.accountUnsure) {
+      const last = saidOfAccount(listing!.items, change.recovery);
+      sealed.push({ item: SAID_OF_ACCOUNT, ciphertext: sayAccount(change.recovery, keys.document, homeName(s), last === "wrong" ? null : last) });
+    }
     if (passkey) {
       sealed.push({
         item: await passkeyWrapItem(passkey.credentialId),
@@ -14639,6 +14642,7 @@ async function signedInBy(
   await onlyOwn(session);
   if (!saved) return;
   if (how.cameBack) saved.cameBack = how.cameBack;
+  if (how.known) delete saved.accountUnsure;
   saved.vaultKey = vaultKey;
   await signedInAgain(session.token, session.name);
 }
@@ -14669,6 +14673,9 @@ interface SignInWays {
   byPassword?: true;
   /// The recovery key that friends gave back, and the account it is of.
   cameBack?: Saved["cameBack"];
+  /// After a sign-in with the recovery key: whether the key itself or friends
+  /// showed whose account it is.
+  known?: boolean;
 }
 
 /// Goes on with the sign-in that was stopped, after reading the vault again.
@@ -14695,7 +14702,7 @@ async function signInWith(
   items: VaultItem[],
   how: SignInWays,
 ) {
-  const { inviteCode, seen, anyway, byPassword, cameBack } = how;
+  const { inviteCode, seen, anyway, byPassword, cameBack, known } = how;
   const open = (item: string, ciphertext: string) => new TextDecoder().decode(vault_open(vaultKey, item, ciphertext));
   /// What `item` holds; null where the home left it out, or gave something
   /// that doesn't open.
@@ -14816,6 +14823,7 @@ async function signInWith(
     ...(listsFrom ? { listsFrom } : {}),
     ...(byPassword ? { keyStore: byPassword } : {}),
     ...(cameBack ? { cameBack } : {}),
+    ...(known === false ? { accountUnsure: true } : {}),
     // The person was told just now.
     ...(anyway ? { olderLists: { at: Date.now(), back: false, done: true }, listsAnyway: true } : {}),
   };
@@ -14879,9 +14887,9 @@ async function underItsName<T>(asTyped: string, signIn: (name: string) => Promis
 /// Signs in with the recovery key to the account whose name was typed, for
 /// someone who has no other way in, and sets `password` as one. `identity`:
 /// the key that the friends who gave the recovery key back know the account
-/// by, as a home could have made up another of that name. `anyway`: though
-/// the home keeps nothing by which the key itself tells.
-async function signInRecovery(asTyped: string, recovery: string, password: string, inviteCode?: string, identity?: string, anyway?: boolean) {
+/// by, as a home could have made up another of that name. `anyway`: the
+/// warning that the person goes on from, where nothing shows whose it is.
+async function signInRecovery(asTyped: string, recovery: string, password: string, inviteCode?: string, identity?: string, anyway?: string) {
   const problem = await passwordProblem(password, [asTyped]);
   if (problem) throw new Problem(problem);
   try {
@@ -14907,19 +14915,17 @@ async function signInRecovery(asTyped: string, recovery: string, password: strin
     const held = own && (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "identity", own.ciphertext))) as { identitySeed: string });
     const given = held ? public_key_of(held.identitySeed) : null;
     if (identity && given !== identity) throw new Problem(OTHER_ACCOUNT);
-    // That it opens doesn't say whose account it is.
-    const said = saidOfAccount(items, recovery);
-    const here = said !== "wrong" && said?.home === location.hostname && said.name === session.name;
-    if (said === "wrong" || (here && said.identity !== given)) throw new Problem(NOT_ITS_ACCOUNT);
-    if (!here && !identity && !anyway) throw new Problem(UNCONFIRMED_SAYS, UNCONFIRMED);
+    // That it opens doesn't say whose account it is. Friends do, or else
+    // the key's own word. Nothing here is refused for good: whoever changed
+    // that word would shut the person out.
+    const doubt = identity ? null : doubtOf(saidOfAccount(items, recovery), session.name, given);
+    if (doubt && doubt !== anyway) throw new Problem(doubt, UNCONFIRMED);
     await setPassword(session.token, vaultKey, password, (upload) => ({
       recovery: recovery_order(recovery, location.hostname, "password", upload, session.token),
     }));
-    await signedInBy(session, device, vaultKey, items, { inviteCode, byPassword: true, ...(identity ? { cameBack: { recovery, identity } } : {}) });
+    await signedInBy(session, device, vaultKey, items, { inviteCode, byPassword: true, known: !doubt, ...(identity ? { cameBack: { recovery, identity } } : {}) });
     await typedRecovery();
-    // Never where nothing but the home's word says whose it is: the key's
-    // own word would then stand for a made-up account.
-    if (here || identity) void lockToRecovery(recovery);
+    void lockToRecovery(recovery);
   } catch (e) {
     if (!(e instanceof Problem && e.code === LISTS_OLDER)) void signOut(session.token);
     throw e;
@@ -14955,14 +14961,30 @@ async function vaultItems(token: string): Promise<VaultItem[]> {
 
 const OTHER_ACCOUNT = "Your server gave another account than the one your friends know. Don't go on, and tell them.";
 
-const NOT_ITS_ACCOUNT =
-  "What your server gave isn't the account this recovery key was made for. Nothing was changed. Don't go on, and tell whoever runs the server.";
-
-/// The code of a sign-in with the recovery key that the home can't show to
-/// be to the key's account, which the person can go on with.
+/// The code of a sign-in with the recovery key that nothing shows to be to
+/// the key's account, which the person can go on with.
 const UNCONFIRMED = "UNCONFIRMED";
-const UNCONFIRMED_SAYS =
-  "Your server didn't show that this is the account your recovery key was made for. It can't for accounts whose key was last used in an older version. If you go on, first look whether your friends and communities are as you left them, and have a friend compare safety numbers with you before you write anything private.";
+const HOW_TO_BE_SURE =
+  "compare safety numbers with a friend before you write anything private. Then \"Check…\" beside your recovery key, under Settings › Privacy and security, settles it for the next time.";
+const UNCONFIRMED_SAYS = `Your server has nothing that shows that this is the account your recovery key was made for. If you go on, ${HOW_TO_BE_SURE}`;
+const CHANGED_SAYS = `What your server keeps to show whose account this is wasn't written with your recovery key: somebody changed it. If you go on, ${HOW_TO_BE_SURE}`;
+const ANOTHER_SAYS = `Your recovery key says that it was made for another account than the one your server gave. It may be a made-up one, to read what you write. Go on only if you are sure of your server, and ${HOW_TO_BE_SURE}`;
+
+/// Why what the recovery key `said` doesn't show that the account `name`
+/// here, of the identity `given`, is the key's; null where it does.
+function doubtOf(said: SaidOfAccount | null | "wrong", name: string, given: string | null): string | null {
+  if (said === "wrong") return CHANGED_SAYS;
+  if (said?.home !== location.hostname || said.name !== name) return UNCONFIRMED_SAYS;
+  return said.identity === given ? null : ANOTHER_SAYS;
+}
+
+/// The person says that they compared safety numbers.
+async function sureOfAccount(compared?: boolean) {
+  if (!compared || !saved?.accountUnsure) return;
+  delete saved.accountUnsure;
+  await persist();
+  push();
+}
 
 /// The code of a problem with what the home left out of the vault, which the
 /// person can go on in spite of.
@@ -15871,7 +15893,7 @@ function isLocked(): boolean {
 /// first. Resolves whether it is stored.
 ///
 /// Where this device has that key, or it was just `typed`, the key also says
-/// which account it is for.
+/// which account it is for, unless the person isn't sure of that.
 function lockToRecovery(typed?: string): Promise<boolean> {
   const done = vault.idle.then(() =>
     lockOnce(typed).catch((error: unknown) => {
@@ -15956,7 +15978,7 @@ async function lockOnce(typed?: string): Promise<boolean> {
       lockedTo = info(document).recovery;
       push();
       const held = typed ?? unsavedRecovery();
-      if (held) await sayOnce(held, document, homeName(saved), items).catch((error: unknown) => console.warn("moose: what the recovery key is for wasn't stored:", error));
+      if (held && !saved.accountUnsure) await sayOnce(held, document, homeName(saved), items).catch((error: unknown) => console.warn("moose: what the recovery key is for wasn't stored:", error));
       return true;
     }
     if (put.status !== 409) throw new Error(`saving it answered ${put.status}`);
@@ -16206,6 +16228,7 @@ async function handOver(port: MessagePort): Promise<boolean> {
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
     members: saved.members,
     ...(saidForMove ? { recoverySays: saidForMove } : {}),
+    ...(saved.accountUnsure ? { accountUnsure: true } : {}),
     ...(store?.asksProof() ? { locked: true } : {}),
     ...(given && saved.notify?.on ? { notify: { text: saved.notify.text } } : {}),
   };
@@ -16321,6 +16344,7 @@ function movedAccount(name: string) {
     // This server's community may know the account by a member key.
     ...(members ? { members } : {}),
     ...(movingHandover().locked ? { lockLeft: true } : {}),
+    ...(movingHandover().accountUnsure ? { accountUnsure: true } : {}),
     ...(given && notify ? { notify: { on: true, text: notify.text, levels: {}, push: null, tokens: {} } } : {}),
   };
   return { document: made.document, vaultKey, items, state };
@@ -17754,6 +17778,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       joinNow(shown(on));
       return null;
     case "changePassword":
+      await sureOfAccount(request.compared);
       return await changePassword(request.current, request.next, request.recovery, request.passkey);
     case "askPassword":
       return await askPassword(request.next, request.current);
@@ -18131,6 +18156,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       keyChange?.password?.registration.free();
       keyChange = null;
       keysTaken = null;
+      await sureOfAccount(request.compared);
       const shown = showsRecovery();
       const typed = request.recovery.trim();
       const copied = shown && copies.length > 0 && isRecoveryKey(typed) ? typed : undefined;
@@ -18252,6 +18278,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     case "checkRecovery":
+      await sureOfAccount(request.compared);
       await checkRecovery(request.recovery);
       return null;
     case "changeRecovery":

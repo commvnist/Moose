@@ -47,6 +47,8 @@ globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, sav
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
+/// Signing in with a recovery key.
+Object.assign(inside, { signInRecovery, sureOfAccount });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -3358,8 +3360,13 @@ test("what was written to rid the files of an old key goes though there is no ro
 
 for (const [what, said, more, goes] of [
   ["the account it was made for", {}, {}, "on"],
-  ["another account than the one it was made for", { identity: "another" }, {}, "isn't the account"],
-  ["one that nobody with the key named", { forged: true }, {}, "isn't the account"],
+  ["another account than the one it was made for", { identity: "another" }, {}, "made for another account"],
+  ["another than the one it was made for, which the person takes", { identity: "another" }, { anyway: true }, "on"],
+  ["one that nobody with the key named", { forged: true }, {}, "wasn't written with your recovery key"],
+  ["one that nobody with the key named, which the person takes", { forged: true }, { anyway: true }, "on"],
+  ["one that nobody with the key named, which friends know", { forged: true }, { identity: "device" }, "on"],
+  ["another than the one friends know", { forged: true }, { identity: "other", anyway: true }, "another account than the one your friends know"],
+  ["one nothing names, with another warning taken", null, { anyway: "another warning" }, "UNCONFIRMED"],
   ["one nothing names", null, {}, "UNCONFIRMED"],
   ["one nothing names, which the person takes", null, { anyway: true }, "on"],
   ["one an earlier recovery key named", { by: "key before" }, {}, "UNCONFIRMED"],
@@ -3386,10 +3393,17 @@ for (const [what, said, more, goes] of [
           if (pathname === "/v1/account/vault" && init.method === "GET") return Response.json({ items });
           return Response.json({ message: "closed" }, { status: 503 });
         };
-        const why = await g.inside.serve({ op: "signInRecovery", name: "ada", recovery: "key one", password: "correct horse battery staple", ...more }).then(
-          () => "signed in",
-          (e: any) => `${e.code ?? ""} ${e.message}`,
-        );
+        const { identity, anyway } = more as { identity?: string; anyway?: string | true };
+        const signIn = (warned?: string) => g.inside.signInRecovery("ada", "key one", "correct horse battery staple", undefined, identity, warned);
+        const why = await signIn(anyway === true ? undefined : anyway)
+          .catch((e: any) => {
+            if (anyway === true && e.code === "UNCONFIRMED") return signIn(e.message);
+            throw e;
+          })
+          .then(
+            () => "signed in",
+            (e: any) => `${e.code ?? ""} ${e.message}`,
+          );
         return { why, sets: asked.includes("/v1/account/password/change/start") };
       },
       [said, more] as const,
@@ -3415,7 +3429,11 @@ test("a recovery key just typed says which account it is for, once", async ({ co
     };
     await g.inside.lockToRecovery("key other");
     await g.inside.lockToRecovery();
+    // Nor while nothing showed whose account it is.
+    g.inside.saved().accountUnsure = true;
+    await g.inside.lockToRecovery("key one");
     const before = said.length;
+    await g.inside.sureOfAccount(true);
     for (let i = 0; i < 2; i++) await g.inside.lockToRecovery("key one");
     return { before, said: said.map(({ number, ...rest }) => ({ ...rest, dated: number > 1 })), here: location.hostname };
   });
@@ -3816,6 +3834,46 @@ test("whoever asks to be a friend is shown by a name that can be read", async ({
     [hex(3), key(3)] as const,
   );
   expect(names).toEqual(["ecila", "No name"]);
+});
+
+test("an invite link without its community's root joins at home alone, and none is shown", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [] });
+  const after = await app.worker.evaluate(async () => {
+    const { serve, saved, invitesShown } = (globalThis as any).inside;
+    const said = (host: string) =>
+      serve({ op: "join", host, inviteCode: "code" }).then(
+        () => "joined",
+        (e: Error) => e.message,
+      );
+    const away = await said("b.example");
+    const servers = Object.keys(saved().servers);
+    // At home it goes on until that answers.
+    void said(saved().home);
+    for (let i = 0; i < 100 && !saved().servers[saved().home]; i++) await new Promise((next) => setTimeout(next, 20));
+    return { away, servers, home: !!saved().servers[saved().home], shown: ["code", `code.${"A".repeat(43)}`].map(invitesShown) };
+  });
+  expect(after).toEqual({
+    away: "This link is from an old version of Moose, or its end was cut off. Ask for a new one.",
+    servers: [],
+    home: true,
+    shown: [false, true],
+  });
+});
+
+test("a link's relay that answers at once with nothing isn't asked without a pause", async ({ context }) => {
+  const app = await tab(context);
+  const asked = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const link = { id: "a", ended: false };
+    let asked = 0;
+    g.fetch = async () => (asked++, g.sent ? Response.json({ data: "sealed" }) : new Response(null, { status: 204 }));
+    const got = g.inside.relayed(link);
+    await new Promise((next) => setTimeout(next, 1500));
+    const before = asked;
+    g.sent = true;
+    return { got: await got, before };
+  });
+  expect(asked).toEqual({ got: "sealed", before: 2 });
 });
 
 test("what is on its way to the home a friend left as their new address is learnt goes to the new one too", async ({ context }) => {

@@ -305,6 +305,10 @@ export interface Saved {
   strict?: StrictEntry[];
   /// Who can give the account back, and whom it helps (helpers.ts).
   helpers?: HelperEntry[];
+  /// The person signed in with the recovery key alone, though nothing showed
+  /// that this is the account it was made for: until they say that they
+  /// compared safety numbers, the key doesn't say so either.
+  accountUnsure?: true;
   /// The recovery key that friends gave back to this device, until the keys
   /// of the account it came with, `identity`, are replaced.
   cameBack?: { recovery: string; identity: string };

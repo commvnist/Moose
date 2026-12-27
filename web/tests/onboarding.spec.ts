@@ -8974,9 +8974,10 @@ test("a device the person lost is signed out, and new keys are offered or its da
 });
 
 test("the recovery key alone sets a password only for the account it was made for", async ({ browser }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(300_000);
   const { page: owner, origin, sql, end } = await oneHome(browser, 301, "mk");
   const { context, page: phone } = await person(browser);
+  const { context: second, page: laptop } = await person(browser);
   try {
     const recovery = (await keptAccount(owner)).recovery as string;
     const items = () => sql("SELECT string_agg(item, ' ' ORDER BY item) FROM vault_items WHERE item LIKE 'wrap/%'");
@@ -9021,10 +9022,11 @@ test("the recovery key alone sets a password only for the account it was made fo
     await phone.getByLabel("New password").fill("a horse of another colour");
     const signIn = phone.getByRole("button", { name: "Sign in", exact: true });
     await signIn.click();
-    await expect(phone.getByRole("alert")).toContainText("isn't the account this recovery key was made for", { timeout: 30_000 });
+    await expect(phone.getByText("made for another account than the one your server gave")).toBeVisible({ timeout: 30_000 });
     serves = "another";
-    await signIn.click();
-    await expect(phone.getByText("didn't show that this is the account your recovery key was made for")).toBeVisible({ timeout: 30_000 });
+    // It was another warning that they go on from.
+    await phone.getByRole("button", { name: "Sign in anyway" }).click();
+    await expect(phone.getByText("has nothing that shows that this is the account your recovery key was made for")).toBeVisible({ timeout: 30_000 });
     await expect(phone.getByRole("button", { name: "Sign in anyway" })).toBeEnabled();
     await phones(phone, phone.locator("form.sign-in"), "61-phone-recovery-unconfirmed");
     expect(sets).toBe(0);
@@ -9035,7 +9037,34 @@ test("the recovery key alone sets a password only for the account it was made fo
     await signIn.click();
     await expect(phone.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
     expect(sets).toBe(2);
+
+    // Nothing says whose it is any more: once in, the key says so again only
+    // after they compared safety numbers. No device that has the key is open.
+    await owner.goto("about:blank");
+    await phone.goto("about:blank");
+    sql("DELETE FROM vault_items WHERE item = 'wrap/recovery/identity'");
+    await laptop.goto(origin);
+    await laptop.getByRole("button", { name: "Forgot your password?" }).click();
+    await laptop.getByRole("button", { name: "Use your recovery key" }).click();
+    await laptop.getByLabel("Your name here").fill("quinn");
+    await laptop.getByLabel("Recovery key").fill(recovery);
+    await laptop.getByLabel("New password").fill("a horse of a third colour");
+    await laptop.getByRole("button", { name: "Sign in", exact: true }).click();
+    await laptop.getByRole("button", { name: "Sign in anyway" }).click({ timeout: 30_000 });
+    await expect(laptop.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+    const settings = await settingsOf(laptop, "Recovery");
+    for (const compared of [false, true]) {
+      await settings.getByRole("button", { name: "Check recovery key…" }).click();
+      const check = laptop.getByRole("dialog", { name: "Check your recovery key" });
+      await check.getByLabel("Recovery key").fill(recovery);
+      if (compared) await check.getByRole("checkbox", { name: "I compared safety numbers" }).check();
+      await check.getByRole("button", { name: "Check", exact: true }).click();
+      await expect(check.getByRole("status")).toContainText("it opens what your server keeps for you", { timeout: 30_000 });
+      await check.getByRole("button", { name: "Done" }).click();
+      await expect.poll(items, { timeout: 30_000 }).toBe(`wrap/password wrap/recovery${compared ? " wrap/recovery/identity" : ""}`);
+    }
   } finally {
+    await second.close();
     await context.unrouteAll({ behavior: "ignoreErrors" });
     await context.close();
     await end();

@@ -13,7 +13,7 @@ import { full } from "./dates";
 import { lockPasskeyPrf } from "./passkey";
 import type { Deleted, HomeScreen, LockState, OwnPasskeys, Screen } from "./protocol";
 import { client } from "./session";
-import { KEY_HERE } from "./recovery";
+import { Compared, KEY_HERE } from "./recovery";
 import { SaveRecoveryKey, showLast } from "./Setup";
 import { askPasskey, usePasskeysHere } from "./WayIn";
 import { Dialog } from "./ui/Dialog";
@@ -111,6 +111,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
   /// that the account doesn't have.
   const [recovery, setRecovery] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
+  const [compared, setCompared] = useState(false);
   const first = needs?.password === false;
   const [hasPasskey, setHasPasskey] = useState(false);
   const passkeys = usePasskeysHere() && hasPasskey;
@@ -142,7 +143,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
     try {
       const problem = !byPasskey && recovery === null && next === current ? "That's the password you have now." : await passwordProblem(next, needs?.names ?? []);
       if (problem) throw new Error(problem);
-      let shown: object = recovery === null ? {} : { recovery };
+      let shown: object = recovery === null ? {} : { recovery, compared };
       if (byPasskey) {
         const { passkey, ceremony } = await askPasskey();
         const { credential, prfOutput, credentialId } = passkey;
@@ -244,11 +245,14 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
             </p>
           </div>
         ) : (
-          <label>
-            <span>Recovery key</span>
-            <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} autoFocus />
-            {first && needs.keyHere && <small className="muted">{KEY_HERE}</small>}
-          </label>
+          <>
+            <label>
+              <span>Recovery key</span>
+              <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} autoFocus />
+              {first && needs.keyHere && <small className="muted">{KEY_HERE}</small>}
+            </label>
+            <Compared client={client} value={compared} disabled={busy} onChange={setCompared} />
+          </>
         )}
         {first && !byPasskey && (
           <p className="fine">
@@ -495,7 +499,7 @@ export function SignInRecovery({
     setBusy(true);
     setError(null);
     try {
-      await client.request({ op: "signInRecovery", name, recovery, password, inviteCode, anyway: doubt !== null });
+      await client.request({ op: "signInRecovery", name, recovery, password, inviteCode, anyway: doubt ?? undefined });
       onDone();
     } catch (e) {
       if (onStopped(e)) return;
