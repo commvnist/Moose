@@ -84,7 +84,7 @@ import init, {
 } from "./wasm/moose_wasm.js";
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
-import { FileSecrets, WrongLength, readSealed } from "./fileRead";
+import { FileSecrets, Refused, WrongLength, fetchSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
 import { Cleanings } from "./cleaning";
 import { plain } from "./markdown";
@@ -7419,22 +7419,21 @@ async function fetchFile(where: string, channel: number, message: number, index:
       // Damaged here: fetched again.
     }
   }
-  let response: Response;
-  try {
-    response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, {
-      headers: { authorization: `Bearer ${f.readSecret}` },
-      cache: "no-store",
-    });
-  } catch {
-    throw new Problem("Can't reach the server. Check your connection and try again.");
-  }
-  if (response.status === 404) throw new Problem("This file is no longer available.");
-  if (!response.ok) throw new Problem(await refusalOf(response, "The server"));
   let sealed: Uint8Array;
+  let began = false;
   try {
-    sealed = await readSealed(response, expected);
+    sealed = await fetchSealed(async (from) => {
+      const response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, {
+        headers: { authorization: `Bearer ${f.readSecret}`, ...(from > 0 ? { range: `bytes=${from}-` } : {}) },
+        cache: "no-store",
+      });
+      began = true;
+      return response;
+    }, expected);
   } catch (e) {
-    throw new Problem(e instanceof WrongLength ? UNOPENABLE : "The download was cut off. Try again.");
+    if (e instanceof Refused) throw new Problem(e.response.status === 404 ? "This file is no longer available." : await refusalOf(e.response, "The server"));
+    if (e instanceof WrongLength) throw new Problem(UNOPENABLE);
+    throw new Problem(began ? "The download was cut off. Try again." : "Can't reach the server. Check your connection and try again.");
   }
   try {
     const opened = opens(sealed);
