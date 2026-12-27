@@ -526,6 +526,11 @@ impl Engine {
             let call = self.calls.get_mut(&channel).expect("listed above");
             // A server reached again may have taken the silence as leaving.
             let present = call.present_at.is_some();
+            if call.welcome_due.is_some() && !self.keyed_may_hear(channel) {
+                // Without a group there is nothing to fail.
+                let _ = self.give_keys(channel);
+            }
+            let call = self.calls.get_mut(&channel).expect("listed above");
             if !call.published && self.signed_in {
                 call.published = true;
                 self.publish_call_packages(channel);
@@ -546,6 +551,13 @@ impl Engine {
             call.checked = false;
         }
         self.welcomes_overdue(u64::MAX);
+    }
+
+    /// Whether everybody who has the keys last given out for `channel` may
+    /// still be in its call.
+    fn keyed_may_hear(&self, channel: Id) -> bool {
+        let (call, readers) = (&self.calls[&channel], self.call_readers_with_me(channel));
+        readers.is_some_and(|r| call.keyed.iter().all(|d| r.devices.contains_key(d)))
     }
 
     /// Says of each call whose welcome was due by `by` that this device has
@@ -2002,6 +2014,44 @@ mod tests {
             }
             assert_eq!(told(&mut held), [0]);
             assert_eq!(held.call().welcome_due, None);
+        }
+    }
+
+    /// Whoever has the keys an app goes on with meanwhile hears it.
+    #[test]
+    fn a_device_that_waits_for_its_welcome_stops_once_somebody_was_taken_out() {
+        for before in [true, false] {
+            println!("taken out before the commit is read: {before}");
+            let (mut held, mut group) = Held::new();
+            let (both, me) = (held.readers.clone(), held.r.e.device.device_key());
+            let again = Renew {
+                if_added: [me].into(),
+                ..Default::default()
+            };
+            held.renew(&mut group, &both, &again, true);
+            let by = held.r.owner_key();
+            let kick = Change::Kick(pb::Kick {
+                member: held.other.identity().to_vec(),
+                ..Default::default()
+            });
+            if before {
+                held.r.write(&by, kick, None);
+                held.commits_read();
+            } else {
+                held.commits_read();
+                assert!(held.call().welcome_due.is_some());
+                held.r.e.take();
+                held.r.write(&by, kick, None);
+                held.r.e.sync_calls();
+            }
+            assert_eq!(held.call().welcome_due, None);
+            let (_, events) = held.r.e.take();
+            let other = held.other.device.device_key();
+            let told = events.iter().rev().find_map(|e| match e {
+                Event::CallKeys { keys, .. } => Some(keys.iter().any(|k| k.device == other)),
+                _ => None,
+            });
+            assert_eq!(told, Some(false));
         }
     }
 
