@@ -6,15 +6,17 @@
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
+import { createServer, request } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { expect as expects, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
-import config, { PORT } from "../playwright.config";
+import config, { PORT, PREFERENCES } from "../playwright.config";
 import { watchConsole } from "./console";
-import { CHROMIUM, passkeys } from "./engine";
+import { CHROMIUM, FIREFOX, passkeys, WEBKIT } from "./engine";
 
 watchConsole();
 
-test.skip(!CHROMIUM, "only Chromium can be told at which port each server's name is");
+test.skip(WEBKIT, "nothing tells WebKit at which port each server's name is");
 
 // What goes from server to server may take some seconds.
 const expect = expects.configure({ timeout: 30_000 });
@@ -24,14 +26,45 @@ test.use({
   // As in life: the app's own service worker answers, and each server is at
   // its domain alone.
   serviceWorkers: "allow",
-  launchOptions: {
-    args: [
-      ...config.use!.launchOptions!.args!,
-      `--host-resolver-rules=${Object.entries(HOSTS)
-        .map(([name, port]) => `MAP ${name}.localhost:80 127.0.0.1:${port}`)
-        .join(",")}`,
-    ],
-  },
+  launchOptions: CHROMIUM
+    ? {
+        args: [
+          ...config.use!.launchOptions!.args!,
+          `--host-resolver-rules=${Object.entries(HOSTS)
+            .map(([name, port]) => `MAP ${name}.localhost:80 127.0.0.1:${port}`)
+            .join(",")}`,
+        ],
+      }
+    : { proxy: { server: `http://127.0.0.1:${PORT + 363}` }, firefoxUserPrefs: { ...PREFERENCES, "network.proxy.allow_hijacking_localhost": true } },
+});
+
+/// The port of the server at `host`.
+const portOf = (host: string) => HOSTS[new URL(`http://${host}`).hostname.split(".")[0] as keyof typeof HOSTS];
+/// Leads Firefox, which can't be told where a name is, to each server.
+const proxy = createServer((from, to) => {
+  const onward = request({ host: "127.0.0.1", port: portOf(from.headers.host!), method: from.method, path: from.url!.replace(/^http:\/\/[^/]+/, ""), headers: from.headers }, (answer) => {
+    to.writeHead(answer.statusCode!, answer.headers);
+    answer.pipe(to);
+  });
+  // As where nothing listens.
+  onward.on("error", () => to.destroy());
+  to.on("close", () => onward.destroy());
+  from.pipe(onward);
+}).on("connect", (from, socket, head) => {
+  const onward = connect(portOf(from.url!), "127.0.0.1", () => {
+    socket.write("HTTP/1.1 200 OK\r\n\r\n");
+    onward.write(head);
+    onward.pipe(socket).pipe(onward);
+  });
+  onward.on("error", () => socket.destroy()).on("close", () => socket.destroy());
+  socket.on("error", () => onward.destroy()).on("close", () => onward.destroy());
+});
+test.beforeAll(async () => {
+  if (FIREFOX) await new Promise<void>((done) => proxy.listen(PORT + 363, "127.0.0.1", done));
+});
+test.afterAll(() => {
+  proxy.close();
+  proxy.closeAllConnections();
 });
 
 const PASSWORD = "purple kettle runs north";
