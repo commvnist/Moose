@@ -785,6 +785,7 @@ function stored() {
   storageWarning = null;
   storedAt = Date.now();
   history?.tryNow();
+  if (opened) lookAgain();
   // What wasn't sent says so itself.
   for (const c of allConns()) {
     for (const { screen } of [c, ...c.spaces.values()]) {
@@ -7037,19 +7038,32 @@ function watch(tab: string) {
   void navigator.locks
     .request(tabLock(tab), () => undefined)
     .then(() => ended(tab))
-    .catch((error: unknown) => console.error("moose: messages of another tab not looked at:", error));
+    .catch((error: unknown) => {
+      console.error("moose: messages of another tab not looked at:", error);
+      watched.delete(tab);
+      endedEarly.add(tab);
+      againLater ??= setTimeout(lookAgain, LOOK_AGAIN_MS);
+    });
 }
 
 /// Tabs that ended before this one had started.
 const endedEarly = new Set<string>();
+let againLater: ReturnType<typeof setTimeout> | null = null;
+const LOOK_AGAIN_MS = 20_000;
 
-/// Watches every other tab, those that start later too, once this one has
-/// started: `waits` is what the device kept to be sent as it did.
-async function watchTabs(waits: Record<string, Waits>) {
+function lookAgain() {
+  if (againLater) clearTimeout(againLater);
+  againLater = null;
   for (const tab of [...endedEarly]) {
     endedEarly.delete(tab);
     watch(tab);
   }
+}
+
+/// Watches every other tab, those that start later too, once this one has
+/// started: `waits` is what the device kept to be sent as it did.
+async function watchTabs(waits: Record<string, Waits>) {
+  lookAgain();
   for (const { tab } of Object.values(waits)) if (tab !== TAB) watch(tab);
   // Whichever of two tabs looks first, the other finds it or is told of it.
   await running;
