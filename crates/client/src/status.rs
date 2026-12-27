@@ -343,6 +343,11 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn seem_offline(&mut self) {
+        self.statuses.hidden = Some(true);
+    }
+
     /// Whether this member appears offline; `None` while that isn't known
     /// and still may be.
     pub(crate) fn appears_offline(&self) -> Option<bool> {

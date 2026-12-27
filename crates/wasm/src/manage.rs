@@ -697,6 +697,10 @@ pub fn audit(log: &[Signed], names: &Names) -> Vec<Value> {
                 Change::RotateWebhook(_) => ("changed a webhook's secret URL", None),
                 Change::DeleteWebhook(_) => ("deleted a webhook", None),
                 Change::Found(_) => ("founded the community", None),
+                // Written by their app itself, after a suspension.
+                Change::SetCommunity(c) if *c == pb::SetCommunity::default() => {
+                    (moose_client::RENEWED, None)
+                }
                 Change::SetCommunity(_) => ("changed the community", None),
                 Change::CreateCategory(_) => ("created a category", None),
                 Change::EditCategory(_) => ("edited a category", None),

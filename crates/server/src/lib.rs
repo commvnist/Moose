@@ -52,6 +52,7 @@ pub mod profile;
 pub mod push;
 pub mod push_line;
 pub mod relay;
+pub mod renewal;
 pub mod replicas;
 pub mod reports;
 pub mod requests;
@@ -942,6 +943,9 @@ pub async fn serve(
     let ended = kept("closing suspended accounts' connections", |app| {
         Box::pin(async move { operator::watch(&app).await })
     });
+    let renewing = kept("asking for new rights", |app| {
+        Box::pin(async move { renewal::watch(&app).await })
+    });
     let app_for_leave = app.clone();
     let expiring = app.clone();
     let expiry = keep_running("the hourly upkeep", move || {
@@ -1233,6 +1237,7 @@ pub async fn serve(
     looked.abort();
     runs.abort();
     ended.abort();
+    renewing.abort();
     emptied.abort();
     copies.abort();
     lacking.abort();

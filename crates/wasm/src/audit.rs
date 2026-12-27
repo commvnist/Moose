@@ -269,6 +269,12 @@ fn describe(
         Change::Found(_) => line("community", vec![say("made the community")]),
         Change::SetCommunity(c) => {
             let mut said = Vec::new();
+            // One that says nothing was written by their app itself.
+            let otherwise = if c == pb::SetCommunity::default() {
+                moose_client::RENEWED
+            } else {
+                "changed how the community works"
+            };
             if let Some(name) = &c.name {
                 let name = text(
                     Field::CommunityName,
@@ -331,10 +337,7 @@ fn describe(
             } else if c.offer_to.is_some() {
                 said.push(vec![say("took back the offer to hand the community over")]);
             }
-            let all = line(
-                "community",
-                all_of(said, vec![say("changed how the community works")]),
-            );
+            let all = line("community", all_of(said, vec![say(otherwise)]));
             match &c.offer_to {
                 Some(to) if !to.is_empty() => all.about(to),
                 _ => all,

@@ -47,6 +47,7 @@ impl Engine {
         let linked = steps.max_by_key(|s| s.order).map(|s| (s.id, s.by));
         let (after, by) = (linked.map(|(id, _)| id), linked.map(|(_, by)| by));
         let put_off = by.is_some_and(|by| self.names_key_put_off_by.contains(&by));
+        let planned = self.names_key_due_at;
         if self.names_key_due_at.is_some() && (put_off || self.names_key_due_after == after) {
             return;
         }
@@ -58,7 +59,13 @@ impl Engine {
         });
         let (least, most) = WINDOW_MS;
         let window = (c.members.len() as u64 * 1000).clamp(least, most);
-        self.names_key_due_at = Some(self.now_ms + apart * 1000 + LEAST_MS + random_below(window));
+        let drawn = self.now_ms + LEAST_MS + random_below(window);
+        // A plan put off has waited for its distance already: a key named
+        // since only gives its own time to come.
+        self.names_key_due_at = Some(match planned {
+            Some(at) => at.max(drawn),
+            None => drawn + apart * 1000,
+        });
         self.names_key_due_after = after;
         self.names_key_put_off_by.extend(by);
     }

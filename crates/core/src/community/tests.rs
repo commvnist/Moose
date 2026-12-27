@@ -1,7 +1,8 @@
 use super::*;
 use crate::address::Address;
 use crate::identity::{
-    DocumentContent, RecoveryKey, sign_document, sign_recovery_change, sign_rotation,
+    DocumentContent, RecoveryKey, issue_device_certificate, sign_document, sign_recovery_change,
+    sign_rotation,
 };
 use crate::names::{NamesKey, NamesKeys, PLACEHOLDER};
 use moose_proto::encoding::{WireType, encode_key, encode_varint};
@@ -4032,6 +4033,57 @@ fn the_rights_sequence_moves_only_with_entries_that_may_narrow_sending() {
         )
         .sequence;
     assert_eq!(log.state.rights, removed);
+    assert_eq!(log.state.removed_unsaid, 0);
+}
+
+#[test]
+fn a_removal_that_the_number_of_removed_devices_hides_is_noted_and_no_other_change_is() {
+    let owner = Person::new();
+    let alice = Person::new();
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    let devices = [(); 2].map(|()| SigningKey::generate().public());
+    let mut document = DocumentContent {
+        recovery: alice.recovery.public(),
+        address: Address::parse("someone@home.example").unwrap(),
+        display_name: "Alice".into(),
+        devices: devices
+            .map(|d| issue_device_certificate(&alice.key, d, "Laptop", 1))
+            .to_vec(),
+        revoked: (0..identity::MAX_REVOKED)
+            .map(|_| SigningKey::generate().public())
+            .collect(),
+        version: 2,
+    };
+    let write = |log: &mut Log, document: &DocumentContent| {
+        let document = Some(sign_document(&alice.key, document));
+        let change = PbChange::UpdateIdentity(pb::UpdateIdentity { document });
+        log.by(&alice, change).sequence
+    };
+    let rights = write(&mut log, &document);
+    assert_eq!((log.state.rights, log.state.removed_unsaid), (rights, 0));
+    // Another name, and a shorter list of those removed long ago.
+    document.version = 3;
+    document.display_name = "Alice B".into();
+    write(&mut log, &document);
+    document.version = 4;
+    document
+        .revoked
+        .drain(..identity::MAX_REVOKED - identity::REVOKED_KEPT);
+    write(&mut log, &document);
+    assert_eq!((log.state.rights, log.state.removed_unsaid), (rights, 0));
+    // One removed as another made room for it.
+    document.version = 5;
+    document.revoked.remove(0);
+    identity::revoke_device(&mut document, &devices[0]);
+    let removed = write(&mut log, &document);
+    assert_eq!(log.state.removed_unsaid, removed);
+    // One dropped without a word.
+    document.version = 6;
+    document.devices.clear();
+    let dropped = write(&mut log, &document);
+    assert_eq!(log.state.removed_unsaid, dropped);
+    assert_eq!(log.state.rights, rights);
 }
 
 fn community_copies(add: &[&str], remove: &[&str]) -> PbChange {

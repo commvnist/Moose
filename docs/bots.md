@@ -79,7 +79,9 @@ there is refused, as the community's webhooks are (410, below).
   `{"type":"message","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"text":…,"bot":false}`
   (with `"webhook":<id>` for a relayed webhook post),
   `{"type":"command","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"name":…,"args":…}`,
-  or `{"type":"error","message":…}` for a notice such as a reconnect.
+  or `{"type":"error","message":…}` for a notice such as a reconnect,
+  or that posts wait in a channel which the server opened to people against
+  the community's rules.
   Ending its input stops it, once its state is saved.
 - **JavaScript or TypeScript:** the [`@moose/bot`](../sdk/bot) package
   runs the program for you and gives these as events.

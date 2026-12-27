@@ -695,14 +695,258 @@ export function tiff(b: Bytes): Bytes[] {
 
 export const JXL = "\0\0\0\x0cJXL \r\n\x87\n";
 
-/// The bare picture holds no notes; the boxes it can stand in do.
+/// Reads a picture's own heads, bit by bit, the lowest of a byte first
+/// (ISO/IEC 18181-1, annexes D to F). Words can stand in a colour profile,
+/// packed as tightly as the picture, in the names of its further layers of
+/// colour and of its frames, in what later versions of the format may add, and
+/// behind its last frame. Only the last can be left out without writing the
+/// picture anew, so one that has any of the others can't be cleaned, and its
+/// sender is told. Most have none: the usual colours are told by a number.
+/// Returns where the picture ends.
+function jxlEnd(b: Uint8Array) {
+  let bit = 16;
+  const bits = (n: number) => {
+    let value = 0;
+    for (let i = 0; i < n; i++, bit++) {
+      need(bit >> 3 < b.length);
+      value += ((b[bit >> 3] >> (bit & 7)) & 1) * 2 ** i;
+    }
+    return value;
+  };
+  const flag = () => bits(1) === 1;
+  /// A number in one of four ways, each so many bits and what is added.
+  const number = (...ways: [bits: number, more: number][]) => {
+    const [n, more] = ways[bits(2)];
+    return bits(n) + more;
+  };
+  const named = () => number([0, 0], [0, 1], [4, 2], [6, 18]);
+  const oneOf = (...of: [number, number, number, number]) => of[bits(2)];
+  const long = () => {
+    const way = bits(2);
+    if (way < 3) return way === 0 ? 0 : way === 1 ? bits(4) + 1 : bits(8) + 17;
+    let value = bits(12);
+    for (let at = 12; flag(); at += 8) {
+      value += bits(at === 60 ? 4 : 8) * 2 ** at;
+      if (at === 60) break;
+    }
+    return value;
+  };
+  const align = () => {
+    bit = (bit + 7) & ~7;
+  };
+  /// Numbers of 16 bits.
+  const parts = (n: number) => bits(16 * n);
+  const nothingAdded = () => need(long() === 0);
+  const across = (high: number, ratio: number) => {
+    const [n, d] = [[1, 1], [12, 10], [4, 3], [3, 2], [16, 9], [5, 4], [2, 1]][ratio - 1];
+    return Math.floor((high * n) / d);
+  };
+  const size = (small: boolean): [number, number] => {
+    const side = () => (small ? (bits(5) + 1) * 8 : number([9, 1], [13, 1], [18, 1], [30, 1]));
+    const high = side();
+    const ratio = bits(3);
+    return [ratio === 0 ? side() : across(high, ratio), high];
+  };
+  const depth = () => {
+    if (flag()) {
+      number([0, 32], [0, 16], [0, 24], [6, 1]);
+      bits(4);
+    } else number([0, 8], [0, 10], [0, 12], [6, 1]);
+  };
+  const point = () => {
+    for (let i = 0; i < 2; i++) number([19, 0], [19, 524288], [20, 1048576], [21, 2097152]);
+  };
+
+  need(b[0] === 0xff && b[1] === 0x0a);
+  const whole = size(flag());
+  let small: [number, number] | null = null;
+  let [moves, timed, layers, own] = [false, false, 0, true];
+  // Unless all is as usual.
+  if (!flag()) {
+    const more = flag();
+    if (more) {
+      bits(3);
+      if (flag()) size(flag());
+      if (flag()) {
+        // A small picture of it, a frame of its own before the others.
+        const eighths = flag();
+        const side = () => (eighths ? number([0, 16], [0, 32], [5, 1], [9, 33]) * 8 : number([6, 1], [8, 65], [10, 321], [12, 1345]));
+        const high = side();
+        const ratio = bits(3);
+        small = [ratio === 0 ? side() : across(high, ratio), high];
+      }
+      moves = flag();
+      if (moves) {
+        // How fast.
+        number([0, 100], [0, 1000], [10, 1], [30, 1]);
+        number([0, 1], [0, 1001], [8, 1], [10, 1]);
+        number([0, 0], [3, 0], [16, 0], [32, 0]);
+        timed = flag();
+      }
+    }
+    depth();
+    flag();
+    layers = number([0, 0], [0, 1], [4, 2], [12, 1]);
+    for (let i = 0; i < layers; i++) {
+      if (flag()) continue;
+      const kind = named();
+      depth();
+      number([0, 0], [0, 3], [0, 4], [3, 1]);
+      need(number([0, 0], [4, 0], [5, 16], [10, 48]) === 0);
+      if (kind === 0) flag();
+      if (kind === 2) parts(4);
+      if (kind === 5) number([0, 1], [2, 0], [4, 3], [8, 19]);
+    }
+    own = flag();
+    if (!flag()) {
+      // No profile.
+      need(!flag());
+      const colours = named();
+      need(colours < 4);
+      if (colours !== 2) {
+        if (named() === 2) point();
+        if (colours !== 1 && named() === 2) for (let i = 0; i < 3; i++) point();
+        if (flag()) bits(24);
+        else named();
+      }
+      named();
+    }
+    // How bright.
+    if (more && !flag()) {
+      parts(2);
+      flag();
+      parts(1);
+    }
+    nothingAdded();
+  }
+  // How its colours and its enlargements are worked out.
+  if (!flag()) {
+    if (own && !flag()) parts(16);
+    const weights = bits(3);
+    [15, 55, 210].forEach((n, i) => {
+      if (weights & (1 << i)) parts(n);
+    });
+  }
+
+  /// One frame of a picture of this size: whether it is the last.
+  const frame = ([wide, high]: [number, number], preview: boolean) => {
+    align();
+    let [kind, modular, last, enlarged, shift, passes, level] = [0, false, true, 1, 1, 1, 0];
+    if (!flag()) {
+      kind = bits(2);
+      modular = flag();
+      const how = long();
+      const lower = Math.floor(how / 32) % 2 === 1;
+      const jpeg = !own && flag();
+      if (jpeg && !lower) bits(6);
+      if (!lower) {
+        enlarged = oneOf(1, 2, 4, 8);
+        for (let i = 0; i < layers; i++) bits(2);
+      }
+      if (modular) shift = bits(2);
+      else if (own) bits(6);
+      if (kind !== 2) {
+        passes = number([0, 1], [0, 2], [0, 3], [3, 4]);
+        if (passes > 1) {
+          const steps = number([0, 0], [0, 1], [0, 2], [1, 3]);
+          bits(2 * (passes - 1));
+          bits(2 * steps);
+          for (let i = 0; i < steps; i++) number([0, 0], [0, 1], [0, 2], [3, 0]);
+        }
+      }
+      let part = false;
+      if (kind === 1) level = oneOf(1, 2, 3, 4);
+      else if (flag()) {
+        const side = () => number([8, 0], [11, 256], [14, 2304], [30, 18688]);
+        const from = () => {
+          const n = side();
+          return n % 2 === 1 ? -(n + 1) / 2 : n / 2;
+        };
+        const [x, y] = kind === 2 ? [0, 0] : [from(), from()];
+        const [w, h] = [side(), side()];
+        part = x > 0 || y > 0 || x + w < wide || y + h < high;
+        [wide, high] = [w, h];
+      }
+      const shown = kind === 0 || kind === 3;
+      let [replaces, lasts] = [true, 0];
+      if (shown) {
+        for (let i = 0; i <= layers; i++) {
+          const mode = number([0, 0], [0, 1], [0, 2], [2, 3]);
+          const seen = layers > 0 && (mode === 2 || mode === 3);
+          if (seen) number([0, 0], [0, 1], [0, 2], [3, 3]);
+          if (seen || mode === 4) flag();
+          if (mode !== 0 || part) bits(2);
+          if (i === 0) replaces = mode === 0;
+        }
+        if (moves) {
+          lasts = number([0, 0], [0, 1], [8, 0], [32, 0]);
+          if (timed) bits(32);
+        }
+        last = flag();
+      } else last = false;
+      const kept = kind !== 1 && !last ? bits(2) : 0;
+      if (kind === 2 || (shown && !last && (lasts === 0 || kept !== 0) && replaces && !part)) flag();
+      // Its name.
+      need(number([0, 0], [4, 0], [5, 16], [10, 48]) === 0);
+      // What smooths it.
+      if (!flag()) {
+        if (flag() && flag()) parts(6);
+        if (bits(2) > 0) {
+          if (!modular && flag()) parts(8);
+          if (flag()) parts(5);
+          if (flag()) parts(modular ? 3 : 4);
+          if (modular) parts(1);
+        }
+        nothingAdded();
+      }
+      nothingAdded();
+    }
+    const by = enlarged * 8 ** level;
+    const [w, h] = [Math.ceil(wide / by), Math.ceil(high / by)];
+    const pieces = (side: number) => Math.ceil(w / side) * Math.ceil(h / side);
+    const side = 128 << shift;
+    const groups = pieces(side);
+    const count = groups === 1 && passes === 1 ? 1 : 2 + pieces(side * 8) + groups * passes;
+    // Not in another order, which is packed too.
+    need(!flag());
+    align();
+    let length = 0;
+    for (let i = 0; i < count; i++) length += number([10, 0], [14, 1024], [22, 17408], [30, 4211712]);
+    align();
+    bit += length * 8;
+    need(bit / 8 <= b.length);
+    return last || preview;
+  };
+  if (small) frame(small, true);
+  while (!frame(whole, false));
+  return bit / 8;
+}
+
+/// One without boxes.
+export function bareJxl(b: Bytes): Bytes[] {
+  return [b.subarray(0, jxlEnd(b))];
+}
+
+/// The boxes a picture can stand in hold notes too.
 export function jxl(b: Bytes): Bytes[] {
   const kept: Bytes[] = [];
-  let drawn = false;
+  const picture: Bytes[] = [];
   for (const box of boxes(b, 0, b.length)) {
-    if (["JXL ", "ftyp", "jxll", "jxlc", "jxlp", "jxli"].includes(box.kind)) kept.push(b.subarray(box.at, box.end));
-    drawn ||= box.kind === "jxlc" || box.kind === "jxlp";
+    if (["JXL ", "ftyp", "jxll", "jxlc", "jxlp"].includes(box.kind)) kept.push(b.subarray(box.at, box.end));
+    if (box.kind === "jxlc") picture.push(b.subarray(box.from, box.end));
+    // One of several pieces starts with its number.
+    if (box.kind === "jxlp") picture.push(b.subarray(box.from + 4, box.end));
   }
-  need(drawn);
+  let [one] = picture;
+  need(one !== undefined);
+  if (picture.length > 1) {
+    one = new Uint8Array(picture.reduce((n, piece) => n + piece.length, 0));
+    let at = 0;
+    for (const piece of picture) {
+      one.set(piece, at);
+      at += piece.length;
+    }
+  }
+  need(jxlEnd(one) === one.length);
   return kept;
 }

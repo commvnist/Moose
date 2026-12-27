@@ -432,6 +432,11 @@ pub struct Community {
     /// before any: send tokens name it and go stale once a newer one lands
     /// ([`crate::tokens`]).
     pub rights: u64,
+    /// The sequence of the newest entry that took a device off a member's
+    /// list without moving [`Self::rights`], 0 before any: a list that names
+    /// [`identity::MAX_REVOKED`] removed devices drops one for each new one,
+    /// so their number stays as it is.
+    pub removed_unsaid: u64,
 }
 
 /// Whether an entry of this kind may narrow what someone may send or read
@@ -718,6 +723,7 @@ impl Community {
             replicas_on_homes: kind != pb::SpaceKind::Community,
             replica_servers: BTreeSet::new(),
             rights: 0,
+            removed_unsaid: 0,
         };
         community.note_listings(&author, 0);
         let applied = Applied {
@@ -785,7 +791,11 @@ impl Community {
                 self.rights = entry.sequence;
             }
             // A document keeps so many revoked keys and no more.
-            self.names_key_due |= more_revoked || !listed.is_subset(&self.listed_devices(&who));
+            let gone = !listed.is_subset(&self.listed_devices(&who));
+            if gone && !more_revoked {
+                self.removed_unsaid = entry.sequence;
+            }
+            self.names_key_due |= more_revoked || gone;
         }
         if narrows {
             self.rights = entry.sequence;

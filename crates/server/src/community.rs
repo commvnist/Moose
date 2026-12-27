@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use moose_core::address::Host;
 use moose_core::community::{self, Community, Effect, EntryError, Hash, Hub, Id, Invite};
 use moose_core::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
-use moose_core::identity::{KnownIdentity, REVOKED_KEPT, verify_document};
+use moose_core::identity::KnownIdentity;
 use moose_core::keys::PublicKey;
 use moose_core::wait;
 use moose_proto::Message;
@@ -242,7 +242,7 @@ pub struct GroupView {
 }
 
 pub struct CommunityService {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
     /// The log this service keeps: 0 is the server's community, any other
     /// a conversation hosted beside it.
     space: u64,
@@ -848,6 +848,7 @@ impl CommunityService {
             "DELETE FROM groups WHERE space = $1",
             "DELETE FROM group_segments WHERE space = $1",
             "DELETE FROM commit_leases WHERE space = $1",
+            "DELETE FROM commit_pace WHERE space = $1",
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
@@ -1148,6 +1149,7 @@ impl CommunityService {
             "DELETE FROM groups WHERE space = $1",
             "DELETE FROM group_segments WHERE space = $1",
             "DELETE FROM commit_leases WHERE space = $1",
+            "DELETE FROM commit_pace WHERE space = $1",
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
@@ -1200,6 +1202,7 @@ impl CommunityService {
             "DELETE FROM groups WHERE space = $1",
             "DELETE FROM group_segments WHERE space = $1",
             "DELETE FROM commit_leases WHERE space = $1",
+            "DELETE FROM commit_pace WHERE space = $1",
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
             "DELETE FROM member_statuses WHERE space = $1",
@@ -1479,6 +1482,21 @@ impl CommunityService {
         permissions
     }
 
+    /// When the entry that last moved [`Self::rights`] was stored, but no
+    /// earlier than `least`, in Unix seconds and parts of them.
+    pub(crate) async fn rights_moved_at(&self, least: u64) -> Result<f64, ServerError> {
+        let at: f64 = sqlx::query_scalar(
+            "SELECT greatest($3::float8, (SELECT extract(epoch FROM appended_at)::float8
+                 FROM governance_log WHERE space = $1 AND sequence = $2))",
+        )
+        .bind(self.sql_space())
+        .bind(i64::try_from(self.rights().await).unwrap_or(i64::MAX))
+        .bind(least as f64)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(at)
+    }
+
     /// When this server stored the log entry at `sequence`, in seconds
     /// since the epoch, or `None` where it can't be read.
     async fn stored_at(&self, sequence: u64) -> Option<u64> {
@@ -1518,46 +1536,65 @@ impl CommunityService {
 
     /// Whether, since `since` (Unix seconds), somebody lost the right to send
     /// here without [`Self::rights`] saying so: an account here was suspended
-    /// or deleted, or a member changed a document that names so many removed
-    /// devices that older ones may have made room for the newest, whose
-    /// removal then doesn't show in their number.
+    /// or deleted, or a member removed a device whose removal doesn't show in
+    /// the number of those their document names as removed.
     pub(crate) async fn lost_unsaid_since(&self, since: u64) -> Result<bool, ServerError> {
-        let since = i64::try_from(since).unwrap_or(i64::MAX);
         let ended: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM home_accounts WHERE suspended_at >= to_timestamp($1))
                  OR EXISTS (SELECT 1 FROM closed_identities WHERE closed_at >= to_timestamp($1))",
         )
-        .bind(since)
+        .bind(i64::try_from(since).unwrap_or(i64::MAX))
         .fetch_one(&self.pool)
         .await?;
-        if ended {
-            return Ok(true);
-        }
-        // No shorter entry holds that many keys. Read back from the newest one
-        // to the first from before: no index goes by time.
-        let least = i32::try_from(REVOKED_KEPT * 32).expect("a few thousand");
+        Ok(ended || self.removed_unsaid_since(since).await?)
+    }
+
+    /// The part of [`Self::lost_unsaid_since`] about members' devices. One
+    /// removed before [`Self::rights`] last moved had its tokens ended then.
+    pub(crate) async fn removed_unsaid_since(&self, since: u64) -> Result<bool, ServerError> {
+        let removed = {
+            let state = self.state.read().await;
+            let newest = state.as_ref().map(|c| (c.removed_unsaid, c.rights));
+            newest.filter(|(removed, rights)| removed > rights)
+        };
+        let Some((removed, _)) = removed else {
+            return Ok(false);
+        };
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM governance_log
+                 WHERE space = $1 AND sequence = $2 AND appended_at >= to_timestamp($3))",
+        )
+        .bind(self.sql_space())
+        .bind(i64::try_from(removed).unwrap_or(i64::MAX))
+        .bind(i64::try_from(since).unwrap_or(i64::MAX))
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// How many entries since `since` (Unix seconds) did nothing but end
+    /// tokens ([`crate::renewal`]).
+    pub(crate) async fn renewals_since(&self, since: u64) -> Result<usize, ServerError> {
+        // None is longer: a head, two keys, two times and a signature. Read
+        // back from the newest to the first from before: no index goes by
+        // time.
         let entries: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT entry FROM governance_log
-             WHERE space = $1 AND length(entry) > $3 AND appended_at >= to_timestamp($2)
+             WHERE space = $1 AND length(entry) < 400 AND appended_at >= to_timestamp($2)
                AND sequence > coalesce((SELECT sequence FROM governance_log
                  WHERE space = $1 AND appended_at < to_timestamp($2)
                  ORDER BY sequence DESC LIMIT 1), -1)",
         )
         .bind(self.sql_space())
-        .bind(since)
-        .bind(least)
+        .bind(i64::try_from(since).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
-        Ok(entries.iter().any(|entry| {
-            let signed = Signed::decode(entry.as_slice()).ok();
-            let entry = signed.and_then(|s| pb::CommunityEntry::decode(s.body.as_slice()).ok());
-            let Some(Change::UpdateIdentity(u)) = entry.and_then(|e| e.change) else {
-                return false;
-            };
-            u.document
-                .and_then(|d| verify_document(&d).ok())
-                .is_some_and(|d| d.revoked.len() >= REVOKED_KEPT)
-        }))
+        let renews = |entry: &Vec<u8>| {
+            let signed = Signed::decode(entry.as_slice()).ok()?;
+            let entry = pb::CommunityEntry::decode(signed.body.as_slice()).ok()?;
+            let change = entry.change?;
+            Some(matches!(change, Change::SetCommunity(c) if c == pb::SetCommunity::default()))
+        };
+        Ok(entries.iter().filter(|e| renews(e) == Some(true)).count())
     }
 
     /// Whether `channel` has slow mode on, for anyone: a sealed text there

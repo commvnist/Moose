@@ -30,6 +30,7 @@ import {
 } from "../protocol";
 import type { Shown } from "../rich";
 import { client } from "../session";
+import { useHint } from "../ui/hint";
 import { Notice, orSay, say } from "../ui/Notice";
 import { MentionPicker } from "./MentionPicker";
 import { useMentionOptions } from "./writing";
@@ -156,6 +157,7 @@ export function Composer({
   const [adding, setAdding] = useState<string[]>([]);
   const [, setThumbs] = useState(0);
   const box = useRef<HTMLTextAreaElement>(null);
+  const hint = useHint(box, placeholder);
   const emojiButton = useRef<HTMLButtonElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const mentions = useMentions(draft, setDraft, options);
@@ -561,7 +563,8 @@ export function Composer({
           aria-activedescendant={mentions.open ? `${id}-mention-${mentions.index}` : undefined}
           onKeyDown={onKey}
           onPaste={onPaste}
-          placeholder={placeholder}
+          placeholder={hint}
+          title={hint === placeholder ? undefined : placeholder}
           disabled={!maySend}
           rows={1}
           aria-label={label}

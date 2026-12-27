@@ -210,12 +210,16 @@ async fn what_is_written_in_a_channel_a_server_let_someone_open_waits_for_the_pe
     let mut p = opened().await;
     let now = p.owner_app.clock();
     let mark = p.owner_app.engine.opening(p.plans).unwrap().mark();
+    // A bot says so to whoever runs it: only where it has something to post.
+    assert_eq!(p.owner_app.engine.texts_waiting(), [(p.plans, mark)]);
+    assert_eq!(p.bob_app.engine.texts_waiting(), []);
     p.owner_app.engine.send_anyway(p.plans, mark, now);
     let both = [&mut p.owner_app, &mut p.bob_app];
     run("the text", both, |apps| {
         apps.iter().all(|a| a.heard("secret"))
     })
     .await;
+    assert_eq!(p.owner_app.engine.texts_waiting(), []);
     // What was said before stays with who could see it, though Bob's app
     // asks for its keys.
     p.bob_app = again(&p.server, p.bob_app).await;

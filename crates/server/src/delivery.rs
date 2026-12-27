@@ -92,6 +92,16 @@ pub const ONE_TIME_CLAIMS_PER_DEVICE: f64 = 10.0;
 /// all of them out at once. Counted in each process apart.
 pub const ADD_ANEW_ASKS: f64 = 4.0;
 pub const ADD_ANEW_ASKS_PER_MEMBER: f64 = 20.0;
+/// How many changes to one group's encryption one member may have ordered at
+/// once, and how long until one more ([`Delivery::pace_commit`]). An app makes
+/// one for everything the log did since the last, so even while a crowd joins
+/// it needs one each few seconds at most, and only where nobody else is
+/// online. In a large group turns go round among more, and each change that
+/// starts a new group takes longer to follow.
+pub const COMMITS_AT_ONCE: f64 = 10.0;
+fn commit_every(devices: usize) -> f64 {
+    (devices as f64 / 5.0).max(10.0)
+}
 
 /// Spaces whose commits and messages are stored at once. Each holds one of
 /// the pool's 20 connections and may ask for a second meanwhile, so this
@@ -1088,6 +1098,57 @@ impl Delivery {
         result
     }
 
+    /// Counts a change to `group` that its member is about to have ordered.
+    /// The server can't tell a change nobody can read from any other, and
+    /// each has everyone fetch a new group, so what one member may have
+    /// ordered in a group is bounded: [`COMMITS_AT_ONCE`], and one more each
+    /// [`commit_every`]. One past that is only late: apps send it again each
+    /// second, and others may make the same change meanwhile. Whoever may
+    /// remove members is let be, since the changes after removals are theirs
+    /// to make. Kept in the database, so that every process counts alike.
+    async fn pace_commit(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        group: u64,
+        tx: &mut sqlx::PgConnection,
+    ) -> Result<(), Failure> {
+        let removes = Permissions::KICK_MEMBERS.union(Permissions::BAN_MEMBERS);
+        let may = community
+            .inspect(|c| c.base_permissions(&session.identity))
+            .await;
+        if may.is_some_and(|p| p.intersects(removes)) {
+            return Ok(());
+        }
+        let devices = community
+            .group(group)
+            .map_or(0, |g| g.readers.devices.len());
+        let every = commit_every(devices);
+        let taken = sqlx::query(
+            "INSERT INTO commit_pace AS p (space, group_name, identity, full_at)
+             VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
+             ON CONFLICT (space, group_name, identity) DO UPDATE
+                 SET full_at = greatest(p.full_at, clock_timestamp()) + make_interval(secs => $4)
+                 WHERE p.full_at <= clock_timestamp() + make_interval(secs => $5)",
+        )
+        .bind(sp(community))
+        .bind(i(group))
+        .bind(session.identity.as_bytes().as_slice())
+        .bind(every)
+        .bind(every * (COMMITS_AT_ONCE - 1.0))
+        .execute(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        if taken.rows_affected() == 0 {
+            return Err(ApiError::new(
+                ErrorCode::RateLimited,
+                "Many changes to this channel's encryption came from you just now. The app will try again.",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     async fn order_commit(
         &self,
         community: &CommunityService,
@@ -1202,6 +1263,9 @@ impl Delivery {
         // Charged only once the commit will be stored, so commits that lose
         // a race cost nothing.
         self.charge(session, c.commit.len() + c.welcome.len() + c.tree.len())?;
+        if kind == Kind::Channel {
+            self.pace_commit(community, session, group, &mut tx).await?;
+        }
         // A call group's row also says when it last moved, so a call read
         // as ended before this commit never ends the group it carries.
         let moved = match kind {
@@ -2862,6 +2926,10 @@ impl Delivery {
         sqlx::query("DELETE FROM commit_leases WHERE space = $1 AND expires_at < $2")
             .bind(sp(community))
             .bind(i(lapsed))
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM commit_pace WHERE space = $1 AND full_at < now()")
+            .bind(sp(community))
             .execute(&mut *conn)
             .await?;
         sqlx::query(
