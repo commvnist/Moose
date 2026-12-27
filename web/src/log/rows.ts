@@ -5,6 +5,7 @@
 import { moment } from "../dates";
 import type { ChatMessage, FileInfo, PendingMessage } from "../protocol";
 import type { Reacted, Shown } from "../rich";
+import { Made } from "../sorted";
 
 /// A row's name: the message's id, or for one sent from this page the name
 /// it had before the server gave it an id, so the row stays the row.
@@ -20,7 +21,7 @@ const sameReaction = (a: Reacted, b: Reacted) => a.key === b.key && a.mine === b
 
 /// Whether two foldings of a message show the same. The messages
 /// themselves are compared as objects (changes.ts); lists as what they hold.
-function sameShown(a: Shown, b: Shown): boolean {
+export function sameShown(a: Shown, b: Shown): boolean {
   for (const key of Object.keys(b) as (keyof Shown)[]) {
     if (key === "reactions") {
       if (!same(a.reactions, b.reactions, sameReaction)) return false;
@@ -81,6 +82,42 @@ export function pendingShown(p: PendingMessage, me: string, quoted: Shown | unde
   };
   drafts.set(p, shown);
   return shown;
+}
+
+/// The rows of a list of messages (`foldBlocked`), kept from one change to
+/// the next: only those around what changed are made anew.
+export class Rows<E extends { shown: Shown }> {
+  private made = new Made<Shown, E & { blocked?: number[] }>(
+    (s) => s.message.id,
+    (e) => e.shown.message.id,
+  );
+
+  /// `by`: what `entry` goes by. `rooted`: the first stands apart from the
+  /// rest, as a thread's root does.
+  take(
+    list: readonly Shown[],
+    by: readonly unknown[],
+    entry: (shown: Shown) => E,
+    hidden: (m: ChatMessage) => boolean,
+    gap: { after: number; before: number } | null,
+    rooted: boolean,
+  ): (E & { blocked?: number[] })[] {
+    return this.made.take(
+      list,
+      [...by, hidden, gap?.after, gap?.before, rooted],
+      (part, at) =>
+        foldBlocked(part.map(entry), hidden, (above, below, i) => (rooted && at + i === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before)),
+      (c) => {
+        // A run of hidden ones is one row, made whole; the root and the one
+        // after it go by their places.
+        if (rooted && c.from < 2) return { from: 0, was: c.was + list.length - c.now, now: list.length };
+        let { from, now } = c;
+        while (from > 0 && hidden(list[from - 1].message)) from -= 1;
+        while (now < list.length && hidden(list[now].message)) now += 1;
+        return { from, was: c.was + now - c.now, now };
+      },
+    );
+  }
 }
 
 /// The day a time is in, as a number that tells two days apart. Kept by the

@@ -4,7 +4,8 @@
 
 import { test, expect } from "@playwright/test";
 import type { ChatMessage } from "../src/protocol";
-import { pinned, repliesOf, replyCount, takesNaming, topLevel } from "../src/threads";
+import { pinned, repliesOf, replyCount, takesNaming } from "../src/threads";
+import { Listing } from "../src/log/listing";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -13,11 +14,17 @@ function message(id: number, fields: Partial<ChatMessage> = {}): ChatMessage {
   return { id, channel: 1, sender: "aa", sentAt: id, serverTime: id, text: `m${id}`, attachments: [], hash: `h${id}`, ...fields };
 }
 
+/// The messages a channel lists.
+const channel = (list: ChatMessage[]) => {
+  const listing = new Listing();
+  return listing.listed(listing.shown(list, [], "aa", true, new Set()), null, true, null).map((s) => s.message.id);
+};
+
 test("a reply shows under its root only while the root's hash is the one the reply names", () => {
   const root = message(1);
   const reply = message(2, { thread: { id: 1, hash: "h1" } });
   const list = [root, reply, message(3)];
-  expect(topLevel(list).map((m) => m.id)).toEqual([1, 3]);
+  expect(channel(list)).toEqual([1, 3]);
   expect(repliesOf(root, list).map((m) => m.id)).toEqual([2]);
 
   // The server now hands out another message under the root's id: the
@@ -27,7 +34,7 @@ test("a reply shows under its root only while the root's hash is the one the rep
   const after = [swapped, reply, message(3)];
   expect(repliesOf(swapped, after)).toEqual([]);
   expect(replyCount(swapped, after)).toBe(0);
-  expect(topLevel(after).map((m) => m.id)).toEqual([1, 3]);
+  expect(channel(after)).toEqual([1, 3]);
 });
 
 test("a pin shows its message only while the hash matches", () => {

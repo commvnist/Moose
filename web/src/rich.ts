@@ -56,6 +56,84 @@ export function editsMessage(
 
 const NOBODY: ReadonlySet<string> = new Set();
 
+/// What a message is shown with.
+export interface Around {
+  me: string | undefined;
+  online: boolean;
+  blocked: ReadonlySet<string>;
+  /// The message `id` names, no reaction or edit.
+  message(id: number): ChatMessage | undefined;
+  /// The newest edit that changes `of`.
+  edit(of: ChatMessage): ChatMessage | undefined;
+  /// The reactions that name message `id`, oldest first.
+  reactions(id: number): readonly ChatMessage[];
+  /// Whether message `id` has replies in its thread.
+  hasReplies(id: number): boolean;
+}
+
+/// A reaction, edit or reply names its message by id and by ref, so a
+/// server that answers the id with another message moves none of them.
+const names = (ref: string | undefined, target: ChatMessage) => ref !== undefined && target.ref === ref;
+
+function reacted(m: ChatMessage, { me, blocked, reactions }: Around): Reacted[] {
+  const on = new Map<string, { emoji: string; custom?: CustomEmoji; who: Set<string> }>();
+  for (const r of reactions(m.id)) {
+    if (blocked.has(r.sender) || !names(r.targetRef, m)) continue;
+    const { emoji, custom, remove } = r.reaction!;
+    const key = custom ? `${emoji}|${custom.image}` : emoji;
+    const entry = on.get(key) ?? { emoji, custom, who: new Set<string>() };
+    // Whoever reacts again comes last.
+    entry.who.delete(r.sender);
+    if (!remove) entry.who.add(r.sender);
+    if (entry.who.size > 0) on.set(key, entry);
+    else on.delete(key);
+  }
+  return [...on.entries()].map(([key, r]) => ({
+    key,
+    emoji: r.emoji,
+    ...(r.custom ? { custom: r.custom } : {}),
+    who: [...r.who],
+    mine: me !== undefined && r.who.has(me),
+  }));
+}
+
+/// `m` as shown; null where it isn't: deleted, or its deletion on its way
+/// (`online`), but for one whose thread has others' replies.
+export function shownOf(m: ChatMessage, around: Around): Shown | null {
+  const { online, blocked } = around;
+  const gone = (x: ChatMessage) => !!x.deleted || (!!x.deleting && online);
+  if (gone(m)) {
+    if (m.hidden || m.thread || !around.hasReplies(m.id)) return null;
+    return { message: m, current: m, text: "", emoji: [], previews: [], edited: false, held: null, reactions: [], gone: true };
+  }
+  const now = around.edit(m) ?? m;
+  // One's own edit shows before it is sent, as a message does.
+  const says = m.saving ?? now;
+  const shown: Shown = {
+    message: m,
+    current: now,
+    text: says.text,
+    emoji: says.emoji ?? [],
+    previews: says.previews ?? [],
+    edited: says !== m,
+    // An edit changes only the body: a forum post's title stays judged.
+    held: now.held ?? (now !== m ? m.titleHeld : null) ?? null,
+    reactions: reacted(m, around),
+    gone: false,
+  };
+  if (m.replyTo !== undefined) {
+    const named = around.message(m.replyTo);
+    const target = named && names(m.targetRef, named) ? named : undefined;
+    if (!target) shown.replied = null;
+    else if (gone(target)) shown.replied = target.hidden ? null : target.disappeared ? "disappeared" : "deleted";
+    else {
+      const quoted = around.edit(target) ?? target;
+      shown.replied = { message: target, text: quoted.held || blocked.has(target.sender) ? "(hidden)" : (target.saving ?? quoted).text };
+    }
+  }
+  return shown;
+}
+
 /// Folds `list` (ordered by id) into the messages to show. An edit counts
 /// only when its sender sent the message it names, and the newest edit
 /// wins; a reaction counts until its sender removes it. Reactions and
@@ -66,67 +144,26 @@ const NOBODY: ReadonlySet<string> = new Set();
 export function fold(list: ChatMessage[], me: string | undefined, online: boolean, blocked: ReadonlySet<string> = NOBODY): Shown[] {
   const byId = new Map<number, ChatMessage>();
   for (const m of list) if (!m.reaction && !m.edit) byId.set(m.id, m);
-  const gone = (m: ChatMessage) => !!m.deleted || (!!m.deleting && online);
   const edits = new Map<number, ChatMessage>();
-  const reactions = new Map<number, Map<string, { emoji: string; custom?: CustomEmoji; who: Set<string> }>>();
-  // A reaction, edit or reply names its message by id and by ref, so a
-  // server that answers the id with another message moves none of them.
-  const named = (id: number, ref: string | undefined) => {
-    const target = byId.get(id);
-    return target && ref !== undefined && target.ref === ref ? target : undefined;
-  };
+  const reactions = new Map<number, ChatMessage[]>();
   for (const m of list) {
     if (m.edit) {
       const target = byId.get(m.edit.target);
       if (target && editsMessage(m, target)) edits.set(target.id, m);
     } else if (m.reaction) {
-      if (blocked.has(m.sender)) continue;
-      const { target, emoji, custom, remove } = m.reaction;
-      if (!named(target, m.targetRef)) continue;
-      const on = reactions.get(target) ?? new Map<string, { emoji: string; custom?: CustomEmoji; who: Set<string> }>();
-      reactions.set(target, on);
-      const key = custom ? `${emoji}|${custom.image}` : emoji;
-      const entry = on.get(key) ?? { emoji, custom, who: new Set<string>() };
-      // Whoever reacts again comes last.
-      entry.who.delete(m.sender);
-      if (!remove) entry.who.add(m.sender);
-      if (entry.who.size > 0) on.set(key, entry);
-      else on.delete(key);
+      const { target } = m.reaction;
+      const on = reactions.get(target);
+      if (on) on.push(m);
+      else reactions.set(target, [m]);
     }
   }
-  const current = (m: ChatMessage) => edits.get(m.id) ?? m;
   let counts: Map<number, number> | undefined;
-  const rows = [...byId.values()].filter((m) => !gone(m) || (!m.hidden && !m.thread && (counts ??= replyCounts(list)).has(m.id)));
-  return rows.map((m) => {
-    if (gone(m)) {
-      return { message: m, current: m, text: "", emoji: [], previews: [], edited: false, held: null, reactions: [], gone: true };
-    }
-    const now = current(m);
-    // One's own edit shows before it is sent, as a message does.
-    const says = m.saving ?? now;
-    const shown: Shown = {
-      message: m,
-      current: now,
-      text: says.text,
-      emoji: says.emoji ?? [],
-      previews: says.previews ?? [],
-      edited: says !== m,
-      // An edit changes only the body: a forum post's title stays judged.
-      held: now.held ?? (now !== m ? m.titleHeld : null) ?? null,
-      reactions: [...(reactions.get(m.id) ?? new Map()).entries()].map(([key, r]) => ({
-        key,
-        emoji: r.emoji,
-        ...(r.custom ? { custom: r.custom } : {}),
-        who: [...r.who],
-        mine: me !== undefined && r.who.has(me),
-      })),
-      gone: false,
-    };
-    if (m.replyTo !== undefined) {
-      const target = named(m.replyTo, m.targetRef);
-      const quoted = target && current(target);
-      shown.replied = target && gone(target) ? (target.hidden ? null : target.disappeared ? "disappeared" : "deleted") : target && quoted ? { message: target, text: quoted.held || blocked.has(target.sender) ? "(hidden)" : (target.saving ?? quoted).text } : null;
-    }
-    return shown;
-  });
+  const around: Around = {
+    ...{ me, online, blocked },
+    message: (id) => byId.get(id),
+    edit: (of) => edits.get(of.id),
+    reactions: (id) => reactions.get(id) ?? [],
+    hasReplies: (id) => (counts ??= replyCounts(list)).has(id),
+  };
+  return [...byId.values()].flatMap((m) => shownOf(m, around) ?? []);
 }
