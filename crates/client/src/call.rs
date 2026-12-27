@@ -820,7 +820,7 @@ impl Engine {
         let call = self.calls.get_mut(&channel).expect("syncing a call");
         call.returned = returned;
         call.out_at = out_at.or(call.out_at);
-        if replaced && !was_ended {
+        if replaced && (!was_ended || call.rounds.waits()) {
             call.rounds.over(now);
         }
         if lost || merged_own {
@@ -1892,7 +1892,9 @@ mod tests {
         assert_eq!(call.group.as_ref().unwrap().start(), epoch);
         assert_eq!(call.claims.len(), 3);
 
-        // Spoiled again at once, it waits, but not once somebody was removed.
+        // Spoiled a third time at once, it waits, but not once somebody was
+        // removed.
+        let now = r.e.now_ms;
         let device = &r.e.call_device;
         let start = device.create_call_group(channel, 9, all.head).unwrap();
         let others = them.each_ref().map(|o| &o.call_device);
@@ -1900,10 +1902,11 @@ mod tests {
         let call = r.e.calls.get_mut(&channel).unwrap();
         (call.group, call.unordered, call.replacing) = (Some(group), false, false);
         call.epoch_ms -= UPDATE_EVERY_MS;
+        call.rounds.over(now);
         r.e.call_commit(channel).unwrap();
         let call = &r.e.calls[&channel];
         assert!(!call.unordered);
-        assert_eq!(call.group_wakeup(), Some(r.e.now_ms + 5_000));
+        assert_eq!(call.group_wakeup(), Some(now + 1_000));
         r.e.rounds_forgotten();
         assert_eq!(r.e.calls[&channel].group_wakeup(), Some(r.e.now_ms));
         r.e.call_commit(channel).unwrap();
