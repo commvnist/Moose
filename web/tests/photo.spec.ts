@@ -127,6 +127,15 @@ test("a WebP loses its notes, and says so in its head", async ({ page }) => {
     expect(left.readUInt32LE(4)).toBe(left.length - 8);
     expect(left[20] & 0x0c).toBe(way === 1 ? 0 : 0x08);
   }
+  // One that moves has parts of its own in each frame, 40 by 24 and shown 100 ms.
+  const moves = part("VP8X", Buffer.from([0x02, 0, 0, 0, 39, 0, 0, 23, 0, 0]));
+  const frame = (...more: Buffer[]) => part("ANMF", cat(Buffer.from([0, 0, 0, 0, 0, 0, 39, 0, 0, 23, 0, 0, 100, 0, 0, 0]), picture, ...more));
+  const whole = (...frames: Buffer[]) => {
+    const body = cat(text("WEBP"), moves, part("ANIM", Buffer.alloc(6)), ...frames);
+    return cat(text("RIFF"), le32(body.length), body);
+  };
+  const left = await cleans(page, whole(frame(part("ABCD", text(SECRET))), frame(part("EXIF", text(`${SECRET}!`)), Buffer.alloc(3))), "image/webp");
+  expect(left.equals(whole(frame(), frame()))).toBe(true);
 });
 
 test("a GIF goes on moving, without its comments", async ({ page }) => {
