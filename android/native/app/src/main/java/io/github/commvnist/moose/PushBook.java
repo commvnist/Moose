@@ -4,7 +4,6 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
@@ -85,7 +84,7 @@ final class PushBook {
         for (int i = 0; kept.getProperty("id." + i) != null; i++) {
             String until = kept.getProperty("until." + i);
             places.put(kept.getProperty("id." + i), new Place(kept.getProperty("name." + i), kept.getProperty("place." + i, ""),
-                    kept.getProperty("conversation." + i) != null, until == null ? null : Long.valueOf(until)));
+                    kept.getProperty("conversation." + i) != null, number(until, null)));
         }
         WebPush keys = new WebPush(kept.getProperty("secret"), kept.getProperty("p256dh"), kept.getProperty("auth"));
         return new Entry(token, kept.getProperty("origin"), kept.getProperty("distributor"), kept.getProperty("vapid", ""), keys, kept.getProperty("given"), places, kept.getProperty("door"));
@@ -151,7 +150,7 @@ final class PushBook {
 
     Heard heard(String token) {
         Properties kept = read(token + HEARD);
-        return kept == null ? new Heard(null, null, 0) : new Heard(kept.getProperty("endpoint"), kept.getProperty("failed"), Long.parseLong(kept.getProperty("answers", "0")));
+        return kept == null ? new Heard(null, null, 0) : new Heard(kept.getProperty("endpoint"), kept.getProperty("failed"), number(kept.getProperty("answers"), 0L));
     }
 
     void hear(String token, String endpoint, String failed) throws IOException {
@@ -187,6 +186,15 @@ final class PushBook {
         }
     }
 
+    /** `otherwise` where a damaged file has no number: an error here would end the app at each start. */
+    private static Long number(String kept, Long otherwise) {
+        try {
+            return kept == null ? otherwise : Long.valueOf(kept);
+        } catch (NumberFormatException e) {
+            return otherwise;
+        }
+    }
+
     private static void put(Properties kept, String name, String value) {
         if (value != null) kept.setProperty(name, value);
     }
@@ -204,13 +212,14 @@ final class PushBook {
         }
     }
 
-    /** Whole or not at all, as another process may read it or this one may end. */
+    /** Whole or not at all, as another process may read it, or this one or the phone may end. */
     private void write(String name, Properties kept) throws IOException {
         Files.createDirectories(at.toPath());
         File next = new File(at, name + NEXT);
         try {
-            try (OutputStream out = new FileOutputStream(next)) {
+            try (FileOutputStream out = new FileOutputStream(next)) {
                 kept.store(out, null);
+                out.getFD().sync();
             }
             Files.move(next.toPath(), new File(at, name).toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } finally {

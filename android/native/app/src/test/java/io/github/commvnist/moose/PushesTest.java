@@ -65,6 +65,23 @@ public class PushesTest {
     }
 
     @Test
+    public void aDamagedFileEndsNothing() throws Exception {
+        PushBook.Place club = new PushBook.Place("Club", "club.example", false, 5L);
+        keep(Map.of("AAAAAAAAAAA", club));
+        sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null);
+        for (String[] each : new String[][] { { TOKEN, "until.0=5", "until.0=5\0\0" }, { TOKEN + ".heard", "answers=1", "answers=" } }) {
+            File file = new File(folder.getRoot(), "push/" + each[0]);
+            String kept = Files.readString(file.toPath());
+            assertTrue(kept, kept.contains(each[1]));
+            Files.writeString(file.toPath(), kept.replace(each[1], each[2]));
+        }
+        assertEquals(Map.of("AAAAAAAAAAA", new PushBook.Place("Club", "club.example", false, null)), book.find(TOKEN).places());
+        assertEquals(new PushBook.Heard(AT, null, 0), book.heard(TOKEN));
+        sent(Pushes.NEW_ENDPOINT, TOKEN, null, AT, null, null);
+        assertEquals(1, book.heard(TOKEN).answers());
+    }
+
+    @Test
     public void aWrongTokenChangesNothing() throws Exception {
         byte[] body = WebPushTest.seal(keys, payload("AAAAAAAAAAA", "message"));
         for (String token : new String[] { null, "", "cd".repeat(32), "../push/" + TOKEN, TOKEN.toUpperCase(), TOKEN + ".heard" }) {
