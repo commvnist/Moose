@@ -6988,7 +6988,7 @@ async function retrySend(key: string) {
   try {
     // By the name it was to go by: the file of one that can't be cleaned has
     // its own.
-    const files = sent.files.map((u) => ({ ...newUpload(u.where, u.channel, u.file, u.pixels), name: u.name }));
+    const files = sent.files.map((u) => ({ ...newUpload(u.where, u.channel, u.root, u.file, u.pixels), name: u.name }));
     await Promise.all(files.map((u) => putUpload(u)));
     // It arrived meanwhile, or was removed.
     if (outgoing.get(key) !== sent) return;
@@ -7008,6 +7008,8 @@ interface Upload {
   id: string;
   where: string;
   channel: number;
+  /// The thread it was added in.
+  root?: number;
   name: string;
   type: string;
   size: number;
@@ -7068,6 +7070,7 @@ function uploadsFor(where: string): UploadChip[] {
     .map((u) => ({
       id: u.id,
       channel: u.channel,
+      ...(u.root !== undefined ? { root: u.root } : {}),
       ...unplaced(u),
       sent: u.sent,
       total: u.total,
@@ -7121,14 +7124,19 @@ function uploadAnswered(
   answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token } : { message: event.message, lost: !reaches(where) });
 }
 
+/// The names of the files that wait in the same field as `u`.
+const besides = (u: Upload) =>
+  [...uploads.values()].filter((o) => o !== u && o.where === u.where && o.channel === u.channel && o.root === u.root).map((o) => o.name);
+
 let uploadsBegun = 0;
 
-function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"], clean = false, batch: string = crypto.randomUUID()): Upload {
+function newUpload(where: string, channel: number, root: number | undefined, file: File, pixels?: Upload["pixels"], clean = false, batch: string = crypto.randomUUID()): Upload {
   const keys = JSON.parse(attachment_keys()) as { key: string; secret: string; readHash: string };
   return {
     id: crypto.randomUUID(),
     where,
     channel,
+    ...(root !== undefined ? { root } : {}),
     name: file.name || "file",
     type: file.type,
     size: file.size,
@@ -7177,9 +7185,9 @@ function refused(u: Upload): TooLarge {
 
 /// Starts sealing and uploading `file`, without its hidden data where `clean`;
 /// answers its id at once.
-async function attach(where: string, channel: number, file: File, pixels: Upload["pixels"], clean: boolean, batch?: string): Promise<string> {
+async function attach(where: string, channel: number, root: number | undefined, file: File, pixels: Upload["pixels"], clean: boolean, batch?: string): Promise<string> {
   if (!sessionOf(where)) throw new Problem("Not connected yet.");
-  const u = newUpload(where, channel, file, pixels, clean, batch);
+  const u = newUpload(where, channel, root, file, pixels, clean, batch);
   // Said at once, before minutes go into reading all of it: not of one that
   // may be small enough once its hidden data is out.
   if (tooLarge(u) && (!clean || !(await mayShrink(file)))) throw refused(u);
@@ -7198,13 +7206,12 @@ function cleanUpload(id: string, clean: boolean, batch?: string) {
   if (was.known && was.hidden !== "goes" && was.hidden !== "stuck") {
     was.clean = clean;
     if (was.hidden === "stays-camera") {
-      const taken = [...uploads.values()].filter((o) => o !== was && o.where === was.where && o.channel === was.channel).map((o) => o.name);
-      was.name = clean ? plainName(was.chosen, cameraKind(was.chosen), taken) : was.chosen.name;
+      was.name = clean ? plainName(was.chosen, cameraKind(was.chosen), besides(was)) : was.chosen.name;
     }
     return push();
   }
   // Its place in the message stays.
-  const u = { ...newUpload(was.where, was.channel, was.chosen, was.pixels, clean, batch), id, ...(was.hidden ? { hidden: "goes" as const } : {}) };
+  const u = { ...newUpload(was.where, was.channel, was.root, was.chosen, was.pixels, clean, batch), id, ...(was.hidden ? { hidden: "goes" as const } : {}) };
   uploads.set(id, u);
   abandon(was);
   push();
@@ -7228,16 +7235,15 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
   if (gone()) return true;
   u.known = true;
   if (found === null) return true;
-  const taken = () => [...uploads.values()].filter((o) => o !== u && o.where === u.where && o.channel === u.channel).map((o) => o.name);
   if (typeof found === "string") {
     u.hidden = found === "author" ? "stays-author" : "stays-camera";
     // Its name goes at least: it often is the time.
-    if (found === "camera" && u.clean) u.name = plainName(u.chosen, cameraKind(u.chosen), taken());
+    if (found === "camera" && u.clean) u.name = plainName(u.chosen, cameraKind(u.chosen), besides(u));
     return true;
   }
   u.hidden = "goes";
   if (!u.clean) return true;
-  u.name = plainName(u.chosen, found, taken());
+  u.name = plainName(u.chosen, found, besides(u));
   push();
   let file: File;
   try {
@@ -16872,7 +16878,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         // A file chosen for it that is gone (failed, or removed in another
         // tab) never lets the rest go without it.
         if (files.length < asked.length) throw new Problem("A file chosen for this message is gone. Attach it again, or send without it.");
-        if (files.some((u) => u.where !== where || u.channel !== request.channel)) {
+        if (files.some((u) => u.where !== where || u.channel !== request.channel || u.root !== request.thread?.id)) {
           throw new Problem("Those files belong to another conversation.");
         }
         if (files.some((u) => !u.blob || u.sent < u.total || u.put)) {
@@ -17046,7 +17052,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await keepDrafts(request.drafts);
       return null;
     case "attach":
-      return attach(writtenAt(request), request.channel, request.file, request.size, request.clean ?? true, request.batch);
+      return attach(writtenAt(request), request.channel, request.root, request.file, request.size, request.clean ?? true, request.batch);
     case "cleanUploads": {
       const batch = crypto.randomUUID();
       for (const id of request.ids) cleanUpload(id, request.clean, batch);

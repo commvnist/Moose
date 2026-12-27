@@ -237,7 +237,8 @@ export type Request =
   /// once, its progress showing in `uploads`.
   /// `batch`: those chosen at once, so that what is too large is named together.
   /// `size`: a picture's or video's, in pixels, where the page could tell.
-  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
+  /// `root`: the thread it is for, by its first message.
+  | { op: "attach"; channel: number; root?: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
   /// Uploads the files `ids` in the composer again, with or without their
   /// hidden data.
   | { op: "cleanUploads"; ids: string[]; clean: boolean }
@@ -1299,6 +1300,8 @@ export interface PendingMessage {
 export interface UploadChip {
   id: string;
   channel: number;
+  /// The thread it was added in, by its first message.
+  root?: number;
   name: string;
   type: string;
   size: number;

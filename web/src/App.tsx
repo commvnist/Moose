@@ -4760,7 +4760,7 @@ function Conversation({
     [members, roles, me, conversation, channel.canMentionEveryone],
   );
   const roleById = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
-  const files = screen.uploads.filter((u) => u.channel === channel.id);
+  const files = screen.uploads.filter((u) => u.channel === channel.id && (u.root ?? null) === rootId);
 
   function setPins(next: ThreadRef[]) {
     orSay(client.request({ op: "setPins", channel: channel.id, pins: next }));

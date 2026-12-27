@@ -297,7 +297,7 @@ export function Composer({
     taken.forEach((file, i) => {
       const size = sizes[i];
       const asked = cleaning.current;
-      client.request<string>({ op: "attach", channel, community: conversation ? undefined : where, conversation, file, clean: asked, batch, ...(size ? { size } : {}) }).then(
+      client.request<string>({ op: "attach", channel, ...(root !== null ? { root } : {}), community: conversation ? undefined : where, conversation, file, clean: asked, batch, ...(size ? { size } : {}) }).then(
         (id) => {
           if (cleaning.current !== asked) orSay(client.request({ op: "cleanUploads", ids: [id], clean: cleaning.current }));
           if (IMAGE_TYPES.includes(file.type)) keepPicture(id, file);
