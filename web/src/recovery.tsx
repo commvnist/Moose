@@ -1,7 +1,7 @@
 // The recovery key in the settings: whether it opens what the account's
 // server keeps for it, and trying the one you saved.
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 import type { Client } from "./client";
 import { date } from "./dates";
 import { Setting } from "./Manage";
@@ -98,10 +98,50 @@ export function RecoverySetting({
   );
 }
 
+/// Asks whether the person compared safety numbers, once the `recovery` key is
+/// typed and nothing shows that this is the account it was made for. What
+/// they are doing goes on without waiting for this.
+export function Compared({ client, recovery, value, disabled, onChange }: { client: Client; recovery: string; value: boolean; disabled: boolean; onChange: (value: boolean) => void }) {
+  const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
+  const unsure = !!screen?.accountUnsure;
+  const [asks, setAsks] = useState(false);
+  useEffect(() => {
+    if (!unsure || !recovery.trim()) return;
+    let on = true;
+    // Out of reach, there is nothing to ask about yet.
+    quietly(client.request<boolean>({ op: "askCompared", recovery }).then((answer) => on && setAsks(answer)));
+    return () => {
+      on = false;
+    };
+  }, [client, recovery, unsure]);
+  if (!unsure || !asks) return null;
+  return <ComparedBox value={value} disabled={disabled} onChange={onChange} />;
+}
+
+function ComparedBox({ value, disabled, onChange }: { value: boolean; disabled: boolean; onChange: (value: boolean) => void }) {
+  return (
+    <label className="toggle">
+      <input type="checkbox" checked={value} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+      <span>
+        <strong>I compared safety numbers with a friend, and they match</strong>
+        <small className="muted">
+          Nothing has shown this device yet that this is the account your recovery key was made for. Tick this once you have compared them, and a sign-in
+          with the key won't warn you of it. You can go on without this.
+        </small>
+      </span>
+    </label>
+  );
+}
+
 /// Tries the recovery key someone saved on what their server keeps.
 export function CheckRecoveryKey({ client, onClose }: { client: Client; onClose: () => void }) {
   const [typed, setTyped] = useState("");
+  const [compared, setCompared] = useState(false);
   const [state, setState] = useState<"form" | "checking" | "right">("form");
+  /// The key is right, and nothing shows whose account this is: asked there
+  /// too, as the check may be over before the form could.
+  const [asks, setAsks] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function submit(event: FormEvent) {
@@ -110,8 +150,9 @@ export function CheckRecoveryKey({ client, onClose }: { client: Client; onClose:
     setState("checking");
     setError(null);
     try {
-      await client.request({ op: "checkRecovery", recovery: typed });
-      setTyped("");
+      const unsure = await client.request<boolean>({ op: "checkRecovery", recovery: typed, compared });
+      if (!unsure) setTyped("");
+      setAsks(unsure);
       setState("right");
     } catch (e) {
       setError((e as Error).message);
@@ -119,12 +160,29 @@ export function CheckRecoveryKey({ client, onClose }: { client: Client; onClose:
     }
   }
 
+  async function finish() {
+    if (asks && compared) {
+      setBusy(true);
+      setError(null);
+      try {
+        await client.request({ op: "checkRecovery", recovery: typed, compared });
+      } catch (e) {
+        setError((e as Error).message);
+        setBusy(false);
+        return;
+      }
+    }
+    onClose();
+  }
+
   if (state === "right") {
     return (
       <Dialog title="Check your recovery key" onClose={onClose}>
         <div className="stack">
           <p role="status">This is your recovery key, and it opens what your server keeps for you. Keep it where it is.</p>
-          <FormEnd action="Done" onAction={onClose} />
+          {asks && <ComparedBox value={compared} disabled={busy} onChange={setCompared} />}
+          {error && <Notice kind="error">{error}</Notice>}
+          <FormEnd action="Done" busy={busy && "Saving…"} onAction={() => void finish()} />
         </div>
       </Dialog>
     );
@@ -144,6 +202,7 @@ export function CheckRecoveryKey({ client, onClose }: { client: Client; onClose:
             disabled={state === "checking"}
           />
         </label>
+        <Compared client={client} recovery={typed} value={compared} disabled={state === "checking"} onChange={setCompared} />
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd action="Check" busy={state === "checking" && "Checking…"} disabled={!typed.trim()} onCancel={onClose} />
       </form>

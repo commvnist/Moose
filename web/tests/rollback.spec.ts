@@ -1,8 +1,8 @@
 // A server that is updated, taken back to the release before and updated again,
-// with its web app, while the people on it go on: 0.15.2 and this version, each
+// with its web app, while the people on it go on: 0.17.1 and this version, each
 // with its own server program and app, on one database and in the same browsers.
 //
-// E2E_OLD_APP: the web app of 0.15.2, built. MOOSE_OLD_SERVER: its server.
+// E2E_OLD_APP: the web app of 0.17.1, built. MOOSE_OLD_SERVER: its server.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
@@ -19,7 +19,7 @@ test.skip(!CHROMIUM, "only Chromium can be told at which port each server's name
 // What goes from server to server may take some seconds.
 const expect = expects.configure({ timeout: 30_000 });
 
-const HOSTS = { ra: PORT + 360, rb: PORT + 361 };
+const HOSTS = { ra: PORT + 360, rb: PORT + 361, rc: PORT + 362 };
 test.use({
   // As in life: the app's own service worker answers, and each server is at
   // its domain alone.
@@ -292,7 +292,7 @@ async function comesBack(page: Page, origin: string) {
   await expect(box(page)).toBeVisible();
 }
 
-/// What only this version knows of Ada's account.
+/// What Ada chooses, which each version keeps.
 const STRICTER = [
   "Hold messages after any friend's key change",
   "Ask for my password every 90 days",
@@ -302,19 +302,33 @@ const STRICTER = [
   "Start new direct chats with disappearing messages",
 ];
 
+/// Makes a new recovery key in the settings of `page`, which stay open, and
+/// saves it.
+async function replacesKey(page: Page): Promise<string> {
+  await (await privacy(page)).getByRole("button", { name: "Replace recovery key…" }).click();
+  await page.getByRole("dialog", { name: "New recovery key" }).getByRole("button", { name: "Make a new key" }).click();
+  const shown = page.getByRole("dialog", { name: "Save your recovery key" });
+  const key = (await shown.locator("code.recovery-key").textContent())!.trim();
+  await shown.getByRole("button", { name: "I've saved it" }).click();
+  await shown.getByLabel("Last group of your key").fill(key.split("-").at(-1)!);
+  await shown.getByRole("button", { name: "Done" }).click();
+  await expect(shown).toHaveCount(0);
+  return key;
+}
+
 /// The devices' own ways between the two versions, one after another: the
 /// server's program with the app it serves.
 const COURSE: { name: string; server: Version; app: Version }[] = [
   { name: "updated", server: "new", app: "new" },
   { name: "rolled back", server: "old", app: "old" },
   { name: "updated again", server: "new", app: "new" },
-  { name: "with apps of 0.15.2", server: "new", app: "old" },
+  { name: "with apps of 0.17.1", server: "new", app: "old" },
   { name: "with newer apps", server: "old", app: "new" },
   { name: "updated for good", server: "new", app: "new" },
 ];
 
-test("a server goes from 0.15.2 to this version and back, twice, and nobody on it loses anything", async ({ browser }) => {
-  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.15.2");
+test("a server goes from 0.17.1 to this version and back, twice, and nobody on it loses anything", async ({ browser }) => {
+  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.17.1");
   test.setTimeout(1_200_000);
   troubles.length = 0;
   const contexts: BrowserContext[] = [];
@@ -328,7 +342,7 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
       await person(browser, "Pam", contexts),
       await person(browser, "Dot", contexts),
     ];
-    // -- With 0.15.2: a password, a passkey, and a friend on another server.
+    // -- With 0.17.1: a password, a passkey, and a friend on another server.
     await founds(ada, a.setupLink("old"), "Quilting", "Ada");
     await founds(cleo, b.setupLink("old"), "Rook club", "Cleo");
     const invite = await inviteOf(ada);
@@ -545,7 +559,7 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
         // Ada's status was chosen with the other version.
         await expect(ada.locator(".me-open .status-mark.dnd")).toBeVisible();
         // Someone new, a new device by a password, one by a passkey, and
-        // another PIN: all of it by 0.15.2 on what this version wrote.
+        // another PIN: all of it by 0.17.1 on what this version wrote.
         friendsAreAsked();
         expect(helped()).toBe("ada, ben waiting, dot waiting");
         const eve = (everyone.Eve = await person(browser, "Eve", contexts));
@@ -554,28 +568,28 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
         await signsIn(laptop, a.origin, "ben");
         await expect(box(laptop)).toBeVisible();
         everyone["Ben's laptop"] = laptop;
-        // Dot replaces the recovery key that the friends would give back.
-        await dot.getByRole("button", { name: "Settings", exact: true }).click();
-        const account = dot.getByRole("dialog", { name: "Settings", exact: true });
-        await account.getByRole("button", { name: "Account", exact: true }).click();
-        await account.getByRole("button", { name: "Replace recovery key…" }).click();
-        await dot.getByRole("dialog", { name: "New recovery key" }).getByRole("button", { name: "Make a new key" }).click();
-        await dot.getByRole("dialog", { name: "Save your recovery key" }).getByRole("button", { name: "I've saved it" }).click();
+        // His sign-in ended what his friends were asked for. Dot replaces the
+        // recovery key that hers would give back, which ends it too, and the
+        // new password that waits: she asks for it again.
+        await expect.poll(helped).toBe("ada, ben ended, dot waiting");
+        await replacesKey(dot);
         await shutSettings(dot);
-        expect(helped()).toBe("ada, ben waiting, dot waiting");
-        // Ada sets a password there while the one she asked for waits.
-        await ada.getByRole("button", { name: "Settings", exact: true }).click();
-        const hers = ada.getByRole("dialog", { name: "Settings", exact: true });
-        await hers.getByRole("button", { name: "Account", exact: true }).click();
-        await hers.getByRole("button", { name: "Change password…" }).click();
+        await expect.poll(helped).toBe("ada, ben ended");
+        expect(waiting()).toBe("ada");
+        await asksForPassword(await privacy(dot));
+        await dot.getByRole("button", { name: "OK", exact: true }).click();
+        await shutSettings(dot);
+        expect(waiting()).toBe("ada dot");
+        // Ada sets a password there while the one she asked for waits, which
+        // ends that.
+        await (await privacy(ada)).getByRole("button", { name: "Change password…" }).click();
         const change = ada.getByRole("dialog", { name: "Change password" });
         await change.getByLabel("Current password").fill(PASSWORD);
         await change.getByLabel("New password").fill(OTHER_PASSWORD);
         await change.getByRole("button", { name: "Change", exact: true }).click();
         await expect(change).toHaveCount(0);
         await shutSettings(ada);
-        expect(waiting()).toBe("ada dot");
-        // It knows nothing of the stricter choices the account holds.
+        expect(waiting()).toBe("dot");
         adas = await person(browser, "Ada's laptop", contexts);
         await signsIn(adas, a.origin, "ada", OTHER_PASSWORD);
         await expect(box(adas)).toBeVisible();
@@ -594,13 +608,12 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
         expect(lists()).toBe(listed);
       },
       async "updated again"() {
-        // Hers is over, and Dot's goes on.
         expect(waiting()).toBe("dot");
         await settingsHold();
         await atHome();
         expect(lists()).toBe(listed);
       },
-      async "with apps of 0.15.2"() {
+      async "with apps of 0.17.1"() {
         await comesBack(pam, a.origin);
         const phone = (everyone["Eve's phone"] = await person(browser, "Eve's phone", contexts));
         await signsIn(phone, a.origin, "eve");
@@ -608,16 +621,7 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
       },
       async "with newer apps"() {
         await settingsHold();
-        // What this server can't do is said so.
-        const region = await privacy(ada);
-        await region.getByRole("button", { name: "Manage your passkeys…" }).click();
-        const passkeys = ada.getByRole("dialog", { name: "Passkeys" });
-        await expect(passkeys.getByText("Your server can't show your passkeys yet.", { exact: false })).toBeVisible();
-        await passkeys.getByRole("button", { name: "Done" }).click();
-        const asking = await asksForPassword(region);
-        await expect(asking.getByRole("alert")).toHaveText("Your home server can't do this yet. Whoever runs it needs to update it.");
-        await asking.getByRole("button", { name: "Cancel" }).click();
-        await shutSettings(ada);
+        await atHome();
         await comesBack(pam, a.origin);
         const tablet = (everyone["Eve's tablet"] = await person(browser, "Eve's tablet", contexts));
         await signsIn(tablet, a.origin, "eve");
@@ -644,9 +648,6 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
     const seen: string[] = ["at first"];
     for (const { name, server, app } of COURSE) {
       await Promise.all([a.run(server, app), b.run(server, app)]);
-      // Ben signed in with 0.15.2, and Dot's friends hold a key that is no
-      // more: made good before any app is answered.
-      if (name === "updated again") expect(helped()).toBe("ada, ben ended");
       // The app that was open goes on with the other server.
       await test.step(`${name}: the app still open`, async () => {
         await openChannel(ada, "general");
@@ -671,5 +672,77 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
   } finally {
     for (const context of contexts) await context.close();
     await Promise.all([a.stop(), b.stop()]);
+  }
+});
+
+test("a recovery key that 0.17.1 changed something about still signs in, once the person says so", async ({ browser }) => {
+  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.17.1");
+  test.setTimeout(600_000);
+  const contexts: BrowserContext[] = [];
+  const c = new Server("rc");
+  /// What the vault says the recovery key is for, as the server holds it.
+  const named = () => c.sql("SELECT coalesce(string_agg(md5(ciphertext), ' '), '') FROM vault_items WHERE item = 'wrap/recovery/identity'");
+  /// A new device of Ada's by her recovery key alone, which asks first where
+  /// `asks`.
+  const comesBackBy = async (key: string, password: string, asks: boolean) => {
+    const phone = await person(browser, "Ada's phone", contexts);
+    await phone.goto(c.origin);
+    await phone.getByRole("button", { name: "Forgot your password?" }).click();
+    await phone.getByRole("button", { name: "Use your recovery key" }).click();
+    await phone.getByLabel("Your name here").fill("ada");
+    await phone.getByLabel("Recovery key").fill(key);
+    await phone.getByLabel("New password").fill(password);
+    await phone.getByRole("button", { name: "Sign in", exact: true }).click();
+    const anyway = phone.getByRole("button", { name: "Sign in anyway" });
+    await expect(anyway.or(box(phone))).toBeVisible();
+    expect(await anyway.isVisible()).toBe(asks);
+    if (asks) await anyway.click();
+    await expect(box(phone)).toBeVisible();
+    await phone.context().close();
+  };
+  try {
+    await c.run("new");
+    const ada = await person(browser, "Ada", contexts);
+    await founds(ada, c.setupLink("new"), "Quilting", "Ada");
+    await expect.poll(named).not.toBe("");
+    const first = named();
+
+    // Another recovery key: 0.17.1 leaves what was said by the one before.
+    await c.run("new", "old");
+    await opens(ada, "old");
+    const key = await replacesKey(ada);
+    await shutSettings(ada);
+    expect(named()).toBe(first);
+    await c.run("new");
+    await opens(ada, "new");
+    await comesBackBy(key, NEXT_PASSWORD, true);
+
+    // Other keys: 0.17.1 leaves nothing.
+    await c.run("new", "old");
+    await opens(ada, "old");
+    await (await privacy(ada)).getByRole("button", { name: "Change keys…" }).click();
+    const change = ada.getByRole("dialog", { name: "Change keys" });
+    await change.getByLabel("Recovery key").fill(key);
+    await change.getByLabel("New password").fill(OTHER_PASSWORD);
+    await change.getByRole("button", { name: "Change keys" }).click();
+    await expect(change).toHaveCount(0, { timeout: 60_000 });
+    await shutSettings(ada);
+    expect(named()).toBe("");
+    await c.run("new");
+    await opens(ada, "new");
+    await comesBackBy(key, NEXT_PASSWORD, true);
+
+    // Once the key is typed into this version, it says so again.
+    expect(named()).toBe("");
+    await (await privacy(ada)).getByRole("button", { name: "Check recovery key…" }).click();
+    const check = ada.getByRole("dialog", { name: "Check your recovery key" });
+    await check.getByLabel("Recovery key").fill(key);
+    await check.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(check.getByRole("status")).toContainText("it opens what your server keeps for you");
+    await expect.poll(named).not.toBe("");
+    await comesBackBy(key, OTHER_PASSWORD, false);
+  } finally {
+    for (const context of contexts) await context.close();
+    await c.stop();
   }
 });

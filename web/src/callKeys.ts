@@ -2,8 +2,8 @@
 // overwritten. Kept apart from LiveKit so its timing can be tested alone.
 //
 // Every change runs on one queue, in arrival order, and each timed step
-// reads the latest epoch's keys when it starts: so a step of an older
-// epoch never puts back a key a newer one took away.
+// looks at what came since when it starts: so a step of an older epoch never
+// puts back a key a newer one took away.
 
 /// LiveKit's per-participant keyring: 16 slots per device.
 export interface Keyring {
@@ -40,6 +40,8 @@ export class KeySchedule {
   /// The latest epoch's keys by device.
   current = new Map<string, { slot: number; key: Uint8Array; identity: string }>();
   private epoch = 0;
+  /// The epoch this device sends by.
+  private sends = 0;
   /// Each epoch's slot by device, from the oldest a pending timer may
   /// still need to the latest.
   private slots = new Map<number, Map<string, number>>();
@@ -113,6 +115,7 @@ export class KeySchedule {
       for (const device of event.removed) await this.scrub(device);
       if (event.keys.length === 0) {
         // No group here now: hold no one's key, this device's own included.
+        this.sends = epoch;
         for (const device of previous.keys()) await this.scrub(device);
         return;
       }
@@ -120,9 +123,14 @@ export class KeySchedule {
         if (device !== me && !this.unentitled.has(device)) await this.ring.put(device, k.slot, k.key);
       }
       if (me && this.current.has(me)) {
+        const own = this.current.get(me)!;
+        // By then commits may have followed. Whoever came with this one has
+        // no key from before it, so its second isn't started again by those:
+        // while people come one after another, they would hear nobody.
         const setOwn = async () => {
-          const own = this.current.get(me);
-          if (this.epoch === epoch && own && this.unentitled.size === 0) await this.ring.put(me, own.slot, own.key);
+          if (this.sends >= epoch || this.unentitled.size > 0) return;
+          this.sends = epoch;
+          await this.ring.put(me, own.slot, own.key);
         };
         if (event.removed.length > 0 || !previous.has(me)) await setOwn();
         else this.later(OWN_KEY_DELAY_MS, setOwn);
@@ -175,6 +183,7 @@ export class KeySchedule {
       for (const [device, k] of this.current) {
         if (this.unentitled.has(device)) continue;
         if (device === me && this.unentitled.size > 0) continue;
+        if (device === me) this.sends = this.epoch;
         await this.ring.put(device, k.slot, k.key);
       }
     });

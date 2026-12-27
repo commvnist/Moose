@@ -406,6 +406,20 @@ test("a look while another is under way doesn't put off the next", async () => {
   assert.deepEqual(looked, [null, null], "the second counts, and the third is for tomorrow");
 });
 
+test("a clock that was wrong and is put right doesn't keep it from looking", async () => {
+  const { updates, looked } = ready({ ready: null });
+  const now = Date.now;
+  try {
+    Date.now = () => now() + 400 * 24 * 3600_000;
+    await updates.check();
+  } finally {
+    Date.now = now;
+  }
+  await updates.check();
+  await updates.check();
+  assert.deepEqual(looked, [null, null]);
+});
+
 test("asked for from the tray, it says there too that there is no room", async () => {
   const { updates, installs, state } = ready({ ready: null });
   installs.look = async () => {

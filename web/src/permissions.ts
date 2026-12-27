@@ -71,7 +71,11 @@ export const PERMISSIONS: Permission[] = [
 /// the higher, and above all roles for who acts as the owner.
 export function rank(community: Community, id: string | undefined): number {
   const m = community.members.find((x) => x.id === id);
-  if (!m) return -1;
+  return m ? rankOf(community, m) : -1;
+}
+
+/// The same of a member at hand, as where all of them are asked about.
+export function rankOf(community: Community, m: Community["members"][number]): number {
   if (m.owner) return Infinity;
   return Math.max(0, ...community.roles.map((r, i) => (m.roles.includes(r.id) ? community.roles.length - i : 0)));
 }

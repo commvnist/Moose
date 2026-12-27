@@ -2,6 +2,7 @@
 // object for a message that shows the same, so only rows that changed are
 // drawn again.
 
+import { moment } from "../dates";
 import type { ChatMessage, FileInfo, PendingMessage } from "../protocol";
 import type { Reacted, Shown } from "../rich";
 
@@ -90,7 +91,7 @@ export function dayOf(seconds: number): number {
   const quarter = Math.floor(seconds / 900);
   let day = days.get(quarter);
   if (day === undefined) {
-    const date = new Date(seconds * 1000);
+    const date = new Date(moment(seconds));
     day = date.getFullYear() * 372 + date.getMonth() * 31 + date.getDate();
     if (days.size > 5000) days.clear();
     days.set(quarter, day);

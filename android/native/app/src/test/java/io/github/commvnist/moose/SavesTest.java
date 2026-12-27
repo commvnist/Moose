@@ -29,7 +29,7 @@ public class SavesTest {
         }
     }
 
-    static final class Kept implements Saves.Target {
+    static class Kept implements Saves.Target {
         final String name;
         final String type;
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -182,6 +182,45 @@ public class SavesTest {
         assertEquals("application/vnd.oasis.opendocument.text", Saves.safeType("application/vnd.oasis.opendocument.text"));
         for (String type : new String[] {null, "", "png", "image/png; charset=x", "../x", "IMAGE/PNG"}) {
             assertEquals(String.valueOf(type), "application/octet-stream", Saves.safeType(type));
+        }
+    }
+
+    @Test
+    public void aNameAndroidHasNoNumberLeftForGetsTheTime() throws IOException {
+        List<String> names = new ArrayList<>();
+        Saves saves = new Saves((name, type) -> {
+            names.add(name);
+            // As MediaStore does at the 32nd file of a name.
+            if (name.equals("image.png")) throw new IllegalStateException("Failed to build unique file: image.png");
+            return new Kept(name, type);
+        });
+        String handle = saves.open("image.png", "image/png");
+        assertTrue(names.toString(), names.get(1).matches("image \\d{13}\\.png"));
+        assertEquals("Downloads/" + names.get(1), saves.finish(handle));
+    }
+
+    @Test
+    public void whatAndroidThrowsIsToldAndEndsTheSave() throws IOException {
+        Saves none = new Saves((name, type) -> {
+            throw new IllegalArgumentException("Volume external_primary not found");
+        });
+        assertEquals("Downloads aren't available.", assertThrows(IOException.class, () -> none.open("a", "b/c")).getMessage());
+
+        List<Kept> kept = new ArrayList<>();
+        Saves saves = new Saves((name, type) -> {
+            Kept one = new Kept(name, type) {
+                @Override
+                public String finish() {
+                    throw new IllegalStateException("gone");
+                }
+            };
+            kept.add(one);
+            return one;
+        });
+        for (int i = 0; i <= Saves.OPEN_AT_ONCE; i++) {
+            String handle = saves.open("a", "b/c");
+            assertEquals("The file couldn't be saved.", assertThrows(IOException.class, () -> saves.finish(handle)).getMessage());
+            assertEquals("aborted", kept.get(i).state);
         }
     }
 }

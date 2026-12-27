@@ -23,6 +23,21 @@ const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
     why: "the stand-in engine has no mark_entry, which is the failure the test needs",
   },
   {
+    test: /one thing that can't be shown takes nothing else with it/,
+    seen: /^shown Something went wrong here|^logged moose: (a conversation|the members) couldn't be shown/,
+    why: "the test hands the page what it can't show",
+  },
+  {
+    test: /every button that says so/,
+    seen: /^shown Something went wrong|^logged moose: (the app|the notices|a notice|a dialog) couldn't be shown/,
+    why: "the test hands the page what it can't show",
+  },
+  {
+    test: /a member who can't be shown/,
+    seen: /^logged moose: a member couldn't be shown/,
+    why: "the test hands the page a member it can't show",
+  },
+  {
     test: /engine (that )?breaks/,
     seen: /^logged moose: something went wrong with .*(recursive use of an object detected|unreachable)|^shown Something went wrong here/,
     why: "the test breaks the engine on purpose, and the app says so",

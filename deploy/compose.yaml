@@ -27,6 +27,18 @@ x-rights: &rights
   security_opt: ["no-new-privileges:true"]
   cap_drop: [ALL]
 
+# Each check starts a program in the container, which is most of what a server
+# at rest costs. So a part is asked each second until it is up, and then twice a
+# minute; about two minutes without an answer make it ill. A database that puts
+# itself right after a power cut may take its time. For a Docker that doesn't
+# know start_interval install.sh changes these lines (fit_docker).
+x-check: &check
+  interval: 30s
+  timeout: 5s
+  retries: 4
+  start_period: 5m
+  start_interval: 1s
+
 services:
   postgres:
     <<: *rights
@@ -36,8 +48,9 @@ services:
     mem_limit: ${MOOSE_MEMORY_MB:-1024}m
     networks: [database]
     logging: *logging
-    # Of a row it refuses it logs which rule, not what is in the row.
-    command: ["postgres", "-c", "log_error_verbosity=terse"]
+    # Of a row it refuses it logs which rule, not what is in the row. Each server
+    # process takes up to 20 connections, so its own 100 are for four of them.
+    command: ["postgres", "-c", "log_error_verbosity=terse", "-c", "max_connections=300"]
     environment:
       POSTGRES_USER: moose
       POSTGRES_DB: moose
@@ -45,10 +58,9 @@ services:
     volumes:
       - postgres:/var/lib/postgresql
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "moose", "-d", "moose"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
+      # Not by its socket, at which it answers while it is still being set up.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "moose", "-d", "moose"]
+      <<: *check
 
   # Events between server processes, their presence, and LiveKit's call
   # routing: nothing it holds outlives a restart, so nothing is saved.
@@ -62,9 +74,7 @@ services:
     command: ["valkey-server", "--save", "", "--appendonly", "no", "--slowlog-log-slower-than", "-1"]
     healthcheck:
       test: ["CMD", "valkey-cli", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
+      <<: *check
 
   moosed:
     <<: *rights
@@ -147,6 +157,10 @@ services:
       - media:/var/lib/moose/media
       - ./state:/var/lib/moose/host:ro
       - ./asked:/var/lib/moose/asked
+    # What is asked, the image says.
+    healthcheck:
+      <<: *check
+      timeout: 6s
 
   livekit:
     <<: *rights
@@ -168,9 +182,7 @@ services:
     logging: *logging
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7880/"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
+      <<: *check
 
   # Shares port 443 between the web server and calls, for networks that let
   # nothing else through: only with MOOSE_CALLS_ON_443=true, else there is
@@ -195,9 +207,8 @@ services:
       - "443:8443"
     healthcheck:
       test: ["CMD", "/usr/local/bin/moosed", "front", "check"]
-      interval: 5s
+      <<: *check
       timeout: 6s
-      retries: 20
 
   caddy:
     <<: *rights

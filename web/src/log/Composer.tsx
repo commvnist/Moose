@@ -67,7 +67,9 @@ export interface ComposerHandle {
 }
 
 /// Small pictures of the files being sent, by upload, for this page's life.
-const thumbs = new Map<string, string>();
+const pictures = new Map<string, File>();
+/// At most so many are kept: an upload may end while its channel isn't shown.
+const MAX_PICTURES = 100;
 
 /// What to know of `f`'s hidden data before it is sent.
 function hiddenNote(f: UploadChip): string | null {
@@ -79,10 +81,20 @@ function hiddenNote(f: UploadChip): string | null {
   return null;
 }
 
-function forgetThumb(id: string) {
-  const url = thumbs.get(id);
-  thumbs.delete(id);
-  if (url) URL.revokeObjectURL(url);
+function keepPicture(id: string, file: File) {
+  pictures.set(id, file);
+  for (const oldest of pictures.keys()) if (pictures.size > MAX_PICTURES) pictures.delete(oldest);
+}
+
+/// A chosen picture, small; its address lasts for as long as it shows.
+function Thumb({ file }: { file: File }) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    const made = URL.createObjectURL(file);
+    setUrl(made);
+    return () => URL.revokeObjectURL(made);
+  }, [file]);
+  return url && <img src={url} alt="" />;
 }
 
 export function Composer({
@@ -244,7 +256,7 @@ export function Composer({
       previews: previewsFor(text),
       replyTo: replying,
     });
-    for (const f of files) forgetThumb(f.id);
+    for (const f of files) pictures.delete(f.id);
     setClean(true);
     setReplying(null);
     setTitle("");
@@ -287,10 +299,10 @@ export function Composer({
     taken.forEach((file, i) => {
       const size = sizes[i];
       const asked = cleaning.current;
-      client.request<string>({ op: "attach", channel, community: conversation ? undefined : where, conversation, file, clean: asked, batch, ...(size ? { size } : {}) }).then(
+      client.request<string>({ op: "attach", channel, ...(root !== null ? { root } : {}), community: conversation ? undefined : where, conversation, file, clean: asked, batch, ...(size ? { size } : {}) }).then(
         (id) => {
           if (cleaning.current !== asked) orSay(client.request({ op: "cleanUploads", ids: [id], clean: cleaning.current }));
-          if (IMAGE_TYPES.includes(file.type)) thumbs.set(id, URL.createObjectURL(file));
+          if (IMAGE_TYPES.includes(file.type)) keepPicture(id, file);
           setThumbs((n) => n + 1);
           setAdding((now) => now.map((x) => (x === names[i] ? id : x)));
         },
@@ -307,7 +319,7 @@ export function Composer({
   function takeOut(f: UploadChip) {
     setProblem(null);
     orSay(client.request({ op: "unattach", id: f.id }));
-    forgetThumb(f.id);
+    pictures.delete(f.id);
     box.current?.focus();
   }
 
@@ -377,10 +389,10 @@ export function Composer({
       {files.length > 0 && (
         <ul className="uploads" aria-label="Files to send">
           {files.map((f) => {
-            const thumb = thumbs.get(f.id);
+            const picture = pictures.get(f.id);
             return (
               <li key={f.id} className="upload">
-                <span className="upload-picture">{thumb ? <img src={thumb} alt="" /> : <FileIcon size={20} />}</span>
+                <span className="upload-picture">{picture ? <Thumb file={picture} /> : <FileIcon size={20} />}</span>
                 <span className="file-name" title={f.name} dir="auto">
                   <span className="file-start">{f.name}</span>
                   {hiddenNote(f) && <small className="muted">{hiddenNote(f)}</small>}

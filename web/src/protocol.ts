@@ -53,6 +53,11 @@ export interface Handover {
   /// Member keys (the vault's `members`), so a community the account took
   /// part in under one admits the move.
   members?: MemberEntry[];
+  /// What the recovery key's holder says of the account, for its new home
+  /// (the vault's `wrap/recovery/identity`), where the key was at hand.
+  recoverySays?: string;
+  /// `Saved.accountUnsure`, for the new home's device.
+  accountUnsure?: true;
   /// Its device asks for a PIN or a passkey, which stays with that page.
   locked?: true;
   /// Notifications are on in the Android app, which shows them for the new
@@ -137,7 +142,7 @@ export type Request =
   /// Calls: `where` as in CallEvent. `callRoom` gives LiveKit's
   /// participants (device keys), this device's own included.
   | { op: "joinCall"; where: string; channel: number }
-  | { op: "callRoom"; where: string; channel: number; devices: string[] }
+  | { op: "callRoom"; where: string; channel: number; devices: string[]; back: boolean }
   | { op: "leaveCall"; where: string; channel: number }
   /// Leaves a line in a conversation for its call: that this account
   /// called and no one answered, or declined the call it was rung for.
@@ -187,6 +192,8 @@ export type Request =
   | { op: "sendAgain" | "discard"; key: string; conversation?: string }
   /// Fetches the newest replies of the thread `root` roots in `channel`.
   | { op: "openThread"; channel: number; root: number }
+  /// That thread isn't shown any more.
+  | { op: "closeThread"; community: string; channel: number; root: number }
   /// Replaces `channel`'s pinned messages (newest pin first); needs
   /// Manage Messages.
   | { op: "setPins"; channel: number; pins: ThreadRef[] }
@@ -237,7 +244,8 @@ export type Request =
   /// once, its progress showing in `uploads`.
   /// `batch`: those chosen at once, so that what is too large is named together.
   /// `size`: a picture's or video's, in pixels, where the page could tell.
-  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
+  /// `root`: the thread it is for, by its first message.
+  | { op: "attach"; channel: number; root?: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
   /// Uploads the files `ids` in the composer again, with or without their
   /// hidden data.
   | { op: "cleanUploads"; ids: string[]; clean: boolean }
@@ -298,7 +306,8 @@ export type Request =
   /// Answers an `AuditPage`: the newest `limit` entries, of one kind and
   /// done by or to one person where those are given.
   | { op: "audit"; person?: string; kind?: AuditKind; limit: number }
-  | { op: "recoverySaved" }
+  /// The person has saved `key`, the recovery key they were shown.
+  | { op: "recoverySaved"; key: string }
   /// Answers the recovery key this device keeps, by the account's password or
   /// its passkey's output. Where it is here plain, this makes the copy that
   /// stays after it.
@@ -306,8 +315,9 @@ export type Request =
   /// The notice that a move gave the account another name was read.
   | { op: "renamedRead" }
   /// The person made the change this device heard of: it follows the move,
-  /// or deletes what it kept.
-  | { op: "followMove" }
+  /// or deletes what it kept. It says what they were asked about:
+  /// `heardMove`, or with `heard` false the move of `moved.unsure`.
+  | { op: "followMove"; heard: boolean; address: string | null; removed: boolean }
   /// They didn't: the account keeps what it had.
   | { op: "refuseMove" }
   /// Whether this device can tell its home of a move: false once its
@@ -317,7 +327,8 @@ export type Request =
   /// another that was on the account before it.
   | { op: "mayMove" }
   /// Takes a server's door from a link; with `wait`, answers whether it lets
-  /// this device in, and whether the account is in a community there.
+  /// this device in, whether the account is in a community there, and whether
+  /// the server itself turned the link down.
   | { op: "door"; host: string; door: string; wait?: boolean }
   /// The link to `path` at `host`, with its door while it is private;
   /// `needsDoor` where it is and this device doesn't know it.
@@ -334,8 +345,13 @@ export type Request =
   /// Brings `vaultLocked` and `stuckIn` up to date with the home.
   | { op: "refreshRecovery" }
   /// Opens what the home keeps for the account with the recovery key, and
-  /// brings `stuckIn` up to date.
-  | { op: "checkRecovery"; recovery: string }
+  /// brings `stuckIn` up to date. Answers as `askCompared` does.
+  /// `compared`, here and with a password or keys changed by the recovery
+  /// key: the person compared safety numbers, where `askCompared` said to ask.
+  | { op: "checkRecovery"; recovery: string; compared?: boolean }
+  /// Whether nothing shows that this is the account that `recovery`, the
+  /// account's recovery key as far as it is typed, was made for: boolean.
+  | { op: "askCompared"; recovery: string }
   /// Offers the community shown, its owner's, to `member`. `recovery` is the
   /// account's recovery key, which signs the offer; empty uses the one this
   /// device still holds.
@@ -370,7 +386,9 @@ export type Request =
     }
   | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
   /// Signs in with the recovery key, as typed, and sets `password`.
-  | { op: "signInRecovery"; name: string; recovery: string; password: string; inviteCode?: string }
+  /// `anyway`: the warning they go on from, that nothing shows it to be the
+  /// key's account (`UNCONFIRMED`).
+  | { op: "signInRecovery"; name: string; recovery: string; password: string; inviteCode?: string; anyway?: string }
   /// Makes this device's account again, with the same keys, at a home that
   /// went back to before it was made. Answers its new address where its
   /// name was taken.
@@ -399,13 +417,13 @@ export type Request =
    * link and its QR code (SVG), `linkCode` the code to type there once
    * that device opened the link, `linkFinish` the address of the account
    * it sent. `linkUse` signs in to that account once the person confirmed
-   * it, `linkDecline` refuses it, and `linkKept` answers the address of
+   * it by its `address`, `linkDecline` refuses it, and `linkKept` answers the address of
    * one still kept (a sign-in whose answer was lost), or null. */
   | { op: "linkStart" }
   | { op: "linkCode" }
   | { op: "linkFinish" }
   | { op: "linkKept" }
-  | { op: "linkUse"; inviteCode?: string }
+  | { op: "linkUse"; address: string; inviteCode?: string }
   | { op: "linkDecline" }
   | { op: "linkCancel" }
   /** A sign-in that failed with `LISTS_OLDER`, as the server left out some
@@ -444,6 +462,10 @@ export type Request =
   | { op: "lockLeftSeen" }
   /// The person has read the warning that `warningEnds` says ends so.
   | { op: "warningDone" }
+  /// Makes the kept messages anew where they are damaged (`repairable`), with
+  /// what can still be read. Answers how many that is, null where nothing was
+  /// damaged after all. The page is to be reloaded then.
+  | { op: "repairMessages" }
   /// Has what this device holds of the vault's `items`, which `lacking`
   /// named, count as the newest.
   | { op: "useListsHere"; items: string[] }
@@ -484,12 +506,13 @@ export type Request =
   /// Of the open doubt about `address`: the safety numbers of its two keys
   /// (`{held, seen}` or null), which of them its home gives now ("held",
   /// "seen", "other" or "away"), and that the person is done with it.
-  | { op: "keyDoubtNumbers"; address: string }
-  | { op: "keyDoubtHome"; address: string }
-  | { op: "keyDoubtDone"; address: string }
+  /// `held` and `seen` are the keys the page shows it with: refused where the
+  /// doubt is about others by now.
+  | { op: "keyDoubtNumbers" | "keyDoubtHome" | "keyDoubtDone"; address: string; held: string; seen: string }
   /// Accepts or declines a friend request waiting in the inbox.
-  /// Refused as `addFriend` is.
-  | { op: "answerRequest"; id: number; accept: boolean; anyway?: boolean }
+  /// Refused as `addFriend` is, and where the request isn't by `identity`
+  /// (hex).
+  | { op: "answerRequest"; id: number; identity: string; accept: boolean; anyway?: boolean }
   | { op: "removeFriend"; identity: string }
   /// Withdraws a friend request not yet answered.
   | { op: "cancelRequest"; identity: string }
@@ -593,6 +616,7 @@ export type Request =
       current: string;
       next: string;
       recovery?: string;
+      compared?: boolean;
       passkey?: { ceremony: string; credential: unknown; prfOutput: string | null; credentialId: string };
     }
   /// Joins the community shown again, as `Screen.joinsAgain` says.
@@ -648,7 +672,7 @@ export type Request =
   /// Starts a key change: checks the recovery key and asks the home for
   /// the new credentials' ceremonies; answers the passkey's creation
   /// options, or null when no passkey is made.
-  | { op: "changeKeysStart"; recovery: string; passkey: boolean; password: string | null; anyway?: boolean }
+  | { op: "changeKeysStart"; recovery: string; compared?: boolean; passkey: boolean; password: string | null; anyway?: boolean }
   /// Answers the recovery key where nobody saved it and this device couldn't
   /// keep a copy for the new sign-in: string | null.
   | {
@@ -1295,6 +1319,8 @@ export interface PendingMessage {
 export interface UploadChip {
   id: string;
   channel: number;
+  /// The thread it was added in, by its first message.
+  root?: number;
   name: string;
   type: string;
   size: number;
@@ -1371,8 +1397,12 @@ export interface Screen {
   former: Record<string, Former>;
   /// Each channel's unread messages, for channels that have any.
   badges: Record<number, Badge>;
-  /// Messages fetched by id for a channel's pins, beside its pages.
+  /// Messages fetched by id for a channel's pins or an open thread, beside
+  /// its pages.
   loaded: Record<number, ChatMessage[]>;
+  /// The open thread whose first message is known to be deleted or over, as
+  /// `channel:root`. One that only isn't here is fetched.
+  goneThread: string | null;
   /// Each channel's pinned messages, newest pin first, as the newest pin
   /// list of a member who may manage messages has them.
   pins: Record<number, ThreadRef[]>;
@@ -1415,6 +1445,8 @@ export interface Screen {
   /// The person typed it here while this device could show it, so it may come
   /// from here.
   recoveryTyped?: boolean;
+  /// `Saved.accountUnsure`.
+  accountUnsure?: boolean;
   /// The person wrote a message since their account was made here.
   wrote: boolean;
   /// The last copy of it here came to its end, and nobody was told yet.
@@ -1436,6 +1468,10 @@ export interface Screen {
   warning: string | null;
   /// `warning` tells of something that is over, and goes once read.
   warningEnds: boolean;
+  /// `warning` says that the messages kept on this device are damaged, which
+  /// `repairMessages` mends: "torn", some of them can perhaps be read still;
+  /// "shut", none can.
+  repairable: "torn" | "shut" | null;
   /// `warning` says that nothing can be stored on this device, so the app
   /// connects to no server for now.
   storageFails: boolean;

@@ -25,7 +25,7 @@ use moose_core::permissions::Permissions;
 use moose_core::wait;
 use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest as _, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Row as _};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
@@ -107,6 +107,61 @@ fn commit_every(devices: usize) -> f64 {
 /// the pool's 20 connections and may ask for a second meanwhile, so this
 /// leaves some for everything else; the rest wait here, as long as it takes.
 const STORED_AT_ONCE: usize = 8;
+
+/// How often, and for how long, the database is asked whether it stored what
+/// it gave no answer for.
+const ASKED_EVERY: Duration = Duration::from_secs(1);
+const ASKED_FOR: Duration = Duration::from_secs(600);
+
+/// What a commit to the database was to store.
+enum Row {
+    Message {
+        space: i64,
+        id: i64,
+    },
+    Commit {
+        kind: Kind,
+        space: i64,
+        group: i64,
+        epoch: i64,
+        hash: [u8; 32],
+    },
+}
+
+impl Row {
+    async fn is_stored(&self, pool: &PgPool) -> Result<bool, sqlx::Error> {
+        match self {
+            Self::Message { space, id } => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)",
+                )
+                .bind(space)
+                .bind(id)
+                .fetch_one(pool)
+                .await
+            }
+            Self::Commit {
+                kind,
+                space,
+                group,
+                epoch,
+                hash,
+            } => {
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT EXISTS (SELECT 1 FROM {} WHERE space = $1 AND channel = $2
+                         AND epoch = $3 AND sha256(commit) = $4)",
+                    kind.commits()
+                )))
+                .bind(space)
+                .bind(group)
+                .bind(epoch)
+                .bind(hash.as_slice())
+                .fetch_one(pool)
+                .await
+            }
+        }
+    }
+}
 
 /// Who sends a message: a signed-in device, or (decision record 0006) an
 /// unnamed member paying with tokens over `POST /v1/sealed`.
@@ -591,6 +646,9 @@ pub(crate) async fn clear_deleted(
 ) -> Result<(), sqlx::Error> {
     use sqlx::Connection as _;
     let mut tx = conn.begin().await?;
+    // `OFFSET 0` has the replies of each looked up by their index, whatever
+    // the planner takes the table to hold: just after a restore it would
+    // compare every message with every reply.
     for sql in [
         "SELECT count(*) FROM (
              SELECT FROM messages WHERE space = $1 AND ($2 = 0 OR id = $2) AND deleted_hash IS NOT NULL
@@ -604,7 +662,8 @@ pub(crate) async fn clear_deleted(
            AND m.id <> (SELECT max(id) FROM messages WHERE space = $1)
            AND NOT EXISTS (SELECT 1 FROM messages t WHERE t.space = m.space AND t.channel = m.channel
                            AND t.thread = m.id AND t.thread <> 0
-                           AND t.deletes IS NULL AND t.deleted_hash IS NULL)",
+                           AND t.deletes IS NULL AND t.deleted_hash IS NULL
+                           OFFSET 0)",
         "WITH cleared AS (
              UPDATE messages m SET envelope = ''
              WHERE m.space = $1 AND ($2 = 0 OR m.id = $2) AND m.deleted_hash IS NOT NULL AND m.envelope <> ''
@@ -1273,10 +1332,7 @@ impl Delivery {
                 .await
                 .map_err(ServerError::from)?;
         }
-        tx.commit().await.map_err(ServerError::from)?;
-        if kind == Kind::Channel {
-            community.committed(group, c.head_sequence);
-        }
+        let stored = tx.commit().await;
         let event = pb::CommitOrdered {
             channel: c.channel,
             epoch,
@@ -1289,15 +1345,32 @@ impl Delivery {
             Kind::Channel => community.group(group).map(|g| g.readers),
             Kind::Call => community.readers(c.channel),
         };
+        let mut told = None;
         if let Some(mut readers) = readers {
             if kind == Kind::Call {
                 readers = call_audience(community, readers, c.channel, now).await;
             }
-            self.events.send(Outgoing::to_readers(
+            told = Some(Outgoing::to_readers(
                 community.space(),
                 &readers,
                 pb::event::Event::Commit(event),
             ));
+        }
+        if let Err(lost) = stored {
+            let there = Row::Commit {
+                kind,
+                space: sp(community),
+                group: i(group),
+                epoch: i(epoch),
+                hash: Sha256::digest(&c.commit).into(),
+            };
+            self.stored_all_the_same(lost, there, told.as_ref()).await?;
+        }
+        if kind == Kind::Channel {
+            community.committed(group, c.head_sequence);
+        }
+        if let Some(told) = told {
+            self.events.send(told);
         }
         Ok(pb::CommitAccepted { epoch: epoch + 1 })
     }
@@ -2396,18 +2469,6 @@ impl Delivery {
                 );
             }
         }
-        tx.commit().await.map_err(ServerError::from)?;
-        if let Some(sending) = sending {
-            sending.stored(expires_at, now);
-        }
-        if let Sender::Signed(session) = sender
-            && !freed.is_empty()
-        {
-            self.shares.deleted(&session.identity, freed, now);
-        }
-        if !deleted.is_empty() {
-            self.deleted.notify_one();
-        }
         let stored = pb::StoredMessage {
             id: u(id),
             channel: m.channel,
@@ -2423,6 +2484,29 @@ impl Delivery {
             deletion: !m.deletes.is_empty(),
             deleted_hash: Vec::new(),
         };
+        let message = |readers: &moose_core::encryption::Readers| {
+            let event = pb::event::Event::Message(stored.clone());
+            Outgoing::to_readers(community.space(), readers, event)
+        };
+        if let Err(lost) = tx.commit().await {
+            let told = community.readers(m.channel).map(|r| message(&r));
+            let there = Row::Message {
+                space: sp(community),
+                id,
+            };
+            self.stored_all_the_same(lost, there, told.as_ref()).await?;
+        }
+        if let Some(sending) = sending {
+            sending.stored(expires_at, now);
+        }
+        if let Sender::Signed(session) = sender
+            && !freed.is_empty()
+        {
+            self.shares.deleted(&session.identity, freed, now);
+        }
+        if !deleted.is_empty() {
+            self.deleted.notify_one();
+        }
         // A removal stored through another process meanwhile leaves the
         // removed device out of the audience. The message is stored, so a
         // failure here is logged rather than refused, which would make the
@@ -2431,11 +2515,7 @@ impl Delivery {
             tracing::warn!(error = %e, "catching up before announcing a message failed");
         }
         if let Some(readers) = community.readers(m.channel) {
-            self.events.send(Outgoing::to_readers(
-                community.space(),
-                &readers,
-                pb::event::Event::Message(stored),
-            ));
+            self.events.send(message(&readers));
         }
         let accepted = pb::MessageAccepted {
             id: u(id),
@@ -2443,6 +2523,41 @@ impl Delivery {
             deleted,
         };
         Ok((accepted, paid.map(|p| p.mentions).unwrap_or_default()))
+    }
+
+    /// Whether `there` was stored though committing it failed with `lost`:
+    /// the database may have stored it and only its answer not arrived, as
+    /// when it stops just then. If so, all is well. If it can't be asked yet,
+    /// `told` goes out once it says so: the sender's next try is answered as
+    /// a repeat, which nobody else would hear of.
+    async fn stored_all_the_same(
+        &self,
+        lost: sqlx::Error,
+        there: Row,
+        told: Option<&Arc<Outgoing>>,
+    ) -> Result<(), ServerError> {
+        match there.is_stored(&self.pool).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(_) => {
+                if let Some(told) = told {
+                    let (pool, events, told) =
+                        (self.pool.clone(), self.events.clone(), told.clone());
+                    tokio::spawn(async move {
+                        let until = tokio::time::Instant::now() + ASKED_FOR;
+                        while tokio::time::Instant::now() < until {
+                            tokio::time::sleep(ASKED_EVERY).await;
+                            match there.is_stored(&pool).await {
+                                Ok(true) => return events.send(told),
+                                Ok(false) => return,
+                                Err(_) => {}
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        Err(lost.into())
     }
 
     /// The acceptance of the message already stored here with `m`'s send id
@@ -2721,13 +2836,28 @@ impl Delivery {
     /// the community's retention, what belonged to deleted channels, and the
     /// key packages of devices no member lists.
     pub async fn expire(&self, community: &CommunityService) -> Result<(), ServerError> {
+        let now = crate::gateway::now_seconds();
+        // Set ahead by mistake, the clock would have all of them gone.
+        let sure = self.clock.is_sure(now);
         // Once an hour, not once for each conversation too.
-        if !community.is_conversation() {
+        if sure && !community.is_conversation() {
             self.expire_by_age().await?;
         }
         let days = community.retention_days().await;
-        if days > 0 {
-            let cutoff = crate::gateway::now_seconds().saturating_sub(u64::from(days) * 86_400);
+        // Channels are numbered by the entry that created them, so one
+        // created while this runs has an id above `head` and is never taken
+        // for deleted. No group started after the names are read is taken
+        // for gone either: it was committed under a later head.
+        let (channels, head) = community.channel_ids().await;
+        let channels: Vec<i64> = channels.into_iter().map(i).collect();
+        let (groups, groups_head) = community.groups().await;
+        let names: Vec<i64> = groups.into_iter().map(|(name, _)| i(name)).collect();
+        // One connection for all of it: the pool asks each whether it still
+        // works before it is used and after, and thousands of conversations
+        // take their turn here.
+        let mut conn = self.pool.acquire().await?;
+        if sure && days > 0 {
+            let cutoff = now.saturating_sub(u64::from(days) * 86_400);
             // A thread's root stays while a reply in it is within
             // retention, so the thread still shows.
             sqlx::query(
@@ -2739,17 +2869,18 @@ impl Delivery {
             )
             .bind(i(cutoff))
             .bind(sp(community))
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         }
-        let mut conn = self.pool.acquire().await?;
-        clear_deleted(&mut conn, sp(community), 0).await?;
-        drop(conn);
-        // Channels are numbered by the entry that created them, so one
-        // created while this runs has an id above `head` and is never taken
-        // for deleted.
-        let (channels, head) = community.channel_ids().await;
-        let channels: Vec<i64> = channels.into_iter().map(i).collect();
+        let any_deleted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND deleted_hash IS NOT NULL)",
+        )
+        .bind(sp(community))
+        .fetch_one(&mut *conn)
+        .await?;
+        if any_deleted {
+            clear_deleted(&mut conn, sp(community), 0).await?;
+        }
         // Every text channel that ever held a message has segments, so the
         // deleted ones are found there rather than by scanning messages.
         let gone: Vec<i64> = sqlx::query_scalar(
@@ -2759,26 +2890,25 @@ impl Delivery {
         .bind(&channels)
         .bind(i(head))
         .bind(sp(community))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
-        for delete in [
-            "DELETE FROM messages WHERE space = $2 AND channel = ANY($1)",
-            "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
-        ] {
-            sqlx::query(delete)
-                .bind(&gone)
-                .bind(sp(community))
-                .execute(&self.pool)
-                .await?;
+        if !gone.is_empty() {
+            for delete in [
+                "DELETE FROM messages WHERE space = $2 AND channel = ANY($1)",
+                "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
+            ] {
+                sqlx::query(delete)
+                    .bind(&gone)
+                    .bind(sp(community))
+                    .execute(&mut *conn)
+                    .await?;
+            }
         }
         // A group's commits go once no channel belongs to it (deleting the
         // channel it is named by alone keeps them) and no channel's current
         // segment is still in it. Its row stays, so a group given the same
         // name later starts at the epoch this one reached and never reuses
-        // an MLS group id. A group started after the names were read was
-        // committed under a later head, so it is never taken for gone.
-        let (groups, head) = community.groups().await;
-        let names: Vec<i64> = groups.into_iter().map(|(name, _)| i(name)).collect();
+        // an MLS group id.
         sqlx::query(
             "DELETE FROM group_commits c USING groups g
              WHERE c.space = g.space AND c.channel = g.channel
@@ -2787,20 +2917,20 @@ impl Delivery {
                              AND s.group_name = g.channel AND s.ended_at_head IS NULL)",
         )
         .bind(&names)
-        .bind(i(head))
+        .bind(i(groups_head))
         .bind(sp(community))
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         // Once its holder may take it again too.
         let lapsed = crate::gateway::now_seconds().saturating_sub(COMMIT_LEASE_SECONDS);
         sqlx::query("DELETE FROM commit_leases WHERE space = $1 AND expires_at < $2")
             .bind(sp(community))
             .bind(i(lapsed))
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         sqlx::query("DELETE FROM commit_pace WHERE space = $1 AND full_at < now()")
             .bind(sp(community))
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         sqlx::query(
             "DELETE FROM call_groups WHERE space = $3 AND channel <> ALL($1) AND channel <= $2",
@@ -2808,13 +2938,14 @@ impl Delivery {
         .bind(&channels)
         .bind(i(head))
         .bind(sp(community))
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         // Under the community's read lock, so a device whose member joins
         // meanwhile keeps the packages it publishes. A device publishes once
         // a connection: one still connected connects again, so that it does
         // if its member comes back by another device. As no member, it
         // publishes none here, and the next sweep leaves it alone.
+        let its = &mut conn;
         let swept = community
             .with_member_devices(|devices| async move {
                 // One package a device comes back: a device may hold a hundred
@@ -2828,10 +2959,11 @@ impl Delivery {
                 )
                 .bind(devices)
                 .bind(sp(community))
-                .fetch_all(&self.pool)
+                .fetch_all(&mut **its)
                 .await
             })
             .await?;
+        drop(conn);
         for (n, package) in swept.iter().enumerate() {
             // A connection that falls behind on these closes too: after many
             // left at once, they are told in turns.

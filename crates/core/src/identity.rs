@@ -15,7 +15,7 @@ use moose_proto::v1::{
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::address::Address;
+use crate::address::{Address, Host};
 use crate::keys::{KeyError, PublicKey, Purpose, SigningKey};
 
 pub use held::{Compared, Held, compare};
@@ -66,6 +66,23 @@ pub struct RecoveryKey {
     seed: Zeroizing<[u8; 32]>,
 }
 
+/// The account a recovery key was made for, as whoever holds that key said:
+/// the home's vault keeps it as `wrap/recovery/identity`, so a sign-in with
+/// the key alone can tell the account from another of that name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryAccount {
+    pub home: Host,
+    /// The account's name there.
+    pub name: String,
+    pub identity: PublicKey,
+    /// Higher for each identity that follows another. Nothing is decided by
+    /// it: a sign-in with the key alone has no earlier one to compare with.
+    pub number: u64,
+}
+
+/// The recovery key's public half, the identity and the number.
+const ACCOUNT_FIXED: usize = 32 + 32 + 8;
+
 /// The X25519 secret derived from a recovery key.
 pub type SealSecret = x25519_dalek::StaticSecret;
 
@@ -104,6 +121,55 @@ impl RecoveryKey {
 
     pub fn seal_secret(&self) -> SealSecret {
         SealSecret::from(*self.derive(b"moose.v1 recovery seal"))
+    }
+
+    /// Signs what this key's holder says of the account it is for, and
+    /// nothing else. Never published: only the holder can check it.
+    fn account_key(&self) -> SigningKey {
+        SigningKey::from_seed(&self.derive(b"moose.v1 recovery account"))
+    }
+
+    /// Says that this recovery key is that account's: this key's public
+    /// half, the identity, the number, the home and the name, all but the
+    /// last two of fixed length and those apart by a NUL, which neither
+    /// holds, then the signature.
+    pub fn say_account(&self, account: &RecoveryAccount) -> Vec<u8> {
+        let mut said = self.signing_key().public().to_vec();
+        said.extend_from_slice(account.identity.as_bytes());
+        said.extend_from_slice(&account.number.to_be_bytes());
+        said.extend_from_slice(account.home.as_str().as_bytes());
+        said.push(0);
+        said.extend_from_slice(account.name.as_bytes());
+        let signed = self.account_key().sign(Purpose::RecoveryAccount, said);
+        [signed.body, signed.signature].concat()
+    }
+
+    /// The account `said` is about, or none where another recovery key says
+    /// it, as this one took its place. Fails where this key's holder never
+    /// said it.
+    pub fn read_account(&self, said: &[u8]) -> Result<Option<RecoveryAccount>, IdentityError> {
+        let end = (said.len().checked_sub(64)).ok_or(IdentityError::Malformed)?;
+        let (body, signature) = said.split_at(end);
+        if body.len() < ACCOUNT_FIXED {
+            return Err(IdentityError::Malformed);
+        }
+        let (fixed, place) = body.split_at(ACCOUNT_FIXED);
+        if fixed[..32] != self.signing_key().public().as_bytes()[..] {
+            return Ok(None);
+        }
+        let signed = Signed {
+            body: body.to_vec(),
+            signature: signature.to_vec(),
+        };
+        (self.account_key().public()).verify(Purpose::RecoveryAccount, &signed)?;
+        let place = std::str::from_utf8(place).map_err(|_| IdentityError::Malformed)?;
+        let (home, name) = place.split_once('\0').ok_or(IdentityError::Malformed)?;
+        Ok(Some(RecoveryAccount {
+            home: Host::parse(home).map_err(|_| IdentityError::Malformed)?,
+            name: name.to_owned(),
+            identity: PublicKey::from_bytes(&fixed[32..64])?,
+            number: u64::from_be_bytes(fixed[64..].try_into().expect("8 bytes")),
+        }))
     }
 
     pub fn public(&self) -> RecoveryPublic {

@@ -293,3 +293,54 @@ test("deleted keys leave the disk at once, in one write for all that came togeth
   expect([disk.whole, disk.state]).toEqual([1, "without the old keys"]);
   await expect(disk.step()).rejects.toThrow("Nothing is being written.");
 });
+
+test("what leaves an engine's state as it was isn't written, unless the save was asked for or the last one failed", async () => {
+  const { disk, io } = slowDisk();
+  const saver = new Saver(io, () => undefined, 0);
+  let how: boolean | "same" = true;
+  const soon = () => saver.took(saver, "a", () => how, "soon", [], () => undefined, () => undefined);
+  const later = () => new Promise((resolve) => setTimeout(resolve, 5));
+  soon();
+  await later();
+  await disk.step();
+  expect(disk.whole).toBe(1);
+  how = "same";
+  soon();
+  await later();
+  await expect(disk.step(), "nothing changed").rejects.toThrow("Nothing is being written.");
+  soon();
+  void saver.save();
+  await disk.step();
+  expect(disk.whole, "something else may have").toBe(2);
+  // The change was put in place, but never reached the disk.
+  how = true;
+  disk.full = true;
+  soon();
+  await later();
+  await disk.step();
+  expect(disk.whole).toBe(2);
+  how = "same";
+  disk.full = false;
+  await later();
+  await disk.step();
+  expect(disk.whole).toBe(3);
+});
+
+test("where a whole save takes long, what nothing waits for is saved less often", async () => {
+  const { io } = slowDisk();
+  let saves = 0;
+  const slow: Disk = {
+    ...io,
+    save: async () => {
+      saves++;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    },
+  };
+  const saver = new Saver(slow, () => undefined, 10);
+  const ends = Date.now() + 1_500;
+  while (Date.now() < ends) {
+    saver.took(saver, "a", () => true, "soon", [], () => undefined, () => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  expect(saves).toBe(1);
+});

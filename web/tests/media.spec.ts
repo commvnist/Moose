@@ -188,6 +188,76 @@ test("a film loses its places, times, maker and names, where they stand, and pla
   await expect(clean(whole.subarray(0, whole.length - 200), "video/mp4")).rejects.toBeInstanceOf(Uncleanable);
 });
 
+/// A film that comes in two pieces, as a browser or a stream has it: a frame in
+/// each, and beside it what none of their heads names. `says` where the size
+/// of a frame stands, and `from` what its place is counted.
+function inPieces(picture: Buffer, says: "sample" | "piece" | "film", from: "piece" | "file" | "before") {
+  const whole = film(picture);
+  const head = whole.subarray(0, whole.indexOf("mdat") - 4);
+  const entry = head.subarray(head.indexOf("av01", head.indexOf("stsd")) - 4);
+  const size = u32(picture.length);
+  const flagged = (kind: string, flags: number, ...body: Buffer[]) => box(kind, u32(flags), ...body);
+  const track = box(
+    "trak",
+    full("tkhd", 0, WHEN, u32(1), u32(0), u32(0), Buffer.alloc(16), IDENTITY, u32(64 << 16), u32(64 << 16)),
+    box(
+      "mdia",
+      full("mdhd", 0, WHEN, u32(1000), u32(0), u32(0)),
+      full("hdlr", 0, u32(0), text("vide"), Buffer.alloc(13)),
+      box(
+        "minf",
+        full("vmhd", 0, Buffer.alloc(8)),
+        box("dinf", full("dref", 0, u32(1), cat(u32(12), text("url "), u32(1)))),
+        box("stbl", full("stsd", 0, u32(1), entry.subarray(0, entry.readUInt32BE(0))), full("stts", 0, u32(0)), full("stsc", 0, u32(0)), full("stsz", 0, u32(0), u32(0)), full("stco", 0, u32(0))),
+      ),
+    ),
+  );
+  const moov = box("moov", full("mvhd", 0, WHEN, u32(1000), u32(0), u32(0x10000), u16(0x100), Buffer.alloc(10), IDENTITY, Buffer.alloc(24), u32(2)), track, box("mvex", full("trex", 0, u32(1), u32(1), u32(1000), says === "film" ? size : u32(0), u32(0))));
+  const start = cat(box("ftyp", text("isom"), u32(0), text("isomav01")), moov);
+  const hidden = text(`named by nothing: ${SECRET}`);
+  const piece = (nth: number, at: number) => {
+    const build = (data: number) =>
+      box(
+        "moof",
+        full("mfhd", 0, u32(nth)),
+        box(
+          "traf",
+          flagged("tfhd", (from === "piece" ? 0x020000 : from === "file" ? 1 : 0) | (says === "piece" ? 16 : 0), u32(1), ...(from === "file" ? [u32(0), u32(0)] : []), ...(says === "piece" ? [size] : [])),
+          full("tfdt", 0, u32((nth - 1) * 1000)),
+          flagged("trun", 1 | (says === "sample" ? 0x300 : 0), u32(1), u32(data), ...(says === "sample" ? [u32(1000), size] : [])),
+          box("uuid", text(SECRET)),
+        ),
+      );
+    const { length } = build(0);
+    const data = length + 8 + hidden.length;
+    return cat(build(from === "file" ? at + data : data), box("mdat", hidden, picture, hidden));
+  };
+  const one = piece(1, start.length);
+  return cat(start, one, piece(2, start.length + one.length));
+}
+
+test("a film that comes in pieces loses what none of them names, and plays the same", async ({ page }) => {
+  test.skip(!CHROMIUM, "neither Firefox nor WebKit opens this film before it is cleaned either");
+  const picture = await frame(page);
+  for (const says of ["sample", "piece", "film"] as const)
+    for (const from of ["piece", "file", "before"] as const) {
+      const dirty = inPieces(picture, says, from);
+      const left = await clean(dirty, "video/mp4");
+      const how = `${says} ${from}`;
+      expect([left.includes(SECRET), left.includes("named by nothing"), left.length], how).toEqual([false, false, dirty.length]);
+      const first = left.indexOf(picture);
+      expect([first > 0, left.indexOf(picture, first + 1) > 0], how).toEqual([true, true]);
+      expect(await seen(page, left, "video/mp4"), how).toBe(await seen(page, dirty, "video/mp4"));
+    }
+  // A piece of a track the film doesn't have, or that lies past its end.
+  const film = inPieces(picture, "sample", "piece");
+  const strange = Buffer.from(film);
+  strange.writeUInt32BE(9, strange.indexOf("tfhd") + 8);
+  const far = Buffer.from(film);
+  far.writeUInt32BE(film.length, far.indexOf("trun") + 12);
+  for (const wrong of [strange, far]) await expect(clean(wrong, "video/mp4")).rejects.toBeInstanceOf(Uncleanable);
+});
+
 /// A film with sound that isn't compressed, or is as `kind` says, each sample
 /// said to be of `one` byte or bytes, and what a car's camera puts after it.
 function driven(picture: Buffer, one: number, after: string, kind = "sowt") {
@@ -260,6 +330,16 @@ test("a WebM loses its title, time, tags, attachments and what isn't known", asy
   const left = await clean(dirty, "video/webm");
   expect([left.includes(SECRET), left.includes("TTTTTTTT"), left.length]).toEqual([false, false, dirty.length]);
   expect(await seen(page, left, "video/webm")).toBe(await seen(page, plain, "video/webm"));
+  // Beside a frame, in the group that says more of it; and no sum is left that no longer holds.
+  const block = Buffer.from([0x81, 0, 0, 0x80, 1, 2, 3, 4]);
+  const group = (...more: Buffer[]) => element("a0", element("a1", block), element("9b", Buffer.from([40])), ...more);
+  const cluster = (...more: Buffer[]) => element("1f43b675", element("bf", text("SUM!")), element("e7", Buffer.from([0x7f, 0xff])), ...more);
+  const beside = cat(plain, cluster(group(element("ec", text(SECRET)), element("4321", long), element("75a1", element("a6", element("a5", text("shows through")))))));
+  // Only a segment that says no length takes one more.
+  expect(plain.subarray(plain.indexOf(Buffer.from("18538067", "hex")) + 4)[0]).toBe(1);
+  const freed = await clean(beside, "video/webm");
+  expect([freed.includes(SECRET), freed.includes("SUM!"), freed.length]).toEqual([false, false, beside.length]);
+  expect([freed.includes(element("a1", block)), freed.includes("shows through")]).toEqual([true, true]);
   // Two joined are refused: the second would be lost.
   await expect(clean(cat(plain, plain), "video/webm")).rejects.toBeInstanceOf(Uncleanable);
   // What its coder starts with can hold an Ogg's notes, or a FLAC's.

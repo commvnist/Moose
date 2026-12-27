@@ -55,8 +55,13 @@ const RESULTS = {
 
 /// Shows the safety number and this side's QR code for the person with
 /// hex identity key `identity`, scans theirs where the browser can, and
-/// marks them verified or not.
-export function VerifyDialog({
+/// marks them verified or not. Begun anew where their key changes meanwhile:
+/// what was compared or scanned says nothing of the new one.
+export function VerifyDialog(props: Parameters<typeof Verifying>[0]) {
+  return <Verifying key={props.identity} {...props} />;
+}
+
+function Verifying({
   client,
   identity,
   name,

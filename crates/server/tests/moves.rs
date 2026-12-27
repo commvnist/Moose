@@ -7,7 +7,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::kept::{at_home, bring, servers_linking_with, stored_file, until_kept};
+use common::kept::{Recorder, at_home, bring, servers_linking_with, stored_file, until_kept};
 use common::*;
 use moose_core::address::Host;
 use moose_server::doors::Give;
@@ -674,6 +674,115 @@ async fn a_copy_of_too_many_groups_is_given_up() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     log.line("groups and segments").await;
+}
+
+/// Servers a and b, where what a answers b goes through `change`.
+async fn servers_changing(
+    change: impl FnMut(&str, Vec<u8>) -> Vec<u8> + Send + 'static,
+) -> Vec<TestServer> {
+    let to_a = Recorder::start().await;
+    to_a.change(change);
+    let way = to_a.clone();
+    servers_each(&[A, B], move |i, _, c| {
+        if i == 1 {
+            way.between(c, A);
+        }
+    })
+    .await
+}
+
+/// Stores a group of two steps in `space`, under a name its log is long
+/// enough for.
+async fn stored_steps(server: &TestServer, space: u64) {
+    for step in [
+        "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($1, 2, 2, 1, 0)",
+        "INSERT INTO group_commits (space, channel, epoch, commit, head_sequence)
+         VALUES ($1, 2, 1, '\\x0701', 1), ($1, 2, 2, '\\x0702', 1)",
+    ] {
+        sqlx::query(step)
+            .bind(space as i64)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// A group's steps are read on from the last one taken: a copy whose old hub
+/// gives steps that don't go on from there, or past what can be stored, is
+/// given up.
+#[tokio::test]
+async fn a_copy_whose_groups_steps_dont_go_on_is_given_up() {
+    for past in [false, true] {
+        let mut first: Option<Vec<u8>> = None;
+        let mut next = 1u64 << 63;
+        let all = servers_changing(move |path, body| {
+            if !path.contains("/events?") {
+                return body;
+            }
+            let body = first.get_or_insert(body).clone();
+            if !past {
+                return body;
+            }
+            let mut page = pb::PeerCommits::decode(body.as_slice()).unwrap();
+            for commit in &mut page.commits {
+                commit.epoch = next;
+                next += 1;
+            }
+            page.encode_to_vec()
+        })
+        .await;
+        let (a, b) = (&all[0], &all[1]);
+        let chat = conversation(a).await;
+        stored_steps(a, chat.space).await;
+        let mut at_b_bob = bob_at_home(b, &chat).await;
+        let asked = ask_move(&mut at_b_bob, A, chat.space, &chat.root)
+            .await
+            .unwrap();
+        let started = Instant::now();
+        while sqlx::query_scalar::<_, i32>("SELECT 1 FROM spaces WHERE id = $1")
+            .bind(asked.space as i64)
+            .fetch_optional(&b.pool)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the copy wasn't given up within 30 seconds (past: {past})"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// When a group's step was stored at the old hub is no reason to lose the
+/// conversation: a time that can't be is taken as now.
+#[tokio::test]
+async fn a_copy_takes_steps_stored_at_a_time_that_cant_be() {
+    let all = servers_changing(|path, body| {
+        if !path.contains("/events?") {
+            return body;
+        }
+        let mut page = pb::PeerCommits::decode(body.as_slice()).unwrap();
+        for commit in &mut page.commits {
+            commit.created_at = u64::MAX;
+        }
+        page.encode_to_vec()
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a).await;
+    stored_steps(a, chat.space).await;
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let taken: (i64, bool) = sqlx::query_as(
+        "SELECT count(*), bool_and(created_at <= now()) FROM group_commits WHERE space = $1",
+    )
+    .bind(id as i64)
+    .fetch_one(&b.pool)
+    .await
+    .unwrap();
+    assert_eq!(taken, (2, true));
 }
 
 /// A copy whose log, within the entries a copy may have, is larger than
@@ -1610,6 +1719,51 @@ async fn message_ids_are_given_once_while_conversations_land() {
     }
     landing.await.unwrap();
     assert_eq!(twice, 0, "ids given twice, of {}", given.len());
+}
+
+/// Several conversations that land at the same time, as after a server was
+/// away for a while, all land: none waits for another that waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conversations_that_land_at_once_all_do() {
+    let server = TestServer::start().await;
+    let together = std::sync::Arc::new(tokio::sync::Barrier::new(4));
+    let mut landing = Vec::new();
+    for space in 1..=4u64 {
+        let (pool, together) = (server.pool.clone(), together.clone());
+        landing.push(tokio::spawn(async move {
+            let mut failed = Vec::new();
+            for _ in 0..50 {
+                let mut tx = pool.begin().await.unwrap();
+                sqlx::query(
+                    "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time)
+                     SELECT last_value + 100 + $1, $1, 1, '\\x01', 1, '\\x', 0 FROM messages_id_seq",
+                )
+                .bind(space as i64)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                together.wait().await;
+                let landed = moose_server::moves::advance_message_ids(&mut tx, space).await;
+                match landed {
+                    Ok(()) => tx.commit().await.unwrap(),
+                    Err(e) => {
+                        tx.rollback().await.unwrap();
+                        failed.push(e.to_string());
+                    }
+                }
+                together.wait().await;
+                sqlx::query("DELETE FROM messages WHERE space = $1")
+                    .bind(space as i64)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            failed
+        }));
+    }
+    for space in landing {
+        assert_eq!(space.await.unwrap(), Vec::<String>::new());
+    }
 }
 
 /// Where a landing reads how far ids were given, it never reads further than

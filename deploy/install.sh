@@ -138,8 +138,11 @@ fail() {
     exit 1
 }
 
-# The last line of what a command said, without colours.
-last_line() { sed 's/\x1b\[[0-9;]*m//g' | grep -v -e '^[[:space:]]*$' -e '^age: report unexpected' | tail -n 1 | cut -c 1-300; }
+# Without colours, and without what else would have a terminal do things: others
+# choose some of what is in a log.
+only_text() { LC_ALL=C sed -u 's/\x1b\[[0-9;]*m//g; s/[\x01-\x08\x0b-\x1f\x7f]//g'; }
+# The last line of what a command said.
+last_line() { only_text | grep -v -e '^[[:space:]]*$' -e '^age: report unexpected' | tail -n 1 | cut -c 1-300; }
 
 ask() { # ask <question>: the answer typed at the terminal, or fails without one
     local answer
@@ -276,10 +279,17 @@ need_tools() {
     setsid -w true 2>/dev/null || fail "setsid isn't installed, or is one that can't wait (-w). Install the package util-linux, then run this again."
 }
 
+# Whoever can open a lock can take it, and these logs name what goes wrong here.
+for_root() { # for_root <file>...: makes it where it's missing, and nobody else can read it
+    local f
+    for f in "$@"; do { [ -e "$f" ] || (umask 077; : >> "$f"); chmod 600 "$f"; } 2>/dev/null || :; done
+}
+
 # One change at a time: another run is told so. The lock ends with this
 # script, however it ends.
 lock() { # lock [<seconds to wait>]
     mkdir -p "$DIR" 2>/dev/null || fail "Couldn't make the folder $DIR."
+    for_root "$DIR/.lock"
     exec 9>"$DIR/.lock" || fail "Couldn't write in $DIR."
     flock -w "${1:-0}" 9 || { WHY_WORD=busy; fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. $SAFE"; }
 }
@@ -297,6 +307,7 @@ unlock() {
 }
 
 begin() { # begin [<seconds to wait for another run>]
+    local f
     need_tools
     UNLOCKED=""
     # A script this one handed over to holds its lock already.
@@ -306,6 +317,8 @@ begin() { # begin [<seconds to wait for another run>]
     fi
     trap tidy_up EXIT
     let_interrupt
+    # cron makes them readable by all where they are missing.
+    for f in "$CRON=backup.log" "$RECOVERS_CRON=start.log"; do [ ! -s "${f%=*}" ] || for_root "$DIR/${f#*=}"; done
     recover
     # What a full disk kept from it, once there is room.
     [ ! -f "$GOOD/late" ] || save_good || :
@@ -326,7 +339,7 @@ tidy_up() {
     docker rm -f moose-dns-check moose-port-check >/dev/null 2>&1 || :
     # Nothing is installed: leave no trace.
     if [ ! -e "$DIR/.env" ] && [ ! -e "$DIR/backups" ]; then
-        for f in $MADE .auto-update last.log .lock; do rm -f "${DIR:?}/${f:?}"; done
+        for f in $MADE .auto-update last.log .lock .tell-lock backup.log start.log; do rm -f "${DIR:?}/${f:?}"; done
         rm -rf "${AGE_DIR:?}"
         rmdir "$DIR" 2>/dev/null || :
     fi
@@ -785,15 +798,27 @@ not_the_signed() { # not_the_signed <name>
 }
 
 download() { # download <name> <to> <most bytes>
-    local said code
+    local said code had tries
     if [ -d "$FROM" ]; then
         [ -e "$FROM/$1" ] || true > "$NEXT/.gone"
         cp "$FROM/$1" "$2" 2>/dev/null || fail "Couldn't copy $1 from $FROM. $SAFE"
     else
-        code=0
-        said="$(curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-filesize "$3" "$FROM/$1" -o "$2" 2>&1)" || code=$?
-        # 63: longer than the most bytes, which the signed one isn't.
-        [ "$code" != 63 ] || not_the_signed "$1"
+        rm -f "$2"
+        tries=0
+        # Where the network breaks off, what came stays and the rest is asked
+        # for, as long as each try brings some. The whole is checked later.
+        while :; do
+            code=0 had="$(stat -c %s "$2" 2>/dev/null || echo 0)" tries=$((tries + 1))
+            # shellcheck disable=SC2046 # an option and its value, or nothing
+            # Nor does it write more than the most bytes, which a curl before 8.4
+            # doesn't see to where the other side names no length.
+            said="$(ulimit -c 0; ulimit -f $(($3 / 512 + 1)); curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-filesize "$3" $([ "$had" = 0 ] || echo -C -) "$FROM/$1" -o "$2" 2>&1)" || code=$?
+            case "$code" in 18 | 28 | 35 | 52 | 55 | 56 | 92) ;; *) break ;; esac
+            [ "$tries" -lt 30 ] && [ "$(stat -c %s "$2" 2>/dev/null || echo 0)" -gt "$had" ] || break
+            sleep 2
+        done
+        # 63, or 153 where the system stopped it: longer than the most bytes, which the signed one isn't.
+        case "$code" in 63 | 153) not_the_signed "$1" ;; esac
         # Not there, which is another thing than no answer: see `offered`.
         case "$said" in *'returned error: 404'*) true > "$NEXT/.gone" ;; esac
         [ "$code" = 0 ] || fail "Couldn't download $1 from $FROM. $(printf '%s\n' "$said" | last_line) $SAFE"
@@ -866,8 +891,21 @@ fetch() { # fetch <name>
         download "$1" "$NEXT/$1.new" "${size:-1000000}"
         [ "$(sha256sum < "$NEXT/$1.new" | cut -d ' ' -f 1)" = "$sum" ] || not_the_signed "$1"
     fi
+    [ "$1" != compose.yaml ] || fit_docker "$NEXT/$1.new"
     chmod 644 "$NEXT/$1.new"
     mv "$NEXT/$1.new" "$NEXT/$1"
+}
+
+# A Docker before 25, or a Compose of then, doesn't take a file with
+# start_interval. There a part is asked every 5 seconds all the time.
+fit_docker() { # fit_docker <compose.yaml>
+    local api
+    grep -q '^  start_interval:' "$1" || return 0
+    api="$(docker version -f '{{.Server.APIVersion}}' 2>> "$LOG")" || api=""
+    if [ -n "$api" ] && [ "$(printf '%s\n' 1.44 "$api" | sort -V | head -n 1)" = 1.44 ] \
+        && printf 'services:\n  a:\n    image: a\n    healthcheck:\n      test: ["CMD", "a"]\n      start_period: 1m\n      start_interval: 1s\n' \
+        | docker compose -p moose -f - config -q >> "$LOG" 2>&1; then return 0; fi
+    sed -i -e '/^  start_interval:/d' -e 's/^  interval: 30s$/  interval: 5s/' -e 's/^  retries: 4$/  retries: 20/' "$1" 2>> "$LOG" || fail "$(no_room) $SAFE"
 }
 
 # The newest version's own script, which knows best which files that version
@@ -876,7 +914,11 @@ get_newest() { # get_newest [<the newest version that ran here>]
     make_next
     if [ -z "$SOURCE" ]; then
         get_release newest
-        [ "$#" = 0 ] || refuse_older "$1"
+        # Nothing ran here yet, but this script is of a release too.
+        if [ "$#" != 0 ]; then refuse_older "$1"
+        elif [ -z "${MOOSE_RELEASE:-}" ] && [ "$(printf '%s\n' "$OWN_VERSION" "$VERSION" | sort -V | head -n 1)" != "$OWN_VERSION" ]; then
+            fail "The release offered is $VERSION, which is older than this script, of $OWN_VERSION, so it wasn't used. Look at $RELEASES: if it shows $OWN_VERSION or a newer one, run this again later; if not, something is wrong there, and SECURITY.md in the repository says how to report it. $SAFE"
+        fi
     fi
     fetch install.sh
 }
@@ -907,10 +949,23 @@ get_rest() {
     for f in $STACK $TOOLS; do [ "$f" = install.sh ] || fetch "$f"; done
 }
 
+# Docker says it has an image before all of it is on the disk. After a power cut
+# soon after that, it would hold one whose programs are empty, and take it for
+# whole for ever.
+flush_images() {
+    local f
+    for f in "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" /var/lib/containerd; do
+        [ ! -d "$f" ] || sync -f "$f" 2>> "$LOG" || sync
+    done
+}
+
 # Has Docker hold the server image of the release next/ is about.
 get_image() {
     local size mb free folder
-    ! image_id "moose-release:$VERSION" >/dev/null || return 0
+    if image_id "moose-release:$VERSION" >/dev/null; then
+        [ "$(version_of "moose-release:$VERSION")" = "an unknown version" ] || return 0
+        docker rmi -f "moose-release:$VERSION" >> "$LOG" 2>&1 || :
+    fi
     runs_here
     size="$(size_of "$IMAGE_FILE")" mb=$((${size:-0} / 1000000))
     # The file, and what Docker makes of it: unpacked it's a few times that.
@@ -923,6 +978,7 @@ get_image() {
     fetch "$IMAGE_FILE"
     docker load -q -i "$NEXT/$IMAGE_FILE" >> "$LOG" 2>&1 || fail "Docker couldn't load the server image. $(last_line < "$LOG") $SAFE"
     rm -f "${NEXT:?}/${IMAGE_FILE:?}"
+    flush_images
     image_id "moose-release:$VERSION" >/dev/null || fail "The release's image isn't called moose-release:$VERSION, so it wasn't used. $SAFE"
     ok "Downloaded the server $VERSION ($mb MB), signed with the release key"
 }
@@ -1002,7 +1058,7 @@ pull() { # pull <compose|compose_next> [--policy missing]
     if [ "${MOOSE_PULL:-}" = never ] || is_ours "$(image_name "$how")"; then
         set -- --policy missing postgres valkey livekit caddy
     fi
-    said="$("$how" pull --quiet "$@" 2>&1)" && return 0
+    said="$("$how" pull --quiet "$@" 2>&1)" && { flush_images; return 0; }
     printf '%s\n' "$said" >> "$LOG"
     fail "Couldn't download the server. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
 }
@@ -1018,15 +1074,85 @@ put_in_place() { # put_in_place <file>...
 
 # ---- Running it ----
 
+# PostgreSQL sets its database up as it starts for the first time, and takes one
+# for finished that a power cut left half done. So it does that by itself, and
+# until it is done and on the disk .first is there: then nothing has used the
+# database yet, and it is made anew.
+first_database() {
+    if [ -e "$DIR/.first" ] && has_volume; then
+        { compose down && docker volume rm moose_postgres; } >> "$LOG" 2>&1 || return 1
+    fi
+    if ! has_volume; then put_text "$DIR/.first" "$(date -u +%FT%TZ)" || return 1; fi
+    [ -e "$DIR/.first" ] || return 0
+    compose up -d --wait postgres >> "$LOG" 2>&1 && sync -f "$(docker volume inspect -f '{{.Mountpoint}}' moose_postgres)" 2>> "$LOG" || return 1
+    rm -f "${DIR:?}/.first"
+    write_names "$DIR"
+}
+
 start_stack() {
     { mkdir -p "$DIR/state" && chmod 755 "$DIR/state"; } 2>> "$LOG" || :
     make_asked || :
     make_page \
         && caddy_first \
+        && first_database \
         && compose up -d >> "$LOG" 2>&1 \
+        && restart_ill \
         && wait_healthy \
         && use_caddyfile \
         && use_file livekit livekit.yaml /etc/livekit.yaml
+}
+
+# Docker starts a part again that ended, but not one that runs and no longer
+# answers. A database that answers "not yet" is putting itself right after a
+# power cut, and needs the time. The parts that need another are left until that
+# one is well: it may be all that is wrong with them.
+restart_ill() { # restart_ill [<checks that failed in a row> <seconds it runs already>]
+    local s c well code
+    well=1
+    for s in postgres valkey livekit moosed front; do
+        for c in $(containers "$s"); do
+            ! is_healthy "$c" || continue
+            if is_ill "$c" "${1:-1}" "${2:-0}" && { [ -n "$well" ] || [ "$s" = front ]; }; then
+                code=2
+                [ "$s" != postgres ] || { code=0; timeout 10 docker exec "$c" pg_isready -q -U moose -d moose 2>> "$LOG" || code=$?; }
+                if [ "$code" -gt 1 ]; then
+                    # shellcheck disable=SC2086 # setsid and its option, or nothing
+                    $HELD docker restart -t 30 "$c" >> "$LOG" 2>&1 && RESTARTED="$RESTARTED $s"
+                fi
+            fi
+            case "$s" in postgres | valkey) well="" ;; esac
+        done
+    done
+    return 0
+}
+RESTARTED=""
+is_ill() { # is_ill <container> <checks that failed in a row> <seconds it runs already>
+    local state
+    state="$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}} {{.State.Health.FailingStreak}}{{else}}- 0{{end}} {{.State.StartedAt}}' "$1" 2>/dev/null)" || return 1
+    # shellcheck disable=SC2086 # its words
+    set -- "$2" "$3" $state
+    [ "${3:-}/${4:-}" = running/unhealthy ] && [ "$5" -ge "$1" ] && [ $(($(date +%s) - $(seconds_of "$6"))) -ge "$2" ]
+}
+
+# Each minute: a change that was cut off is undone, also where only the command
+# that made it was stopped, or Docker, and the machine ran on.
+end_cut_off() {
+    was_cut_off && ! is_half_restored && [ -d "$GOOD" ] && docker_is_up || return 0
+    (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
+    # In a process of its own, which gives the lock back.
+    (begin) || :
+}
+
+# Each minute: one that hasn't answered for some minutes. At most once in ten
+# minutes, as it may be the machine that is too slow.
+restart_stuck() {
+    [ -n "$(docker ps -q --filter health=unhealthy --filter label=com.docker.compose.project=moose 2>/dev/null)" ] || return 0
+    (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
+    ! was_cut_off || return 0
+    lock
+    restart_ill 6 600
+    unlock
+    [ -z "$RESTARTED" ] || { tell restarted "$(date -u +%FT%TZ)$RESTARTED"; ok "Started again, as it no longer answered:$RESTARTED"; }
 }
 
 # The page strangers get in private mode, an empty file that Caddy serves as it
@@ -1062,7 +1188,9 @@ day_of() { date -u -d "$1" '+%-d %b %Y' 2>/dev/null; } # day_of <time>
 tell() { # tell [<name> <value>]...
     (umask 022; mkdir -p "$DIR/state") 2>> "$LOG" || return 0
     # A copy to another machine may end while a command is at work.
-    { flock -w 10 7 || :; tell_it "$@"; } 7< "$DIR/state"
+    for_root "$DIR/.tell-lock"
+    [ -w "$DIR/.tell-lock" ] || return 0
+    { flock -w 10 7 || :; tell_it "$@"; } 7> "$DIR/.tell-lock"
 }
 tell_it() {
     local given text name value
@@ -1098,7 +1226,7 @@ tell_it() {
         line backup-weeks "$(backup_weeks)"
         line encrypted "$(has_key && echo yes || echo no)"
         ! are_away || line away yes
-        for name in no-look asked-nothing call-nights updated update-failed update-stuck backup-failed copied copy-failed undone; do line "$name" "$(still "$name")"; done
+        for name in no-look asked-nothing call-nights updated update-failed update-stuck backup-failed copied copy-failed undone restarted; do line "$name" "$(still "$name")"; done
         line gap "$(gap_until "$now")"
         df -Pk "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" "$DIR" 2>/dev/null \
             | awk 'NR > 1 { share = $5 + 0; if (share >= used) { used = share; free = int($4 / 1024) } } END { if (NR > 1) printf "disk-used-percent: %d\ndisk-free-mb: %d\n", used, free }'
@@ -1317,7 +1445,13 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
     fi
     if [ -z "$WHY" ]; then
         keep_good
-        if [ -f "$DIR/.restoring" ]; then drop_database moose_before || :; rm -f "${DIR:?}/.restoring"; fi
+        if [ -f "$DIR/.restoring" ]; then
+            # The way back ends before what it leads to goes: a power cut between
+            # the two leaves a database too many (forget_loaded), not one too few.
+            rm -f "${DIR:?}/.restoring"
+            write_names "$DIR"
+            drop_database moose_before || :
+        fi
         rm -f "${DIR:?}/.changing" "${DIR:?}/.env.failed"
         write_names "$DIR"
         return 0
@@ -1328,10 +1462,13 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
 
 # Runs what good/ holds, with the database as it is now, or as it was
 # before a restore this is taking back.
+without_docker() { fail "The server has to go back to what ran before, and Docker doesn't run, so the server is stopped. Nothing is lost. Start Docker (sudo systemctl start docker): the server then goes back by itself within some minutes, or at once with: sudo $MOOSE start.${WHY:+ Why it has to go back: $WHY}"; }
+
 go_back() { # go_back <domain>
     local want
     # There until all is back, so the next command goes on if this is cut off.
     [ -f "$DIR/.changing" ] || put_text "$DIR/.changing" "$(date -u +%FT%TZ)" || go_back_later
+    docker_is_up 300 || without_docker
     swap_back || fail "The restore was stopped, and the database from before it couldn't be put back yet, so the server is stopped. That database is still here, whole. To try again: sudo $MOOSE start. Why: $(last_line < "$LOG")"
     keep_door
     good_files || go_back_later
@@ -1344,7 +1481,12 @@ go_back() { # go_back <domain>
         esac
     fi
     BACK=no
-    if start_stack; then BACK=yes; wait_https "$1" 30 || :; fi
+    if start_stack; then BACK=yes
+    elif ! docker_is_up; then
+        docker_is_up 300 || without_docker
+        ! start_stack || BACK=yes
+    fi
+    [ "$BACK" = no ] || wait_https "$1" 30 || :
     rm -f "${DIR:?}/.changing"
     write_names "$DIR"
 }
@@ -1398,6 +1540,16 @@ is_whole_good() {
 
 image_name() { # image_name <compose|compose_next>: the server image it names
     "$1" config moosed 2>/dev/null | sed -n '/^  moosed:$/,/^  [^ ]/s/^    image: //p' | head -n 1
+}
+
+# Docker may be updated, or start again, in the middle of anything.
+docker_is_up() { # docker_is_up [<seconds to wait for it>]
+    local until_then
+    until_then=$(($(date +%s) + ${1:-0}))
+    until docker info >/dev/null 2>&1; do
+        [ "$(date +%s)" -lt "$until_then" ] || return 1
+        sleep 2
+    done
 }
 
 was_cut_off() { [ -f "$DIR/.changing" ] || [ -f "$DIR/.restoring" ]; }
@@ -1470,8 +1622,11 @@ backups() {
     local b
     for b in "$DIR/backups/"*Z; do
         [ ! -s "$b/postgres.dump" ] && [ ! -s "$b/postgres.dump.age" ] || basename "$b"
-    done | grep -x '[0-9]\{8\}T[0-9]\{6\}Z' | sort
+    done | grep -x '[0-9]\{8\}T[0-9]\{6\}Z' | sort \
+        | awk -v now="$(date -u +%Y%m%dT%H%M%SZ)" '($0 "") > now { print; next } { past[++n] = $0 } END { for (i = 1; i <= n; i++) print past[i] }'
 }
+newest_first() { backups | sed '1!G;h;$!d'; }
+is_to_come() { [ "$1" != "$(printf '%s\n' "$1" "$(date -u +%Y%m%dT%H%M%SZ)" | sort | head -n 1)" ]; } # is_to_come <backup>
 
 # Where a backup has both kinds, as when encrypting it was cut off, what its
 # sums name counts.
@@ -1688,6 +1843,8 @@ copy_files() { # copy_files <the backup's folder>
     # Uploads still under way, and the key over where accounts signed in from
     # (.places-key.part), so that no backup tells that (places.rs).
     find "$1/files" -name '*.part' -type f -delete
+    # Nor what is no file: the server makes none, and `check_plain` refuses it.
+    find "$1/files" ! -type f ! -type d -delete
 }
 
 # The size and name of each of a backup's files: enough to notice a copy
@@ -1788,7 +1945,7 @@ keep_image() { # keep_image <the backup's folder>
 last_other_version() {
     local now b image
     now="$(cat "$GOOD/image" 2>/dev/null || :)"
-    for b in $(backups | sort -r); do
+    for b in $(newest_first); do
         image="$(backup_image "$b")"
         [ -n "$image" ] && [ "$(image_id "$image")" != "$now" ] || continue
         printf '%s' "$b"
@@ -1805,14 +1962,17 @@ drop_old_backups() {
     most="$(backup_weeks)"
     other="$(last_other_version)"
     days=0 weeks=0 last_day="" last_week="" a_day_ago="$(date -u -d '24 hours ago' +%Y%m%d%H%M%S)"
-    for b in $(backups | sort -r); do
+    for b in $(newest_first); do
         day="${b%%T*}"
         week="$(date -u -d "$day" +%G%V)"
         wanted=""
         if [ "$day" != "$last_day" ] && [ "$days" -lt 7 ]; then days=$((days + 1)) last_day="$day" wanted=1; fi
         if [ "$week" != "$last_week" ] && [ "$weeks" -lt "$most" ]; then weeks=$((weeks + 1)) last_week="$week" wanted=1; fi
         [ "$b" != "$other" ] || wanted=1
-        [ "$(printf '%s' "$b" | tr -d TZ)" -lt "$a_day_ago" ] || wanted=1
+        # The clock is wrong, or was. While it is, no backup goes that would stay
+        # otherwise; once it's right, one from then goes when the others fill up.
+        if is_to_come "$b"; then [ "$days" -ge 7 ] && [ "$weeks" -ge "$most" ] || wanted=1
+        else [ "$(printf '%s' "$b" | tr -d TZ)" -lt "$a_day_ago" ] || wanted=1; fi
         [ -z "$wanted" ] || continue
         rm -rf "${DIR:?}/backups/${b:?}"
         # After a rollback to it, that is the name the server runs under.
@@ -1894,6 +2054,8 @@ drop_database() { query "DROP DATABASE IF EXISTS $1 WITH (FORCE)" postgres; }
 # one may be.
 forget_loaded() {
     [ -f "$DIR/.loading" ] || return 0
+    # The one from before a restore has no use either once that is done.
+    [ -f "$DIR/.restoring" ] || drop_database moose_before 2>/dev/null || return 0
     ! drop_database moose_restore 2>/dev/null || rm -f "${DIR:?}/.loading"
 }
 
@@ -1910,6 +2072,10 @@ backup_setting() { printf '%s\n' "$SETTINGS" | setting "$1" -; }
 
 # Reads a backup's settings into SETTINGS. An encrypted one's key is asked
 # for, once, and kept in BACKUP_KEY for its database.
+is_domain() { # is_domain <name>
+    case "$1" in *[!a-z0-9.-]* | .* | *. | *..* | -* | "") return 1 ;; *.*) return 0 ;; esac
+    return 1
+}
 open_backup() { # open_backup <the backup's folder>
     local which asked
     if is_encrypted "$1"; then
@@ -1933,9 +2099,22 @@ open_backup() { # open_backup <the backup's folder>
             warn "That key doesn't open this backup"
         done
     else
+        [ -z "$KEY_FILE" ] || fail "You named a key, but $1 isn't encrypted, so it isn't a backup that this key was made for. If it is the one you mean, give the command without --key-file. $SAFE"
         SETTINGS="$(cat "$1/.env")"
     fi
     [ -n "$(backup_setting MOOSE_DOMAIN)" ] || fail "The backup $1 is from 0.7.0 or earlier, or its .env was changed: it doesn't name its server as MOOSE_DOMAIN. This version can't read such a backup. $SAFE"
+    is_domain "$(backup_setting MOOSE_DOMAIN)" || fail "What the backup $1 has as MOOSE_DOMAIN isn't a domain name. $SAFE"
+    ! is_encrypted "$1" || return 0
+    if has_key; then
+        warn "This backup isn't encrypted, though this server's have been since $(day_of "$(head -n 1 "$RECIPIENT" | grep -o '20[0-9]*-[0-9]*-[0-9]*' || echo now)")"
+        say "It is one from before, or somebody else's: nothing shows who wrote it. So put it"
+    else
+        case "$1" in "$DIR/backups/"*) return 0 ;; esac
+        warn "This backup isn't encrypted, so nothing shows who wrote it"
+        say "What is in it can do anything on this server once it is put back. So put it"
+    fi
+    say "back only if you know where it was all the time."
+    agree "Go on with it?"
 }
 
 load_database() { # load_database <the backup's folder>
@@ -1977,7 +2156,9 @@ swap_back() {
     [ -f "$DIR/.restoring" ] || return 0
     stop_server
     ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || return 1
-    waits="$(count_database moose_before)" || return 1
+    # One that was being deleted when the power went is there by name only. It
+    # goes once the restored one runs, so that one stays.
+    waits="$(query "SELECT count(*) FROM pg_database WHERE datname = 'moose_before' AND datconnlimit <> -2" postgres)" || return 1
     if [ "$waits" = 1 ]; then
         drop_database moose_restore && rename_databases moose moose_restore moose_before moose || return 1
         drop_database moose_restore || :
@@ -1991,15 +2172,16 @@ swap_back() {
 # in there.
 gather_files() { # gather_files <the backup's folder>
     local pool size f to
-    pool="$(dirname "$1")/files"
+    pool="$(cd "$(dirname "$1")" && pwd -P)/files"
     [ -f "$1/files.list" ] && [ -d "$pool" ] && [ ! -L "$pool" ] && [ ! -L "$1/files" ] || return 0
+    check_owned "$pool"
     mkdir -p "$1/files" 2>> "$LOG" || fail "$(no_room) $SAFE"
     while read -r size f; do
         case "/$f/" in *[!A-Za-z0-9/._-]* | */../* | */./* | *//*) continue ;; esac
         to="$1/files/$f"
         # What an earlier try took over stays.
         [ "$(stat -c %s "$to" 2>/dev/null)" != "$size" ] || continue
-        [ -f "$pool/$f" ] && [ ! -L "$pool/$f" ] && [ "$(stat -c %s "$pool/$f")" = "$size" ] || continue
+        [ -f "$pool/$f" ] && [ "$(realpath -e "$pool/$f" 2>/dev/null)" = "$pool/$f" ] && [ "$(stat -c %s "$pool/$f")" = "$size" ] || continue
         { mkdir -p "$(dirname "$to")" && rm -f "$to" && { ln "$pool/$f" "$to" 2>/dev/null || cp "$pool/$f" "$to"; }; } 2>> "$LOG" || fail "$(no_room) $SAFE"
     done < "$1/files.list"
 }
@@ -2028,6 +2210,28 @@ put_files_back() { # put_files_back <the backup's folder>
 # Checks that a backup is whole, before anything is done with it. Sets
 # NO_FILES if members' files were taken out of it to save room. A copy made
 # elsewhere before that still has them, whatever its mark says.
+# A backup holds files and folders, and nobody else can change it meanwhile. One
+# that was elsewhere may be otherwise.
+check_plain() { # check_plain <the backup's folder>
+    local odd
+    [ -d "$1" ] && [ ! -L "$1" ] || fail "$1 isn't a folder. $SAFE"
+    check_owned "$1"
+    odd="$(find "$1" ! -type f ! -type d -print -quit 2>> "$LOG")" || fail "Couldn't look through $1. $(last_line < "$LOG") $SAFE"
+    [ -z "$odd" ] || fail "There is something in the backup that is neither a file nor a folder, which none made by a server has, so it isn't put back: $odd. $SAFE"
+}
+check_owned() { # check_owned <folder>: only root, who uses sudo or the server can change what is in it, or put another in its place
+    local odd at me
+    me="${SUDO_UID:-0}"
+    odd="$(find "$1" \( ! -uid 0 ! -uid "$me" ! -uid 10001 -o ! -type l -perm -0002 \) -print -quit 2>> "$LOG")" || fail "Couldn't look through $1. $(last_line < "$LOG") $SAFE"
+    at="$(cd "$1" && pwd -P)" || fail "Couldn't look through $1. $SAFE"
+    while [ -z "$odd" ] && [ "$at" != / ]; do
+        at="$(dirname "$at")"
+        # In one like /tmp nobody can move what is another's.
+        odd="$(find "$at" -maxdepth 0 \( ! -uid 0 ! -uid "$me" -o ! -perm -1000 \( -perm -0002 -o -perm -0020 ! -gid 0 ! -gid "${SUDO_GID:-0}" \) \) 2>> "$LOG")" || fail "Couldn't look at $at. $(last_line < "$LOG") $SAFE"
+    done
+    [ -z "$odd" ] || fail "$odd belongs to another account or can be changed by one, also while the backup is put back. If you know what the backup holds, copy it to where only root can write first, such as /root (with the folder 'files' beside it, if there is one), and restore it from there. $SAFE"
+}
+
 check_backup() { # check_backup <its folder>
     if is_encrypted "$1"; then
         [ -s "$1/postgres.dump.age" ] && [ -s "$1/env.age" ] || fail "$1 isn't a whole backup of a server: it has neither postgres.dump and .env nor, encrypted, postgres.dump.age and env.age. $SAFE"
@@ -2457,8 +2661,15 @@ prepare_version() { # prepare_version <backup>
     forget_environment
     if ! image_id "$image" >/dev/null; then
         doing "Downloading the earlier version"
-        if ! is_ours "$image"; then pull compose_next
-        elif [ "$(sed -n 2p "$DIR/backups/$1/image")" = release ]; then bring_back "$image" "$(cat "$DIR/backups/$1/version")"
+        if ! is_ours "$image"; then
+            case "${followed#MOOSE_IMAGE=}" in
+                "${image%@*}" | "${image%@*}"[:@]*) ;;
+                *) is_release_image "$image" || { warn "The backup names an image that this server didn't follow, and which would be downloaded now: $image"; agree "Go on with it?"; } ;;
+            esac
+            pull compose_next
+        elif [ "$(sed -n 2p "$DIR/backups/$1/image")" = release ]; then
+            bring_back "$image" "$(cat "$DIR/backups/$1/version")"
+            for f in $STACK; do fetch "$f"; done
         else fail "The image of $(cat "$DIR/backups/$1/version") that ran then was built or loaded here, and it's no longer on this machine, so there's nothing to go back to. To go back to another version, name its backup. $SAFE"; fi
     fi
     TO="$(version_of "$image")"
@@ -2499,6 +2710,7 @@ rollback() { # rollback [<backup>] [--with-data] [--yes] [--visible] [--key-file
     fi
     if [ -n "$with_data" ]; then
         # The settings stay those of now: only its key and database are used.
+        check_plain "$DIR/backups/$from"
         check_backup "$DIR/backups/$from"
         open_backup "$DIR/backups/$from"
         get_after_restore
@@ -2574,7 +2786,7 @@ backup_key() { # backup_key [check [--key-file <file>] | new]
     need_server
     case "$what" in
         check)
-            for b in $(backups | sort -r) ''; do [ -n "$b" ] && ! is_encrypted "$DIR/backups/$b" || break; done
+            for b in $(newest_first) ''; do [ -n "$b" ] && ! is_encrypted "$DIR/backups/$b" || break; done
             [ -n "$b" ] || fail "There's no encrypted backup here to try a key on. $SAFE"
             ensure_age
             unlock
@@ -2661,6 +2873,7 @@ WantedBy=timers.target" \
         if is_our_nightly "$CRON"; then move_nightly; return 0; fi
         if [ ! -e "$CRON" ] && put_nightly "$CRON" "# Backs up the server each night. Empty this file to turn that off.
 $(cron_time "$(wanted_time)") * * * root MOOSE_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1"; then
+            for_root "$DIR/backup.log"
             ok "It is backed up each night, to $DIR/backups"
             return
         fi
@@ -2715,6 +2928,7 @@ COPIES_BUSY="A copy to another machine is under way, or being set up. Run this a
 # that a slow copy holds up nothing else. Who has it may wait for the other lock
 # (`begin`), so it is never waited for with that one in hand.
 alone_with_copies() { # alone_with_copies [<seconds to wait>]
+    for_root "$DIR/.copy-lock"
     exec 8> "$DIR/.copy-lock" && flock -w "${1:-0}" 8
 }
 copy_part() { sed -n "s/^$1 //p" "$COPIES/to" 2>/dev/null || :; } # copy_part <who | folder | port>
@@ -3390,7 +3604,7 @@ WantedBy=multi-user.target" \
             && systemctl daemon-reload >> "$LOG" 2>&1 && systemctl enable moose-recover.service >> "$LOG" 2>&1; then return 0; fi
     elif [ -d /etc/cron.d ] && [ ! -s "$RECOVERS_CRON" ]; then
         ! put_nightly "$RECOVERS_CRON" "# Undoes a change of the server that a power cut stopped, once the machine is back.
-@reboot root MOOSE_DIR=$DIR sh $DIR/install.sh start --at-boot > $DIR/start.log 2>&1" || return 0
+@reboot root MOOSE_DIR=$DIR sh $DIR/install.sh start --at-boot > $DIR/start.log 2>&1" || { for_root "$DIR/start.log"; return 0; }
     fi
     warn "If the power goes in the middle of a change, the server won't go back by itself here. Have 'sudo $MOOSE start' run when the machine starts."
 }
@@ -3427,7 +3641,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--sk
         esac
         shift
     done
-    case "$which" in */*) which="$(cd "$which" 2>/dev/null && pwd)" || fail "There's no folder $which. Nothing was changed." ;; esac
+    case "$which" in */*) which="$(cd "$which" 2>/dev/null && pwd -P)" || fail "There's no folder $which. Nothing was changed." ;; esac
     begin
     if [ "$which" = latest ]; then
         which="$(backups | tail -n 1)"
@@ -3438,6 +3652,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--sk
         *) folder="$DIR/backups/$which"; backups | grep -qxF "$which" || no_such_backup "$which" ;;
     esac
     doing "Checking the backup"
+    check_plain "$folder"
     gather_files "$folder"
     check_backup "$folder"
     ok "The $([ -z "$NO_FILES" ] || echo "database of the ")backup is whole: $(backup_time "$folder")"
@@ -3481,12 +3696,13 @@ get_after_restore() {
 }
 
 # The server here runs on while the backup is loaded beside it.
+IF_DAMAGED="https://github.com/commvnist/Moose/blob/main/docs/self-hosting.md#if-the-database-itself-is-damaged"
 restore_here() { # restore_here <folder>, with next/ holding what to run then
     local before answer waits
     https_now "$domain"
     before="$HTTPS" BACKUP=""
-    ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || fail "The database doesn't start. $(why_not) $SAFE"
-    waits="$(count_database moose_before)" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE"
+    ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || fail "The database doesn't start. $(why_not) $SAFE If it is damaged: $IF_DAMAGED"
+    waits="$(count_database moose_before)" || fail "The database didn't answer. $(last_line < "$LOG") $SAFE If it is damaged: $IF_DAMAGED"
     [ "$waits" = 0 ] || fail "The database from before an earlier restore is still here, as moose_before, and would be in the way. The backup made just before that restore holds the same. To delete it: sudo docker exec $(container postgres) dropdb -U moose --force moose_before. $SAFE"
     check_settings
     # What there is now is backed up first, once the server is stopped.
@@ -3506,8 +3722,11 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     # In a process of its own, so a failure starts the server again.
     if ! (take_backup && printf '%s' "$BACKUP" > "$NEXT/.backup"); then
         rm -f "${DIR:?}/.restoring"
-        start_stack || fail "The server doesn't start again: $(why_not)"
-        say "Your server runs again as it was."
+        start_stack || say "The server doesn't start again: $(why_not)"
+        say "What there is now has to be backed up before a backup takes its place. If that"
+        say "can't be done because the database itself is damaged:"
+        say "$IF_DAMAGED"
+        ! all_run || say "Your server runs again as it was."
         exit 1
     fi
     BACKUP="$(cat "$NEXT/.backup")"
@@ -3587,6 +3806,29 @@ say_restored() { # say_restored <folder>
 # Sets the server up from a backup on a machine that has no database of it:
 # a new one, or this one after its disk was lost. It runs the newest version
 # unless the server kept to one.
+# Puts into next/ what a server that was held at a version runs from. A backup's
+# own copy is as good as whoever kept it, so a release's is the signed one.
+take_held() { # take_held <the backup's folder> <release, or nothing for an own build>
+    local f version same
+    version="$(cat "$1/version" 2>/dev/null)" same=1
+    if [ "$2" != release ]; then
+        for f in $STACK; do cp "$1/$f" "$NEXT/$f" 2>> "$LOG" || fail "The backup has no $f. $SAFE"; done
+        fit_docker "$NEXT/compose.yaml"
+        warn "The version it was held at isn't a signed release. What Docker is to run comes from the backup, and nothing shows who wrote that"
+        agree "Do you know where the backup was all the time?"
+        return 0
+    fi
+    case "$version" in '' | *[!0-9.]*) fail "The backup doesn't say which version it was held at. To set up the newest one: the same command with --releases. $SAFE" ;; esac
+    for f in $STACK; do cmp -s "$1/$f" "$NEXT/$f" || same=""; done
+    if [ -z "$same" ]; then
+        get_release "$version"
+        for f in $STACK; do fetch "$f"; done
+    fi
+    say "The backup says that the server was held at $version, so it gets that version and"
+    say "not the newest one. An old version lacks what was mended since."
+    agree "Is that right?"
+}
+
 restore_new() { # restore_new <folder>
     local f was now image follows held keeps ran older
     held="$1/.held" older=1
@@ -3595,6 +3837,10 @@ restore_new() { # restore_new <folder>
     if [ -f "$DIR/.env" ]; then
         SETTINGS="$(cat "$DIR/.env")" held="$DIR/.held"
         is_half_restored || older=""
+    elif printf '%s\n' "$SETTINGS" | grep -q 'COMPOSE_\|DOCKER_'; then
+        # They can have Docker run anything, and the server needs none.
+        SETTINGS="$(printf '%s\n' "$SETTINGS" | sed '/COMPOSE_/d; /DOCKER_/d')"
+        warn "The backup's .env has settings for Docker itself (COMPOSE_... or DOCKER_...), which weren't taken over. If they are yours, add them to $DIR/.env afterwards"
     fi
     TLS="${MOOSE_TLS:-$(backup_setting MOOSE_TLS)}"
     TLS="${TLS:-public}"
@@ -3606,7 +3852,13 @@ restore_new() { # restore_new <folder>
     elif [ -f "$held" ]; then
         follows="$(sed -n '2s/^MOOSE_IMAGE=//p' "$held")"
         # What it kept to is here, or it's a release, whose page has it.
-        if [ -n "$IMAGE" ]; then :
+        case "$image" in
+            moose-backup:* | *@sha256:*) ;;
+            # The settings, which only the server's own key opens where they are
+            # encrypted, name what it followed: so it wasn't held.
+            *) held="" follows="$image" ;;
+        esac
+        if [ -n "$IMAGE" ] || [ -z "$held" ]; then :
         elif image_id "$image" >/dev/null || { [ -z "$SOURCE" ] && [ -f "$1/version" ] && [ "$(sed -n 3p "$held")" = release ]; }; then keeps=1
         else warn "The version it was held at was built or loaded on the old machine and isn't here, so it gets the newest one"; fi
     fi
@@ -3623,7 +3875,7 @@ restore_new() { # restore_new <folder>
     clear_line
     [ -n "$ran$SOURCE" ] || warn "The backup doesn't say which version ran, so whether $VERSION, which it gets now, is older couldn't be told. If $RELEASES shows a newer one, stop this now with Ctrl-C"
     if [ -n "$keeps" ]; then
-        for f in $STACK; do cp "$1/$f" "$NEXT/$f" || fail "The backup has no $f. $SAFE"; done
+        take_held "$1" "$(sed -n 3p "$held")"
     fi
     if ! knows_door "$NEXT" || [ "$(backup_setting MOOSE_PRIVATE)" != true ]; then
         say "The server won't be private, so strangers will see it. You can hide it once"
@@ -3646,7 +3898,7 @@ restore_new() { # restore_new <folder>
     # shellcheck disable=SC2086 # a list of names
     put_in_place $STACK $TOOLS
     if [ -z "$keeps" ]; then rm -f "${DIR:?}/.held"
-    elif [ "$held" != "$DIR/.held" ]; then put_text "$DIR/.held" "$(cat "$held")" || fail "$(no_room) $SAFE"; fi
+    elif [ -n "$held" ] && [ "$held" != "$DIR/.held" ]; then put_text "$DIR/.held" "$(cat "$held")" || fail "$(no_room) $SAFE"; fi
     # What its owner chose goes along, but not onto a server that has a choice.
     case "$(cat "$1/.auto-update" 2>/dev/null)" in on) f=on ;; off) f=off ;; *) f="" ;; esac
     [ -z "$f" ] || [ -e "$NIGHTLY_UPDATES" ] || put_text "$NIGHTLY_UPDATES" "$f" || fail "$(no_room) $SAFE"
@@ -3668,7 +3920,7 @@ restore_new() { # restore_new <folder>
     ok "Server downloaded"
     compose down >> "$LOG" 2>&1 || :
     # Makes the volumes too, the files' one with the owner the server needs.
-    compose up --no-start >> "$LOG" 2>&1 && compose up -d --wait postgres >> "$LOG" 2>&1 \
+    first_database && compose up --no-start >> "$LOG" 2>&1 && compose up -d --wait postgres >> "$LOG" 2>&1 \
         || fail "The database doesn't start. $(why_not) $SAFE"
     doing "Loading the backup"
     AFTER_RESTORE="$DIR/after-restore.sql"
@@ -3744,6 +3996,7 @@ change_settings() {
         settings_list | grep -q "^$name|" || fail "There's no setting $name that can be changed. For the list: sudo $MOOSE set. $SAFE"
         case "$pair" in
             MOOSE_NETWORK=?* | NETWORK=?*) fail "An invite lets in whoever sees it, and others on this machine can see what's typed here. Use: sudo $MOOSE set MOOSE_NETWORK, which asks for it. $SAFE" ;;
+            MOOSE_NOTICE_URL=?* | NOTICE_URL=?*) fail "Whoever knows that address can read what is sent there, and others on this machine can see what's typed here. Use: sudo $MOOSE set MOOSE_NOTICE_URL, which asks for it. $SAFE" ;;
             *=*) ;;
             *) value="$(ask "The value for $name:")" || fail "'$pair' has no value. Use: sudo $MOOSE set $name=value. $SAFE" ;;
         esac
@@ -3783,7 +4036,7 @@ notice() {
     said="$(docker exec "$(container moosed)" moosed notice 2>&1)" || status=$?
     case "$status" in
         0) ok "Sent a test to the address in MOOSE_NOTICE_URL. Look whether it came" ;;
-        3) fail "No address is set. To have one of yours told when something is wrong: sudo $MOOSE set MOOSE_NOTICE_URL=https://ntfy.example.org/a-long-random-name" ;;
+        3) fail "No address is set. To have one of yours told when something is wrong: sudo $MOOSE set MOOSE_NOTICE_URL. It asks for one like https://ntfy.example.org/a-long-random-name" ;;
         *) fail "The test didn't get there. $(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)" ;;
     esac
 }
@@ -3840,10 +4093,9 @@ all_run() {
 # --at-boot, only what a change that was cut off needs: Docker may take a while
 # to be up then, and the nightly backup may go first and see to it.
 start() { # start [--at-boot]
-    local domain i
+    local domain
     if [ "${1:-}" = --at-boot ]; then
-        i=0
-        until docker info >/dev/null 2>&1 || [ "$i" -ge 60 ]; do i=$((i + 1)); sleep 5; done
+        docker_is_up 300 || :
         was_cut_off || return 0
         begin 3600
         was_cut_off || return 0
@@ -3945,6 +4197,7 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             say "To let in a device, or a person who already has an account, give them this link."
             say "Anyone who has it can see that this server exists:"
             say "    $(link)"
+            say_setup_link
             back_up_change
             ;;
         off)
@@ -4014,7 +4267,19 @@ forget_old() {
     change_private "Ending the other link" MOOSE_DOOR_BEFORE "" MOOSE_DOOR_UNDONE ""
     if [ -n "$undone" ]; then ok "Only the link from before the undone change works now. If it got out: sudo $MOOSE private new-link"
     else ok "Only one link works now. To see it: sudo $MOOSE private link"; fi
+    say_setup_link
     back_up_change
+}
+
+# A server nobody has set up yet: the link for that was given out before, with
+# an address that strangers get the empty page at now.
+say_setup_link() {
+    local link
+    link="$(docker exec "$(container moosed)" moosed claim-link 2>> "$LOG")" || return 0
+    say ""
+    say "It isn't set up yet, and the link for that is another one now:"
+    say "    $link"
+    say ""
 }
 
 say_what_stops() { # say_what_stops <old or other> <new or right>
@@ -4246,8 +4511,11 @@ look_at_recover() {
 
 # Docker's side: each of the containers.
 look_at_parts() {
-    local s c what well
+    local s c what well i said
     well=0
+    # Just after the machine started, they are on their way.
+    i=0
+    while [ "$i" -lt 30 ] && docker ps --filter label=com.docker.compose.project=moose --format '{{.Status}}' 2>/dev/null | grep -q 'health: starting'; do i=$((i + 1)); sleep 1; done
     set -- postgres:database valkey:"link between server processes" livekit:"call server" moosed:server caddy:"web server (HTTPS)"
     ! shares "$DIR" || set -- "$@" front:"way in on port 443"
     for s in "$@"; do
@@ -4258,12 +4526,15 @@ look_at_parts() {
         elif [ "$(docker inspect -f '{{.State.Status}}' "$c")" != running ]; then
             wrong "The $what doesn't run ($s: $(docker ps -a --filter "id=$c" --format '{{.Status}}'))" "To start it: sudo $MOOSE start. Why it stopped: sudo $MOOSE logs $s"
         elif ! is_healthy "$c"; then
-            wrong "The $what runs but isn't well ($s)" "If it stays so for a minute: sudo $MOOSE logs $s"
+            wrong "The $what runs but doesn't answer ($s)" "To start it again: sudo $MOOSE start. What it says: sudo $MOOSE logs $s"
         else
             well=$((well + 1))
         fi
     done
     [ "$well" != $# ] || ok "All $# parts run: database, process link, call server, server, web server$(! shares "$DIR" || echo ", way in on port 443")"
+    said="$(told restarted)"
+    [ -z "$said" ] || [ $(($(date +%s) - $(seconds_of "${said%% *}"))) -gt 604800 ] \
+        || attention "On $(day_of "${said%% *}") a part no longer answered and was started again: ${said#* }" "If it happens again, the machine may be too small or too busy. What it said then: sudo $MOOSE logs"
     shares "$DIR" || say_unshared
     ! shares "$DIR" || ! docker logs --since 24h "$(container front)" 2>&1 | grep -q 'port 443 is as full as it may be' \
         || attention "Port 443 was as full as it may be in the last 24 hours. Connections that did nothing were closed for others" "If it goes on, someone may be keeping many open on purpose, or the server has more people than one machine can take."
@@ -4404,7 +4675,8 @@ look_at_backups() {
         return
     fi
     age=$((($(date +%s) - $(made_at "$DIR/backups/$last")) / 3600))
-    if [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo $MOOSE backup. It says why if it can't."
+    if is_to_come "$last"; then wrong "The last backup says it is from $(backup_time "$DIR/backups/$last"), a time still to come: this machine's clock is wrong, or was" "Once the clock is right (sudo timedatectl set-ntp true), make one: sudo $MOOSE backup"
+    elif [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo $MOOSE backup. It says why if it can't."
     else ok "The last backup is from $(backup_time "$DIR/backups/$last"). Kept on this machine: $(backups | wc -l)"; fi
     old="$(old_files 0 0 | sed -n 1p)"
     [ "$old" = 0 ] || ok "Backups hold $((old / 1024)) MB of files that members deleted since"
@@ -4499,7 +4771,7 @@ logs() { # logs [-f] [<part>]
     [ -n "$c" ] || fail "Docker has no container for $part. To make it again: sudo $MOOSE start"
     trap - INT PIPE
     # shellcheck disable=SC2086 # $follow is one option or none
-    docker logs --since 48h $follow "$c" 2>&1
+    if [ -t 1 ]; then docker logs --since 48h $follow "$c" 2>&1 | only_text; else docker logs --since 48h $follow "$c" 2>&1; fi
 }
 
 # ---- The accounts here ----
@@ -4583,7 +4855,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good copies copies.new .copy-lock .auto-update .seen asked .asked-backup .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .auto-update .seen asked .asked-backup .first .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
@@ -4649,7 +4921,7 @@ main() {
     name_command
     command="${1:-help}"
     # Each minute, so before anything else is looked at.
-    [ "${command#--}" != asked ] || { asked_for; exit 0; }
+    [ "${command#--}" != asked ] || { end_cut_off; restart_stuck; asked_for; exit 0; }
     is_handed_over || { say_shown; [ "$command" = doctor ] || ! is_undone || warn "$(undone_link)"; }
     [ "$#" = 0 ] || shift
     case "${command#--}" in

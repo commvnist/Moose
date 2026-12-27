@@ -45,6 +45,7 @@ use crate::community::CommunityService;
 use crate::doors::Give;
 use crate::error::ApiError;
 use crate::gateway::{self, AssemblySlot, To, client_ip, now_seconds};
+use crate::hearing::Hearing;
 use crate::identity::{self, Session};
 use crate::limits::Episodes;
 use crate::presence::Connected;
@@ -454,20 +455,10 @@ pub async fn submit(
             "A conversation is opened through its stream.",
         ));
     }
-    let status = matches!(r.frame.request, Some(Request::SetStatus(_)));
-    let answered = async move {
-        let from = (&r.server, r.ip);
-        gateway::answer_relayed(&app, &r.service, &r.session, from, r.frame).await
-    };
-    let reply = if status {
-        // Though the home hangs up: once stored that someone appears
-        // offline, everyone here is to hear it.
-        tokio::spawn(answered)
-            .await
-            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
-    } else {
-        answered.await
-    };
+    // To its end though the home hangs up (requests.rs): once stored that
+    // someone appears offline, everyone here is to hear it.
+    let from = (&r.server, r.ip);
+    let reply = gateway::answer_relayed(&app, &r.service, &r.session, from, r.frame).await;
     Ok(peer::answer_bytes(reply))
 }
 
@@ -495,19 +486,26 @@ pub async fn listen(
     app.missed.back(space, &r.session.device);
     // Subscribed before the head is read, as a connection is, so no
     // event falls between them.
-    let events = app.events.subscribe();
+    let mut events = Hearing::new(app.events.subscribe(), r.session.identity, r.session.device);
     let resets = app.events.resets();
     let returns = app.events.returns();
-    let connected = Connected::new(&app, r.session.identity, pb::Hidden::NotKnown).await;
+    let connected = events
+        .during(Connected::new(
+            &app,
+            r.session.identity,
+            pb::Hidden::NotKnown,
+        ))
+        .await;
     let opened = gateway::Opened::only(app.events.clone(), r.session.device, space);
     let community = &r.service;
-    let ready = gateway::opened_ready(
-        &app,
-        community,
-        &r.session,
-        crate::random_bytes::<16>().to_vec(),
-    )
-    .await;
+    let ready = events
+        .during(gateway::opened_ready(
+            &app,
+            community,
+            &r.session,
+            crate::random_bytes::<16>().to_vec(),
+        ))
+        .await;
     let first = To(space)
         .reply(r.frame.request_id, pb::response::Result::Ready(ready))
         .into_data();
@@ -694,7 +692,7 @@ impl Stream {
     async fn run(
         mut self,
         first: Bytes,
-        mut events: tokio::sync::broadcast::Receiver<Arc<crate::Outgoing>>,
+        mut events: Hearing,
         mut resets: tokio::sync::watch::Receiver<u64>,
         mut returns: tokio::sync::broadcast::Receiver<Arc<crate::bus::Rejoined>>,
         mut revocations: tokio::sync::broadcast::Receiver<Arc<crate::bus::Revoked>>,
@@ -719,10 +717,9 @@ impl Stream {
             tokio::time::interval_at(tokio::time::Instant::now() + KEEPALIVE, KEEPALIVE);
         loop {
             tokio::select! {
-                event = events.recv() => match event {
+                event = events.next() => match event {
                     Ok(out) => {
                         if out.space == self.space
-                            && out.reaches(&self.session.identity, &self.session.device)
                             && !send(framed(&out.frame)).await
                         {
                             return;
@@ -829,8 +826,14 @@ impl Drop for Relay {
 /// A request arriving in parts (`ToHub.part`).
 struct Parts {
     space: u64,
+    /// The request's id, the same on each of its parts.
+    id: u64,
     bytes: Vec<u8>,
-    _slot: AssemblySlot,
+    /// When the whole request is due, set by its first part and never moved.
+    due: tokio::time::Instant,
+    /// Its place among those assembled; without one, as none was free or its
+    /// time passed, every further part is refused.
+    slot: Option<AssemblySlot>,
 }
 
 /// The conversations one device's connection relays to their hubs.
@@ -861,7 +864,7 @@ impl Relays {
             return Some(to.error(id, &not_relaying(), "relaying is off"));
         }
         let signed = if !t.part.is_empty() {
-            match self.part(space, t.part, t.more) {
+            match self.part(space, id, &t.part, t.more) {
                 Ok(None) => return None,
                 Ok(Some(bytes)) => match pb::Signed::decode(bytes.as_slice()) {
                     Ok(signed) => signed,
@@ -932,26 +935,48 @@ impl Relays {
         }
     }
 
-    /// Adds a part of a request arriving in parts; the whole once its last
-    /// part came.
-    fn part(&mut self, space: u64, part: Vec<u8>, more: bool) -> Result<Option<Vec<u8>>, ApiError> {
-        if self.parts.as_ref().is_some_and(|p| p.space != space) {
+    /// Adds a part of request `id`, which arrives in parts; the whole once
+    /// its last part came. Only for a relay that is open, and every part but
+    /// the last full size, so what is taken in is for a hub and comes on.
+    fn part(
+        &mut self,
+        space: u64,
+        id: u64,
+        part: &[u8],
+        more: bool,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        if !self.open.contains_key(&space) {
             self.parts = None;
+            return Err(not_relayed());
         }
-        if self.parts.is_none() {
-            let Some(slot) = AssemblySlot::take(&self.app, self.session.identity) else {
-                return Err(ApiError::new(
-                    ErrorCode::RateLimited,
-                    "The server is taking in other large changes. The app will try again in a moment.",
-                ));
-            };
+        if !self
+            .parts
+            .as_ref()
+            .is_some_and(|p| p.space == space && p.id == id)
+        {
+            // A new one gives back any place the last one held first.
+            self.parts = None;
             self.parts = Some(Parts {
                 space,
+                id,
                 bytes: Vec::new(),
-                _slot: slot,
+                due: tokio::time::Instant::now()
+                    + gateway::upload_bound(&self.app, MAX_RELAYED_BYTES),
+                slot: AssemblySlot::take(&self.app, self.session.identity),
             });
         }
         let parts = self.parts.as_mut().expect("set above");
+        if parts.slot.is_none() {
+            if !more {
+                self.parts = None;
+            }
+            return Err(gateway::assembling_too_many());
+        }
+        let full = self.app.config.commit_part_bytes;
+        if part.len() > full || (more && part.len() < full) {
+            self.parts = None;
+            return Err(ApiError::malformed());
+        }
         if parts.bytes.len() + part.len() > MAX_RELAYED_BYTES {
             self.parts = None;
             return Err(ApiError::new(
@@ -959,11 +984,28 @@ impl Relays {
                 "That's too large to send.",
             ));
         }
-        parts.bytes.extend_from_slice(&part);
+        parts.bytes.extend_from_slice(part);
         if more {
             return Ok(None);
         }
         Ok(self.parts.take().map(|p| p.bytes))
+    }
+
+    /// When the request arriving in parts is due, if one holds a place.
+    pub fn parts_due(&self) -> Option<tokio::time::Instant> {
+        self.parts
+            .as_ref()
+            .filter(|p| p.slot.is_some())
+            .map(|p| p.due)
+    }
+
+    /// Gives back the place of the request arriving in parts, whose time
+    /// passed.
+    pub fn parts_lapse(&mut self) {
+        if let Some(parts) = &mut self.parts {
+            parts.slot = None;
+            parts.bytes = Vec::new();
+        }
     }
 
     /// Opens the relay of replica `space` to its hub: refused unless this
@@ -1007,13 +1049,13 @@ impl Relays {
                 crate::doors::opened(&self.app, &replica, &self.session.identity).await;
             }
             Ok(_) => return Some(to.error(id, &not_kept(), "not a member of the replica")),
-            Err(e) => return Some(to.error(id, &ApiError::internal(), &e.to_string())),
+            Err(e) => return Some(to.error(id, &ApiError::failed(&e), &e.to_string())),
         }
         let document = match identity::stored_document(&self.app.pool, &self.session.identity).await
         {
             Ok(Some(document)) => document,
             Ok(None) => return Some(to.error(id, &ApiError::internal(), "no stored document")),
-            Err(e) => return Some(to.error(id, &ApiError::internal(), &e.to_string())),
+            Err(e) => return Some(to.error(id, &ApiError::failed(&e), &e.to_string())),
         };
         // A conversation opened again replaces its relay.
         self.open.remove(&space);

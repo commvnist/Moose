@@ -206,6 +206,7 @@ const screen: Screen = {
   badges: UNREAD ? { 1: { count: UNREAD, mentions: 0 } } : {},
   former: {},
   loaded: {},
+  goneThread: null,
   pins: { 1: [], 2: [] },
   pending: [],
   uploads: [],
@@ -227,6 +228,7 @@ const screen: Screen = {
   stuckIn: [],
   warning: null,
   warningEnds: false,
+  repairable: null,
   storageFails: false,
   signIn: null,
   startedOver: false,
@@ -298,6 +300,8 @@ let held: (() => void)[] | null = null;
 let failing = false;
 /// Why the worker takes nothing to send.
 let refused = "";
+/// What the worker answers to requests this doesn't know.
+let answers: Partial<Record<Request["op"], unknown>> = {};
 /// The requests that come to no answer, each with what is said of it.
 let lost: Partial<Record<Request["op"], string>> = {};
 const again = new Map<string, () => void>();
@@ -386,7 +390,7 @@ async function serve(r: Request): Promise<unknown> {
       const id = crypto.randomUUID();
       const { name, type, size } = r.file;
       const room = r.size && roomFor(r.size.width, r.size.height);
-      screen.uploads = [...screen.uploads, { id, channel: of, name, type, size, ...(room ? { room } : {}), sent: size, total: size, ready: true, clean: r.clean ?? true }];
+      screen.uploads = [...screen.uploads, { id, channel: of, ...(r.root !== undefined ? { root: r.root } : {}), name, type, size, ...(room ? { room } : {}), sent: size, total: size, ready: true, clean: r.clean ?? true }];
       push();
       return id;
     }
@@ -452,7 +456,7 @@ async function serve(r: Request): Promise<unknown> {
       arrive({ channel: of, sender: ME, text: r.text, edit: { target: r.target }, targetRef: r.targetRef } as Partial<Kept>);
       return null;
     default:
-      return null;
+      return answers[r.op] ?? null;
   }
 }
 
@@ -518,6 +522,7 @@ const fake = {
   remove(id: number) {
     gone.add(id);
     screen.messages[1] = screen.messages[1].filter((m) => m.id !== id);
+    screen.goneThread = `1:${id}`;
     reading(1).forget(id);
     push();
   },
@@ -534,7 +539,11 @@ const fake = {
   refuse: (why: string) => void (refused = why),
   /// The requests that fail from here on, each with why.
   lose: (which: typeof lost) => void (lost = which),
+  /// What the requests this doesn't know are answered from here on.
+  answer: (which: typeof answers) => void (answers = which),
   held: () => screen.messages[1].length,
+  /// How many on the page hear of each change to the screen.
+  listeners: () => listeners.size,
 };
 export type Fake = typeof fake;
 (window as unknown as { fake: Fake }).fake = fake;

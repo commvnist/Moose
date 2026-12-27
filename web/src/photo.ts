@@ -6,6 +6,7 @@
 // listed what goes.
 
 import { clearCoder, onlyColours, onlyColoursIn, onlyColoursOf, packed, unpacked } from "./profile";
+import { framesOf } from "./film";
 import { ascii, type Box, boxes, boxesAndRest, type Bytes, bytesOf, clearName, clearTimes, Damaged, keep, MOST_NUMBERS, MOST_PIECES, need, overwriteBetween, viewOf } from "./bytes";
 
 // -- Which way up -------------------------------------------------------------------
@@ -267,10 +268,35 @@ export function gif(b: Bytes): Bytes[] {
 
 // -- WebP ---------------------------------------------------------------------------
 
-const WEBP_KEPT = ["VP8X", "VP8 ", "VP8L", "ALPH", "ANIM", "ANMF"];
+const WEBP_KEPT = ["VP8X", "VP8 ", "VP8L", "ALPH", "ANIM"];
 const WEBP_EXIF = 0x08;
 const WEBP_XMP = 0x04;
 const WEBP_ICC = 0x20;
+
+/// What a frame of one that moves is drawn from.
+const WEBP_DRAWN = ["ALPH", "VP8 ", "VP8L"];
+
+/// The frame `part`, an `ANMF`, with nothing in it but where and how long it
+/// shows and what it is drawn from.
+function onlyFrame(part: Bytes): Bytes[] {
+  const v = viewOf(part);
+  const end = 8 + v.getUint32(4, true);
+  need(end >= 24 && end <= part.length);
+  const kept: Bytes[] = [part.slice(0, 24)];
+  let drawn = false;
+  // Fewer bytes than a part's head are none.
+  for (let at = 24; at + 8 <= end; ) {
+    const kind = ascii(part, at, 4);
+    const size = v.getUint32(at + 4, true);
+    need(at + 8 + size <= end);
+    if (WEBP_DRAWN.includes(kind)) keep(kept, part.subarray(at, at + 8 + size), ...(size & 1 ? [new Uint8Array(1)] : []));
+    drawn ||= kind === "VP8 " || kind === "VP8L";
+    at += 8 + size + (size & 1);
+  }
+  need(drawn);
+  viewOf(kept[0]).setUint32(4, kept.reduce((sum, p) => sum + p.length, 0) - 8, true);
+  return kept;
+}
 
 export function webp(b: Bytes): Bytes[] {
   const v = viewOf(b);
@@ -292,7 +318,8 @@ export function webp(b: Bytes): Bytes[] {
       features = part;
       part[8] &= ~(WEBP_EXIF | WEBP_XMP);
     }
-    if (WEBP_KEPT.includes(kind)) keep(kept, part, ...(part.length < end - at ? [new Uint8Array(1)] : []));
+    if (kind === "ANMF") for (const piece of onlyFrame(part)) keep(kept, piece);
+    else if (WEBP_KEPT.includes(kind)) keep(kept, part, ...(part.length < end - at ? [new Uint8Array(1)] : []));
     else if (kind === "ICCP" && !coloured) {
       const colours = onlyColours(part.slice(8, 8 + size));
       if (colours) {
@@ -348,8 +375,9 @@ export function heif(b: Bytes): Bytes[] {
   for (const top of tops) {
     if (top.kind === "meta") {
       const drawn = overwriteItems(kept, top);
-      // Frames of a moving picture are found otherwise.
-      if (!tops.some((t) => t.kind === "moov")) overwriteBetween(kept, tops.filter((t) => t.kind === "mdat"), drawn);
+      // One that moves has frames besides.
+      for (const film of tops) if (film.kind === "moov") for (const frame of framesOf(kept, film)) drawn.push(frame);
+      overwriteBetween(kept, tops.filter((t) => t.kind === "mdat"), drawn);
     }
     // Frames of a moving picture, with notes of their own.
     else if (top.kind === "moov") overwriteNotes(b, top);

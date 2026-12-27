@@ -170,12 +170,6 @@ impl Spaces {
             .remove(&space);
     }
 
-    /// The space, if it exists: one another process made is loaded from
-    /// the database on first use; one deleted anywhere is dropped.
-    pub async fn get(&self, space: u64) -> Result<Option<Arc<CommunityService>>, ServerError> {
-        self.find(space, self.events.is_shared()).await
-    }
-
     /// The space a client names, or whether it is being moved here. A move
     /// marks its space landed before this process serves it, so one found
     /// neither served nor landing is read again, from the database: it may
@@ -184,27 +178,20 @@ impl Spaces {
         if let Some(service) = self.get(space).await? {
             return Ok(Lookup::Served(service));
         }
-        match self.is_landing(space).await {
-            Ok(true) => return Ok(Lookup::Landing),
-            Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, space, "reading whether a conversation is landing failed; answered as not found");
-                return Ok(Lookup::Missing);
-            }
+        if self.is_landing(space).await? {
+            return Ok(Lookup::Landing);
         }
-        Ok(match self.find(space, true).await? {
+        Ok(match self.get(space).await? {
             Some(service) => Lookup::Served(service),
             None => Lookup::Missing,
         })
     }
 
-    /// As [`Self::get`], reading one not loaded here from the database
-    /// only where `from_database`.
-    async fn find(
-        &self,
-        space: u64,
-        from_database: bool,
-    ) -> Result<Option<Arc<CommunityService>>, ServerError> {
+    /// The space, if it exists: one not loaded here is read from the
+    /// database. Another process may have made it, and a copy is stored as
+    /// complete, which its members may tell others, before this one serves
+    /// it. One deleted anywhere is dropped.
+    pub async fn get(&self, space: u64) -> Result<Option<Arc<CommunityService>>, ServerError> {
         if let Some(service) = self.map.read().await.get(&space) {
             return Ok(Some(service.clone()).filter(|s| !s.is_deleted()));
         }
@@ -224,9 +211,6 @@ impl Spaces {
             .contains(&space)
         {
             return Err(ServerError::SetAside(space));
-        }
-        if !from_database {
-            return Ok(None);
         }
         self.load_stored(space).await
     }
@@ -385,7 +369,7 @@ impl Spaces {
         .await?;
         let mut all = Vec::with_capacity(ids.len());
         for id in ids {
-            all.extend(self.find(id as u64, true).await?);
+            all.extend(self.get(id as u64).await?);
         }
         Ok(all)
     }
@@ -504,23 +488,25 @@ impl Spaces {
         for space in aside {
             // Repaired since, or read from its hub again by another process.
             self.mended(space);
-            if let Err(e) = self.find(space, true).await {
+            if let Err(e) = self.get(space).await {
                 tracing::warn!(error = %e, space, "a conversation is still set aside; trying again in an hour");
             }
         }
-        if self.events.is_shared() {
-            // Spaces other processes made since this one started, which
-            // no client here opened, are judged here too: the process that
-            // made one may have stopped for good.
-            let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT id FROM spaces WHERE {SERVED}"
-            )))
-            .fetch_all(&self.pool)
-            .await?;
-            for id in ids {
-                if let Err(e) = self.get(id as u64).await {
-                    tracing::warn!(error = %e, space = id, "loading a conversation to judge it failed; retrying in an hour");
-                }
+        // Spaces other processes made since this one started, which no client
+        // here opened, are judged here too: the process that made one may
+        // have stopped for good. So is one made as the database went away,
+        // whose maker never heard of it.
+        let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM spaces WHERE {SERVED}"
+        )))
+        .fetch_all(&self.pool)
+        .await?;
+        for id in ids {
+            // Of one set aside, it was told above.
+            if let Err(e) = self.get(id as u64).await
+                && !matches!(e, ServerError::SetAside(_))
+            {
+                tracing::warn!(error = %e, space = id, "loading a conversation to judge it failed; retrying in an hour");
             }
         }
         let stale: Vec<i64> = sqlx::query_scalar(

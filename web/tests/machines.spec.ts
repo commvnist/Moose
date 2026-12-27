@@ -147,6 +147,8 @@ test("the page of a server says how each thing stands, with its command, and not
   expect(said({ askedNothing: well.now - 60 }).version).toContain("was no longer offered, so nothing was installed.");
   expect(said({ held: true })).not.toHaveProperty("updates");
   for (const h of [well, all, { ...well, held: true }]) for (const { command } of hostLines(h)) expect(command).toMatch(/^sudo moose [\w :@./=…-]+$/);
+  // The address is a secret, which others on the machine could read in a command.
+  expect(hostLines({ ...well, notice: false }).find((l) => l.id === "notice")!.command).toBe("sudo moose set MOOSE_NOTICE_URL");
 });
 
 const me = "01".repeat(32);

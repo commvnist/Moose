@@ -11,6 +11,7 @@ import { LevelMeter, levelShare } from "./micLevel";
 import {
   hotkeyName,
   hotkeyOf,
+  onDevice,
   setVoiceSettings,
   useVoiceSettings,
   type AudioQuality,
@@ -425,9 +426,11 @@ function MicrophoneTest({ deviceId, onNamed }: { deviceId: string | null; onName
     let shown = 0;
     void (async () => {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, autoGainControl: true, noiseSuppression: true, ...(deviceId ? { deviceId } : {}) },
-        });
+        stream = await onDevice(deviceId, (deviceId) =>
+          navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, autoGainControl: true, noiseSuppression: true, ...(deviceId ? { deviceId } : {}) },
+          }),
+        );
         // Stopped while the browser was opening it: the cleanup below saw
         // no stream, so let it go here.
         if (stopped) {

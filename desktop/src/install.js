@@ -181,7 +181,7 @@ export class Installs {
   #save() {
     const saved = this.#saving.then(async () => {
       await mkdir(this.io.dir, { recursive: true });
-      await writeFile(`${this.#state}.tmp`, JSON.stringify(this.kept));
+      await writeFile(`${this.#state}.tmp`, JSON.stringify(this.kept), { flush: true });
       await rename(`${this.#state}.tmp`, this.#state);
     });
     this.#saving = saved.catch(() => {});

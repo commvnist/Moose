@@ -4,7 +4,9 @@
 // change is the same object as before, so what shows it need not draw again.
 //
 // Messages are compared as objects: a shown message is never changed in
-// place, it is replaced. The rest is compared by what it says.
+// place, it is replaced. A member or channel is compared field by field with
+// the one last sent, as there are thousands of them and one changes; what
+// was sent is never written to either. The rest is compared by its JSON.
 
 import type { ChatMessage, Screen } from "./protocol";
 
@@ -48,13 +50,24 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 
 const isRows = (v: unknown): v is Row[] => Array.isArray(v) && new Set(v.map((row: Row) => row.id)).size === v.length;
 
+/// Whether the two say the same, a field that is undefined being as good as
+/// absent.
+function same(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || !a || !b || Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a)) return a.length === (b as unknown[]).length && a.every((v, i) => same(v, (b as unknown[])[i]));
+  for (const key in a) if (!same(a[key as never], b[key as never])) return false;
+  for (const key in b) if (a[key as never] === undefined && b[key as never] !== undefined) return false;
+  return true;
+}
+
 /// What a reader of an object was sent of it.
 class Memory {
   /// The object itself, where the same one again means nothing changed.
   private whole: object | null = null;
   private said = new Map<string, string | undefined>();
   private lists = new Map<string, Map<number, ChatMessage[]>>();
-  private rows = new Map<string, Map<Id, string>>();
+  private rows = new Map<string, Map<Id, Row>>();
   private within = new Map<string, Memory>();
   /// Says whose parts these are: another conversation's share nothing.
   key: unknown;
@@ -83,11 +96,11 @@ class Memory {
         if (fresh) (out.set ??= {})[field] = null;
         if (change || fresh) (out.within ??= {})[field] = change ?? {};
         this.said.delete(field);
-      } else if (ROWS.has(field) && this.rows.has(field) && isRows(value)) {
-        const rows = this.rowsChange(field, value);
+      } else if (ROWS.has(field) && this.rows.has(field) && (this.inPlace(field, value) || isRows(value))) {
+        const rows = this.rowsChange(field, value as Row[]);
         if (rows) (out.rows ??= {})[field] = rows;
       } else if (ROWS.has(field) && isRows(value)) {
-        this.rows.set(field, new Map(value.map((row) => [row.id, JSON.stringify(row)])));
+        this.rows.set(field, new Map(value.map((row) => [row.id, row])));
         this.said.delete(field);
         (out.set ??= {})[field] = value;
       } else {
@@ -112,18 +125,21 @@ class Memory {
     return out.set || out.lists || out.rows || out.within || out.drop ? out : null;
   }
 
+  /// Whether `now` has the rows sent last, each in its place, so that no two
+  /// share an id.
+  private inPlace(field: string, now: unknown): boolean {
+    const was = this.rows.get(field)!;
+    if (!Array.isArray(now) || was.size !== now.length) return false;
+    const before = was.keys();
+    return now.every((row: Row) => before.next().value === row.id);
+  }
+
   private rowsChange(field: string, now: Row[]): RowsChange | null {
     const was = this.rows.get(field)!;
-    const next = new Map<Id, string>();
-    const items: Row[] = [];
-    for (const row of now) {
-      const says = JSON.stringify(row);
-      if (was.get(row.id) !== says) items.push(row);
-      next.set(row.id, says);
-    }
-    this.rows.set(field, next);
-    const before = was.keys();
-    const moved = was.size !== next.size || now.some((row) => before.next().value !== row.id);
+    const items = now.filter((row) => !same(was.get(row.id), row));
+    const moved = !this.inPlace(field, now);
+    if (moved) this.rows.set(field, new Map(now.map((row) => [row.id, row])));
+    else for (const row of items) was.set(row.id, row);
     return items.length > 0 || moved ? { items, ...(moved ? { ids: now.map((row) => row.id) } : {}) } : null;
   }
 
@@ -196,8 +212,9 @@ function applyTo(was: Record<string, unknown>, change: Change): Record<string, u
   }
   for (const [field, rows] of Object.entries(change.rows ?? {})) {
     const had = (was[field] ?? []) as Row[];
-    const all = new Map([...had, ...rows.items].map((row) => [row.id, row]));
-    next[field] = (rows.ids ?? had.map((row) => row.id)).map((id) => all.get(id));
+    const { ids } = rows;
+    const all = new Map((ids ? [...had, ...rows.items] : rows.items).map((row) => [row.id, row]));
+    next[field] = ids ? ids.map((id) => all.get(id)) : had.map((row) => all.get(row.id) ?? row);
   }
   for (const [field, inner] of Object.entries(change.within ?? {})) {
     next[field] = applyTo((next[field] as Record<string, unknown> | null) ?? {}, inner);

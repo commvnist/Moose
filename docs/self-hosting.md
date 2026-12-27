@@ -178,7 +178,7 @@ someone who took over that program could have these two done, and nothing else;
 the version is one signed with the release key that the machine found by itself.
 To have neither, turn the job off: `sudo systemctl disable --now
 moose-asked.timer`, or empty `/etc/cron.d/moose-asked`. The buttons are gone
-then.
+then, and a part of the server that hangs is no longer started again by itself.
 
 When something needs you, the app shows one line about it to the owner of the server's community,
 with what to do. **OK** puts it away until something new is wrong. Its other
@@ -209,11 +209,12 @@ The server can also tell an address of yours, such as a topic at
 [ntfy](https://ntfy.sh) that your phone follows:
 
 ```sh
-sudo moose set MOOSE_NOTICE_URL=https://ntfy.example.org/a-long-random-name
+sudo moose set MOOSE_NOTICE_URL
 sudo moose notice
 ```
 
-The second line sends a test. From then on the address gets a sentence of
+The first line asks for the address, such as
+`https://ntfy.example.org/a-long-random-name`. The second sends a test. From then on the address gets a sentence of
 plain text, by `POST`, once a backup, the disk, an update, looking for new
 versions or calls have been in trouble for 10 minutes, and again each week
 while that lasts. It says nothing of your server's name, its members or what
@@ -631,6 +632,11 @@ start with the backup, it goes back by itself to how it was.
 Restore only when the data itself is lost or broken. For a new version that
 misbehaves, `sudo moose rollback` keeps everything.
 
+A backup that isn't encrypted shows nobody who wrote it. So `restore` asks
+before it takes one that was elsewhere, or that isn't encrypted where this
+server's backups are, and with `--key-file` it takes only one that the key
+opens. `--yes` answers all it asks.
+
 **What is gone afterwards:** every message, account, group and setting made
 since the backup is gone from the server. Messages that people's apps had
 received stay on their devices.
@@ -708,6 +714,22 @@ that was off. If more than a day and a half is missing, the app and `moose
 doctor` ask the owner which it was. If it's less, nobody asks: say
 `restored yes` by yourself. A backup from 0.7.0 or earlier can't be put back.
 
+### If the database itself is damaged
+
+`restore` first backs up what there is, so it stops where the disk or the
+database is so damaged that this fails. Then set the server up anew from the
+backup, on this machine. What was written since the backup is lost with it.
+
+```sh
+sudo cp -a /opt/moose /root/moose-before
+sudo cp /opt/moose/install.sh /root/install.sh
+sudo moose uninstall --delete-data
+sudo sh /root/install.sh restore /root/moose-before/backups/20261219T101500Z
+```
+
+The first line keeps all backups and settings, so look that it worked before
+you go on. Where the disk is failing, move to a new machine instead.
+
 ## Moving to a new machine
 
 1. On the old machine: `sudo moose backup`, then `sudo moose uninstall`,
@@ -749,6 +771,8 @@ can show it to someone who helps.
 |---|---|---|
 | The page doesn't open, or the browser warns about it | The name, port 80 or 443, or the certificate | `doctor` says which. After a DNS change, wait a few minutes. |
 | "Back in a moment" | The server is starting, or stopped | If it stays for more than 2 minutes: `doctor`. |
+| `doctor` says a part no longer answered and was started again | Docker starts a part again that ended, and the machine's job that looks each minute one that runs and hasn't answered for some minutes, at most once in ten | Nothing, if it was once. If it happens again, the machine is too small or too busy. To start one yourself: `sudo moose start`. |
+| `doctor` says the last backup is from a time still to come | The machine's clock was ahead when it was made, or is behind now | `sudo timedatectl set-ntp true`, then `sudo moose backup`. A backup from a time to come counts as the oldest, so `restore latest` doesn't take it. |
 | Calls don't connect, text works | TCP 7881 or UDP 7882 is closed, or the machine's address changed | Open both in your provider's or router's firewall. Check `MOOSE_PUBLIC_IP` with `sudo moose set`. |
 | "Your network seems to block calls", for some people only | Their network allows only web pages | [Let calls use port 443](#calls-on-restricted-networks) |
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
@@ -767,6 +791,8 @@ in UTC. What Docker said during the last change is in
 They name another server only where you may have to talk to its owner, and a
 member only by the first 8 characters of their key, when they fill a
 community's log: the app shows the same for someone whose name it can't read.
+Valkey warns that "Memory overcommit must be enabled" as it starts. That is for
+those who have it save to the disk, which Moose doesn't, so leave it as it is.
 
 Docker keeps up to 50 MB of log for each part and deletes the oldest beyond
 that. It has no limit by age, so a quiet server's logs can go back months,

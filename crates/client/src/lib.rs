@@ -196,6 +196,9 @@ const BATCH_AGAIN_MS: u64 = 1_000;
 /// Messages kept per channel while its group can't open them yet; past
 /// this the oldest are dropped (history brings them back once it can).
 const MAX_EARLY: usize = 500;
+/// Channels the log doesn't have of which messages are kept: their entries
+/// are on their way, or never come.
+const MAX_UNKNOWN_CHANNELS: usize = 16;
 /// A keyring request found in history is answered if the server ordered it
 /// at most this long ago (seconds). A requester keeps the secret that opens
 /// the answer only for its connection and asks again on its next one, so
@@ -517,6 +520,9 @@ pub enum Event {
     /// member's, or knows no deletions. Or it may store an edit of it that
     /// this device sent and another device's deletion couldn't name.
     DeletionKept { channel: Id, id: u64 },
+    /// The server had stored this member's message, edit or reaction before,
+    /// and this device was given it then: it doesn't come again.
+    Stored { channel: Id, reference: [u8; 16] },
     /// This identity's join or founding won't happen while it is not a
     /// member: the server refused the entry (a join beaten by another
     /// entry is first signed once more on the new head), or a founding
@@ -746,6 +752,9 @@ pub struct UnsentEdit {
     pub edit: pb::Edit,
     /// As it was sent ([`Sending::lasting`]).
     pub lasting: Lasting,
+    pub send_id: [u8; 16],
+    /// As [`Unsent::queued_at`]; 0 where an older app queued it.
+    pub queued_at: u64,
 }
 
 /// A message named by its server id and the SHA-256 of its envelope: a
@@ -1259,6 +1268,8 @@ impl Queued {
                 channel,
                 edit: edit.clone(),
                 lasting: self.lasting,
+                send_id: self.send_id,
+                queued_at: self.queued_at,
             }),
             _ => None,
         }
@@ -3491,6 +3502,39 @@ impl Engine {
         Ok(())
     }
 
+    /// Queues a text of [`Engine::take_queued`] that another engine of this
+    /// device had still to send as it ended, unless this one has it too, and
+    /// sends it where it can. Answers whether it waits here now: not where
+    /// this one sent it already. As after a restart, it goes as it was to
+    /// go, and the server stores it once where it had been sent.
+    pub fn take_over(&mut self, text: &[u8], now_ms: u64) -> Result<bool, ClientError> {
+        self.set_time(now_ms);
+        let saved = pb::QueuedSince::decode(text).map_err(|_| ClientError::Malformed)?;
+        let text = saved.text.ok_or(ClientError::Malformed)?;
+        let send_id: [u8; 16] = text
+            .send_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| ClientError::Malformed)?;
+        if saved.done || self.sent.iter().any(|t| t.text.send_id == send_id) {
+            return Ok(false);
+        }
+        let held = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.send_id == send_id);
+        if self.channels.values().any(|ch| ch.outbox.iter().any(held)) {
+            return Ok(true);
+        }
+        let text = Queued::restored(text, send_id);
+        self.keep_queued(saved.channel, text.saved());
+        self.channels
+            .entry(saved.channel)
+            .or_default()
+            .outbox
+            .push_back(Outgoing::Text(text));
+        self.send_waiting(saved.channel);
+        self.pump();
+        Ok(true)
+    }
+
     /// Drops the text of `send_id` if one still waits to be sent: it was
     /// removed, or had arrived, where this state doesn't know it. Answers
     /// what [`Engine::take_queued`] would have the app keep of that.
@@ -4247,8 +4291,12 @@ impl Engine {
 
     /// Whether the send `pending`, to go again, carries an edit's words
     /// though its message was deleted since: it doesn't, and what is queued
-    /// goes on without it.
+    /// goes on without it. Or whether it gives back an entry the catch-up
+    /// no longer waits for.
     fn taken_back_since(&mut self, pending: &Pending) -> bool {
+        if let Pending::Relay(entry) = pending {
+            return !self.gives_back(entry);
+        }
         let Pending::Send {
             channel,
             slot,
@@ -4369,6 +4417,19 @@ impl Engine {
         }
         let text = deletion.saved();
         self.keep_queued(channel, text);
+    }
+
+    /// Every message moderators deleted, as the log held here says, by
+    /// channel and id.
+    pub fn deleted_by_log(&self) -> Vec<(Id, u64)> {
+        let deletion = |entry: &Signed| match decode_entry(entry)?.change? {
+            Change::DeleteMessage(d) => {
+                let id = <[u8; 8]>::try_from(d.message_id.as_slice()).ok()?;
+                Some((d.channel, u64::from_be_bytes(id)))
+            }
+            _ => None,
+        };
+        self.log.iter().filter_map(deletion).collect()
     }
 
     /// The messages whose deletion ([`Engine::delete_message`]) still waits
@@ -4837,11 +4898,14 @@ impl Engine {
                 && self.opening(post.channel).is_none()
                 && !self.waits_for_owner(post.channel)
                 && community.may_relay(&me, post.webhook, self.now);
+            if !ours {
+                continue;
+            }
             let ch = self.channels.entry(post.channel).or_default();
             let queued = ch.outbox.iter().any(
                 |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
             );
-            if ours && !queued {
+            if !queued {
                 ch.outbox.push_back(Outgoing::Text(Queued {
                     lasting: Lasting::text(community.message_timer),
                     ..Queued::relaying(&post)
@@ -4913,6 +4977,8 @@ impl Engine {
                 channel,
                 edit: pb::Edit::clone(edit),
                 lasting: deletion.lasting,
+                send_id: deletion.send_id,
+                queued_at: deletion.queued_at,
             };
             self.events.push(Event::EditRefused {
                 edit: Box::new(edit),
@@ -5740,6 +5806,13 @@ impl Engine {
                     }
                     let reference = queued.deletes[0].1;
                     self.forget_sent(channel, &reference);
+                }
+                if let Some(Outgoing::Text(queued)) = &sent
+                    && queued.deletes.is_empty()
+                    && self.channels[&channel].seen.contains(&a.id)
+                {
+                    let reference = self.reference_of(queued);
+                    self.events.push(Event::Stored { channel, reference });
                 }
                 // Stored by an earlier try, whose answer didn't arrive, and
                 // deleted since: never sent again, and shown no more.
@@ -6973,7 +7046,7 @@ impl Engine {
 
     fn entries(&mut self, e: pb::Entries) {
         self.fetching_entries = false;
-        let got = e.entries.len();
+        let held = self.log.len();
         for entry in &e.entries {
             let _ = self.take_entry(entry);
             if self.wrong_community {
@@ -6985,8 +7058,14 @@ impl Engine {
             (None, Some(_)) => true,
             _ => false,
         };
-        if behind && got > 0 {
+        // Asked on only from further on: entries that don't bring the log on
+        // would come again just so.
+        if behind && self.log.len() > held {
             return self.fetch_entries();
+        }
+        // Fetched again once the groups have their names.
+        if behind && self.naming.is_some() {
+            return;
         }
         if let Some(side) = self.pending_side.take()
             && self.give_way(side)
@@ -7027,18 +7106,11 @@ impl Engine {
         let Some(from) = side.refused.as_ref().or(side.entries.first()) else {
             return false;
         };
-        let Some((base, previous_hash)) = decode_entry(from).and_then(|e| {
-            Some((
-                usize::try_from(e.sequence.checked_sub(1)?).ok()?,
-                e.previous_hash,
-            ))
+        let Some((base, reaches, previous_hash)) = decode_entry(from).and_then(|e| {
+            let (base, reaches) = split_at::<usize>(e.sequence, side.refused.is_some())?;
+            Some((base, reaches, e.previous_hash))
         }) else {
             return false;
-        };
-        let reaches = if side.refused.is_some() {
-            base + 1
-        } else {
-            base
         };
         if self.log.len() <= reaches {
             // Settled once the log reaches the split.
@@ -7848,7 +7920,12 @@ impl Engine {
                     self.moved_on(slot);
                 }
                 // A notice that only names a device to add ranks no one.
-                if let Some(slot) = slot.filter(|_| !b.ranked.is_empty()) {
+                let most = self.community.as_ref().map_or(0, |c| c.channels.len());
+                let room = self.slots.len() < most + MAX_UNKNOWN_CHANNELS;
+                if let Some(slot) = slot
+                    .filter(|_| !b.ranked.is_empty())
+                    .filter(|slot| room || self.slots.contains_key(slot))
+                {
                     let ranked = b
                         .ranked
                         .iter()
@@ -9750,11 +9827,27 @@ impl Engine {
 
     // -- Messages -------------------------------------------------------------
 
+    /// Whether anything is kept of `channel`: of each the log has, and of a
+    /// few it may be about to bring.
+    fn has_room_for(&self, channel: Id) -> bool {
+        let known = |id: &Id| {
+            self.community
+                .as_ref()
+                .is_some_and(|c| c.channels.contains_key(id))
+        };
+        self.channels.contains_key(&channel)
+            || known(&channel)
+            || self.channels.keys().filter(|&id| !known(id)).count() < MAX_UNKNOWN_CHANNELS
+    }
+
     /// Opens a message as it arrives. One the group can't open yet waits
     /// for the group to catch up, once (`wait`), and on while another look
     /// at the group's commits is due; after that it is dropped.
     fn arrived(&mut self, m: pb::StoredMessage, wait: bool) {
         let channel = m.channel;
+        if !self.has_room_for(channel) {
+            return;
+        }
         let slot = self.slot_of(channel);
         let newest = slot.map_or(0, |s| self.slot_newest(s));
         let may_read_history = self.reads_history(channel);
@@ -10100,20 +10193,20 @@ impl Engine {
         if let (Some(newest), Some(oldest)) = (newest, oldest) {
             back.empty = match back.empty {
                 _ if shown > 0 || !empty => None,
-                None => Some((newest + 1, oldest)),
+                None => Some((newest.saturating_add(1), oldest)),
                 Some((before, _)) => Some((before, oldest)),
             };
         }
         let mut next = oldest;
         let known = self.channels.entry(channel).or_default().empty;
         if let (Some(before), Some((top, end))) = (&mut next, known)
-            && (end + 1..=top).contains(before)
+            && (end.saturating_add(1)..=top).contains(before)
         {
             back.empty = Some((back.empty.map_or(top, |(b, _)| b.max(top)), end));
             *before = end;
         }
         if let Some((before, oldest)) = back.empty
-            && known.is_none_or(|(b, o)| before - oldest > b - o)
+            && known.is_none_or(|(b, o)| before.saturating_sub(oldest) > b.saturating_sub(o))
         {
             self.channels.entry(channel).or_default().empty = back.empty;
             self.keep(Keep::Soon);
@@ -10523,6 +10616,16 @@ fn may_lack_key(group: &Group, channel: Id, m: &pb::StoredMessage) -> bool {
         && !group.holds_confirmed_key(channel, m.epoch)
 }
 
+/// Where a log splits whose other side starts with the entry `sequence`:
+/// the index of the last entry both sides have, and the one this log has to
+/// reach to be judged, which is one more where it must hold what was
+/// `refused`. None for a sequence no log on this device could reach.
+fn split_at<N: TryFrom<u64>>(sequence: u64, refused: bool) -> Option<(N, N)> {
+    let base = sequence.checked_sub(1)?;
+    let reaches = base + u64::from(refused);
+    Some((N::try_from(base).ok()?, N::try_from(reaches).ok()?))
+}
+
 fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
     if early.len() == MAX_EARLY {
         early.remove(0);
@@ -10786,6 +10889,149 @@ mod tests {
         // The 3 s join target needs the network's share left over; the
         // browser takes about twice the native time.
         assert!(result.joined_ms < 1100.0, "{result:?}");
+    }
+
+    /// The engine of a member of a community of a few entries, signed in,
+    /// with what it was built from.
+    fn member() -> (Engine, moose_core::community::BenchmarkLog) {
+        let built = moose_core::community::benchmark_log(3, 10).unwrap();
+        let state = pb::ClientState {
+            identity_seed: built.newcomer.to_seed().to_vec(),
+            device_seed: built.newcomer_device.to_seed().to_vec(),
+            document: Some(built.newcomer_document.clone()),
+            certificate: Some(built.newcomer_certificate.clone()),
+            log: built.log.clone(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut e = Engine::restore(&state, "chat.example").unwrap();
+        (e.member, e.signed_in, e.now_ms, e.now) = (true, true, T0, T0 / 1000);
+        e.take();
+        (e, built)
+    }
+
+    fn asked(frames: &[Vec<u8>]) -> Vec<(u64, Request)> {
+        let decode = |f: &Vec<u8>| {
+            let f = pb::ClientFrame::decode(f.as_slice()).unwrap();
+            (f.request_id, f.request.unwrap())
+        };
+        frames.iter().map(decode).collect()
+    }
+
+    fn answered(id: u64, result: Reply) -> Vec<u8> {
+        pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id: id,
+                result: Some(result),
+            })),
+            space: 0,
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn a_split_is_placed_only_where_a_log_can_reach() {
+        assert_eq!(split_at::<u32>(0, false), None);
+        assert_eq!(split_at::<u32>(3, false), Some((2, 2)));
+        assert_eq!(split_at::<u32>(3, true), Some((2, 3)));
+        let most = u64::from(u32::MAX);
+        assert_eq!(split_at::<u32>(most + 1, false), Some((u32::MAX, u32::MAX)));
+        assert_eq!(split_at::<u32>(most + 1, true), None);
+        assert_eq!(split_at::<u32>(u64::MAX, true), None);
+    }
+
+    #[test]
+    fn entries_that_bring_the_log_no_further_are_not_asked_for_again() {
+        let (mut e, built) = member();
+        let head = pb::Head {
+            sequence: built.state.head_sequence + 1,
+            ..Default::default()
+        };
+        e.fetch_entries();
+        let mut at = T0;
+        let mut fetches = 0;
+        for _ in 0..5 {
+            at += 1_000;
+            e.tick(at);
+            for (id, request) in asked(&e.take().0) {
+                if !matches!(request, Request::GetEntries(_)) {
+                    continue;
+                }
+                fetches += 1;
+                let old = pb::Entries {
+                    entries: vec![built.log[0].clone()],
+                    head: Some(head.clone()),
+                };
+                e.receive(&answered(id, Reply::Entries(old)), at).unwrap();
+            }
+        }
+        assert_eq!(fetches, 1);
+    }
+
+    #[test]
+    fn an_entry_given_back_that_is_never_taken_or_refused_ends_with_its_message_marked() {
+        for slow_down in [true, false] {
+            let (mut e, built) = member();
+            let entry = sign_entry(
+                &built.owner,
+                built.state.head_sequence + 1,
+                Some(built.state.head_hash),
+                T0 / 1000,
+                Change::CreateChannel(pb::CreateChannel {
+                    name: "plans".into(),
+                    ..Default::default()
+                }),
+            );
+            let device = SigningKey::generate().public();
+            e.heard(1, 5, device, entry.clone(), T0 / 1000);
+            let mut events = Vec::new();
+            let mut given_back = 0;
+            for second in 1..=90 {
+                let at = T0 + second * 1_000;
+                e.tick(at);
+                let (frames, told) = e.take();
+                events.extend(told);
+                for (id, request) in asked(&frames) {
+                    let answer = match request {
+                        Request::GetEntries(_) => Reply::Entries(pb::Entries::default()),
+                        Request::SubmitEntry(s) if s.relay.is_some() => {
+                            given_back += 1;
+                            if !slow_down {
+                                continue;
+                            }
+                            Reply::Error(pb::Error {
+                                code: ErrorCode::RateLimited.into(),
+                                ..Default::default()
+                            })
+                        }
+                        _ => continue,
+                    };
+                    e.receive(&answered(id, answer), at).unwrap();
+                }
+                let entries = vec![entry.clone()];
+                e.entries_delivered(device, pb::EntriesDelivery { entries });
+            }
+            assert!(given_back > 0);
+            assert!(e.heads_settled(), "slow down: {slow_down}");
+            let marked = Event::Notice(Notice::InvalidState { channel: 1, id: 5 });
+            assert!(events.contains(&marked), "{events:?}");
+            assert!(!events.contains(&Event::Notice(Notice::HidingChanges)));
+        }
+    }
+
+    #[test]
+    fn messages_of_channels_the_log_never_names_are_kept_for_a_few_only() {
+        let (mut e, _) = member();
+        let before = e.channels.len();
+        for channel in 1_000_000..1_000_100 {
+            let message = pb::StoredMessage {
+                id: 1,
+                channel,
+                ..Default::default()
+            };
+            e.arrived(message, true);
+        }
+        assert_eq!(e.channels.len() - before, 16);
     }
 
     #[test]
@@ -11863,6 +12109,82 @@ mod tests {
         assert_eq!(waiting(&restored), [removed, kept]);
         restored.queue_again(&done).unwrap();
         assert_eq!(waiting(&restored), [kept]);
+    }
+
+    #[test]
+    fn what_another_engine_left_to_send_is_taken_over_once_and_kept() {
+        let mut e = engine();
+        let mut left = Queued::text("left");
+        left.tried = true;
+        // Its file was uploaded before the other ended.
+        let Some(pb::content::Kind::Text(text)) = &mut left.content.kind else {
+            panic!("no text");
+        };
+        text.attachments.push(pb::Attachment {
+            blob: vec![1; 16],
+            name: "a.txt".into(),
+            ..Default::default()
+        });
+        let content = left.content.clone();
+        let id = left.send_id;
+        let since = pb::QueuedSince {
+            channel: 1,
+            text: Some(left.saved()),
+            done: false,
+        }
+        .encode_to_vec();
+        assert!(e.take_over(&since, T0).unwrap());
+        assert!(e.take_over(&since, T0).unwrap());
+        let waiting: Vec<[u8; 16]> = e.queued().iter().map(|u| u.send_id).collect();
+        assert_eq!(waiting, [id]);
+        assert!(matches!(e.channels[&1].outbox.front(),
+            Some(Outgoing::Text(t)) if t.content == content));
+        // The app keeps it as this engine's from now on.
+        let kept = e.take_queued();
+        assert_eq!(kept.len(), 1);
+        let kept = pb::QueuedSince::decode(kept[0].as_slice()).unwrap();
+        assert!(!kept.done && kept.text.unwrap().tried);
+        let done = no_longer_queued(1, &[7; 16]).encode_to_vec();
+        assert!(!e.take_over(&done, T0).unwrap());
+        assert!(e.take_over(b"\xff", T0).is_err());
+    }
+
+    #[test]
+    fn the_log_says_after_a_restart_which_messages_moderators_deleted() {
+        let mut r = crate::names_keys::Read::owned();
+        let (channel, by) = (r.channel, r.owner_key());
+        assert_eq!(r.e.deleted_by_log(), []);
+        let gone = pb::DeleteMessage {
+            channel,
+            message_id: 7u64.to_be_bytes().to_vec(),
+        };
+        r.write(&by, Change::DeleteMessage(gone), None);
+        let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+        assert_eq!(kept.deleted_by_log(), [(channel, 7)]);
+    }
+
+    #[test]
+    fn a_text_taken_over_that_had_arrived_before_is_said_to_be_stored() {
+        let mut r = crate::names_keys::Read::owned();
+        let (channel, now) = (r.channel, r.e.now_ms);
+        let mut left = Queued::text("left");
+        left.tried = true;
+        let reference = r.e.reference_of(&left);
+        let since = pb::QueuedSince {
+            channel,
+            text: Some(left.saved()),
+            done: false,
+        };
+        // The other engine sent it, and this one was given it.
+        r.e.channels.entry(channel).or_default().seen.insert(5);
+        assert!(r.e.take_over(&since.encode_to_vec(), now).unwrap());
+        assert!(r.send_queued(r.log().head_sequence).is_some());
+        r.accept(5, now / 1_000);
+        let events = r.e.take().1;
+        assert!(events.iter().any(|e| matches!(e,
+            Event::Stored { channel: c, reference: r } if (*c, *r) == (channel, reference))));
+        assert!(!events.iter().any(|e| matches!(e, Event::Message(_))));
+        assert!(r.e.queued().is_empty());
     }
 
     #[test]
