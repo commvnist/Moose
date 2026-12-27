@@ -413,6 +413,48 @@ test("a version that can't say that it runs ends all the same, without a word on
   expect(run(home(), [".", `--try=${tried}`]).status).toBe(1);
 });
 
+test("a download the page gives up or leaves lets its connection go", async () => {
+  // Six are all that a server gets over HTTP/1.1.
+  const open = new Set<string>();
+  const slow = createServer((request, response) => {
+    const { url = "" } = request;
+    if (url === "/v1/small") return response.end("ok");
+    if (!url.startsWith("/v1/media/")) return response.writeHead(404).end();
+    open.add(url);
+    response.writeHead(200, { "content-type": "application/octet-stream" }).write("a");
+    const drip = setInterval(() => response.write(Buffer.alloc(16_384)), 100);
+    response.on("close", () => (clearInterval(drip), open.delete(url)));
+  });
+  await new Promise<void>((done) => slow.listen(0, done));
+  const { app, page } = await launch(home({ servers: [`http://localhost:${(slow.address() as { port: number }).port}`] }));
+  const begin = (from: number, abort: boolean) =>
+    page.evaluate(
+      ([from, abort]) =>
+        Promise.all(
+          Array.from({ length: 6 }, async (_, i) => {
+            const given = new AbortController();
+            const response = await fetch(`/v1/media/${(from as number) + i}`, { signal: given.signal });
+            await response.body!.getReader().read();
+            if (abort) given.abort();
+          }),
+        ),
+      [from, abort] as const,
+    );
+  try {
+    await begin(0, true);
+    expect(await page.evaluate(() => fetch("/v1/small", { signal: AbortSignal.timeout(5_000) }).then((r) => r.text()))).toBe("ok");
+    await expect.poll(() => open.size).toBe(0);
+    await begin(6, false);
+    expect(open.size).toBe(6);
+    await app.evaluate(({ BrowserWindow }) => void BrowserWindow.getAllWindows()[0].loadURL("moose-app://setup/index.html"));
+    await expect.poll(() => open.size).toBe(0);
+  } finally {
+    await app.evaluate(({ app }) => app.exit());
+    slow.closeAllConnections();
+    slow.close();
+  }
+});
+
 test("an empty folder in the place of the app's mark doesn't keep it from opening", async () => {
   test.skip(process.platform !== "linux", "other systems keep that otherwise");
   const dir = home();
