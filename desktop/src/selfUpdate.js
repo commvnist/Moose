@@ -22,6 +22,9 @@ const HIDDEN_MS = 10 * 60_000;
 const FREE_MS = 1_000;
 /// How long the app's start waits for the word that a version is still offered.
 const START_MS = 5_000;
+/// And for the new version to start, as nothing is on the screen meanwhile:
+/// the app does in a second or a few. Else it is tried later, for longer.
+const START_TRIAL_MS = 15_000;
 const WINDOWS = process.platform === "win32";
 /// Whether the Windows installer may run unseen, as an AppImage is replaced:
 /// not before that was seen to work on Windows (docs/adr/0019).
@@ -49,6 +52,9 @@ export function selfUpdate(installs, on) {
   let failed = null;
   /// That version was tried, and doesn't start here.
   let wontStart = false;
+  /// The version whose start came to nothing here, though it may be none of its own fault: not tried again by itself in this run of the app.
+  /** @type {string | null} */
+  let untried = null;
   /// The person ends the app while a version is being put in place: that is given up, and is no fault of the version's.
   let ending = new AbortController();
   /// Ends with the try to put one in place that is under way.
@@ -95,15 +101,16 @@ export function selfUpdate(installs, on) {
   /// Puts the version that is ready in place and ends the app, which opens
   /// again as the new one. False where it isn't offered as it was, or not
   /// `still` to be done; true also where the person is told why not.
-  function apply(/** @type {() => boolean} */ hidden, within = 30_000, still = () => true, asked = false) {
+  /// `starting`: the app is, and shows nothing before this is over.
+  function apply(/** @type {() => boolean} */ hidden, { starting = false, still = /** @type {() => boolean} */ (() => true), asked = false } = {}) {
     if (leaving) return Promise.resolve(true);
     ending = new AbortController();
-    const done = applied(hidden, within, () => !ending.signal.aborted && still(), asked).finally(() => (applying = null));
+    const done = applied(hidden, starting, () => !ending.signal.aborted && still(), asked).finally(() => (applying = null));
     applying = done;
     return done;
   }
 
-  async function applied(/** @type {() => boolean} */ hidden, /** @type {number} */ within, /** @type {() => boolean} */ still, /** @type {boolean} */ asked) {
+  async function applied(/** @type {() => boolean} */ hidden, /** @type {boolean} */ starting, /** @type {() => boolean} */ still, /** @type {boolean} */ asked) {
     leaving = true;
     let release = () => {};
     /// Asked at the last moment: from its true on until the app ends no page can begin a call.
@@ -117,7 +124,7 @@ export function selfUpdate(installs, on) {
       const own = process.env.APPIMAGE ?? "";
       const folder = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own), app.getPath("userData")], ROOM_GB * 1e9);
       full = folder ? { folder, kept: true } : null;
-      const file = full ? null : await installs.take(hidden, within, still, asked);
+      const file = full ? null : await installs.take(hidden, starting ? START_MS : 30_000, still, asked);
       if (!file) {
         stays();
         const none = full !== null;
@@ -137,8 +144,15 @@ export function selfUpdate(installs, on) {
       } else {
         const version = installs.kept.trying ?? "";
         const args = argsAgain(process.argv).filter((one) => one !== UPDATED_ARG);
-        // One that was given up says nothing about the version; `goes` then answers false.
-        gone = await replaceAppImage(file, own, goes, async (beside) => ending.signal.aborted || (await starts(beside, { version, dir: installs.io.dir, args, ended: ending.signal })) || ending.signal.aborted);
+        let runs = false;
+        // One that was given up, or got no fair try, says nothing about the version: it stays ready.
+        gone = await replaceAppImage(file, own, async () => runs && goes(), async (beside) => {
+          if (ending.signal.aborted) return true;
+          const how = await starts(beside, { version, dir: installs.io.dir, args, within: starting ? START_TRIAL_MS : undefined, ended: ending.signal });
+          runs = how === "runs";
+          if (how === "untried" && !ending.signal.aborted) untried = version;
+          return ending.signal.aborted || (how !== "fails" && (how !== "late" || starting));
+        });
         if (gone) app.relaunch({ execPath: own, args: argsAgain(process.argv) });
       }
       if (gone) on.quit();
@@ -170,8 +184,10 @@ export function selfUpdate(installs, on) {
     let met = false;
     const before = on.busy();
     const still = () => !(met ||= on.inCall() || (!before && on.busy()));
-    if (still() && (await apply(() => false, undefined, still, true))) return;
+    untried = null;
+    if (still() && (await apply(() => false, { still, asked: true }))) return;
     on.changed();
+    if (untried) return notNow(`${APP} ${version} wasn't installed`, `Something on this computer kept it from being tried first. You still have ${app.getVersion()}, which works as before. Try again later.`);
     if (!met || installs.kept.ready?.version !== version) return otherwise();
     wanted = version;
     tell();
@@ -357,7 +373,7 @@ export function selfUpdate(installs, on) {
         const agreed = auto && ready && (!ASKS || ready.version === offered);
         // Opened at login, there is nobody to see the installer: asked again once they are there.
         if (agreed && ASKS && hidden()) await answered("offered", null);
-        else if (agreed && may()) await apply(hidden, START_MS, may);
+        else if (agreed && may()) await apply(hidden, { starting: true, still: may });
       } catch (error) {
         console.error(`couldn't look after updates: ${error}`);
       }
@@ -365,10 +381,10 @@ export function selfUpdate(installs, on) {
       setInterval(() => {
         if (seen()) unseenSince = Date.now();
         // The computer in use is no matter; asleep, it would be cut off.
-        else if (!ASKS && installs.kept.auto && installs.kept.ready && Date.now() - unseenSince >= HIDDEN_MS && on.restartable()) {
+        else if (!ASKS && installs.kept.auto && installs.kept.ready && installs.kept.ready.version !== untried && Date.now() - unseenSince >= HIDDEN_MS && on.restartable()) {
           // If it can't be now, not again before as long.
           unseenSince = Date.now();
-          void apply(() => true, undefined, () => !seen() && on.restartable());
+          void apply(() => true, { still: () => !seen() && on.restartable() });
         }
       }, 60_000);
       powerMonitor.on("resume", () => (unseenSince = Date.now()));

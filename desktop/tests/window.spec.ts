@@ -248,7 +248,7 @@ test("the number of unread messages goes with the page that counted them", async
 
 /// The app as the AppImage `own`, with `newOne` checked and ready to take its
 /// place, and what it did since: `restart` is the person's word for it.
-async function updating(newOne: string) {
+async function updating(newOne: string, auto = false) {
   const dir = home();
   const signing = keys();
   const [own, release, updates] = [path.join(dir, "Moose.AppImage"), path.join(dir, "release"), path.join(dir, "Moose", "updates")];
@@ -261,7 +261,7 @@ async function updating(newOne: string) {
   writeFileSync(own, "the old one", { mode: 0o755 });
   writeFileSync(path.join(updates, "new.AppImage"), newOne);
   const one = { version: "9.9.9", sums: hash(sums) };
-  writeFileSync(path.join(updates, "updates.json"), JSON.stringify({ auto: false, asked: "9.9.9", offered: "9.9.9", waiting: [{ ...one, urgent: false, waited: 0, at: Date.now() }], ready: { ...one, file: "new.AppImage", hash: hash(newOne) } }));
+  writeFileSync(path.join(updates, "updates.json"), JSON.stringify({ auto, asked: "9.9.9", offered: "9.9.9", waiting: [{ ...one, urgent: false, waited: 0, at: Date.now() }], ready: { ...one, file: "new.AppImage", hash: hash(newOne) } }));
   Object.assign(process.env, { MOOSE_TEST_APPIMAGE: own, MOOSE_TEST_RELEASE: release });
   const { app, page } = await launch(dir, ["-r", "./tests/update-start.cjs"]);
   await expect.poll(() => seen(app)).toBe(true);
@@ -286,7 +286,8 @@ async function updating(newOne: string) {
       const file = Menu.getApplicationMenu()!.items.find((i) => i.label === "File")!;
       file.submenu!.items.find((i) => i.label === "Restart to Update to 9.9.9")!.click();
     });
-  return { app, page, own, did, copied, restart };
+  const kept = () => JSON.parse(readFileSync(path.join(updates, "updates.json"), "utf8"));
+  return { app, page, own, did, copied, restart, kept };
 }
 /// A version that starts once, before it takes the old one's place.
 const RUNS = `#!/bin/sh\nfor one; do case "$one" in --try=*) printf 9.9.9 > "\${one#--try=}/ran";; esac; done\n`;
@@ -297,6 +298,26 @@ test("a new version that doesn't start here takes nothing's place, and the perso
   await copied();
   await expect.poll(did, { timeout: 10_000 }).toEqual(["Moose 9.9.9 doesn't start on this computer"]);
   expect([readFileSync(own, "utf8"), existsSync(`${own}.new`)]).toEqual(["the old one", false]);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("one whose start ended without a word stays ready, as something else may have taken it over", async () => {
+  const { app, own, did, copied, restart, kept } = await updating("#!/bin/sh\nexit 0\n");
+  await restart();
+  await copied();
+  await expect.poll(did, { timeout: 10_000 }).toEqual(["Moose 9.9.9 wasn't installed"]);
+  expect([readFileSync(own, "utf8"), existsSync(`${own}.new`)]).toEqual(["the old one", false]);
+  expect([kept().failed, kept().trying, kept().ready.version]).toEqual([null, null, "9.9.9"]);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("a new version that hangs holds the app's start back for seconds only, and is tried again later", async () => {
+  const since = Date.now();
+  const { app, own, did, kept } = await updating("#!/bin/sh\nsleep 100\n", true);
+  expect(Date.now() - since).toBeGreaterThan(14_000);
+  expect(Date.now() - since).toBeLessThan(30_000);
+  expect([readFileSync(own, "utf8"), existsSync(`${own}.new`), await did()]).toEqual(["the old one", false, []]);
+  expect([kept().failed, kept().trying, kept().ready.version]).toEqual([null, null, "9.9.9"]);
   await app.evaluate(({ app }) => app.exit());
 });
 
@@ -384,6 +405,12 @@ test("a version whose page can't be shown doesn't say that it runs", () => {
     expect(run(home(), ["-r", `./tests/${what}`, ".", `--try=${tried}`]).status, what).toBe(1);
     expect(existsSync(path.join(tried, "ran")), what).toBe(false);
   }
+});
+
+test("a version that can't say that it runs ends all the same, without a word on the screen", () => {
+  const tried = mkdtempSync(path.join(tmpdir(), "moose-try-"));
+  mkdirSync(path.join(tried, "ran"));
+  expect(run(home(), [".", `--try=${tried}`]).status).toBe(1);
 });
 
 test("an empty folder in the place of the app's mark doesn't keep it from opening", async () => {

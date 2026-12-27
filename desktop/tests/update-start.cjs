@@ -26,9 +26,9 @@ net.request = /** @type {any} */ ((/** @type {{ method: string, url: string }} *
 });
 const { readFile, copyFile } = fs.promises;
 fs.promises.readFile = /** @type {any} */ ((/** @type {any} */ file, /** @type {any[]} */ ...rest) => readFile(String(file).endsWith("release-signers") ? path.join(release, "release-signers") : file, ...rest));
-// It takes until the test says so.
+// It takes until the test says so, but as the app starts.
 fs.promises.copyFile = async (...all) => {
-  await new Promise((copied) => Object.assign(globalThis, { copied }));
+  if (app.isReady() && require("electron").BrowserWindow.getAllWindows().length) await new Promise((copied) => Object.assign(globalThis, { copied }));
   return copyFile(...all);
 };
 require("node:module").syncBuiltinESMExports();

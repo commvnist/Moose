@@ -27,7 +27,7 @@ import {
   webContents,
 } from "electron";
 import { randomUUID } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -45,7 +45,7 @@ import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from 
 import { makePreview, pinnedFetch } from "./preview.js";
 import { FILE_MS, Installs, ownFile, UPDATED_ARG } from "./install.js";
 import { selfUpdate } from "./selfUpdate.js";
-import { RAN, triedIn } from "./trial.js";
+import { tried, triedIn } from "./trial.js";
 import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
 import { visit } from "./visitor.js";
 import { checkServer, LATE_MS, serverAt, WAY, WHOLE_MS, withinLimit } from "./webcheck.js";
@@ -990,21 +990,20 @@ for (const out of [process.stdout, process.stderr]) out.on("error", () => {});
 /// app's own pages and window, but unseen, apart from what the person has, and
 /// asking no address for anything.
 async function tryOut(/** @type {string} */ folder) {
-  await app.whenReady();
-  app.setName(APP);
-  session.defaultSession.setSpellCheckerEnabled(false);
-  await serveApp(session.defaultSession);
-  const window = new BrowserWindow({ ...LEAST, show: false, webPreferences: PAGE });
-  let ran = false;
-  window.once("ready-to-show", () => {
-    writeFileSync(path.join(folder, RAN), app.getVersion());
-    ran = true;
-    app.exit();
-  });
-  // As the app ends its page does too, which is no fault then.
-  window.webContents.on("render-process-gone", () => !ran && app.exit(1));
-  await window.loadURL(SETUP_URL).catch((error) => {
-    if (!ran) throw error;
+  await tried(folder, {
+    version: app.getVersion(),
+    end: (code) => app.exit(code),
+    ready: async (runs, fails) => {
+      app.setPath("userData", folder);
+      await app.whenReady();
+      app.setName(APP);
+      session.defaultSession.setSpellCheckerEnabled(false);
+      await serveApp(session.defaultSession);
+      const window = new BrowserWindow({ ...LEAST, show: false, webPreferences: PAGE });
+      window.once("ready-to-show", runs);
+      window.webContents.on("render-process-gone", () => fails("its page ended"));
+      await window.loadURL(SETUP_URL);
+    },
   });
 }
 
@@ -1031,13 +1030,8 @@ function mayStart() {
 }
 
 const trial = triedIn(process.argv);
-if (trial) {
-  app.setPath("userData", trial);
-  tryOut(trial).catch((error) => {
-    console.error(`doesn't run: ${error}`);
-    app.exit(1);
-  });
-} else if (mayStart()) {
+if (trial) void tryOut(trial);
+else if (mayStart()) {
   /** @type {BrowserWindow | null} */
   let win = null;
   let quitting = false;
