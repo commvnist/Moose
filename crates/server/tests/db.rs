@@ -314,6 +314,82 @@ async fn a_process_waits_for_another_s_migrations_while_it_lives() {
         .unwrap();
 }
 
+/// Stands between a server and its database. While `still`, what it carries
+/// stops, and nothing says so: the database's machine is off, or its
+/// processes stand still.
+async fn between(url: &str) -> (String, tokio::sync::watch::Sender<bool>) {
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let to = (options.get_host().to_owned(), options.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let still = tokio::sync::watch::Sender::new(false);
+    let stands = still.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            let (to, mut still) = (to.clone(), stands.subscribe());
+            tokio::spawn(async move {
+                let mut far = tokio::net::TcpStream::connect(to).await.unwrap();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = still.wait_for(|still| *still) => {}
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => return,
+                    }
+                    let _ = still.wait_for(|still| !*still).await;
+                }
+            });
+        }
+    });
+    let (who, _) = url.rsplit_once('@').unwrap();
+    let database = options.get_database().unwrap();
+    (format!("{who}@{at}/{database}"), still)
+}
+
+const SHORT: moose_server::db::line::Patience = moose_server::db::line::Patience {
+    every: std::time::Duration::from_millis(200),
+    answer: std::time::Duration::from_secs(1),
+    times: 3,
+};
+
+#[tokio::test]
+async fn what_waits_for_a_database_that_is_gone_fails_and_goes_on_once_it_is_back() {
+    let (url, still) = between(&empty_database().await).await;
+    let pool = moose_server::db::pool(&url, SHORT).await.unwrap();
+    let mut held = pool.begin().await.unwrap();
+    let one = |wait: &'static str| sqlx::query(wait);
+    one("SELECT 1").execute(&mut *held).await.unwrap();
+    still.send_replace(true);
+    let asked = one("SELECT 1").execute(&mut *held);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(60), asked).await;
+    let answer = answer.expect("it fails, and doesn't wait for good");
+    assert!(matches!(answer, Err(sqlx::Error::Io(_))), "{answer:?}");
+    drop(held);
+    still.send_replace(false);
+    // Those made while it was gone may take their 5 seconds to be given up.
+    let started = std::time::Instant::now();
+    while let Err(e) = one("SELECT 1").execute(&pool).await {
+        assert!(started.elapsed().as_secs() < 60, "{e}");
+    }
+}
+
+#[tokio::test]
+async fn a_database_that_is_only_slow_is_waited_for() {
+    let (url, _still) = between(&empty_database().await).await;
+    let pool = moose_server::db::pool(&url, SHORT).await.unwrap();
+    // Many times as long as one that is gone is waited for.
+    sqlx::query("SELECT pg_sleep(6)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // And it, for its part, gives up a server that is gone.
+    let waits: String = sqlx::query_scalar("SHOW tcp_keepalives_idle")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(waits, "30");
+}
+
 #[tokio::test]
 async fn who_changes_something_while_the_disk_is_full_is_told_so() {
     let (server, owner, mut client) = founded().await;
