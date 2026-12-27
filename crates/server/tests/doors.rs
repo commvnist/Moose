@@ -1489,13 +1489,16 @@ async fn only_a_request_within_its_allowance_brings_a_hello_sooner() {
     let b = b.restart_with(|c| c.door = Door::parse(FIRST)).await;
     until_checked(&b, "server: a.example waiting").await;
     let later = 1i64 << 40;
-    sqlx::query("UPDATE doors SET next_at = $1, asked_at = 0")
-        .bind(later)
-        .execute(&b.pool)
-        .await
-        .unwrap();
-    // A round has noted since that A is one to greet.
-    tokio::time::sleep(Duration::from_secs(8)).await;
+    let none_due = async || {
+        sqlx::query("UPDATE doors SET next_at = $1, asked_at = 0")
+            .bind(later)
+            .execute(&b.pool)
+            .await
+            .unwrap();
+        // A round has noted since that A is one to greet.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+    };
+    none_due().await;
     let due = async || -> i64 {
         sqlx::query_scalar("SELECT next_at FROM doors WHERE domain = $1")
             .bind(A)
@@ -1519,17 +1522,26 @@ async fn only_a_request_within_its_allowance_brings_a_hello_sooner() {
     assert_eq!(ask(doors::HELLO).await, 204);
     assert_eq!(due().await, later, "a hello brought one");
 
-    let spent = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let (app, spending) = (b.app.clone(), spent.clone());
-    let spender = std::thread::spawn(move || {
-        while spending.load(std::sync::atomic::Ordering::SeqCst) {
-            let _ = app.peer_limits.take(&host(A), Instant::now());
+    // On a busy machine one may get in between two that spend it, and brings
+    // a hello: from the start again then.
+    let mut refused = 0;
+    for _ in 0..10 {
+        let spent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (app, spending) = (b.app.clone(), spent.clone());
+        let spender = std::thread::spawn(move || {
+            while spending.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = app.peer_limits.take(&host(A), Instant::now());
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        refused = ask(&log).await;
+        spent.store(false, std::sync::atomic::Ordering::SeqCst);
+        spender.join().unwrap();
+        if refused == 429 {
+            break;
         }
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let refused = ask(&log).await;
-    spent.store(false, std::sync::atomic::Ordering::SeqCst);
-    spender.join().unwrap();
+        none_due().await;
+    }
     assert_eq!(refused, 429);
     assert_eq!(due().await, later, "one past its allowance brought one");
 

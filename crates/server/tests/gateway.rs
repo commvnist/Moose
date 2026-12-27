@@ -672,11 +672,11 @@ async fn an_append_lost_to_a_database_outage_leaves_no_gap() {
         .fetch_one(&server.pool)
         .await
         .unwrap();
-    // Inserts into the log now take 2 seconds, leaving time to cut the
-    // database off in the middle of one.
+    // An insert into the log now takes until the database is cut off in the
+    // middle of it.
     sqlx::query(
         "CREATE FUNCTION slow_insert() RETURNS trigger LANGUAGE plpgsql AS
-         $$ BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$",
+         $$ BEGIN PERFORM pg_sleep(60); RETURN NEW; END $$",
     )
     .execute(&server.pool)
     .await
@@ -692,7 +692,16 @@ async fn an_append_lost_to_a_database_outage_leaves_no_gap() {
         let admin = admin.clone();
         let database = database.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let under_way = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                WHERE datname = $1 AND wait_event = 'PgSleep')";
+            while !sqlx::query_scalar::<_, bool>(under_way)
+                .bind(&database)
+                .fetch_one(&admin)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER DATABASE {database} ALLOW_CONNECTIONS false"
             )))

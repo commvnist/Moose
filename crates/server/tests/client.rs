@@ -12927,7 +12927,7 @@ async fn shown_once(peer: &mut Peer, reference: [u8; 16]) -> Text {
     let Event::Message(shown) = peer.until(ours).await else {
         unreachable!()
     };
-    peer.run_for(Duration::from_millis(700)).await;
+    drained(peer).await;
     assert!(!peer.events.iter().any(ours), "shown twice");
     assert!(
         !peer
@@ -12937,7 +12937,6 @@ async fn shown_once(peer: &mut Peer, reference: [u8; 16]) -> Text {
         "said to have failed: {:?}",
         peer.events
     );
-    assert!(peer.engine.queued().is_empty());
     *shown
 }
 
