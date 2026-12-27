@@ -1024,9 +1024,54 @@ start_stack() {
     make_page \
         && caddy_first \
         && compose up -d >> "$LOG" 2>&1 \
+        && restart_ill \
         && wait_healthy \
         && use_caddyfile \
         && use_file livekit livekit.yaml /etc/livekit.yaml
+}
+
+# Docker starts a part again that ended, but not one that runs and no longer
+# answers. A database that answers "not yet" is putting itself right after a
+# power cut, and needs the time. The parts that need another are left until that
+# one is well: it may be all that is wrong with them.
+restart_ill() { # restart_ill [<checks that failed in a row> <seconds it runs already>]
+    local s c well code
+    well=1
+    for s in postgres valkey livekit moosed front; do
+        for c in $(containers "$s"); do
+            ! is_healthy "$c" || continue
+            if is_ill "$c" "${1:-1}" "${2:-0}" && { [ -n "$well" ] || [ "$s" = front ]; }; then
+                code=2
+                [ "$s" != postgres ] || { code=0; timeout 10 docker exec "$c" pg_isready -q -U moose -d moose 2>> "$LOG" || code=$?; }
+                if [ "$code" -gt 1 ]; then
+                    # shellcheck disable=SC2086 # setsid and its option, or nothing
+                    $HELD docker restart -t 30 "$c" >> "$LOG" 2>&1 && RESTARTED="$RESTARTED $s"
+                fi
+            fi
+            case "$s" in postgres | valkey) well="" ;; esac
+        done
+    done
+    return 0
+}
+RESTARTED=""
+is_ill() { # is_ill <container> <checks that failed in a row> <seconds it runs already>
+    local state
+    state="$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}} {{.State.Health.FailingStreak}}{{else}}- 0{{end}} {{.State.StartedAt}}' "$1" 2>/dev/null)" || return 1
+    # shellcheck disable=SC2086 # its words
+    set -- "$2" "$3" $state
+    [ "${3:-}/${4:-}" = running/unhealthy ] && [ "$5" -ge "$1" ] && [ $(($(date +%s) - $(seconds_of "$6"))) -ge "$2" ]
+}
+
+# Each minute: one that hasn't answered for some minutes. At most once in ten
+# minutes, as it may be the machine that is too slow.
+restart_stuck() {
+    [ -n "$(docker ps -q --filter health=unhealthy --filter label=com.docker.compose.project=moose 2>/dev/null)" ] || return 0
+    (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
+    ! was_cut_off || return 0
+    lock
+    restart_ill 20 600
+    unlock
+    [ -z "$RESTARTED" ] || { tell restarted "$(date -u +%FT%TZ)$RESTARTED"; ok "Started again, as it no longer answered:$RESTARTED"; }
 }
 
 # The page strangers get in private mode, an empty file that Caddy serves as it
@@ -1098,7 +1143,7 @@ tell_it() {
         line backup-weeks "$(backup_weeks)"
         line encrypted "$(has_key && echo yes || echo no)"
         ! are_away || line away yes
-        for name in no-look asked-nothing call-nights updated update-failed update-stuck backup-failed copied copy-failed undone; do line "$name" "$(still "$name")"; done
+        for name in no-look asked-nothing call-nights updated update-failed update-stuck backup-failed copied copy-failed undone restarted; do line "$name" "$(still "$name")"; done
         line gap "$(gap_until "$now")"
         df -Pk "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" "$DIR" 2>/dev/null \
             | awk 'NR > 1 { share = $5 + 0; if (share >= used) { used = share; free = int($4 / 1024) } } END { if (NR > 1) printf "disk-used-percent: %d\ndisk-free-mb: %d\n", used, free }'
@@ -4265,8 +4310,11 @@ look_at_recover() {
 
 # Docker's side: each of the containers.
 look_at_parts() {
-    local s c what well
+    local s c what well i said
     well=0
+    # Just after the machine started, they are on their way.
+    i=0
+    while [ "$i" -lt 30 ] && docker ps --filter label=com.docker.compose.project=moose --format '{{.Status}}' 2>/dev/null | grep -q 'health: starting'; do i=$((i + 1)); sleep 1; done
     set -- postgres:database valkey:"link between server processes" livekit:"call server" moosed:server caddy:"web server (HTTPS)"
     ! shares "$DIR" || set -- "$@" front:"way in on port 443"
     for s in "$@"; do
@@ -4277,12 +4325,15 @@ look_at_parts() {
         elif [ "$(docker inspect -f '{{.State.Status}}' "$c")" != running ]; then
             wrong "The $what doesn't run ($s: $(docker ps -a --filter "id=$c" --format '{{.Status}}'))" "To start it: sudo $MOOSE start. Why it stopped: sudo $MOOSE logs $s"
         elif ! is_healthy "$c"; then
-            wrong "The $what runs but isn't well ($s)" "If it stays so for a minute: sudo $MOOSE logs $s"
+            wrong "The $what runs but doesn't answer ($s)" "To start it again: sudo $MOOSE start. What it says: sudo $MOOSE logs $s"
         else
             well=$((well + 1))
         fi
     done
     [ "$well" != $# ] || ok "All $# parts run: database, process link, call server, server, web server$(! shares "$DIR" || echo ", way in on port 443")"
+    said="$(told restarted)"
+    [ -z "$said" ] || [ $(($(date +%s) - $(seconds_of "${said%% *}"))) -gt 604800 ] \
+        || attention "On $(day_of "${said%% *}") a part no longer answered and was started again: ${said#* }" "If it happens again, the machine may be too small or too busy. What it said then: sudo $MOOSE logs"
     shares "$DIR" || say_unshared
     ! shares "$DIR" || ! docker logs --since 24h "$(container front)" 2>&1 | grep -q 'port 443 is as full as it may be' \
         || attention "Port 443 was as full as it may be in the last 24 hours. Connections that did nothing were closed for others" "If it goes on, someone may be keeping many open on purpose, or the server has more people than one machine can take."
@@ -4669,7 +4720,7 @@ main() {
     name_command
     command="${1:-help}"
     # Each minute, so before anything else is looked at.
-    [ "${command#--}" != asked ] || { asked_for; exit 0; }
+    [ "${command#--}" != asked ] || { restart_stuck; asked_for; exit 0; }
     is_handed_over || { say_shown; [ "$command" = doctor ] || ! is_undone || warn "$(undone_link)"; }
     [ "$#" = 0 ] || shift
     case "${command#--}" in

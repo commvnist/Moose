@@ -158,6 +158,27 @@ rm "$WORK/stack/filler"
 : > "$WORK/stack/asked/backup"; rm -f "$WORK/stack/.asked-backup"
 does_here backup
 
+# A part that runs and no longer answers: Docker starts only one that ended.
+stops_answering() {
+    docker kill -s STOP moose-moosed-1 > /dev/null
+    i=0
+    until [ "$(docker inspect -f '{{.State.Health.Status}}' moose-moosed-1)" = unhealthy ]; do i=$((i + 1)); [ "$i" -lt 120 ] || { echo "FAIL a stopped server passes for a healthy one"; exit 1; }; sleep 1; done
+}
+started="$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)"
+stops_answering
+minute
+check "a server that didn't answer for a moment is left alone" "[ \"\$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)\" = '$started' ]"
+# As if that had gone on for minutes.
+sed 's/restart_ill 20 600/restart_ill 3 1/' "$WORK/stack/install.sh" > "$WORK/sooner.sh"
+MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
+check "one that goes on not answering is started again, and doctor says so" "docker exec moose-moosed-1 moosed status | grep -q 'database: ok' && told restarted | grep -q 'Z moosed\$' && doctor_says 'a part no longer answered and was started again: moosed'"
+stops_answering
+check "doctor says how to start one that doesn't answer" "doctor_says 'The server runs but doesn.t answer (moosed)' && doctor_says 'To start it again: sudo moose start'"
+does_here start
+check "and that works" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
+docker ps -q --filter label=com.docker.compose.project=moose | xargs docker restart > /dev/null
+check "just after a start, doctor waits for the parts to be up" "moose_here doctor > '$WORK/out' 2>&1 && ! grep -q 'doesn.t answer' '$WORK/out'"
+
 # A full disk is when somebody needs the commands most.
 MOOSE_RELEASE="$WORK/r2" does_here update
 : > "$WORK/stack/last.log"
@@ -318,4 +339,4 @@ check "after a rollback it stays where it is at night too" "runs 99.4.0 && [ \"\
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 62 63
+ends_well care 67 68
