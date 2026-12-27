@@ -5085,6 +5085,40 @@ impl Meddler {
         self.submit(submit).await;
     }
 
+    /// Starts the group anew with everybody, whom it welcomes without the
+    /// keys above them in its tree.
+    async fn replace_without_keys(&mut self, channel: u64) {
+        self.group = None;
+        let entries = self.raw.entries().await.unwrap();
+        let readers = readers_at(&entries, channel, entries.len() as u64 - 1);
+        let me = self.device.device_key();
+        let mut packages = std::collections::BTreeMap::new();
+        for device in readers.devices.keys().filter(|d| **d != me) {
+            packages.insert(*device, self.claim(*device).await);
+        }
+        let epoch = self.commits(channel, 0).await.epoch;
+        (self.device.renews, self.device.withholds) = (true, true);
+        let mut group = (self.device)
+            .create_group(channel, epoch, readers.head)
+            .unwrap();
+        let commit = (self.device)
+            .reconcile(&mut group, &readers, &|d| packages.get(d).cloned(), true)
+            .unwrap()
+            .unwrap();
+        (self.device.renews, self.device.withholds) = (false, false);
+        group.delete(&self.device).unwrap();
+        let submit = pb::SubmitCommit {
+            channel,
+            epoch,
+            commit: commit.commit,
+            welcome: commit.welcome.unwrap(),
+            tree: commit.tree.unwrap(),
+            head_sequence: readers.head.sequence,
+            ..Default::default()
+        };
+        self.submit(submit).await;
+    }
+
     /// Replaces the group by one that no device can join.
     async fn replace_by_nothing(&mut self, channel: u64) {
         let epoch = self.commits(channel, 0).await.epoch;
@@ -5172,6 +5206,34 @@ async fn whoever_may_remove_members_is_told_who_sent_what_nobody_can_read() {
         assert_eq!(told_who_sent(&bob_peer), []);
         assert_eq!(told_of_place(&owner_peer, general).1, []);
     }
+}
+
+/// Such a group would work until somebody changes it who does nothing wrong.
+#[tokio::test]
+async fn a_group_that_gives_its_members_too_few_keys_is_replaced_and_its_starter_named() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+    for round in 0..2 {
+        assert_eq!(told_who_sent(&owner_peer), []);
+        meddler.replace_without_keys(general).await;
+        let began = meddler.commits(general, 0).await.start;
+        for (n, from) in [&mut owner_peer, &mut bob_peer].into_iter().enumerate() {
+            let now = from.clock();
+            let text = format!("round {round}, {n}");
+            from.engine.send_text(general, &text, now);
+        }
+        let mut secs = 0;
+        while !(owner_peer.heard(&format!("round {round}, 1"))
+            && bob_peer.heard(&format!("round {round}, 0")))
+        {
+            assert!(secs < 120, "still waiting");
+            pass(&mut owner_peer, &mut bob_peer, 2).await;
+            secs += 2;
+        }
+        assert!(meddler.commits(general, 0).await.start > began);
+    }
+    assert_eq!(told_who_sent(&owner_peer), [(meddler.id, 2)]);
+    assert_eq!(told_who_sent(&bob_peer), []);
 }
 
 /// Lets `secs` pass on each peer's clock, as both run on.
