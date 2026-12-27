@@ -1470,12 +1470,7 @@ mod tests {
         let failed = |why: &str| Err(std::io::Error::other(why.to_string()));
         let private = || Ok(vec!["10.0.0.1".parse().unwrap()]);
         let none = || failed("failed to lookup address information: Name or service not known");
-        for (found, takes) in [
-            (private(), 1),
-            (none(), 40),
-            (none(), 900),
-            (Ok(vec![]), 3),
-        ] {
+        for (found, takes) in [(private(), 1), (none(), 40), (none(), 900), (Ok(vec![]), 3)] {
             let (names, asked) = (Names::default(), tokio::time::Instant::now());
             let look = async move {
                 tokio::time::sleep(Duration::from_millis(takes)).await;
@@ -1483,12 +1478,19 @@ mod tests {
             };
             assert!(names.only_private_by("ada", "a.example", look).await);
             let took = asked.elapsed();
-            assert!(took >= SAID_EACH && took < SAID_EACH + Duration::from_millis(5), "{took:?}");
+            assert!(
+                took >= SAID_EACH && took < SAID_EACH + Duration::from_millis(5),
+                "{took:?}"
+            );
         }
         // Where no name server answers, nothing is known of the name.
         let again = "failed to lookup address information: Temporary failure in name resolution";
         let look = async move { failed(again) };
-        assert!(!Names::default().only_private_by("ada", "a.example", look).await);
+        assert!(
+            !Names::default()
+                .only_private_by("ada", "a.example", look)
+                .await
+        );
     }
 
     /// Whether anything connects to `listener` within 200 ms.
