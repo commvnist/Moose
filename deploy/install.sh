@@ -1230,6 +1230,15 @@ restart_stuck() {
     [ -z "$RESTARTED" ] || { tell restarted "$(date -u +%FT%TZ)$RESTARTED"; ok "Started again, as it no longer answered:$RESTARTED"; }
 }
 
+# Each minute while it is said that the certificate wasn't renewed: once it was,
+# that is no longer said.
+look_if_renewed() {
+    local seen
+    [ -n "$(told certificate-ends)" ] || return 0
+    seen="$(certificate "$(setting MOOSE_DOMAIN)")"
+    if [ -n "$seen" ] && [ "${seen#* }" -ge 25 ]; then tell; fi
+}
+
 # The page strangers get in private mode, an empty file that Caddy serves as it
 # would any. Caddy tells its time, so that isn't the same on every server: it is
 # worked out from this one's own secret, and so comes out the same after a
@@ -1296,7 +1305,9 @@ tell_it() {
         say_offer
         say_behind
         last="$(certificate "$(setting MOOSE_DOMAIN)")"
-        [ -z "$last" ] || [ "${last#* }" -ge 25 ] || line certificate-ends "$(date -u -d "@${last% *}" +%FT%TZ)"
+        # One that can't be seen now, as the web server is down, say, isn't renewed for that.
+        if [ -z "$last" ]; then [ "$(setting MOOSE_TLS)" = internal ] || line certificate-ends "$(still certificate-ends)"
+        elif [ "${last#* }" -lt 25 ]; then line certificate-ends "$(date -u -d "@${last% *}" +%FT%TZ)"; fi
         [ ! -f "$DIR/.held" ] || line held yes
         ! asks_on || line buttons on
         if is_nightly_on; then line nightly yes; line backup-at "$(nightly_at)"; else line nightly no; fi
@@ -5085,7 +5096,7 @@ main() {
     name_command
     command="${1:-help}"
     # Each minute, so before anything else is looked at.
-    [ "${command#--}" != asked ] || { end_cut_off; restart_stuck; asked_for; exit 0; }
+    [ "${command#--}" != asked ] || { end_cut_off; restart_stuck; look_if_renewed; asked_for; exit 0; }
     is_handed_over || { say_shown; [ "$command" = doctor ] || ! is_undone || warn "$(undone_link)"; }
     [ "$#" = 0 ] || shift
     case "${command#--}" in
