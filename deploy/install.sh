@@ -147,6 +147,17 @@ only_text() { LC_ALL=C sed -u 's/\x1b\[[0-9;]*m//g; s/[\x01-\x08\x0b-\x1f\x7f]//
 # The last line of what a command said.
 last_line() { only_text | grep -v -e '^[[:space:]]*$' -e '^age: report unexpected' | tail -n 1 | cut -c 1-300; }
 
+# What a program in a container says goes to the log if there's room for it. One
+# whose words can't be written counts as failed, though it did what it was told,
+# so it never writes to a full disk itself.
+noted() { # noted <command> [<its arguments>]
+    local said code
+    code=0
+    said="$("$@" 2>&1 > /dev/null)" || code=$?
+    { [ -z "$said" ] || printf '%s\n' "$said" >> "$LOG"; } 2> /dev/null || :
+    return "$code"
+}
+
 ask() { # ask <question>: the answer typed at the terminal, or fails without one
     local answer
     { printf '%s ' "$1" > /dev/tty; } 2>/dev/null || return 1
@@ -1511,13 +1522,13 @@ caddy_first() {
 # container goes on holding the one it started with, so that one doesn't
 # say what Caddy runs from; telling Caddy again what it has changes nothing.
 use_caddyfile() {
-    compose exec -T caddy caddy reload --config - --adapter caddyfile < "$DIR/Caddyfile" >> "$LOG" 2>&1 && return 0
+    noted compose exec -T caddy caddy reload --config - --adapter caddyfile < "$DIR/Caddyfile" && return 0
     # One that answers goes on as it was: it refused the file, or couldn't run
     # by it, as with a port that's taken. It listens on 127.0.0.1 alone.
     ! compose exec -T caddy wget -q -O /dev/null http://127.0.0.1:2019/config/ 2>/dev/null || return 1
     # One told not to answer (`admin off`) has to start again.
     if compose exec -T caddy true 2>/dev/null; then
-        compose exec -T caddy caddy adapt --config - --adapter caddyfile < "$DIR/Caddyfile" 2>> "$LOG" >/dev/null || return 1
+        noted compose exec -T caddy caddy adapt --config - --adapter caddyfile < "$DIR/Caddyfile" || return 1
     fi
     use_file caddy Caddyfile /etc/caddy/Caddyfile
 }
@@ -4430,8 +4441,8 @@ Nothing was changed." ;;
     no_interrupt
     doing "Telling the server that its database went back"
     stop_server || fail "$(no_room) $SAFE"
-    postgres psql -U moose -d moose -v ON_ERROR_STOP=1 -q -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 \
-        || said="$(last_line < "$LOG")"
+    noted postgres psql -U moose -d moose -v ON_ERROR_STOP=1 -q -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" \
+        || { said="$(last_line < "$LOG")"; said="${said:-the database refused it}"; }
     SAFE="Messages and files are untouched. Run the same command again to finish."
     start_marked || fail "The server didn't start. $(why_not) It is tried again by itself. $SAFE"
     [ -z "${said:-}" ] || fail "That didn't work: $said. Your server runs as before."
