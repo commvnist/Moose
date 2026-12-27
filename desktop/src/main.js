@@ -27,7 +27,7 @@ import {
   webContents,
 } from "electron";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -45,6 +45,7 @@ import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from 
 import { makePreview, pinnedFetch } from "./preview.js";
 import { FILE_MS, Installs, ownFile, UPDATED_ARG } from "./install.js";
 import { selfUpdate } from "./selfUpdate.js";
+import { RAN, triedIn } from "./trial.js";
 import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
 import { visit } from "./visitor.js";
 import { checkServer, LATE_MS, serverAt, WAY, WHOLE_MS, withinLimit } from "./webcheck.js";
@@ -985,6 +986,23 @@ if (process.platform === "win32" && app.isPackaged) app.setAppUserModelId(WINDOW
 // each line would then be an error, told in a dialog.
 for (const out of [process.stdout, process.stderr]) out.on("error", () => {});
 
+/// This start is only to show that the version runs here (trial.js): with the
+/// app's own pages and window, but unseen, apart from what the person has, and
+/// asking no address for anything.
+async function tryOut(/** @type {string} */ folder) {
+  await app.whenReady();
+  app.setName(APP);
+  session.defaultSession.setSpellCheckerEnabled(false);
+  await serveApp(session.defaultSession);
+  const window = new BrowserWindow({ ...LEAST, show: false, webPreferences: PAGE });
+  window.once("ready-to-show", () => {
+    writeFileSync(path.join(folder, RAN), app.getVersion());
+    app.exit();
+  });
+  window.webContents.on("render-process-gone", () => app.exit(1));
+  await window.loadURL(SETUP_URL);
+}
+
 /// Another start has the app, or something keeps it from starting: a word
 /// then, as it would only seem to do nothing. True once it may start after all.
 function mayStart() {
@@ -1007,7 +1025,14 @@ function mayStart() {
   return false;
 }
 
-if (mayStart()) {
+const trial = triedIn(process.argv);
+if (trial) {
+  app.setPath("userData", trial);
+  tryOut(trial).catch((error) => {
+    console.error(`doesn't run: ${error}`);
+    app.exit(1);
+  });
+} else if (mayStart()) {
   /** @type {BrowserWindow | null} */
   let win = null;
   let quitting = false;
@@ -1257,6 +1282,13 @@ if (mayStart()) {
     take(linkFromAppLink(url));
   });
   app.on("before-quit", () => (quitting = true));
+  // A version that is just being tried is given up first, and stays ready.
+  app.on("will-quit", (event) => {
+    const over = updates?.ends();
+    if (!over) return;
+    event.preventDefault();
+    void over.finally(() => app.quit());
+  });
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
   });
@@ -1309,7 +1341,7 @@ if (mayStart()) {
           },
         });
         const { hidden: wasHidden, leaving } = await updates.start(() => !pending, () => hidden && !opened);
-        if (leaving) return;
+        if (leaving || quitting) return;
         if (process.argv.includes(UPDATED_ARG)) hidden = TRAY && wasHidden;
       }
       // Windows takes the scheme at run time; macOS and Linux from the
