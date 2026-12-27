@@ -195,6 +195,22 @@ async fn a_space_never_founded_is_swept_after_a_day() {
     );
 }
 
+/// Nobody is told that a conversation is gone because the database can't be
+/// asked for it now, nor because this process doesn't serve it yet.
+#[tokio::test]
+async fn a_space_that_cant_be_read_now_isnt_said_to_be_missing() {
+    let (server, _alice, _a, _bob, mut b, space) = group_with_bob().await;
+    server.app.spaces.forget(space).await;
+    let rename = async |sql: &'static str| {
+        sqlx::query(sql).execute(&server.pool).await.unwrap();
+    };
+    rename("ALTER TABLE spaces RENAME TO spaces_away").await;
+    let refused = b.open_space(space).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::Internal);
+    rename("ALTER TABLE spaces_away RENAME TO spaces").await;
+    assert!(b.open_space(space).await.unwrap().member);
+}
+
 /// One stored as the database went away: its maker never heard of it, and
 /// nothing here loaded it.
 #[tokio::test]
