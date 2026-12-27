@@ -649,16 +649,41 @@ the channels' encryption again, which takes some seconds, and go on.
 
 **What waits until then:** new members and any other change to members,
 channels or roles. A change taken too early would have the place of a lost
-one, which then couldn't come back. The app keeps such a change and sends it
-again by itself. Whoever opens an invite reads that the server was put back
-to a backup and is still collecting what changed since. Messages don't wait.
+one, which then couldn't come back. So these are refused for now:
+
+- removing and banning people, and moderators' deletions of others' messages;
+- leaving, and so deleting an account: the app says so at once and doesn't
+  delete the account, though it may have left other places already;
+- changing keys, and listing a new device: until it is listed, that device
+  can't read anything. Its app goes on trying;
+- joining. Whoever opens an invite reads that the server was put back to a
+  backup and is still collecting what changed since. Friends added to a group
+  get in by themselves later.
+
+With anything else that somebody does, the app tries for up to five minutes
+and then says that the server is still collecting. Make the change again after
+that: it isn't kept. Messages don't
+wait. Nor does anything where the server only noticed that its database was
+put in place by hand, until you say `sudo moose restored yes`.
+
+**To keep somebody out at once meanwhile,** suspend their account:
+`sudo moose accounts suspend <name>`. That works at any time for accounts on
+this server. But look at "Before you delete or suspend an account again" below
+first.
+
 Each community and conversation waits for itself:
 
 - until a minute after the first app connected that knew it as the backup
   has it or better, and until everything such an app knows of is back;
 - ten minutes after that app connected at the latest;
 - a day after the restore where no such app connects. An app that was last
-  open before the backup doesn't count.
+  open before the backup doesn't count, nor does a new device;
+- ten minutes after the restore where the backup holds only one member.
+
+So where you are the only one who still uses a community that has other
+members, open the app on a device that you used it on before the restore. If
+you only have a new one, its changes wait for that day, and nothing shortens
+it.
 
 **What to do, in this order:**
 
@@ -708,8 +733,9 @@ resume those first.
 **Before you delete or suspend an account again that the backup brought
 back,** open the app yourself, ask members to, and wait until the server
 takes changes again, as in step 1. If a community was offered to that person,
-or taken over by them, after the backup, the server refuses that change once
-the account is gone or suspended, and no later change comes back past it.
+or taken over by them, or they changed their keys, after the backup, the
+server refuses that change once the account is gone or suspended, and no later
+change comes back past it. If none of these happened, you needn't wait.
 
 Use the command rather than `pg_restore` or a copy of the disk. A restored
 server has to skip the message numbers given out since the backup, or
