@@ -1252,8 +1252,13 @@ is_ill() { # is_ill <container> <checks that failed in a row> <seconds it runs a
 
 # What the machine does each minute.
 each_minute() {
+    # Left by what was cut off as it had the server start again.
+    [ ! -e "$DIR/.stopping" ] || [ -e "$DIR/.stopped" ] || is_locked "$DIR/.lock" || rm -f "${DIR:?}/.stopping"
     if [ -e "$DIR/.stopped" ] && ! is_locked "$DIR/.lock"; then
-        any_runs || return 0
+        if ! any_runs; then
+            [ ! -e "$DIR/.stopping" ] || (exec 9> "$DIR/.lock" && flock -n 9 && end_stop) || :
+            return 0
+        fi
         # With the lock, as `moose stop` may be about to stop it.
         (exec 9> "$DIR/.lock" && flock -n 9 && started_by_hand) || :
     fi
@@ -1813,6 +1818,7 @@ no_longer_stopped() {
 # the one becomes the other by its name, and at no moment there is neither.
 to_be_started() {
     if was_cut_off; then rm -f "${DIR:?}/.stopped"; else mv -f "$DIR/.stopped" "$DIR/.changing" 2>> "$LOG" || return 1; fi
+    rm -f "${DIR:?}/.stopping"
     write_names "$DIR"
 }
 # The server first: a stop that is cut off before that didn't stop it, and one
@@ -1826,6 +1832,18 @@ stop_parts() {
     done
     return 0
 }
+# Of a stopped server, what a command that was cut off left running for nothing.
+# Without .stopping its owner started that, to look into the database, say.
+end_stop() {
+    is_stopped && surely_down || return 0
+    stop_parts || return 0
+    stop_is_done
+}
+stop_is_done() {
+    local seen
+    seen="$(docker ps -q --filter label=com.docker.compose.project=moose --filter label=com.docker.compose.oneoff=False 2>> "$LOG")" || return 0
+    [ -n "$seen" ] || rm -f "${DIR:?}/.stopping"
+}
 
 # Every mark there is, in this folder. Whatever stops the script, power or a
 # kill, the next command, the job each minute and the one at a start go by
@@ -1835,6 +1853,9 @@ stop_parts() {
 #   .stopped          stop, before it stops anything  start, and what changes what runs: by its new name,
 #                                                     .changing. Also where the server runs all the same,
 #                                                     and by stop, where Docker doesn't stop it or say so
+#   .stopping         stop, before .stopped;          stop, once no part runs; the job each minute, which
+#                     ensure_postgres, for a backup   stops them where that was cut off. It counts only
+#                     or restore of a stopped one     beside .stopped, and goes with it or a minute later
 #   .changing         switch, before the first file   switch, once it is seen to run; go_back likewise
 #     "edits" in      likewise, where .env was
 #     its 2nd line    changed by hand
@@ -1859,7 +1880,8 @@ stop_parts() {
 #                     was cut off waits for that too. One that only had to be
 #                     started is over, so that mark goes
 #   .stopped, and it runs: that is .changing with "start"
-#   .stopped, and Docker doesn't say: it stays, and nothing is started
+#   .stopped, and Docker doesn't say: it stays, and nothing is started. A `stop` that
+#                     can't tell leaves it too, if it was there before
 #   .restoring, or .changing without "start": all goes back to good/
 #   .changing with "start": what is there is started. No command waits for that
 #                     where the server runs or where it was tried before
@@ -2213,6 +2235,7 @@ ensure_postgres() {
     c="$(container postgres)"
     [ -n "$c" ] || return 1
     ! is_healthy "$c" || return 0
+    ! is_stopped || (umask 077; : > "$DIR/.stopping") 2>> "$LOG" || :
     docker start "$c" >> "$LOG" 2>&1 || return 1
     i=0
     until docker exec "$c" pg_isready -q -U moose -d moose 2>/dev/null; do
@@ -4678,7 +4701,7 @@ start() { # start [--at-boot]
 # server that can't be started, or a change that can't be undone, is no reason
 # to refuse that.
 stop() {
-    local said
+    local said code before
     need_tools
     need_server
     DOES=stop
@@ -4688,6 +4711,9 @@ stop() {
     ! is_half_restored || fail "A restore on this machine didn't finish, so there's no server to stop yet. Nothing was changed."
     SAFE="Messages and files are untouched."
     no_interrupt
+    before=""
+    [ ! -e "$DIR/.stopped" ] || before=1
+    (umask 077; : > "$DIR/.stopping") 2>> "$LOG" || :
     # Before anything stops, so that nothing starts it again meanwhile. An empty
     # file needs no room.
     is_stopped || put_text "$DIR/.stopped" "$(date -u +%FT%TZ)
@@ -4696,15 +4722,22 @@ start
         || fail "It couldn't be noted that the server is to stay stopped, so it wasn't stopped. $(no_room)"
     doing "Stopping the server"
     stop_parts || :
-    surely_down 20 || {
-        # Part of it may be stopped by now, or was before.
+    docker_is_up 20 || :
+    code=0
+    any_runs || code=$?
+    [ "$code" = 1 ] || {
         said="Docker didn't stop the server"
-        docker_is_up || said="Docker doesn't answer, so whether the server stopped can't be told"
+        if [ "$code" != 0 ]; then
+            said="Docker doesn't answer, so whether the server stopped can't be told"
+            [ -z "$before" ] || fail "$said. It was to stay stopped before, and that is still so. Once Docker runs (sudo systemctl start docker), run this again to be sure. $SAFE"
+        fi
+        # Part of it may be stopped by now, or was before.
         to_be_started || :
         fail "$said. $(last_line < "$LOG") It isn't kept stopped: whatever of it is down is started again by itself, or at once with: sudo $MOOSE start. To stop it, run this again. $SAFE"
     }
     # It only had to be started. One that says more is for `start` to undo.
     ! is_only_start || rm -f "${DIR:?}/.changing"
+    stop_is_done
     write_names "$DIR"
     # Docker's own note that these stay stopped has to be on the disk too.
     sync -f "$(docker info -f '{{.DockerRootDir}}')" 2>> "$LOG" || :
@@ -5483,7 +5516,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .wanted .minding .auto-update .seen asked .asked-backup .first .stopped .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .wanted .minding .auto-update .seen asked .asked-backup .first .stopped .stopping .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
