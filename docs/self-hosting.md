@@ -192,7 +192,7 @@ needed, not why.
 |---|---|
 | The last backup failed, or none was made for two days | `sudo moose doctor` says why and what helps |
 | The disk is 90, 95 or 99% full | Free some space or add a disk: once it's full, nobody can send |
-| The certificate wasn't renewed, with the day it ends | `sudo moose doctor` says why. Once it ends, nobody can use the server. The line goes a minute after it was renewed |
+| The certificate wasn't renewed, with the day it ends | `sudo moose doctor` says why. Once it ends, nobody who reaches the server directly can use it. The line goes a minute after it was renewed. It doesn't show where a proxy of yours in front has a certificate of its own |
 | The last backup wasn't copied to your other machine | `sudo moose doctor` |
 | The server noted nothing for some days | If it was only switched off: `sudo moose restored no`. If its disk was put back to an earlier state: `sudo moose restored yes` |
 | A change was cut off, so it was undone | `sudo moose doctor` shows how the server is now |
@@ -874,7 +874,9 @@ backup is made that night, for which the database runs a few minutes, and none
 after that until the server runs again, as nothing new is written. `doctor`
 says that you stopped it, and when. It also works on a server that is broken
 and doesn't start. `update`, `restore`, `rollback` and `set` start it where they
-change what it runs, and say so.
+change what it runs, and say so. A setting that only this machine reads, such as
+`MOOSE_BACKUP_TIME`, is saved without that. A start by hand, with `docker`, counts
+as `sudo moose start`.
 
 To people it is a server that is gone for a while: they read what is on their
 devices and can't send. If it stays away, other servers can

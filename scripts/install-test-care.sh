@@ -223,6 +223,26 @@ rmdir "$WORK/stack/.changing.new"; rm "$WORK/fails"
 check "where they can't be counted, it doesn't try each minute either" "[ \"\$(grep -c x '$WORK/tries')\" = 1 ] && [ \"\$(sed -n 3p '$WORK/stack/.changing')\" = 0 ]"
 does_here start
 
+# People can use the server, and only a part is still to be started: a command
+# doesn't wait for that.
+docker stop moose-livekit-1 >/dev/null
+printf '%s\nstart\n0\n' "$(date -u +%FT%TZ)" > "$WORK/stack/.changing"
+does_here backup
+check "a command goes on at once where the server runs, whatever is still to be started" "! grep -q -e 'doesn.t start' -e 'runs again' '$WORK/out' && [ \"\$(docker inspect -f '{{.State.Running}}' moose-livekit-1)\" = false ] && [ -e '$WORK/stack/.changing' ]"
+does_here start
+# It doesn't run, and doesn't start.
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$*" in *' up '*) echo 'no such luck' >&2; exit 1 ;; esac
+exec "$docker" "\$@"
+EOF
+only_stopped
+before="$(newest)"
+sleep 1
+(PATH="$WORK/stand-in:$PATH"; does_here backup) || exit 1
+check "where it doesn't run or start, that is said, and the command does its work" "[ '$before' != \"\$(newest)\" ] && grep -q 'doesn.t start. Messages' '$WORK/out' && [ \"\$(tried)\" = 1 ]"
+does_here start
+
 # Stopped on purpose, which nothing but `start` undoes.
 stays_stopped() { [ -e "$WORK/stack/.stopped" ] && [ -z "$(docker ps -q --filter label=com.docker.compose.project=moose)" ]; }
 backs_up_once() { # one backup of what was written until then, and no other
@@ -242,6 +262,9 @@ moose_here start --at-boot
 check "neither the job each minute nor a start of the machine starts it" stays_stopped
 check "it is backed up once more, and not each night" "backs_up_once && stays_stopped"
 check "doctor says that it was stopped on purpose, and finds nothing wrong" "moose_here doctor > '$WORK/out' 2>&1 && grep -q 'It was stopped on purpose' '$WORK/out' && ! grep -q '✗' '$WORK/out'"
+does_here set MOOSE_BACKUP_TIME=04:10
+check "a setting that only the machine reads is saved, and it stays stopped" "stays_stopped && [ \"\$(of_env BACKUP_TIME)\" = 04:10 ] && [ \"\$(of_env BACKUP_TIME '$WORK/stack/good')\" = 04:10 ] && [ -e '$WORK/stack/good/ran' ] && grep -q 'stays stopped' '$WORK/out'"
+does_here set MOOSE_BACKUP_TIME=03:30
 does_here start
 check "start starts it" "runs_with yes && [ ! -e '$WORK/stack/.stopped' ]"
 printf '%s\nstart\n3\n' "$(date -u +%FT%TZ)" > "$WORK/stack/.changing"
@@ -358,7 +381,7 @@ looks_again() { # the minutes after it, until all is well
     until [ ! -e "$WORK/stack/.changing" ]; do i=$((i + 1)); [ "$i" -lt 12 ] || { echo "it isn't seen to run"; return 1; }; sleep 5; touch -d '-65 minutes' "$WORK/stack/.changing"; minute; done
 }
 MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
-check "one that goes on not answering is restarted, and looked at again" "[ -e '$WORK/stack/.changing' ] && flock -n '$WORK/stack/.lock' true && looks_again"
+check "one that goes on not answering is restarted, and looked at again" "[ \"\$(tried)\" = 1 ] && flock -n '$WORK/stack/.lock' true && looks_again"
 check "one that goes on not answering is started again, and doctor says so" "docker exec moose-moosed-1 moosed status | grep -q 'database: ok' && told restarted | grep -q 'Z moosed\$' && doctor_says 'a part no longer answered and was started again: moosed'"
 # The one door to everything, which needs neither the server nor the database to be well.
 hangs valkey
@@ -557,4 +580,4 @@ check "a power cut brings back no readable backup that was encrypted" none_reada
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 101 102
+ends_well care 104 105
