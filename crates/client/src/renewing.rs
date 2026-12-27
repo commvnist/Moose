@@ -32,7 +32,8 @@ pub(crate) struct Renewing {
     rights: u64,
 }
 
-/// Whether `change` is such an entry.
+/// Whether `change` is such an entry. A person's own changes always say
+/// something.
 pub(crate) fn only_renews(change: &Change) -> bool {
     matches!(change, Change::SetCommunity(c) if *c == pb::SetCommunity::default())
 }
@@ -111,6 +112,13 @@ impl Engine {
         self.changes
             .push_back(Change::SetCommunity(pb::SetCommunity::default()).into());
         self.submit_next();
+    }
+
+    /// One not sent, or whose answer was lost, isn't kept for the next
+    /// connection: the server asks again there if none landed.
+    pub(crate) fn renewing_disconnected(&mut self) {
+        self.renewing = None;
+        self.changes.retain(|asked| !only_renews(&asked.change));
     }
 
     /// The entry was taken, or refused: the server asks again if it must.
@@ -234,5 +242,22 @@ mod tests {
         assert!(r.e.events.is_empty(), "{:?}", r.e.events);
         assert_eq!(after(&mut r, 60_000), []);
         assert_eq!(asked(&mut r), empty());
+    }
+
+    #[test]
+    fn one_whose_answer_was_lost_is_written_again_only_if_asked_and_it_never_landed() {
+        for landed in [false, true] {
+            let mut r = Read::owned();
+            assert_eq!(asked(&mut r), empty());
+            r.e.disconnected();
+            if landed {
+                let me = r.owner_key();
+                r.write(&me, empty().remove(0), None);
+            }
+            r.e.signed_in = true;
+            assert_eq!(after(&mut r, 60_000), []);
+            let again = if landed { vec![] } else { empty() };
+            assert_eq!(asked(&mut r), again, "landed: {landed}");
+        }
     }
 }

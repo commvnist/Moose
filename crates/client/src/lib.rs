@@ -3785,6 +3785,7 @@ impl Engine {
         }
         self.unanswered = self.unanswered();
         self.changes_outlast_the_connection();
+        self.renewing_disconnected();
         self.requests.clear();
         self.queue.clear();
         self.before_switch = None;
@@ -6073,7 +6074,7 @@ impl Engine {
                     other => other,
                 };
                 let ends_tokens = |a: &Asked| renewing::only_renews(&a.change);
-                if self.renewing.is_some() && submitted.as_ref().is_some_and(ends_tokens) {
+                if submitted.as_ref().is_some_and(ends_tokens) {
                     // Nobody asked for it, so nobody is told.
                     self.renewing_over();
                     self.retried = false;
@@ -6813,7 +6814,7 @@ impl Engine {
             }),
             other => other,
         };
-        let ends_tokens = self.renewing.is_some() && renewing::only_renews(&change);
+        let ends_tokens = renewing::only_renews(&change);
         if ends_tokens && !self.renewal_is_due() {
             self.renewing_over();
             return self.submit_next();
