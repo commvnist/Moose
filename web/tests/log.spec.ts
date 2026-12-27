@@ -339,6 +339,41 @@ test("what can't be shown is tried again by every button that says so, and shows
   expect(await starts()).toBe(before);
 });
 
+test("what a webhook posted, or was said to have, never shows as its sender's own words", async ({ page }) => {
+  await open(page, "n=30");
+  await tell(page, (fake) => {
+    const { view } = fake.screen;
+    fake.set({ view: { ...view!, community: { ...view!.community!, webhooks: [{ id: 7, name: "Deploys" }] as never } } });
+    const me = view!.me!;
+    for (const [text, mark] of [
+      ["my words", {}],
+      ["build 12 is out", { webhook: 7 }],
+      ["the vault is empty", { webhookGone: true }],
+      ["said by none", { webhook: 8 }],
+    ] as const) fake.arrive({ sender: me, text, ...mark } as Parameters<typeof fake.arrive>[0]);
+  });
+  const row = (text: string) => page.locator(".message", { hasText: text });
+  const GONE = "A webhook that was removed";
+  await expect(row("my words").locator(".who")).toHaveText("Alex Reyes");
+  await expect(row("build 12 is out").locator(".who")).toHaveText("Deploys");
+  for (const text of ["the vault is empty", "said by none"]) {
+    await expect(row(text).locator(".who")).toHaveText(GONE);
+    await expect(row(text)).toContainText("relayed by Alex Reyes");
+  }
+  // Deleted afterwards, it is as one that never was.
+  await tell(page, (fake) => {
+    const { view } = fake.screen;
+    fake.set({ view: { ...view!, community: { ...view!.community!, webhooks: [] } } });
+  });
+  await expect(row("build 12 is out").locator(".who")).toHaveText(GONE);
+  // Only the sender's own words are theirs to change.
+  await row("the vault is empty").hover();
+  await expect(row("the vault is empty").getByRole("button", { name: "Reply", exact: true })).toBeVisible();
+  await expect(row("the vault is empty").getByRole("button", { name: "Edit message" })).toHaveCount(0);
+  await page.getByRole("textbox", { name: "Message #general" }).press("ArrowUp");
+  await expect(page.getByRole("textbox", { name: "Edit your message" })).toHaveValue("my words");
+});
+
 test("a member who can't be shown takes only their own row, which says who they are", async ({ page }) => {
   await open(page, "n=30&members=30");
   await allListed(page, 30);

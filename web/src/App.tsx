@@ -133,7 +133,7 @@ import { Composer, type ComposerHandle, type Written } from "./log/Composer";
 import { deliver, forget, ownOf, useOwn, type Own } from "./log/own";
 import { FileCard } from "./log/Files";
 import { Asking, failureOf, NotSent, type RowActions } from "./log/MessageRow";
-import { LoneMessage, Messages, webhookName, type Common, type Entry, type MessagesHandle } from "./log/Messages";
+import { LoneMessage, Messages, ownWords, webhookName, type Common, type Entry, type MessagesHandle } from "./log/Messages";
 import type { FileRef } from "./log/opened";
 import { Listing } from "./log/listing";
 import { pendingShown, rowKey } from "./log/rows";
@@ -5069,7 +5069,7 @@ function Conversation({
   }
 
   function editLast(): boolean {
-    const mine = messages.findLast((m) => m.message.sender === me && m.message.webhook == null && m.text && m.message.ref && !m.message.call);
+    const mine = messages.findLast((m) => m.message.sender === me && ownWords(m.message) && m.text && m.message.ref && !m.message.call);
     if (!mine) return false;
     setEditing(rowKey(mine.message));
     list.current?.reveal(mine.message.id, "least");

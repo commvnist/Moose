@@ -1207,6 +1207,10 @@ export interface ChatMessage {
   known?: boolean;
   /// A webhook's post its sender relayed: shown under the webhook's name.
   webhook?: number | null;
+  /// Its sender sent it as a webhook's post, but there is no such webhook, or
+  /// none they may relay: never shown as their own words. A `webhook` that is
+  /// on the community's list no more is shown the same.
+  webhookGone?: boolean;
   /// A command for this bot (hex), which only the bot can read.
   commandFor?: string | null;
   /// A conversation's call it stands for, from its sender: shown as a
@@ -1946,7 +1950,7 @@ export interface Draft {
   text: string;
   /// A forum post's.
   title?: string;
-  replyTo?: Pick<ChatMessage, "id" | "sender" | "ref" | "webhook">;
+  replyTo?: Pick<ChatMessage, "id" | "sender" | "ref" | "webhook" | "webhookGone">;
   files?: number;
   /// Not a field's, but an edit not taken yet, or not at all: the worker's
   /// own (`KeptEdit`).
