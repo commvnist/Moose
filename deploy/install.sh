@@ -2555,7 +2555,7 @@ update() { # update [--newest] [--releases]
             # The rollback's MOOSE_IMAGE names one version for good; this
             # puts back what was there before it.
             sed -i '/^MOOSE_IMAGE=/d' "$NEXT/.env"
-            sed -n '2{/./p;}' "$DIR/.held" >> "$NEXT/.env"
+            sed -n '2{/^MOOSE_IMAGE=/p;}' "$DIR/.held" >> "$NEXT/.env"
             : > "$NEXT/.newest"
         fi
         if is_held; then refuse_while_held; else
@@ -3829,6 +3829,14 @@ take_held() { # take_held <the backup's folder> <release, or nothing for an own 
     agree "Is that right?"
 }
 
+# What a backup's .held says, line by line. No key shows who wrote it, and its
+# second line goes into .env once the server follows new versions again.
+say_held() { # say_held <.held>
+    sed -n '1{s/[^A-Za-z0-9 -]//g;p;}' "$1" | grep . || echo "a day that isn't known"
+    sed -n '2s/^\(MOOSE_IMAGE=[A-Za-z0-9./:@_-]*\)$/\1/p' "$1" | grep . || echo
+    sed -n '3{/^release$/p;}' "$1"
+}
+
 restore_new() { # restore_new <folder>
     local f was now image follows held keeps ran older
     held="$1/.held" older=1
@@ -3898,7 +3906,7 @@ restore_new() { # restore_new <folder>
     # shellcheck disable=SC2086 # a list of names
     put_in_place $STACK $TOOLS
     if [ -z "$keeps" ]; then rm -f "${DIR:?}/.held"
-    elif [ -n "$held" ] && [ "$held" != "$DIR/.held" ]; then put_text "$DIR/.held" "$(cat "$held")" || fail "$(no_room) $SAFE"; fi
+    elif [ -n "$held" ] && [ "$held" != "$DIR/.held" ]; then put_text "$DIR/.held" "$(say_held "$held")" || fail "$(no_room) $SAFE"; fi
     # What its owner chose goes along, but not onto a server that has a choice.
     case "$(cat "$1/.auto-update" 2>/dev/null)" in on) f=on ;; off) f=off ;; *) f="" ;; esac
     [ -z "$f" ] || [ -e "$NIGHTLY_UPDATES" ] || put_text "$NIGHTLY_UPDATES" "$f" || fail "$(no_room) $SAFE"

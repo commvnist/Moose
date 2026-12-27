@@ -62,6 +62,8 @@ printf 'FROM %s\nUSER 0\nRUN : > /usr/local/bin/moosed\nUSER 10001\n' "$IMAGE" |
 does "$WORK/r2" update
 check "an image that is here without its programs is loaded anew" "runs_version 99.1.0"
 check "an update takes the next signed release, with its script" "runs_version 99.1.0 && cmp -s '$WORK/r2/install.sh' '$WORK/stack/install.sh' && [ \"\$(docker images --format '{{.Tag}}' moose-release)\" = 99.1.0 ]"
+does "$WORK/r2" backup
+cp -a "$(newest)" "$WORK/not-held"
 does "$WORK/r2" rollback
 check "a rollback goes back a release" "runs_version 99.0.0"
 
@@ -85,6 +87,16 @@ check "a rollback with the data of then takes the key" "runs_version 99.0.0 && [
 cp -a "$sealed" "$WORK/held"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
 rm -rf "$WORK/stack" "$WORK/enough"
+# Nothing encrypts .held and version: whoever can write into the folder may add
+# them. The settings say that it wasn't held.
+printf '1 Jan 2026\nMOOSE_IMAGE=moose-release:99.0.0\nrelease\n' > "$WORK/not-held/.held"
+echo 99.0.0 > "$WORK/not-held/version"
+(script="$WORK/r2/install.sh"; unattended "$WORK/r2" restore "$WORK/not-held" --yes --skip-dns-check)
+check "a backup that wasn't held gets the newest version, whatever is put beside it" "runs_version 99.1.0 && [ ! -e '$WORK/stack/.held' ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
+(cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
+rm -rf "$WORK/stack" "$WORK/not-held"
+# A line that isn't what the server followed, which would end in its settings.
+sed -i '2s/.*/COMPOSE_FILE=elsewhere.yaml/' "$WORK/held/.held"
 # What a release runs from is signed, wherever the backup was meanwhile.
 cp -a "$WORK/held" "$WORK/held-other"
 echo '# another' >> "$WORK/held-other/compose.yaml"
@@ -105,6 +117,7 @@ wait "$cut" 2>/dev/null || :
 touch "$WORK/enough" && wait "$watching"
 check "an encrypted backup of a held server sets it up on a new machine" "runs_version 99.0.0 && [ \"\$(of_note)\" = 'while held' ] && cmp -s '$WORK/r3/install.sh' '$WORK/stack/install.sh' && [ -s '$WORK/stack/.held' ] && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 check "the key showed in no process, output or file there" "[ ! -s '$WORK/names' ] && ! grep -rqaF '$key' '$WORK/stack' '$WORK/outs'"
+check "what a held server followed is taken from a backup only as such" "[ \"\$(sed -n '2p;3p' '$WORK/stack/.held' | tr '\n' ,)\" = ,release, ]"
 check "it says that strangers can see it" "grep -q 'Strangers can see this server' '$WORK/outs' && grep -q 'sudo .* private on' '$WORK/outs'"
 check "backups go on being encrypted with it" "cmp -s '$WORK/recipient' '$WORK/stack/backup-recipient'"
 (export MOOSE_IMAGE="$IMAGE"; refused "an unchecked image after a rollback" "moose update --newest" "$WORK/r2") || exit 1
@@ -174,4 +187,4 @@ if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; t
 fi
 check "an install over another server's data is refused" "grep -q \"still holds a server's data\" '$WORK/out9c'"
 
-ends_well releases 36
+ends_well releases 38
