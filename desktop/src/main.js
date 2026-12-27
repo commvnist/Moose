@@ -31,6 +31,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as later } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { APP } from "./name.js";
 import { idleClock } from "./idle.js";
@@ -241,6 +242,12 @@ function setCloseToTray(/** @type {boolean} */ on) {
   saveState();
   menu();
 }
+
+/// How long the app's end waits for the disk, and then for Chromium to write what it still has.
+const END_MS = 10_000;
+const FLUSH_MS = 500;
+/// Whether something of this process still waits for a file.
+const onDisk = () => process.getActiveResourcesInfo().some((one) => one.startsWith("FSReq"));
 
 /// Where Linux looks for programs to start at login.
 const autostartPath = () =>
@@ -1291,22 +1298,48 @@ else if (mayStart()) {
     take(linkFromAppLink(url));
   });
   app.on("before-quit", () => (quitting = true));
+  /// Whether the end goes ahead, and whether it waits for that.
+  let through = false;
+  let waits = false;
   // A version that is just being tried is given up first, and stays ready.
+  // What is being written is waited for, but not for good: a disk or a share
+  // that no longer answers would keep the app here without a window, and
+  // every later start would end for it.
   app.on("will-quit", (event) => {
     ends = true;
+    if (through) return;
     const over = updates?.ends();
-    if (!over) return;
+    if (!waits && !over && !onDisk()) return;
     event.preventDefault();
-    // Electron takes no other word to end before this event is over.
-    void over.finally(() => setImmediate(() => app.quit()));
+    if (waits) return;
+    waits = true;
+    void (async () => {
+      const last = performance.now() + END_MS;
+      await Promise.race([over, later(END_MS)]).catch(() => {});
+      while (onDisk() && performance.now() < last) await later(50);
+      through = true;
+      // Electron takes no other word to end before this event is over.
+      if (!onDisk()) return void setImmediate(() => app.quit());
+      console.error("the disk doesn't answer: ending without it");
+      try {
+        const { defaultSession } = session;
+        defaultSession.flushStorageData();
+        await Promise.race([Promise.allSettled([defaultSession.cookies.flushStore(), later(FLUSH_MS)]), later(2 * FLUSH_MS)]);
+        openAgain();
+      } finally {
+        // Electron itself waits for the disk on its way out, without end.
+        process.kill(process.pid, "SIGKILL");
+      }
+    })();
   });
   // Too late to show anything then: it opens anew, as the person asked. The
   // start an update makes is given the link by this one; on Windows the
   // installer makes that start, and nothing may run before it is through.
-  app.on("quit", () => {
+  const openAgain = () => {
     if (!late || (again && (!late.length || process.platform === "win32"))) return;
     app.relaunch({ execPath: programPath(), args: [...argsAgain(process.argv).filter((one) => one !== LOGIN_ARG && one !== UPDATED_ARG), ...late] });
-  });
+  };
+  app.on("quit", openAgain);
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
   });
