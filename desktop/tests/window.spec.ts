@@ -246,15 +246,15 @@ test("the number of unread messages goes with the page that counted them", async
   await app.close();
 });
 
-test("a call that begins while an update is copied into place goes on, and none can begin once it goes ahead", async () => {
+/// The app as the AppImage `own`, with `newOne` checked and ready to take its
+/// place, and what it did since: `restart` is the person's word for it.
+async function updating(newOne: string) {
   const dir = home();
   const signing = keys();
   const [own, release, updates] = [path.join(dir, "Moose.AppImage"), path.join(dir, "release"), path.join(dir, "Moose", "updates")];
   for (const folder of [release, updates]) mkdirSync(folder);
   const hash = (text: string) => createHash("sha256").update(text).digest("hex");
   const about = `Moose v9.9.9\ncommit ${"a".repeat(40)}\ndate 2027-01-20\n`;
-  // Started once before it takes the old one's place.
-  const newOne = `#!/bin/sh\nfor one; do case "$one" in --try=*) printf 9.9.9 > "\${one#--try=}/ran";; esac; done\n`;
   const sums = `${hash(about)}  RELEASE\n${hash(newOne)}  moose-linux-x64.AppImage\n`;
   for (const [name, text] of Object.entries({ RELEASE: about, SHA256SUMS: sums, "SHA256SUMS.sig": signing.sign(sums), "release-signers": signing.signers })) writeFileSync(path.join(release, name), text);
   signing.remove();
@@ -281,6 +281,27 @@ test("a call that begins while an update is copied into place goes on, and none 
       copied!();
     });
   };
+  const restart = () =>
+    app.evaluate(({ Menu }) => {
+      const file = Menu.getApplicationMenu()!.items.find((i) => i.label === "File")!;
+      file.submenu!.items.find((i) => i.label === "Restart to Update to 9.9.9")!.click();
+    });
+  return { app, page, own, did, copied, restart };
+}
+/// A version that starts once, before it takes the old one's place.
+const RUNS = `#!/bin/sh\nfor one; do case "$one" in --try=*) printf 9.9.9 > "\${one#--try=}/ran";; esac; done\n`;
+
+test("a new version that doesn't start here takes nothing's place, and the person is told", async () => {
+  const { app, own, did, copied, restart } = await updating("#!/bin/sh\nexit 1\n");
+  await restart();
+  await copied();
+  await expect.poll(did, { timeout: 10_000 }).toEqual(["Moose 9.9.9 doesn't start on this computer"]);
+  expect([readFileSync(own, "utf8"), existsSync(`${own}.new`)]).toEqual(["the old one", false]);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("a call that begins while an update is copied into place goes on, and none can begin once it goes ahead", async () => {
+  const { app, page, own, did, copied, restart } = await updating(RUNS);
   // Stands for the button that begins a call.
   await page.evaluate(() => {
     const { mooseDesktop } = window as unknown as { mooseDesktop: { restartable(can: boolean, busy: boolean): void } };
@@ -292,10 +313,7 @@ test("a call that begins while an update is copied into place goes on, and none 
     call.addEventListener("click", () => (window as unknown as { calls: number }).calls++);
   });
   const calls = () => page.evaluate(() => (window as unknown as { calls: number }).calls);
-  await app.evaluate(({ Menu }) => {
-    const file = Menu.getApplicationMenu()!.items.find((i) => i.label === "File")!;
-    file.submenu!.items.find((i) => i.label === "Restart to Update to 9.9.9")!.click();
-  });
+  await restart();
   await expect.poll(() => app.evaluate(() => "copied" in globalThis)).toBe(true);
   await page.mouse.click(200, 200);
   await copied();
@@ -308,7 +326,7 @@ test("a call that begins while an update is copied into place goes on, and none 
   await page.evaluate(() => (window as unknown as { hangUp(): void }).hangUp());
   await copied();
   await expect.poll(did, { timeout: 10_000 }).toEqual(["Moose 9.9.9 is ready", "opens again", "ends"]);
-  expect(readFileSync(own, "utf8")).toBe(newOne);
+  expect(readFileSync(own, "utf8")).toBe(RUNS);
   await page.mouse.click(200, 200);
   expect(await calls()).toBe(2);
   await app.evaluate(({ app }) => app.exit());

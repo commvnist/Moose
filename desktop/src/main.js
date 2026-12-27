@@ -995,12 +995,17 @@ async function tryOut(/** @type {string} */ folder) {
   session.defaultSession.setSpellCheckerEnabled(false);
   await serveApp(session.defaultSession);
   const window = new BrowserWindow({ ...LEAST, show: false, webPreferences: PAGE });
+  let ran = false;
   window.once("ready-to-show", () => {
     writeFileSync(path.join(folder, RAN), app.getVersion());
+    ran = true;
     app.exit();
   });
-  window.webContents.on("render-process-gone", () => app.exit(1));
-  await window.loadURL(SETUP_URL);
+  // As the app ends its page does too, which is no fault then.
+  window.webContents.on("render-process-gone", () => !ran && app.exit(1));
+  await window.loadURL(SETUP_URL).catch((error) => {
+    if (!ran) throw error;
+  });
 }
 
 /// Another start has the app, or something keeps it from starting: a word
