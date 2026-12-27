@@ -260,7 +260,7 @@ impl World {
             .flat_map(|d| &d.seats);
         seats
             .filter(|s| s.place.is_some_and(|p| places.contains(&p)))
-            .any(|s| s.restored != Restored::Over)
+            .any(|s| s.restored != Restored::Over && !s.engine.is_removed())
     }
 
     /// Those whom no other app saw join are invited again.

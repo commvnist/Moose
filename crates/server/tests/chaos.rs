@@ -360,7 +360,11 @@ async fn a_hundred_conversations_outlive_a_split() {
 async fn people_go_on_with_a_server_put_back_to_a_backup() {
     let _turn = TURN.lock().await;
     clock_moves();
-    all_hold(seeds("1..41").map(|seed| {
+    // A copy of the disk that is older than many texts in one channel: unless
+    // the owner's word for it counts, nobody reads anybody afterwards.
+    let unsaid = "talk:0:0:1:60000 backup:0:0:0:500 burst:0:0:0:3000 burst:1:0:0:3000 \
+                  burst:2:0:0:3000 burst:3:0:0:3000 burst:1:0:0:3000 restore:0:0:0:1000";
+    let drawn = seeds("1..41").map(|seed| {
         let mut dice = Dice(seed);
         let host = dice.below(2);
         let mut steps = story::read("talk:0:0:1:60000");
@@ -374,8 +378,8 @@ async fn people_go_on_with_a_server_put_back_to_a_backup() {
         )));
         steps.extend(story::draw(seed + 2000, 4));
         (seed, steps)
-    }))
-    .await;
+    });
+    all_hold(std::iter::once((1, story::read(unsaid))).chain(drawn)).await;
 }
 
 /// Members with a changed app, one and two, break a channel's encryption or
