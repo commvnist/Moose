@@ -83,7 +83,7 @@ export function selfUpdate(installs, on) {
     leaving = false;
     const next = later;
     later = null;
-    next?.();
+    if (!ending.signal.aborted) next?.();
   }
 
   /// Tells once what it waits for is over. By itself also not before nothing is
@@ -124,8 +124,12 @@ export function selfUpdate(installs, on) {
       const own = process.env.APPIMAGE ?? "";
       const folder = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own), app.getPath("userData")], ROOM_GB * 1e9);
       full = folder ? { folder, kept: true } : null;
-      const file = full ? null : await installs.take(hidden, starting ? START_MS : 30_000, still, asked);
+      // Not waited for once the app ends: a releases page may be long in answering.
+      const ended = once(ending.signal, "abort").then(() => null);
+      const file = full ? null : await Promise.race([installs.take(hidden, starting ? START_MS : 30_000, still, asked), ended]);
       if (!file) {
+        // Marked as tried just before the app was told to end.
+        if (ending.signal.aborted && installs.kept.trying) await installs.putOff();
         stays();
         const none = full !== null;
         if (asked) sayFull();
@@ -212,7 +216,7 @@ export function selfUpdate(installs, on) {
   /// to what they asked for comes also from the tray, and while something is on
   /// its way.
   function tell() {
-    if (asking || leaving) return;
+    if (asking || leaving || ending.signal.aborted) return;
     if (theirs || notice || wanted || failed ? on.inCall() : on.busy()) return tellOnceFree();
     const over = on.window();
     if (notice) {

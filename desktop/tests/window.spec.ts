@@ -267,7 +267,7 @@ async function updating(newOne: string, auto = false) {
   await expect.poll(() => seen(app)).toBe(true);
   await app.evaluate(({ app, dialog }) => {
     const did: string[] = [];
-    Object.assign(globalThis, { did });
+    Object.assign(globalThis, { did, quit: app.quit.bind(app) });
     app.relaunch = () => void did.push("opens again");
     app.quit = () => void did.push("ends");
     dialog.showMessageBox = (async (_over: unknown, { message }: { message: string }) => (did.push(message), { response: 0, checkboxChecked: false })) as unknown as typeof dialog.showMessageBox;
@@ -318,6 +318,41 @@ test("a new version that hangs holds the app's start back for seconds only, and 
   expect(Date.now() - since).toBeLessThan(30_000);
   expect([readFileSync(own, "utf8"), existsSync(`${own}.new`), await did()]).toEqual(["the old one", false, []]);
   expect([kept().failed, kept().trying, kept().ready.version]).toEqual([null, null, "9.9.9"]);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("the app ends at once while the releases page doesn't answer", async () => {
+  process.env.MOOSE_TEST_SILENT = "1";
+  const { app, restart, kept } = await updating(RUNS).finally(() => delete process.env.MOOSE_TEST_SILENT);
+  await restart();
+  const closed = app.waitForEvent("close");
+  const since = Date.now();
+  await app.evaluate(({ app }) => {
+    app.quit = (globalThis as unknown as { quit: () => void }).quit;
+    setTimeout(app.quit, 100);
+  });
+  await closed;
+  expect(Date.now() - since).toBeLessThan(5_000);
+  expect([kept().failed ?? null, kept().trying ?? null, kept().ready.version]).toEqual([null, null, "9.9.9"]);
+});
+
+const LINK = "moose://a.example/invite#x";
+test("opened as it ends, the app opens again, once and with its link", async () => {
+  const { app } = await launch(home());
+  await expect.poll(() => seen(app)).toBe(true);
+  const again = await app.evaluate(({ app }, link) => {
+    const again: { args?: string[] }[] = [];
+    app.relaunch = (how) => void again.push(how ?? {});
+    app.emit("second-instance", {}, ["moose"]);
+    const before = again.length;
+    app.emit("will-quit", { preventDefault() {} });
+    app.emit("second-instance", {}, ["moose", link]);
+    app.emit("second-instance", {}, ["moose"]);
+    return { before, args: again.map(({ args }) => args) };
+  }, LINK);
+  expect([again.before, again.args.length]).toEqual([0, 1]);
+  expect(again.args[0]).not.toContain("--hidden");
+  expect(again.args[0]!.at(-1)).toBe(LINK);
   await app.evaluate(({ app }) => app.exit());
 });
 

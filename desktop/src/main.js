@@ -43,7 +43,7 @@ import { inSight, LEAST, sizeOn } from "./size.js";
 import { patiently } from "./patience.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
-import { FILE_MS, Installs, ownFile, UPDATED_ARG } from "./install.js";
+import { argsAgain, FILE_MS, Installs, ownFile, UPDATED_ARG } from "./install.js";
 import { selfUpdate } from "./selfUpdate.js";
 import { tried, triedIn } from "./trial.js";
 import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
@@ -1035,6 +1035,10 @@ else if (mayStart()) {
   /** @type {BrowserWindow | null} */
   let win = null;
   let quitting = false;
+  /// Its last moments, in which another start still finds it and ends for it.
+  let ends = false;
+  /// Whether it is to open again after that.
+  let again = false;
   /// A link that arrived before the app was ready (macOS's open-url).
   /** @type {URL | null} */
   let pending = linkIn(process.argv.slice(1));
@@ -1271,7 +1275,11 @@ else if (mayStart()) {
   app.on("second-instance", (_event, argv) => {
     updates?.opened();
     const link = linkIn(argv.slice(1));
-    if (link) take(link);
+    if (ends) {
+      // Too late to show anything here: it opens anew, as the person asked.
+      if (!again) app.relaunch({ execPath: programPath(), args: [...argsAgain(process.argv).filter((one) => one !== LOGIN_ARG && one !== UPDATED_ARG), ...argv.slice(1).filter((one) => linkFromAppLink(one))] });
+      again = true;
+    } else if (link) take(link);
     else if (ready) reveal();
     else opened = true;
   });
@@ -1283,10 +1291,12 @@ else if (mayStart()) {
   app.on("before-quit", () => (quitting = true));
   // A version that is just being tried is given up first, and stays ready.
   app.on("will-quit", (event) => {
+    ends = true;
     const over = updates?.ends();
     if (!over) return;
     event.preventDefault();
-    void over.finally(() => app.quit());
+    // Electron takes no other word to end before this event is over.
+    void over.finally(() => setImmediate(() => app.quit()));
   });
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
@@ -1335,7 +1345,7 @@ else if (mayStart()) {
           },
           download: () => openOutside(RELEASES),
           quit: () => {
-            quitting = true;
+            quitting = again = true;
             app.quit();
           },
         });
