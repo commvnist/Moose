@@ -194,6 +194,20 @@ test.describe("under a finger", () => {
     await typing(true);
     for (let n = 0; n < 8 && (await page.evaluate(() => !!document.activeElement?.closest(".composer"))); n++) await page.keyboard.press("Shift+Tab");
     await typing(false);
+    // Forwards, past the last button: the browser's own have the focus, the
+    // page's last one keeps it in name. Said here as Firefox says it, since
+    // no page run by a test ever loses it.
+    await field.focus();
+    await typing(true);
+    const browsers = (on: boolean) =>
+      page.evaluate((on) => {
+        document.hasFocus = () => !on;
+        dispatchEvent(new FocusEvent(on ? "blur" : "focus"));
+      }, on);
+    await browsers(true);
+    await typing(false);
+    await browsers(false);
+    await typing(true);
     // The keyboard's own button: the field keeps the focus.
     await field.focus();
     await typing(true);

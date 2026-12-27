@@ -16,7 +16,9 @@ let marked: Element | null = null;
 
 function settle() {
   if (pressed !== null) return;
-  const now = document.activeElement?.closest(".composer") ?? null;
+  // Past the last button the Tab key goes on to the browser's own, in
+  // Firefox at least, and the page's keeps the focus in name.
+  const now = (document.hasFocus() && document.activeElement?.closest(".composer")) || null;
   if (marked !== now) marked?.removeAttribute("data-writing");
   marked = now;
   now?.setAttribute("data-writing", LOW.matches ? "low" : "");
@@ -44,6 +46,7 @@ export function watchWriting() {
     if (pointerId === pressed && buttons === 0) ends();
   });
   addEventListener("blur", ends);
+  addEventListener("focus", () => setTimeout(settle));
   on(["focusin"], settle);
   // Focus has no place yet while it moves.
   on(["focusout"], () => setTimeout(settle));
