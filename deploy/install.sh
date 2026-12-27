@@ -1841,7 +1841,11 @@ encrypt_old_backups() {
             fi
             done=$((done + 1))
         fi
-        [ ! -s "$d/postgres.dump.age" ] || [ ! -s "$d/env.age" ] || rm -f "$d/postgres.dump" "$d/.env"
+        if [ -s "$d/postgres.dump.age" ] && [ -s "$d/env.age" ] && { [ -e "$d/postgres.dump" ] || [ -e "$d/.env" ]; }; then
+            # On the disk too, or a power cut brings them back.
+            rm -f "$d/postgres.dump" "$d/.env"
+            write_names "$d"
+        fi
     done
     PROBE=""
     [ "$done" != 0 ] || return 0

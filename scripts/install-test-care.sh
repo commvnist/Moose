@@ -436,7 +436,14 @@ does_here backup
 only_roots() { for f in .lock .copy-lock .tell-lock backup.log start.log; do [ ! -e "$WORK/stack/$f" ] || [ "$(stat -c %a "$WORK/stack/$f")" = 600 ] || { echo "$f"; return 1; }; done; }
 check "no other account of the machine can hold up the server's commands or read its logs" "only_roots && [ -e '$WORK/stack/.lock' ] && { [ -d /run/systemd/system ] || [ -e '$WORK/stack/backup.log' ]; }"
 
+# With a key, the readable files of the older backups are gone for good.
+does_here backup
+gets_key
+lose_power
+none_readable() { ls "$WORK"/after/backups/*/postgres.dump.age > /dev/null && ! find "$WORK/after/backups" -name postgres.dump -o -name .env | grep .; }
+check "a power cut brings back no readable backup that was encrypted" none_readable
+
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 82 83
+ends_well care 83 84
