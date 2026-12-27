@@ -25,7 +25,7 @@ import { FormEnd } from "./ui/FormEnd";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Notice, say, Told, wordsOf } from "./ui/Notice";
-import { originOf } from "./links";
+import { useWebhookLinks } from "./webhookLinks";
 import { awayLately } from "./OwnerAway";
 import { useStateOf } from "./Status";
 import { STATE_NAMES } from "./status";
@@ -42,7 +42,6 @@ import type {
   Screen,
   Verification,
   View,
-  Webhook,
 } from "./protocol";
 import { nameInList } from "./unnamed";
 
@@ -1494,47 +1493,6 @@ function Bots({ client, screen, community }: { client: Client; screen: Screen; c
   );
 }
 
-/// 32 random bytes, base64url: the secret in a webhook's URL.
-function newToken(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(32));
-  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-async function tokenHash(token: string): Promise<string> {
-  const bytes = Uint8Array.from(atob(token.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  return btoa(String.fromCharCode(...hash)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-/// Gives webhooks their secrets, and knows the URLs of those made here.
-export function useWebhookLinks(client: Client, screen: Screen) {
-  // The server keeps only their tokens' hashes, so this is the one time they
-  // can be copied.
-  const [tokens, setTokens] = useState<{ hash: string; token: string }[]>([]);
-  // Its server's address, with the door while that is private; asked for once
-  // there is a URL to show.
-  const [base, setBase] = useState<string | null>(null);
-  const wanted = tokens.length > 0;
-  useEffect(() => {
-    if (!wanted) return;
-    client.request<{ link: string }>({ op: "linkTo", host: screen.host.split("!")[0], path: "/" }).then(({ link }) => setBase(link), () => setBase(`${originOf(screen.host)}/`));
-  }, [client, screen.host, wanted]);
-  const urlOf = (w: Webhook) => {
-    const made = tokens.find((t) => t.hash === w.tokenHash);
-    return made && base ? `${base}v1/hooks/${w.id}/${made.token}` : null;
-  };
-  /// `made` learns the token's hash before the action goes. Whether it was
-  /// taken.
-  const issue = async (action: (token: string) => Action, made?: (hash: string) => void): Promise<boolean> => {
-    const token = newToken();
-    const hash = await tokenHash(token);
-    setTokens((t) => [...t, { hash, token }]);
-    made?.(hash);
-    return act(client, action(token));
-  };
-  return { urlOf, issue };
-}
-
 function Webhooks({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const channels = textChannels(community);
   const [channel, setChannel] = useState<number>(channels[0]?.id ?? 0);
@@ -1545,8 +1503,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
     m.bot?.grants.some((g) => g.channel === channel && (BigInt(g.permissions) & P.sendMessages) !== 0n),
   );
   const relay = bots.some((b) => b.id === relayBot) ? relayBot : "";
-  // Shown until the dialog closes.
-  const { urlOf, issue } = useWebhookLinks(client, screen);
+  const { links, issue } = useWebhookLinks(client, screen);
   const creating = useSent(screen.failures, (hash) => community.webhooks.some((w) => w.tokenHash === hash));
   const [problem, setProblem] = useState<string | null>(null);
   const channelName = (id: number) => community.channels.find((c) => c.id === id)?.name ?? "deleted channel";
@@ -1562,7 +1519,7 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
       {community.webhooks.length > 0 && (
         <ul className="plain" aria-label="Webhooks">
           {community.webhooks.map((w) => {
-            const url = urlOf(w);
+            const its = links.find((l) => l.webhook.id === w.id);
             const bot = w.relayBot ? community.members.find((m) => m.id === w.relayBot) : undefined;
             const maker = community.members.find((m) => m.id === w.maker);
             return (
@@ -1599,10 +1556,12 @@ function Webhooks({ client, screen, community }: { client: Client; screen: Scree
                     </button>
                   </span>
                 </div>
-                {url && (
+                {its && (
                   <>
-                    <CopyLink link={url} label={`URL of ${w.name}`} />
-                    <small className="muted">Copy it now: it isn't shown again. Anyone with it can post here.</small>
+                    <CopyLink link={its.url} label={`URL of ${w.name}`} onCopied={its.copy} />
+                    <small className="muted">
+                      Copy it now: it is gone once this page is closed, locked or loaded again. Anyone with it can post here.
+                    </small>
                   </>
                 )}
               </li>

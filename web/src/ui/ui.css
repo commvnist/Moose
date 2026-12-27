@@ -117,6 +117,14 @@
   margin: 0;
 }
 
+/* Very large text on a phone: the messages keep the most. */
+@container conversation (max-width: 17rem) {
+  .conversation > .left-open {
+    max-height: 30%;
+    margin-inline: var(--space-4);
+  }
+}
+
 /* A word on something in a row, in the colour of what it means. */
 small.error {
   color: var(--danger);

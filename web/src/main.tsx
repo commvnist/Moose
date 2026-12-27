@@ -7,6 +7,7 @@ import { finishOffline, startOffline } from "./offline";
 import { client } from "./session";
 import { Questions } from "./ui/ask";
 import { Sayings } from "./ui/Notice";
+import { watchFocus } from "./ui/focus";
 import { watchWriting } from "./ui/writing";
 import "./styles.css";
 import "./log/log.css";
@@ -29,6 +30,7 @@ function UpdatePrompt() {
 
 finishOffline(client);
 watchWriting();
+watchFocus();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

@@ -279,8 +279,12 @@ export function InviteDialog({
 
 /// `main` marks the link the dialog was opened for, so its button is the
 /// dialog's main one.
-export function CopyLink({ link, label, main = false }: { link: string; label: string; main?: boolean }) {
+export function CopyLink({ link, label, main = false, onCopied }: { link: string; label: string; main?: boolean; onCopied?: () => void }) {
   const copying = useCopy(link, "link");
+  const { copied } = copying;
+  useEffect(() => {
+    if (copied) onCopied?.();
+  }, [copied]);
   return (
     <>
       <div className="row">
