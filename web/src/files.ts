@@ -9,18 +9,36 @@ export const UNOPENABLE = "This file couldn't be opened.";
 
 /// The chunks of a file as they are made. Every eight megabytes go into a blob
 /// of their own, which a browser may keep on the disk, so that a large file
-/// isn't in memory twice.
+/// isn't in memory twice. Made of one piece each: of many small ones a browser
+/// takes about half as long again.
 class Parts {
   private blobs: Blob[] = [];
-  private chunks: Uint8Array<ArrayBuffer>[] = [];
+  private room: Uint8Array<ArrayBuffer>;
+  private full = 0;
 
-  push(chunk: Uint8Array<ArrayBuffer>) {
-    this.chunks.push(chunk);
-    if (this.chunks.length === 128) this.blobs.push(new Blob(this.chunks.splice(0)));
+  /// `size`: how much is to come in all, at least.
+  constructor(size: number) {
+    this.room = new Uint8Array(Math.min(size, 8 << 20));
+  }
+
+  push(chunk: Uint8Array) {
+    for (let from = 0; from < chunk.length; ) {
+      const some = chunk.subarray(from, from + this.room.length - this.full);
+      this.room.set(some, this.full);
+      this.full += some.length;
+      from += some.length;
+      if (this.full === this.room.length) this.close();
+    }
+  }
+
+  private close() {
+    this.blobs.push(new Blob([this.room.subarray(0, this.full)]));
+    this.full = 0;
   }
 
   blob(type = ""): Blob {
-    return new Blob([...this.blobs, ...this.chunks], { type });
+    if (this.full > 0) this.close();
+    return new Blob(this.blobs, { type });
   }
 }
 
@@ -30,13 +48,14 @@ export async function sealFile(file: Blob, key: string): Promise<Blob> {
   const count = Math.max(1, Math.ceil(file.size / chunk));
   // Read about a megabyte at a time, sealing each chunk of it.
   const perRead = 16;
-  const parts = new Parts();
+  // A small file grows by the seal; the room must not be made for less.
+  const parts = new Parts(Math.max(file.size, chunk));
   for (let first = 0; first < count; first += perRead) {
     const bytes = new Uint8Array(await file.slice(first * chunk, (first + perRead) * chunk).arrayBuffer());
     for (let i = first; i < Math.min(count, first + perRead); i++) {
       const at = (i - first) * chunk;
       const sealed = attachment_seal_chunk(key, i, i === count - 1, bytes.subarray(at, at + chunk));
-      parts.push(sealed as Uint8Array<ArrayBuffer>);
+      parts.push(sealed);
     }
   }
   return parts.blob();
@@ -57,11 +76,11 @@ export function openFile(sealed: Uint8Array, key: string, type: string): Blob {
   const [, sealedChunk] = attachment_chunk();
   if (sealed.length === 0) throw new Error(UNOPENABLE);
   const count = Math.ceil(sealed.length / sealedChunk);
-  const parts = new Parts();
+  const parts = new Parts(sealed.length);
   for (let i = 0; i < count; i++) {
     try {
       const piece = sealed.subarray(i * sealedChunk, (i + 1) * sealedChunk);
-      parts.push(attachment_open_chunk(key, i, i === count - 1, piece) as Uint8Array<ArrayBuffer>);
+      parts.push(attachment_open_chunk(key, i, i === count - 1, piece));
     } catch {
       throw new Error(UNOPENABLE);
     }
