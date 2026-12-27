@@ -4059,6 +4059,67 @@ async fn deleting_a_root_deletes_its_thread_and_retention_keeps_a_root_while_its
     assert_eq!(left, [kept as i64, kept_reply as i64]);
 }
 
+/// A server whose clock was set far ahead by mistake deletes nothing by its
+/// age for an hour, in which its owner can put it right: no message past
+/// its community's retention, and no device's way back in.
+#[tokio::test]
+async fn a_clock_set_ahead_deletes_nothing_by_its_age_for_an_hour() {
+    let (server, owner, mut client) = founded().await;
+    make_home_account(&server, &owner, "alice").await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let old = client
+        .send(channel, group.epoch(), vec![1; 32])
+        .await
+        .unwrap();
+    client
+        .send(channel, group.epoch(), vec![2; 32])
+        .await
+        .unwrap();
+    let retention = Change::SetCommunity(pb::SetCommunity {
+        retention_days: Some(1),
+        ..Default::default()
+    });
+    client.submit_change(&owner.identity, retention).await;
+    let pool = server.pool.clone();
+    server.stop().await;
+    sqlx::query("UPDATE messages SET server_time = server_time - 2 * 86400 WHERE id = $1")
+        .bind(old as i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO account_sessions (token_hash, name, expires_at)
+         VALUES ('\\x01', 'alice', now() - interval '1 day')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let left = async || -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM messages WHERE id = $1),
+                    (SELECT count(*) FROM account_sessions)",
+        )
+        .bind(old as i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let looked_at = async |at: u64| {
+        let kept = format!(r#"{{"at":{at}}}"#);
+        let clock = moose_server::expiry::CLOCK;
+        moose_server::db::set_setting(&pool, clock, kept.as_bytes())
+            .await
+            .unwrap();
+    };
+    // Its hourly upkeep is taken once at each start.
+    looked_at(1).await;
+    TestServer::start_on(pool.clone()).await.stop().await;
+    assert_eq!(left().await, (1, 1));
+    looked_at(moose_server::gateway::now_seconds()).await;
+    TestServer::start_on(pool.clone()).await.stop().await;
+    assert_eq!(left().await, (0, 0));
+}
+
 #[tokio::test]
 async fn a_reply_stored_while_its_root_is_deleted_is_deleted_with_it() {
     let (server, owner, mut client) = founded().await;

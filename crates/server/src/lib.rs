@@ -952,13 +952,27 @@ pub async fn serve(
             let mut senders = senders::Looks::default();
             loop {
                 tick.tick().await;
+                // By a clock set ahead by mistake, what these delete would
+                // all go, and nobody could bring it back.
+                let sure = expiring.delivery.clock.is_sure(gateway::now_seconds());
                 step("expiring network prefixes", expiring.community.expire()).await;
                 step("putting the new passwords that waited in place", async {
                     let due = signin::passwords_due(&expiring, None).await;
                     due.map_err(|e| format!("{e:?}"))
                 })
                 .await;
-                step("expiring account sessions", account::expire(&expiring.pool)).await;
+                if sure {
+                    step(
+                        "expiring account sessions",
+                        account::expire_sessions(&expiring.pool),
+                    )
+                    .await;
+                }
+                step(
+                    "expiring what accounts asked for",
+                    account::expire_others(&expiring.pool),
+                )
+                .await;
                 step(
                     "expiring what friends were asked for",
                     helpers::expire(&expiring.pool),
@@ -975,7 +989,9 @@ pub async fn serve(
                 )
                 .await;
                 step("expiring link relays", link::expire(&expiring.pool)).await;
-                step("expiring inbox items", inbox::expire(&expiring.pool)).await;
+                if sure {
+                    step("expiring inbox items", inbox::expire(&expiring.pool)).await;
+                }
                 step(
                     "expiring call ticket nonces",
                     tickets::expire(&expiring.pool),
@@ -986,7 +1002,9 @@ pub async fn serve(
                     failover::expire(&expiring.pool),
                 )
                 .await;
-                step("expiring unrenewed wakes", push::expire(&expiring.pool)).await;
+                if sure {
+                    step("expiring unrenewed wakes", push::expire(&expiring.pool)).await;
+                }
                 step(
                     "forgetting pushes no phone fetched",
                     push_line::expire(&expiring.pool),
@@ -1003,11 +1021,13 @@ pub async fn serve(
                     sealed::expire(&expiring.pool, gateway::now_seconds()),
                 )
                 .await;
-                step(
-                    "expiring old reports",
-                    reports::expire(&expiring.pool, gateway::now_seconds()),
-                )
-                .await;
+                if sure {
+                    step(
+                        "expiring old reports",
+                        reports::expire(&expiring.pool, gateway::now_seconds()),
+                    )
+                    .await;
+                }
                 step(
                     "expiring commits and messages",
                     expiring.delivery.expire(&expiring.community),

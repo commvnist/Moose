@@ -129,9 +129,13 @@ impl Clock {
     /// Whether a message that goes at `at` is over at `now`, by a clock that
     /// can be right.
     pub(crate) fn over(&self, at: Option<i64>, now: u64) -> bool {
-        at.is_some_and(|at| at <= i64::try_from(now).unwrap_or(i64::MAX))
-            && !self.jumped(now)
-            && !self.held(now)
+        at.is_some_and(|at| at <= i64::try_from(now).unwrap_or(i64::MAX)) && self.is_sure(now)
+    }
+
+    /// Whether the clock, at `now`, can be right. Until then nothing goes by
+    /// its age that nobody could bring back.
+    pub(crate) fn is_sure(&self, now: u64) -> bool {
+        !self.jumped(now) && !self.held(now)
     }
 
     /// Keeps for the next start that the clock was looked at, `now`, so that

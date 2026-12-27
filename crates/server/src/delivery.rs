@@ -2772,13 +2772,16 @@ impl Delivery {
     /// the community's retention, what belonged to deleted channels, and the
     /// key packages of devices no member lists.
     pub async fn expire(&self, community: &CommunityService) -> Result<(), ServerError> {
+        let now = crate::gateway::now_seconds();
+        // Set ahead by mistake, the clock would have all of them gone.
+        let sure = self.clock.is_sure(now);
         // Once an hour, not once for each conversation too.
-        if !community.is_conversation() {
+        if sure && !community.is_conversation() {
             self.expire_by_age().await?;
         }
         let days = community.retention_days().await;
-        if days > 0 {
-            let cutoff = crate::gateway::now_seconds().saturating_sub(u64::from(days) * 86_400);
+        if sure && days > 0 {
+            let cutoff = now.saturating_sub(u64::from(days) * 86_400);
             // A thread's root stays while a reply in it is within
             // retention, so the thread still shows.
             sqlx::query(
