@@ -1138,7 +1138,17 @@ impl Media {
         given_way: Option<u64>,
     ) -> Result<CopiedFile, ServerError> {
         let part = self.copy_part(&blob.id, i(space));
-        tokio::fs::write(&part, bytes).await?;
+        let written = async {
+            let mut file = tokio::fs::File::create(&part).await?;
+            file.write_all(bytes).await?;
+            // On the disk before the database says that it is here: after a
+            // power cut it would be empty, and never asked for again.
+            file.sync_all().await
+        };
+        if let Err(e) = written.await {
+            discard(&part).await;
+            return Err(e.into());
+        }
         let stored = async {
             let mut tx = self.pool.begin().await?;
             let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
