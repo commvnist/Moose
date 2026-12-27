@@ -90,6 +90,11 @@ export const ORDER = [
   "notifications",
 ];
 
+/// Those that lose nothing by waiting, on a phone, while something else stands
+/// open in the conversation. One about someone else in the account never waits.
+const WAIT = ["forgets-unvisited", "battery", "low-room", "server-trouble", "server-needs-owner", "no-password", "notifications"];
+export const canWait = ({ id }: NoticeItem) => WAIT.includes(id.split(":")[0]);
+
 const place = ({ id }: NoticeItem) => (ORDER.indexOf(id.split(":")[0]) + 1 || ORDER.length + 1);
 
 /// What was put off, and which tips were read, on this device.

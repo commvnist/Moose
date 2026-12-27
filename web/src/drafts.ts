@@ -70,8 +70,21 @@ client.onDrafts((kept) => {
 /// Edits under way when their channel was left, by place and message:
 /// they are there again when the person comes back, and only for as long as the
 /// page is open.
-export const leftEdits = new Map<string, string>();
-export const editAt = (where: string, id: number) => `${where}\u0000${id}`;
+const leftEdits = new Map<string, { ref: string | undefined; text: string }>();
+type Edited = Pick<ChatMessage, "id" | "ref" | "disappearsAfter">;
+const editAt = (where: string, id: number) => `${where}\u0000${id}`;
+/// What was written for `m`. A number can come to name another message, whose
+/// words these never become.
+export function leftEdit(where: string, m: Edited): string | undefined {
+  const at = editAt(where, m.id);
+  const left = leftEdits.get(at);
+  if (left && (left.ref !== m.ref || m.disappearsAfter)) leftEdits.delete(at);
+  return leftEdits.get(at)?.text;
+}
+export function leaveEdit(where: string, { id, ref }: Edited, text: string | null) {
+  if (text === null) leftEdits.delete(editAt(where, id));
+  else leftEdits.set(editAt(where, id), { ref, text });
+}
 
 client.onRemoved(() => {
   leftEdits.clear();

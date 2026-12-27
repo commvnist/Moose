@@ -25,7 +25,7 @@ import { DeletedRow } from "../Deleting";
 import { ArrowDownIcon } from "../icons";
 import { plain } from "../markdown";
 import { mentionNames } from "../mentions";
-import { editAt, leftEdits } from "../drafts";
+import { leaveEdit, leftEdit } from "../drafts";
 import type { ChatMessage, Member, Role, Span, StillThere, Webhook } from "../protocol";
 import type { Counts } from "../folding";
 import type { Shown } from "../rich";
@@ -321,12 +321,12 @@ export function Messages({
 
   /// The open editors by row: what is written there and not yet saved, null
   /// while that is what the message says, and whether the message disappears.
-  const edits = useRef(new Map<string, { id: number; text: string | null; timed: boolean }>());
+  const edits = useRef(new Map<string, { message: ChatMessage; text: string | null; timed: boolean }>());
   /// Opened again, as its channel was left with it open.
-  const isLeft = (m: ChatMessage) => !m.disappearsAfter && leftEdits.has(editAt(common.where, m.id));
+  const isLeft = (m: ChatMessage) => leftEdit(common.where, m) !== undefined;
   const forgetEdit = (key: string) => {
     const edit = edits.current.get(key);
-    if (edit) leftEdits.delete(editAt(common.where, edit.id));
+    if (edit) leaveEdit(common.where, edit.message, null);
     edits.current.delete(key);
   };
   /// The focus came from an editor that went with its row: what is typed on was
@@ -345,7 +345,7 @@ export function Messages({
         log.current?.hold(key);
         actions.edit(key);
       },
-      typed: (key, text, { id, disappearsAfter }) => void edits.current.set(key, { id, text, timed: !!disappearsAfter }),
+      typed: (key, text, message) => void edits.current.set(key, { message, text, timed: !!message.disappearsAfter }),
       stopEdit: (key) => {
         forgetEdit(key);
         actions.stopEdit(key);
@@ -397,8 +397,17 @@ export function Messages({
   useEffect(() => {
     for (const [key, edit] of edits.current) {
       if (!isGone(key)) {
-        edit.timed ||= !!entries[places.indexOf(key)].shown.message.disappearsAfter;
-        continue;
+        const { message } = entries[places.indexOf(key)].shown;
+        if (message.ref === edit.message.ref) {
+          edit.timed ||= !!message.disappearsAfter;
+          continue;
+        }
+        // Its number names another message now, which these words aren't for.
+        if (inside === key) {
+          typing.current = true;
+          log.current?.focus(key);
+        }
+        actions.stopEdit(key, true);
       }
       forgetEdit(key);
       if (edit.text !== null) onKeep(edit.timed ? null : edit.text);
@@ -418,10 +427,8 @@ export function Messages({
   // The channel is left: what is being edited waits for the person here.
   useEffect(
     () => () => {
-      for (const { id, text, timed } of edits.current.values()) {
-        const at = editAt(common.where, id);
-        if (text === null || timed) leftEdits.delete(at);
-        else leftEdits.set(at, text);
+      for (const { message, text, timed } of edits.current.values()) {
+        leaveEdit(common.where, message, timed ? null : text);
         if (text !== null && timed) onKeep(null);
       }
     },

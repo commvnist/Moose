@@ -5091,10 +5091,10 @@ function Conversation({
       community?.onThread(id);
     },
     edit: setEditing,
-    stopEdit: (key) => {
+    stopEdit: (key, byItself) => {
       // Another message may be the one edited now.
       setEditing((was) => (was === key ? null : was));
-      composer.current?.focus();
+      if (!byItself) composer.current?.focus();
     },
     typed: () => {},
     saveEdit,

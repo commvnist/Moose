@@ -721,6 +721,37 @@ test("an edit under way when its channel is left is there again, but not of a me
   await expect(field).toHaveCount(0);
 });
 
+/// Gives the number of the message with these words to another of one's own.
+const renumbers = (page: Page, text: string) =>
+  page.evaluate((text) => {
+    const { fake } = window as unknown as { fake: Fake };
+    const messages = fake.screen.messages[1].map((m) => (m.text === text ? { ...m, text: "quite another", ref: "another", hash: "another" } : m));
+    fake.set({ messages: { ...fake.screen.messages, 1: messages } });
+  }, text);
+
+test("an edit never opens over another message that has its number now", async ({ page }) => {
+  const edit = await own(page, "to be changed");
+  const [general, design] = ["general", "design"].map((name) => page.getByRole("button", { name, exact: true }));
+  await (await edit("to be changed")).fill("half of a cha");
+  await design.click();
+  await expect(page.getByRole("log", { name: "Messages in design" })).toBeVisible();
+  await renumbers(page, "to be changed");
+  await general.click();
+  await expect(page.locator("[data-message]", { hasText: "quite another" })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Edit your message" })).toHaveCount(0);
+});
+
+test("an open editor closes when its number names another message, and its words go to the message field", async ({ page }) => {
+  const edit = await own(page, "to be changed");
+  await (await edit("to be changed")).fill("half of a cha");
+  await renumbers(page, "to be changed");
+  await expect(page.locator("[data-message]", { hasText: "quite another" })).toBeVisible();
+  await expect(page.getByRole("textbox", { name: "Edit your message" })).toHaveCount(0);
+  const composer = page.getByRole("textbox", { name: "Message #general" });
+  await expect(composer).toHaveValue("half of a cha");
+  await expect(composer).not.toBeFocused();
+});
+
 test("a message that goes while a search is open goes from what was found", async ({ page }) => {
   await open(page);
   const hit = { channel: 1, sender: "aa", serverTime: 1_700_000_000, title: "", files: [], where: "https://chat.example", conversation: false, place: "Night owls", channelName: "general", name: "Bea", relayed: null };
@@ -906,38 +937,57 @@ test("a notice leaves the message field and a line of the messages on a phone on
   }
 });
 
-test("on a phone a question about the account waits beside what stands open, only there, and what must be acted on doesn't", async ({ page }) => {
+test("on a phone only a notice that can wait does beside what stands open, and none about someone else in the account", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   await open(page, "n=30");
   await showOpen(page, ["invite"]);
   await page.evaluate(() => document.querySelector(".shell > .banner")?.remove());
   // One as src/NoticeBar.tsx makes it.
-  const puts = (level: string) =>
-    page.evaluate((level) => {
+  const puts = (waits: boolean) =>
+    page.evaluate((waits) => {
       document.querySelector("#put")?.remove();
       const bar = Object.assign(document.createElement("div"), { id: "put", className: "banner", innerHTML: "<p>About the account</p>" });
-      bar.dataset.level = level;
+      if (waits) bar.dataset.waits = "true";
       document.querySelector(".shell")!.prepend(bar);
-    }, level);
+    }, waits);
   const bar = page.locator("#put");
   const fits = async () => {
     const { y, height } = (await page.locator(".composer").boundingBox())!;
     expect(y + height).toBeLessThanOrEqual(800);
   };
   await expect(page.locator(".left-open")).toBeVisible();
-  for (const level of ["ask", "tip"]) {
-    await puts(level);
-    await expect(bar).toBeHidden();
-    await fits();
-  }
-  await puts("act");
+  await puts(true);
+  await expect(bar).toBeHidden();
+  await fits();
+  await puts(false);
   await expect(bar).toBeVisible();
   await expect(page.locator(".left-open")).toBeVisible();
   await fits();
-  await puts("ask");
+  await puts(true);
   await page.locator(".channel-header .back").or(page.getByRole("button", { name: "Channels", exact: true })).first().click();
   await expect(page.locator(".left-open")).toBeHidden();
   await expect(bar).toBeVisible();
+});
+
+test("on a phone a new sign-in is asked about beside what stands open", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await open(page, "n=30");
+  await showOpen(page, ["invite"]);
+  await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake };
+    fake.set({
+      home: {
+        ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: true, devices: [] },
+        ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null },
+        ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [] },
+        newSignIns: { ids: [1], at: Math.floor(Date.now() / 1000), device: null },
+      },
+    } as never);
+  });
+  await expect(page.getByRole("region", { name: "New sign-in" })).toBeVisible();
+  await expect(page.locator(".left-open")).toBeVisible();
+  const { y, height } = (await page.locator(".composer").boundingBox())!;
+  expect(y + height).toBeLessThanOrEqual(800);
 });
 
 test("a forum's list says of a post that its deletion was lost", async ({ page }) => {
