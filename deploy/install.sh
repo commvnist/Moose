@@ -291,10 +291,31 @@ for_root() { # for_root <file>...: makes it where it's missing, and nobody else 
 # script, however it ends.
 lock() { # lock [<seconds to wait>]
     mkdir -p "$DIR" 2>/dev/null || fail "Couldn't make the folder $DIR."
-    for_root "$DIR/.lock"
+    local wait
+    wait="${1:-0}"
+    for_root "$DIR/.lock" "$DIR/.wanted" "$DIR/.minding"
     exec 9>"$DIR/.lock" || fail "Couldn't write in $DIR."
-    flock -w "${1:-0}" 9 || { WHY_WORD=busy; fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. $SAFE"; }
+    if ! flock -n 9; then
+        # What the machine does by itself makes way for this one: see `makes_way`.
+        if [ -z "$MAKES_WAY" ] && [ -r "$DIR/.wanted" ]; then exec 6< "$DIR/.wanted"; flock -n -s 6 || :; fi
+        if [ "$wait" -lt 120 ] && is_minding; then wait=120; doing "Waiting for the machine, which is just starting a part of the server again"; fi
+        flock -w "$wait" 9 || {
+            WHY_WORD=busy
+            ! is_minding || fail "The machine is just starting the server again by itself. Run this again in some minutes. $SAFE"
+            fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. $SAFE"
+        }
+        exec 6>&-
+        clear_line
+    fi
+    if [ -n "$MAKES_WAY" ] && [ -r "$DIR/.minding" ]; then exec 6< "$DIR/.minding"; flock -n -s 6 || :; fi
 }
+# Set for what the machine does by itself with a server that doesn't run, each
+# minute or as it starts. Who has the lock for that holds .minding too, and lets
+# go of it as soon as another command waits, which holds .wanted meanwhile.
+MAKES_WAY=""
+is_locked() { local code; code=0; flock -n -E 9 "$1" true 2>/dev/null || code=$?; [ "$code" = 9 ]; } # is_locked <file>
+is_minding() { is_locked "$DIR/.minding"; }
+makes_way() { [ -n "$MAKES_WAY" ] && is_locked "$DIR/.wanted"; }
 
 # Lets other runs go ahead while someone is asked, who may not be there. From
 # here on this one leaves the server's folder alone, until it calls `lock`.
@@ -341,7 +362,7 @@ tidy_up() {
     docker rm -f moose-dns-check moose-port-check >/dev/null 2>&1 || :
     # Nothing is installed: leave no trace.
     if [ ! -e "$DIR/.env" ] && [ ! -e "$DIR/backups" ]; then
-        for f in $MADE .auto-update last.log .lock .tell-lock backup.log start.log; do rm -f "${DIR:?}/${f:?}"; done
+        for f in $MADE .auto-update last.log .lock .wanted .minding .tell-lock backup.log start.log; do rm -f "${DIR:?}/${f:?}"; done
         rm -rf "${AGE_DIR:?}"
         rmdir "$DIR" 2>/dev/null || :
     fi
@@ -1158,7 +1179,7 @@ wait_for_data() {
     local s c until_then
     for s in postgres:600 valkey:60; do
         until_then=$(($(date +%s) + ${s#*:})) c="$(container "${s%:*}")"
-        while [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)" = running ] && ! is_healthy "$c" && [ "$(date +%s)" -lt "$until_then" ]; do sleep 1; done
+        while [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)" = running ] && ! is_healthy "$c" && [ "$(date +%s)" -lt "$until_then" ] && ! makes_way; do sleep 1; done
     done
     return 0
 }
@@ -1174,6 +1195,7 @@ restart_ill() { # restart_ill [<checks that failed in a row> <seconds it runs al
     for s in postgres valkey livekit moosed caddy front; do
         for c in $(containers "$s"); do
             ! is_healthy "$c" || continue
+            ! makes_way || return 0
             if is_ill "$c" "${1:-1}" "${2:-0}" && { [ -n "$well" ] || case "$s" in valkey | caddy | front) ;; *) false ;; esac; }; then
                 code=2
                 [ "$s" != postgres ] || { code=0; timeout 10 docker exec "$c" pg_isready -q -U moose -d moose 2>> "$LOG" || code=$?; }
@@ -1199,34 +1221,71 @@ is_ill() { # is_ill <container> <checks that failed in a row> <seconds it runs a
 
 # Each minute: a change that was cut off is undone, also where only the command
 # that made it was stopped, or Docker, and the machine ran on. One that doesn't
-# start is tried again and again, after 1 minute, 2, 4 and so on up to 64.
+# start is tried again and again, after 1 minute, 2, 4 and so on up to 64, and
+# each minute is looked whether it runs by now.
 end_cut_off() {
-    was_cut_off && ! is_half_restored && { is_only_start || [ -d "$GOOD" ] || [ -d "$GOOD.old" ]; } && is_time_again && docker_is_up || return 0
-    (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
+    was_cut_off && ! is_half_restored && { is_only_start || [ -d "$GOOD" ] || [ -d "$GOOD.old" ]; } && { is_time_again || { is_only_start && all_run; }; } && docker_is_up || return 0
+    ! is_locked "$DIR/.lock" || return 0
     # In a process of its own, which gives the lock back.
-    (TRY_AGAIN=1; begin) || :
+    (TRY_AGAIN=1 MAKES_WAY=1; begin) || :
 }
 TRY_AGAIN=""
 is_time_again() {
     local tries since
+    since=$(($(date +%s) - $(stat -c %Y "$DIR/.changing" 2>/dev/null || echo 0)))
+    # A time to come is of a try that couldn't be counted (`note_try`), or, where
+    # it is further off, of a clock that was wrong.
+    [ "$since" -ge 0 ] || { [ "$since" -lt -480 ]; return; }
     tries="$(tries)"
     [ "$tries" -gt 0 ] || return 0
     [ "$tries" -le 7 ] || tries=7
-    since=$(($(date +%s) - $(stat -c %Y "$DIR/.changing" 2>/dev/null || echo 0)))
-    # A time to come is of a clock that was wrong.
-    [ "$since" -lt 0 ] || [ "$since" -ge $((60 << (tries - 1))) ]
+    [ "$since" -ge $((60 << (tries - 1))) ]
+}
+
+# One such try. It has the lock for some minutes at most, and lets go of it where
+# a command waits: whether the server runs by then is seen the next minute. A
+# part that hangs is started again only after 10 minutes, as one may have much
+# to do in a big database.
+try_to_start() {
+    local i
+    all_run || { note_try; restart_ill 6 600; }
+    # Starts nothing twice, and waits for none, as `up -d` would.
+    { mkdir -p "$DIR/state" && chmod 755 "$DIR/state"; } 2>> "$LOG" || :
+    make_asked || :
+    ! makes_way && make_page && first_database && compose up --no-start >> "$LOG" 2>&1 || return 1
+    compose ps -aq 2>> "$LOG" | xargs -r docker start >> "$LOG" 2>&1 || return 1
+    i=0
+    until all_run; do
+        [ "$i" -lt 60 ] && ! makes_way || return 1
+        i=$((i + 1))
+        sleep 1
+    done
+    # A Caddyfile that Caddy refuses is no reason to start all again.
+    { use_caddyfile && use_file livekit livekit.yaml /etc/livekit.yaml; } || :
+    seen_running
+}
+# Counts a try in the mark, up to 9, so that it never grows. Without room for
+# that, 8 minutes pass before the next all the same.
+note_try() {
+    local n
+    n=$(($(tries) + 1))
+    [ "$n" -le 9 ] || n=9
+    if is_only_start && put_text "$DIR/.changing" "$(sed -n '1,2p' "$DIR/.changing")
+$n"; then return 0; fi
+    touch -d '+8 minutes' "$DIR/.changing" 2>> "$LOG" || :
 }
 
 # Each minute: one that hasn't answered for some minutes. At most once in ten
-# minutes, as it may be the machine that is too slow.
+# minutes, as it may be the machine that is too slow. Whether it is well then is
+# seen the next minute, by the mark that stays until it is.
 restart_stuck() {
     [ -n "$(docker ps -q --filter health=unhealthy --filter label=com.docker.compose.project=moose 2>/dev/null)" ] || return 0
-    (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
-    ! was_cut_off || return 0
+    ! was_cut_off && ! is_locked "$DIR/.lock" || return 0
+    MAKES_WAY=1
     lock
-    restart_ill 6 600
-    [ -z "$RESTARTED" ] || ! wait_healthy || seen_running
-    unlock
+    was_cut_off || restart_ill 6 600
+    exec 6>&- 9>&-
+    MAKES_WAY=""
     [ -z "$RESTARTED" ] || { tell restarted "$(date -u +%FT%TZ)$RESTARTED"; ok "Started again, as it no longer answered:$RESTARTED"; }
 }
 
@@ -1389,7 +1448,7 @@ wait_healthy() {
         ill=""
         for c in $(compose ps -aq); do is_healthy "$c" || ill=1; done
         [ -n "$ill" ] || return 0
-        [ "$(count_restarts)" -lt $((restarts + 4)) ] && [ "$(date +%s)" -lt "$until_then" ] || return 1
+        [ "$(count_restarts)" -lt $((restarts + 4)) ] && [ "$(date +%s)" -lt "$until_then" ] && ! makes_way || return 1
         sleep 2
     done
 }
@@ -1674,9 +1733,9 @@ stop_server() {
 }
 start_marked() {
     only_start || :
+    if [ -n "$TRY_AGAIN" ]; then try_to_start; return; fi
     if start_stack || { ! docker_is_up && docker_is_up 300 && start_stack; }; then seen_running; return 0; fi
-    ! is_only_start || ! docker_is_up || put_text "$DIR/.changing" "$(sed -n '1,2p' "$DIR/.changing")
-$(($(tries) + 1))" || :
+    ! is_only_start || ! docker_is_up || note_try
     return 1
 }
 seen_running() { rm -f "${DIR:?}/.changing"; write_names "$DIR"; }
@@ -1719,8 +1778,8 @@ recover() {
     if hides "$DIR" && ! hides "$GOOD"; then put_text "$DIR/.shown" "$cut" || go_back_later; fi
     go_back "$(setting MOOSE_DOMAIN "$GOOD/.env")"
     let_interrupt
-    [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. To start it: sudo $MOOSE start.${KEPT:+ $KEPT} Why: $(why_not)"
     tell undone "$(date -u +%FT%TZ)"
+    [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. To start it: sudo $MOOSE start.${KEPT:+ $KEPT} Why: $(why_not)"
     ok "Back on $good, as a change was cut off half way ($cut)"
     # One from before that change is of an earlier one, and was told of then.
     [ -z "$edits" ] || [ ! -f "$DIR/.env.failed" ] || warn "What you had changed in .env by hand is in $DIR/.env.failed; .env is as it last worked"
@@ -3723,7 +3782,9 @@ asked_for() {
     last=$(($(date +%s) - last))
     # A time to come is of a clock that was wrong.
     [ "$last" -lt 0 ] || [ "$last" -ge "$ASKED_BACKUPS" ] || return 0
-    (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
+    ! is_locked "$DIR/.lock" || return 0
+    # A server that was stopped and is still to start comes first.
+    ! was_cut_off || { is_only_start && [ "$(tries)" != 0 ]; } || return 0
     begin
     untouched
     need_server
@@ -4320,6 +4381,7 @@ start() { # start [--at-boot]
     if [ "${1:-}" = --at-boot ]; then
         docker_is_up 300 || :
         was_cut_off || return 0
+        MAKES_WAY=1
         begin 3600
         was_cut_off || return 0
     else begin; fi
@@ -5085,7 +5147,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .auto-update .seen asked .asked-backup .first .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .wanted .minding .auto-update .seen asked .asked-backup .first .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
