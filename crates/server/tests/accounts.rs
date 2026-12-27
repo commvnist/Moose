@@ -740,6 +740,66 @@ async fn what_opens_the_vault_for_a_password_or_passkey_changes_only_with_it() {
 }
 
 #[tokio::test]
+async fn whose_the_recovery_key_is_changes_only_with_the_key() {
+    use moose_core::account::RecoveryOrder;
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap();
+    let login = password_login(&http, "owner", "pw").await;
+    let elsewhere = login.body["token"].as_str().unwrap();
+    let put = async |recovery: Option<String>, version: i64| {
+        let mut body = json!({ "ciphertext": B64.encode("said"), "version": version });
+        if let Some(order) = recovery {
+            body["recovery"] = json!(order);
+        }
+        let item = "/v1/account/vault/wrap/recovery/identity";
+        http.put_as(item, token, body).await
+    };
+    let by = |key: &RecoveryKey, said: &[u8], token: &str| {
+        Some(ordered(key, RecoveryOrder::Account(said), token))
+    };
+    let refused = [
+        ("no order", None),
+        (
+            "another key's",
+            by(&RecoveryKey::generate(), b"said", token),
+        ),
+        ("for another text", by(&owner.recovery, b"other", token)),
+        (
+            "for another session",
+            by(&owner.recovery, b"said", elsewhere),
+        ),
+        (
+            "of another kind",
+            Some(ordered(
+                &owner.recovery,
+                RecoveryOrder::Password(b"said"),
+                token,
+            )),
+        ),
+    ];
+    for (what, order) in refused {
+        let answer = put(order, 0).await;
+        assert_eq!(
+            (answer.status, answer.code()),
+            (403, "NOT_PERMITTED"),
+            "{what}"
+        );
+    }
+    assert_eq!(
+        put(by(&owner.recovery, b"said", token), 0).await.status,
+        200
+    );
+    assert_eq!(put(None, 1).await.status, 403);
+    assert_eq!(
+        put(by(&owner.recovery, b"said", token), 1).await.status,
+        200
+    );
+}
+
+#[tokio::test]
 async fn the_vault_keeps_versions_and_returns_the_current_item_on_conflict() {
     let server = server().await;
     let http = Http::new(&server);

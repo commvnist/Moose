@@ -75,7 +75,8 @@ pub struct RecoveryAccount {
     /// The account's name there.
     pub name: String,
     pub identity: PublicKey,
-    /// Higher for each identity that follows another.
+    /// Higher for each identity that follows another. Nothing is decided by
+    /// it: a sign-in with the key alone has no earlier one to compare with.
     pub number: u64,
 }
 

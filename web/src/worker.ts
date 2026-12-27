@@ -15923,8 +15923,10 @@ async function sayOnce(recovery: string, document: string, name: string, items: 
   const said = saidOfAccount(items, recovery);
   const last = said === "wrong" ? null : said;
   if (last?.identity === identity && last.home === location.hostname && last.name === name) return;
+  const ciphertext = sayAccount(recovery, document, name, last);
   const put = await account("PUT", `/v1/account/vault/${SAID_OF_ACCOUNT}`, {
-    ciphertext: sayAccount(recovery, document, name, last),
+    ciphertext,
+    recovery: recovery_order(recovery, location.hostname, "account", ciphertext, saved?.token ?? ""),
     version: items.find((i) => i.item === SAID_OF_ACCOUNT)?.version ?? 0,
   });
   if (!put.ok) console.warn(`moose: what the recovery key is for wasn't stored: ${put.status}`);

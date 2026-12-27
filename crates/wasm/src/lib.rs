@@ -759,7 +759,8 @@ pub fn notice_answer(device_seed: &str, host: &str, ids: &str) -> Result<String,
 /// challenge, and `token` the account's name as it is written. `move`: the
 /// account may move to the server `subject`, a host. `add-passkey` and
 /// `remove-passkey`: of the credential id `subject`. `helpers` and
-/// `drop-helpers`: `subject` is their digest. All else but the order,
+/// `drop-helpers`: `subject` is their digest. `account`: the vault keeps
+/// `subject` as the key's word on whose it is. All else but the order,
 /// the key and the host is unpadded base64url.
 #[wasm_bindgen]
 pub fn recovery_order(
@@ -784,6 +785,7 @@ pub fn recovery_order(
         "erase" => signed(RecoveryOrder::Erase(&key()?), &unb64(token)?),
         "delete" => signed(RecoveryOrder::Delete(&key()?), &unb64(token)?),
         "password" => signed(RecoveryOrder::Password(&subject), &unb64(token)?),
+        "account" => signed(RecoveryOrder::Account(&subject), &unb64(token)?),
         "add-passkey" => signed(RecoveryOrder::AddPasskey(&subject), &unb64(token)?),
         "remove-passkey" => signed(RecoveryOrder::RemovePasskey(&subject), &unb64(token)?),
         "helpers" => signed(

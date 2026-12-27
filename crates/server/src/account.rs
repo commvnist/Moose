@@ -569,6 +569,10 @@ pub struct VaultItems {
 pub struct VaultPut {
     pub ciphertext: String,
     pub version: i64,
+    /// For `wrap/recovery/identity`: the recovery key's order for this
+    /// ciphertext (`RecoveryOrder::Account`), unpadded base64url.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -3844,6 +3848,13 @@ pub async fn vault_put(
     let mut tx = app.pool.begin().await?;
     // The account's row is locked, so concurrent creates cannot pass the cap.
     lock_account(&mut tx, &name, &headers).await?;
+    // The recovery key's own word, which nobody without the key changes.
+    if item == "wrap/recovery/identity" {
+        let order = RecoveryOrder::Account(&ciphertext);
+        let signature = body.recovery.as_deref().unwrap_or_default();
+        let session = bearer_hash(&headers)?;
+        check_order(&app, &mut tx, &name, order, signature, &session).await?;
+    }
     let others: i64 = sqlx::query_scalar(
         "SELECT coalesce(sum(length(ciphertext)), 0)::bigint FROM vault_items
          WHERE name = $1 AND item <> $2",
