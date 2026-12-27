@@ -8,6 +8,7 @@
 
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, type ReactNode, type Ref } from "react";
 import { flushSync } from "react-dom";
+import type { Places } from "../sorted";
 import { Layout, type Hole } from "./layout";
 
 /// How near the end, in pixels, still counts as reading the newest.
@@ -66,6 +67,7 @@ export interface Missing {
 export function Log({
   ref,
   keys,
+  places,
   row,
   missing,
   onAsk,
@@ -82,6 +84,8 @@ export function Log({
   ref?: Ref<LogHandle>;
   /// The rows, oldest first, each by a name of its own.
   keys: string[];
+  /// Where each is.
+  places: Places;
   row: (index: number) => ReactNode;
   missing: Missing;
   /// Rows that aren't held are near: those above, or those in the hole, from
@@ -103,7 +107,7 @@ export function Log({
   const space = useRef<HTMLDivElement>(null);
   const block = useRef<HTMLDivElement>(null);
   const [, draw] = useReducer((n: number) => n + 1, 0);
-  const layout = useMemo(() => new Layout(), []);
+  const layout = useMemo(() => new Layout(places), [places]);
   /// What the list is doing, between renders.
   const at = useRef({
     top: 0,

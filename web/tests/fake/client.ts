@@ -480,6 +480,7 @@ export class Client {
   }
   subscribeScreen = (listener: (s: Screen) => void) => this.onScreen(listener);
   screen = () => told;
+  whilePuttingBack = { subscribe: () => () => {}, part: () => null };
   onNotice = (listener: (notice: Notice) => void) => {
     noticed.add(listener);
     return () => void noticed.delete(listener);

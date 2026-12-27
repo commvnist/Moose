@@ -26,7 +26,9 @@ import { ArrowDownIcon } from "../icons";
 import { plain } from "../markdown";
 import { mentionNames } from "../mentions";
 import type { Member, Role, Span, Webhook } from "../protocol";
+import type { Counts } from "../folding";
 import type { Shown } from "../rich";
+import { changed, Made, placeOf, Places, replaced } from "../sorted";
 import { Log, type LogHandle } from "./Log";
 import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State, wasNotSent } from "./MessageRow";
 import { useToday } from "../ui/today";
@@ -76,7 +78,7 @@ export interface Common {
   /// The ids of the channel's pinned messages.
   pinned?: Set<number>;
   /// Replies under each root, by id; none in a thread.
-  counts?: Map<number, number>;
+  counts?: Counts;
   /// Who is blocked; unset where no one can be from here.
   blocked?: ReadonlySet<string>;
   actions: RowActions;
@@ -159,7 +161,15 @@ function rowFailed() {
   );
 }
 
-const NOTHING: string[] = [];
+/// Rows whose props are kept: a few times as many as are drawn.
+const MOST_TOLD = 500;
+
+const idOf = (e: Entry) => e.shown.message.id;
+/// The entries that `pass`, kept from one list to the next.
+const sifted = (pass: (e: Entry) => boolean) => {
+  const made = new Made<Entry, Entry>(idOf, idOf);
+  return (list: Entry[]) => made.take(list, [], (part) => part.filter(pass));
+};
 
 /// What a press was meant for, where it wasn't the row itself.
 const CONTROL = "a, button, input, textarea, audio, video, .spoiler, .popover";
@@ -218,12 +228,24 @@ export function Messages({
   const log = useRef<LogHandle>(null);
 
   // The rows' names, the same list while they are the same.
-  const last = useRef(NOTHING);
+  const last = useRef<{ entries: Entry[]; keys: string[] }>({ entries: [], keys: [] });
+  const places = useMemo(() => new Places(), []);
   const keys = useMemo(() => {
-    const next = entries.map((e) => rowKey(e.shown.message));
-    if (next.length !== last.current.length || next.some((k, i) => k !== last.current[i])) last.current = next;
-    return last.current;
+    const { entries: was, keys } = last.current;
+    const c = changed(was, entries);
+    last.current = { entries, keys: c ? replaced(keys, c.from, c.was, entries.slice(c.from, c.now).map((e) => rowKey(e.shown.message))) : keys };
+    places.take(last.current.keys);
+    return last.current.keys;
+  }, [entries, places]);
+  // Those the server gave an id: the ones on their way come after them.
+  const arrived = useMemo(() => {
+    let n = entries.length;
+    while (n > 0 && idOf(entries[n - 1]) === 0) n -= 1;
+    return n === entries.length ? entries : entries.slice(0, n);
   }, [entries]);
+  const unsavedOf = useMemo(() => sifted((e) => !!e.shown.message.unsaved), []);
+  const callsOf = useMemo(() => sifted((e) => !!e.shown.message.call && !e.blocked), []);
+  const unsaved = unsavedOf(arrived);
   const idAt = (i: number) => {
     // One on its way has no id yet: it is newer than any that has.
     for (let j = Math.min(i, entries.length - 1); j >= 0; j--) if (entries[j].shown.message.id) return entries[j].shown.message.id;
@@ -238,11 +260,11 @@ export function Messages({
     const gap = span?.gap;
     let hole = null;
     if (gap) {
-      const index = entries.findIndex((e) => e.shown.message.id >= gap.before || e.shown.message.id === 0);
-      if (index > 0) hole = { index, count: gap.count };
+      const index = placeOf(arrived, gap.before, idOf);
+      if (index > 0 && index < entries.length) hole = { index, count: gap.count };
     }
     return { above: span?.before ?? 0, hole, perRow };
-  }, [entries, span, perRow]);
+  }, [entries, arrived, span, perRow]);
 
   // -- Away from the newest -----------------------------------------------------
 
@@ -250,8 +272,9 @@ export function Messages({
   /// The newest message when the reader left it.
   const seen = useRef<string | undefined>(undefined);
   if (!away) seen.current = keys.at(-1);
-  const at = seen.current === undefined ? -1 : keys.lastIndexOf(seen.current);
-  const unseen = away && at >= 0 ? entries.slice(at + 1).filter((e) => !e.blocked).length : 0;
+  const at = seen.current === undefined ? -1 : places.indexOf(seen.current);
+  let unseen = 0;
+  if (away && at >= 0) for (let i = at + 1; i < entries.length; i++) if (!entries[i].blocked) unseen += 1;
   const toEnd = useCallback(() => {
     log.current?.toEnd();
     onLatest();
@@ -269,9 +292,9 @@ export function Messages({
   const [holding, setHolding] = useState<string | null>(null);
   /// Reached with the keyboard, not by a press.
   const [keyed, setKeyed] = useState(false);
-  const stop = cursor !== null && keys.includes(cursor) ? cursor : keys.at(-1);
+  const stop = cursor !== null && places.has(cursor) ? cursor : keys.at(-1);
   if (inside !== null) {
-    const i = keys.indexOf(inside);
+    const i = places.indexOf(inside);
     if (i >= 0) place.current = i;
   }
   const tools = holding ?? pointed ?? tapped?.key ?? (keyed ? inside : null);
@@ -305,13 +328,13 @@ export function Messages({
   const grown = editing ?? tapped?.key ?? null;
   useLayoutEffect(() => {
     if (grown === null || !log.current?.row(grown)) return;
-    const below = entries[keys.indexOf(grown) + 1];
+    const below = entries[places.indexOf(grown) + 1];
     log.current.reveal(wasNotSent(below?.state) ? rowKey(below.shown.message) : grown, "end");
   }, [grown, editing]);
 
   // A row that went with focus on it hands it to the one in its place.
   useLayoutEffect(() => {
-    if (inside === null || keys.includes(inside) || keys.length === 0) return;
+    if (inside === null || places.has(inside) || keys.length === 0) return;
     const next = keys[Math.min(place.current, keys.length - 1)];
     setCursor(next);
     if (document.activeElement === document.body) log.current?.focus(next);
@@ -451,13 +474,13 @@ export function Messages({
     if (stop !== undefined) out.add(stop);
     if (inside !== null) out.add(inside);
     if (editing !== null) out.add(editing);
-    for (const e of entries) if (e.shown.message.unsaved) out.add(rowKey(e.shown.message));
+    for (const e of unsaved) out.add(rowKey(e.shown.message));
     if (selected) {
-      const [a, b] = selected.map((k) => keys.indexOf(k)).sort((x, y) => x - y);
+      const [a, b] = selected.map((k) => places.indexOf(k)).sort((x, y) => x - y);
       if (a >= 0) for (let i = a; i <= b; i++) out.add(keys[i]);
     }
     return [...out];
-  }, [stop, inside, editing, selected, keys, entries]);
+  }, [stop, inside, editing, selected, keys, places, unsaved]);
 
   /// Several messages are copied as a conversation reads: who, when, what.
   const onCopy = (e: ClipboardEvent<HTMLElement>) => {
@@ -517,13 +540,17 @@ export function Messages({
   const common_ = useMemo(() => ({ ...common, actions: mine }), [common, mine]);
   // What each message's row shows, kept while neither it nor what is the
   // same for all of them changes: a scroll draws many rows many times.
-  const told = useMemo(() => new WeakMap<Shown, ReturnType<typeof rowOf>>(), [common_]);
+  const told = useMemo(() => new Map<Shown, ReturnType<typeof rowOf>>(), [common_]);
   const rowFor = (entry: Entry) => {
     let props = told.get(entry.shown);
-    if (!props || props.state !== entry.state || props.saving !== entry.saving) told.set(entry.shown, (props = rowOf(entry, common_)));
+    if (!props || props.state !== entry.state || props.saving !== entry.saving) {
+      // Those of rows long out of view aren't kept.
+      if (told.size >= MOST_TOLD) told.clear();
+      told.set(entry.shown, (props = rowOf(entry, common_)));
+    }
     return props;
   };
-  const lastCall = useMemo(() => entries.findLast((e) => e.shown.message.call && !e.blocked)?.shown.message.id, [entries]);
+  const lastCall = callsOf(arrived).at(-1)?.shown.message.id;
   const row = (i: number) => {
     const entry = entries[i];
     const message = entry.shown.message;
@@ -596,6 +623,7 @@ export function Messages({
       <Log
         ref={log}
         keys={keys}
+        places={places}
         row={row}
         missing={missing}
         keep={keep}

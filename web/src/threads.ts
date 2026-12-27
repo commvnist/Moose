@@ -5,11 +5,7 @@
 // a server that swaps ids shows no thread rather than a wrong one.
 
 import type { ChatMessage, ThreadRef } from "./protocol";
-
-/// The messages shown in the channel itself: every one not in a thread.
-export function topLevel(list: ChatMessage[]): ChatMessage[] {
-  return list.filter((m) => !m.thread);
-}
+import { byId, placeOf } from "./sorted";
 
 /// The replies shown under `root`, oldest first.
 export function repliesOf(root: ChatMessage, list: ChatMessage[]): ChatMessage[] {
@@ -40,18 +36,6 @@ export function replyCounts(list: ChatMessage[]): Map<number, number> {
   return out;
 }
 
-/// When each thread of `list` last moved (server time, seconds), by the id
-/// of the message it is under. In one go: a forum asks for all of its posts.
-export function lastActivities(list: ChatMessage[]): Map<number, number> {
-  const last = new Map<string, number>();
-  for (const m of list) if (m.thread && !m.deleted) last.set(`${m.thread.id}:${m.thread.hash}`, m.serverTime);
-  const out = new Map<number, number>();
-  for (const m of list) {
-    if (!m.thread) out.set(m.id, Math.max(m.serverTime, m.lastReplyAt ?? 0, m.hash ? (last.get(`${m.id}:${m.hash}`) ?? 0) : 0));
-  }
-  return out;
-}
-
 /// What a reply or pin names `m` by.
 export function refOf(m: ChatMessage): ThreadRef | null {
   return m.hash ? { id: m.id, hash: m.hash } : null;
@@ -65,11 +49,24 @@ export function pinned(pin: ThreadRef, list: ChatMessage[]): ChatMessage | "chan
   return m.hash === pin.hash ? m : "changed";
 }
 
-/// Every message known for a channel, its pages and those fetched by id,
-/// each once, by id.
-export function known(pages: ChatMessage[], loaded: ChatMessage[]): ChatMessage[] {
-  const ids = new Set(pages.map((m) => m.id));
-  return [...pages, ...loaded.filter((m) => !ids.has(m.id))].sort((a, b) => a.id - b.id);
+/// The messages of `loaded`, fetched by id, that aren't in a channel's
+/// `pages`.
+export function apart(pages: ChatMessage[], loaded: ChatMessage[]): ChatMessage[] {
+  return loaded.filter((m) => !byId(pages, m.id, (x) => x.id));
+}
+
+/// Every message known for a channel, its pages (by id) and those `apart`,
+/// by id.
+export function known(pages: ChatMessage[], apart: ChatMessage[]): ChatMessage[] {
+  if (apart.length === 0) return pages;
+  const parts: ChatMessage[][] = [];
+  let done = 0;
+  for (const m of [...apart].sort((a, b) => a.id - b.id)) {
+    const at = placeOf(pages, m.id, (x) => x.id);
+    parts.push(pages.slice(done, at), [m]);
+    done = at;
+  }
+  return ([] as ChatMessage[]).concat(...parts, pages.slice(done));
 }
 
 /// Whether `shown`, kept by an app that kept no hashes, takes the thread,

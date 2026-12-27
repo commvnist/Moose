@@ -124,7 +124,9 @@ import { P } from "./permissions";
 import type { MoveTry } from "./moveTries";
 import { moveUsed, sayMaking, sayUsed } from "./phoneMove";
 import { plain } from "./markdown";
-import { fold, type Shown } from "./rich";
+import type { Folding } from "./folding";
+import type { Shown } from "./rich";
+import { byId } from "./sorted";
 import { library, named } from "./emoji";
 import { answered } from "./drafts";
 import { Composer, type ComposerHandle, type Written } from "./log/Composer";
@@ -133,7 +135,8 @@ import { FileCard } from "./log/Files";
 import { Asking, failureOf, NotSent, type RowActions } from "./log/MessageRow";
 import { LoneMessage, Messages, webhookName, type Common, type Entry, type MessagesHandle } from "./log/Messages";
 import type { FileRef } from "./log/opened";
-import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
+import { Listing } from "./log/listing";
+import { pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
 import { AddFirst, PasteLink } from "./HomeScreen";
@@ -151,7 +154,7 @@ import { forgetOldNames, useTypedName } from "./typedName";
 import { finger, NoFinger } from "./finger";
 import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
-import { known, lastActivities, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
+import { pinned, refOf } from "./threads";
 import { nameExactly, nameInList, NameInList } from "./unnamed";
 import type {
   Admission,
@@ -4690,20 +4693,18 @@ function Conversation({
   const pages = screen.messages[channel.id] ?? NO_MESSAGES;
   // Each list is kept while what it is made of is, and each message in it
   // while it shows the same.
-  const loaded = community?.loaded;
-  const all = useMemo(() => (loaded ? known(pages, loaded) : pages), [pages, loaded]);
+  const loaded = community?.loaded ?? NO_MESSAGES;
+  const [listing] = useState(() => new Listing<Entry>());
+  const { folding } = listing;
   // Reactions and edits fold into the messages they name, wherever those
   // show; they are never rows of their own.
   const online = screen.connection === "online";
   const blocked = useBlocked();
-  const folded = useRef<Shown[]>([]);
-  const shownAll = useMemo(
-    () => (folded.current = keepSame(folded.current, fold(all, me, online, blocked))),
-    [all, me, online, blocked],
-  );
+  const shownAll = useMemo(() => listing.shown(pages, loaded, me, online, blocked), [listing, pages, loaded, me, online, blocked]);
+  const { all } = listing;
   const rootId = community?.root ?? null;
   const found = useMemo(
-    () => (rootId === null ? null : (shownAll.find((s) => s.message.id === rootId)?.message ?? null)),
+    () => (rootId === null ? null : (byId(shownAll, rootId, shownId)?.message ?? null)),
     [shownAll, rootId],
   );
   // Gone while its thread is open, for good or until it is fetched again, that
@@ -4716,15 +4717,7 @@ function Conversation({
   const forum = channel.forum && !root;
   const threaded = !!community;
   const span = root ? null : (screen.spans[channel.id] ?? null);
-  const messages = useMemo(() => {
-    const rows = root ? [root, ...repliesOf(root, all)] : threaded ? topLevel(pages) : null;
-    const ids = rows && new Set(rows.map((m) => m.id));
-    const gap = span?.gap;
-    // A thread's messages stay held wherever the list is.
-    const listed = (m: ChatMessage) =>
-      (!ids || ids.has(m.id)) && (!span || (m.id >= span.from && (!gap || m.id <= gap.after || m.id >= gap.before)));
-    return shownAll.filter((s) => listed(s.message));
-  }, [root, all, pages, threaded, shownAll, span]);
+  const messages = useMemo(() => listing.listed(shownAll, root, threaded, span), [listing, shownAll, root, threaded, span]);
 
   const bell: Target | null = conversation
     ? readOnly === "removed" || readOnly === "gone" || readOnly === "blocked"
@@ -4736,7 +4729,7 @@ function Conversation({
           where,
           channel: channel.id,
           root: root.id,
-          follows: root.sender === me || all.some((m) => m.thread?.id === root.id && m.sender === me),
+          follows: root.sender === me || folding.wroteIn(root.id),
         }
       : community
         ? { kind: "channel", where, channel: channel.id, name: channel.name, community: communityName ?? "the community" }
@@ -4769,21 +4762,24 @@ function Conversation({
   const waitsHere = !!channel.opened || !!channel.ownerAway;
   const unanswered = !!channel.awaitsServer;
   const entries = useMemo<Entry[]>(() => {
-    const quoted = (id: number | undefined) => (id === undefined ? undefined : messages.find((m) => m.message.id === id));
+    const quoted = (id: number | undefined) => (id === undefined ? undefined : byId(messages, id, shownId));
     return [
       // A thread's root stands apart from the replies, as what a gap leaves
       // out does from what is below it.
-      ...foldBlocked(
-        messages.map((shown) => ({ shown, ...(shown.message.saving ? { saving: waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const) } : {}) })),
+      ...listing.rows(
+        messages,
+        [waitsHere, online],
+        (shown) => ({ shown, ...(shown.message.saving ? { saving: waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const) } : {}) }),
         hidden,
-        (above, below, at) => (inThread && at === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before),
+        gap ?? null,
+        inThread,
       ),
       ...pending.map((p) => ({
         shown: pendingShown(p, me ?? "", quoted(p.replyTo)),
         state: p.failed ? failureOf(p) : waitsHere ? ("held" as const) : !online ? ("waiting" as const) : unanswered && p.ref ? ("asking" as const) : ("sending" as const),
       })),
     ];
-  }, [messages, pending, me, online, hidden, inThread, gap, waitsHere, unanswered]);
+  }, [listing, messages, pending, me, online, hidden, inThread, gap, waitsHere, unanswered]);
 
   const hand = (o: Own) => {
     deliver(client, o).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -4799,7 +4795,7 @@ function Conversation({
   const pins = community?.pins ?? NO_PINS;
   const pinnedIds = useMemo(() => new Set(pins.map((p) => p.id)), [pins]);
   const mayPin = threaded && community.pins !== null && channel.canManageMessages && !readOnly;
-  const counts = useMemo(() => (threaded && !root ? replyCounts(all) : undefined), [threaded, root, all]);
+  const counts = threaded && !root ? folding.counts : undefined;
   const held = peer?.keyChange?.hold === true;
   // A thread whose first message isn't here yet, or can't be named, takes
   // nothing: it would go to the channel.
@@ -5307,7 +5303,7 @@ function Conversation({
             held={waitsHere}
             unanswered={unanswered}
             actions={actions}
-            all={all}
+            folding={folding}
             members={members}
             blocked={blocked}
             webhooks={webhooks}
@@ -5324,7 +5320,7 @@ function Conversation({
               entries={entries}
               common={common}
               label={`Messages in ${title ?? channel.name}`}
-              thread={root ? replyCount(root, all) : undefined}
+              thread={root ? folding.replyCount(root) : undefined}
               span={span}
               perRow={Math.max(1, pages.length / Math.max(1, messages.length))}
               newFrom={newFrom}
@@ -5514,7 +5510,7 @@ function Posts({
   held,
   unanswered,
   actions,
-  all,
+  folding,
   members,
   blocked,
   webhooks,
@@ -5528,7 +5524,7 @@ function Posts({
   held: boolean;
   unanswered: boolean;
   actions: RowActions;
-  all: ChatMessage[];
+  folding: Folding;
   members: Map<string, Member>;
   blocked: ReadonlySet<string>;
   webhooks: Webhook[];
@@ -5537,9 +5533,6 @@ function Posts({
   name: string;
   onOpen: (id: number) => void;
 }) {
-  const counts = useMemo(() => replyCounts(all), [all]);
-  const last = useMemo(() => lastActivities(all), [all]);
-  const moved = (m: ChatMessage) => last.get(m.id) ?? m.serverTime;
   const latest = useRef(onOpen);
   latest.current = onOpen;
   const open = useCallback((id: number) => latest.current(id), []);
@@ -5565,17 +5558,18 @@ function Posts({
           )}
         </li>
       ))}
-      {[...messages]
-        .sort((a, b) => moved(b.message) - moved(a.message) || b.message.id - a.message.id)
-        .map((shown) => {
+      {messages
+        .map((shown) => ({ shown, moved: folding.lastActivity(shown.message) }))
+        .sort((a, b) => b.moved - a.moved || b.shown.message.id - a.shown.message.id)
+        .map(({ shown, moved }) => {
           const m = shown.message;
           return (
             <li key={m.id}>
               <Row what={`post ${m.id}`} reset={shown}>
                 <Post
                   shown={shown}
-                  replies={counts.get(m.id) ?? 0}
-                  when={time(moved(m))}
+                  replies={folding.counts.get(m.id) ?? 0}
+                  when={time(moved)}
                   by={webhookName(m, webhooks)}
                   sender={label(members.get(m.sender))}
                   blocked={blocked.has(m.sender) && m.webhook == null}
@@ -5648,6 +5642,7 @@ const Post = memo(function Post({
 const THREAD_GONE = "This thread's first message isn't here any more.";
 const THREAD_OPENS = "Opening the thread…";
 const NO_MESSAGES: ChatMessage[] = [];
+const shownId = (s: Shown) => s.message.id;
 const NONE_UNHIDDEN: ReadonlySet<string> = new Set();
 const NO_PINS: ThreadRef[] = [];
 /// Seconds left of a wait the view gave as `seconds`, counting down while

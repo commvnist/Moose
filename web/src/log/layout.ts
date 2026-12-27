@@ -7,6 +7,8 @@
 // scroll position is left alone: what the guesses got wrong is put right
 // once the list rests (`settle`), or when there is no room left above.
 
+import { changed, type Places } from "../sorted";
+
 /// A hole in the list: rows not held, standing for `height` pixels before
 /// the row at `index`.
 export interface Hole {
@@ -25,26 +27,35 @@ const GUESS = 56;
 
 export class Layout {
   keys: string[] = [];
-  private index = new Map<string, number>();
   private heights = new Map<string, number>();
   private sum = 0;
+  /// The heights measured of the rows before each, and how many: right for
+  /// the first `summed` rows.
+  private before = new Float64Array(0);
+  private measuredBefore = new Uint32Array(0);
+  private summed = 0;
   private hole: Hole | null = null;
   /// Pixels kept free above the first row for those not held.
   private head = 0;
   private anchor: { key: string; top: number } | null = null;
 
+  /// `index` has the place of each row, and is told of them first.
+  constructor(private index: Places) {}
+
   /// Takes the list as it is now. `lost` finds a place for a list whose
   /// anchor is gone: the rows last drawn and where they were.
   set(keys: string[], head: number, hole: Hole | null, drawn: ReadonlyMap<string, number>) {
-    if (keys !== this.keys) {
-      this.keys = keys;
-      this.index = new Map(keys.map((k, i) => [k, i]));
-      for (const [key, height] of this.heights) {
-        if (this.index.has(key)) continue;
-        this.heights.delete(key);
+    const c = changed(this.keys, keys);
+    if (c) {
+      for (let i = c.from; i < c.was; i++) {
+        const height = this.heights.get(this.keys[i]);
+        if (height === undefined || this.index.has(this.keys[i])) continue;
+        this.heights.delete(this.keys[i]);
         this.sum -= height;
       }
+      this.summed = Math.min(this.summed, c.from);
     }
+    this.keys = keys;
     this.hole = hole;
     this.head = head;
     if (this.anchor && this.index.has(this.anchor.key)) return;
@@ -62,7 +73,7 @@ export class Layout {
   }
 
   indexOf(key: string): number {
-    return this.index.get(key) ?? -1;
+    return this.index.indexOf(key);
   }
 
   /// The mean height of the rows measured.
@@ -79,6 +90,7 @@ export class Layout {
     if (was === height) return;
     this.sum += height - (was ?? 0);
     this.heights.set(key, height);
+    this.summed = Math.min(this.summed, Math.max(this.indexOf(key), 0));
   }
 
   /// Forgets the heights of rows not in `drawn`, for a list of another
@@ -94,12 +106,45 @@ export class Layout {
     }
     this.heights = kept;
     this.sum = sum;
+    this.summed = 0;
   }
 
-  /// What lies between the tops of rows `a` and `b`, `a` <= `b`.
-  private between(a: number, b: number): number {
+  /// The heights of rows `a` up to `b`, one by one.
+  private added(a: number, b: number): number {
     let sum = 0;
     for (let i = a; i < b; i++) sum += this.height(i);
+    return sum;
+  }
+
+  /// The heights of the rows before `i`, by the sums kept.
+  private upTo(i: number): number {
+    if (this.before.length <= this.keys.length) {
+      const room = Math.ceil((this.keys.length + 64) * 1.25);
+      const { before, measuredBefore } = this;
+      this.before = new Float64Array(room);
+      this.before.set(before);
+      this.measuredBefore = new Uint32Array(room);
+      this.measuredBefore.set(measuredBefore);
+    }
+    for (; this.summed < i; this.summed++) {
+      const height = this.heights.get(this.keys[this.summed]);
+      this.before[this.summed + 1] = this.before[this.summed] + (height ?? 0);
+      this.measuredBefore[this.summed + 1] = this.measuredBefore[this.summed] + (height === undefined ? 0 : 1);
+    }
+    return this.before[i] + (i - this.measuredBefore[i]) * this.mean();
+  }
+
+  /// What lies between the tops of rows `a` and `b`, `a` <= `b`: added up
+  /// the shortest way.
+  private between(a: number, b: number): number {
+    const n = this.keys.length;
+    const straight = b - a;
+    const summed = Math.max(0, b - this.summed);
+    const around = Math.max(0, a - this.summed) + n - b;
+    let sum;
+    if (straight <= summed && straight <= around) sum = this.added(a, b);
+    else if (summed <= around) sum = this.upTo(b) - this.upTo(a);
+    else sum = this.sum + (n - this.heights.size) * this.mean() - this.upTo(a) - this.added(b, n);
     if (this.hole && a < this.hole.index && this.hole.index <= b) sum += this.hole.height;
     return sum;
   }
