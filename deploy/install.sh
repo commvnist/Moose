@@ -800,21 +800,25 @@ not_the_signed() { # not_the_signed <name>
 }
 
 download() { # download <name> <to> <most bytes>
-    local said code had tries
+    local said code had tries ends left
     if [ -d "$FROM" ]; then
         [ -e "$FROM/$1" ] || true > "$NEXT/.gone"
         cp "$FROM/$1" "$2" 2>/dev/null || fail "Couldn't copy $1 from $FROM. $SAFE"
     else
         rm -f "$2"
         tries=0
+        # Other commands wait meanwhile, so it ends: after 10 minutes, and 20
+        # seconds more for each MB. That is a line of 400 kbit/s.
+        ends=$(($(date +%s) + 600 + $3 / 50000))
         # Where the network breaks off, what came stays and the rest is asked
         # for, as long as each try brings some. The whole is checked later.
         while :; do
-            code=0 had="$(stat -c %s "$2" 2>/dev/null || echo 0)" tries=$((tries + 1))
+            code=0 had="$(stat -c %s "$2" 2>/dev/null || echo 0)" tries=$((tries + 1)) left=$((ends - $(date +%s)))
+            [ "$left" -gt 0 ] || { code=28 said="It took longer than $(((600 + $3 / 50000) / 60)) minutes"; break; }
             # shellcheck disable=SC2046 # an option and its value, or nothing
             # Nor does it write more than the most bytes, which a curl before 8.4
             # doesn't see to where the other side names no length.
-            said="$(ulimit -c 0; ulimit -f $(($3 / 512 + 1)); curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-filesize "$3" $([ "$had" = 0 ] || echo -C -) "$FROM/$1" -o "$2" 2>&1)" || code=$?
+            said="$(ulimit -c 0; ulimit -f $(($3 / 512 + 1)); curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-time "$left" --max-filesize "$3" $([ "$had" = 0 ] || echo -C -) "$FROM/$1" -o "$2" 2>&1)" || code=$?
             case "$code" in 18 | 28 | 35 | 52 | 55 | 56 | 92) ;; *) break ;; esac
             [ "$tries" -lt 30 ] && [ "$(stat -c %s "$2" 2>/dev/null || echo 0)" -gt "$had" ] || break
             sleep 2
@@ -2319,16 +2323,18 @@ check_plain() { # check_plain <the backup's folder>
     [ -z "$odd" ] || fail "There is something in the backup that is neither a file nor a folder, which none made by a server has, so it isn't put back: $odd. $SAFE"
 }
 check_owned() { # check_owned <folder>: only root, who uses sudo or the server can change what is in it, or put another in its place
-    local odd at me
+    local odd at me server
     me="${SUDO_UID:-0}"
-    odd="$(find "$1" \( ! -uid 0 ! -uid "$me" ! -uid 10001 -o ! -type l -perm -0002 \) -print -quit 2>> "$LOG")" || fail "Couldn't look through $1. $(last_line < "$LOG") $SAFE"
+    # Docker may give the server's files another number than it has inside (userns-remap).
+    server="$(files_folder)" && server="$(stat -c %u "$server" 2>/dev/null)" || server=10001
+    odd="$(find "$1" \( ! -uid 0 ! -uid "$me" ! -uid 10001 ! -uid "$server" -o ! -type l -perm -0002 \) -print -quit 2>> "$LOG")" || fail "Couldn't look through $1. $(last_line < "$LOG") $SAFE"
     at="$(cd "$1" && pwd -P)" || fail "Couldn't look through $1. $SAFE"
     while [ -z "$odd" ] && [ "$at" != / ]; do
         at="$(dirname "$at")"
         # In one like /tmp nobody can move what is another's.
         odd="$(find "$at" -maxdepth 0 \( ! -uid 0 ! -uid "$me" -o ! -perm -1000 \( -perm -0002 -o -perm -0020 ! -gid 0 ! -gid "${SUDO_GID:-0}" \) \) 2>> "$LOG")" || fail "Couldn't look at $at. $(last_line < "$LOG") $SAFE"
     done
-    [ -z "$odd" ] || fail "$odd belongs to another account or can be changed by one, also while the backup is put back. If you know what the backup holds, copy it to where only root can write first, such as /root (with the folder 'files' beside it, if there is one), and restore it from there. $SAFE"
+    [ -z "$odd" ] || fail "$odd belongs to another account or can be changed by one, also while the backup is put back. If you know what the backup holds, copy it to where only root can write first (with the folder 'files' beside it, if there is one), as with: sudo cp -r $1 /root/ Then restore it from there. $SAFE"
 }
 
 check_backup() { # check_backup <its folder>

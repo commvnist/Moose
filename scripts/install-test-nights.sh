@@ -295,6 +295,38 @@ endless() {
     [ "$(stat -c %s "$WORK/endless/got")" -lt 3000000 ] && echo "$said" | grep -q RELEASE
 }
 check "a download that is longer than it can be is stopped" "endless"
+# One that brings a little each time, and is never done. The clock runs fast.
+mkdir "$WORK/slow"
+cat > "$WORK/slow/curl" <<EOF
+#!/bin/sh
+echo "\$*" >> "$WORK/slow/asked"
+while [ "\$1" != -o ]; do shift; done
+echo x >> "\$2"
+exit 28
+EOF
+cat > "$WORK/slow/date" <<EOF
+#!/bin/sh
+[ "\$*" = +%s ] || exec $(command -v date) "\$@"
+n=\$(cat "$WORK/slow/now" 2>/dev/null || echo 1000000); echo \$((n + 100)) > "$WORK/slow/now"; echo "\$n"
+EOF
+printf '#!/bin/sh\n' > "$WORK/slow/sleep"
+chmod +x "$WORK/slow/curl" "$WORK/slow/date" "$WORK/slow/sleep"
+slow() {
+    said="$( (PATH="$WORK/slow:$PATH"; FROM=https://a.example; download RELEASE "$WORK/slow/got" 1000000) 2>&1)" && return 1
+    [ "$(wc -l < "$WORK/slow/asked")" -lt 10 ] && grep -q -- '--max-time' "$WORK/slow/asked" && echo "$said" | grep -q 'longer than 10 minutes'
+}
+check "a download that never ends, slowly, is given up" "slow"
+# A server whose files have another number outside its container than inside.
+remapped() {
+    files_folder() { echo "$WORK/remapped/volume"; }
+    mkdir -p "$WORK/remapped/volume" "$WORK/remapped/b/files" && chown 0:0 "$WORK/remapped" && chmod 755 "$WORK/remapped"
+    echo a > "$WORK/remapped/b/files/m" && chown 110001 "$WORK/remapped/volume" "$WORK/remapped/b/files/m"
+    (check_owned "$WORK/remapped/b/files") || return 1
+    chown 110002 "$WORK/remapped/b/files/m"
+    said="$( (check_owned "$WORK/remapped/b/files") 2>&1)" && return 1
+    echo "$said" | grep -q "sudo cp -r $WORK/remapped/b/files /root/"
+}
+[ "$(id -u)" != 0 ] || check "a server's own backup is its own where Docker gives its files another number" "(remapped)"
 
 # Backups from while the clock was wrong. They are named by the time.
 started="$(date -u '+%F %T UTC')"
