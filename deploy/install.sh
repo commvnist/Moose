@@ -3996,6 +3996,7 @@ forget_old() {
     local i undone
     i=0 undone=""
     ! is_undone || undone=1
+            say_setup_link
     # After a change, a minute for servers to answer and apps to come back.
     while ask_who_is_out; [ -n "$now" ] && [ "$i" -lt 20 ] && { [ -n "$(servers_out)" ] || [ "$(who_is_out devices)" != 0 ]; }; do
         i=$((i + 1))
@@ -4065,9 +4066,21 @@ agree() { # agree <question>
     [ -z "$yes" ] || return 0
     [ "$(ask "$1 Type yes:" || echo "?")" = yes ] || { has_terminal || fail "This needs an answer typed at a terminal, or --yes. $SAFE"; fail "Not done. $SAFE"; }
 }
+    say_setup_link
 
 # What the server says of who wouldn't get in by the link there is now.
 ask_who_is_out() {
+# A server nobody has set up yet: the link for that was given out before, with
+# an address that strangers get the empty page at now.
+say_setup_link() {
+    local link
+    link="$(docker exec "$(container moosed)" moosed claim-link 2>> "$LOG")" || return 0
+    say ""
+    say "It isn't set up yet, and the link for that is another one now:"
+    say "    $link"
+    say ""
+}
+
     local c
     c="$(container moosed)"
     is_healthy "$c" || fail "The server isn't running, so it can't say who would be shut out. Start it: sudo $MOOSE start. $SAFE"
