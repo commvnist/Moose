@@ -192,7 +192,7 @@ needed, not why.
 |---|---|
 | The last backup failed, or none was made for two days | `sudo moose doctor` says why and what helps |
 | The disk is 90, 95 or 99% full | Free some space or add a disk: once it's full, nobody can send |
-| The certificate wasn't renewed, with the day it ends | `sudo moose doctor` says why. Once it ends, nobody who reaches the server directly can use it. The line goes a minute after it was renewed. It doesn't show where a proxy of yours in front has a certificate of its own |
+| The certificate wasn't renewed, with the day it ends | `sudo moose doctor` says why. Once it ends, nobody who reaches the server directly can use it, nor anyone through a proxy of yours that checks it, as Cloudflare's "Full (strict)" does. The line goes a minute after it was renewed |
 | The last backup wasn't copied to your other machine | `sudo moose doctor` |
 | The server noted nothing for some days | If it was only switched off: `sudo moose restored no`. If its disk was put back to an earlier state: `sudo moose restored yes` |
 | A change was cut off, so it was undone | `sudo moose doctor` shows how the server is now |

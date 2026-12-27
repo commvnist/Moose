@@ -148,7 +148,7 @@ test("the page of a server says how each thing stands, with its command, and not
   expect(said({ held: true })).not.toHaveProperty("updates");
   const unrenewed = { certificateEnds: at("2027-01-12T12:00:00Z") };
   expect(wrong(unrenewed)).toEqual(["certificate"]);
-  expect(said(unrenewed).certificate).toMatch(/^Your server's certificate wasn't renewed and ends on .*12.*\. After that, nobody who reaches the server directly can use it\.$/);
+  expect(said(unrenewed).certificate).toMatch(/^Your server's certificate wasn't renewed and ends on .*12.*\. After that, nobody who reaches the server directly can use it, nor anyone through a proxy that checks it\.$/);
   expect(said({ certificateEnds: well.now - 60 }).certificate).toContain("and ended on");
   // Told once for each, and not again each day.
   const once = { ...well, ...unrenewed };

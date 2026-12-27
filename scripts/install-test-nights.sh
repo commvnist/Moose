@@ -359,12 +359,12 @@ behind_a_proxy() {
     setting() { case "$1" in MOOSE_DOMAIN) echo a.example ;; esac; }
     ends 70 20 | grep -q 'nobody who reaches this machine directly can use' || return 1
     printf '*  start date: %s\n*  expire date: %s\n' "$(date -u -d '-10 days' '+%b %e %T %Y GMT')" "$(date -u -d '80 days' '+%b %e %T %Y GMT')" > "$WORK/shows/proxy"
-    (PATH="$WORK/shows:$PATH"; look_if_renewed; [ -z "$(told certificate-ends)" ]) || return 1
+    (PATH="$WORK/shows:$PATH"; look_if_renewed; [ -n "$(told certificate-ends)" ]) || return 1
     ends 100 -10 > "$WORK/shows/said"
     rm "$WORK/shows/proxy"
-    ! grep -q -e T..: -e ' ! ' -e '✗' "$WORK/shows/said" && grep -q 'the certificate of a proxy in front' "$WORK/shows/said"
+    grep -q '^20.*T..:' "$WORK/shows/said" && ! grep -q '✗' "$WORK/shows/said" && grep -q ' ! .*the certificate of a proxy in front.* has ended .*, nor anyone through a proxy that checks it' "$WORK/shows/said"
 }
-check "nor is one that wasn't renewed behind a proxy that has its own complained of" "(behind_a_proxy)"
+check "one that wasn't renewed is told of behind a proxy too, which may check it" "(behind_a_proxy)"
 # A server whose files have another number outside its container than inside.
 remapped() {
     files_folder() { echo "$WORK/remapped/volume"; }

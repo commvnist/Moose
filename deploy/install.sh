@@ -790,9 +790,10 @@ why_no_certificate() {
 certificate() { # certificate <domain>
     [ "$(setting MOOSE_TLS)" = internal ] || time_of_certificate "$1" -k --resolve "$1:443:127.0.0.1"
 }
-# A proxy of the owner's in front shows one of its own, and this machine's then
-# only matters to that. The sure sign: under its public name the server shows
-# another certificate, one that browsers take.
+# A proxy of the owner's in front shows one of its own. Whether that one checks
+# this machine's can't be seen from here, so an end of this one is told all the
+# same. The sure sign: under its public name the server shows another
+# certificate, one that browsers take.
 is_behind_proxy() { # is_behind_proxy <domain>
     local own shown
     own="$(certificate "$1")" shown="$(time_of_certificate "$1")"
@@ -1336,12 +1337,12 @@ restart_stuck() {
 }
 
 # Each minute while it is said that the certificate wasn't renewed: once it was,
-# that is no longer said, nor where a proxy shows another.
+# that is no longer said.
 look_if_renewed() {
     local seen
     [ -n "$(told certificate-ends)" ] || return 0
     seen="$(certificate "$(setting MOOSE_DOMAIN)")"
-    if [ -n "$seen" ] && { [ "${seen#* }" -ge 25 ] || is_behind_proxy "$(setting MOOSE_DOMAIN)"; }; then tell; fi
+    if [ -n "$seen" ] && [ "${seen#* }" -ge 25 ]; then tell; fi
 }
 
 # The page strangers get in private mode, an empty file that Caddy serves as it
@@ -1412,7 +1413,7 @@ tell_it() {
         last="$(certificate "$(setting MOOSE_DOMAIN)")"
         # One that can't be seen now, as the web server is down, say, isn't renewed for that.
         if [ -z "$last" ]; then [ "$(setting MOOSE_TLS)" = internal ] || line certificate-ends "$(still certificate-ends)"
-        elif [ "${last#* }" -lt 25 ] && ! is_behind_proxy "$(setting MOOSE_DOMAIN)"; then line certificate-ends "$(date -u -d "@${last% *}" +%FT%TZ)"; fi
+        elif [ "${last#* }" -lt 25 ]; then line certificate-ends "$(date -u -d "@${last% *}" +%FT%TZ)"; fi
         [ ! -f "$DIR/.held" ] || line held yes
         ! asks_on || line buttons on
         if is_nightly_on; then line nightly yes; line backup-at "$(nightly_at)"; else line nightly no; fi
@@ -5135,7 +5136,7 @@ look_at_restored() {
 }
 
 look_at_https() { # look_at_https <domain>
-    local until_then days said
+    local until_then days said how its ends
     https_now "$1"
     case "$HTTPS" in
         yes) ok "https://$1 works" ;;
@@ -5152,10 +5153,12 @@ look_at_https() { # look_at_https <domain>
     [ -n "$until_then" ] || return 0
     days=$(((${until_then% *} - $(date +%s)) / 86400))
     if [ "${until_then#* }" -ge 25 ]; then ok "Its certificate is good for $days more days, and renews itself"
-    elif is_behind_proxy "$1"; then ok "People see the certificate of a proxy in front of this machine. Its own wasn't renewed, which only matters to who comes past that proxy"
     else
-        said="$(why_no_certificate)"
-        $([ "$days" -ge 7 ] && echo attention || echo wrong) "Its certificate ends in $days days and should have renewed itself by now. Then nobody who reaches this machine directly can use the server${said:+. The reason: $said}" "Check that $1 points at this machine, and that ports 80 and 443 are open to it from outside. More: sudo $MOOSE logs caddy"
+        said="$(why_no_certificate)" how=wrong its="Its certificate"
+        [ "$days" -lt 7 ] || how=attention
+        if is_behind_proxy "$1"; then how=attention its="People see the certificate of a proxy in front of this machine. This machine's own"; fi
+        if [ "${until_then% *}" -gt "$(date +%s)" ]; then ends="ends in $days days and should have renewed itself by now. Then nobody"; else ends="has ended and wasn't renewed. Nobody"; fi
+        $how "$its $ends who reaches this machine directly can use the server, nor anyone through a proxy that checks it${said:+. The reason: $said}" "Check that $1 points at this machine, and that ports 80 and 443 are open to it from outside. More: sudo $MOOSE logs caddy"
     fi
 }
 
