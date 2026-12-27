@@ -28,6 +28,10 @@ use moose_core::community::{adds_bots, entry_hash, open_entry};
 use moose_core::keys::PublicKey;
 use moose_core::wait;
 
+/// What each connection keeps for reading, for as long as it is open: most
+/// frames fit, and a larger one gets room of its own. Unset it is 128 KiB,
+/// more than all else a connection holds.
+const READ_BUFFER_BYTES: usize = 8 * 1024;
 /// A frame's largest size, in both directions: the 16 MiB that WebSocket
 /// clients accept by default, which holds a commit with its welcome.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -543,7 +547,8 @@ pub async fn upgrade(
         place: signing_in,
         allowance,
     };
-    ws.max_message_size(MAX_FRAME_BYTES)
+    ws.read_buffer_size(READ_BUFFER_BYTES)
+        .max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
             if let Err(reason) = run(app, socket, ip, unsigned, way).await {
