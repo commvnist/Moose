@@ -3382,6 +3382,26 @@ test("a group whose server collects what changed since a backup is joined later,
   }
 });
 
+test("the first join of the home's own community is tried again while its server collects what changed since a backup", async ({ context }) => {
+  const joins = { snapshot: null, intent: '{"join":{"inviteCode":"AA"}}', inviteLink: null };
+  await device(context, false, { servers: { [HOME]: joins }, list: [{ server: HOME, addedAt: 1 }] });
+  const app = await tab(context);
+  await app.worker.evaluate(() => {
+    const g = globalThis as any;
+    g.marks = true;
+    g.outOf = [""];
+    const wait = g.setTimeout;
+    g.setTimeout = (act: any, ms = 0, ...more: any[]) => wait(act, ms >= 60_000 && ms <= 61_000 ? ms / 100 : ms, ...more);
+  });
+  for (let i = 0; i < 3; i++) {
+    const tried = await connections(app, HOME);
+    await says(app, HOME, { space: "", events: [{ type: "signedIn", member: false }] });
+    await says(app, HOME, { space: "", events: [{ type: "admissionRefused", message: COLLECTING }] });
+    expect(await notice(app, HOME)).toBe(COLLECTING);
+    await expect.poll(() => connections(app, HOME)).toBe(tried + 1);
+  }
+});
+
 test("an account isn't deleted while a server that collects what changed since a backup can't let it leave", async ({ context }) => {
   const servers = { [HUB]: { snapshot: snapshotOf(""), intent: null, inviteLink: null } };
   await device(context, false, { token: "a token", servers, list: [{ server: HUB, addedAt: 1 }] });
