@@ -16238,11 +16238,16 @@ async function openAccount(step?: string): Promise<Opened> {
     );
     if (forgotten) {
       history = await (raw ? openHistory() : within(openHistory(), HISTORY_WAIT_MS)).catch((error: unknown) => {
-        // Making an account here deletes one that is damaged.
-        if (raw || error instanceof StaleKey) throw error;
+        if (error instanceof StaleKey) throw error;
         console.error("moose: couldn't open the kept messages:", error);
         return null;
       });
+      // The account goes on without them, and what comes waits beside it.
+      // Making an account here deletes one that is damaged.
+      if (raw && !history) {
+        keepWarning = KEEPS_NONE;
+        held = await store.hold(true);
+      }
     } else {
       keepWarning = KEEPS_NONE;
       if (raw) held = await store.hold(true);

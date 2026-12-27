@@ -3193,9 +3193,9 @@ export class History {
       });
     }
     const index = new SearchIndex(
-      await Connection.open(SEARCH_DB, (db) => {
-        db.createObjectStore(CHUNKS, { keyPath: "k" });
-        db.createObjectStore(STATE);
+      await openSearch().catch((error: unknown) => {
+        db.close();
+        throw error;
       }),
       db,
       key,
@@ -4578,6 +4578,28 @@ function hitOf(where: string, m: KeptMessage): SearchHit {
 
 function shownText(m: KeptMessage): string {
   return plain(m.shown?.text ?? m.text);
+}
+
+/// Opens the index's database. One that doesn't open is made anew: all it
+/// holds comes from the kept messages, which it mustn't hold back.
+async function openSearch(): Promise<Connection> {
+  const open = () =>
+    Connection.open(SEARCH_DB, (db) => {
+      db.createObjectStore(CHUNKS, { keyPath: "k" });
+      db.createObjectStore(STATE);
+    });
+  try {
+    return await open();
+  } catch (error) {
+    console.warn("moose: the search index doesn't open and is made anew:", error);
+    await new Promise<void>((resolve, reject) => {
+      const late = setTimeout(() => reject(error), OPEN_AGAIN_MS);
+      const deleting = indexedDB.deleteDatabase(SEARCH_DB);
+      deleting.onsuccess = () => (clearTimeout(late), resolve());
+      deleting.onerror = () => (clearTimeout(late), reject(deleting.error));
+    });
+    return open();
+  }
 }
 
 /// The search index of the kept messages: per channel, chunks of a few

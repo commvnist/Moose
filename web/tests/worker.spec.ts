@@ -3915,3 +3915,44 @@ test("one job that fails as the app starts isn't taken for the app not starting"
   await holder.evaluate(() => (globalThis as any).free());
   expect(await answer).toBe("opened");
 });
+
+for (const name of ["moose-history", "moose-search"]) {
+  test(`the account opens where ${name} doesn't, and nothing kept or received is lost`, async ({ context }) => {
+    await device(context);
+    const before = await tab(context);
+    await says(before, HOME, { space: "7", events: [message(1, "from before")] });
+    expect(await keeps(before)).toEqual(["from before"]);
+    await before.page.close();
+
+    const app = await loaded(context);
+    await app.worker.evaluate((bad) => {
+      const real = indexedDB.open.bind(indexedDB);
+      indexedDB.open = (name: string, version?: number) => {
+        if (name !== bad) return real(name, version);
+        const failed: any = { error: new DOMException("Internal error opening backing store for indexedDB.open.", "UnknownError") };
+        setTimeout(() => failed.onerror?.());
+        return failed;
+      };
+      // Damaged until it is deleted.
+      const drop = indexedDB.deleteDatabase.bind(indexedDB);
+      indexedDB.deleteDatabase = (name: string) => {
+        if (name === bad) bad = "";
+        return drop(name);
+      };
+    }, name);
+    expect(await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }).then((r: any) => r.account, (e: Error) => e.message))).toBe(true);
+    await says(app, HOME, { space: "7", events: [message(2, "meanwhile")] });
+    await expect.poll(() => shows(app)).toContain("meanwhile");
+    // The search index is made again from the messages, which it held back.
+    if (name === "moose-search") {
+      expect(await keeps(app)).toEqual(["from before", "meanwhile"]);
+      const finds = () => app.worker.evaluate((where) => (globalThis as any).inside.kept().search([{ where, root: "root 7", channels: [1] }], "before", 10, () => true).then((r: any) => r.hits.map((h: any) => h.text)), ROOM);
+      await expect.poll(finds).toEqual(["from before"]);
+    }
+    await save(app);
+    await app.page.close();
+
+    const next = await tab(context);
+    await expect.poll(() => keeps(next)).toEqual(["from before", "meanwhile"]);
+  });
+}
