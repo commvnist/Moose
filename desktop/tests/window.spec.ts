@@ -248,7 +248,7 @@ test("the number of unread messages goes with the page that counted them", async
 
 /// The app as the AppImage `own`, with `newOne` checked and ready to take its
 /// place, and what it did since: `restart` is the person's word for it.
-async function updating(newOne: string) {
+async function updating(newOne: string, auto = false) {
   const dir = home();
   const signing = keys();
   const [own, release, updates] = [path.join(dir, "Moose.AppImage"), path.join(dir, "release"), path.join(dir, "Moose", "updates")];
@@ -261,13 +261,13 @@ async function updating(newOne: string) {
   writeFileSync(own, "the old one", { mode: 0o755 });
   writeFileSync(path.join(updates, "new.AppImage"), newOne);
   const one = { version: "9.9.9", sums: hash(sums) };
-  writeFileSync(path.join(updates, "updates.json"), JSON.stringify({ auto: false, asked: "9.9.9", offered: "9.9.9", waiting: [{ ...one, urgent: false, waited: 0, at: Date.now() }], ready: { ...one, file: "new.AppImage", hash: hash(newOne) } }));
+  writeFileSync(path.join(updates, "updates.json"), JSON.stringify({ auto, asked: "9.9.9", offered: "9.9.9", waiting: [{ ...one, urgent: false, waited: 0, at: Date.now() }], ready: { ...one, file: "new.AppImage", hash: hash(newOne) } }));
   Object.assign(process.env, { MOOSE_TEST_APPIMAGE: own, MOOSE_TEST_RELEASE: release });
   const { app, page } = await launch(dir, ["-r", "./tests/update-start.cjs"]);
   await expect.poll(() => seen(app)).toBe(true);
   await app.evaluate(({ app, dialog }) => {
     const did: string[] = [];
-    Object.assign(globalThis, { did });
+    Object.assign(globalThis, { did, quit: app.quit.bind(app) });
     app.relaunch = () => void did.push("opens again");
     app.quit = () => void did.push("ends");
     dialog.showMessageBox = (async (_over: unknown, { message }: { message: string }) => (did.push(message), { response: 0, checkboxChecked: false })) as unknown as typeof dialog.showMessageBox;
@@ -286,7 +286,8 @@ async function updating(newOne: string) {
       const file = Menu.getApplicationMenu()!.items.find((i) => i.label === "File")!;
       file.submenu!.items.find((i) => i.label === "Restart to Update to 9.9.9")!.click();
     });
-  return { app, page, own, did, copied, restart };
+  const kept = () => JSON.parse(readFileSync(path.join(updates, "updates.json"), "utf8"));
+  return { app, page, own, did, copied, restart, kept };
 }
 /// A version that starts once, before it takes the old one's place.
 const RUNS = `#!/bin/sh\nfor one; do case "$one" in --try=*) printf 9.9.9 > "\${one#--try=}/ran";; esac; done\n`;
@@ -297,6 +298,61 @@ test("a new version that doesn't start here takes nothing's place, and the perso
   await copied();
   await expect.poll(did, { timeout: 10_000 }).toEqual(["Moose 9.9.9 doesn't start on this computer"]);
   expect([readFileSync(own, "utf8"), existsSync(`${own}.new`)]).toEqual(["the old one", false]);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("one whose start ended without a word stays ready, as something else may have taken it over", async () => {
+  const { app, own, did, copied, restart, kept } = await updating("#!/bin/sh\nexit 0\n");
+  await restart();
+  await copied();
+  await expect.poll(did, { timeout: 10_000 }).toEqual(["Moose 9.9.9 wasn't installed"]);
+  expect([readFileSync(own, "utf8"), existsSync(`${own}.new`)]).toEqual(["the old one", false]);
+  expect([kept().failed, kept().trying, kept().ready.version]).toEqual([null, null, "9.9.9"]);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("a new version that hangs holds the app's start back for seconds only, and is tried again later", async () => {
+  const since = Date.now();
+  const { app, own, did, kept } = await updating("#!/bin/sh\nsleep 100\n", true);
+  expect(Date.now() - since).toBeGreaterThan(14_000);
+  expect(Date.now() - since).toBeLessThan(30_000);
+  expect([readFileSync(own, "utf8"), existsSync(`${own}.new`), await did()]).toEqual(["the old one", false, []]);
+  expect([kept().failed, kept().trying, kept().ready.version]).toEqual([null, null, "9.9.9"]);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("the app ends at once while the releases page doesn't answer", async () => {
+  process.env.MOOSE_TEST_SILENT = "1";
+  const { app, restart, kept } = await updating(RUNS).finally(() => delete process.env.MOOSE_TEST_SILENT);
+  await restart();
+  const closed = app.waitForEvent("close");
+  const since = Date.now();
+  await app.evaluate(({ app }) => {
+    app.quit = (globalThis as unknown as { quit: () => void }).quit;
+    setTimeout(app.quit, 100);
+  });
+  await closed;
+  expect(Date.now() - since).toBeLessThan(5_000);
+  expect([kept().failed ?? null, kept().trying ?? null, kept().ready.version]).toEqual([null, null, "9.9.9"]);
+});
+
+const LINK = "moose://a.example/invite#x";
+test("opened as it ends, the app opens again, once and with its link", async () => {
+  const { app } = await launch(home());
+  await expect.poll(() => seen(app)).toBe(true);
+  const again = await app.evaluate(({ app }, link) => {
+    const again: { args?: string[] }[] = [];
+    app.relaunch = (how) => void again.push(how ?? {});
+    app.emit("second-instance", {}, ["moose"]);
+    const before = again.length;
+    app.emit("will-quit", { preventDefault() {} });
+    app.emit("second-instance", {}, ["moose", link]);
+    app.emit("second-instance", {}, ["moose"]);
+    return { before, args: again.map(({ args }) => args) };
+  }, LINK);
+  expect([again.before, again.args.length]).toEqual([0, 1]);
+  expect(again.args[0]).not.toContain("--hidden");
+  expect(again.args[0]!.at(-1)).toBe(LINK);
   await app.evaluate(({ app }) => app.exit());
 });
 
@@ -383,6 +439,54 @@ test("a version whose page can't be shown doesn't say that it runs", () => {
   for (const what of ["no-page.cjs", "page-ends.cjs"]) {
     expect(run(home(), ["-r", `./tests/${what}`, ".", `--try=${tried}`]).status, what).toBe(1);
     expect(existsSync(path.join(tried, "ran")), what).toBe(false);
+  }
+});
+
+test("a version that can't say that it runs ends all the same, without a word on the screen", () => {
+  const tried = mkdtempSync(path.join(tmpdir(), "moose-try-"));
+  mkdirSync(path.join(tried, "ran"));
+  expect(run(home(), [".", `--try=${tried}`]).status).toBe(1);
+});
+
+test("a download the page gives up or leaves lets its connection go", async () => {
+  // Six are all that a server gets over HTTP/1.1.
+  const open = new Set<string>();
+  const slow = createServer((request, response) => {
+    const { url = "" } = request;
+    if (url === "/v1/small") return response.end("ok");
+    if (!url.startsWith("/v1/media/")) return response.writeHead(404).end();
+    open.add(url);
+    response.writeHead(200, { "content-type": "application/octet-stream" }).write("a");
+    const drip = setInterval(() => response.write(Buffer.alloc(16_384)), 100);
+    response.on("close", () => (clearInterval(drip), open.delete(url)));
+  });
+  await new Promise<void>((done) => slow.listen(0, done));
+  const { app, page } = await launch(home({ servers: [`http://localhost:${(slow.address() as { port: number }).port}`] }));
+  const begin = (from: number, abort: boolean) =>
+    page.evaluate(
+      ([from, abort]) =>
+        Promise.all(
+          Array.from({ length: 6 }, async (_, i) => {
+            const given = new AbortController();
+            const response = await fetch(`/v1/media/${(from as number) + i}`, { signal: given.signal });
+            await response.body!.getReader().read();
+            if (abort) given.abort();
+          }),
+        ),
+      [from, abort] as const,
+    );
+  try {
+    await begin(0, true);
+    expect(await page.evaluate(() => fetch("/v1/small", { signal: AbortSignal.timeout(5_000) }).then((r) => r.text()))).toBe("ok");
+    await expect.poll(() => open.size).toBe(0);
+    await begin(6, false);
+    expect(open.size).toBe(6);
+    await app.evaluate(({ BrowserWindow }) => void BrowserWindow.getAllWindows()[0].loadURL("moose-app://setup/index.html"));
+    await expect.poll(() => open.size).toBe(0);
+  } finally {
+    await app.evaluate(({ app }) => app.exit());
+    slow.closeAllConnections();
+    slow.close();
   }
 });
 

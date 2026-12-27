@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { closeSync, createReadStream, existsSync, fsyncSync, openSync, renameSync, writeSync } from "node:fs";
 import { chmod, copyFile, mkdir, open, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { TRY } from "./trial.js";
 import { isNewer } from "./update.js";
 import { listOf, signedBy, withinLimit } from "./webcheck.js";
 
@@ -171,7 +172,7 @@ export class Installs {
     }
     if (ready && (failed || !isNewer(ready.version, this.io.current))) this.kept.ready = null;
     // First, as that is what makes room on a full disk.
-    await this.#clear();
+    await this.#clear(true);
     if (trying !== null || ready !== this.kept.ready) await this.#save().catch((error) => console.error(`couldn't keep what is known of updates: ${error}`));
     return failed;
   }
@@ -195,11 +196,11 @@ export class Installs {
     await this.#save();
   }
 
-  /** Removes every file but the one that is ready. */
-  async #clear() {
+  /** Removes every file but the one that is ready, and at the app's start what was left of a try (trial.js), which else may be under way. */
+  async #clear(start = false) {
     const keep = this.kept.ready?.file;
     for (const name of await readdir(this.io.dir).catch(() => [])) {
-      if (name !== "updates.json" && name !== keep) await rm(path.join(this.io.dir, name), { force: true, recursive: true }).catch(() => {});
+      if (name !== "updates.json" && name !== keep && (start || !name.startsWith(TRY))) await rm(path.join(this.io.dir, name), { force: true, recursive: true }).catch(() => {});
     }
   }
 

@@ -63,6 +63,11 @@ final class Themes {
         ResourcesCompat.ThemeCompat.rebase(activity.getTheme());
     }
 
+    /** Whether `process` always has what was chosen last: the app's own, in which it is chosen. Another reads it once. */
+    static boolean knows(String process, String app) {
+        return app.equals(process);
+    }
+
     /** Tells Android what was chosen, as what it shows while the app starts goes by this alone. */
     @RequiresApi(Build.VERSION_CODES.S)
     static void tell(Context context) {

@@ -193,7 +193,8 @@ three days (one day if the release is marked urgent).
   after ten minutes with no window open, unless there is a call, something still
   being sent, or a PIN to type after it. The new one is first started once,
   unseen and without your data; one that doesn't start here never takes the old
-  one's place, and the app tells you.
+  one's place, and the app tells you. That holds the app's start back for some
+  seconds; a new one that needs longer is tried again later.
 - **On Windows** the app downloads the version and asks once whether to install
   it now or at the next start. The installer shows a window of its own while it
   works.

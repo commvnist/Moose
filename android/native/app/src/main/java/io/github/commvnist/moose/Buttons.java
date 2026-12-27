@@ -1,5 +1,6 @@
 package io.github.commvnist.moose;
 
+import android.app.Application;
 import android.app.UiModeManager;
 import android.content.ComponentCallbacks;
 import android.content.Context;
@@ -72,7 +73,8 @@ final class Buttons extends View {
     /** The app's theme or the phone's may be another. */
     private void look() {
         Context app = getContext().getApplicationContext();
-        Themes.tell(app);
+        // A room's process has the choice as it was when it began.
+        if (Themes.knows(Application.getProcessName(), app.getPackageName())) Themes.tell(app);
         boolean dark = getResources().getConfiguration().isNightModeActive();
         boolean asPhone = AppCompatDelegate.getDefaultNightMode() == AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM;
         boolean phoneDark = phoneDark(app.getSystemService(UiModeManager.class).getNightMode(), app.getResources().getConfiguration().isNightModeActive());
