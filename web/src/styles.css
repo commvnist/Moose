@@ -2197,10 +2197,10 @@ button.link.start {
 }
 
 /* The browser skips the rows that are far from the screen: there may be
-   thousands. It would clip the focus ring, so not the row that has it. */
-.member-row:not(:focus-within) {
+   thousands. It would clip the focus ring, so not those around the row that
+   has it. */
+.member-run:not(:focus-within) {
   content-visibility: auto;
-  contain-intrinsic-height: auto 2.5rem;
 }
 
 @container shell (max-width: 56.25rem) {
@@ -3058,12 +3058,14 @@ kbd {
 }
 
 /* Over the open keyboard there is no room for one beside the conversation's
-   bar: it is back once the typing ends (ui/writing.ts). */
-.shell:has(.composer[data-writing="low"]) {
+   bar: it is back once the typing ends (ui/writing.ts). Told by each step
+   down to the composer: without them the browser goes through all of the
+   page, thousands of members too, at every change to it. */
+.shell:has(> .app > .conversation > .composer[data-writing="low"]) {
   grid-template-rows: auto minmax(0, 1fr);
 }
 
-.shell:has(.composer[data-writing="low"]) > .banner {
+.shell:has(> .app > .conversation > .composer[data-writing="low"]) > .banner {
   display: none;
 }
 

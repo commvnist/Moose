@@ -3438,6 +3438,19 @@ function memberGroups(members: Member[], roles: Role[], viewers: Channel["viewer
   return groups.filter((g) => g.members.length).map((g) => ({ ...g, members: g.members.sort(byName) }));
 }
 
+/// `members` in runs of about 50, for the browser to skip those far from the
+/// screen as one: each it skips by itself costs time in every frame. A run
+/// begins at a member whose id says so, so that when someone comes or goes
+/// no other run changes and its rows stay the same elements.
+function runs(members: Member[]): Member[][] {
+  const out: Member[][] = [];
+  for (const m of members) {
+    if (out.length === 0 || parseInt(m.id.slice(-6), 16) % 50 === 0) out.push([m]);
+    else out[out.length - 1].push(m);
+  }
+  return out;
+}
+
 /// Whether styles.css shows the members beside the conversation, and the ref
 /// of where. Without room for them, their list isn't made: they may be
 /// thousands.
@@ -3485,7 +3498,15 @@ const MemberList = memo(function MemberList({
           <h2>
             {g.role ? <RoleTag role={g.role} /> : g.title} — {g.members.length}
           </h2>
-          <ul>{g.members.map(row)}</ul>
+          <ul>
+            {runs(g.members).map((run, i) => (
+              <div key={i === 0 ? "first" : run[0].id} role="presentation" className="member-run" style={{ containIntrinsicHeight: `auto ${run.length * 2.5}rem` }}>
+                <Row what="some members" reset={run}>
+                  {run.map(row)}
+                </Row>
+              </div>
+            ))}
+          </ul>
         </section>
       ))}
     </>
@@ -3508,7 +3529,7 @@ const MemberRow = memo(function MemberRow({
   onPick: (id: string) => void;
 }) {
   return (
-    <li className="member-row">
+    <li>
       <button className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
         <MemberName member={m} me={me} />
         <VerifiedBadge identity={m.identity} contacts={contacts} />
@@ -4650,15 +4671,19 @@ function Conversation({
 
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || document.querySelector("dialog[open]")) return;
+      if (event.defaultPrevented) return;
+      const escape = event.key === "Escape" && !event.altKey && !event.ctrlKey && !event.metaKey;
+      const find = (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "f";
+      // Looked for last: that goes through the page, and not at every letter.
+      if ((!escape && !find) || document.querySelector("dialog[open]")) return;
       // Esc, as in other chat apps: done with what's new here.
-      if (event.key === "Escape" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (escape) {
         setNewFrom(null);
         list.current?.toEnd();
       }
       // Most of a conversation isn't on the page for the browser to find;
       // pressed again, in the search, it is the browser's.
-      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "f" && onSearch) {
+      if (find && onSearch) {
         event.preventDefault();
         onSearch();
       }
