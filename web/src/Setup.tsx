@@ -382,7 +382,7 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
     setBusy(true);
     setError(null);
     try {
-      await client.request({ op: "recoverySaved" });
+      await client.request({ op: "recoverySaved", key: recovery });
       onClose();
     } catch (e) {
       setError((e as Error).message);

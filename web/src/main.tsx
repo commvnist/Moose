@@ -35,8 +35,12 @@ createRoot(document.getElementById("root")!).render(
     <ErrorBoundary what="the app" fallback={(retry) => <AppFailed retry={retry} />}>
       <App />
     </ErrorBoundary>
-    <Questions />
-    <Sayings />
+    <ErrorBoundary what="a question" fallback={() => null}>
+      <Questions />
+    </ErrorBoundary>
+    <ErrorBoundary what="what was said" fallback={() => null}>
+      <Sayings />
+    </ErrorBoundary>
     <UpdatePrompt />
   </StrictMode>,
 );

@@ -1,12 +1,13 @@
 // Who sees a channel, and what each may do in it.
 
-import { useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Client } from "./client";
 import { act, can, roleName, useLocal, type Community } from "./Manage";
-import { P, PERMISSIONS, rank, roleBelow } from "./permissions";
+import { P, PERMISSIONS, rank, rankOf, roleBelow } from "./permissions";
+import { whenQuiet } from "./quiet";
 import { ask } from "./ui/ask";
 import { Told } from "./ui/Notice";
-import type { Channel, Overwrite, Screen } from "./protocol";
+import type { Channel, Member, Overwrite, Screen } from "./protocol";
 import { nameInList } from "./unnamed";
 
 type Answer = "allow" | "inherit" | "deny";
@@ -15,9 +16,42 @@ type Subject = { role: number } | { member: string };
 const subjectOf = (o: Overwrite): Subject => (o.role !== undefined ? { role: o.role } : { member: o.member! });
 const keyOf = (o: Subject) => ("role" in o ? `r${o.role}` : `m${o.member}`);
 
+/// By name, as people read names; one for all, since making one takes long.
+const byName = new Intl.Collator();
+
+/// How many members' choices are made with the dialog, and in each step after.
+const AT_FIRST = 50;
+const AT_A_TIME = 6;
+
+/// The members to choose from, maybe thousands. A browser takes long to make
+/// each, so the dialog doesn't wait for them: they come a few at a time while
+/// it is quiet, and the rest at once when somebody goes to the list (`all`).
+const Choices = memo(function Choices({ members, all }: { members: Member[]; all: boolean }) {
+  const [made, setMade] = useState(AT_FIRST);
+  const upTo = all ? members.length : made;
+  useEffect(() => {
+    if (upTo >= members.length) return;
+    return whenQuiet(() => setMade(upTo + AT_A_TIME));
+  }, [upTo, members.length]);
+  const parts = [];
+  for (let at = 0; at < Math.min(upTo, members.length); at += AT_A_TIME) parts.push(<Some key={at} members={members} from={at} />);
+  return parts;
+});
+
+const Some = memo(function Some({ members, from }: { members: Member[]; from: number }) {
+  return members.slice(from, from + AT_A_TIME).map((m) => (
+    <option key={m.id} value={`m${m.id}`}>
+      {nameInList(m)}
+      {!m.memberKey && m.address ? ` (${m.address})` : ""}
+    </option>
+  ));
+});
+
 export function Access({ client, screen, community, channel }: { client: Client; screen: Screen; community: Community; channel: Channel }) {
   const [shown, setShown] = useLocal(channel.overwrites, screen.failures);
   const [adding, setAdding] = useState("");
+  /// Somebody went to the list of whom to add.
+  const [choosing, setChoosing] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const me = screen.view!.me;
   const everyone = community.roles.find((r) => r.everyone)!;
@@ -33,9 +67,14 @@ export function Access({ client, screen, community, channel }: { client: Client;
   const listed = new Set(shown.map((o) => keyOf(subjectOf(o))));
   const free = (s: Subject) => !listed.has(keyOf(s)) && inReach(s);
   const roles = community.roles.filter((r) => free({ role: r.id }));
-  const members = community.members
-    .filter((m) => !m.bot && !m.owner && free({ member: m.id }))
-    .sort((a, b) => (a.nickname || a.name).localeCompare(b.nickname || b.name));
+  const sorted = useMemo(
+    () => community.members.filter((m) => !m.bot && !m.owner).sort((a, b) => byName.compare(a.nickname || a.name, b.nickname || b.name)),
+    [community.members],
+  );
+  const members = useMemo(
+    () => sorted.filter((m) => !listed.has(`m${m.id}`) && (m.id === me || rankOf(community, m) < height)),
+    [sorted, community.roles, height, me, [...listed].join()],
+  );
 
   function nameOf(s: Subject): string {
     if ("role" in s) return roleName(community.roles.find((r) => r.id === s.role));
@@ -187,7 +226,7 @@ export function Access({ client, screen, community, channel }: { client: Client;
       >
         <label>
           <span>Add a role or member</span>
-          <select value={adding} onChange={(e) => setAdding(e.target.value)}>
+          <select value={adding} onChange={(e) => setAdding(e.target.value)} onFocus={() => setChoosing(true)} onPointerDown={() => setChoosing(true)}>
             <option value="">Choose…</option>
             {roles.length > 0 && (
               <optgroup label="Roles">
@@ -200,12 +239,7 @@ export function Access({ client, screen, community, channel }: { client: Client;
             )}
             {members.length > 0 && (
               <optgroup label="Members">
-                {members.map((m) => (
-                  <option key={m.id} value={`m${m.id}`}>
-                    {nameInList(m)}
-                    {!m.memberKey && m.address ? ` (${m.address})` : ""}
-                  </option>
-                ))}
+                <Choices members={members} all={choosing} />
               </optgroup>
             )}
           </select>

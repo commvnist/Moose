@@ -9,6 +9,7 @@ import { BellIcon, BellOffIcon } from "./icons";
 import { channelPlace, FOR_GOOD, threadPlace } from "./levels";
 import type { Screen, WakeLevel } from "./protocol";
 import { client } from "./session";
+import { sliceOf } from "./slice";
 import { openSettings } from "./Settings";
 import { inPhoneApp } from "./system";
 import { say } from "./ui/Notice";
@@ -83,7 +84,7 @@ export function placeRow(target: Target) {
 
 const NONE: Screen["places"] = {};
 const places = () => client.screen()?.places ?? NONE;
-const usePlaces = () => useSyncExternalStore(client.subscribeScreen, places);
+const usePlaces = sliceOf(places);
 
 /// Whether `channel` of `where` notifies of nothing, so nothing sounds.
 export function isQuiet(where: string, channel: number): boolean {

@@ -104,6 +104,33 @@ test("someone coming online costs the page that member, and leaves the others th
   change((list) => list.slice(1));
 });
 
+test("whatever changes in a member or channel reaches the page, however deep, and what says the same doesn't", () => {
+  const send = pair();
+  const now = screen();
+  const row = { id: "1", name: "Ada", roles: [1, 2], bot: null, badge: { of: { kind: "a" } } };
+  const set = (one: object) => {
+    now.view = { ...now.view!, community: { ...now.view!.community!, members: [{ ...row, ...one }, { ...row, id: "2" }] as unknown as Member[] } };
+    return send(now);
+  };
+  set({});
+  for (const [one, sent] of [
+    [{}, false],
+    [{ nickname: undefined }, false],
+    [{ nickname: "" }, true],
+    [{ nickname: "" }, false],
+    [{}, true],
+    [{ roles: [2, 1] }, true],
+    [{ roles: [2] }, true],
+    [{ roles: { 0: 2 } }, true],
+    [{ bot: { owner: "x" } }, true],
+    [{ bot: null }, true],
+    [{ badge: { of: { kind: "b" } } }, true],
+    [{ badge: { of: { kind: "b" } } }, false],
+    [{ badge: { of: null } }, true],
+  ] as [object, boolean][])
+    expect(set(one).bytes > 0, JSON.stringify(one)).toBe(sent);
+});
+
 test("messages added above, changed, deleted, and a channel gone all reach the page", () => {
   const send = pair();
   const now = screen();

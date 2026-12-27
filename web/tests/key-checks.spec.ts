@@ -188,6 +188,16 @@ test("what a home says takes the place of what a member says, and never the othe
   expect(both.at.open()).toMatchObject([{ seen: { key: "X" }, from: { kind: "home" } }]);
 });
 
+test("an answer about two keys counts for no others that came meanwhile", async () => {
+  const { at, checks } = device();
+  await checks.claims([claim("X")]);
+  checks.done("ada@a.example", "K", "Y");
+  checks.done("ada@a.example", "K2", "X");
+  expect(at.open()).toHaveLength(1);
+  checks.done("ada@a.example", "K", "X");
+  expect(at.open()).toEqual([]);
+});
+
 test("an answer about what a member said doesn't cover the same key coming from the home", async () => {
   const { at, checks } = device();
   await checks.claims([claim("X")]);

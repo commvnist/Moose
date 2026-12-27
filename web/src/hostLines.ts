@@ -65,7 +65,7 @@ export function hostLines(h: HostState): HostLine[] {
   }
   if (tells) {
     if (h.notice) line("notice", "Word of trouble", "An address of yours is told when something is wrong.", "notice", "Sends it a test");
-    else line("notice", "Word of trouble", "Only this app tells you when something is wrong.", "set MOOSE_NOTICE_URL=https://…", "Has an address of yours told too");
+    else line("notice", "Word of trouble", "Only this app tells you when something is wrong.", "set MOOSE_NOTICE_URL", "Has an address of yours told too");
   }
   // What needs its owner first, and the rest in the order above.
   return out.sort((a, b) => Number(b.wrong ?? false) - Number(a.wrong ?? false));

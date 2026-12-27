@@ -146,9 +146,9 @@ async function look(page: Page, name: string, whole = false) {
 
 const everything = strictOf(STRICT_CHOICES.map((choice) => ({ choice, addedAt: 1 })));
 const locked = { ...lock, pin: true, digits: true, asks: true, idle: 5, remote: true };
-const friend = (name: string) => ({ identity: name, name, address: `${name.toLowerCase()}@else.example`, trouble: null, dropsAt: null });
+const friend = (name: string, slot: number) => ({ slot, identity: name, name, address: `${name.toLowerCase()}@else.example`, trouble: null, dropsAt: null });
 const helpers = {
-  set: { friends: ["Ben", "Cleo", "Dan", "Eve", "Finn"].map(friend), needed: 3, dropsAt: null },
+  set: { of: "S", friends: ["Ben", "Cleo", "Dan", "Eve", "Finn"].map(friend), needed: 3, dropsAt: null },
   ended: false, lapsed: false, givesAt: null, changed: [], asked: [], handed: [], ownServer: false, candidates: [], helping: [], finishing: false,
 };
 const off = { on: false, text: true, levels: {}, push: null, refused: [] };
@@ -203,6 +203,17 @@ test("the friends chosen are named in one line, and open where one can't help an
   await open(other, { home: { ...full, helpers: { ...helpers, set: { ...helpers.set, friends } } } as unknown as Screen["home"] }, link);
   await privacy(other);
   await expect(list(other).getByRole("listitem")).toHaveCount(5);
+});
+
+test("removing one of the friends removes that one, also after another left", async ({ page }) => {
+  const friends = helpers.set.friends.filter((f) => f.name !== "Cleo");
+  await open(page, { home: { ...full, helpers: { ...helpers, set: { ...helpers.set, friends } } } as unknown as Screen["home"] }, link);
+  const its = await privacy(page);
+  await its.getByText("Ben, Dan, Eve, and Finn").click();
+  await its.getByRole("button", { name: "Remove Dan from those who can get you back in…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Remove Dan?" });
+  await dialog.locator("button[type=submit], .actions button.primary, .actions button.danger").last().click();
+  await expect.poll(() => askedFor(page, "helpers")).toContainEqual({ op: "helpers", ask: { do: "drop", set: "S", slot: 2, recovery: null } });
 });
 
 test("in the Android app the page has what only a phone needs", async ({ page }) => {

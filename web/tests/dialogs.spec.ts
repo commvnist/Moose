@@ -80,7 +80,7 @@ const screen: Screen = {
 const lock = { pin: null, passkey: null, idle: 0, remote: false } as unknown as LockState;
 
 /// `answers`: what the worker answers to requests besides its first ones.
-async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<string, unknown> = {}) {
+async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<string, unknown> = {}, heading = "Book club") {
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",
@@ -97,8 +97,28 @@ async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<s
     }),
   );
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: heading })).toBeVisible();
 }
+
+test("in a tab copied without its history, going back still closes a dialog", async ({ page }) => {
+  await page.addInitScript(() => history.replaceState({ layers: 40 }, ""));
+  await open(page);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => (history.state as { layers: number }).layers)).toBe(1);
+  await page.evaluate(() => history.back());
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+});
+
+test("beside a long name, how much is unread in a conversation shows whole", async ({ page }) => {
+  const tab = { key: "a", name: "The one about the long and winding road", kind: "group" as const, replaced: false, unread: true, count: 250, mentions: 0, muted: false, heard: false, call: null, other: null };
+  const conversations = [tab, { ...tab, key: "b", muted: true }, { ...tab, key: "c", replaced: true }];
+  await open(page, { atHome: true, view: null, home: { ...screen.home!, conversations } }, {}, "Home");
+  const marks = page.getByRole("navigation", { name: "Conversations" }).locator(".count, .muted-mark, .fine");
+  await expect(marks).toHaveCount(5);
+  expect(await marks.evaluateAll((all) => all.filter((e) => e.scrollWidth > e.clientWidth).map((e) => e.textContent))).toEqual([]);
+});
 
 test("a dialog is ready to type in, stays when the window narrows, and gives focus back", async ({ page }) => {
   await open(page);

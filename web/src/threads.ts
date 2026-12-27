@@ -40,10 +40,16 @@ export function replyCounts(list: ChatMessage[]): Map<number, number> {
   return out;
 }
 
-/// When `root`'s thread last moved (server time, seconds).
-export function lastActivity(root: ChatMessage, list: ChatMessage[]): number {
-  const replies = repliesOf(root, list);
-  return Math.max(root.serverTime, root.lastReplyAt ?? 0, replies.at(-1)?.serverTime ?? 0);
+/// When each thread of `list` last moved (server time, seconds), by the id
+/// of the message it is under. In one go: a forum asks for all of its posts.
+export function lastActivities(list: ChatMessage[]): Map<number, number> {
+  const last = new Map<string, number>();
+  for (const m of list) if (m.thread && !m.deleted) last.set(`${m.thread.id}:${m.thread.hash}`, m.serverTime);
+  const out = new Map<number, number>();
+  for (const m of list) {
+    if (!m.thread) out.set(m.id, Math.max(m.serverTime, m.lastReplyAt ?? 0, m.hash ? (last.get(`${m.id}:${m.hash}`) ?? 0) : 0));
+  }
+  return out;
 }
 
 /// What a reply or pin names `m` by.

@@ -248,7 +248,7 @@ import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./mo
 import { P } from "./permissions";
 import { noAnswer, refusalOf } from "./refusal";
 import { SignIns, type Ordered } from "./signins";
-import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
+import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -14232,11 +14232,13 @@ async function linkKept(): Promise<{ address: string } | null> {
 
 /// As the new device: signs in to the account a link sent, once the
 /// person confirmed it. A failure keeps it, so trying again finishes.
-async function linkUse(inviteCode?: string) {
-  if (saved) return linkAgain();
+/// `address`: the account they confirmed. An older link may have been
+/// answered since, by whoever saw it.
+async function linkUse(address: string, inviteCode?: string) {
+  if (saved) return linkAgain(address);
   const device = await pendingDevice();
   const account = device.linked;
-  if (!account) throw new Problem("Start linking again.");
+  if (!account || linkedAddress(account).address !== address) throw new Problem("Start linking again.", account ? "LINK_ENDED" : undefined);
   const listed = await authed(account.token, "GET", "/v1/account/vault");
   if (listed.status === 401) {
     if (device.certificate) {
@@ -14257,9 +14259,9 @@ async function linkUse(inviteCode?: string) {
 
 /// As a device that kept its account and is signed out of it: signs in to it
 /// again with what a link sent, keeping everything it has.
-async function linkAgain() {
+async function linkAgain(address: string) {
   const account = sentAgain;
-  if (!saved || !account) throw new Problem("Start linking again.");
+  if (!saved || !account || linkedAddress(account).address !== address) throw new Problem("Start linking again.");
   const listed = await authed(account.token, "GET", "/v1/account/vault");
   if (listed.status === 401) {
     sentAgain = null;
@@ -15592,8 +15594,18 @@ function saidHeld() {
 }
 
 /// The person says that they saved the recovery key: nothing of it stays.
-async function recoverySaved() {
+async function recoverySaved(key: string) {
   if (!saved) return;
+  // Changed since it was shown: the one they saved opens nothing any more.
+  let is: string | null = null;
+  try {
+    is = recovery_public(key.trim());
+  } catch {
+    // Not a key at all.
+  }
+  if (is !== info(keysOf(saved).document).recovery) {
+    throw new Problem("This isn't your recovery key any more: it was changed since. Close this and save the new one.");
+  }
   dropRecovery();
   recoveryChannel.postMessage(info(keysOf(saved).document).recovery);
   try {
@@ -16626,7 +16638,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "preview": {
       const host = request.host ? parseHost(request.host) : location.host;
-      if (!host) throw new Problem("That isn't an invite link.");
+      if (!host) throw new Problem("That isn't an invite link.", "MALFORMED");
       const { code, names } = splitInvite(request.inviteCode);
       const ask = async (at: string) => {
         const preview = await api<{ name: string; member_count: number; sealed_name?: string }>(
@@ -17067,20 +17079,22 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return linkFor(friendLink(saved!.home, address.slice(0, address.lastIndexOf("@")), me.identity));
     }
     case "keyDoubtNumbers": {
-      const doubt = keyChecks.open(request.address);
+      const doubt = doubtShown(request);
       if (!doubt || !me) return null;
       const number = (held: HeldKey) => (JSON.parse(contact_check(me!.identity, held.key)) as { number: string }).number;
       return { held: number(doubt.held), seen: number(doubt.seen) };
     }
     case "keyDoubtHome": {
       // Which of the two their home gives now.
-      const doubt = keyChecks.open(request.address);
+      const doubt = doubtShown(request);
       const now = doubt && (await answerOf(request.address, true).catch(() => null));
       return !now ? "away" : now.identity === doubt.seen.key ? "seen" : now.identity === doubt.held.key ? "held" : "other";
     }
-    case "keyDoubtDone":
-      keyChecks.done(request.address);
+    case "keyDoubtDone": {
+      const doubt = doubtShown(request);
+      if (doubt) keyChecks.done(request.address, doubt.held.key, doubt.seen.key);
       return null;
+    }
     case "keyChangeSeen": {
       const identity = b64OfHex(request.identity);
       if (identity) keyChangeSeen(identity);
@@ -17284,7 +17298,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         throw new Problem(`${who.name} is already your friend.`);
       }
       const theirs = requests.find((r) => r.identity === who.identity);
-      if (theirs) return serve({ op: "answerRequest", id: theirs.id, accept: true, anyway: request.anyway });
+      if (theirs) return serve({ op: "answerRequest", id: theirs.id, identity: theirs.hex, accept: true, anyway: request.anyway });
       await nobodyElse(who, request.anyway === true);
       await allow(who.identity, false);
       saved.asked[who.identity] = { address: who.address, name: who.name, at: Date.now() };
@@ -17296,6 +17310,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (!saved || !me) throw new Problem("Make an account first.");
       const request_ = requests.find((r) => r.id === request.id);
       if (!request_) throw new Problem("That request was already answered.");
+      if (request_.hex !== request.identity) throw new Problem("That is another request by now. Look at your requests again.");
       // Read now: a pass during the lookups below may swap the map.
       const theyHost = requestHosts.get(request_.id) ?? false;
       if (request.accept) {
@@ -17815,7 +17830,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "linkKept":
       return await linkKept();
     case "linkUse":
-      await linkUse(request.inviteCode);
+      await linkUse(request.address, request.inviteCode);
       return null;
     case "linkDecline":
       await linkDecline();
@@ -17986,12 +18001,17 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return await fromBefore(request.claim);
     case "followMove": {
       if (!saved) return null;
-      const heard = saved.heardMove;
-      if (heard && heardScreen()?.removed) {
+      const asked = request.heard ? heardScreen() : { address: movedTo()?.address, removed: false };
+      if (asked?.address !== request.address || asked.removed !== request.removed) {
+        throw new Problem("What this device heard of your account has just changed. Look at the question again.");
+      }
+      // The other one, if both were heard, is still to be asked about.
+      const heard = request.heard && saved.heardMove;
+      if (heard && asked.removed) {
         await removed();
         return null;
       }
-      delete saved.heardMove;
+      if (heard) delete saved.heardMove;
       saved.moveMine = true;
       if (heard) await adopt(heard, "own");
       else void tellHome();
@@ -18012,7 +18032,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         connect(c);
       }
       if (!request.wait) return null;
-      return { leads: (await enter(request.host)) === request.door, known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
+      const leads = (await enter(request.host)) === request.door;
+      return { leads, refused: isRefused(request.host, request.door), known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
     }
     case "linkTo": {
       const hidden = await isHidden(request.host);
@@ -18038,11 +18059,21 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "recoveryOpen":
       return await openRecovery(request.by);
     case "recoverySaved": {
-      await recoverySaved();
+      await recoverySaved(request.key);
       push();
       return null;
     }
   }
+}
+
+/// The open doubt a page shows, if it is still the one it shows: what a
+/// person answers about two keys counts for no others.
+function doubtShown({ address, held, seen }: { address: string; held: string; seen: string }) {
+  const doubt = keyChecks.open(address);
+  if (doubt && (hexOf(doubt.held.key) !== held || hexOf(doubt.seen.key) !== seen)) {
+    throw new Problem(`What is known of ${doubt.name}'s keys has just changed. Close this and look again.`);
+  }
+  return doubt;
 }
 
 /// What people are told of a failure that has no sentence of the app's.

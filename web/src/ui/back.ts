@@ -36,6 +36,12 @@ addEventListener("beforeunload", () => {
 const entry = (): Entry => ({ layers: 0, ...(history.state as Partial<Entry> | null) });
 
 function go(by: number) {
+  if (history.length <= -by) {
+    // A tab copied without what came before it: there is nowhere to go, and
+    // no word would come that the browser went.
+    history.replaceState({ ...entry(), layers: 0 }, "");
+    return plan();
+  }
   going = true;
   history.go(by);
 }
