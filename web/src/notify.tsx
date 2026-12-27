@@ -507,12 +507,14 @@ export function NotificationOffer({ client, screen }: { client: Client; screen: 
   const { over } = offer.use();
   useSyncExternalStore(onPhone, () => phoneState);
   const talks = (screen.home?.conversations.length ?? 0) > 0 || screen.servers.some((s) => s.member);
-  const may = supported && permission() !== "denied";
+  // The browser is asked last: it takes longer than all of the rest, at every
+  // change to the screen.
   useNotice(
     !over &&
       talks &&
-      may &&
-      screen.notify?.on === false && {
+      supported &&
+      screen.notify?.on === false &&
+      permission() !== "denied" && {
         id: "notifications",
         level: "tip",
         name: "Notifications",

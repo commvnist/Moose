@@ -37,9 +37,21 @@
   position: relative;
 }
 
+/* Nothing of its own shows, only its rows. Without saying so, the browser
+   counts rows added above the screen as the whole list having moved, though
+   no row did. */
 .log-block {
   position: absolute;
   inset-inline: 0;
+}
+
+/* Not under a call over the whole app, which hides the rows too. */
+:root:not([data-call="whole"]) .log-block {
+  visibility: hidden;
+}
+
+:root:not([data-call="whole"]) .log-block > * {
+  visibility: visible;
 }
 
 /* Laid out apart from the others. The room between messages is in the row,

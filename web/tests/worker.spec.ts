@@ -43,7 +43,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
+globalThis.inside = { goneThread, badges, homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
@@ -2455,6 +2455,40 @@ test("a move still reaches the new server when the old one is signed in to again
     return app.worker.evaluate(() => (globalThis as any).moved);
   };
   await expect.poll(moved).toEqual([NEW, "5"]);
+});
+
+test("a conversation open in a window nobody looks at lets its older messages go, and still says how many are unread", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const come = (from: number, to: number) =>
+    says(app, HOME, { space: "7", events: Array.from({ length: to - from + 1 }, (_, i) => message(from + i, `message ${from + i}`)) });
+  const read = (id: number) =>
+    app.worker.evaluate(([room, id]) => void ((globalThis as any).inside.saved().read = { [room]: { since: 0, channels: { 1: id } } }), [ROOM, id] as const);
+  const stands = () =>
+    app.worker.evaluate((room) => {
+      const { badges, sessionOf } = (globalThis as any).inside;
+      const s = sessionOf(room);
+      return { held: s.screen.messages[1].length, unread: badges(room, s).channels[1]?.count ?? 0 };
+    }, ROOM);
+  // As the page says it once it shows the newest of many.
+  const letGo = (newest: number) => ask(app, { op: "later", channel: 1, around: { from: newest - 20, to: newest } });
+  await come(1, 1);
+  await read(1);
+  await come(2, 1101);
+  expect(await stands()).toEqual({ held: 1101, unread: 1100 });
+  await letGo(1101);
+  expect(await stands()).toEqual({ held: 700, unread: 1100 });
+  await come(1102, 1501);
+  await letGo(1501);
+  expect(await stands()).toEqual({ held: 700, unread: 1500 });
+  // Read back, none counts twice, and one deleted counts no more.
+  await ask(app, { op: "earlier", channel: 1, around: { from: 802, to: 830 } });
+  expect(await stands()).toEqual({ held: 900, unread: 1500 });
+  await says(app, HOME, { space: "7", events: [{ type: "deleted", channel: 1, id: 5 }] });
+  expect((await stands()).unread).toBe(1499);
+  // All of it is read as the window is looked at.
+  await read(1501);
+  expect(await stands()).toEqual({ held: 900, unread: 0 });
 });
 
 test("the engine is told which channel is open", async ({ context }) => {

@@ -16,7 +16,7 @@ import type { History, KeptMessage, Place } from "./store";
 /// Messages added at a time.
 const PAGE = 200;
 /// The window grows to `MOST`, then is cut to `KEEP`.
-const MOST = 1000;
+export const MOST = 1000;
 const KEEP = 700;
 /// Messages on each side of those drawn that a cut leaves alone.
 const MARGIN = 100;
@@ -46,6 +46,8 @@ export interface Shelf {
   add(m: KeptMessage): void;
   /// The newest message already read; everything after it stays.
   readTo(): number;
+  /// Whether `m` counts as unread, or as a mention, which is unread too.
+  unread?(m: ChatMessage): "unread" | "mention" | null;
   /// Still the session and channel this reading was made for.
   live(): boolean;
   /// Tells the page.
@@ -66,6 +68,8 @@ export class Reading {
   private naming = new Map<number, Set<number>>();
   /// Replies by the root they name, with their times.
   private replies = new Map<string, Map<number, number>>();
+  /// Messages let go before they were read, by id.
+  private unread = new Map<number, { sender: string; mention: boolean }>();
   /// Everything from this message on has been looked at for the two above.
   private seenFrom: number;
   private work: Promise<unknown> = Promise.resolve();
@@ -122,11 +126,17 @@ export class Reading {
     }, undefined);
   }
 
-  /// Adds newer messages, on this side of the hole.
+  /// Adds newer messages, on this side of the hole. With none, they came by
+  /// themselves: those far above the reader go, once there are many.
   down(around: Around): Promise<void> {
     return this.run(async () => {
       const gap = this.gap;
-      if (!gap) return;
+      if (!gap) {
+        if (this.shelf.list().length <= MOST) return;
+        if (this.before === null) await this.countBefore();
+        if (this.shelf.live() && this.cutOlder(around)) this.tell();
+        return;
+      }
       const { history, place, channel } = this.shelf;
       const { messages, more } = await history.later(place, channel, gap.after, gap.before, PAGE);
       if (!this.shelf.live()) return;
@@ -176,6 +186,8 @@ export class Reading {
       this.toNewest();
       const list = this.shelf.list();
       if (list.length <= MOST / 2) return this.tell();
+      if (this.before === null) await this.countBefore();
+      if (!this.shelf.live()) return;
       this.cutBefore(this.newestFrom());
       this.tell();
     }, undefined);
@@ -196,9 +208,24 @@ export class Reading {
 
   /// A message deleted: it names nothing any more.
   forget(id: number) {
+    this.unread.delete(id);
     this.naming.delete(id);
     for (const ids of this.naming.values()) ids.delete(id);
     for (const ids of this.replies.values()) ids.delete(id);
+  }
+
+  /// What `sender` wrote in message `id` went: it isn't there to read.
+  emptied(id: number, sender: string) {
+    if (this.unread.get(id)?.sender === sender) this.unread.delete(id);
+  }
+
+  /// The messages after `read` that were let go before they were read, and
+  /// aren't held again.
+  unreadAway(read: number): { sender: string; mention: boolean }[] {
+    for (const id of this.unread.keys()) if (id <= read) this.unread.delete(id);
+    if (this.unread.size === 0) return [];
+    const held = new Set(this.shelf.list().map((m) => m.id));
+    return [...this.unread].filter(([id]) => !held.has(id)).map(([, m]) => m);
   }
 
   /// Messages went from what is kept, or may be shown again: shows all that
@@ -295,15 +322,23 @@ export class Reading {
     this.countReplies();
   }
 
-  /// Once the window is past `MOST`, lets its older end go.
-  private cutOlder(around: Around) {
+  /// Once the window is past `MOST`, lets its older end go. What isn't read
+  /// of it is counted first.
+  private cutOlder(around: Around): boolean {
     const list = this.shelf.list();
     const held = list.filter((m) => m.id >= this.from && (!this.gap || m.id <= this.gap.after));
-    if (held.length <= MOST) return;
+    if (held.length <= MOST) return false;
     let first = held.length - KEEP;
     const drawn = held.findIndex((m) => m.id >= around.from);
     if (drawn >= 0) first = Math.min(first, drawn - MARGIN);
-    if (first > 0) this.cutBefore(held[first].id);
+    if (first <= 0) return false;
+    const from = held[first].id;
+    for (const m of held.slice(0, first)) {
+      const is = this.shelf.unread?.(m);
+      if (is) this.unread.set(m.id, { sender: m.sender, mention: is === "mention" });
+    }
+    this.cutBefore(from);
+    return true;
   }
 
   private cutBefore(from: number) {
