@@ -100,10 +100,19 @@ function wayTo(host: string): Way {
 // Outside the device lock, which its server may be needed to open, and apart
 // from the account: whoever signs out still has to get in to sign in again.
 const DB = "moose-door";
+/// How long the browser may take over it.
+const KEPT_MS = 5_000;
 
 function kept<T>(act: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
   return new Promise((resolve) => {
-    const open = indexedDB.open(DB, 1);
+    // Nothing is asked of this server before this is known.
+    setTimeout(() => resolve(null), KEPT_MS);
+    let open: IDBOpenDBRequest;
+    try {
+      open = indexedDB.open(DB, 1);
+    } catch {
+      return resolve(null);
+    }
     open.onupgradeneeded = () => open.result.createObjectStore("ways");
     // Without storage, as in some private windows, the browser's cookie does.
     open.onerror = () => resolve(null);

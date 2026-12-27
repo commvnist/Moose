@@ -3992,3 +3992,28 @@ test("erasing a device ends with a word where another tab holds what is stored",
   const said = await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "eraseDevice" }).then(() => "erased", (e: Error) => e.message));
   expect(said).toContain("Close the app everywhere else on this device");
 });
+
+for (const [what, silentOne] of [["refuses its storage", false], ["never answers for it", true]] as const)
+  test(`the app reaches its own server where the browser ${what}`, async ({ context }) => {
+    const page = await context.newPage();
+    await page.goto(origin);
+    const answer = await page.evaluate(
+      async ([ways, silentOne]) => {
+        const g = globalThis as any;
+        const later = g.setTimeout;
+        g.setTimeout = (run: any, ms: number, ...rest: unknown[]) => later(run, ms === 5_000 ? 50 : ms, ...rest);
+        IDBFactory.prototype.open = () => {
+          if (silentOne) return {} as IDBOpenDBRequest;
+          throw new DOMException("denied", "SecurityError");
+        };
+        const { fetch } = await import(ways);
+        g.fetch = async () => new Response("ok");
+        return Promise.race([
+          fetch("/v1/x").then((r: Response) => r.text(), (e: Error) => e.message),
+          new Promise((done) => later(done, 2_000, "nothing")),
+        ]);
+      },
+      ["/src/ways.ts", silentOne] as const,
+    );
+    expect(answer).toBe("ok");
+  });
