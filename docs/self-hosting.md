@@ -646,14 +646,27 @@ backup, and changes to channels and roles. People's apps hold a record of
 these and give the server what it lost when they connect. Then they set up
 the channels' encryption again, which takes some seconds, and go on.
 
+**What waits until then:** new members and any other change to members,
+channels or roles. A change taken too early would have the place of a lost
+one, which then couldn't come back. The app keeps such a change and sends it
+again by itself. Whoever opens an invite reads that the server was put back
+to a backup and is still collecting what changed since. Messages don't wait.
+Each community and conversation waits for itself:
+
+- until a minute after the first app connected that knew it as the backup
+  has it or better, and until everything such an app knows of is back;
+- ten minutes after that app connected at the latest;
+- a day after the restore where no such app connects. An app that was last
+  open before the backup doesn't count.
+
 **What to do, in this order:**
 
-1. Before you change members, channels or roles, open the app yourself and
-   wait a minute. If someone changes a community before its lost changes are
-   back, they can't come back: the record on the server and the one in the
-   apps differ from there on. Taking the restore back cures that. Otherwise
-   each member whose app holds the old record has to remove the community
-   from it and join again, and you repeat the changes made since the backup.
+1. Open the app yourself, and ask people to open theirs. The app of someone
+   who was away since the backup can't tell that others know more. If only
+   such apps connect within that time, and something is changed then, what
+   the others know can't come back. Their apps say so. Taking the restore
+   back cures that. Otherwise each of them has to remove the community from
+   the app and join again, and you repeat the changes made since the backup.
 2. Look at who is a member. People and devices you removed after the backup
    may be back until an app that saw it connects. Remove again whoever is
    still there.
@@ -692,10 +705,10 @@ again since. Look at `sudo moose accounts` right after the restore, and
 resume those first.
 
 **Before you delete or suspend an account again that the backup brought
-back,** open the app yourself, ask members to, and wait a minute, as in
-step 1. If a community was offered to that person, or taken over by them,
-after the backup, the server refuses that change once the account is gone or
-suspended, and no later change comes back past it.
+back,** open the app yourself, ask members to, and wait until the server
+takes changes again, as in step 1. If a community was offered to that person,
+or taken over by them, after the backup, the server refuses that change once
+the account is gone or suspended, and no later change comes back past it.
 
 Use the command rather than `pg_restore` or a copy of the disk. A restored
 server has to skip the message numbers given out since the backup, or
