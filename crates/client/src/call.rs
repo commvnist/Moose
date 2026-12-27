@@ -746,7 +746,8 @@ impl Engine {
                     led = Some(commit);
                     moved = true;
                     if !g.is_active() {
-                        let members: BTreeSet<_> = g.members().into_iter().map(|(_, d)| d).collect();
+                        let members: BTreeSet<_> =
+                            g.members().into_iter().map(|(_, d)| d).collect();
                         readded = g.added().contains(&me) && keyed.is_subset(&members);
                         out_at = Some(OutAt::of(commit));
                         break;
@@ -1165,8 +1166,7 @@ impl Engine {
             if_added: call.returned.clone(),
             ..Default::default()
         };
-        let made = (self.call_device)
-            .reconcile_renewing(group, &target, &renew, &packages, always);
+        let made = (self.call_device).reconcile_renewing(group, &target, &renew, &packages, always);
         let made = match made {
             Ok(made) => made,
             // What a member's own commit put into the group keeps anyone from
