@@ -2860,6 +2860,16 @@ update() { # update [--newest] [--releases]
     fi
     is_held || get_rest
     # A call server that doesn't run holds nothing on its ports.
+# Whether next/ only has settings that this script reads, or that are the same:
+# whatever runs then is what would run now. For a server that is stopped, which
+# `differs` always finds something to start in.
+runs_the_same() {
+    local f was
+    for f in $STACK; do cmp -s "$NEXT/$f" "$DIR/$f" || return 1; done
+    [ "$(setting MOOSE_PROCESSES "$NEXT/.env")" = "$(setting MOOSE_PROCESSES)" ] \
+        && was="$(compose config --hash '*' 2>> "$LOG")" && [ -n "$was" ] && [ "$(compose_next config --hash '*' 2>> "$LOG")" = "$was" ]
+}
+
     docker ps --filter label=com.docker.compose.project=moose --format '{{.Label "com.docker.compose.service"}}' | grep -qx livekit || check_call_ports
     if [ -z "$SOURCE" ] && ! is_held; then get_image; IMAGE="moose-release:$VERSION"; fi
     ensure_env "$domain" "$NEXT/.env" "$IMAGE"
@@ -4396,7 +4406,12 @@ change_settings() {
     check_shared "$NEXT"
     forget_environment
     name_unknown_settings "$NEXT"
-    if differs; then
+    if is_stopped && runs_the_same; then
+        put_in_use "$NEXT/.env" "$DIR/.env" || fail "$(no_room) $SAFE"
+        # What ran last stays noted as that, with these.
+        for name in $(printf '%s' "$changed" | tr -d ,); do put_setting "$name" "$(setting "$name")" "$GOOD/.env" || :; done
+        ok "Saved the new value of $changed. The server stays stopped"
+    elif differs; then
         apply_next "$domain" "The change"
         ok "The server runs with the new value of $changed"
     elif ! cmp -s "$NEXT/.env" "$DIR/.env"; then
