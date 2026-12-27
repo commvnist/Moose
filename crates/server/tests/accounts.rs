@@ -5573,6 +5573,9 @@ async fn a_deleted_account_leaves_its_keys_nowhere_else() {
         "INSERT INTO member_presence (identity_key, prefix) VALUES ($2, 'x')",
         "INSERT INTO attestations (signer, head_sequence, created_at, attestation)
          VALUES ($2, 1, 1, '')",
+        "INSERT INTO commit_senders (space, group_name, epoch, identity) VALUES (0, 1, 1, $2)",
+        "INSERT INTO commit_pace (space, group_name, identity, full_at, following_full_at, counted_at)
+         VALUES (0, 1, $2, now() + interval '1 day', now(), now())",
     ] {
         let kept = format!("WITH keys AS (SELECT $1::bytea, $2::bytea) {kept}");
         sqlx::query(sqlx::AssertSqlSafe(kept))
