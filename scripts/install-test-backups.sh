@@ -295,7 +295,7 @@ check "a readable backup from elsewhere is asked about first" "grep -q 'nothing 
 mkdir "$WORK/later"
 cp -a "$WORK/copy-docker" "$WORK/later/20990101T000000Z"
 if new_here deploy/install.sh restore "$WORK/later/20990101T000000Z" --yes; then echo "FAIL a backup from a time to come was put back without a word"; exit 1; fi
-check "a backup dated later than now isn't put back where no database is, and what to do is said" "grep -q 'this backup is from 1 Jan 2099.*still to come.*timedatectl set-ntp true.*--wrong-date' '$WORK/outv' && [ ! -e '$WORK/new/.env' ] && ! docker volume inspect moose_postgres >/dev/null 2>&1"
+check "a backup dated later than now isn't put back where no database is, and what to do is said" "grep -q 'this backup is from 1 Jan 2099.*still to come.*timedatectl set-ntp true.*date -u -s .*--wrong-date.*curl -fLO https://.*/install.sh' '$WORK/outv' && [ ! -e '$WORK/new/.env' ] && ! docker volume inspect moose_postgres >/dev/null 2>&1"
 mkdir -p "$WORK/new/backups"
 cp -a "$WORK/later/20990101T000000Z" "$WORK/new/backups/"
 cp -a "$WORK/copy" "$WORK/new/backups/$(basename "$backup")"

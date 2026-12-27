@@ -29,6 +29,7 @@ printf '#!/bin/sh\n' > "$WORK/bin/sleep"
 cat > "$WORK/bin/docker" <<'EOF'
 #!/bin/sh
 all="postgres valkey livekit moosed caddy"
+[ ! -e "$M/c/own" ] || all="$all own" # a service of the owner's own
 is() { cat "$M/c/$1" 2>/dev/null; }
 made_from() { echo "$(sed -n 's/^MOOSE_X=//p' "$MOOSE_DIR/.env") $(cat "$MOOSE_DIR/compose.yaml")"; }
 up() { # up <service>
@@ -134,6 +135,7 @@ before() { # before <case>
         stop-refused | restore-refused) : > "$M/refuses" ;;
         stop-refused-with-a-part-down) down caddy; to_start .changing; : > "$M/refuses" ;;
         stop-again-as-docker-goes-away) down; to_start .stopped; : > "$M/goes-away" ;;
+        stop-beside-another-service) echo running > "$M/c/own" ;;
         stop-as-docker-goes-away) : > "$M/goes-away" ;;
         boot-of-one-cut-off-*) down moosed; half ;;
         boot-of-one-to-start-*) down moosed; to_start .changing ;;
@@ -244,7 +246,9 @@ goes_on() { # goes_on <case>: after what stopped it
     if [ -e "$M/moose/.stopped" ]; then
         case "$1" in *stop*) ;; *) echo "nobody stopped it"; return 1 ;; esac
         [ "$(cat "$M/c/moosed")" != running ] || { echo "it was stopped, and runs"; return 1; }
-        ! grep -l running "$M"/c/* || { echo "it was stopped, and that runs on for nothing"; return 1; }
+        ! grep -l running "$M"/c/* | grep -v '/own$' || { echo "it was stopped, and that runs on for nothing"; return 1; }
+        [ ! -e "$M/moose/.stopping" ] || { echo ".stopping is left, so what its owner starts by hand would be stopped"; return 1; }
+        [ ! -e "$M/c/own" ] || [ "$(cat "$M/c/own")" = running ] || { echo "a service of the owner's own was stopped"; return 1; }
         run 0 start || { echo "it can't be started"; return 1; }
     fi
     run 0 another || { echo "no other command can be given"; return 1; }
@@ -283,7 +287,7 @@ cut_at_each() { # cut_at_each <case>
 [ "$#" -gt 0 ] || set -- stop stop-of-one-to-start stop-of-one-cut-off start-of-one-stopped start-of-one-stopped-without-room start-of-one-to-start \
     start-of-one-cut-off start-of-one-cut-off-and-stopped change change-fails change-of-one-stopped restore restore-fails restore-of-one-stopped \
     minute-of-one-to-start minute-of-one-cut-off minute-of-one-that-hangs minute-of-one-started-by-hand another-of-one-started-by-hand minute-of-a-restore minute-of-a-restore-that-was-to-stay \
-    boot-of-one-cut-off-and-stopped-meanwhile boot-of-one-to-start-and-stopped-meanwhile stop-refused stop-refused-with-a-part-down stop-as-docker-goes-away stop-again-as-docker-goes-away \
+    boot-of-one-cut-off-and-stopped-meanwhile boot-of-one-to-start-and-stopped-meanwhile stop-refused stop-refused-with-a-part-down stop-as-docker-goes-away stop-again-as-docker-goes-away stop-beside-another-service \
     restore-refused restore-on-a-full-disk change-on-a-full-disk
 # Four at a time.
 cases="$*" bad=""
