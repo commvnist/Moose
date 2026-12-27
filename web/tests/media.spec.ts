@@ -561,6 +561,29 @@ test("nothing is left in the frame before the place where another MP3 was joined
   expect((await silenced(...each)).equals(last(cat(...each.map((f) => Buffer.from(f).fill(0, 376)))))).toBe(true);
 });
 
+/// Thirteen frames of clicks, written by LAME 3.100 at a rate that varies.
+const CLICKS = Buffer.from("//sQxFqDwAABpAAAACAAADSAAAAE/0NC6Cb6FZEAOvxTc1xTTThQcUNkZYQ01izjQBA0M2hL41EC4v/////0U1ZA4AAaAIWuxBUiqIYAGbAquZqRpemiWTyaEAthjIlpmZiOWauiphr/+xDEhAPAAAGkAAAAIAAANIAAAASnKNGlwVx///////oRsQjbpsyRwQMXfWgJpJnpj1mAcLEY4wfBnNnpmgmgiZ65GZotFNGIYDGYfIP5lwG7Gfsg1/////////+hugeuSQO65SOBfv/7MMStgAAAAaQUAAAnUULi9z3gABgbbs2cVK9CteBmBDbGc+TSYtYT5gJgDmMKSOZbJiZmAjameYV8Y9wpRhxA+GFQOgZShdBlzDSGe+X+ZLY6///////////////////skXC3ydCVi+1Y//////////////zDVBzMEALMxRRiTGRDdMjgdIxjBTjEcCcVhFAyFY7Hg8GYqEIgDP/7oMQGgDnN3xO574AAAAA0g4AABAMZ0nAxWw3VbX4/zMQQTMo1Z6nhr/OU+fQ618cm4ocv8woYQrMNKBVwuAALP/zB8Q24w7IiPMtyMvYSl6vr/8zj5B/MTbIZjHpxSowtUIaFABEKAAqbC7v//MLdHSDKbzCgzf1BUMU4JazJTh2sEgASf4yAICEAASC///zEghJMwWYRfMb2InTKPjBExCkfKMgpHGlbS3K+CQADWitX///8xOcVEMBDCMDEUxdQxz0icMM0GOTG1hlMxhQa3Wkhk4as0BMuT1////8wHsCBMJYDszE4BeMwmUTQMWFFWjFZRgwwQAD5MEjCwDEAxPJW12Gj13dXkpU77wf/////mEiCXJi0QtiYvcNdmC3hABgT4MqYXoHlmEIiPRiyou0YyWOaGDjBapg/AAjZhpmLKYpK41EWZNKi///////+YJ+DmGCtBkZiDQj2YnoLcmDHhVhhJIKUYBiAnmCMhXhh54iwYneLgGDbBi5heARWYMAC0mBiBHphsQgnYhmJM9cGQUztR1nzpSKMuDHP/////////zCIAoMwMUF+MGHBQjBEQSAwBsCuME/BnjB/Qlz/////////////9or6xV9mVRNsSh//////////////5+P/8227zg8PMopg0WcH4cQ3yfTsU0M7p4mBsFuOcgjBwJEGNS4ZvP/7EMQZg8AAAaQAAAAgAAA0gAAABODJ3QOvwU2WszGSXNnOl1G0ds1KWTaBeEAXOBSczK3DgsMn56cl5MIzJCQNiNY2IWjktaMyMs2kxza0JjcedRpjxnJY2chkJwtEncpccKfRjkvG//sQxEMDwAABpAAAACAAADSAAAAEOwkYLFgBIxoVTNPZO6ECPJD5uY9HM2aaFMZl0ZgZmmXT6a9Zxkxfm8oKceppmtwG+352tLYfd+DHEM3ic102jfEEN3HQ6vMzksfOEos4jRjKynP/+xDEbIPAAAGkAAAAIAAANIKAAARPIs0kvzCoQMID8ycSWSOm67buxIJNL6Q7REjbzGNcGI3afx4jl9zC5zNXsU1mUTFKENgtw3rFDMDZOBQ85NWzNLSNwtg3THMKtuXzEslk3bn6Q//7cMSWAD8iFzm5zgABOIalc5IwAIdDjjUcODIQ7jMzisHN5oE6I4DTyAM7EA0aDzHReMgHUywNzGhZHBaZsSJqRZmRVobpfxxmhGaHCcAgv//MN9z1zm+98ykFDTLFN1vk3GbzpEsOSSA4Uijt8fN3ts2WbTgyaMjB4w4EjAJSNLK441UTLq0NZqA1W2DEQvGA4YrDRhw5mrmabkgJltpG/4YcnrBmpsm6nP//zDff/////////////w4AGDwiYVCoGEZiIMGFAkBhB/////////////+YQDKApBYvdKEExZIy6b71AwAHihQocWFSLCIVBpq4xwKAgJQ6AhtZ2DUGnlTolDUOlga2cSysseER6Cqw1/5U6VDUGlA1yv6j3BWCrix4RP/8GoilTolOyM9VAABBBDDCBAD/+xDEBAPAAAGkAAAAIAAANIAAAAQA8SxH8XmeAgAzzws/8ZMkxSH+GCBBgN5wsf/8N/AcANAWOAP//wtPDBYN5AscC0wG6f/+GMwxmGQAwQF9AwOGC///w6cQgDpA5QQjDpwxmHsB0v/7EMQtg8AAAaQAAAAgAAA0gAAABH///hjAPbDpwxmHsB0gXUB7YdOF9xCD////8OkC+ghGIBhdWIQCAAXUCMxAMLqxPAnAMYCe/////////8TmHLi0ClA5QZ8WP//////////////j//sQxFcDwAABpAAAACAAADSCgAAE8fg4PCzh8BNKxQ5DKmktqbJJpt52HXd0ackrAmlG9HMauHhzSfnbOS2zATWbLNsss1HMDo9OaS2ppEVmgFIa4Vh3vpGpp2dUrrAmlPMZyCxkc+n/+5DEgIAUUhcTOHgAB6k75rc5wACl0SAk+eG7ZqmhHX7QeP7jAW4vKwIEE4zgYhokmLguZFG5qqknaLieS7pqmlHbbs6TzMBdF5RUFGbQSAhAYbEJqAhGCAseV6xqilncLyeS55qWkHcbwyp0oU0l9YSZGGRs85mPySZrIpvhOGajkaKKh4/iGoKGdsu54bamm50dntx33ROE+0icGIyZ2jj7DNJpc1SYzoDkNaLg2EbjsMFNqtc22ezSUxOvWc7dizRckOp1o67cDQEVOiUs6RVdfv/1/+d8kBvJ4G8EIeTnJw2FnA0aeopxyKQHFEoe5sJzeZmdYEcznBzOZGZnecekpxiHmWWwcJhhvtzGSF+buef//////+cjTZ8a4HSKEcuTx9G/nV6ic3UJ9bDHYq0c8UR9nHnbbGdBUp9bIHcrQbaXJjdRG02sa3QxiRBmslqaOJ5g8wGkUkZjAwgHJmo1mMBMBAQY/Hn///z9d3vmtdMOAIxmKTEojMNgExgKDEgiMNAD/////////////9ROHoyKgBhr+hQE/+skKD3/+xDEAAPAAAGkHAAAIAAANIAAAAQBg0Hh8Lh8Tg4HAQBgH/gZupphojmcaTf/l00NzEbD2N6Fkn/RkDgADrXy7PVF83/AQB4CQAM2JZUkNOoTQv/2hjQAW000LYiMNWfS9TQ1TpP//w==", "base64");
+const CLICK_SIZES = [104, 104, 156, 522, 104, 104, 104, 313, 104, 104, 104, 417, 104];
+
+test("a note in the sound's place shows where another MP3 was joined on in its middle", async () => {
+  let at = 0;
+  const frames = CLICK_SIZES.map((size) => CLICKS.subarray(at, (at += size)));
+  const silence = (frame: Buffer) => Buffer.from(frame).fill(0, 4);
+  const made = await clean(CLICKS, "audio/mpeg");
+  expect(made.equals(cat(...frames.slice(0, -1), silence(frames.at(-1)!)))).toBe(true);
+  // Of numbers alone, which nothing tells from sound but that it doesn't end where it should.
+  const note = Buffer.from([1, 9, ...Array.from({ length: 14 }, (_, i) => (i * 37) | 0x80)]);
+  const joined = cat(...frames.slice(0, 9), frames[9].subarray(0, -note.length), note, ...frames.slice(4));
+  const left = await clean(joined, "audio/mpeg");
+  expect(left.length).toBe(joined.length);
+  expect(left.includes(note)).toBe(false);
+  // What belongs to neither place is still there. The two before the cut lose
+  // what they held of the cut one's sound.
+  const first = cat(...frames.slice(0, 7));
+  expect(left.subarray(0, first.length).equals(first)).toBe(true);
+  expect(left.subarray(-frames[12].length - frames[11].length, -frames[12].length).equals(frames[11])).toBe(true);
+});
+
 /// The sound in a WebM of Opus: its head, and each packet.
 function opusIn(webm: Buffer) {
   const at = webm.indexOf("OpusHead");

@@ -3,6 +3,7 @@
 // known by (song.ts), where that is wanted.
 
 import { ascii, type Bytes, bytesOf, need, says, viewOf } from "./bytes";
+import { fits } from "./huffman";
 import { blocksOf, id3Of, songInFlac, songInId3 } from "./song";
 
 // -- MP3 and AAC --------------------------------------------------------------------
@@ -206,6 +207,22 @@ function wordsIn(b: Uint8Array, at: number, end: number): boolean {
   return false;
 }
 
+/// Whether the sound of `near`'s last frame, which starts `back` bytes before
+/// its room, is that of a frame ([`fits`]).
+function isSound(b: Bytes, near: Near, back: number): boolean {
+  const [at, from, end] = near.slice(-3);
+  let start = near.length - 3;
+  let before = 0;
+  for (; start > 0 && before < back; before += near[start + 2] - near[start + 1]) start -= 3;
+  const sound = new Uint8Array(before + end - from);
+  let to = 0;
+  for (let i = start; i < near.length; i += 3) {
+    sound.set(b.subarray(near[i + 1], near[i + 2]), to);
+    to += near[i + 2] - near[i + 1];
+  }
+  return fits(b, at, sound.subarray(Math.max(0, before - back)), Math.max(0, back - before));
+}
+
 /// How many files put together an MP3 may be of, by the room between them.
 const MOST_JOINTS = 20;
 
@@ -241,10 +258,11 @@ function frames(b: Bytes, from: number): Bytes[] {
   const aac = (b[from + 1] & 0xf6) === 0xf0;
   const near: Near = [];
   let [count, joints, reaching] = [0, 0, 0];
-  /// Those cut short, and those before a likely start, which counts only where
+  /// Those cut short, those in which something else stands in the sound's
+  /// place, and those before a likely start, which counts only where
   /// most frames use the room before them; more than a few are how this one
   /// was made.
-  const [cut, likely]: Near[][] = [[], []];
+  const [cut, likely, other]: Near[][] = [[], [], []];
   const silence = (near: Near, at: number, end: number) => {
     b.set(silent(b.slice(at, end)), at);
     // What of its sound stood in those before belongs to nothing now.
@@ -262,6 +280,7 @@ function frames(b: Bytes, from: number): Bytes[] {
     else if (own) {
       near.push(last, own.from, end);
       if (near.length > 6 * NEAR) near.splice(0, 3 * NEAR);
+      if (other.length <= MOST_CUT && !isSound(b, near, own.back)) other.push(near.slice(-3 * NEAR));
     }
     // Empty bytes between frames say nothing.
     while (b[at] === 0) at++;
@@ -293,8 +312,10 @@ function frames(b: Bytes, from: number): Bytes[] {
     need(!aac && ++joints <= MOST_JOINTS);
     silence(near, last, end);
   }
+  const few = (them: Near[]) => (them.length <= Math.min(MOST_CUT, count / 4, Math.max(MOST_JOINTS, count / CUT_OF)) ? them : []);
   const joined = [
-    ...(cut.length <= Math.min(MOST_CUT, count / 4, Math.max(MOST_JOINTS, count / CUT_OF)) ? cut : []),
+    ...few(cut),
+    ...few(other),
     // Not before the last frame, with which a coder ends as it can.
     ...(2 * reaching > count && likely.length <= MOST_JOINTS ? likely.filter((near) => near.at(-1) !== last) : []),
   ];
