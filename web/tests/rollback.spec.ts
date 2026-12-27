@@ -7,12 +7,13 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
 import { createServer, request } from "node:http";
-import { connect } from "node:net";
+import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
+import type { Duplex } from "node:stream";
 import { expect as expects, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import config, { PORT, PREFERENCES } from "../playwright.config";
 import { watchConsole } from "./console";
-import { CHROMIUM, FIREFOX, passkeys } from "./engine";
+import { CHROMIUM, FIREFOX, passkeys, WEBKIT } from "./engine";
 
 watchConsole();
 
@@ -47,20 +48,33 @@ const proxy = createServer((from, to) => {
     to.writeHead(answer.statusCode!, answer.headers);
     answer.pipe(to);
   });
-  // As where nothing listens.
-  onward.on("error", () => to.destroy());
+  // As where nothing listens. WebKit's is answered, as its network process
+  // can crash on a connection cut short, and a private session's storage,
+  // the account in it, goes with that process.
+  onward.on("error", () => (WEBKIT && !to.headersSent ? to.writeHead(502, { connection: "close", "access-control-allow-origin": "*" }).end() : to.destroy()));
   to.on("close", () => onward.destroy());
   from.pipe(onward);
-}).on("connect", (from, socket, head) => {
-  if (!portOf(from.url!)) return void socket.destroy();
-  const onward = connect(portOf(from.url!)!, "127.0.0.1", () => {
-    socket.write("HTTP/1.1 200 OK\r\n\r\n");
+})
+  // A WebSocket: Firefox asks for a way through, WebKit for the socket itself.
+  .on("connect", (from, socket, head) => through(portOf(from.url!), socket, head, () => socket.write("HTTP/1.1 200 OK\r\n\r\n")))
+  .on("upgrade", (from, socket, head) =>
+    through(portOf(from.headers.host!), socket, head, (onward) => {
+      const lines = from.rawHeaders.flatMap((name, i) => (i % 2 ? [] : [`${name}: ${from.rawHeaders[i + 1]}`]));
+      onward.write([`${from.method} ${from.url!.replace(/^\w+:\/\/[^/]+/, "")} HTTP/1.1`, ...lines, "", ""].join("\r\n"));
+    }),
+  );
+/// Joins `socket` to the server at `port`, once `first` has said what comes before.
+function through(port: number | undefined, socket: Duplex, head: Buffer, first: (onward: Socket) => void) {
+  if (!port) return void socket.destroy();
+  const onward = connect(port, "127.0.0.1", () => {
+    first(onward);
     onward.write(head);
     onward.pipe(socket).pipe(onward);
   });
-  onward.on("error", () => socket.destroy()).on("close", () => socket.destroy());
+  // Ended, not cut short: see above.
+  onward.on("error", () => socket.end()).on("close", () => socket.end());
   socket.on("error", () => onward.destroy()).on("close", () => onward.destroy());
-});
+}
 test.beforeAll(async () => {
   if (!CHROMIUM) await new Promise<void>((done) => proxy.listen(PORT + 363, "127.0.0.1", done));
 });
@@ -170,8 +184,20 @@ const asked = new Map<string, number>();
 /// has just stopped.
 const FIREFOX_SAYS = /An IndexedDB transaction that was not yet complete has been aborted due to page navigation\./;
 const NOBODY = /can.t establish a connection to the server at ws:\/\/(\w+)\.localhost\/v1\/gateway/;
+/// What WebKit says that no other browser does: it doesn't know this word of
+/// the page's viewport, and its page's console also tells what the worker's
+/// requests were refused. Chromium's worker is refused the same: its lists'
+/// index where it read them while it saved that, a change of keys nobody
+/// made, and what Vera asks once she is suspended.
+const WEBKIT_SAYS = /^Viewport argument key "interactive-widget" not recognized and ignored|^Failed to load resource: the server responded with a status of 4\d\d /;
+/// The same of a server this test has just stopped: no answer, or the 502 of
+/// the way there.
+const GONE = /502|terminated unexpectedly|due to access control checks/;
+/// The app's own word for an answer cut off half way by that.
+const CUT_OFF = /^moose: the vault wasn't read: TypeError: Load failed/;
 const stopped = new Set<string>();
 const isFirefoxs = (text: string) => FIREFOX && (FIREFOX_SAYS.test(text) || stopped.has(NOBODY.exec(text)?.[1] ?? ""));
+const isWebKits = (text: string) => WEBKIT && (WEBKIT_SAYS.test(text) || (stopped.size > 0 && CUT_OFF.test(text)) || (GONE.test(text) && [...stopped].some((name) => text.includes(`//${name}.localhost`))));
 
 async function person(browser: Browser, who: string, contexts: BrowserContext[]): Promise<Page> {
   const context = await browser.newContext({ viewport: { width: 1280, height: 1600 } });
@@ -181,7 +207,9 @@ async function person(browser: Browser, who: string, contexts: BrowserContext[])
   await passkeys(page);
   page.on("pageerror", (e) => troubles.push(`${who} uncaught ${e.message}`));
   page.on("console", (m) => {
-    if ((m.type() === "error" || m.type() === "warning") && !isFirefoxs(m.text())) troubles.push(`${who} ${m.type()} ${m.text()} ${m.text().startsWith("Failed to load") ? m.location().url : ""}`);
+    if (m.type() !== "error" && m.type() !== "warning") return;
+    const text = `${m.text()} ${m.text().startsWith("Failed to load") ? m.location().url : ""}`;
+    if (!isFirefoxs(text) && !isWebKits(text)) troubles.push(`${who} ${m.type()} ${text}`);
   });
   context.on("request", (r) => {
     const what = `${who} ${r.method()} ${new URL(r.url()).pathname}`;
@@ -254,8 +282,12 @@ async function befriends(asker: Page, askerName: string, address: string, friend
   await asker.getByRole("button", { name: "Send request" }).click();
   await openChat(friend, "Friends");
   await friend.getByRole("region", { name: "Friend requests" }).locator("li", { hasText: askerName }).getByRole("button", { name: "Accept" }).click();
-  await friend.getByRole("region", { name: "Your friends" }).locator("li", { hasText: askerName }).getByRole("button", { name: "Message" }).click();
-  await expect(box(friend, askerName)).toBeVisible();
+  // In 0.17.1 the button moves as the chat turns up in the list, from under a
+  // press if it comes just then.
+  await expect(async () => {
+    if (!(await box(friend, askerName).isVisible())) await friend.getByRole("region", { name: "Your friends" }).locator("li", { hasText: askerName }).getByRole("button", { name: "Message" }).click({ timeout: 5_000 });
+    await expect(box(friend, askerName)).toBeVisible({ timeout: 5_000 });
+  }).toPass({ timeout: 30_000 });
   await says(friend, `${name} is here`, askerName);
   await asker.getByRole("region", { name: "Your friends" }).locator("li", { hasText: name }).getByRole("button", { name: `Verify ${name}` }).click();
   await asker.getByRole("dialog", { name: `Verify ${name}` }).getByRole("button", { name: "Mark as verified" }).click();
@@ -584,7 +616,8 @@ test("a server goes from 0.17.1 to this version and back, twice, and nobody on i
         await ada.getByRole("dialog", { name: "Your status" }).getByRole("radio", { name: /^Do not disturb/ }).check();
         await ada.keyboard.press("Escape");
         // What she put off stays so.
-        for (const name of ["Your new password", "Recovery key"]) await ada.getByRole("region", { name, exact: true }).getByRole("button", { name: "Later" }).click();
+        // WebKit's also says that it deletes what isn't visited.
+        for (const name of ["Your new password", ...(WEBKIT ? ["This device's data"] : []), "Recovery key"]) await ada.getByRole("region", { name, exact: true }).getByRole("button", { name: "Later" }).click();
         await settingsHold();
         await atHome();
         await expect.poll(lists).toMatch(/helpers .*\nstrict /);
