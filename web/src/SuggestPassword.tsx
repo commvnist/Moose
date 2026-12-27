@@ -2,7 +2,7 @@
 // manager that does it.
 
 import { useState } from "react";
-import { NOT_LOADED } from "./given";
+import { fetched, needed } from "./fetched";
 import { passwordProblem } from "./password";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Notice } from "./ui/Notice";
@@ -12,10 +12,10 @@ import { Notice } from "./ui/Notice";
 /// each at the cost of an Argon2id hash.
 const WORDS_IN_ONE = 5;
 
+const words = fetched(() => import("./passwords/words"));
+
 export async function suggestedPassword(names: string[]): Promise<string> {
-  const { WORDS } = await import("./passwords/words").catch(() => {
-    throw new Error(NOT_LOADED);
-  });
+  const { WORDS } = await needed(words());
   for (;;) {
     // A power of two, so that each word is as likely.
     const picks = crypto.getRandomValues(new Uint16Array(WORDS_IN_ONE));

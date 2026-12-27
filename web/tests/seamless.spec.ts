@@ -5,7 +5,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
+import { expect, test, type Browser, type BrowserContext, type Locator, type Page, type Route } from "@playwright/test";
 import { PORT } from "../playwright.config";
 import { MOBILE, NAMED } from "./engine";
 
@@ -583,17 +583,29 @@ test("a sign-in answered for is not asked about again, though the app was closed
     await expect(asked).toBeVisible();
     await ada.context().unroute(path);
 
-    let left = 0;
-    await ada.context().route(path, () => void left++);
+    const held: Route[] = [];
+    await ada.context().route(path, (route) => void held.push(route));
     await asked.getByRole("button", { name: "Yes" }).click();
     await expect(asked).toHaveCount(0);
     await ada.goto("about:blank");
+    // Cut off first: one still held goes on to the server once nothing holds it,
+    // where the worker outlives its page by a moment.
+    await Promise.all(held.map((route) => route.abort().catch(() => {})));
     await ada.context().unroute(path);
-    expect(answers(), `kept from the server, ${left} times`).toBe("0");
+    expect(answers(), `kept from the server, ${held.length} times`).toBe("0");
+    const ids = (route: Route) => JSON.stringify((route.request().postDataJSON() as { ids: number[] }).ids);
+    const again: string[] = [];
+    await ada.context().route(path, (route) => {
+      again.push(ids(route));
+      return route.continue();
+    });
     world.watching = true;
     await ada.goto(a.origin);
     await expect(box(ada)).toBeVisible({ timeout: 60_000 });
     await expect.poll(answers, { timeout: 30_000 }).toBe("1");
+    // The same answer, however often it was sent.
+    expect(new Set([...held.map(ids), ...again]).size).toBe(1);
+    expect(again.length).toBeGreaterThan(0);
     expect(world.told.filter((t) => !REMINDERS.test(t.text)).map((t) => t.text)).toEqual([]);
     await ada.reload();
     await expect(box(ada)).toBeVisible({ timeout: 60_000 });

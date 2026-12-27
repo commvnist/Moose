@@ -131,6 +131,24 @@ test("what a friend is written to by stays in its place once it shows, while the
   expect((await write.boundingBox())!.y).toBe(at);
 });
 
+test("every emoji can be chosen once they load, however often they didn't before", async ({ page }) => {
+  const code = /\/assets\/emojiData-[\w-]+\.js(\?\d+)?$/;
+  await page.route(code, (route) => route.abort());
+  await open(page);
+  const button = page.getByRole("button", { name: "Add emoji" });
+  const picker = page.locator(".emoji-picker");
+  for (let i = 0; i < 2; i++) {
+    await button.click();
+    await expect(picker).toContainText("The other emoji couldn't be loaded.");
+    await page.keyboard.press("Escape");
+    await expect(picker).toHaveCount(0);
+  }
+  await page.unroute(code);
+  await button.click();
+  await expect(picker).toContainText("Faces and hearts");
+  await expect(picker).not.toContainText("couldn't be loaded");
+});
+
 test("a second press where a row was answered doesn't answer the next one, by mouse or by key", async ({ page }) => {
   const person = (n: number, name: string) => ({ id: n, identity: `${n}`, hex: `0${n}`, name, address: `${name}@here.example`, waiting: false });
   const people = [person(1, "Ann"), person(2, "Bea"), person(3, "Cem"), person(4, "Dov")];

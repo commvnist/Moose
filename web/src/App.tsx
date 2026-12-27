@@ -1859,6 +1859,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const [communityName, setCommunityName] = useState("");
   const [password, setPassword] = useState("");
   const [stage, setStage] = useState<Stage>({ step: "form" });
+  const checking = useRef(false);
   const [error, setError] = useState<string | null>(null);
   // A password first, which works in every browser and app; a passkey
   // where this browser likely makes one, if the person picks it.
@@ -1956,12 +1957,18 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!ready) return;
+    if (!ready || checking.current) return;
     setError(null);
     const extra = { ...(founding ? { communityName: community } : {}), ...(chosen?.trim() ? { name: chosen.trim() } : {}) };
     if (usePassword || stage.step === "password") {
+      // At once, but for the list it is checked against, which may take a while.
+      checking.current = true;
+      const slow = setTimeout(() => setStage({ step: "working" }), 300);
       const problem = await passwordProblem(password, [name, chosen ?? ""]).catch(wordsOf);
+      clearTimeout(slow);
+      checking.current = false;
       if (problem) {
+        setStage(stage);
         setError(problem);
         return;
       }

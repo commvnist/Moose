@@ -123,6 +123,18 @@ test("what only a call needs is fetched once the app is quiet, and is there for 
   await context.close();
 });
 
+test("a file asked for again, with a time after its name, comes from what is kept, of the release before too", async ({ browser }) => {
+  const context = await browser.newContext({ serviceWorkers: "allow" });
+  const page = await context.newPage();
+  await release(page, "first", NOW);
+  await release(page, "second", NOW);
+  asked = [];
+  const again = (name: string) => page.evaluate(async (file) => (await (await fetch(`/${file}?1`)).text()).trim(), filesOf(name)[1]);
+  for (const name of ["first", "second"]) expect(await again(name)).toBe(`// ${filesOf(name)[1]}`);
+  expect(asked).toEqual([]);
+  await context.close();
+});
+
 test("files for calls that never arrive don't keep the next release out", async ({ browser }) => {
   const context = await browser.newContext({ serviceWorkers: "allow" });
   const page = await context.newPage();
