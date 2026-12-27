@@ -80,7 +80,7 @@ const worker = (screen: Screen, names: object) => `
 /// what is being published, and `lk.gone` is set where there is no microphone,
 /// `lk.refuses` where this device may no longer speak.
 const livekit = `
-  const lk = (window.lk = { hold: null, again: null, room: null, microphone: null, asked: null, joins: 0, there: [], old: [], bitrates: [], fails: null, gone: false, refuses: false, captures: 0, publishing: 0, published: 0 });
+  const lk = (window.lk = { hold: null, asks: null, camera: null, again: null, room: null, microphone: null, asked: null, joins: 0, there: [], old: [], bitrates: [], fails: null, gone: false, refuses: false, captures: 0, publishing: 0, published: 0 });
   export const RoomEvent = new Proxy({}, { get: (_, name) => name });
   export const Track = { Source: { Microphone: "microphone", Camera: "camera", ScreenShare: "screen_share", ScreenShareAudio: "screen_share_audio" }, Kind: { Audio: "audio", Video: "video" } };
   export const DisconnectReason = { CLIENT_INITIATED: 1, 1: "CLIENT_INITIATED", SIGNAL_CLOSE: 9, 9: "SIGNAL_CLOSE" };
@@ -105,9 +105,16 @@ const livekit = `
     trackPublications = new Map(); connectionQuality = "good"; isEncrypted = true; isCameraEnabled = false; isScreenShareEnabled = false;
     constructor(identity, name) { this.identity = identity; this.name = name; this.attributes = lk.old.includes(identity) ? {} : { sealed: "1" }; }
     getTrackPublication(source) { return this.trackPublications.get(source); }
-    async publishTrack(track, { source, audioPreset }) { if (lk.refuses) throw new Error("insufficient permissions"); lk.publishing += 1; lk.bitrates.push(audioPreset?.maxBitrate); await lk.again; await lk.fails; lk.published += 1; this.trackPublications.set(source, { track, isEncrypted: true, get isMuted() { return track.isMuted; } }); }
+    async publishTrack(track, { source = track.source, audioPreset } = {}) { if (lk.refuses) throw new Error("insufficient permissions"); lk.publishing += 1; lk.bitrates.push(audioPreset?.maxBitrate); await lk.again; await lk.fails; lk.published += 1; this.trackPublications.set(source, { track, isEncrypted: true, get isMuted() { return track.isMuted; } }); }
     async unpublishTrack(track) { for (const [source, p] of this.trackPublications) if (p.track === track) this.trackPublications.delete(source); }
     async setCameraEnabled() { await lk.fails; }
+    async createTracks() {
+      await lk.asks;
+      const canvas = document.createElement("canvas");
+      canvas.getContext("2d");
+      const [track] = canvas.captureStream().getVideoTracks();
+      return [(lk.camera = { source: "camera", mediaStreamTrack: track, stop() { track.stop(); } })];
+    }
     async setMicrophoneEnabled(on) { await lk.again; const track = this.getTrackPublication("microphone")?.track; await (on ? track?.unmute() : track?.mute()); }
   }
   export class Room {
@@ -353,6 +360,35 @@ test("a camera whose connection broke as it was turned on is said to be off for 
   await expect(app.bar.getByRole("alert")).toHaveCount(0);
   await app.bar.getByRole("button", { name: "Turn camera on" }).click();
   await expect(app.bar).not.toContainText("The call dropped");
+});
+
+test("a camera the browser gives once the call is over goes off at once, also while it is on its way to the others", async ({ page }) => {
+  const app = await open(page);
+  const camera = () => app.lk((lk) => lk.camera?.mediaStreamTrack.readyState ?? null);
+  for (const asked of [true, false]) {
+    await talking(app);
+    await app.lk((lk) => { lk.camera = null; });
+    await app.lk(`(lk) => { lk.${asked ? "asks" : "again"} = new Promise((go) => (lk.go = go)); }` as never);
+    await app.bar.getByRole("button", { name: "Camera" }).click();
+    if (!asked) await expect.poll(camera).toBe("live");
+    await app.bar.getByRole("button", { name: "Leave call" }).click();
+    if (asked) await app.lk((lk) => { lk.go(); lk.asks = null; });
+    await expect.poll(camera, `left while ${asked ? "the browser asked" : "it was published"}`).toBe("ended");
+    await app.lk((lk) => { lk.go(); lk.again = null; lk.room = lk.microphone = null; });
+  }
+});
+
+test("a call through which nothing comes says so before LiveKit does, and that it is back", async ({ page }) => {
+  const app = await open(page);
+  await talking(app);
+  const ice = (state: string) => app.lk(`(lk) => { lk.microphone.sender = { transport: { iceTransport: { state: "${state}" } } }; lk.room.state = "connected"; }` as never);
+  await ice("disconnected");
+  await page.clock.runFor(500);
+  await expect(app.state).toHaveText("Reconnecting…");
+  await ice("connected");
+  await page.clock.runFor(500);
+  await expect(app.state).toHaveText("Connected");
+  await expect.poll(() => heard(app)).toBe(true);
 });
 
 test("with push to talk a microphone published again after a break stays silent until the key is held", async ({ page }) => {

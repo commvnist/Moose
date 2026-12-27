@@ -9,6 +9,7 @@ import type {
   AudioCaptureOptions,
   DisconnectReason,
   LocalAudioTrack,
+  LocalTrack,
   Participant,
   TrackPublication,
   RemoteTrack,
@@ -304,6 +305,11 @@ interface Live {
   showing: Showing;
   /// The person is picking a screen, or it is on its way to the others.
   startsSharing: Promise<unknown> | null;
+  asksCamera: Promise<void> | null;
+  /// The camera, from when the browser gave it until it is published.
+  startsCamera: LocalTrack | null;
+  /// Nothing comes through, though LiveKit hasn't said so yet.
+  quiet: boolean;
   /// Joined again by itself, and not yet said to be back.
   returning: boolean;
   /// Set while this call is an automatic rejoin not yet connected.
@@ -611,6 +617,9 @@ export class Calls {
       releaseTimer: null,
       showing: { camera: false, sharing: false },
       startsSharing: null,
+      asksCamera: null,
+      startsCamera: null,
+      quiet: false,
       returning: rejoin !== null,
       rejoin,
       tries: new RejoinTries(rejoin?.attempt ?? 0),
@@ -1065,18 +1074,44 @@ export class Calls {
     if (!on) live.showing.camera = false;
     const dropped = this.drops(live);
     try {
-      await live.room.localParticipant.setCameraEnabled(on);
+      if (on) await this.startCamera(live, live.room);
+      else await live.room.localParticipant.setCameraEnabled(false);
+      if (this.live !== live) return;
       if (on) {
         live.showing.camera = true;
         live.state.cameraStopped = false;
         this.works(NO_CAMERA);
       }
     } catch (e) {
+      if (this.live !== live) return;
       console.error("the camera couldn't be turned", on ? "on" : "off", e);
       if (on && dropped()) live.state.cameraStopped = true;
       else this.error = NO_CAMERA;
     }
     this.roster(live);
+  }
+
+  /// LiveKit's own `setCameraEnabled` goes on with a call that ended while
+  /// the browser asked for the camera, whose light then stays on until the
+  /// publishing gives up, a quarter of a minute later.
+  private async startCamera(live: Live, room: Room) {
+    const me = room.localParticipant;
+    if (me.getTrackPublication(live.lk.Track.Source.Camera)) return void (await me.setCameraEnabled(true));
+    if (live.asksCamera) return live.asksCamera;
+    live.asksCamera = (async () => {
+      const [track] = await me.createTracks({ video: true });
+      live.startsCamera = track;
+      try {
+        if (this.live !== live) throw new Error("the call ended");
+        await me.publishTrack(track);
+      } catch (e) {
+        track.stop();
+        throw e;
+      } finally {
+        live.startsCamera = null;
+      }
+    })();
+    await live.asksCamera.finally(() => (live.asksCamera = null));
   }
 
   /// Leaves off what stopped when the call dropped, and stops saying so.
@@ -1117,6 +1152,7 @@ export class Calls {
     this.changed();
     live.keys.stop();
     live.captured?.stop();
+    live.startsCamera?.stop();
     if (!byEngine) {
       void this.client
         .request({ op: "leaveCall", where: live.state.where, channel: live.state.channel })
@@ -1189,17 +1225,9 @@ export class Calls {
       },
     });
     live.room = room;
-    // LiveKit takes everyone out of the room as it connects anew, and says
-    // only then that it does: nobody left, so the engine isn't told so, and
-    // hears who is in it once the connection is back.
-    const tell = () => {
-      if (this.live !== live || live.state.status === "reconnecting") return;
-      const devices = [room.localParticipant.identity, ...room.remoteParticipants.keys()];
-      quietly(this.client.request({ op: "callRoom", where: live.state.where, channel: live.state.channel, devices }));
-    };
     const report = () => {
       if (this.live !== live) return;
-      queueMicrotask(tell);
+      queueMicrotask(() => this.tellRoom(live));
       void this.suit(live, SAVING_AFTER_MS);
       this.roster(live);
     };
@@ -1251,7 +1279,7 @@ export class Calls {
         live.state.status = "connected";
         this.notice(live, "Reconnected.");
         this.changed();
-        tell();
+        this.tellRoom(live);
         // LiveKit says nothing if it couldn't publish the microphone again.
         void this.syncMicrophone(live).then(() => this.changed());
       })
@@ -1298,6 +1326,16 @@ export class Calls {
     if (this.live !== live) return;
     live.meterTimer = setInterval(() => void this.measure(live), MEASURE_MS);
     this.changed();
+  }
+
+  /// Tells the engine who is in the room. LiveKit takes everyone out of it as
+  /// it connects anew, and says only then that it does: nobody left, so the
+  /// engine hears who is in it once the connection is back.
+  private tellRoom(live: Live) {
+    const { room } = live;
+    if (this.live !== live || !room || live.state.status === "reconnecting") return;
+    const devices = [room.localParticipant.identity, ...room.remoteParticipants.keys()];
+    quietly(this.client.request({ op: "callRoom", where: live.state.where, channel: live.state.channel, devices }));
   }
 
   /// The call is back once it has both its connection and its keys:
@@ -1390,6 +1428,7 @@ export class Calls {
     // hears, so who may be played is checked again on every reading.
     let changed = this.gate(live);
     if (changed) this.resize(live);
+    this.listenForQuiet(live);
     changed = this.measureOwn(live, now) || changed;
     for (const p of live.state.participants) {
       const meter = live.meters.get(p.device);
@@ -1411,6 +1450,28 @@ export class Calls {
       this.store.measured(new Map(live.state.participants.map((p) => [p.device, p.me ? live.ownStats : (live.meters.get(p.device)?.stats ?? null)])));
     }
     if (changed) this.changed();
+  }
+
+  /// The browser misses the other side after some seconds; LiveKit says so
+  /// only when its own connection to the server gives up, which may be ten
+  /// seconds later. Until then it would look as if nobody spoke.
+  private listenForQuiet(live: Live) {
+    const { room } = live;
+    const heard = [...live.meters.values()].find((m) => m.publication.track);
+    const media = live.captured?.sender ?? heard?.publication.track?.receiver;
+    const ice = media?.transport?.iceTransport?.state;
+    if (ice === "disconnected" && live.state.status === "connected") {
+      live.quiet = true;
+      this.reconnecting(live);
+    } else if (live.quiet && ice !== "disconnected") {
+      live.quiet = false;
+      // Else LiveKit is at it by now, and says when it is done.
+      if (room?.state !== "connected" || live.state.status !== "reconnecting") return;
+      live.state.status = "connected";
+      this.changed();
+      this.tellRoom(live);
+      void this.syncMicrophone(live).then(() => this.changed());
+    }
   }
 
   /// Reads this device's own microphone: whether it is speaking, and
