@@ -137,6 +137,9 @@ export class Installs {
   /** @type {Kept} */
   kept = nothingKept();
   #busy = false;
+  /// The hash of the version that was to be put in place when the app last ended.
+  /** @type {string | null} */
+  #tried = null;
   /// Ends with what is under way.
   #done = Promise.resolve();
   /// Ends what is under way before it is done.
@@ -176,11 +179,17 @@ export class Installs {
       this.kept.trying = null;
       if (failed) this.kept.failed = trying;
     }
+    this.#tried = failed && ready?.version === trying ? ready.hash : null;
     if (ready && (failed || !isNewer(ready.version, this.io.current))) this.kept.ready = null;
     // First, as that is what makes room on a full disk.
     await this.#clear(true);
     if (trying !== null || ready !== this.kept.ready) await this.#save().catch((error) => console.error(`couldn't keep what is known of updates: ${error}`));
     return failed;
+  }
+
+  /** Whether the version that `open` took for failed is in place at `file` all the same: this start of the old one began just before it was. */
+  async placed(/** @type {string} */ file) {
+    return this.#tried !== null && (await sha256Of(file).catch(() => null)) === this.#tried;
   }
 
   /// One after another, as each writes the same file first.

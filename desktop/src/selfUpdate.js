@@ -374,9 +374,17 @@ export function selfUpdate(installs, on) {
       let before = false;
       try {
         const cut = await installs.open();
+        const own = process.env.APPIMAGE;
+        if (cut && !WINDOWS && own && (await installs.placed(own))) {
+          leaving = true;
+          // As the person started it, with its window and its link.
+          app.relaunch({ execPath: own, args: process.argv.slice(1).filter((one) => one !== UPDATED_ARG) });
+          on.quit();
+          return { hidden: false, leaving };
+        }
         if (cut) failed = installs.kept.failed;
         // Left where the computer went off as a version was tried.
-        if (cut && !WINDOWS && process.env.APPIMAGE) await rm(besideOf(process.env.APPIMAGE), { force: true });
+        if (cut && !WINDOWS && own) await rm(besideOf(own), { force: true });
         before = installs.kept.hidden;
         const { auto, ready, offered } = installs.kept;
         // On Windows, the one the person left for this start.

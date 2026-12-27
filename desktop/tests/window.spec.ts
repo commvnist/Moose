@@ -247,9 +247,8 @@ test("the number of unread messages goes with the page that counted them", async
 });
 
 /// The app as the AppImage `own`, with `newOne` checked and ready to take its
-/// place, and what it did since: `restart` is the person's word for it.
-/// `auto`: by itself, as it starts; `answer`: the button pressed at each question.
-async function updating(newOne: string, { auto = false, answer = 0, more = {} } = {}) {
+/// place; `more`: what else it knows of updates.
+function updatable(newOne: string, more: object, auto = false) {
   const dir = home();
   const signing = keys();
   const [own, release, updates] = [path.join(dir, "Moose.AppImage"), path.join(dir, "release"), path.join(dir, "Moose", "updates")];
@@ -264,6 +263,13 @@ async function updating(newOne: string, { auto = false, answer = 0, more = {} } 
   const one = { version: "9.9.9", sums: hash(sums) };
   writeFileSync(path.join(updates, "updates.json"), JSON.stringify({ ...more, auto, asked: "9.9.9", offered: "9.9.9", waiting: [{ ...one, urgent: false, waited: 0, at: Date.now() }], ready: { ...one, file: "new.AppImage", hash: hash(newOne) } }));
   Object.assign(process.env, { MOOSE_TEST_APPIMAGE: own, MOOSE_TEST_RELEASE: release });
+  return { dir, own, kept: () => JSON.parse(readFileSync(path.join(updates, "updates.json"), "utf8")) };
+}
+
+/// The same once it is open, and what it did since: `restart` is the person's word for the update.
+/// `auto`: by itself, as it starts; `answer`: the button pressed at each question.
+async function updating(newOne: string, { auto = false, answer = 0, more = {} } = {}) {
+  const { dir, own, kept } = updatable(newOne, more, auto);
   const open = async () => {
     process.env.MOOSE_TEST_ANSWER = `${answer}`;
     const opened = await launch(dir, ["-r", "./tests/update-start.cjs"]).finally(() => delete process.env.MOOSE_TEST_ANSWER);
@@ -287,7 +293,6 @@ async function updating(newOne: string, { auto = false, answer = 0, more = {} } 
       const file = Menu.getApplicationMenu()!.items.find((i) => i.label === "File")!;
       file.submenu!.items.find((i) => i.label === "Restart to Update to 9.9.9")!.click();
     });
-  const kept = () => JSON.parse(readFileSync(path.join(updates, "updates.json"), "utf8"));
   /// Its next start, as the person makes it.
   const next = async () => {
     await app.evaluate(({ app }) => app.exit());
@@ -342,6 +347,15 @@ for (const [what, script, least] of [
     await app.evaluate(({ app }) => app.exit());
   });
 }
+
+test("the old version, started just as the new one took its place, gives way to it", async () => {
+  const { dir, own } = updatable(RUNS, { trying: "9.9.9" });
+  writeFileSync(own, RUNS);
+  const app = await electron.launch({ args: ["-r", "./tests/update-start.cjs", ".", LINK], cwd: root, env: { ...process.env, XDG_CONFIG_HOME: dir } });
+  await expect.poll(() => app.evaluate(() => (globalThis as unknown as { did: string[] }).did)).toEqual([`opens again with ${LINK}`, "ends"]);
+  expect(readFileSync(own, "utf8")).toBe(RUNS);
+  await app.evaluate(({ app }) => app.exit());
+});
 
 test("a version too slow for the app's start gets in once the person says so, and a link opened meanwhile isn't lost", async () => {
   const slow = RUNS.replace("\n", "\nsleep 20\n");
