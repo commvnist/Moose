@@ -7022,6 +7022,8 @@ async fn a_call_whose_livekit_starts_anew_is_put_in_step_by_one_device() {
         "one by one, the call read as ended",
     ] {
         for peer in &mut peers {
+            // Restarts come more than a minute apart.
+            peer.clock_ahead_ms += 61_000;
             peer.claims = 0;
             peer.double.call_commits = 0;
             let alone = [peer.device_key()];
@@ -7076,6 +7078,86 @@ async fn a_call_whose_livekit_starts_anew_is_put_in_step_by_one_device() {
         let wait = Duration::from_millis(moose_client::ADD_WAIT_MS / 2);
         assert!(took < wait, "{how}: {took:?}");
     }
+}
+
+/// Who leaves LiveKit's room and is back at once, over and over, costs the
+/// one who sees to it little, with several devices and in turns too; and
+/// somebody else whose app opens anew meanwhile is still let in soon.
+#[tokio::test]
+async fn who_comes_back_to_a_call_over_and_over_costs_the_others_little() {
+    let (server, _owner, a, _bob, b, voice) = call_with_bob().await;
+    let mut peers = vec![a, b];
+    let general = peers[0].channel("general");
+    // Carol has two devices; dave and erin one.
+    let (carol, second) = (Person::new(), SigningKey::generate());
+    let one = document_listing(&carol, &[&carol.device], 1);
+    let both = document_listing(&carol, &[&carol.device, &second], 2);
+    let keys = keys_for(&carol, &carol.device, one);
+    let mut peer = Peer::connect(&server, keys, joining()).await;
+    alongside(&mut peers[0], peer.ready(general)).await;
+    peers.push(peer);
+    let keys = keys_for(&carol, &second, both);
+    let mut peer = Peer::connect(&server, keys, Intent::SignIn).await;
+    let (first, rest) = peers.split_at_mut(2);
+    alongside(&mut first[0], alongside(&mut rest[0], peer.ready(general))).await;
+    peers.push(peer);
+    for _ in 0..2 {
+        let mut peer = Peer::of(&server, &Person::new(), joining()).await;
+        alongside(&mut peers[0], peer.ready(general)).await;
+        peers.push(peer);
+    }
+    let room: Vec<PublicKey> = peers.iter().map(Peer::device_key).collect();
+    for i in 0..peers.len() {
+        let (there, joins) = peers.split_at_mut(i);
+        let wait = futures_util::future::join_all(there.iter_mut().map(|p| p.run_for(TURN)));
+        tokio::join!(wait, joins[0].join_call(voice));
+        in_step(&mut peers[..=i], voice, &room[..=i]).await;
+    }
+    for (how, who, most) in [
+        ("one device", &[1_usize][..], 4),
+        ("two devices of one person", &[2, 3], 4),
+        ("four in turn", &[1, 2, 4, 5], 11),
+    ] {
+        // A quiet minute.
+        for peer in &mut peers {
+            peer.clock_ahead_ms += 61_000;
+            peer.double.call_commits = 0;
+        }
+        let began = std::time::Instant::now();
+        for i in 0..20 {
+            let gone = room[who[i % who.len()]];
+            let without: Vec<_> = room.iter().copied().filter(|d| *d != gone).collect();
+            for here in [&without, &room] {
+                for peer in peers.iter_mut().filter(|p| p.device_key() != gone) {
+                    peer.room(voice, here);
+                }
+                let turn = Duration::from_millis(125);
+                let turns = peers.iter_mut().map(|p| p.run_for(turn));
+                futures_util::future::join_all(turns).await;
+            }
+        }
+        let sent: usize = peers.iter().map(|p| p.double.call_commits).sum();
+        println!(
+            "{how}: {sent} commits for 20 returns in {:?}",
+            began.elapsed()
+        );
+        assert!((1..=most).contains(&sent), "{how}: {sent} commits");
+    }
+    // Erin's app opens anew in the midst of it.
+    let erin = peers.len() - 1;
+    let began = std::time::Instant::now();
+    let now = peers[erin].clock();
+    peers[erin].engine.leave_call(voice, now);
+    peers[erin].join_call(voice).await;
+    for here in [&room[..erin], &room[..]] {
+        for peer in &mut peers {
+            peer.room(voice, here);
+        }
+    }
+    peers[erin].events.clear();
+    in_step(&mut peers, voice, &room).await;
+    println!("heard again after {:?}", began.elapsed());
+    assert!(began.elapsed() < Duration::from_millis(moose_client::ADD_WAIT_MS));
 }
 
 const TURN: Duration = Duration::from_millis(150);
@@ -9316,7 +9398,12 @@ impl Peer {
 /// on a.example. Returns both servers, both people and peers, the space
 /// and the channel.
 async fn conversation_across_homes() -> (Vec<TestServer>, Person, Peer, Person, Peer, u64, u64) {
-    let all = servers(&[HOME_A, HOME_B]).await;
+    conversation_across(servers(&[HOME_A, HOME_B]).await).await
+}
+
+async fn conversation_across(
+    all: Vec<TestServer>,
+) -> (Vec<TestServer>, Person, Peer, Person, Peer, u64, u64) {
     let a = &all[0];
     let alice = Person::new();
     let mut alice_a = Peer::at(a, HOME_A, &alice, "alice@a.example").await;

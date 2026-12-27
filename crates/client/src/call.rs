@@ -57,6 +57,18 @@ pub const PRESENCE_EVERY_MS: u64 = 60_000;
 /// before it is tried again, a refused commit before the next, and a failed
 /// reading of the commits before another.
 const CALL_RETRY_MS: u64 = COMMIT_WAIT_MS;
+/// How long somebody added to a call again waits for the next time, the
+/// longer the more often: each time costs whoever does it a commit with the
+/// whole group in it, and everyone else a new epoch. The last is less than
+/// `ADD_WAIT_MS`, after which who waits would replace the group.
+const AGAIN_WAITS_MS: [u64; 4] = [1_000, 2_000, 4_000, 8_000];
+/// How long nobody must have been added again for the first wait to count
+/// once more.
+const AGAIN_AFRESH_MS: u64 = 60_000;
+/// How many commits a call makes at once for those who come back, and as many
+/// for those who left, before they wait too, whoever they are for: what waits
+/// goes into one.
+const CALL_AT_ONCE: u32 = 8;
 /// Why this device left a call with someone let in against the rules. In the
 /// community the app says more in its place, and offers to join anyway; it
 /// knows this by how it begins (web/src/calls/CallBar.tsx).
@@ -77,6 +89,63 @@ fn replaces_call(channel: Id, commit: &pb::GroupCommit) -> bool {
     commit_frame(&commit.commit)
         .and_then(|(group, epoch)| Some((parse_call_group_id(&group)?, epoch)))
         .is_some_and(|((c, start), epoch)| c == channel && start == commit.epoch && epoch == 0)
+}
+
+/// How often something was done lately, for doing it later each time.
+#[derive(Clone, Copy, Default)]
+struct Pace {
+    times: u32,
+    /// The last time (ms).
+    last: u64,
+}
+
+impl Pace {
+    /// When (ms) it may be done again, where the first `at_once` times wait
+    /// for nothing.
+    fn next(&self, at_once: u32) -> u64 {
+        let Some(n) = self.times.checked_sub(at_once) else {
+            return 0;
+        };
+        let longest = AGAIN_WAITS_MS.len() - 1;
+        self.last + AGAIN_WAITS_MS[longest.min(n as usize)]
+    }
+
+    fn is_over(&self, now: u64) -> bool {
+        now >= self.last + AGAIN_AFRESH_MS
+    }
+
+    fn count(&mut self, now: u64) {
+        if self.is_over(now) {
+            self.times = 0;
+        }
+        self.times = self.times.saturating_add(1);
+        self.last = now;
+    }
+}
+
+/// What commits did to a call's group for those who come and go.
+#[derive(Default)]
+struct Moves {
+    /// Members with a device added that the group had held before.
+    again: BTreeSet<PublicKey>,
+    /// Somebody was taken out.
+    left: bool,
+}
+
+impl Moves {
+    /// Notes the commit that brought `group` to its epoch, from `before`.
+    fn note(
+        &mut self,
+        before: &[(PublicKey, PublicKey)],
+        group: &Group,
+        known: &BTreeSet<PublicKey>,
+    ) {
+        let after = group.members();
+        let again = |d: &PublicKey| group.added().contains(d) && known.contains(d);
+        let them = after.iter().filter(|(_, d)| again(d));
+        self.again.extend(them.map(|(who, _)| *who));
+        self.left |= before.iter().any(|m| !after.contains(m));
+    }
 }
 
 /// One call this device is in.
@@ -105,6 +174,17 @@ pub(crate) struct Call {
     /// opened or joined anew has nothing of the group its place is in, so each
     /// is added again.
     returned: BTreeSet<PublicKey>,
+    /// Every device the call's group has held while this one was in it.
+    known: BTreeSet<PublicKey>,
+    /// How often each member was added again lately, with whichever device:
+    /// one that leaves and comes back all the time must not use up what the
+    /// server allows the member who sees to it.
+    again_by: BTreeMap<PublicKey, Pace>,
+    /// How often anybody was, and how often somebody who left was taken out.
+    again_all: Pace,
+    left_all: Pace,
+    /// When (ms) those who wait for that are due.
+    paced_until: Option<u64>,
     /// Since when (ms) this device has had no group while the call has a
     /// live one: waiting for a welcome.
     waiting_since: Option<u64>,
@@ -191,6 +271,7 @@ impl Call {
             self.waiting_since.map(|t| t + ADD_WAIT_MS),
             self.turn_at.or(self.need_since.map(|t| t + COMMIT_WAIT_MS)),
             self.removal_since.map(|t| t + COMMIT_WAIT_MS),
+            self.paced_until,
             // A group not yet ordered is updated by its first commit.
             (!self.unordered).then_some(self.epoch_ms + UPDATE_EVERY_MS),
         ]
@@ -200,6 +281,30 @@ impl Call {
         .chain(self.unclaimable.values().map(|t| t + CALL_RETRY_MS))
         .min()?;
         Some(self.retry_at.map_or(due, |r| due.max(r)))
+    }
+
+    /// When (ms) `device` of `who` may be added: at once, but for one the
+    /// group held before. In a group just started everybody is new.
+    fn may_add_at(&self, who: &PublicKey, device: &PublicKey) -> u64 {
+        if self.unordered || !self.known.contains(device) {
+            return 0;
+        }
+        let theirs = self.again_by.get(who).map_or(0, |pace| pace.next(1));
+        theirs.max(self.again_all.next(CALL_AT_ONCE))
+    }
+
+    /// Counts what the commits just taken did.
+    fn count(&mut self, moves: Moves, now: u64) {
+        self.again_by.retain(|_, pace| !pace.is_over(now));
+        if !moves.again.is_empty() {
+            self.again_all.count(now);
+        }
+        for who in moves.again {
+            self.again_by.entry(who).or_default().count(now);
+        }
+        if moves.left {
+            self.left_all.count(now);
+        }
     }
 }
 
@@ -625,10 +730,16 @@ impl Engine {
                 let Some(call) = self.calls.get_mut(&channel) else {
                     return Ok(());
                 };
+                let mut moves = Moves::default();
                 if let Some(group) = &mut call.group {
+                    let before = group.members();
                     group.merge_own_commit(&self.call_device)?;
                     call.returned.retain(|d| !group.added().contains(d));
+                    if !call.unordered {
+                        moves.note(&before, group, &call.known);
+                    }
                 }
+                call.count(moves, now);
                 call.led_here = call.sent_commit.take();
                 call.unordered = false;
                 call.replacing = false;
@@ -740,6 +851,8 @@ impl Engine {
         let keyed = call.keyed.clone();
         let me = self.device.device_key();
         let mut returned = std::mem::take(&mut call.returned);
+        let known = call.known.clone();
+        let mut moves = Moves::default();
         let ended = !lost
             && !unordered
             && page.start == page.epoch
@@ -759,8 +872,12 @@ impl Engine {
             }
             if sent.as_deref() == Some(commit.commit.as_slice()) {
                 // This device's own commit, whose answer was lost.
+                let before = g.members();
                 g.merge_own_commit(&self.call_device)?;
                 returned.retain(|d| !g.added().contains(d));
+                if !unordered {
+                    moves.note(&before, g, &known);
+                }
                 led = Some(commit);
                 moved = true;
                 merged_own = true;
@@ -777,12 +894,14 @@ impl Engine {
                 }
                 break;
             }
+            let before = g.members();
             let result = self.call_device.process_commit(g, &commit.commit, |head| {
                 self.call_readers_at(channel, head)
             });
             match result {
                 Ok(_) => {
                     returned.retain(|d| !g.added().contains(d));
+                    moves.note(&before, g, &known);
                     led = Some(commit);
                     moved = true;
                     if !g.is_active() {
@@ -819,6 +938,7 @@ impl Engine {
         let now = self.now_ms;
         let call = self.calls.get_mut(&channel).expect("syncing a call");
         call.returned = returned;
+        call.count(moves, now);
         call.out_at = out_at.or(call.out_at);
         if replaced && (!was_ended || call.rounds.waits()) {
             call.rounds.over(now);
@@ -1080,7 +1200,8 @@ impl Engine {
     /// Decides whether this device commits now: when the group differs
     /// from who should be in it, or its update is due; at once at the
     /// lowest leaf, after 3 seconds elsewhere. Where nobody else was in the
-    /// room all along, each waits its turn. A device the log no longer
+    /// room all along, each waits its turn. Who comes back or leaves again and
+    /// again waits longer each time ([`Pace`]). A device the log no longer
     /// entitles that stays in the group past 3 seconds makes this device
     /// replace the group.
     fn plan_call_commit(&mut self, channel: Id, readers: &Readers) -> Result<(), ClientError> {
@@ -1089,6 +1210,7 @@ impl Engine {
         let now = self.now_ms;
         let call = self.calls.get_mut(&channel).expect("syncing a call");
         call.turn_at = None;
+        call.paced_until = None;
         call.left.retain(|_, t| now < *t + LEFT_GRACE_MS);
         call.unclaimable.retain(|_, t| now < *t + CALL_RETRY_MS);
         let Some(group) = call.group.as_ref() else {
@@ -1103,7 +1225,7 @@ impl Engine {
             .filter(|(_, identity, device)| readers.devices.get(device) != Some(identity))
             .map(|(_, _, device)| *device)
             .collect();
-        let gone = leaves
+        let mut gone = leaves
             .iter()
             .any(|(_, _, device)| !target.devices.contains_key(device));
         let members: BTreeSet<PublicKey> = leaves.iter().map(|(_, _, d)| *d).collect();
@@ -1114,8 +1236,21 @@ impl Engine {
             .filter(|d| !call.unclaimable.contains_key(*d))
             .copied()
             .collect();
+        // What waits goes along where the group is changed all the same.
+        let mut paced = vec![];
+        if gone && unentitled.is_empty() && !call.unordered {
+            let at = call.left_all.next(CALL_AT_ONCE);
+            gone = at <= now;
+            paced.push(at);
+        }
+        let may_add = to_add
+            .iter()
+            .map(|d| call.may_add_at(&target.devices[d], d));
+        paced.extend(may_add.clone());
+        let adds = may_add.into_iter().any(|at| at <= now);
+        call.paced_until = paced.into_iter().filter(|at| *at > now).min();
         let update_due = !call.unordered && now >= call.epoch_ms + UPDATE_EVERY_MS;
-        let needed = gone || !to_add.is_empty() || update_due || call.replacing;
+        let needed = gone || adds || update_due || call.replacing;
         let lowest = leaves
             .iter()
             .filter(|(_, _, d)| target.devices.contains_key(d) && !call.returned.contains(d))
@@ -1335,6 +1470,7 @@ impl Engine {
         };
         let now: BTreeSet<PublicKey> = keys.iter().map(|k| k.device).collect();
         let removed = call.keyed.difference(&now).copied().collect();
+        call.known.extend(&now);
         call.keyed = now;
         self.events.push(Event::CallKeys {
             channel,
@@ -1866,6 +2002,62 @@ mod tests {
             }
             assert_eq!(told(&mut held), [0]);
             assert_eq!(held.call().welcome_due, None);
+        }
+    }
+
+    /// Each as often as the call lets them, for an hour.
+    #[test]
+    fn those_who_come_back_all_the_time_cost_a_call_little_however_many_they_are() {
+        for people in [1, 3, 30] {
+            let who: Vec<_> = (0..people)
+                .map(|_| {
+                    (
+                        SigningKey::generate().public(),
+                        SigningKey::generate().public(),
+                    )
+                })
+                .collect();
+            let mut call = Call {
+                known: who.iter().map(|(_, device)| *device).collect(),
+                ..Call::default()
+            };
+            let mut commits = vec![];
+            for now in (T0..T0 + 3_600_000).step_by(100) {
+                // They take turns.
+                let (one, device) = who[(now / 100) as usize % people];
+                if call.may_add_at(&one, &device) <= now {
+                    let moves = Moves {
+                        again: [one].into(),
+                        left: false,
+                    };
+                    call.count(moves, now);
+                    commits.push(now);
+                }
+            }
+            let within = |ms| commits.iter().filter(|t| **t < T0 + ms).count();
+            println!(
+                "{people}: {} in 5 s, {} in all",
+                within(5_000),
+                commits.len()
+            );
+            assert!(within(5_000) <= CALL_AT_ONCE as usize + 2);
+            assert!(commits.len() <= 3_600 / 8 + 2 * CALL_AT_ONCE as usize);
+            // Somebody else never waits longer than for the last of them, and
+            // after a quiet minute nobody does.
+            let other = SigningKey::generate().public();
+            call.known.insert(other);
+            let last = *commits.last().unwrap();
+            assert!(call.may_add_at(&other, &other) <= last + AGAIN_WAITS_MS[3]);
+            let later = last + AGAIN_AFRESH_MS;
+            for (one, device) in who.iter().take(CALL_AT_ONCE as usize) {
+                assert!(call.may_add_at(one, device) <= later);
+                let moves = Moves {
+                    again: [*one].into(),
+                    left: false,
+                };
+                call.count(moves, later);
+            }
+            assert_eq!(call.again_by[&who[0].0].next(1), later + AGAIN_WAITS_MS[0]);
         }
     }
 
