@@ -3268,12 +3268,17 @@ copy_ssh() {
 # Whoever had that folder may have written another machine there, which would
 # then get every backup from here on. So its owner is asked.
 bring_copies() { # bring_copies <the backup's folder>
-    local from who folder port again answer
+    local from who folder port again answer known print
     from="$(cd "$1/../.." 2>/dev/null && pwd -P)/copies"
     [ "$(basename "$(dirname "$1")")" = backups ] && [ -s "$from/to" ] && [ -f "$from/on" ] && [ ! -e "$COPIES" ] || return 0
     who="$(copy_part who "$from")" folder="$(copy_part folder "$from")" port="$(copy_part port "$from")"
-    if [ -z "$who" ]; then
-        warn "Backups were copied to another machine each night. Which one can't be told from $from/to, so they aren't now. To set it up again: sudo $MOOSE backup-copy"
+    # The one line by which that machine is known: with another, or one more, any
+    # machine could pass for it.
+    known="" print=""
+    if [ -f "$from/known" ] && [ ! -L "$from/known" ]; then known="$(head -c 10000 "$from/known")"; fi
+    case "$known" in "${who#*@} "* | "[${who#*@}]:$port "*) print="$(printf '%s\n' "$known" | ssh-keygen -lf - 2>/dev/null | cut -d ' ' -f 2)" ;; esac
+    if [ -z "$who" ] || [ "$(printf '%s\n' "$known" | wc -l)" != 1 ] || [ -z "$print" ]; then
+        warn "Backups were copied to another machine each night. Which one can't be told from $from, so they aren't now. To set it up again: sudo $MOOSE backup-copy"
         return
     fi
     again="sudo $MOOSE backup-copy $who:$folder$([ "$port" = 22 ] || printf ' --port %s' "$port")"
@@ -3281,7 +3286,8 @@ bring_copies() { # bring_copies <the backup's folder>
     say ""
     say "The folder this backup was in says that backups were copied each night to"
     say "    $who:$folder (port $port)"
-    say "Whoever has that machine gets every backup made from now on."
+    say "Whoever has that machine gets every backup made from now on. Its fingerprint:"
+    say "    $print"
     if ! has_terminal; then
         say "They aren't copied there now. If that is yours: $again"
         return
@@ -3295,8 +3301,8 @@ bring_copies() { # bring_copies <the backup's folder>
     if (check_owned "$from") >> "$LOG" 2>&1 && alone_with_copies 60 && rm -rf "${COPIES:?}.new" \
         && (
             umask 077
-            for answer in key known; do [ -f "$from/$answer" ] && [ ! -L "$from/$answer" ] || exit 1; done
-            mkdir "$COPIES.new" && cat "$from/key" > "$COPIES.new/key" && cat "$from/known" > "$COPIES.new/known" \
+            [ -f "$from/key" ] && [ ! -L "$from/key" ] || exit 1
+            mkdir "$COPIES.new" && cat "$from/key" > "$COPIES.new/key" && put_text "$COPIES.new/known" "$known" \
                 && ssh-keygen -y -P '' -f "$COPIES.new/key" > "$COPIES.new/key.pub" \
                 && put_text "$COPIES.new/to" "who $who
 port $port

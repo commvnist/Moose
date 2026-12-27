@@ -181,9 +181,16 @@ mkdir "$WORK/stack/copies" && cp "$WORK/moose-before/copies/"* "$WORK/stack/copi
 fails_here backup-copy now
 check "nor where it is the server's own that was changed" "grep -q 'doesn.t name a machine, a folder there and a port' '$WORK/out' && [ ! -e '$WORK/ran' ]"
 printf '%s\n' "$was_to" > "$WORK/moose-before/copies/to"
+# Nor one more key by which any machine would pass for it.
+cp "$WORK/moose-before/copies/known" "$WORK/known"
+echo "* $(cut -d ' ' -f 1,2 "$WORK/key.pub")" >> "$WORK/moose-before/copies/known"
 no_server
 MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/r1/install.sh" restore "$anew" --yes --skip-dns-check > "$WORK/said" 2>&1 < /dev/null || { cat "$WORK/said"; exit 1; }
-check "with nobody to ask, a server set up anew says where it copied to, and doesn't" "grep -q '$OTHER@127.0.0.1:kept2 (port 2222)' '$WORK/said' && grep -q 'backup-copy $OTHER@127.0.0.1:kept2 --port 2222' '$WORK/said' && [ ! -e '$WORK/stack/copies' ]"
+check "nor where more than that one machine's key is there" "grep -q 'Which one can.t be told' '$WORK/said' && [ ! -e '$WORK/stack/copies' ]"
+cp "$WORK/known" "$WORK/moose-before/copies/known"
+no_server
+MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/r1/install.sh" restore "$anew" --yes --skip-dns-check > "$WORK/said" 2>&1 < /dev/null || { cat "$WORK/said"; exit 1; }
+check "with nobody to ask, a server set up anew says where it copied to, by which fingerprint, and doesn't" "grep -qF \"\$(ssh-keygen -lf '$WORK/moose-before/copies/known' | cut -d ' ' -f 2)\" '$WORK/said' && grep -q '$OTHER@127.0.0.1:kept2 (port 2222)' '$WORK/said' && grep -q 'backup-copy $OTHER@127.0.0.1:kept2 --port 2222' '$WORK/said' && [ ! -e '$WORK/stack/copies' ]"
 no_server
 mkdir "$WORK/stack" && cp "$WORK/r1/install.sh" "$WORK/stack/install.sh"
 at_terminal "restore '$anew' --yes --skip-dns-check"
@@ -226,4 +233,4 @@ check "turned off, nothing of it stays here" "[ ! -e '$WORK/stack/backups/.out' 
 does_here backup-copy off
 check "also when it is off already" "grep -q 'copied to another machine' '$WORK/out'"
 
-ends_well copies 33
+ends_well copies 34
