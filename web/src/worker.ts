@@ -3246,7 +3246,8 @@ type EngineEvent =
   /// This device is in the group of `channels` again, which the app of `by`
   /// changed `times` times within a day as nobody may. Without `signed` it was
   /// given up `times` times for a change nobody can read, which only the server
-  /// says `by` sent; whoever may remove members is told.
+  /// says `by` sent; only whoever may remove members gets that. The page is
+  /// told no name.
   | { type: "takenOut"; channels: number[]; by: string; times: number; signed: boolean }
   | ({ type: "message"; history: boolean; profileKey: string | null } & ArrivedMessage)
   | { type: "uploadReady"; handle: number; blob: string; token: string }
@@ -3897,21 +3898,15 @@ function notice(
   }
 }
 
-/// Says whose app keeps breaking a channel's encryption: at the second time
-/// in a day, the fourth, the eighth and so on, so that a notice the person
-/// closed stays closed for a while.
-function breaking(
-  screen: Pick<Screen, "notice"> & { view: View | null },
-  event: Extract<EngineEvent, { type: "takenOut" }>,
-) {
-  const who = screen.view?.community?.members.find((m) => m.id === event.by);
-  const name = who?.nickname || who?.name || "a member";
-  if (!event.signed) {
-    screen.notice = `The encryption of a channel broke ${event.times} times today, each time with a change that this server says ${name}'s app sent. Messages there wait until it's repaired. Only the server says who sent it, and the app may simply be faulty. Ask them first whether it's up to date, and see whether this stops while they're offline.`;
-    return;
-  }
-  if (event.times & (event.times - 1)) return;
-  screen.notice = `${name === "a member" ? "A member" : name}'s app broke the encryption here ${event.times} times today. It was repaired each time, and messages may have waited for that. Their app may need an update. If it goes on, whoever may remove members can remove them.`;
+/// Says that a channel's encryption keeps breaking: at the second time in a
+/// day, the fourth, the eighth and so on, so that a notice the person closed
+/// stays closed for a while. It names nobody: what the engine counts can be
+/// brought about by somebody else than whom it counts for.
+function breaking(screen: Pick<Screen, "notice">, event: Extract<EngineEvent, { type: "takenOut" }>) {
+  if (event.signed && event.times & (event.times - 1)) return;
+  screen.notice = `The encryption of a channel broke at least ${event.times} times today. ${
+    event.signed ? "It was repaired each time, and messages may have waited for that." : "Messages there wait until it's repaired."
+  } An app that needs an update can cause this, so ask everybody there to update theirs.`;
 }
 
 /// Where a message of this id is in `list`, or would go.
