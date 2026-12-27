@@ -4138,8 +4138,11 @@ restore_mark() {
 say_apps_give_back() {
     say "Their apps now give back who joined, left and was removed since, and the"
     say "channels and roles. So, in this order:"
-    say "  1. Before you change members, channels or roles: open the app yourself and"
-    say "     wait a minute. A change made too early can keep the others from coming back."
+    say "  1. Open the app yourself, and ask people to open theirs. Changes to members,"
+    say "     channels and roles are refused until the apps gave back what they know:"
+    say "     mostly for a few minutes, for a day where nobody comes who knew it. Then"
+    say "     make them again. To keep somebody with an account here out at once:"
+    say "     sudo $MOOSE accounts suspend <name>"
     say "  2. People and devices you removed after the backup may be back until an app"
     say "     that saw it connects. Look, and remove again whoever is still there."
     say "Someone who joined after the backup is in again once another member's app that"
