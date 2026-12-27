@@ -137,6 +137,7 @@ import { MentionOptions } from "./log/writing";
 import { AddFirst, PasteLink } from "./HomeScreen";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
 import { arrivedWith, forgetDoor, openedAt } from "./arrive";
+import { stirred, whenQuiet } from "./quiet";
 import { isRefusedInvite } from "./refusal";
 import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseFriendLink, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./links";
 import { JoinInApp, OfferApp, doorTo } from "./InApp";
@@ -149,7 +150,7 @@ import { finger, NoFinger } from "./finger";
 import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
 import { known, lastActivities, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
-import { nameExactly, NameInList } from "./unnamed";
+import { nameExactly, nameInList, NameInList } from "./unnamed";
 import type {
   Admission,
   Badge,
@@ -298,7 +299,10 @@ export function App() {
 
   useEffect(() => {
     forgetOldNames();
-    const stop = client.onScreen(setScreen);
+    const stop = client.onScreen((screen) => {
+      stirred();
+      setScreen(screen);
+    });
     const stopRemoved = client.onRemoved((keysChanged) => {
       void clearBrowser();
       setRemoved({ keysChanged });
@@ -3490,6 +3494,159 @@ function useMembersBeside(): [boolean, (aside: HTMLElement) => () => void] {
   return [beside, ref];
 }
 
+/// How many members stand together in one part of the list, about; how many
+/// are drawn in full before it is known which are near the screen; and how
+/// many of the others are made in one step.
+const RUN = 16;
+const AT_FIRST = 50;
+const IN_A_STEP = 6;
+
+/// `members` in runs. A run begins at a member whose id says so, so that when
+/// someone comes or goes no other run changes and its rows stay the same
+/// elements.
+function runs(members: Member[]): { key: string; from: number; run: Member[] }[] {
+  const out: { key: string; from: number; run: Member[] }[] = [];
+  members.forEach((m, from) => {
+    if (from === 0 || parseInt(m.id.slice(-6), 16) % RUN === 0) out.push({ key: from === 0 ? "first" : m.id, from, run: [m] });
+    else out[out.length - 1].run.push(m);
+  });
+  return out;
+}
+
+/// What the runs of a list know of each other: how many of them aren't made
+/// yet, how many still number their rows, and who waits for the first to be
+/// none.
+interface Tally {
+  begun: boolean;
+  unmade: number;
+  numbered: number;
+  waiting: Set<() => void>;
+}
+
+/// Tells each run when it comes near the part of the list on the screen, or
+/// leaves it: one watcher for all runs of a list.
+class Nearness {
+  private readonly told = new Map<Element, (near: boolean) => void>();
+  private watcher: IntersectionObserver | null = null;
+  watch(el: Element, tell: (near: boolean) => void): () => void {
+    this.watcher ??= new IntersectionObserver((seen) => seen.forEach((e) => this.told.get(e.target)?.(e.isIntersecting)), {
+      root: el.closest(".members, .dialog-body"),
+      rootMargin: "100% 0px",
+    });
+    this.told.set(el, tell);
+    this.watcher.observe(el);
+    return () => {
+      this.told.delete(el);
+      this.watcher?.unobserve(el);
+    };
+  }
+}
+
+interface RunProps {
+  from: number;
+  of: number;
+  run: Member[];
+  /// Whether it is made in full at once.
+  first: boolean;
+  tally: Tally;
+  nearness: Nearness;
+  own: ReturnType<typeof ownState>;
+  me: string | undefined;
+  contacts: Contacts;
+  blocked: ReadonlySet<string>;
+  onPick: (id: string) => void;
+}
+
+/// Part of the list: rows in full near the screen, and far from it only
+/// names, for screen readers and the browser's search, as thousands in full
+/// cost time at every frame. The far ones are made once it is quiet; until
+/// all are, each row says which of how many it is.
+const Run = memo(
+  function Run({ from, of, run, first, tally, nearness, own, me, contacts, blocked, onPick }: RunProps) {
+    const [near, setNear] = useState(first);
+    /// How many of its rows are made; without end once all were.
+    const [upTo, setUpTo] = useState(() => (first || (tally.begun && tally.unmade === 0) ? Infinity : 0));
+    const made = upTo === Infinity;
+    const [numbered, setNumbered] = useState(() => !(tally.begun && tally.unmade === 0 && tally.numbered === 0));
+    const ref = useRef<HTMLDivElement>(null);
+    /// As `near`, or about to be: each run is told where it stands at first,
+    /// too, and most have nothing to change then.
+    const full = useRef(first);
+    useEffect(() => {
+      let off = () => {};
+      const stop = nearness.watch(ref.current!, (is) => {
+        off();
+        if (is) {
+          full.current = true;
+          setUpTo(Infinity);
+          setNear(true);
+        } else if (full.current) {
+          off = whenQuiet(() => {
+            full.current = false;
+            setNear(false);
+          });
+        }
+      });
+      return () => (off(), stop());
+    }, [nearness]);
+    useEffect(() => {
+      if (made) return;
+      tally.unmade++;
+      return () => {
+        if (--tally.unmade === 0) for (const tell of [...tally.waiting]) tell();
+      };
+    }, [made, tally]);
+    useEffect(() => {
+      if (made) return;
+      return whenQuiet(() => setUpTo(upTo + IN_A_STEP < run.length ? upTo + IN_A_STEP : Infinity));
+    }, [made, upTo, run.length]);
+    useEffect(() => {
+      if (!made || !numbered) return;
+      tally.numbered++;
+      let off = () => {};
+      const look = () => {
+        off();
+        // Another may have come since.
+        off = whenQuiet(() => tally.unmade === 0 && setNumbered(false));
+      };
+      tally.waiting.add(look);
+      if (tally.unmade === 0) look();
+      return () => {
+        off();
+        tally.waiting.delete(look);
+        tally.numbered--;
+      };
+    }, [made, numbered, tally]);
+    return (
+      <div ref={ref} role="presentation" className={near ? "member-run" : "member-run far"} style={made ? undefined : { minHeight: `${run.length * 2.5}rem` }}>
+        {upTo > 0 && (
+          <Row what="some members" reset={run}>
+            {run.slice(0, upTo).map((m, i) => (
+              <div key={m.id} role="listitem" aria-posinset={numbered ? from + i + 1 : undefined} aria-setsize={numbered ? of : undefined}>
+                <MemberRow member={m} far={!near} here={isHere(m, me, own)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
+              </div>
+            ))}
+          </Row>
+        )}
+      </div>
+    );
+  },
+  (a, b) => {
+    // Rows that aren't numbered any more don't mind where they stand.
+    const numbers = b.tally.unmade > 0 || b.tally.numbered > 0;
+    return (
+      (!numbers || (a.from === b.from && a.of === b.of)) &&
+      a.own === b.own && a.me === b.me && a.contacts === b.contacts && a.blocked === b.blocked && a.onPick === b.onPick &&
+      a.tally === b.tally && a.nearness === b.nearness &&
+      a.run.length === b.run.length && a.run.every((m, i) => m === b.run[i])
+    );
+  },
+);
+
+/// Whether `m` is online. This account's own as it chose it, like its mark:
+/// the server says who is online only a while after a start.
+const isHere = (m: Member, me: string | undefined, own: RunProps["own"]) => (m.id === me ? own !== "offline" : m.online);
+
 /// Drawn again only when who is listed, or what is said of them, changed.
 const MemberList = memo(function MemberList({
   community,
@@ -3505,32 +3662,44 @@ const MemberList = memo(function MemberList({
   onPick: (id: string) => void;
 }) {
   const own = ownState(useOwnStatus());
-  // This account's own as it chose it, like its mark: the server says who is
-  // online only a while after a start.
-  const here = (m: Member) => (m.id === me ? own !== "offline" : m.online);
   const { members, roles } = community;
   const viewers = channel?.viewers;
-  const groups = useMemo(() => memberGroups(members, roles, viewers, here), [members, roles, viewers, me, own]);
+  const groups = useMemo(() => memberGroups(members, roles, viewers, (m) => isHere(m, me, own)), [members, roles, viewers, me, own]);
   const blocked = useBlocked();
-  const row = (m: Member) => (
-    <MemberRow key={m.id} member={m} here={here(m)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
-  );
+  // Another channel with viewers of its own is another list, begun anew.
+  const list = viewers ? channel.id : null;
+  const [tally, nearness] = useMemo(() => [{ begun: false, unmade: 0, numbered: 0, waiting: new Set() } as Tally, new Nearness()], [list]);
+  // After the runs' own, which count themselves first.
+  useEffect(() => {
+    tally.begun = true;
+  }, [tally]);
+  let before = 0;
   return (
     <>
       {groups.map((g) => (
-        <section key={g.key} aria-label={`${g.title}, ${g.members.length}`}>
+        <section key={`${list} ${g.key}`} aria-label={`${g.title}, ${g.members.length}`}>
           <h2>
             {g.role ? <RoleTag role={g.role} /> : g.title} — {g.members.length}
           </h2>
-          <ul>{g.members.map(row)}</ul>
+          {/* Not a ul: only li may stand in one, and no run of them. */}
+          <div role="list">
+            {runs(g.members).map(({ key, from, run }) => {
+              const first = before < AT_FIRST;
+              before += run.length;
+              return <Run key={key} {...{ from, of: g.members.length, run, first, tally, nearness, own, me, contacts, blocked, onPick }} />;
+            })}
+          </div>
         </section>
       ))}
     </>
   );
 });
 
+/// `far`: from the screen, where its name and what else a screen reader says
+/// of them are enough.
 const MemberRow = memo(function MemberRow({
   member: m,
+  far,
   here,
   me,
   contacts,
@@ -3538,6 +3707,7 @@ const MemberRow = memo(function MemberRow({
   onPick,
 }: {
   member: Member;
+  far: boolean;
   here: boolean;
   me: string | undefined;
   contacts: Contacts;
@@ -3545,20 +3715,31 @@ const MemberRow = memo(function MemberRow({
   onPick: (id: string) => void;
 }) {
   return (
-    <li>
-      <button className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
-        <MemberName member={m} me={me} />
-        <VerifiedBadge identity={m.identity} contacts={contacts} />
-        {blocked && <span className="badge">blocked</span>}
-        {m.owner && (
-          <span className="badge" title="Owner">
-            owner
-          </span>
-        )}
-      </button>
-    </li>
+    <button className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
+      {far ? (
+        inWords(m, contacts.verified.includes(m.identity), blocked)
+      ) : (
+        <>
+          <MemberName member={m} me={me} />
+          <VerifiedBadge identity={m.identity} contacts={contacts} />
+          {blocked && <span className="badge">blocked</span>}
+          {m.owner && (
+            <span className="badge" title="Owner">
+              owner
+            </span>
+          )}
+        </>
+      )}
+    </button>
   );
 });
+
+/// A member as a screen reader says them.
+function inWords(m: Member, verified: boolean, blocked: boolean): string {
+  const state = stateOf(m);
+  const away = (state === "away" || state === "dnd") && STATE_NAMES[state];
+  return [nameInList(m), away, m.alike && m.address, verified && "verified", blocked && "blocked", m.owner && "owner"].filter(Boolean).join(", ");
+}
 
 /// A member's picture with their state, and their name, with their status
 /// line beneath it where they have one.

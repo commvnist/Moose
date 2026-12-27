@@ -277,8 +277,7 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   padding: var(--space-12) var(--space-8) var(--space-4);
 }
 
-.sidebar ul,
-.members ul {
+.sidebar ul {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -927,10 +926,9 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   background: var(--avatar-8);
 }
 
-/* Thousands of members stand here in full, for the browser's search and for
-   screen readers. Contained and clipped, they cost nothing while something
-   changes beside them: without the clip the browser asks each of them, in
-   every frame, whether the pointer is over it. */
+/* Contained and clipped, thousands of members cost nothing while something
+   changes beside them: without the clip the browser asks about each, in every
+   frame, whether the pointer is over it. */
 .members {
   contain: layout paint style;
   clip-path: inset(0);
@@ -940,8 +938,18 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   padding: var(--space-8);
 }
 
-:is(.members, .members-dialog) li {
-  contain: layout style;
+/* Those far from the screen: a name each, and one box in which the browser
+   looks for all of them. */
+.member-run.far {
+  contain: layout paint style;
+}
+
+.member-run.far .member {
+  display: block;
+  /* Its name where it stands beside the picture. */
+  padding-left: calc(var(--space-8) + var(--space-32) + var(--space-8));
+  color: var(--muted);
+  white-space: nowrap;
 }
 
 .members .member {
@@ -2179,8 +2187,7 @@ button.link.start {
 }
 
 /* Rows reach past the title by their own padding, so pictures line up. */
-.members-dialog ul {
-  list-style: none;
+.members-dialog [role="list"] {
   margin: 0 calc(-1 * var(--space-8));
   padding: 0;
 }

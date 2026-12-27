@@ -21,7 +21,7 @@ let origin: string;
 /// channel's, under theirs.
 const COUNTED: [file: string, row: string, key: string][] = [
   ["/log/MessageRow.tsx", "export const MessageRow = memo(function MessageRow(props: RowProps) {", "props.k"],
-  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <li>", "m.name"],
+  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <button className={here", "m.name"],
   ["/src/App.tsx", "  onShow: (id: number) => void;\n}) {", "name"],
 ];
 
@@ -219,8 +219,16 @@ test("a time past the days there are is still written, in a conversation and in 
   await expect(page.getByRole("list", { name: "Matches" }).getByRole("listitem")).toHaveCount(1);
 });
 
+/// Waits until every member stands in the list, which comes a few at a time
+/// while it is quiet, and none is numbered any more.
+async function allListed(page: Page, count: number) {
+  await expect(page.locator("aside.members .member")).toHaveCount(count, { timeout: 60_000 });
+  await expect(page.locator("aside.members [aria-setsize]")).toHaveCount(0, { timeout: 10_000 });
+}
+
 test("in a large community only what changed is drawn again, and every member stands in the list", async ({ page }) => {
   await open(page, "n=300&members=1000&channels=60");
+  await allListed(page, 1000);
   const drawn = async (act: (fake: Fake) => unknown) => {
     await page.evaluate(() => ((globalThis as unknown as { drawn: string[] }).drawn = []));
     await tell(page, act);
@@ -248,7 +256,7 @@ test("in a large community only what changed is drawn again, and every member st
       el.scrollTop = at;
       for (let i = 0; i < 4; i++) await new Promise((done) => requestAnimationFrame(done));
       const box = el.getBoundingClientRect();
-      if (!document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest(".member, h2")) bare++;
+      if (!document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest(".member:has(.member-name), h2")) bare++;
     }
     return { rows: rows.length, moved: Math.abs(el.scrollHeight - height), bare };
   });
@@ -262,9 +270,9 @@ test("in a large community only what changed is drawn again, and every member st
 
   // Others come and go: whoever goes through the list by the keyboard stays where they are.
   const row = list.getByRole("region", { name: /^Offline/ }).locator(".member").nth(40);
-  const name = (await row.locator(".member-name").textContent())!;
-  expect(name.length).toBeGreaterThan(0);
   await row.focus();
+  await expect(row.locator(".member-name")).toHaveText(/./);
+  const name = (await row.locator(".member-name").textContent())!;
   for (let i = 0; i < 3; i++) {
     await tell(page, (fake) => {
       const { view } = fake.screen;
@@ -281,8 +289,11 @@ test("a screen reader reaches each of 5,000 members by name", async ({ page }) =
   test.skip(!CHROMIUM || MOBILE, "only Chromium tells what it gives a screen reader");
   test.slow();
   await open(page, "n=30&members=5000");
-  await expect(page.locator("aside.members .member")).toHaveCount(5000);
-  const names = await page.evaluate(() => [...document.querySelectorAll("aside.members .member-name")].map((n) => n.textContent!));
+  await allListed(page, 5000);
+  // Far from the screen a row is only its name, and what else is said of them.
+  const names = await page.evaluate(() =>
+    [...document.querySelectorAll("aside.members .member")].map((m) => m.querySelector(".member-name")?.textContent ?? m.textContent!.split(", ")[0]),
+  );
   expect(names.filter((name) => name.trim())).toHaveLength(5000);
   const cdp = await page.context().newCDPSession(page);
   const { nodes } = (await cdp.send("Accessibility.getFullAXTree")) as { nodes: { ignored: boolean; role?: { value: string }; name?: { value: string } }[] };
@@ -291,6 +302,44 @@ test("a screen reader reaches each of 5,000 members by name", async ({ page }) =
   let found = 0;
   for (const said of buttons) if (found < names.length && said.includes(names[found])) found++;
   expect(names[found] ?? "all of them").toBe("all of them");
+});
+
+test("members far down the list come while it is quiet, and not while somebody types; until then each row says its place", async ({ page }) => {
+  test.slow();
+  await open(page, "n=30&members=5000");
+  const listed = () => page.locator("aside.members .member").count();
+  // Read at once, as they go on coming.
+  const wrong = await page.evaluate(() =>
+    [...document.querySelectorAll("aside.members section")].flatMap((group) => {
+      const of = Number(/\d+$/.exec(group.getAttribute("aria-label")!)![0]);
+      const rows = [...group.querySelectorAll("[role=listitem]")].map((r) => [Number(r.getAttribute("aria-posinset")), Number(r.getAttribute("aria-setsize"))]);
+      return rows.filter(([at, all], i) => all !== of || at < 1 || at > of || (i > 0 && at <= rows[i - 1][0]));
+    }),
+  );
+  expect(wrong).toEqual([]);
+
+  await page.getByRole("textbox", { name: /Message/ }).first().click();
+  await page.keyboard.press("a");
+  const before = await listed();
+  expect(before).toBeLessThan(5000);
+  for (let i = 0; i < 15; i++) {
+    await page.keyboard.press("a");
+    await page.waitForTimeout(60);
+  }
+  expect(await listed()).toBe(before);
+  await allListed(page, 5000);
+
+  // What a row far away says of somebody changes with them.
+  const last = page.locator("aside.members .member").last();
+  await expect(last.locator(".member-name")).toHaveCount(0);
+  const address = (await last.getAttribute("title"))!;
+  await tell(page, (fake) => {
+    const { title } = [...document.querySelectorAll<HTMLElement>("aside.members .member")].at(-1)!;
+    const { view } = fake.screen;
+    const { community } = view!;
+    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m) => (m.address === title ? { ...m, owner: true } : m)) } } });
+  });
+  await expect(page.locator(`aside.members .member[title="${address}"]`)).toHaveText(/, owner$/);
 });
 
 test("a channel's permissions open before all of 5,000 members are there to choose from, and all are once somebody goes to them", async ({ page }) => {
