@@ -9,7 +9,7 @@ import type { KeptUnsent, Saved } from "../src/store";
 import type { Fake } from "./fake/client";
 import { shippedPolicy } from "./fake/policy";
 import { watchConsole } from "./console";
-import { FIREFOX, MOBILE } from "./engine";
+import { CHROMIUM, FIREFOX, MOBILE } from "./engine";
 
 watchConsole();
 
@@ -21,7 +21,7 @@ let origin: string;
 /// channel's, under theirs.
 const COUNTED: [file: string, row: string, key: string][] = [
   ["/log/MessageRow.tsx", "export const MessageRow = memo(function MessageRow(props: RowProps) {", "props.k"],
-  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <button className={here", "m.name"],
+  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <li>", "m.name"],
   ["/src/App.tsx", "  onShow: (id: number) => void;\n}) {", "name"],
 ];
 
@@ -219,7 +219,7 @@ test("a time past the days there are is still written, in a conversation and in 
   await expect(page.getByRole("list", { name: "Matches" }).getByRole("listitem")).toHaveCount(1);
 });
 
-test("in a large community only what changed is drawn again, and the browser goes only through the members in reach", async ({ page }) => {
+test("in a large community only what changed is drawn again, and every member stands in the list", async ({ page }) => {
   await open(page, "n=300&members=1000&channels=60");
   const drawn = async (act: (fake: Fake) => unknown) => {
     await page.evaluate(() => ((globalThis as unknown as { drawn: string[] }).drawn = []));
@@ -242,8 +242,7 @@ test("in a large community only what changed is drawn again, and the browser goe
   await expect(list.getByRole("heading").last()).toHaveText(/Offline — 6\d\d/i);
   const seen = await list.evaluate(async (el) => {
     const rows = [...el.querySelectorAll(".member")];
-    const gone = () => rows.filter((row) => !row.checkVisibility({ contentVisibilityAuto: true })).length;
-    const [skipped, height] = [gone(), el.scrollHeight];
+    const height = el.scrollHeight;
     let bare = 0;
     for (let at = 0; at <= el.scrollHeight; at += el.clientHeight / 2) {
       el.scrollTop = at;
@@ -251,20 +250,14 @@ test("in a large community only what changed is drawn again, and the browser goe
       const box = el.getBoundingClientRect();
       if (!document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest(".member, h2")) bare++;
     }
-    return { rows: rows.length, skipped, after: gone(), moved: Math.abs(el.scrollHeight - height), bare };
+    return { rows: rows.length, moved: Math.abs(el.scrollHeight - height), bare };
   });
   expect(seen).toMatchObject({ rows: 1000, bare: 0 });
-  expect(Math.min(seen.skipped, seen.after)).toBeGreaterThan(800);
   expect(seen.moved).toBeLessThan(40);
-  // What costs time for each: in every frame, one the browser skips by
-  // itself, and at every change to the screen, one that hears of it.
-  // Those skipped aren't told to a screen reader, so each says which it is.
-  const rows = list.getByRole("region", { name: /^Offline/ }).getByRole("listitem");
-  const count = await rows.count();
-  await expect(rows.last()).toHaveAttribute("aria-posinset", String(count));
-  await expect(rows.first()).toHaveAttribute("aria-setsize", String(count));
-  const skipping = await list.evaluate((el) => [...el.querySelectorAll("*")].filter((e) => getComputedStyle(e).contentVisibility === "auto").length);
-  expect(skipping).toBeLessThan(60);
+  // What costs time for each: in every frame, being asked whether the
+  // pointer is over it, unless the list is clipped, and at every change to
+  // the screen, hearing of it.
+  expect(await list.evaluate((el) => getComputedStyle(el).clipPath)).not.toBe("none");
   expect(await tell(page, (fake) => fake.listeners())).toBeLessThan(200);
 
   // Others come and go: whoever goes through the list by the keyboard stays where they are.
@@ -282,6 +275,53 @@ test("in a large community only what changed is drawn again, and the browser goe
     await settled(page);
     expect(await page.evaluate(() => document.activeElement?.closest(".member")?.querySelector(".member-name")?.textContent)).toBe(name);
   }
+});
+
+test("a screen reader reaches each of 5,000 members by name", async ({ page }) => {
+  test.skip(!CHROMIUM || MOBILE, "only Chromium tells what it gives a screen reader");
+  test.slow();
+  await open(page, "n=30&members=5000");
+  const names = await tell(page, (fake) => fake.screen.view!.community!.members.map((m) => m.nickname || m.name)) as string[];
+  await expect(page.locator("aside.members .member")).toHaveCount(5000);
+  const cdp = await page.context().newCDPSession(page);
+  const { nodes } = (await cdp.send("Accessibility.getFullAXTree")) as { nodes: { ignored: boolean; role?: { value: string }; name?: { value: string } }[] };
+  const buttons = nodes.filter((n) => !n.ignored && n.role?.value === "button").map((n) => n.name?.value ?? "");
+  const missing = new Map<string, number>();
+  for (const name of names) missing.set(name, (missing.get(name) ?? 0) + 1);
+  for (const said of buttons)
+    for (const name of missing.keys()) {
+      if (!said.includes(name)) continue;
+      const left = missing.get(name)! - 1;
+      if (left > 0) missing.set(name, left);
+      else missing.delete(name);
+      break;
+    }
+  expect([...missing]).toEqual([]);
+});
+
+test("a channel's permissions open before all of 5,000 members are there to choose from, and all are once somebody goes to them", async ({ page }) => {
+  await open(page, "n=30&members=5000&channels=10");
+  await tell(page, (fake) => {
+    const { view } = fake.screen;
+    fake.set({ view: { ...view!, community: { ...view!.community!, permissions: 2 ** 40 - 1, members: view!.community!.members.map((m, i) => ({ ...m, owner: i === 0 })) } } });
+  });
+  await page.getByRole("button", { name: "Edit #general" }).click();
+  const there = () => page.evaluate(() => document.querySelectorAll("dialog select option[value^=m]").length);
+  const first = await page.evaluate(async () => {
+    [...document.querySelectorAll<HTMLElement>("dialog button")].find((b) => b.textContent === "Permissions")!.click();
+    await new Promise((done) => requestAnimationFrame(done));
+    return document.querySelectorAll("dialog select option[value^=m]").length;
+  });
+  expect(first).toBeGreaterThan(0);
+  expect(first).toBeLessThan(1000);
+  const all = await page.evaluate(async () => {
+    const select = document.querySelector<HTMLSelectElement>("dialog select:has(option[value^=m])")!;
+    select.focus();
+    await new Promise((done) => requestAnimationFrame(done));
+    return [...select.querySelectorAll<HTMLOptionElement>("option[value^=m]")].map((o) => o.value);
+  });
+  expect(new Set(all).size).toBe(4999);
+  expect(await there()).toBe(4999);
 });
 
 test("without room for them beside a conversation, the members are made only when asked for", async ({ page }) => {

@@ -277,7 +277,8 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   padding: var(--space-12) var(--space-8) var(--space-4);
 }
 
-.sidebar ul {
+.sidebar ul,
+.members ul {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -926,11 +927,21 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   background: var(--avatar-8);
 }
 
+/* Thousands of members stand here in full, for the browser's search and for
+   screen readers. Contained and clipped, they cost nothing while something
+   changes beside them: without the clip the browser asks each of them, in
+   every frame, whether the pointer is over it. */
 .members {
+  contain: layout paint style;
+  clip-path: inset(0);
   background: var(--surface);
   border-left: 1px solid var(--line);
   overflow-y: auto;
   padding: var(--space-8);
+}
+
+:is(.members, .members-dialog) li {
+  contain: layout style;
 }
 
 .members .member {
@@ -2198,13 +2209,6 @@ button.link.start {
 
 .members-dialog .member.offline > :not(.badge, .marked) {
   opacity: 0.65;
-}
-
-/* The browser skips the rows that are far from the screen: there may be
-   thousands. It would clip the focus ring, so not those around the row that
-   has it. */
-.member-run:not(:focus-within) {
-  content-visibility: auto;
 }
 
 @container shell (max-width: 56.25rem) {
