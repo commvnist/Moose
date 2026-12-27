@@ -5682,3 +5682,55 @@ async fn a_claim_is_forgotten_within_seconds_of_its_end() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
+
+/// Committing a message takes a second from now on.
+async fn commit_slowly(pool: &PgPool) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION slowly() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER slowly AFTER INSERT ON messages
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slowly()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The next message `client` is told of, within 20 seconds.
+async fn told_of(client: &mut Client) -> pb::StoredMessage {
+    let told = client.event_where(|e| match e {
+        pb::event::Event::Message(m) => Some(m),
+        _ => None,
+    });
+    let told = tokio::time::timeout(std::time::Duration::from_secs(20), told).await;
+    told.expect("told of the message")
+}
+
+/// A phone that loses its network as its message is being stored: sent again,
+/// it is taken for told, so the first try has to tell everyone.
+#[tokio::test]
+async fn a_message_whose_sender_hangs_up_while_it_is_stored_still_reaches_everyone() {
+    use tokio::io::AsyncWriteExt as _;
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let (answer, tokens) = fetch_tokens(&mut client, &[(Class::Send, channel, 2)]).await;
+    commit_slowly(&server.pool).await;
+    let paid = payment(&answer, &tokens[0][..1]);
+    let request = sealed_text(channel, group.epoch(), vec![7; 64], vec![1; 16], paid);
+    let frame = pb::ClientFrame {
+        request_id: 5,
+        space: 0,
+        request: Some(request),
+    };
+    let body = frame.encode_to_vec();
+    let mut sender = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let head = format!(
+        "POST /v1/sealed HTTP/1.1\r\nhost: x\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    sender.write_all(head.as_bytes()).await.unwrap();
+    sender.write_all(&body).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    drop(sender);
+    assert_eq!(told_of(&mut client).await.envelope, vec![7; 64]);
+}

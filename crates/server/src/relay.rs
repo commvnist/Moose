@@ -454,20 +454,10 @@ pub async fn submit(
             "A conversation is opened through its stream.",
         ));
     }
-    let status = matches!(r.frame.request, Some(Request::SetStatus(_)));
-    let answered = async move {
-        let from = (&r.server, r.ip);
-        gateway::answer_relayed(&app, &r.service, &r.session, from, r.frame).await
-    };
-    let reply = if status {
-        // Though the home hangs up: once stored that someone appears
-        // offline, everyone here is to hear it.
-        tokio::spawn(answered)
-            .await
-            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
-    } else {
-        answered.await
-    };
+    // To its end though the home hangs up (requests.rs): once stored that
+    // someone appears offline, everyone here is to hear it.
+    let from = (&r.server, r.ip);
+    let reply = gateway::answer_relayed(&app, &r.service, &r.session, from, r.frame).await;
     Ok(peer::answer_bytes(reply))
 }
 
