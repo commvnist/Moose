@@ -4,10 +4,24 @@
 const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
-const { app, net } = require("electron");
+const { app, dialog, net } = require("electron");
 const { MOOSE_TEST_APPIMAGE: own = "", MOOSE_TEST_RELEASE: release = "" } = process.env;
 Object.defineProperty(app, "isPackaged", { value: true });
 Object.assign(process.env, { APPIMAGE: own, APPDIR: path.dirname(process.resourcesPath) });
+/** What it did since: it neither ends nor opens again by itself, and what it asks is answered with MOOSE_TEST_ANSWER.
+ * @type {string[]} */
+const did = [];
+/** @type {string[][]} */
+const buttons = [];
+Object.assign(globalThis, { did, buttons, quit: app.quit.bind(app) });
+app.relaunch = (how) => void did.push(["opens again", ...(how?.args ?? []).filter((one) => one.startsWith("moose:"))].join(" with "));
+app.quit = () => void did.push("ends");
+dialog.showMessageBox = /** @type {any} */ (async (/** @type {any[]} */ ...given) => {
+  const options = given.at(-1);
+  did.push(options.message);
+  buttons.push(options.buttons);
+  return { response: Number(process.env.MOOSE_TEST_ANSWER ?? 0), checkboxChecked: false };
+});
 net.request = /** @type {any} */ ((/** @type {{ method: string, url: string }} */ { method, url }) => {
   const request = new EventEmitter();
   return Object.assign(request, {

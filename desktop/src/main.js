@@ -1037,8 +1037,11 @@ else if (mayStart()) {
   let quitting = false;
   /// Its last moments, in which another start still finds it and ends for it.
   let ends = false;
-  /// Whether it is to open again after that.
+  /// Whether an update opens it again after that.
   let again = false;
+  /// The person opened it in those moments: with this link last, or none.
+  /** @type {string[] | null} */
+  let late = null;
   /// A link that arrived before the app was ready (macOS's open-url).
   /** @type {URL | null} */
   let pending = linkIn(process.argv.slice(1));
@@ -1276,9 +1279,8 @@ else if (mayStart()) {
     updates?.opened();
     const link = linkIn(argv.slice(1));
     if (ends) {
-      // Too late to show anything here: it opens anew, as the person asked.
-      if (!again) app.relaunch({ execPath: programPath(), args: [...argsAgain(process.argv).filter((one) => one !== LOGIN_ARG && one !== UPDATED_ARG), ...argv.slice(1).filter((one) => linkFromAppLink(one))] });
-      again = true;
+      const links = argv.slice(1).filter((one) => linkFromAppLink(one));
+      late = links.length || !late ? links : late;
     } else if (link) take(link);
     else if (ready) reveal();
     else opened = true;
@@ -1297,6 +1299,13 @@ else if (mayStart()) {
     event.preventDefault();
     // Electron takes no other word to end before this event is over.
     void over.finally(() => setImmediate(() => app.quit()));
+  });
+  // Too late to show anything then: it opens anew, as the person asked. The
+  // start an update makes is given the link by this one; on Windows the
+  // installer makes that start, and nothing may run before it is through.
+  app.on("quit", () => {
+    if (!late || (again && (!late.length || process.platform === "win32"))) return;
+    app.relaunch({ execPath: programPath(), args: [...argsAgain(process.argv).filter((one) => one !== LOGIN_ARG && one !== UPDATED_ARG), ...late] });
   });
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
