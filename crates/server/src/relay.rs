@@ -829,8 +829,14 @@ impl Drop for Relay {
 /// A request arriving in parts (`ToHub.part`).
 struct Parts {
     space: u64,
+    /// The request's id, the same on each of its parts.
+    id: u64,
     bytes: Vec<u8>,
-    _slot: AssemblySlot,
+    /// When the whole request is due, set by its first part and never moved.
+    due: tokio::time::Instant,
+    /// Its place among those assembled; without one, as none was free or its
+    /// time passed, every further part is refused.
+    slot: Option<AssemblySlot>,
 }
 
 /// The conversations one device's connection relays to their hubs.
@@ -861,7 +867,7 @@ impl Relays {
             return Some(to.error(id, &not_relaying(), "relaying is off"));
         }
         let signed = if !t.part.is_empty() {
-            match self.part(space, t.part, t.more) {
+            match self.part(space, id, &t.part, t.more) {
                 Ok(None) => return None,
                 Ok(Some(bytes)) => match pb::Signed::decode(bytes.as_slice()) {
                     Ok(signed) => signed,
@@ -932,26 +938,48 @@ impl Relays {
         }
     }
 
-    /// Adds a part of a request arriving in parts; the whole once its last
-    /// part came.
-    fn part(&mut self, space: u64, part: Vec<u8>, more: bool) -> Result<Option<Vec<u8>>, ApiError> {
-        if self.parts.as_ref().is_some_and(|p| p.space != space) {
+    /// Adds a part of request `id`, which arrives in parts; the whole once
+    /// its last part came. Only for a relay that is open, and every part but
+    /// the last full size, so what is taken in is for a hub and comes on.
+    fn part(
+        &mut self,
+        space: u64,
+        id: u64,
+        part: &[u8],
+        more: bool,
+    ) -> Result<Option<Vec<u8>>, ApiError> {
+        if !self.open.contains_key(&space) {
             self.parts = None;
+            return Err(not_relayed());
         }
-        if self.parts.is_none() {
-            let Some(slot) = AssemblySlot::take(&self.app, self.session.identity) else {
-                return Err(ApiError::new(
-                    ErrorCode::RateLimited,
-                    "The server is taking in other large changes. The app will try again in a moment.",
-                ));
-            };
+        if !self
+            .parts
+            .as_ref()
+            .is_some_and(|p| p.space == space && p.id == id)
+        {
+            // A new one gives back any place the last one held first.
+            self.parts = None;
             self.parts = Some(Parts {
                 space,
+                id,
                 bytes: Vec::new(),
-                _slot: slot,
+                due: tokio::time::Instant::now()
+                    + gateway::upload_bound(&self.app, MAX_RELAYED_BYTES),
+                slot: AssemblySlot::take(&self.app, self.session.identity),
             });
         }
         let parts = self.parts.as_mut().expect("set above");
+        if parts.slot.is_none() {
+            if !more {
+                self.parts = None;
+            }
+            return Err(gateway::assembling_too_many());
+        }
+        let full = self.app.config.commit_part_bytes;
+        if part.len() > full || (more && part.len() < full) {
+            self.parts = None;
+            return Err(ApiError::malformed());
+        }
         if parts.bytes.len() + part.len() > MAX_RELAYED_BYTES {
             self.parts = None;
             return Err(ApiError::new(
@@ -959,11 +987,28 @@ impl Relays {
                 "That's too large to send.",
             ));
         }
-        parts.bytes.extend_from_slice(&part);
+        parts.bytes.extend_from_slice(part);
         if more {
             return Ok(None);
         }
         Ok(self.parts.take().map(|p| p.bytes))
+    }
+
+    /// When the request arriving in parts is due, if one holds a place.
+    pub fn parts_due(&self) -> Option<tokio::time::Instant> {
+        self.parts
+            .as_ref()
+            .filter(|p| p.slot.is_some())
+            .map(|p| p.due)
+    }
+
+    /// Gives back the place of the request arriving in parts, whose time
+    /// passed.
+    pub fn parts_lapse(&mut self) {
+        if let Some(parts) = &mut self.parts {
+            parts.slot = None;
+            parts.bytes = Vec::new();
+        }
     }
 
     /// Opens the relay of replica `space` to its hub: refused unless this

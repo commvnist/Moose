@@ -397,13 +397,18 @@ enum Part {
     Whole(pb::SubmitCommit),
 }
 
-/// How long a whole upload in parts may take: as for a large reply, the
-/// allowance plus the largest commit on the slowest link.
-fn upload_bound(app: &App) -> Duration {
+/// How long a whole upload in parts of at most `bytes` may take: as for a
+/// large reply, the allowance plus that much on the slowest link.
+pub(crate) fn upload_bound(app: &App, bytes: usize) -> Duration {
     app.config.large_reply_timeout
-        + Duration::from_secs(
-            (MAX_PARTS_BYTES as u64) / app.config.slowest_link_bytes_per_second.max(1),
-        )
+        + Duration::from_secs((bytes as u64) / app.config.slowest_link_bytes_per_second.max(1))
+}
+
+pub(crate) fn assembling_too_many() -> ApiError {
+    ApiError::new(
+        ErrorCode::RateLimited,
+        "The server is taking in other large changes. The app will try again in a moment.",
+    )
 }
 
 /// The most an upload in parts may hold: a little over the commit limit,
@@ -429,12 +434,6 @@ fn take_part(
     id: u64,
     part: pb::SubmitCommitPart,
 ) -> Part {
-    let busy = || {
-        ApiError::new(
-            ErrorCode::RateLimited,
-            "The server is taking in other large changes. The app will try again in a moment.",
-        )
-    };
     if part.index == 0 {
         // A new start gives back any place the last one held first.
         *assembly = None;
@@ -442,7 +441,7 @@ fn take_part(
             space: to.0,
             next: 0,
             bytes: Vec::new(),
-            due: tokio::time::Instant::now() + upload_bound(app),
+            due: tokio::time::Instant::now() + upload_bound(app, MAX_PARTS_BYTES),
             slot: AssemblySlot::take(app, member),
         });
     }
@@ -461,7 +460,7 @@ fn take_part(
         if part.last {
             *assembly = None;
         }
-        return Part::Answer(to.error(id, &busy(), "assembling too many commits"));
+        return Part::Answer(to.error(id, &assembling_too_many(), "assembling too many commits"));
     }
     if a.bytes.len() + part.bytes.len() > MAX_PARTS_BYTES {
         *assembly = None;
@@ -1043,6 +1042,7 @@ async fn run(
     let mut held = HeldAnswers::default();
     loop {
         let due = assembly.as_ref().map(|a| a.due);
+        let relayed_due = relays.parts_due();
         tokio::select! {
             incoming = next_message(&mut rx) => {
                 let incoming = match incoming {
@@ -1338,6 +1338,14 @@ async fn run(
                 }
             } => {
                 assembly = None;
+            }
+            () = async {
+                match relayed_due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                relays.parts_lapse();
             }
             // Behind the event it is to follow.
             () = line.due(), if events.is_empty() => {
