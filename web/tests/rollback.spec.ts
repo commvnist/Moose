@@ -12,11 +12,10 @@ import { tmpdir } from "node:os";
 import { expect as expects, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import config, { PORT, PREFERENCES } from "../playwright.config";
 import { watchConsole } from "./console";
-import { CHROMIUM, FIREFOX, passkeys, WEBKIT } from "./engine";
+import { CHROMIUM, FIREFOX, passkeys } from "./engine";
 
 watchConsole();
 
-test.skip(WEBKIT, "nothing tells WebKit at which port each server's name is");
 
 // What goes from server to server may take some seconds.
 const expect = expects.configure({ timeout: 30_000 });
@@ -35,13 +34,15 @@ test.use({
             .join(",")}`,
         ],
       }
-    : { proxy: { server: `http://127.0.0.1:${PORT + 363}` }, firefoxUserPrefs: { ...PREFERENCES, "network.proxy.allow_hijacking_localhost": true } },
+    : { proxy: { server: `http://127.0.0.1:${PORT + 363}` }, ...(FIREFOX ? { firefoxUserPrefs: { ...PREFERENCES, "network.proxy.allow_hijacking_localhost": true } } : {}) },
 });
 
 /// The port of the server at `host`.
-const portOf = (host: string) => HOSTS[new URL(`http://${host}`).hostname.split(".")[0] as keyof typeof HOSTS];
-/// Leads Firefox, which can't be told where a name is, to each server.
+const portOf = (host: string): number | undefined => HOSTS[new URL(`http://${host}`).hostname.split(".")[0] as keyof typeof HOSTS];
+/// Leads Firefox and WebKit, which can't be told where a name is, to each
+/// server, and what the browser itself asks of the internet nowhere.
 const proxy = createServer((from, to) => {
+  if (!portOf(from.headers.host!)) return void to.destroy();
   const onward = request({ host: "127.0.0.1", port: portOf(from.headers.host!), method: from.method, path: from.url!.replace(/^http:\/\/[^/]+/, ""), headers: from.headers }, (answer) => {
     to.writeHead(answer.statusCode!, answer.headers);
     answer.pipe(to);
@@ -51,7 +52,8 @@ const proxy = createServer((from, to) => {
   to.on("close", () => onward.destroy());
   from.pipe(onward);
 }).on("connect", (from, socket, head) => {
-  const onward = connect(portOf(from.url!), "127.0.0.1", () => {
+  if (!portOf(from.url!)) return void socket.destroy();
+  const onward = connect(portOf(from.url!)!, "127.0.0.1", () => {
     socket.write("HTTP/1.1 200 OK\r\n\r\n");
     onward.write(head);
     onward.pipe(socket).pipe(onward);
@@ -60,7 +62,7 @@ const proxy = createServer((from, to) => {
   socket.on("error", () => onward.destroy()).on("close", () => onward.destroy());
 });
 test.beforeAll(async () => {
-  if (FIREFOX) await new Promise<void>((done) => proxy.listen(PORT + 363, "127.0.0.1", done));
+  if (!CHROMIUM) await new Promise<void>((done) => proxy.listen(PORT + 363, "127.0.0.1", done));
 });
 test.afterAll(() => {
   proxy.close();
