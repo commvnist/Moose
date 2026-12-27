@@ -132,7 +132,7 @@ before() { # before <case>
     case "$1" in
         stop | change | change-fails | restore | restore-fails | *-full-disk) ;;
         stop-refused | restore-refused) : > "$M/refuses" ;;
-        stop-refused-with-a-part-down) down caddy; : > "$M/refuses" ;;
+        stop-refused-with-a-part-down) down caddy; to_start .changing; : > "$M/refuses" ;;
         stop-as-docker-goes-away) : > "$M/goes-away" ;;
         boot-of-one-cut-off-*) down moosed; half ;;
         boot-of-one-to-start-*) down moosed; to_start .changing ;;
