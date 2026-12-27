@@ -337,12 +337,57 @@ test("a TIFF keeps its pages and nothing said of them", async () => {
   await expect(clean(tiffOf([...page("PAGE-ONE").slice(0, 3), old, ...page("PAGE-ONE").slice(3)]), "old.tif", "image/tiff")).rejects.toBeInstanceOf(Uncleanable);
 });
 
+/// The head of a JPEG XL, 640 by 480, as ISO 18181-1 writes it: `colours` are
+/// the bits that say whether they are the usual ones and whether a profile
+/// follows, and `layer` is the name of one that says how see-through it is.
+function jxlHead({ colours, moves, layer }: { colours?: string; moves?: boolean; layer?: string } = {}): Buffer {
+  const low = (value: number, n: number) => Array.from({ length: n }, (_, i) => (value >> i) & 1).join("");
+  let bits = `0${low(0, 2)}${low(479, 9)}${low(0, 3)}${low(0, 2)}${low(639, 9)}`;
+  if (colours === undefined && !moves && layer === undefined) bits += "1";
+  else {
+    bits += "0";
+    // Upright, no other size, no small picture; ten a second, for ever.
+    bits += moves ? `1${low(0, 3)}001${low(2, 2)}${low(9, 10)}${low(0, 2)}${low(0, 2)}0` : "0";
+    // Eight bits.
+    bits += `0${low(0, 2)}1`;
+    bits += layer === undefined ? low(0, 2) : low(1, 2);
+    if (layer !== undefined) {
+      const name = layer ? `${low(1, 2)}${low(layer.length, 4)}${[...layer].map((c) => low(c.charCodeAt(0), 8)).join("")}` : low(0, 2);
+      bits += `0${low(0, 2)}0${low(0, 2)}${low(0, 2)}${name}0`;
+    }
+    bits += `0${colours ?? "1"}`;
+  }
+  const bytes = bits.match(/.{1,8}/g)!.map((b) => parseInt([...b.padEnd(8, "0")].reverse().join(""), 2));
+  return Buffer.from([0xff, 0x0a, ...bytes]);
+}
+
 test("a JPEG XL keeps its picture alone", async () => {
   const head = cat(box("JXL ", text("\r\n\x87\n")), box("ftyp", text("jxl "), u32(0), text("jxl ")));
-  const picture = box("jxlc", text("\xff\x0apicture"));
+  const plain = cat(jxlHead(), text("picture"));
+  const picture = box("jxlc", plain);
   const dirty = cat(head, box("Exif", u32(0), text(SECRET)), box("xml ", text(SECRET)), picture, box("brob", text(`Exif${SECRET}`)));
   expect(await clean(dirty, "a.jxl", "image/jxl")).toEqual(cat(head, picture));
-  expect(await clean(text("\xff\x0apicture"), "b.jxl", "image/jxl")).toEqual(text("\xff\x0apicture"));
+  expect(await clean(plain, "b.jxl", "image/jxl")).toEqual(plain);
+  // One of a few colours, one that moves, and one with a see-through layer.
+  for (const more of [{ colours: "1" }, { colours: "00" }, { moves: true }, { layer: "" }, { layer: "", moves: true, colours: "00" }]) {
+    const one = cat(jxlHead(more), text("picture"));
+    expect(await clean(one, "b.jxl", "image/jxl"), JSON.stringify(more)).toEqual(one);
+  }
+});
+
+test("a JPEG XL with a colour profile or a named layer in its picture counts as one that can't be cleaned", async () => {
+  const start = cat(box("JXL ", text("\r\n\x87\n")), box("ftyp", text("jxl "), u32(0), text("jxl ")));
+  for (const more of [{ colours: "01" }, { colours: "01", moves: true }, { colours: "01", layer: "" }, { layer: "Anna" }]) {
+    const what = JSON.stringify(more);
+    const dirty = cat(jxlHead(more), text(SECRET));
+    await expect(clean(dirty, "a.jxl", "image/jxl"), what).rejects.toBeInstanceOf(Uncleanable);
+    await expect(clean(cat(start, box("jxlc", dirty)), "a.jxl", "image/jxl"), what).rejects.toBeInstanceOf(Uncleanable);
+    // In pieces, the first of which ends within the head.
+    const pieces = [box("jxlp", u32(0), dirty.subarray(0, 3)), box("jxlp", u32(0x80000001), dirty.subarray(3))];
+    await expect(clean(cat(start, ...pieces), "a.jxl", "image/jxl"), what).rejects.toBeInstanceOf(Uncleanable);
+  }
+  // One that ends within its head.
+  await expect(clean(jxlHead({ moves: true }).subarray(0, 5), "a.jxl", "image/jxl")).rejects.toBeInstanceOf(Uncleanable);
 });
 
 // -- Colour profiles ------------------------------------------------------------------

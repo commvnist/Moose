@@ -667,14 +667,105 @@ export function tiff(b: Bytes): Bytes[] {
 
 export const JXL = "\0\0\0\x0cJXL \r\n\x87\n";
 
-/// The bare picture holds no notes; the boxes it can stand in do.
+/// A picture's own head says a few things of it, bit by bit, the lowest of a
+/// byte first (ISO 18181-1, annex D). Two of them can hold words: the names of
+/// its further layers of colour, and a colour profile, packed as tightly as
+/// the picture. Neither can be left out without writing the picture anew, so
+/// one that has them can't be cleaned, and its sender is told. Most have none:
+/// the usual colours are told by a number.
+function needNoWords(b: Uint8Array) {
+  let bit = 16;
+  const bits = (n: number) => {
+    let value = 0;
+    for (let i = 0; i < n; i++, bit++) {
+      need(bit >> 3 < b.length);
+      value += ((b[bit >> 3] >> (bit & 7)) & 1) * 2 ** i;
+    }
+    return value;
+  };
+  const flag = () => bits(1) === 1;
+  /// A number in one of four ways, each so many bits and what is added.
+  const number = (...ways: [bits: number, more: number][]) => {
+    const [n, more] = ways[bits(2)];
+    return bits(n) + more;
+  };
+  const named = () => number([0, 0], [0, 1], [4, 2], [6, 18]);
+  const size = () => {
+    const small = flag();
+    const side = () => (small ? bits(5) : number([9, 1], [13, 1], [18, 1], [30, 1]));
+    side();
+    if (bits(3) === 0) side();
+  };
+  const depth = () => {
+    if (flag()) {
+      number([0, 32], [0, 16], [0, 24], [6, 1]);
+      bits(4);
+    } else number([0, 8], [0, 10], [0, 12], [6, 1]);
+  };
+  need(b[0] === 0xff && b[1] === 0x0a);
+  size();
+  // All as usual.
+  if (flag()) return;
+  if (flag()) {
+    bits(3);
+    if (flag()) size();
+    if (flag()) {
+      // A small picture of it.
+      const eighths = flag();
+      const side = () => (eighths ? number([0, 16], [0, 32], [5, 1], [9, 33]) : number([6, 1], [8, 65], [10, 321], [12, 1345]));
+      side();
+      if (bits(3) === 0) side();
+    }
+    if (flag()) {
+      // How fast it moves.
+      number([0, 100], [0, 1000], [10, 1], [30, 1]);
+      number([0, 1], [0, 1001], [8, 1], [10, 1]);
+      number([0, 0], [3, 0], [16, 0], [32, 0]);
+      flag();
+    }
+  }
+  depth();
+  flag();
+  for (let left = number([0, 0], [0, 1], [4, 2], [12, 1]); left > 0; left--) {
+    if (flag()) continue;
+    const kind = named();
+    depth();
+    number([0, 0], [0, 3], [0, 4], [3, 1]);
+    need(number([0, 0], [4, 0], [5, 16], [10, 48]) === 0);
+    if (kind === 0) flag();
+    if (kind === 2) bits(64);
+    if (kind === 5) number([0, 1], [2, 0], [4, 3], [8, 19]);
+  }
+  flag();
+  const usual = flag();
+  if (!usual) need(!flag());
+}
+
+/// One without boxes.
+export function bareJxl(b: Bytes): Bytes[] {
+  needNoWords(b);
+  return [b];
+}
+
+/// The boxes a picture can stand in hold notes too.
 export function jxl(b: Bytes): Bytes[] {
   const kept: Bytes[] = [];
-  let drawn = false;
+  const picture: Bytes[] = [];
   for (const box of boxes(b, 0, b.length)) {
     if (["JXL ", "ftyp", "jxll", "jxlc", "jxlp", "jxli"].includes(box.kind)) kept.push(b.subarray(box.at, box.end));
-    drawn ||= box.kind === "jxlc" || box.kind === "jxlp";
+    if (box.kind === "jxlc") picture.push(b.subarray(box.from, box.end));
+    // One of several pieces starts with its number.
+    if (box.kind === "jxlp") picture.push(b.subarray(box.from + 4, box.end));
   }
-  need(drawn);
+  need(picture.length > 0);
+  // More than any head takes: up to 4,096 layers.
+  const head = new Uint8Array(1 << 18);
+  let length = 0;
+  for (const piece of picture) {
+    const part = piece.subarray(0, head.length - length);
+    head.set(part, length);
+    length += part.length;
+  }
+  needNoWords(head.subarray(0, length));
   return kept;
 }
