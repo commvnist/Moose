@@ -50,39 +50,37 @@ export function mp4(b: Bytes): Bytes[] {
   need(tracks.some((t) => t.played));
   // Where a film comes in pieces, those of one track aren't looked for.
   need(!pieces || left.size === 0);
-  if (!pieces) {
-    // All tracks together, as all are held at once.
-    let many = 0;
-    const chunks = tracks.map((t) => {
-      const of = chunksOf(kept, t, MOST_NUMBERS - many);
-      many += of.length;
-      return of;
-    });
-    const starts = [...new Set(chunks.flatMap((c) => c.map(([from]) => from)))].sort((x, y) => x - y);
-    const played: [number, number][] = [];
-    const rooms = tops.filter((t) => t.kind === "mdat");
-    let searched = 0;
-    let read = 0;
-    tracks.forEach((track, i) => {
-      if (!track.played) return;
-      if (!track.one.sure) searched += rooms.length * chunks[i].length;
-      need(searched <= 100 * MOST_NUMBERS);
-      for (const [from, to] of chunks[i]) {
-        need(to <= kept.length);
-        played.push([from, to]);
-        if (track.one.sure) continue;
-        // Up to what follows there may be more of it, or what no table names,
-        // such as a car camera's places: which of them can't be told.
-        const room = rooms.find((t) => t.from <= from && from < t.end);
-        need(!!room);
-        const next = Math.min(after(starts, from) ?? room.end, room.end);
-        // Each is looked at once, unless many are said to lie in one place.
-        read += Math.max(next - to, 0);
-        need(read <= kept.length && kept.subarray(to, next).every((n) => n === 0));
-      }
-    });
-    overwriteBetween(kept, rooms, played);
-  }
+  // All tracks together, as all are held at once.
+  let many = 0;
+  const chunks = tracks.map((t) => {
+    const of = chunksOf(kept, t, MOST_NUMBERS - many);
+    many += of.length;
+    return of;
+  });
+  const starts = [...new Set(chunks.flatMap((c) => c.map(([from]) => from)))].sort((x, y) => x - y);
+  const played = pieces ? inPieces(kept, films[0], tops, tracks, MOST_NUMBERS - many) : [];
+  const rooms = tops.filter((t) => t.kind === "mdat");
+  let searched = 0;
+  let read = 0;
+  tracks.forEach((track, i) => {
+    if (!track.played) return;
+    if (!track.one.sure) searched += rooms.length * chunks[i].length;
+    need(searched <= 100 * MOST_NUMBERS);
+    for (const [from, to] of chunks[i]) {
+      need(to <= kept.length);
+      played.push([from, to]);
+      if (track.one.sure) continue;
+      // Up to what follows there may be more of it, or what no table names,
+      // such as a car camera's places: which of them can't be told.
+      const room = rooms.find((t) => t.from <= from && from < t.end);
+      need(!!room);
+      const next = Math.min(after(starts, from) ?? room.end, room.end);
+      // Each is looked at once, unless many are said to lie in one place.
+      read += Math.max(next - to, 0);
+      need(read <= kept.length && kept.subarray(to, next).every((n) => n === 0));
+    }
+  });
+  overwriteBetween(kept, rooms, played);
   for (const track of tracks) {
     if (track.played) cleanTrack(kept, track.box, left);
     else empty(kept, track.box);
@@ -92,6 +90,71 @@ export function mp4(b: Bytes): Bytes[] {
     else if (!TOP_KEPT.includes(top.kind)) empty(kept, top);
   }
   return [kept];
+}
+
+/// Where in the file the samples lie of a film that comes in pieces, each with
+/// a head of its own that says so. Every piece's tracks are among `tracks`.
+function inPieces(b: Uint8Array, film: Box, tops: Box[], tracks: Track[], most: number): [number, number][] {
+  const v = viewOf(b);
+  const flagsOf = (box: Box) => v.getUint32(box.from) & 0xffffff;
+  // What a track's samples weigh where neither they nor their piece say.
+  const usual = new Map<number, number>();
+  const more = inside(b, film, "mvex");
+  for (const part of more ? boxes(b, more.from, more.end) : []) {
+    if (part.kind !== "trex") continue;
+    need(part.from + 24 <= part.end);
+    usual.set(v.getUint32(part.from + 4), v.getUint32(part.from + 16));
+  }
+  const out: [number, number][] = [];
+  let samples = 0;
+  for (const piece of tops) {
+    if (piece.kind !== "moof") continue;
+    // Where nothing says from where a track's samples are counted, it is from
+    // the piece's start, or from where those of the track before end.
+    let last = piece.at;
+    for (const run of boxes(b, piece.from, piece.end)) {
+      if (run.kind !== "traf") continue;
+      const head = within(b, run, "tfhd");
+      const flags = flagsOf(head);
+      let at = head.from + 8;
+      need(at <= head.end);
+      const id = v.getUint32(head.from + 4);
+      need(tracks.some((t) => t.id === id));
+      let base = flags & 0x020000 ? piece.at : last;
+      let each = usual.get(id) ?? 0;
+      const next = (bytes: number) => {
+        at += bytes;
+        need(at <= head.end);
+        return at - bytes;
+      };
+      if (flags & 1) base = Number(v.getBigUint64(next(8)));
+      if (flags & 2) next(4);
+      if (flags & 8) next(4);
+      if (flags & 16) each = v.getUint32(next(4));
+      let start = base;
+      for (const list of boxes(b, run.from, run.end)) {
+        if (list.kind !== "trun") continue;
+        const has = flagsOf(list);
+        need(list.from + 8 + (has & 1 ? 4 : 0) + (has & 4 ? 4 : 0) <= list.end);
+        const count = v.getUint32(list.from + 4);
+        samples += count;
+        need(samples <= most);
+        if (has & 1) start = base + v.getInt32(list.from + 8);
+        const fields = [0x100, 0x200, 0x400, 0x800].filter((f) => has & f);
+        let sizes = list.from + 8 + (has & 1 ? 4 : 0) + (has & 4 ? 4 : 0);
+        need(sizes + count * fields.length * 4 <= list.end);
+        sizes += fields.indexOf(0x200) * 4;
+        let end = start;
+        if (has & 0x200) for (let i = 0; i < count; i++) end += v.getUint32(sizes + i * fields.length * 4);
+        else end += count * each;
+        need(start >= 0 && end <= b.length);
+        out.push([start, end]);
+        start = end;
+      }
+      last = start;
+    }
+  }
+  return out;
 }
 
 /// The first of `starts`, in order, past `at`.
