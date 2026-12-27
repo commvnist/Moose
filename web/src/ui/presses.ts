@@ -19,7 +19,12 @@ const NEAR = { mouse: 8, touch: 24 };
 let press: { x: number; y: number; at: number; row: Element; under: Element | null; since: number } | null = null;
 let timer = 0;
 
-const rowAt = (x: number, y: number) => document.elementFromPoint(x, y)?.closest(ROW) ?? null;
+/// The row `e` belongs to. A menu or dialog is none, though it stands in one.
+const rowOf = (e: Element | null) => {
+  const found = e?.closest(`${ROW}, [popover], dialog`);
+  return found?.matches(ROW) ? found : null;
+};
+const rowAt = (x: number, y: number) => rowOf(document.elementFromPoint(x, y));
 
 function look() {
   if (!press) return;
@@ -38,7 +43,7 @@ export function watchPresses() {
     (e: MouseEvent) => {
       // By a key or by the app itself; a screen reader's may come like that too, or with a place that isn't its button's.
       if (e.detail === 0 || !(e.target instanceof Element)) return;
-      const row = e.target.closest(ACTS) && e.target.closest(ROW);
+      const row = e.target.closest(ACTS) && rowOf(e.target);
       if (row && row !== rowAt(e.clientX, e.clientY)) return;
       const near = NEAR[(e as PointerEvent).pointerType === "touch" ? "touch" : "mouse"];
       if (press && row && !press.row.isConnected && Math.hypot(e.clientX - press.x, e.clientY - press.y) <= near) {

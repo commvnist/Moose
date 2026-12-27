@@ -10,6 +10,7 @@ import type { KeptUnsent, Saved } from "../src/store";
 import type { Fake } from "./fake/client";
 import { shippedPolicy } from "./fake/policy";
 import { watchConsole } from "./console";
+import { pressedAtOnce } from "./quick";
 import { CHROMIUM, FIREFOX, MOBILE } from "./engine";
 
 watchConsole();
@@ -525,6 +526,21 @@ test("a second press where a message not sent was removed keeps the next one, an
   const react = (await row.getByRole("button", { name: "Reply", exact: true }).boundingBox())!;
   for (let i = 1; i <= 4; i++) await page.mouse.click(react.x + react.width / 2, react.y + react.height / 2);
   await expect.poll(sent).toBe(4);
+});
+
+test("what is chosen in a menu counts however soon after a press at the same place", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  const row = page.locator('[data-message="29"]');
+  await expect(async () => {
+    await row.hover({ timeout: 2_000 });
+    await row.getByRole("button", { name: "Add reaction" }).click({ timeout: 2_000 });
+  }).toPass();
+  const choice = page.locator(".emoji-line .emoji-choice").first();
+  await expect(choice).toBeVisible();
+  await expect(row.locator(".reactions button")).toHaveCount(0);
+  await pressedAtOnce(choice);
+  await expect(page.locator(".emoji-picker")).toHaveCount(0);
+  await expect(row.locator(".reactions button").first()).toBeVisible();
 });
 
 /// Types while the channels become what `goes` makes of them, and then `back`.
