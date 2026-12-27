@@ -1508,10 +1508,12 @@ switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
     no_interrupt
     OWN_EDITS="" WHY=""
     if ! cmp -s "$DIR/.env" "$GOOD/.env"; then
-        OWN_EDITS=1
+        # The second line of .changing, for the run that undoes this one.
+        OWN_EDITS=edits
         copy_whole "$DIR/.env" "$DIR/.env.failed" || WHY="$(no_room)"
     fi
-    [ -n "$WHY" ] || put_text "$DIR/.changing" "$(date -u +%FT%TZ)" || WHY="$(no_room)"
+    [ -n "$WHY" ] || put_text "$DIR/.changing" "$(date -u +%FT%TZ)${OWN_EDITS:+
+$OWN_EDITS}" || WHY="$(no_room)"
     if [ -n "$WHY" ]; then
         # A restore has swapped the databases by now.
         [ -f "$DIR/.restoring" ] || fail "$WHY $SAFE"
@@ -1682,7 +1684,7 @@ seen_running() { rm -f "${DIR:?}/.changing"; write_names "$DIR"; }
 # A change cut off half way (a power cut, a killed script) left files of
 # two versions, so what ran before is put back before anything else.
 recover() {
-    local cut good
+    local cut good edits
     if [ ! -d "$GOOD" ] && [ -d "$GOOD.old" ]; then mv "$GOOD.old" "$GOOD"; fi
     # What there is now is all there is then.
     if [ -d "$GOOD" ] && ! is_whole_good && [ -n "$(setting MOOSE_DOMAIN)" ]; then rm -rf "${GOOD:?}"; fi
@@ -1709,7 +1711,8 @@ recover() {
     fi
     good="$(cat "$GOOD/version")"
     # A restore changes none of the files, so what its owner wrote is still there.
-    if [ ! -f "$DIR/.changing" ] && ! cmp -s "$DIR/.env" "$GOOD/.env"; then copy_whole "$DIR/.env" "$DIR/.env.failed" || go_back_later; fi
+    edits="$(sed -n '2{/^edits$/p;}' "$DIR/.changing" 2>/dev/null)" || edits=""
+    if [ ! -f "$DIR/.changing" ] && ! cmp -s "$DIR/.env" "$GOOD/.env"; then edits=1; copy_whole "$DIR/.env" "$DIR/.env.failed" || go_back_later; fi
     doing "Putting back $good, as a change was cut off half way"
     no_interrupt
     read_tls
@@ -1719,7 +1722,8 @@ recover() {
     [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. To start it: sudo $MOOSE start.${KEPT:+ $KEPT} Why: $(why_not)"
     tell undone "$(date -u +%FT%TZ)"
     ok "Back on $good, as a change was cut off half way ($cut)"
-    [ ! -f "$DIR/.env.failed" ] || warn "What you had changed in .env by hand is in $DIR/.env.failed; .env is as it last worked"
+    # One from before that change is of an earlier one, and was told of then.
+    [ -z "$edits" ] || [ ! -f "$DIR/.env.failed" ] || warn "What you had changed in .env by hand is in $DIR/.env.failed; .env is as it last worked"
     [ -z "$KEPT" ] || warn "$KEPT"
     say_shown
 }
