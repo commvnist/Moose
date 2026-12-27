@@ -131,6 +131,27 @@ test("what a friend is written to by stays in its place once it shows, while the
   expect((await write.boundingBox())!.y).toBe(at);
 });
 
+test("what an invite can be made with isn't offered where the link just being made moves it", async ({ page }) => {
+  await open(page, {}, { invites: [], createInvite: "https://here.example/invite#code" });
+  // The link waits for the server.
+  await page.workers()[0].evaluate(() => {
+    const own = self.onmessage!;
+    self.onmessage = (e) => (e.data.request.op === "createInvite" ? void ((self as any).made = () => own.call(self as never, e)) : own.call(self as never, e));
+  });
+  await page.getByRole("button", { name: "Invite people" }).click();
+  const dialog = page.getByRole("dialog", { name: "Invite people" });
+  await expect(dialog.getByText("Making a link…")).toBeVisible();
+  await expect.poll(() => page.workers()[0].evaluate(() => "made" in self)).toBe(true);
+  const options = dialog.getByRole("button", { name: "Options" });
+  const before = await options.boundingBox({ timeout: 500 }).catch(() => null);
+  await page.workers()[0].evaluate(() => (self as any).made());
+  await expect(dialog.getByLabel("Community invite link")).toHaveValue("https://here.example/invite#code");
+  const after = (await options.boundingBox())!;
+  if (before) expect(before.y).toBe(after.y);
+  await options.click();
+  await expect(dialog.getByRole("button", { name: "Create link" })).toBeVisible();
+});
+
 test("in a tab copied without its history, going back still closes a dialog", async ({ page }) => {
   await page.addInitScript(() => history.replaceState({ layers: 40 }, ""));
   await open(page);
