@@ -205,6 +205,7 @@ export function Messages({
   onFar,
   onLatest,
   onWrite,
+  onKeep,
   onOpenBlocked,
   onDrag,
 }: {
@@ -233,6 +234,8 @@ export function Messages({
   onLatest: () => void;
   /// A key was typed among the messages that belongs in the composer.
   onWrite: () => void;
+  /// The message field takes these words, and the focus stays where it is.
+  onKeep: (text: string) => void;
   /// Shows messages from people blocked after all.
   onOpenBlocked: (ids: number[]) => void;
   onDrag?: { onDragOver: (e: React.DragEvent<HTMLElement>) => void; onDrop: (e: React.DragEvent<HTMLElement>) => void };
@@ -313,6 +316,12 @@ export function Messages({
   }
   const tools = holding ?? pointed ?? tapped?.key ?? (keyed ? inside : null);
 
+  /// What is written in editors and not yet saved, by row.
+  const edits = useRef(new Map<string, string>());
+  /// The focus came from an editor that went with its row: what is typed on was
+  /// meant for that, until the person goes to a message or presses something.
+  const typing = useRef(false);
+
   const mine = useMemo<RowActions>(
     () => ({
       ...actions,
@@ -324,6 +333,11 @@ export function Messages({
       edit: (key) => {
         log.current?.hold(key);
         actions.edit(key);
+      },
+      typed: (key, text) => void (text === null ? edits.current.delete(key) : edits.current.set(key, text)),
+      stopEdit: (key) => {
+        edits.current.delete(key);
+        actions.stopEdit(key);
       },
       tools: (key) => {
         log.current?.hold(key);
@@ -350,9 +364,20 @@ export function Messages({
   useLayoutEffect(() => {
     if (inside === null || places.has(inside) || keys.length === 0) return;
     const next = keys[Math.min(place.current, keys.length - 1)];
+    typing.current = inside === editing || edits.current.has(inside);
     setCursor(next);
     if (document.activeElement === document.body) log.current?.focus(next);
   }, [keys, inside]);
+
+  // One that went while it was edited leaves the words to the message field,
+  // which can take them once all of the page has changed.
+  useEffect(() => {
+    for (const [key, text] of edits.current) {
+      if (places.has(key)) continue;
+      edits.current.delete(key);
+      onKeep(text);
+    }
+  }, [keys]);
 
   const rowAt = (target: EventTarget) => (target as Element).closest<HTMLElement>("[data-key]")?.dataset.key ?? null;
   const go = (i: number) => {
@@ -374,6 +399,11 @@ export function Messages({
       [...(row?.querySelectorAll<HTMLElement>("a[href], button:not(.visually-hidden, [aria-hidden], :disabled), .spoiler:not(.shown), pre") ?? [])];
     const plainKey = !e.ctrlKey && !e.metaKey && !e.altKey;
     const take = () => e.preventDefault();
+    if (typing.current && plainKey) {
+      if (e.key.length === 1 || ["Enter", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "Escape"].includes(e.key)) take();
+      if (["ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Tab", "Escape"].includes(e.key)) typing.current = false;
+      if (e.defaultPrevented) return;
+    }
     if (e.key === "ArrowUp" && plainKey) {
       take();
       return go(i - 1);
@@ -444,7 +474,10 @@ export function Messages({
     if ((e.relatedTarget as Element | null)?.closest(".popover")) return;
     if (!e.relatedTarget && document.hasFocus() === false) return;
     const gone = !(e.target as Element).isConnected;
-    if (!gone) setInside(null);
+    if (!gone) {
+      setInside(null);
+      typing.current = false;
+    }
     setKeyed(false);
     setTapped(null);
   };
@@ -457,7 +490,10 @@ export function Messages({
   // another tap puts that away. What pressed says whether it was one: WebKit
   // may call the click after a finger a mouse's.
   const pressed = useRef("");
-  const onPointerDown = (e: PointerEvent<HTMLElement>) => void (pressed.current = e.pointerType);
+  const onPointerDown = (e: PointerEvent<HTMLElement>) => {
+    pressed.current = e.pointerType;
+    typing.current = false;
+  };
   const onClick = (e: MouseEvent<HTMLElement>) => {
     if (pressed.current === "mouse" || (e.target as Element).closest(CONTROL)) return;
     if (!getSelection()?.isCollapsed) return;

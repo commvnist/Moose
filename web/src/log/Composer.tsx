@@ -64,6 +64,8 @@ export interface ComposerHandle {
   attach(files: Iterable<File>): void;
   /// Puts back what was written, after what is in the field.
   write(words: Draft): void;
+  /// The same, where the person is somewhere else and stays there.
+  keep(text: string): void;
 }
 
 /// Small pictures of the files being sent, by upload, for this page's life.
@@ -334,6 +336,8 @@ export function Composer({
     });
   }
 
+  const add = (text: string) => setDraft(mentions.restore([draft && mentions.sent(draft), text].filter(Boolean).join("\n")));
+
   useImperativeHandle(ref, () => ({
     focus: () => box.current?.focus(),
     reply(m) {
@@ -341,8 +345,9 @@ export function Composer({
       box.current?.focus();
     },
     attach: (list) => void attach(list),
+    keep: (text) => add(text),
     write(words) {
-      setDraft(mentions.restore([draft && mentions.sent(draft), words.text].filter(Boolean).join("\n")));
+      add(words.text);
       if (words.title) setTitle(words.title);
       if (words.replyTo) setReplying(words.replyTo);
       box.current?.focus();

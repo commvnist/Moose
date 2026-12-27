@@ -11,16 +11,19 @@ import { useMentionOptions } from "./writing";
 import { MentionPicker } from "./MentionPicker";
 
 /// Opens with the edit that wasn't taken, where there is one, and why.
-/// `asked`: the person opened it; `onDone`: the edit was taken.
+/// `asked`: the person opened it; `onDone`: the edit was taken; `onTyped`: what
+/// is in the field, null while that is what the message says.
 export function EditBox({
   shown,
   asked,
+  onTyped,
   onSave,
   onDone,
   onCancel,
 }: {
   shown: Shown;
   asked: boolean;
+  onTyped: (text: string | null) => void;
   onSave: (text: string, previews: LinkPreview[]) => Promise<void>;
   onDone: () => void;
   onCancel: () => void;
@@ -49,6 +52,10 @@ export function EditBox({
     if (placed.current || !draft) return;
     placed.current = true;
     box.current?.setSelectionRange(draft.length, draft.length);
+  }, [draft]);
+  useEffect(() => {
+    const text = mentions.sent(draft.trim());
+    onTyped(text && text !== shown.text.trim() ? text : null);
   }, [draft]);
   const save = () => {
     const text = draft.trim();

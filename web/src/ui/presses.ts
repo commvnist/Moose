@@ -6,7 +6,11 @@
 // Only that: elsewhere a quick press is meant, such as "Hang up" where "Call"
 // was, an entry of a menu that opens under the finger, or "Next" again.
 
-const ROW = 'li, [role="listitem"], .message';
+//
+// A file taken out of a message not yet sent can be chosen again, and several
+// are taken out one after the other: those rows don't count.
+
+const ROW = 'li:not(.upload), [role="listitem"], .message';
 const ACTS = 'button, a[href], select, summary, label, input, [role="button"]';
 /// How long that is: the longest a system takes two clicks for a double one.
 const STANDS_MS = 500;
@@ -18,6 +22,8 @@ const NEAR = { mouse: 8, touch: 24 };
 
 let press: { x: number; y: number; at: number; row: Element; under: Element | null; since: number } | null = null;
 let timer = 0;
+/// What presses: WebKit calls the click after a finger a mouse's.
+let pointer = "mouse";
 
 /// The row `e` belongs to. A menu or dialog is none, though it stands in one.
 const rowOf = (e: Element | null) => {
@@ -38,6 +44,7 @@ function forget() {
 }
 
 export function watchPresses() {
+  addEventListener("pointerdown", (e: PointerEvent) => void (pointer = e.pointerType), true);
   addEventListener(
     "click",
     (e: MouseEvent) => {
@@ -45,7 +52,7 @@ export function watchPresses() {
       if (e.detail === 0 || !(e.target instanceof Element)) return;
       const row = e.target.closest(ACTS) && rowOf(e.target);
       if (row && row !== rowAt(e.clientX, e.clientY)) return;
-      const near = NEAR[(e as PointerEvent).pointerType === "touch" ? "touch" : "mouse"];
+      const near = NEAR[pointer === "mouse" ? "mouse" : "touch"];
       if (press && row && !press.row.isConnected && Math.hypot(e.clientX - press.x, e.clientY - press.y) <= near) {
         look();
         if (performance.now() - press.since < STANDS_MS) {

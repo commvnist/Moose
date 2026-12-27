@@ -9,7 +9,7 @@ import type { Action, LeftOpen, Screen, StillThere } from "./protocol";
 import { client } from "./session";
 import { ask } from "./ui/ask";
 import { orSay } from "./ui/Notice";
-import { useWebhookLinks } from "./webhookLinks";
+import { useListed, useWebhookLinks } from "./webhookLinks";
 
 /// The person leaves `id`, of either list, as it is.
 export const letBe = (host: string, id: string) => orSay(client.request({ op: "letBe", host, id }));
@@ -22,8 +22,11 @@ const CLOSES: Record<LeftOpen["kind"], string> = {
 };
 
 /// A notice takes the place of the one before it, with its buttons where that
-/// one's were. They work once it has stood long enough to be seen.
+/// one's were. They work once it has stood long enough to be seen, and go on
+/// working when another channel is opened.
 const STANDS_MS = 1_000;
+/// The notice shown last, and whether it has stood that long.
+let shown = { id: "", stood: false };
 
 /// Over the conversation, one at a time, since they take its room: the new URLs
 /// of webhooks that nobody has copied where they were made, until the person is
@@ -33,7 +36,8 @@ export function CommunityNotices({ screen }: { screen: Screen }) {
   const { links, issue } = useWebhookLinks(client, screen);
   const items = screen.view?.leftOpen ?? [];
   const item = items[0];
-  const fresh = links.filter((l) => !l.copied);
+  const listed = useListed();
+  const fresh = listed ? [] : links.filter((l) => !l.copied);
   const [link] = fresh;
   if (!item && !link) return null;
   const others = fresh.length + items.length - 1;
@@ -57,6 +61,7 @@ export function CommunityNotices({ screen }: { screen: Screen }) {
       {link ? (
         <Standing
           key={`webhook ${link.webhook.id}`}
+          id={`${screen.host} webhook ${link.webhook.id}`}
           kind="info"
           more={more}
           between={<CopyLink link={link.url} label={`URL of ${link.webhook.name}`} />}
@@ -68,6 +73,7 @@ export function CommunityNotices({ screen }: { screen: Screen }) {
       ) : (
         <Standing
           key={item.id}
+          id={`${screen.host} ${item.id}`}
           kind="warning"
           more={more}
           buttons={[
@@ -83,22 +89,29 @@ export function CommunityNotices({ screen }: { screen: Screen }) {
 }
 
 function Standing({
+  id,
   kind,
   more,
   between,
   buttons,
   children,
 }: {
+  id: string;
   kind: "info" | "warning";
   more: ReactNode;
   between?: ReactNode;
   buttons: [name: string, press: () => unknown][];
   children: ReactNode;
 }) {
-  const [seen, setSeen] = useState(false);
+  const [seen, setSeen] = useState(() => shown.id === id && shown.stood);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
-    const timer = setTimeout(setSeen, STANDS_MS, true);
+    if (shown.id !== id) shown = { id, stood: false };
+    if (shown.stood) return;
+    const timer = setTimeout(() => {
+      shown.stood = true;
+      setSeen(true);
+    }, STANDS_MS);
     return () => clearTimeout(timer);
   }, []);
   const off = !seen || busy;

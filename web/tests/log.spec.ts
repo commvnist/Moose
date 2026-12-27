@@ -449,6 +449,19 @@ test("what stands open again since a server failed is said, one at a time, until
   await expect(page.getByRole("heading", { name: "design" })).toBeFocused();
 });
 
+test("a notice that was read can be answered at once in another channel, and the next one can't", async ({ page }) => {
+  await open(page, "n=30");
+  await showOpen(page, ["invite", "webhook"]);
+  const leave = page.locator(".left-open").getByRole("button", { name: "Leave it open" });
+  await expect(leave).not.toHaveAttribute("aria-disabled", "true");
+  await page.getByRole("button", { name: "design", exact: true }).click();
+  await expect(page.getByRole("log", { name: "Messages in design" })).toBeVisible();
+  await page.evaluate(() => (document.documentElement.dataset.was = document.querySelector(".left-open button:last-of-type")!.getAttribute("aria-disabled") ?? "none"));
+  expect(await page.evaluate(() => document.documentElement.dataset.was)).toBe("false");
+  await showOpen(page, ["webhook"]);
+  await expect(leave).toHaveAttribute("aria-disabled", "true");
+});
+
 test("a second press on what stands open doesn't answer the next one, by mouse or by key", async ({ page }) => {
   await open(page, "n=30");
   const kinds = ["invite", "webhook", "joining"];
@@ -528,6 +541,75 @@ test("a second press where a message not sent was removed keeps the next one, an
   await expect.poll(sent).toBe(4);
 });
 
+test("two taps a finger's width apart remove one of the messages not sent", async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: MOBILE });
+  const page = await context.newPage();
+  await open(page, "n=30&kind=plain");
+  await tell(page, (fake) => fake.fail(true));
+  const field = page.locator(".composer textarea");
+  const unsent = page.locator(".message").filter({ has: page.getByRole("button", { name: "Remove" }) });
+  for (const [i, words] of ["first of these", "second of these", "third of these"].entries()) {
+    await field.fill(words);
+    await field.press("Enter");
+    await expect(unsent).toHaveCount(i + 1);
+  }
+  await settled(page);
+  const { x, y, width, height } = (await unsent.last().getByRole("button", { name: "Remove" }).boundingBox())!;
+  await page.touchscreen.tap(x + width / 2 - 7, y + height / 2);
+  await expect(unsent).toHaveCount(2);
+  await page.touchscreen.tap(x + width / 2 + 7, y + height / 2);
+  await page.waitForTimeout(100);
+  await expect(unsent).toHaveCount(2);
+  await context.close();
+});
+
+test("files are taken out of a message as quickly as somebody presses", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  await page.locator('input[type="file"]').first().setInputFiles([1, 2, 3, 4, 5].map((n) => ({ name: `${n}.txt`, mimeType: "text/plain", buffer: Buffer.from("text") })));
+  const files = page.getByRole("list", { name: "Files to send" }).getByRole("listitem");
+  await expect(files).toHaveCount(5);
+  const { x, y, width, height } = (await files.last().getByRole("button", { name: /^Remove/ }).boundingBox())!;
+  for (let left = 4; left >= 1; left--) {
+    await page.mouse.click(x + width / 2, y + height / 2);
+    await expect(files).toHaveCount(left);
+    await page.waitForTimeout(150);
+  }
+});
+
+test("what somebody types on in an edit whose message is deleted is sent nowhere, does nothing and is kept", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  await tell(page, (fake) => void fake.arrive({ sender: fake.screen.view!.me, text: "my own words" }));
+  await tell(page, (fake) => void fake.arrive({ text: "the one after it" }));
+  const mine = page.locator("[data-message]", { hasText: "my own words" });
+  await mine.focus();
+  await page.keyboard.press("e");
+  const editing = page.getByRole("textbox", { name: "Edit your message" });
+  await editing.fill("my own better ");
+  await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake };
+    fake.set({ messages: { ...fake.screen.messages, 1: fake.screen.messages[1].filter((m) => m.text !== "my own words") } });
+  });
+  await expect(editing).toHaveCount(0);
+  for (const key of [..."so rete+ words", "Backspace", "Enter", "Enter"]) {
+    await page.keyboard.press(key === " " ? "Space" : key);
+    await page.waitForTimeout(20);
+  }
+  const field = page.getByRole("textbox", { name: "Message #general" });
+  await expect(field).toHaveValue("my own better");
+  await expect(page.getByText("What you wrote is in the message field.")).toBeVisible();
+  const row = page.locator("[data-message]", { hasText: "the one after it" });
+  await expect(row).toBeFocused();
+  await expect(page.locator(".composing, .emoji-picker, .edit-box")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { fake: Fake }).fake.screen.pending.length)).toBe(0);
+  await expect(page.locator(".message", { hasText: "better" })).toHaveCount(0);
+  // Once they go to a message, its keys do what they say.
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("r");
+  await expect(page.locator(".composing")).toContainText("Replying to");
+  await expect(field).toBeFocused();
+});
+
 test("what is chosen in a menu counts however soon after a press at the same place", async ({ page }) => {
   await open(page, "n=30&kind=plain");
   const row = page.locator('[data-message="29"]');
@@ -563,27 +645,40 @@ async function typesOn(page: Page, channel: string, thread: boolean, goes: strin
       // eslint-disable-next-line no-eval
       fake.set({ view: { ...view!, community: { ...view!.community!, channels: (0, eval)(how)(view!.community!.channels) } } });
     }, how);
-  const types = async () => {
-    for (const letter of "and more words") {
+  const types = async (words: string) => {
+    for (const letter of words) {
       await page.keyboard.type(letter);
       await page.waitForTimeout(20);
     }
     await page.keyboard.press("Enter");
   };
   await change(goes);
-  await types();
+  await types("and more words");
   if (back) {
     await change(back);
-    await types();
+    await types("and the rest");
   }
   await page.waitForTimeout(200);
-  const all = await page.evaluate(() => {
+  const [there, elsewhere] = await page.evaluate(() => {
     const { fake } = window as unknown as { fake: Fake };
-    return JSON.stringify([fake.screen.messages, fake.screen.pending]);
+    const all = [...Object.values(fake.screen.messages).flat(), ...fake.screen.pending] as { channel: number }[];
+    return [true, false].map((own) => JSON.stringify(all.filter((m) => (m.channel === 2) === own)));
   });
-  expect(all).not.toContain("words");
-  expect(all).not.toContain("only for them");
-  expect(await page.evaluate(() => document.activeElement!.matches("textarea, input, button, a[href]"))).toBe(false);
+  // What was typed while they couldn't write is nowhere.
+  expect(there + elsewhere).not.toContain("words");
+  expect(elsewhere).not.toMatch(/only for them|the rest/);
+  const at = await page.evaluate(() => {
+    const e = document.activeElement!;
+    return e.matches("textarea, input, button, a[href]") ? (e.getAttribute("aria-label") ?? e.outerHTML) : null;
+  });
+  // WebKit leaves the focus in a field that is off for a while: the same one takes the words again.
+  if (back && at !== null) {
+    expect(at).toBe(`Message #${channel}`);
+    expect(there).toContain("the rest");
+  } else {
+    expect(at).toBeNull();
+    expect(there).not.toMatch(/only for them|the rest/);
+  }
 }
 
 test("a webhook's new URL that wasn't copied is still there once the settings are closed", async ({ page }) => {
@@ -598,6 +693,8 @@ test("a webhook's new URL that wasn't copied is still there once the settings ar
   await expect.poll(async () => (await acted(page)).length).toBe(1);
   await showOpen(page, [], hashOf((await acted(page))[0]));
   await expect(settings.getByLabel("URL of Deploys")).toHaveValue(/hooks\/7\/./);
+  // Once on the page, not in the notice behind the settings too.
+  await expect(page.getByLabel("URL of Deploys")).toHaveCount(1);
   await settings.getByRole("button", { name: "Close", exact: true }).click();
   await expect(page.getByRole("region", { name: "New webhook URL" }).getByLabel("URL of Deploys")).toHaveValue(/hooks\/7\/./);
 });
@@ -619,6 +716,54 @@ test("several things that stand open leave a small screen with large text room f
       expect(at.y >= box.y && at.y + at.height <= box.y + box.height, `${kind} ${await part.textContent()}`).toBe(true);
     }
     expect((await page.locator(".left-open .says").boundingBox())!.height, kind).toBeGreaterThan(24);
+  }
+});
+
+test("a notice shows two lines of what it says before its buttons, however little room there is", async ({ page }) => {
+  await open(page, "n=30");
+  await tell(page, (fake) => fake.answer({ linkTo: { link: "https://chat.example/" } }));
+  await page.evaluate(() => (document.documentElement.dataset.text = "largest"));
+  const says = page.locator(".left-open .says");
+  const lines = () =>
+    says.evaluate((e) => {
+      const { top, bottom, height } = e.getBoundingClientRect();
+      const box = e.closest(".left-open")!.getBoundingClientRect();
+      return { most: height, seen: Math.min(bottom, box.bottom, innerHeight) - Math.max(top, box.top), line: parseFloat(getComputedStyle(e).lineHeight) };
+    });
+  const holds = async (what: string) => {
+    await expect(says).toBeVisible();
+    const foot = (await page.locator(".composer").boundingBox())!;
+    expect(foot.y + foot.height, `${what}: the message field's end`).toBeLessThanOrEqual(page.viewportSize()!.height + 0.5);
+    const { seen, line } = await lines();
+    expect(seen, what).toBeGreaterThan(line * 1.9);
+    for (const button of await page.locator(".left-open button").all()) {
+      await button.scrollIntoViewIfNeeded();
+      const [at, box] = [(await button.boundingBox())!, (await page.locator(".left-open").boundingBox())!];
+      expect(at.x >= box.x && at.x + at.width <= box.x + box.width + 0.5, `${what}, ${await button.textContent()}: its width`).toBe(true);
+      expect(at.y >= box.y - 1 && at.y + at.height <= box.y + box.height + 1, `${what}, ${await button.textContent()}: in view`).toBe(true);
+    }
+  };
+  const sizes = [[320, 640], [320, 480], [640, 360]] as const;
+  for (const kind of ["invite", "joining", "webhookAddress"]) {
+    for (const [width, height] of sizes) {
+      await page.setViewportSize({ width, height });
+      await showOpen(page, []);
+      await showOpen(page, [kind, "webhook"]);
+      await holds(`${kind} at ${width} x ${height}`);
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const make = page.locator(".left-open").getByRole("button", { name: "Make new URL" });
+  await expect(make).not.toHaveAttribute("aria-disabled", "true");
+  await make.click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Make new URL" }).click();
+  await expect.poll(async () => (await acted(page)).length).toBe(1);
+  const hash = hashOf((await acted(page))[0]);
+  for (const [width, height] of sizes) {
+    await page.setViewportSize({ width, height });
+    await showOpen(page, [], hash);
+    await page.locator(".left-open > .notice").evaluate((e) => e.scrollTo(0, 0));
+    await holds(`a new URL at ${width} x ${height}`);
   }
 });
 

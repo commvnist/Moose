@@ -2,7 +2,7 @@
 // secrets' hashes, so here alone they can be copied: until the person says
 // that they have one, or the page is closed.
 
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import type { Client } from "./client";
 import { act } from "./Manage";
 import { originOf } from "./links";
@@ -17,6 +17,8 @@ interface Made {
 }
 
 let made: readonly Made[] = [];
+/// The list of webhooks is open and shows them.
+let listed = false;
 const listeners = new Set<() => void>();
 const put = (next: readonly Made[]) => {
   made = next;
@@ -36,6 +38,19 @@ export interface WebhookLink {
   /// The person is done with it: it is shown no more.
   done(): void;
 }
+
+/// While the list of webhooks stands, it alone shows their URLs.
+export function useLists() {
+  useLayoutEffect(() => {
+    listed = true;
+    for (const listener of listeners) listener();
+    return () => {
+      listed = false;
+      for (const listener of listeners) listener();
+    };
+  }, []);
+}
+export const useListed = () => useSyncExternalStore(hear, () => listed);
 
 /// 32 random bytes, base64url: the secret in a webhook's URL.
 function newToken(): string {

@@ -5096,6 +5096,7 @@ function Conversation({
       setEditing((was) => (was === key ? null : was));
       composer.current?.focus();
     },
+    typed: () => {},
     saveEdit,
     dropEdit,
     pin,
@@ -5360,6 +5361,11 @@ function Conversation({
               onFar={(rank) => client.request<number | null>({ op: "showAt", ...place, rank })}
               onLatest={onLatest}
               onWrite={() => composer.current?.focus()}
+              onKeep={(text) => {
+                if (!composer.current) return;
+                composer.current.keep(text);
+                say("The message you were editing is no longer here. What you wrote is in the message field.");
+              }}
               onOpenBlocked={openBlocked}
             />
           </MentionOptions>
