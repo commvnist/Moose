@@ -3477,6 +3477,43 @@ impl Engine {
         Ok(())
     }
 
+    /// Queues a text of [`Engine::take_queued`] that another engine of this
+    /// device had still to send as it ended, unless this one has it too, and
+    /// sends it where it can. Answers whether it waits here now: not where
+    /// this one sent it already. As after a restart, it goes as it was to
+    /// go, and the server stores it once where it had been sent.
+    pub fn take_over(&mut self, text: &[u8], now_ms: u64) -> Result<bool, ClientError> {
+        self.set_time(now_ms);
+        let saved = pb::QueuedSince::decode(text).map_err(|_| ClientError::Malformed)?;
+        let text = saved.text.ok_or(ClientError::Malformed)?;
+        let send_id: [u8; 16] = text
+            .send_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| ClientError::Malformed)?;
+        if saved.done || self.sent.iter().any(|t| t.text.send_id == send_id) {
+            return Ok(false);
+        }
+        let held = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.send_id == send_id);
+        if self
+            .channels
+            .values()
+            .any(|ch| ch.outbox.iter().any(held))
+        {
+            return Ok(true);
+        }
+        let text = Queued::restored(text, send_id);
+        self.keep_queued(saved.channel, text.saved());
+        self.channels
+            .entry(saved.channel)
+            .or_default()
+            .outbox
+            .push_back(Outgoing::Text(text));
+        self.send_waiting(saved.channel);
+        self.pump();
+        Ok(true)
+    }
+
     /// Drops the text of `send_id` if one still waits to be sent: it was
     /// removed, or had arrived, where this state doesn't know it. Answers
     /// what [`Engine::take_queued`] would have the app keep of that.
@@ -11759,6 +11796,32 @@ mod tests {
         assert_eq!(waiting(&restored), [removed, kept]);
         restored.queue_again(&done).unwrap();
         assert_eq!(waiting(&restored), [kept]);
+    }
+
+    #[test]
+    fn what_another_engine_left_to_send_is_taken_over_once_and_kept() {
+        let mut e = engine();
+        let mut left = Queued::text("left");
+        left.tried = true;
+        let id = left.send_id;
+        let since = pb::QueuedSince {
+            channel: 1,
+            text: Some(left.saved()),
+            done: false,
+        }
+        .encode_to_vec();
+        assert!(e.take_over(&since, T0).unwrap());
+        assert!(e.take_over(&since, T0).unwrap());
+        let waiting: Vec<[u8; 16]> = e.queued().iter().map(|u| u.send_id).collect();
+        assert_eq!(waiting, [id]);
+        // The app keeps it as this engine's from now on.
+        let kept = e.take_queued();
+        assert_eq!(kept.len(), 1);
+        let kept = pb::QueuedSince::decode(kept[0].as_slice()).unwrap();
+        assert!(!kept.done && kept.text.unwrap().tried);
+        let done = no_longer_queued(1, &[7; 16]).encode_to_vec();
+        assert!(!e.take_over(&done, T0).unwrap());
+        assert!(e.take_over(b"\xff", T0).is_err());
     }
 
     #[test]

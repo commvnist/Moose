@@ -1346,6 +1346,87 @@ test("a device that keeps no messages keeps none of those it shows", async ({ co
   expect(await keeps(next)).toEqual([]);
 });
 
+test("what a tab was still sending as it closed is sent and shown by one of those that stay, and by the last", async ({ context }) => {
+  test.setTimeout(60_000);
+  await device(context);
+  const [one, two, three] = [await tab(context), await tab(context), await tab(context)];
+  await write(one, "note");
+  await ask(one, { op: "react", target: 5, targetRef: "r", emoji: "x", channel: 1, remove: false });
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  // They save their own accounts over the one that has it.
+  for (const each of [two, three]) await save(each);
+  await one.page.close();
+  const stay = [two, three];
+  const all = async () => (await Promise.all(stay.map((each) => sends(each)))).flat().sort();
+  await expect.poll(all, { timeout: 20_000 }).toEqual(["", "note"]);
+  const shown = async () => (await Promise.all(stay.map((each) => rows(each)))).flat();
+  await expect.poll(shown).toEqual([["note", "on its way"]]);
+  // Nor does the other take it a while later.
+  await two.page.waitForTimeout(1_000);
+  expect(await all()).toEqual(["", "note"]);
+  const has = (await rows(two)).length > 0 ? two : three;
+  const last = has === two ? three : two;
+  await has.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await has.page.close();
+  await expect.poll(() => rows(last), { timeout: 20_000 }).toEqual([["note", "on its way"]]);
+  expect((await sends(last)).sort()).toEqual(["", "note"]);
+});
+
+test("what a tab sent before it closed isn't sent again by another that has it, and what it can't tell apart is shown as not sent", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "arrived");
+  await write(one, "unknown");
+  const ref = await one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts[0].ref, ROOM);
+  // The server had it, and the tab ended before it kept the answer.
+  await says(two, HOME, { space: "7", events: [message(1, "arrived", { sender: "me", ref })] });
+  // As an app from before tabs took over keeps the other.
+  await two.worker.evaluate(async () => {
+    const store = (globalThis as any).inside.store();
+    await store.changeUnsent("me", (unsent: any, _drafts: any, _gone: any, waits: any) => delete waits[unsent.unknown.request.sendId]);
+  });
+  await one.page.close();
+  await expect.poll(() => rows(two), { timeout: 20_000 }).toEqual([["unknown", "not sent"]]);
+  expect(await sends(two)).toEqual([]);
+  expect(await shows(two)).toEqual(["arrived"]);
+  await ask(two, { op: "sendAgain", key: "unknown" });
+  expect(await sends(two)).toEqual(["unknown"]);
+});
+
+test("what a tab that only stands still was sending is left to it", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "mine");
+  const still = one.worker.evaluate(() => {
+    const until = Date.now() + 4_000;
+    while (Date.now() < until);
+  });
+  // One that starts meanwhile leaves it too.
+  const three = await tab(context);
+  await two.page.waitForTimeout(1_500);
+  expect(await sends(two)).toEqual([]);
+  expect(await rows(three)).toEqual([["mine", "on its way"]]);
+  await still;
+  const kept = await one.worker.evaluate(async () => Object.values((await (globalThis as any).inside.store().written("me")).waits as Record<string, any>).length);
+  expect(kept).toBe(1);
+  expect(await sends(one)).toEqual(["mine"]);
+  expect(await sends(two)).toEqual([]);
+});
+
+test("what waits in one tab is sent after a start though another tab saved its account last", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "note");
+  await ask(one, { op: "react", target: 5, targetRef: "r", emoji: "x", channel: 1, remove: false });
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await save(two);
+  // Both at once, as when the browser ends.
+  await Promise.all([two, one].map(({ page }) => page.close()));
+  const next = await tab(context);
+  await expect.poll(async () => (await sends(next)).sort(), { timeout: 20_000 }).toEqual(["", "note"]);
+  await expect.poll(() => rows(next)).toEqual([["note", "on its way"]]);
+});
+
 test("a message removed in one tab isn't sent by another tab's account, opened after", async ({ context }) => {
   await device(context);
   const [one, two] = [await tab(context), await tab(context)];
@@ -1366,8 +1447,9 @@ test("a message removed in one tab isn't sent by another tab's account, opened a
   await one.page.close();
   await two.page.close();
   // The browser ends a closed tab's worker, and its lock, in its own time.
-  await expect.poll(() => rows(third), { timeout: 20_000 }).toEqual([["taken back", "not sent"]]);
+  await expect.poll(() => rows(third), { timeout: 20_000 }).toEqual([["taken back", "on its way"]]);
   await ask(third, { op: "discard", key: "taken back" });
+  await third.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   await third.page.close();
   const next = await tab(context);
   expect([await rows(next), await sends(next)]).toEqual([[], []]);
@@ -1636,7 +1718,7 @@ test("an edit refused in one tab and made again or given up in another comes bac
   await expect.poll(() => unsaved(last)).toEqual([null, null]);
 });
 
-test("an edit still on its way as its tab closes is there to save again in another", async ({ context }) => {
+test("an edit still on its way as its tab closes is sent by another", async ({ context }) => {
   await device(context);
   const mine = [1, 2, 3, 5].map((id) => message(id, `was ${id}`, { sender: "me" }));
   // The other tab is there before the edits are made.
@@ -1653,17 +1735,16 @@ test("an edit still on its way as its tab closes is there to save again in anoth
   // Closed sooner, as Firefox may still be writing, it leaves only the draft.
   await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   await one.page.close();
-  await expect.poll(() => unsaved(two)).toEqual([null, "better 2", "better 3", null]);
-  expect(await notice(two, ROOM)).toBe("Your edit wasn't sent. Save it again, or cancel.");
+  // Not what had arrived, nor the one whose message is gone.
+  await expect.poll(() => sends(two)).toEqual(["better 2", "better 3"]);
+  expect(await unsaved(two)).toEqual([null, null, null, null]);
+  expect(await notice(two, ROOM)).toBeNull();
   await expect.poll(() => keptEdits(two)).toHaveLength(2);
-  await ask(two, { op: "dropEdit", channel: 1, id: 3 });
   await two.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   await two.page.close();
   const next = await tab(context);
-  // What the closed tab's account had left to send goes, but not what was
-  // given up, or had arrived.
-  expect(await sends(next)).toEqual(["better 2"]);
-  expect(await keptEdits(next)).toEqual([`${ROOM}\u00001\u0000edit 2`]);
+  expect(await sends(next)).toEqual(["better 2", "better 3"]);
+  expect(await keptEdits(next)).toEqual([2, 3].map((id) => `${ROOM}\u00001\u0000edit ${id}`));
 });
 
 test("a message deleted in one tab takes along its edit that waits in another", async ({ context }) => {

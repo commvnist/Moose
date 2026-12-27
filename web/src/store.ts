@@ -1236,6 +1236,21 @@ export interface Written {
   /// they say. That it has no entry in `unsent` would prove nothing: a
   /// reaction, an edit or a command never has one.
   gone: Record<string, Gone>;
+  /// What each tab's engines still have to send, by its send id: a tab that
+  /// stays sends it once that one ends.
+  waits: Record<string, Waits>;
+}
+
+/// A text of an engine that waits to be sent, as the engine gave it: a
+/// message, an edit, a reaction or a deletion.
+export interface Waits {
+  /// The community or conversation whose engine has it.
+  place: string;
+  tab: string;
+  text: string;
+  /// The message (`Written.unsent`) or edit (`Written.drafts`) it is.
+  message?: string;
+  edit?: string;
 }
 
 export type Gone = "arrived" | "removed";
@@ -1245,6 +1260,7 @@ export interface WrittenChanges {
   drafts?: Record<string, Draft | null>;
   unsent?: Record<string, KeptUnsent | null>;
   gone?: Record<string, Gone | null>;
+  waits?: Record<string, Waits | null>;
 }
 
 /// What the identity `of` wrote, changed in the same write as the account
@@ -2541,8 +2557,8 @@ export class Store {
   /// that what is kept isn't taken for nothing and written over.
   async written(of: string): Promise<Written> {
     const kept = (await this.take<KeptDrafts>(DRAFTS))?.value;
-    if (kept?.of !== of) return { drafts: {}, unsent: {}, gone: {} };
-    return { drafts: kept.drafts ?? {}, unsent: kept.unsent ?? {}, gone: kept.gone ?? {} };
+    if (kept?.of !== of) return { drafts: {}, unsent: {}, gone: {}, waits: {} };
+    return { drafts: kept.drafts ?? {}, unsent: kept.unsent ?? {}, gone: kept.gone ?? {}, waits: kept.waits ?? {} };
   }
 
   /// Keeps `changes`. The others stay as another tab may have left them.
@@ -2556,14 +2572,14 @@ export class Store {
   /// between its reading and its writing, and answers what it answers. Null,
   /// changing nothing, where another identity's are kept by now: the
   /// account's keys changed.
-  changeUnsent<T>(of: string, act: (unsent: Record<string, KeptUnsent>, drafts: Record<string, Draft>, gone: Record<string, Gone>) => T): Promise<T | null> {
+  changeUnsent<T>(of: string, act: (unsent: Written["unsent"], drafts: Written["drafts"], gone: Written["gone"], waits: Written["waits"]) => T): Promise<T | null> {
     return navigator.locks.request(DRAFTS_LOCK, async () => {
       const kept = (await this.take<KeptDrafts>(DRAFTS))?.value;
       if (kept && kept.of !== of) return null;
-      const { drafts = {}, unsent = {}, gone = {} } = kept ?? {};
-      const answer = act(unsent, drafts, gone);
-      const left = [drafts, unsent, gone].some((by) => Object.keys(by).length > 0);
-      if (left) await this.write(() => DRAFTS[this.lock ? 1 : 0], { of, drafts, unsent, gone } satisfies KeptDrafts);
+      const { drafts = {}, unsent = {}, gone = {}, waits = {} } = kept ?? {};
+      const answer = act(unsent, drafts, gone, waits);
+      const left = [drafts, unsent, gone, waits].some((by) => Object.keys(by).length > 0);
+      if (left) await this.write(() => DRAFTS[this.lock ? 1 : 0], { of, drafts, unsent, gone, waits } satisfies KeptDrafts);
       else await this.eraseDrafts();
       return answer;
     });
@@ -2577,7 +2593,7 @@ export class Store {
     put: (written: KeptDrafts | null) => Promise<T>,
   ): Promise<T> {
     return navigator.locks.request(DRAFTS_LOCK, async () => {
-      const { drafts, unsent, gone } = await this.written(of);
+      const { drafts, unsent, gone, waits } = await this.written(of);
       const change = <T>(kept: Record<string, T>, by: Record<string, T | null> = {}) => {
         for (const [key, value] of Object.entries(by)) {
           if (value) kept[key] = value;
@@ -2585,8 +2601,8 @@ export class Store {
         }
         return Object.keys(kept).length;
       };
-      const left = change(drafts, changes.drafts) + change(unsent, changes.unsent) + change(gone, changes.gone);
-      return put(left > 0 ? { of, drafts, unsent, gone } : null);
+      const left = change(drafts, changes.drafts) + change(unsent, changes.unsent) + change(gone, changes.gone) + change(waits, changes.waits);
+      return put(left > 0 ? { of, drafts, unsent, gone, waits } : null);
     });
   }
 

@@ -1767,6 +1767,15 @@ impl Session {
         self.engine.queue_again(text).map_err(err)
     }
 
+    /// Queues a text that another session of this device, which ended, gave
+    /// as `queued`, unless this one has it, and answers whether it waits here
+    /// now ([`Engine::take_over`]).
+    pub fn take_over(&mut self, text: &[u8], now_ms: f64) -> Result<bool, JsError> {
+        self.changing()
+            .take_over(text, now_ms as u64)
+            .map_err(err)
+    }
+
     /// Drops the text of `send_id` (16 bytes) if one still waits to be
     /// sent, and answers what to keep beside the state of that, as
     /// [`Session::take`] gives as `queued`; undefined where none does.

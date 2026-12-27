@@ -229,6 +229,7 @@ import {
   type Expired,
   type Held,
   type WrittenBy,
+  type Waits,
   type WrittenChanges,
   type Damage,
   type BlockedEntry,
@@ -240,6 +241,7 @@ import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } 
 import { Helpers, type HelperEntry } from "./helpers";
 import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
+import { queuedText } from "./queuedText";
 import { end, Saver, type Keep } from "./saver";
 import { GIVEN, NO_PART, NOT_LOADED, NOT_WHOLE, type Given, type GivenFiles } from "./given";
 import { heardState } from "./host";
@@ -797,6 +799,7 @@ function giveUpUnstored() {
     // Gone already, or taken back.
     if (!done) continue;
     saver.found([{ place: where, text: b64(done) }]);
+    along.waits[sendId] = null;
     at.screen.notice = edit ? EDIT_NOT_STORED : NOT_STORED;
     if (edit) {
       keepEdit(key, notSent(edit, EDIT_NOT_STORED));
@@ -864,7 +867,13 @@ lockChannel.onmessage = () => stale();
 /// runs, so they can tell whether what it was sending still goes.
 const TAB = crypto.randomUUID();
 const tabLock = (tab: string) => `moose-tab-${tab}`;
-void navigator.locks.request(tabLock(TAB), () => new Promise(() => {}));
+/// Resolves once it holds that lock.
+const running = new Promise<void>((holds) => {
+  void navigator.locks.request(tabLock(TAB), () => {
+    holds();
+    return new Promise(() => {});
+  });
+});
 
 /// Tells the other tabs the key of a message that wasn't sent, once this one
 /// sends it again or removes it.
@@ -2880,6 +2889,7 @@ function afterOwn(c: Conn, session: Session) {
   const events = JSON.parse(json) as EngineEvent[];
   views.gave(session, events, viewMoved);
   const ws = c.socket;
+  keepWaits(c.host, queued);
   saver.took(
     session,
     c.host,
@@ -5235,6 +5245,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   c.screen.spans = {};
   c.screen.view = viewOf(session);
   if (!c.community) {
+    takeUp(c.host, session);
     showUnsent(c.host, c.screen, session);
     showEdits(c.host, c.screen, session);
   }
@@ -5857,17 +5868,19 @@ let writtenAs: string | null = null;
 /// beside it, may hold still (store.ts `Written`), by their send ids.
 const gone = new Map<string, Gone>();
 /// Whether every place has started without those: what this tab saves from
-/// then on no longer holds them.
+/// then on no longer holds them. Only then does it take over what tabs that
+/// end leave (`ended`).
 let opened = false;
 
 function nothing(): Required<WrittenChanges> {
-  return { drafts: {}, unsent: {}, gone: {} };
+  return { drafts: {}, unsent: {}, gone: {}, waits: {} };
 }
 
 const over = (was: Required<WrittenChanges>, now: Required<WrittenChanges>): Required<WrittenChanges> => ({
   drafts: { ...was.drafts, ...now.drafts },
   unsent: { ...was.unsent, ...now.unsent },
   gone: { ...was.gone, ...now.gone },
+  waits: { ...was.waits, ...now.waits },
 });
 
 const isNothing = (changes: Required<WrittenChanges>) => Object.values(changes).every((by) => Object.keys(by).length === 0);
@@ -5954,7 +5967,7 @@ async function othersRun(): Promise<boolean> {
 /// out may have arrived, and under the new keys the server wouldn't know it
 /// again.
 async function notSentBy(was: string): Promise<Required<WrittenChanges>> {
-  const written = await store!.written(was);
+  const written = { ...(await store!.written(was)), waits: {} };
   for (const [key, kept] of Object.entries(written.unsent)) {
     const now = failed(kept);
     if (kept.request.sendId) now.pending.unsure = true;
@@ -6071,6 +6084,8 @@ function forgetKept(place: string) {
         for (const key of Object.keys(drafts)) if (here(key)) erased.drafts[key] = null;
         const messages = { ...kept.unsent, ...carried.unsent };
         for (const [key, x] of Object.entries(messages)) if (x?.where === place) erased.unsent[key] = null;
+        const waits = { ...kept.waits, ...carried.waits };
+        for (const [id, x] of Object.entries(waits)) if (x?.place === place) erased.waits[id] = null;
         along = over(erased, along);
         keepSoon();
       })
@@ -6078,6 +6093,7 @@ function forgetKept(place: string) {
   }
   for (const key of Object.keys(along.drafts)) if (here(key)) along.drafts[key] = null;
   for (const [key, x] of Object.entries(along.unsent)) if (x?.where === place) along.unsent[key] = null;
+  for (const [id, x] of Object.entries(along.waits)) if (x?.place === place) along.waits[id] = null;
   for (const [key, x] of unsent) if (x.where === place) unsent.delete(key);
   for (const written of [typed, keptEdits, lost]) for (const key of written.keys()) if (here(key)) written.delete(key);
   (history ?? held)?.forget(place);
@@ -6751,7 +6767,25 @@ function keepUnsent(where: string, pending: PendingMessage, { files: _, draft, .
 function became(sendId: string, how: Gone) {
   gone.set(sendId, how);
   along.gone[sendId] = how;
+  along.waits[sendId] = null;
   keepSoon();
+}
+
+/// Keeps what the engine at `place` says of the texts it is to send, in the
+/// write its sending waits for.
+function keepWaits(place: string, texts: Uint8Array[]) {
+  for (const text of texts) {
+    const its = queuedText(text);
+    if (!its) continue;
+    const id = b64(its.sendId);
+    if (its.done) {
+      along.waits[id] = null;
+      continue;
+    }
+    const message = [...unsent].find(([, kept]) => kept.request.sendId === id)?.[0];
+    const edit = message === undefined ? [...keptEdits].find(([, kept]) => kept.sendId === id)?.[0] : undefined;
+    along.waits[id] = { place, tab: TAB, text: b64(text), ...(message !== undefined && { message }), ...(edit !== undefined && { edit }) };
+  }
 }
 
 /// Forgets what was kept of message `key`: it arrived, or was removed. An
@@ -6790,9 +6824,10 @@ async function claim(key: string, remove = false): Promise<boolean> {
   // Not stored, as the disk is full: no other tab knows of it.
   if (carried.unsent[key]) return true;
   const taken = await store
-    .changeUnsent(of, (all, _drafts, gone) => {
+    .changeUnsent(of, (all, _drafts, gone, waits) => {
       const kept = all[key];
       if (!kept?.pending.failed) return false;
+      if (kept.request.sendId) delete waits[kept.request.sendId];
       if (remove) {
         delete all[key];
         // An account another tab saved may still send it.
@@ -6822,23 +6857,96 @@ function watch(tab: string) {
     .catch((error: unknown) => console.error("moose: messages of another tab not looked at:", error));
 }
 
-/// A tab has closed: what it was still sending wasn't sent, unless this
-/// tab's engine has it too.
+/// Tabs that ended before this one had started.
+const endedEarly = new Set<string>();
+
+/// Watches every other tab, those that start later too, once this one has
+/// started: `waits` is what the device kept to be sent as it did.
+async function watchTabs(waits: Record<string, Waits>) {
+  for (const tab of [...endedEarly]) {
+    endedEarly.delete(tab);
+    watch(tab);
+  }
+  for (const { tab } of Object.values(waits)) if (tab !== TAB) watch(tab);
+  // Whichever of two tabs looks first, the other finds it or is told of it.
+  await running;
+  editsChannel.postMessage({ tab: TAB, keys: [] });
+  const { held = [] } = await navigator.locks.query();
+  for (const { name } of held) if (name?.startsWith(tabLock("")) && name !== tabLock(TAB)) watch(name.slice(tabLock("").length));
+}
+
+/// What this tab took over for a place that has no engine yet, by send id.
+const owed = new Map<string, Waits>();
+
+/// Gives `session`, the engine at `place`, what this tab took over for it.
+/// The server stores a text sent before only once, by its send id.
+function takeUp(place: string, session: Session) {
+  for (const [id, { place: at, text, message, edit }] of [...owed]) {
+    if (at !== place) continue;
+    owed.delete(id);
+    const row = message === undefined ? undefined : unsent.get(message);
+    const lists = Object.values(placeKnown(place)?.screen.messages ?? {});
+    const shown = !!row?.pending.ref && lists.some((list) => list.some((m) => m.ref === row.pending.ref));
+    try {
+      if (!shown && session.take_over(unb64(text), Date.now())) continue;
+    } catch (error) {
+      console.error("moose: what another tab was sending couldn't be taken over:", error);
+      along.waits[id] = null;
+      if (row) keepUnsent(row.where, { ...row.pending, failed: true }, row.request);
+      const its = edit === undefined ? undefined : keptEdits.get(edit);
+      if (its) keepEdit(edit!, notSent(its));
+      continue;
+    }
+    // It arrived.
+    if (message !== undefined) settled(message, "arrived");
+    if (edit !== undefined) keepEdit(edit, null);
+    became(id, "arrived");
+  }
+}
+
+/// A tab has closed: this one goes on with what it was still sending, unless
+/// another tab does. What can't be told to be the same message again wasn't
+/// sent.
 async function ended(tab: string) {
   watched.delete(tab);
   const of = me?.identity;
-  if (!store || !of) return;
+  if (!store || !of || !opened) {
+    endedEarly.add(tab);
+    return;
+  }
   await keepNow();
+  const taken = new Map<string, Waits>();
   const edits = [...keptEdits].flatMap(([key, edit]) => (edit.tab === tab ? [key] : []));
-  const left = await store.changeUnsent(of, (all, drafts) => {
-    for (const [key, kept] of Object.entries(all)) if (kept.tab === tab) all[key] = failed(kept);
+  const left = await store.changeUnsent(of, (all, drafts, gone, waits) => {
+    for (const [id, its] of Object.entries(waits)) {
+      if (its.tab !== tab) continue;
+      // Given up, made again or gone since, it isn't sent.
+      const still = (kept: { tab?: string } | undefined, sendId: string | undefined) => kept?.tab === tab && sendId === id;
+      const row = its.message === undefined ? null : all[its.message];
+      const edit = its.edit === undefined ? null : (drafts[its.edit] as KeptEdit | undefined);
+      const goes =
+        !!(saved?.servers[its.place] ?? saved?.spaces[its.place]) &&
+        !gone[id] &&
+        (row === null || (!row?.pending.failed && still(row, row?.request.sendId))) &&
+        (edit === null || (still(edit, edit?.sendId) && !arrivedHere(its.edit!, edit?.sent) && !editedGone(placeOfKey(its.edit!), its.edit!, edit!.ref)));
+      if (!goes) {
+        delete waits[id];
+        continue;
+      }
+      const mine = { ...its, tab: TAB };
+      waits[id] = mine;
+      taken.set(id, mine);
+    }
+    for (const [key, kept] of Object.entries(all)) {
+      if (kept.tab === tab) all[key] = taken.has(kept.request.sendId ?? "") ? { ...kept, tab: TAB } : failed(kept);
+    }
     for (const [key, edit] of Object.entries(drafts)) {
       if (edit.tab !== tab) continue;
       edits.push(key);
       if (arrivedHere(key, edit.sent)) {
         delete drafts[key];
         if (edit.sendId) became(edit.sendId, "arrived");
-      } else drafts[key] = notSent(edit as KeptEdit);
+      } else drafts[key] = taken.has(edit.sendId ?? "") ? { ...edit, tab: TAB } : notSent(edit as KeptEdit);
     }
     return { unsent: all, drafts };
   });
@@ -6846,6 +6954,31 @@ async function ended(tab: string) {
   // (`takeNewKeys`).
   if (!left || me?.identity !== of) return;
   const { unsent: now, drafts } = left;
+  const places = new Set<string>();
+  for (const [id, its] of taken) {
+    owed.set(id, its);
+    places.add(its.place);
+    if (its.message !== undefined) unsent.set(its.message, now[its.message]);
+    if (its.edit !== undefined) keptEdits.set(its.edit, drafts[its.edit] as KeptEdit);
+  }
+  const open = [...places].flatMap((place) => sessionOf(place) ?? []);
+  for (const place of places) {
+    const at = sessionOf(place);
+    if (at) takeUp(place, at.session);
+  }
+  // As that left them: some had arrived.
+  for (const { message, edit } of taken.values()) {
+    if (message !== undefined) {
+      const kept = unsent.get(message);
+      if (kept) now[message] = kept;
+      else delete now[message];
+    }
+    if (edit !== undefined) {
+      const kept = keptEdits.get(edit);
+      if (kept) drafts[edit] = kept;
+      else delete drafts[edit];
+    }
+  }
   editsLeft([...new Set(edits)], drafts);
   for (const [key, was] of [...unsent]) {
     if (was.tab !== tab) continue;
@@ -6866,7 +6999,27 @@ async function ended(tab: string) {
     if (row) row.failed = kept.pending.failed;
     if (kept.tab) watch(kept.tab);
   }
+  // Those this tab never showed, as they were written in the other.
+  const mine = new Set([...taken.values()].map(({ message }) => message));
+  for (const [key, kept] of Object.entries(now)) {
+    if (!mine.has(key) && (kept.tab || !kept.pending.failed || unsent.has(key) || along.unsent[key] === null)) continue;
+    unsent.set(key, kept);
+    elsewhere.delete(key);
+    const screen = sessionOf(kept.where)?.screen;
+    if (!screen || screen.pending.some((p) => p.key === key || (p.ref && p.ref === kept.pending.ref))) continue;
+    const { ref } = kept.pending;
+    if (ref && Object.values(placeKnown(kept.where)?.screen.messages ?? {}).some((list) => list.some((m) => m.ref === ref))) settled(key, "arrived");
+    else screen.pending = [...screen.pending, keptRow(key, kept)].sort((a, b) => a.at - b.at);
+  }
   push();
+  for (const at of open) at.flush();
+}
+
+/// The row of a message kept on the device that this tab didn't write.
+function keptRow(key: string, { where, pending, request }: KeptUnsent): PendingMessage {
+  const files = pending.files.length > 0;
+  outgoing.set(key, { request, where, files: files ? null : [] });
+  return { ...pending, ...(files ? { filesGone: true } : {}) };
 }
 
 /// Whether the edit with ref `sent`, kept under `key`, is among the messages
@@ -6960,10 +7113,8 @@ function showUnsent(where: string, screen: { pending: PendingMessage[] }, sessio
   }
   for (const [key, kept] of unsent) {
     if (kept.where !== where || rows.some((p) => p.key === key || (p.ref && p.ref === kept.pending.ref))) continue;
-    const files = kept.pending.files.length > 0;
-    rows.push({ ...kept.pending, ...(files ? { filesGone: true } : {}) });
-    outgoing.set(key, { request: kept.request, where, files: files ? null : [] });
-    if (kept.tab) watch(kept.tab);
+    rows.push(keptRow(key, kept));
+    if (kept.tab && kept.tab !== TAB) watch(kept.tab);
   }
   screen.pending = rows.sort((a, b) => a.at - b.at);
 }
@@ -7640,6 +7791,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.screen.view = viewOf(s.session);
   notePeople(s);
   const screen = s.of === null ? s.screen : (conns.get(s.of)?.screen ?? s.screen);
+  takeUp(s.of ?? s.key, s.session);
   showUnsent(s.key, screen, s.session);
   showEdits(s.key, screen, s.session);
   showKept(s.key, s);
@@ -7672,6 +7824,7 @@ function spaceGave(c: Conn, s: Space, session: Session) {
   const events = JSON.parse(json) as EngineEvent[];
   views.gave(session, events, viewMoved);
   const ws = c.socket;
+  keepWaits(s.of ?? s.key, queued);
   saver.took(
     session,
     s.of ?? s.key,
@@ -13936,6 +14089,10 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
   whoAmI(s);
   confirmed.clear();
   if (was && KEEP_HISTORY) writtenAs = was;
+  // Under the old keys, what waited goes no more.
+  along.waits = {};
+  carried.waits = {};
+  owed.clear();
 }
 
 /// The account's name at this device's home, from its document until the
@@ -16228,6 +16385,7 @@ async function finishAccount(state: Saved, session: { token: string }) {
   }
   // No state saved before this one holds a text still to be sent.
   opened = true;
+  void watchTabs({}).catch((error: unknown) => console.error("moose: the other tabs aren't watched:", error));
   // Whoever moved here is in.
   await forgetMoveTries(await triesOf(keysOf(state).document));
 }
@@ -16387,8 +16545,11 @@ async function openAccount(step?: string): Promise<Opened> {
   writtenAs = null;
   along = nothing();
   carried = nothing();
+  owed.clear();
+  let waits: Record<string, Waits> = {};
   if (KEEP_HISTORY) {
     const written = await store.written(me!.identity);
+    waits = written.waits;
     for (const [key, kept] of Object.entries(written.unsent)) unsent.set(key, kept);
     for (const [id, how] of Object.entries(written.gone)) gone.set(id, how);
     for (const [key, edit] of Object.entries(written.drafts)) if (edit.ref) keptEdits.set(key, edit as KeptEdit);
@@ -16417,6 +16578,7 @@ async function openAccount(step?: string): Promise<Opened> {
     }
   }
   opened = true;
+  void watchTabs(waits).catch((error: unknown) => console.error("moose: the other tabs aren't watched:", error));
   if (moved !== null) atWork();
   else
     settled.then(atWork, (error: unknown) => {
