@@ -187,6 +187,8 @@ export type Request =
   | { op: "sendAgain" | "discard"; key: string; conversation?: string }
   /// Fetches the newest replies of the thread `root` roots in `channel`.
   | { op: "openThread"; channel: number; root: number }
+  /// That thread isn't shown any more.
+  | { op: "closeThread"; community: string; channel: number; root: number }
   /// Replaces `channel`'s pinned messages (newest pin first); needs
   /// Manage Messages.
   | { op: "setPins"; channel: number; pins: ThreadRef[] }
@@ -237,7 +239,8 @@ export type Request =
   /// once, its progress showing in `uploads`.
   /// `batch`: those chosen at once, so that what is too large is named together.
   /// `size`: a picture's or video's, in pixels, where the page could tell.
-  | { op: "attach"; channel: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
+  /// `root`: the thread it is for, by its first message.
+  | { op: "attach"; channel: number; root?: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
   /// Uploads the files `ids` in the composer again, with or without their
   /// hidden data.
   | { op: "cleanUploads"; ids: string[]; clean: boolean }
@@ -1299,6 +1302,8 @@ export interface PendingMessage {
 export interface UploadChip {
   id: string;
   channel: number;
+  /// The thread it was added in, by its first message.
+  root?: number;
   name: string;
   type: string;
   size: number;
@@ -1375,8 +1380,12 @@ export interface Screen {
   former: Record<string, Former>;
   /// Each channel's unread messages, for channels that have any.
   badges: Record<number, Badge>;
-  /// Messages fetched by id for a channel's pins, beside its pages.
+  /// Messages fetched by id for a channel's pins or an open thread, beside
+  /// its pages.
   loaded: Record<number, ChatMessage[]>;
+  /// The open thread whose first message is known to be deleted or over, as
+  /// `channel:root`. One that only isn't here is fetched.
+  goneThread: string | null;
   /// Each channel's pinned messages, newest pin first, as the newest pin
   /// list of a member who may manage messages has them.
   pins: Record<number, ThreadRef[]>;

@@ -1,7 +1,7 @@
 // The list of messages on a history of 100,000, in a real browser: the page
 // as it is, on a made-up worker (tests/fake/client.ts), with no server.
 
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
@@ -21,7 +21,7 @@ let origin: string;
 /// channel's, under theirs.
 const COUNTED: [file: string, row: string, key: string][] = [
   ["/log/MessageRow.tsx", "export const MessageRow = memo(function MessageRow(props: RowProps) {", "props.k"],
-  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <button className={here", "m.name"],
+  ["/src/App.tsx", "  onPick: (id: string) => void;\n}) {\n  return (\n    <button data-member={m.id} className={here", "m.name"],
   ["/src/App.tsx", "  onShow: (id: number) => void;\n}) {", "name"],
 ];
 
@@ -207,6 +207,167 @@ test("words for a thread stay out of the channel once the thread's first message
   await expect(field).toHaveValue("");
 });
 
+test("a thread stays open while its first message is fetched again, and takes words once that is here", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  await page.locator('[data-message="30"]').hover();
+  await page.getByRole("button", { name: "Reply in thread" }).click();
+  const field = page.locator(".composer textarea");
+  await expect(field).toHaveAccessibleName("Reply in thread");
+  await field.fill("only for the thread");
+  // As after the connection's engine started again: only newer ones are here.
+  await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake & { aside?: unknown } };
+    fake.aside = fake.screen.messages[1];
+    fake.set({ messages: { ...fake.screen.messages, 1: fake.screen.messages[1].filter((m) => m.id !== 30) } });
+  });
+  await expect(field).toBeDisabled();
+  await expect(field).toHaveAttribute("placeholder", "Opening the thread…");
+  await expect(field).toHaveValue("only for the thread");
+  await expect(page.getByText("isn't here any more")).toHaveCount(0);
+  await page.evaluate(() => {
+    const { fake } = window as unknown as { fake: Fake & { aside?: unknown } };
+    fake.set({ messages: { ...fake.screen.messages, 1: fake.aside as never } });
+  });
+  await expect(field).toBeEnabled();
+  await expect(field).toHaveValue("only for the thread");
+  await field.press("Enter");
+  await expect(page.locator("[data-message]", { hasText: "only for the thread" })).toHaveCount(1);
+});
+
+test("a file added in a thread waits there, and no message of the channel takes it along", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  const field = page.locator(".composer textarea");
+  const waiting = page.getByRole("list", { name: "Files to send" }).getByRole("listitem");
+  const lost = page.getByText(/has to be chosen again|have to be chosen again/);
+  const start = async () => {
+    await page.locator('[data-message="30"]').hover();
+    await page.getByRole("button", { name: "Reply in thread" }).click();
+    await expect(field).toHaveAccessibleName("Reply in thread");
+  };
+  const channel = async () => {
+    await page.getByRole("navigation", { name: "Channels" }).getByRole("button", { name: "general" }).click();
+    await expect(field).toHaveAccessibleName("Message #general");
+  };
+  await start();
+  await page.locator('.composer input[type="file"]').setInputFiles({ name: "chosen.txt", mimeType: "text/plain", buffer: Buffer.from("x") });
+  await expect(waiting).toHaveCount(1);
+  // One dropped on the window, and one pasted.
+  await field.evaluate((el) => {
+    for (const [type, name] of [["drop", "dropped.txt"], ["paste", "pasted.txt"]]) {
+      const data = new DataTransfer();
+      data.items.add(new File(["x"], name, { type: "text/plain" }));
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, type === "drop" ? "dataTransfer" : "clipboardData", { value: data });
+      el.dispatchEvent(event);
+    }
+  });
+  await expect(waiting).toHaveCount(3);
+  await field.fill("for the thread");
+
+  await channel();
+  await expect(waiting).toHaveCount(0);
+  await expect(lost).toHaveCount(0);
+  await field.fill("for all");
+  await field.press("Enter");
+  const all = page.locator("[data-message]", { hasText: "for all" });
+  await expect(all).toHaveCount(1);
+  await expect(all).not.toContainText(".txt");
+  // One of the channel's own is not the thread's either.
+  await page.locator('.composer input[type="file"]').setInputFiles({ name: "general.txt", mimeType: "text/plain", buffer: Buffer.from("x") });
+  await expect(waiting).toHaveCount(1);
+
+  await start();
+  await expect(waiting).toHaveCount(3);
+  await expect(lost).toHaveCount(0);
+  await expect(field).toHaveValue("for the thread");
+  await field.press("Enter");
+  const reply = page.locator("[data-message]", { hasText: "for the thread" });
+  for (const name of ["chosen.txt", "dropped.txt", "pasted.txt"]) await expect(reply).toContainText(name);
+  await expect(reply).not.toContainText("general.txt");
+  await channel();
+  await expect(waiting).toHaveCount(1);
+  await expect(waiting).toContainText("general.txt");
+});
+
+test("what can't be shown is tried again by every button that says so, and shows once it can be", async ({ page }) => {
+  await open(page, "n=30");
+  const composer = page.getByRole("textbox", { name: "Message #general" });
+  const again = page.getByRole("button", { name: "Try again" });
+  /// Presses it while nothing is mended, then once it is.
+  const tried = async (failed: Locator, mend: () => Promise<unknown>) => {
+    await expect(failed).toBeVisible();
+    await again.click();
+    await expect(failed).toBeVisible();
+    await mend();
+    await again.click();
+    await expect(failed).toHaveCount(0);
+    await expect(composer).toBeVisible();
+  };
+  const home = {
+    ...{ friends: [], requests: [], asked: [], conversations: [], conversation: null, dmsAtHome: true, devices: [] },
+    ...{ address: "alex@example.com", displayName: "Alex Reyes", moved: null, notice: null, passwordChanged: null, newSignIns: null },
+    ...{ heardMove: null, heardKeys: false, listsChangedAt: null, listsFrom: null, lacking: null, signedOut: [] },
+  };
+  const set = (change: object) => page.evaluate((change) => (window as unknown as { fake: { set: (change: object) => void } }).fake.set(change), change);
+
+  // The notices over the chat, then those that stand by themselves.
+  await set({ home: { ...home, keyDoubts: [null] } });
+  await tried(page.getByText("A notice can't be shown."), () => set({ home }));
+  await set({ home: { ...home, passwordChanged: { at: 1, device: null, ids: null } } });
+  await tried(page.getByText("A notice can't be shown."), () => set({ home }));
+
+  // A dialog.
+  await tell(page, (fake) => {
+    const { view } = fake.screen;
+    fake.set({ reports: [], view: { ...view!, community: { ...view!.community!, permissions: 2 ** 40 - 1, moderates: true } } });
+  });
+  await page.getByRole("button", { name: "Reports" }).click();
+  await expect(page.getByRole("dialog", { name: "Reports" })).toBeVisible();
+  await set({ reports: [null] });
+  await tried(page.getByRole("dialog", { name: "This can't be shown" }), () => set({ reports: [] }));
+  await expect(page.getByRole("dialog", { name: "Reports" })).toBeVisible();
+  await page.keyboard.press("Escape");
+
+  // The app itself.
+  const servers = await page.evaluate(() => (window as unknown as { fake: Fake }).fake.screen.servers);
+  await set({ servers: null });
+  await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
+  await tried(page.getByRole("heading", { name: "Something went wrong" }), () => set({ servers }));
+});
+
+test("a member who can't be shown takes only their own row, which says who they are", async ({ page }) => {
+  await open(page, "n=30&members=30");
+  await allListed(page, 30);
+  const list = page.locator("aside.members");
+  const change = (bad: boolean) =>
+    page.evaluate((bad) => {
+      const { fake } = window as unknown as { fake: Fake };
+      const { view } = fake.screen;
+      const { community } = view!;
+      const members = community!.members.map((m) => (m.name === "Member 13" ? { ...m, alike: bad, address: (bad ? {} : "member13@example.com") as string } : m));
+      fake.set({ view: { ...view!, community: { ...community!, members } } });
+    }, bad);
+  await change(true);
+  await expect(list.locator(".member")).toHaveCount(29);
+  await expect(list.getByRole("listitem")).toHaveCount(30);
+  await expect(list.getByRole("listitem").filter({ hasText: /^Member 13$/ })).toBeVisible();
+  await change(false);
+  await expect(list.locator(".member")).toHaveCount(30);
+});
+
+test("members far down the list come though the conversation scrolls by itself all the while", async ({ page }) => {
+  test.slow();
+  await page.addInitScript(() => {
+    let up = false;
+    setInterval(() => {
+      const log = document.querySelector(".messages");
+      if (log) log.scrollTop = log.scrollHeight - log.clientHeight - ((up = !up) ? 40 : 0);
+    }, 100);
+  });
+  await page.goto(`${origin}?n=300&members=2000`);
+  await expect(page.locator("aside.members .member")).toHaveCount(2000, { timeout: 60_000 });
+});
+
 test("a time past the days there are is still written, in a conversation and in a search", async ({ page }) => {
   await open(page, "n=30");
   await tell(page, (fake) => fake.arrive({ text: "from far away", serverTime: 1e15 }));
@@ -283,6 +444,31 @@ test("in a large community only what changed is drawn again, and every member st
     await settled(page);
     expect(await page.evaluate(() => document.activeElement?.closest(".member")?.querySelector(".member-name")?.textContent)).toBe(name);
   }
+  // Whoever stands first in their part of the list leaves, time after time;
+  // then they themselves come online, and stand elsewhere.
+  const focused = () => page.evaluate(() => document.activeElement?.closest(".member")?.getAttribute("title") ?? null);
+  const address = (await focused())!;
+  for (let i = 0; i < 40; i++) {
+    const left = await tell(page, (fake) => {
+      const at = document.activeElement!.closest(".member")!;
+      const first = at.closest(".member-run")!.querySelector(".member")!;
+      if (first === at) return false;
+      const { view } = fake.screen;
+      const { community } = view!;
+      fake.set({ view: { ...view!, community: { ...community!, members: community!.members.filter((m) => m.address !== first.getAttribute("title")) } } });
+      return true;
+    });
+    if (!left) break;
+    await settled(page);
+    expect(await focused()).toBe(address);
+  }
+  await tell(page, (fake) => {
+    const at = document.activeElement!.closest(".member")!.getAttribute("title");
+    const { view } = fake.screen;
+    const { community } = view!;
+    fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m) => (m.address === at ? { ...m, online: true } : m)) } } });
+  });
+  await expect(list.getByRole("region", { name: /^Online/ }).locator(`[title="${address}"]`)).toBeFocused();
 });
 
 test("a screen reader reaches each of 5,000 members by name", async ({ page }) => {

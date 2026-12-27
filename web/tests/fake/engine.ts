@@ -164,6 +164,11 @@ class Engine {
   }
   inherit_names_keys() {}
   relay_through() {}
+  /// The threads asked for, by their first message, each time.
+  threads: number[] = [];
+  load_thread(_channel: number, root: number) {
+    this.threads.push(root);
+  }
   /// The messages asked for by id, each time.
   asked: number[][] = [];
   load_messages(_channel: number, ids: string) {
@@ -272,7 +277,7 @@ function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "idles" || name === "asked" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
+      if (name === "texts" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");

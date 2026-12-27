@@ -1,6 +1,6 @@
 // Work that can wait, such as rows far from the screen, done in small steps
 // while nothing else goes on: not while somebody types, points or scrolls,
-// nor while messages arrive.
+// nor while messages arrive. A list that scrolls by itself is nobody's doing.
 
 /// How long nothing must have happened: by the person's hand, and on the
 /// screen by itself.
@@ -24,7 +24,7 @@ export const stirred = () => (news = performance.now());
 function listen() {
   if (listening) return;
   listening = true;
-  for (const type of ["keydown", "pointerdown", "wheel", "touchmove", "scroll", "input"]) {
+  for (const type of ["keydown", "pointerdown", "wheel", "touchmove"]) {
     addEventListener(type, touched, { capture: true, passive: true });
   }
 }

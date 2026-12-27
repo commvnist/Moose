@@ -206,6 +206,7 @@ const screen: Screen = {
   badges: UNREAD ? { 1: { count: UNREAD, mentions: 0 } } : {},
   former: {},
   loaded: {},
+  goneThread: null,
   pins: { 1: [], 2: [] },
   pending: [],
   uploads: [],
@@ -388,7 +389,7 @@ async function serve(r: Request): Promise<unknown> {
       const id = crypto.randomUUID();
       const { name, type, size } = r.file;
       const room = r.size && roomFor(r.size.width, r.size.height);
-      screen.uploads = [...screen.uploads, { id, channel: of, name, type, size, ...(room ? { room } : {}), sent: size, total: size, ready: true, clean: r.clean ?? true }];
+      screen.uploads = [...screen.uploads, { id, channel: of, ...(r.root !== undefined ? { root: r.root } : {}), name, type, size, ...(room ? { room } : {}), sent: size, total: size, ready: true, clean: r.clean ?? true }];
       push();
       return id;
     }
@@ -520,6 +521,7 @@ const fake = {
   remove(id: number) {
     gone.add(id);
     screen.messages[1] = screen.messages[1].filter((m) => m.id !== id);
+    screen.goneThread = `1:${id}`;
     reading(1).forget(id);
     push();
   },

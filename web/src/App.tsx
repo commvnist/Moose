@@ -35,7 +35,7 @@ import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { WorkerError } from "./client";
 import { client, profiles } from "./session";
 import { takeBack } from "./Deleting";
-import { DialogPart, ErrorBoundary, Part, Row } from "./ErrorBoundary";
+import { DialogPart, ErrorBoundary, Part, Row, type Retry } from "./ErrorBoundary";
 import { Avatar } from "./ui/Avatar";
 import { ask, withdraw } from "./ui/ask";
 import { Centered, Logo } from "./ui/Card";
@@ -2561,10 +2561,10 @@ function Shell({
 }
 
 /// Stands where a notice would: it may have been one about the account.
-const noticesFailed = (retry: () => void) => (
+const noticesFailed = (retry: Retry) => (
   <div className="banner" role="alert">
     <p>A notice can't be shown.</p>
-    <button type="button" onClick={retry}>
+    <button type="button" onClick={() => retry()}>
       Try again
     </button>
   </div>
@@ -3041,6 +3041,11 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   usePlace(channel ? { host: screen.host, channel: channel.id } : null);
   useBack(useOnePane() && pane === "main", () => setPane("list"));
   useBack(thread !== null, () => setThread(null));
+  // While it shows, the worker brings its first message wherever that is.
+  useEffect(() => {
+    if (!thread) return;
+    return () => quietly(client.request({ op: "closeThread", community: screen.host, ...thread }));
+  }, [thread?.channel, thread?.root]);
   useTitle(community ? (channel ? `#${channel.name} · ${community.name}` : community.name) : null, unreadCount(screen));
   useChannelKeys(
     useMemo(() => groups.flatMap((g) => g.channels).filter((c) => c.kind === "text").map((c) => c.id), [groups]),
@@ -3324,6 +3329,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
                 pins: screen.pins[channel.id] ?? null,
                 loaded: screen.loaded[channel.id] ?? NO_MESSAGES,
                 root: thread?.channel === channel.id ? thread.root : null,
+                gone: thread !== null && screen.goneThread === `${thread.channel}:${thread.root}`,
                 onThread: (root) => {
                   setThread(root === null ? null : { channel: channel.id, root });
                   if (root !== null) orSay(client.request({ op: "openThread", channel: channel.id, root }));
@@ -3501,14 +3507,44 @@ const RUN = 16;
 const AT_FIRST = 50;
 const IN_A_STEP = 6;
 
-/// `members` in runs. A run begins at a member whose id says so, so that when
-/// someone comes or goes no other run changes and its rows stay the same
-/// elements.
-function runs(members: Member[]): { key: string; from: number; run: Member[] }[] {
+/// The run each member of a list stood in last, by id, and how many runs
+/// there have been.
+interface Stood {
+  in: Map<string, string>;
+  made: number;
+}
+
+/// `members` in runs. Whoever stood in a run stays in it while others come
+/// and go, whoever leaves: a row put in another would be a new element, and
+/// take the focus with it. Someone new joins the run they come into, or begins
+/// one, as their id says, between two or in one grown long.
+function runs(members: Member[], stood: Stood): { key: string; from: number; run: Member[] }[] {
   const out: { key: string; from: number; run: Member[] }[] = [];
+  const begun = new Set<string>();
+  const were = members.map((m) => stood.in.get(m.id));
+  // One who went on alone to where others stand, as by a new name, is as new.
+  const before = were.map((key, i) => (key !== were[i - 1] && key !== were[i + 1] && were.indexOf(key) !== were.lastIndexOf(key) ? undefined : key));
+  // For each, the run of the next who stood in one.
+  const next: (string | undefined)[] = [];
+  for (let i = members.length - 1, key: string | undefined; i >= 0; i--) next[i] = key = before[i] ?? key;
   members.forEach((m, from) => {
-    if (from === 0 || parseInt(m.id.slice(-6), 16) % RUN === 0) out.push({ key: from === 0 ? "first" : m.id, from, run: [m] });
-    else out[out.length - 1].run.push(m);
+    const last = out.at(-1);
+    let key = before[from];
+    if (key === undefined) {
+      const between = next[from] !== last?.key;
+      const begins = !last || ((between || last.run.length >= 3 * RUN) && parseInt(m.id.slice(-6), 16) % RUN === 0);
+      const joins = last ? last.key : next[from];
+      key = begins && (last || joins === undefined) ? undefined : joins;
+    }
+    // Its others stand elsewhere, with other runs between.
+    if (last && key !== last.key && key !== undefined && begun.has(key)) key = last.key;
+    key ??= `run ${stood.made++}`;
+    if (key === last?.key) last.run.push(m);
+    else {
+      begun.add(key);
+      out.push({ key, from, run: [m] });
+    }
+    if (were[from] !== key) stood.in.set(m.id, key);
   });
   return out;
 }
@@ -3548,6 +3584,8 @@ interface RunProps {
   run: Member[];
   /// Whether it is made in full at once.
   first: boolean;
+  /// Whether one of them has the focus, so that it is needed now.
+  held: boolean;
   tally: Tally;
   nearness: Nearness;
   own: ReturnType<typeof ownState>;
@@ -3562,11 +3600,12 @@ interface RunProps {
 /// cost time at every frame. The far ones are made once it is quiet; until
 /// all are, each row says which of how many it is.
 const Run = memo(
-  function Run({ from, of, run, first, tally, nearness, own, me, contacts, blocked, onPick }: RunProps) {
+  function Run({ from, of, run, first, held, tally, nearness, own, me, contacts, blocked, onPick }: RunProps) {
     const [near, setNear] = useState(first);
     /// How many of its rows are made; without end once all were.
     const [upTo, setUpTo] = useState(() => (first || (tally.begun && tally.unmade === 0) ? Infinity : 0));
     const made = upTo === Infinity;
+    if (held && !made) setUpTo(Infinity);
     const [numbered, setNumbered] = useState(() => !(tally.begun && tally.unmade === 0 && tally.numbered === 0));
     const ref = useRef<HTMLDivElement>(null);
     /// As `near`, or about to be: each run is told where it stands at first,
@@ -3619,15 +3658,14 @@ const Run = memo(
     }, [made, numbered, tally]);
     return (
       <div ref={ref} role="presentation" className={near ? "member-run" : "member-run far"} style={made ? undefined : { minHeight: `${run.length * 2.5}rem` }}>
-        {upTo > 0 && (
-          <Row what="some members" reset={run}>
-            {run.slice(0, upTo).map((m, i) => (
-              <div key={m.id} role="listitem" aria-posinset={numbered ? from + i + 1 : undefined} aria-setsize={numbered ? of : undefined}>
+        {upTo > 0 &&
+          run.slice(0, upTo).map((m, i) => (
+            <div key={m.id} role="listitem" aria-posinset={numbered ? from + i + 1 : undefined} aria-setsize={numbered ? of : undefined}>
+              <ErrorBoundary what="a member" reset={m} fallback={() => <p className="fine">{String(nameInList(m))}</p>}>
                 <MemberRow member={m} far={!near} here={isHere(m, me, own)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
-              </div>
-            ))}
-          </Row>
-        )}
+              </ErrorBoundary>
+            </div>
+          ))}
       </div>
     );
   },
@@ -3638,7 +3676,7 @@ const Run = memo(
       (!numbers || (a.from === b.from && a.of === b.of)) &&
       a.own === b.own && a.me === b.me && a.contacts === b.contacts && a.blocked === b.blocked && a.onPick === b.onPick &&
       a.tally === b.tally && a.nearness === b.nearness &&
-      a.run.length === b.run.length && a.run.every((m, i) => m === b.run[i])
+      a.held === b.held && a.run.length === b.run.length && a.run.every((m, i) => m === b.run[i])
     );
   },
 );
@@ -3664,10 +3702,26 @@ const MemberList = memo(function MemberList({
   const own = ownState(useOwnStatus());
   const { members, roles } = community;
   const viewers = channel?.viewers;
-  const groups = useMemo(() => memberGroups(members, roles, viewers, (m) => isHere(m, me, own)), [members, roles, viewers, me, own]);
-  const blocked = useBlocked();
   // Another channel with viewers of its own is another list, begun anew.
   const list = viewers ? channel.id : null;
+  const stood = useMemo(() => new Map<string, Stood>(), [list]);
+  const groups = useMemo(
+    () =>
+      memberGroups(members, roles, viewers, (m) => isHere(m, me, own)).map((g) => {
+        if (!stood.has(g.key)) stood.set(g.key, { in: new Map(), made: 0 });
+        return { ...g, runs: runs(g.members, stood.get(g.key)!) };
+      }),
+    [members, roles, viewers, me, own, stood],
+  );
+  const blocked = useBlocked();
+  const all = useRef<HTMLDivElement>(null);
+  const held = heldIn(all.current);
+  // Whoever goes on to another part of the list, as they come online, is
+  // another element there: the focus goes with them.
+  useLayoutEffect(() => {
+    if (!held || (document.activeElement && document.activeElement !== document.body)) return;
+    [...(all.current?.querySelectorAll<HTMLElement>("[data-member]") ?? [])].find((e) => e.dataset.member === held)?.focus({ preventScroll: true });
+  });
   const [tally, nearness] = useMemo(() => [{ begun: false, unmade: 0, numbered: 0, waiting: new Set() } as Tally, new Nearness()], [list]);
   // After the runs' own, which count themselves first.
   useEffect(() => {
@@ -3675,7 +3729,7 @@ const MemberList = memo(function MemberList({
   }, [tally]);
   let before = 0;
   return (
-    <>
+    <div ref={all}>
       {groups.map((g) => (
         <section key={`${list} ${g.key}`} aria-label={`${g.title}, ${g.members.length}`}>
           <h2>
@@ -3683,17 +3737,23 @@ const MemberList = memo(function MemberList({
           </h2>
           {/* Not a ul: only li may stand in one, and no run of them. */}
           <div role="list">
-            {runs(g.members).map(({ key, from, run }) => {
+            {g.runs.map(({ key, from, run }) => {
               const first = before < AT_FIRST;
               before += run.length;
-              return <Run key={key} {...{ from, of: g.members.length, run, first, tally, nearness, own, me, contacts, blocked, onPick }} />;
+              return <Run key={key} held={!!held && run.some((m) => m.id === held)} {...{ from, of: g.members.length, run, first, tally, nearness, own, me, contacts, blocked, onPick }} />;
             })}
           </div>
         </section>
       ))}
-    </>
+    </div>
   );
 });
+
+/// The member in `list` who has the focus, by id.
+function heldIn(list: HTMLElement | null): string | undefined {
+  const at = document.activeElement;
+  return at instanceof HTMLElement && list?.contains(at) ? at.dataset.member : undefined;
+}
 
 /// `far`: from the screen, where its name and what else a screen reader says
 /// of them are enough.
@@ -3715,7 +3775,7 @@ const MemberRow = memo(function MemberRow({
   onPick: (id: string) => void;
 }) {
   return (
-    <button className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
+    <button data-member={m.id} className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
       {far ? (
         inWords(m, contacts.verified.includes(m.identity), blocked)
       ) : (
@@ -4589,13 +4649,15 @@ function Conversation({
   /// `known`: whether they are online can be told now.
   peer?: { identity: string; name: string; contacts: Contacts; keyChange: KeyChange | null; member: Member; known: boolean } | null;
   /// A community channel's threads and pins: `root` is the thread shown in
-  /// place of the channel, `onThread` opens one (null: back to the channel).
+  /// place of the channel, `onThread` opens one (null: back to the channel),
+  /// and `gone` says that its first message is known to be deleted.
   community?: {
     /// Null until the channel's pin lists are read, so a pin never
     /// replaces a list not yet known.
     pins: ThreadRef[] | null;
     loaded: ChatMessage[];
     root: number | null;
+    gone: boolean;
     onThread: (root: number | null) => void;
   };
   /// In a community: its name.
@@ -4630,12 +4692,13 @@ function Conversation({
     () => (rootId === null ? null : (shownAll.find((s) => s.message.id === rootId)?.message ?? null)),
     [shownAll, rootId],
   );
-  // Deleted while its thread is open, that stays, with what was being
-  // written in it: the channel in its place would take those words.
+  // Gone while its thread is open, for good or until it is fetched again, that
+  // stays, with what was being written in it: the channel in its place would
+  // take those words.
   const stood = useRef<ChatMessage | null>(null);
   if (found) stood.current = found;
   const root = found ?? (rootId === null ? null : stood.current);
-  const threadGone = !!root && !found;
+  const threadGone = rootId !== null && !found && community!.gone;
   const forum = channel.forum && !root;
   const threaded = !!community;
   const span = root ? null : (screen.spans[channel.id] ?? null);
@@ -4724,9 +4787,9 @@ function Conversation({
   const mayPin = threaded && community.pins !== null && channel.canManageMessages && !readOnly;
   const counts = useMemo(() => (threaded && !root ? replyCounts(all) : undefined), [threaded, root, all]);
   const held = peer?.keyChange?.hold === true;
-  // A thread whose first message isn't here yet takes nothing: it would go
-  // to the channel.
-  const maySend = channel.canSend && !readOnly && !held && (rootId === null || !!found);
+  // A thread whose first message isn't here yet, or can't be named, takes
+  // nothing: it would go to the channel.
+  const maySend = channel.canSend && !readOnly && !held && (rootId === null || !!found?.hash);
   const mayAttach = maySend && channel.canAttach;
   const ready = screen.ready.includes(channel.id);
   const awaits = screen.awaits[channel.id];
@@ -4760,7 +4823,7 @@ function Conversation({
     [members, roles, me, conversation, channel.canMentionEveryone],
   );
   const roleById = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
-  const files = screen.uploads.filter((u) => u.channel === channel.id);
+  const files = screen.uploads.filter((u) => u.channel === channel.id && (u.root ?? null) === rootId);
 
   function setPins(next: ThreadRef[]) {
     orSay(client.request({ op: "setPins", channel: channel.id, pins: next }));
@@ -5255,7 +5318,7 @@ function Conversation({
               editing={editing}
               empty={
                 <div className="empty">
-                  {threadGone ? THREAD_GONE : nothingHere(`This is the start of ${peer ? `your conversation with ${here}` : here}. Say hello!`)}
+                  {threadGone ? THREAD_GONE : rootId !== null && !found ? THREAD_OPENS : nothingHere(`This is the start of ${peer ? `your conversation with ${here}` : here}. Say hello!`)}
                 </div>
               }
               onAsk={ask}
@@ -5338,8 +5401,8 @@ function Conversation({
                       ? "Paused: read the notice above"
                       : threadGone
                         ? "You can't reply here any more"
-                        : rootId !== null && !root
-                          ? "Opening the thread…"
+                        : rootId !== null && !found?.hash
+                          ? THREAD_OPENS
                       : channel.canSend
                         ? `Message ${here}`
                         : heldBack === "approval"
@@ -5569,6 +5632,7 @@ const Post = memo(function Post({
 });
 
 const THREAD_GONE = "This thread's first message isn't here any more.";
+const THREAD_OPENS = "Opening the thread…";
 const NO_MESSAGES: ChatMessage[] = [];
 const NONE_UNHIDDEN: ReadonlySet<string> = new Set();
 const NO_PINS: ThreadRef[] = [];
