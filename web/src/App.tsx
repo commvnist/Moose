@@ -35,6 +35,7 @@ import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { WorkerError } from "./client";
 import { client, profiles } from "./session";
 import { takeBack } from "./Deleting";
+import { DialogPart, ErrorBoundary, Part, Row } from "./ErrorBoundary";
 import { Avatar } from "./ui/Avatar";
 import { ask, withdraw } from "./ui/ask";
 import { Centered, Logo } from "./ui/Card";
@@ -2481,24 +2482,28 @@ function Shell({
   return (
     <div className="shell">
       <LastSight screen={screen} />
-      <NoticeBar />
-      <ListsFrom at={screen.home?.listsFrom ? screen.home.listsFrom / 1000 : null} />
-      <KeyDoubtNotices home={screen.home} />
-      <MoveNotices home={screen.home} />
-      <AccountWarning screen={screen} />
-      <MachineNotices host={screen.home?.hostState} />
-      <NeedsOwner home={screen.home} />
-      <StrictLock screen={screen} />
-      <RecoveryNotices screen={screen} />
-      {screen.home && <HelperNotices screen={screen} home={screen.home} />}
-      <NotificationOffer client={client} screen={screen} />
-      {screen.home && <NoPassword home={screen.home} />}
+      <ErrorBoundary what="the notices" fallback={noticesFailed}>
+        <NoticeBar />
+        <ListsFrom at={screen.home?.listsFrom ? screen.home.listsFrom / 1000 : null} />
+        <KeyDoubtNotices home={screen.home} />
+        <MoveNotices home={screen.home} />
+        <AccountWarning screen={screen} />
+        <MachineNotices host={screen.home?.hostState} />
+        <NeedsOwner home={screen.home} />
+        <StrictLock screen={screen} />
+        <RecoveryNotices screen={screen} />
+        {screen.home && <HelperNotices screen={screen} home={screen.home} />}
+        <NotificationOffer client={client} screen={screen} />
+        {screen.home && <NoPassword home={screen.home} />}
+      </ErrorBoundary>
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
-      {screen.atHome && screen.home ? (
-        <Home home={screen.home} screen={screen} />
-      ) : (
-        <Chat key={screen.host} screen={screen} onJoin={() => setAdding(true)} />
-      )}
+      <Part what="the place shown" reset={screen.atHome ? null : screen.host}>
+        {screen.atHome && screen.home ? (
+          <Home home={screen.home} screen={screen} />
+        ) : (
+          <Chat key={screen.host} screen={screen} onJoin={() => setAdding(true)} />
+        )}
+      </Part>
       {joining && (!invited || invited.out !== null || taken) && (
         <JoinDialog
           host={joining.host}
@@ -2510,22 +2515,34 @@ function Shell({
       )}
       {adding && <AddServer waits={screen.joinWaits} onClose={() => setAdding(false)} />}
       <OwnSettings screen={screen} />
-      <PlaceMenu screen={screen} />
       {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
-      {screen.home && <Ringing conversations={screen.home.conversations} />}
-      <Keyboard client={client} screen={screen} />
-      {screen.home && (
-        <>
-          <PasswordChanged home={screen.home} />
-          <PasswordWaiting home={screen.home} />
-          <PasskeysChanged home={screen.home} />
-          <NewSignIns home={screen.home} keyHere={keyHere(screen)} />
-        </>
-      )}
-      <NoticeDialogs />
+      <ErrorBoundary what="a notice" fallback={noticesFailed}>
+        <PlaceMenu screen={screen} />
+        {screen.home && <Ringing conversations={screen.home.conversations} />}
+        <Keyboard client={client} screen={screen} />
+        {screen.home && (
+          <>
+            <PasswordChanged home={screen.home} />
+            <PasswordWaiting home={screen.home} />
+            <PasskeysChanged home={screen.home} />
+            <NewSignIns home={screen.home} keyHere={keyHere(screen)} />
+          </>
+        )}
+        <NoticeDialogs />
+      </ErrorBoundary>
     </div>
   );
 }
+
+/// Stands where a notice would: it may have been one about the account.
+const noticesFailed = (retry: () => void) => (
+  <div className="banner" role="alert">
+    <p>A notice can't be shown.</p>
+    <button type="button" onClick={retry}>
+      Try again
+    </button>
+  </div>
+);
 
 function initials(name: string): string {
   const words = name.split(/[\s.]+/).filter(Boolean);
@@ -3051,235 +3068,240 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   return (
     <div className="app" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
-        <header className="community">
-          <h2>{community.name}</h2>
-          <button className="icon-button" onClick={() => setOpen({ dialog: "settings" })} aria-label="Community settings" title="Community settings">
-            <SettingsIcon size={16} />
-          </button>
-        </header>
-        {(can(community.permissions, P.createInvite) || approves || community.moderates || offeredBy) && (
-          <ul className="sidebar-actions">
-            {offeredBy && (
-              <li className="channel-row">
-                <button
-                  className={offerRead === community.root ? "channel" : "channel unread"}
-                  onClick={() => {
-                    setOfferRead(community.root);
-                    void takeOver(client, community, offeredBy);
-                  }}
-                >
-                  <span className="sigil" aria-hidden="true">
-                    <ShieldCheckIcon size={16} />
-                  </span>
-                  <span className="channel-name">Become the owner…</span>
-                </button>
-              </li>
-            )}
-            {can(community.permissions, P.createInvite) && (
-              <li className="channel-row">
-                <button className="channel" onClick={() => setOpen({ dialog: "invite" })}>
-                  <span className="sigil" aria-hidden="true">
-                    <UsersIcon size={16} />
-                  </span>
-                  <span className="channel-name">Invite people</span>
-                </button>
-              </li>
-            )}
-            {approves && (
-              <li className="channel-row">
-                <button className={waiting ? "channel unread" : "channel"} onClick={() => setOpen({ dialog: "waiting" })}>
-                  <span className="sigil" aria-hidden="true">
-                    <ShieldCheckIcon size={16} />
-                  </span>
-                  <span className="channel-name">New members</span>
-                  {waiting > 0 && (
-                    <>
-                      <span className="visually-hidden">{` (${waiting} waiting)`}</span>
-                      <Count n={waiting} />
-                    </>
-                  )}
-                </button>
-              </li>
-            )}
-            {community.moderates && (
-              <li className="channel-row">
-                <button className={screen.reports?.length ? "channel unread" : "channel"} onClick={() => setOpen({ dialog: "reports" })}>
-                  <span className="sigil" aria-hidden="true">
-                    <FlagIcon size={16} />
-                  </span>
-                  <span className="channel-name">Reports</span>
-                  {!!screen.reports?.length && (
-                    <>
-                      <span className="visually-hidden">{` (${screen.reports.length})`}</span>
-                      <Count n={screen.reports.length} />
-                    </>
-                  )}
-                </button>
-              </li>
-            )}
-          </ul>
-        )}
-        <NamesUnread client={client} screen={screen} community={community} />
-        <NamedAnew community={community} />
-        <nav aria-label="Channels">
-          {(manageChannels || groups[0]?.id === null) && (
-            <h3 className="category">
-              <span>Channels</span>
-              {manageChannels && (
-                <span className="row-actions">
+        <Part what="the sidebar">
+          <header className="community">
+            <h2>{community.name}</h2>
+            <button className="icon-button" onClick={() => setOpen({ dialog: "settings" })} aria-label="Community settings" title="Community settings">
+              <SettingsIcon size={16} />
+            </button>
+          </header>
+          {(can(community.permissions, P.createInvite) || approves || community.moderates || offeredBy) && (
+            <ul className="sidebar-actions">
+              {offeredBy && (
+                <li className="channel-row">
                   <button
-                    className="icon-button small"
-                    onClick={() => setOpen({ dialog: "createChannel", category: null })}
-                    aria-label="Create channel"
-                    title="Create channel"
+                    className={offerRead === community.root ? "channel" : "channel unread"}
+                    onClick={() => {
+                      setOfferRead(community.root);
+                      void takeOver(client, community, offeredBy);
+                    }}
                   >
-                    <PlusIcon size={16} />
-                  </button>
-                  <button
-                    className="icon-button small"
-                    onClick={() => setOpen({ dialog: "createCategory" })}
-                    aria-label="Create category"
-                    title="Create category"
-                  >
-                    <FolderPlusIcon size={16} />
-                  </button>
-                </span>
-              )}
-            </h3>
-          )}
-          {groups.map((g) => (
-            <section key={g.id ?? "loose"}>
-              {g.name && g.id !== null && (
-                <h3 className="category">
-                  <span>
-                    <NameHere name={g.name} />
-                  </span>
-                  {manageChannels && (
-                    <span className="row-actions">
-                      <button
-                        className="icon-button small"
-                        onClick={() => setOpen({ dialog: "createChannel", category: g.id })}
-                        aria-label={`Create channel in ${g.name}`}
-                        title="Create channel"
-                      >
-                        <PlusIcon size={16} />
-                      </button>
-                      <button
-                        className="icon-button small"
-                        onClick={() => setOpen({ dialog: "category", id: g.id! })}
-                        aria-label={`Edit category ${g.name}`}
-                        title="Edit category"
-                      >
-                        <SettingsIcon size={16} />
-                      </button>
+                    <span className="sigil" aria-hidden="true">
+                      <ShieldCheckIcon size={16} />
                     </span>
-                  )}
-                </h3>
+                    <span className="channel-name">Become the owner…</span>
+                  </button>
+                </li>
               )}
-              <ul>
-                {g.channels.map((c) => (
-                  <li key={c.id} className="channel-row">
-                    {c.kind === "text" ? (
-                      <TextChannel
-                        id={c.id}
-                        name={c.name}
-                        forum={c.forum}
-                        host={screen.host}
-                        community={community.name}
-                        active={c.id === channel?.id}
-                        unread={c.id !== channel?.id && !!screen.badges[c.id] && !screen.badges[c.id].muted}
-                        says={c.id !== channel?.id && screen.badges[c.id] ? unreadWords(screen.badges[c.id]) : ""}
-                        mentions={c.id !== channel?.id ? (screen.badges[c.id]?.mentions ?? 0) : 0}
-                        muted={mutedChannel(c.id)}
-                        onShow={onChannel}
-                      />
-                    ) : (
-                      <VoiceChannel channel={c} host={screen.host} members={members} />
+              {can(community.permissions, P.createInvite) && (
+                <li className="channel-row">
+                  <button className="channel" onClick={() => setOpen({ dialog: "invite" })}>
+                    <span className="sigil" aria-hidden="true">
+                      <UsersIcon size={16} />
+                    </span>
+                    <span className="channel-name">Invite people</span>
+                  </button>
+                </li>
+              )}
+              {approves && (
+                <li className="channel-row">
+                  <button className={waiting ? "channel unread" : "channel"} onClick={() => setOpen({ dialog: "waiting" })}>
+                    <span className="sigil" aria-hidden="true">
+                      <ShieldCheckIcon size={16} />
+                    </span>
+                    <span className="channel-name">New members</span>
+                    {waiting > 0 && (
+                      <>
+                        <span className="visually-hidden">{` (${waiting} waiting)`}</span>
+                        <Count n={waiting} />
+                      </>
                     )}
-                    {editChannels && (
-                      <button
-                        className="icon-button small edit"
-                        onClick={() => setOpen({ dialog: "channel", id: c.id })}
-                        aria-label={`Edit ${c.kind === "text" ? "#" : ""}${c.name}`}
-                        title="Edit channel"
-                      >
-                        <SettingsIcon size={16} />
-                      </button>
+                  </button>
+                </li>
+              )}
+              {community.moderates && (
+                <li className="channel-row">
+                  <button className={screen.reports?.length ? "channel unread" : "channel"} onClick={() => setOpen({ dialog: "reports" })}>
+                    <span className="sigil" aria-hidden="true">
+                      <FlagIcon size={16} />
+                    </span>
+                    <span className="channel-name">Reports</span>
+                    {!!screen.reports?.length && (
+                      <>
+                        <span className="visually-hidden">{` (${screen.reports.length})`}</span>
+                        <Count n={screen.reports.length} />
+                      </>
                     )}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ))}
-        </nav>
-        <SetupCard screen={screen} onInvite={can(community.permissions, P.createInvite) ? () => setOpen({ dialog: "invite" }) : undefined} />
-        <CallAround value={around}>
-          <CallBar />
-        </CallAround>
-        <Me screen={screen} members={members} />
+                  </button>
+                </li>
+              )}
+            </ul>
+          )}
+          <NamesUnread client={client} screen={screen} community={community} />
+          <NamedAnew community={community} />
+          <nav aria-label="Channels">
+            {(manageChannels || groups[0]?.id === null) && (
+              <h3 className="category">
+                <span>Channels</span>
+                {manageChannels && (
+                  <span className="row-actions">
+                    <button
+                      className="icon-button small"
+                      onClick={() => setOpen({ dialog: "createChannel", category: null })}
+                      aria-label="Create channel"
+                      title="Create channel"
+                    >
+                      <PlusIcon size={16} />
+                    </button>
+                    <button
+                      className="icon-button small"
+                      onClick={() => setOpen({ dialog: "createCategory" })}
+                      aria-label="Create category"
+                      title="Create category"
+                    >
+                      <FolderPlusIcon size={16} />
+                    </button>
+                  </span>
+                )}
+              </h3>
+            )}
+            {groups.map((g) => (
+              <section key={g.id ?? "loose"}>
+                {g.name && g.id !== null && (
+                  <h3 className="category">
+                    <span>
+                      <NameHere name={g.name} />
+                    </span>
+                    {manageChannels && (
+                      <span className="row-actions">
+                        <button
+                          className="icon-button small"
+                          onClick={() => setOpen({ dialog: "createChannel", category: g.id })}
+                          aria-label={`Create channel in ${g.name}`}
+                          title="Create channel"
+                        >
+                          <PlusIcon size={16} />
+                        </button>
+                        <button
+                          className="icon-button small"
+                          onClick={() => setOpen({ dialog: "category", id: g.id! })}
+                          aria-label={`Edit category ${g.name}`}
+                          title="Edit category"
+                        >
+                          <SettingsIcon size={16} />
+                        </button>
+                      </span>
+                    )}
+                  </h3>
+                )}
+                <ul>
+                  {g.channels.map((c) => (
+                    <li key={c.id} className="channel-row">
+                      <Row what={`channel ${c.id}`} reset={c}>
+                        {c.kind === "text" ? (
+                          <TextChannel
+                            id={c.id}
+                            name={c.name}
+                            forum={c.forum}
+                            host={screen.host}
+                            community={community.name}
+                            active={c.id === channel?.id}
+                            unread={c.id !== channel?.id && !!screen.badges[c.id] && !screen.badges[c.id].muted}
+                            says={c.id !== channel?.id && screen.badges[c.id] ? unreadWords(screen.badges[c.id]) : ""}
+                            mentions={c.id !== channel?.id ? (screen.badges[c.id]?.mentions ?? 0) : 0}
+                            muted={mutedChannel(c.id)}
+                            onShow={onChannel}
+                          />
+                        ) : (
+                          <VoiceChannel channel={c} host={screen.host} members={members} />
+                        )}
+                      </Row>
+                      {editChannels && (
+                        <button
+                          className="icon-button small edit"
+                          onClick={() => setOpen({ dialog: "channel", id: c.id })}
+                          aria-label={`Edit ${c.kind === "text" ? "#" : ""}${c.name}`}
+                          title="Edit channel"
+                        >
+                          <SettingsIcon size={16} />
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ))}
+          </nav>
+          <ErrorBoundary what="the setup card" fallback={() => null}>
+            <SetupCard screen={screen} onInvite={can(community.permissions, P.createInvite) ? () => setOpen({ dialog: "invite" }) : undefined} />
+          </ErrorBoundary>
+          <CallAround value={around}>
+            <Part what="the call's bar">
+              <CallBar />
+            </Part>
+          </CallAround>
+          <Me screen={screen} members={members} />
+        </Part>
       </aside>
       <main className="conversation">
         <CallAround value={around}>
-          <CallSide where={screen.host} />
+          <Part what="the call">
+            <CallSide where={screen.host} />
+          </Part>
         </CallAround>
-        {channel ? (
-          <Conversation
-            key={`${channel.id}:${thread?.channel === channel.id ? thread.root : ""}`}
-            channel={channel}
-            screen={screen}
-            where={screen.host}
-            members={everyone}
-            roles={community.roles}
-            me={screen.view?.me}
-            reportAs={screen.view?.me}
-            communityName={community.name}
-            verification={screen.view?.community?.verification}
-            verifyWait={screen.view?.community?.verifyWait}
-            webhooks={screen.view?.community?.webhooks ?? NO_WEBHOOKS}
-            onMembers={() => setOpen({ dialog: "members" })}
-            onBack={() => setPane("list")}
-            backLabel="Channels"
-            banners={banners}
-            onSearch={onSearch}
-            onAccess={can(community.permissions, P.manageRoles) ? () => setOpen({ dialog: "channel", id: channel.id, start: "permissions" }) : undefined}
-            onRemove={remove}
-            onPerson={onPerson}
-            focus={focus?.channel === channel.id ? focus : null}
-            // The count is the channel's; a thread shows only some of it.
-            unread={thread?.channel === channel.id ? 0 : (screen.badges[channel.id]?.count ?? 0)}
-            community={{
-              pins: screen.pins[channel.id] ?? null,
-              loaded: screen.loaded[channel.id] ?? NO_MESSAGES,
-              root: thread?.channel === channel.id ? thread.root : null,
-              onThread: (root) => {
-                setThread(root === null ? null : { channel: channel.id, root });
-                if (root !== null) orSay(client.request({ op: "openThread", channel: channel.id, root }));
-              },
-            }}
-          />
-        ) : (
-          <div className="empty">
-            <BackButton label="Channels" onClick={() => setPane("list")} />
-            {banners}
-            No text channels you can see yet.
-            <Told notice={screen.notice} />
-          </div>
-        )}
+        <Part
+          what="a conversation"
+          reset={`${channel?.id}:${thread?.root}`}
+          beside={<BackButton label="Channels" onClick={() => setPane("list")} />}
+        >
+          {channel ? (
+            <Conversation
+              key={`${channel.id}:${thread?.channel === channel.id ? thread.root : ""}`}
+              channel={channel}
+              screen={screen}
+              where={screen.host}
+              members={everyone}
+              roles={community.roles}
+              me={screen.view?.me}
+              reportAs={screen.view?.me}
+              communityName={community.name}
+              verification={screen.view?.community?.verification}
+              verifyWait={screen.view?.community?.verifyWait}
+              webhooks={screen.view?.community?.webhooks ?? NO_WEBHOOKS}
+              onMembers={() => setOpen({ dialog: "members" })}
+              onBack={() => setPane("list")}
+              backLabel="Channels"
+              banners={banners}
+              onSearch={onSearch}
+              onAccess={can(community.permissions, P.manageRoles) ? () => setOpen({ dialog: "channel", id: channel.id, start: "permissions" }) : undefined}
+              onRemove={remove}
+              onPerson={onPerson}
+              focus={focus?.channel === channel.id ? focus : null}
+              // The count is the channel's; a thread shows only some of it.
+              unread={thread?.channel === channel.id ? 0 : (screen.badges[channel.id]?.count ?? 0)}
+              community={{
+                pins: screen.pins[channel.id] ?? null,
+                loaded: screen.loaded[channel.id] ?? NO_MESSAGES,
+                root: thread?.channel === channel.id ? thread.root : null,
+                onThread: (root) => {
+                  setThread(root === null ? null : { channel: channel.id, root });
+                  if (root !== null) orSay(client.request({ op: "openThread", channel: channel.id, root }));
+                },
+              }}
+            />
+          ) : (
+            <div className="empty">
+              <BackButton label="Channels" onClick={() => setPane("list")} />
+              {banners}
+              No text channels you can see yet.
+              <Told notice={screen.notice} />
+            </div>
+          )}
+        </Part>
       </main>
       <aside ref={membersRef} className="members" aria-label="Members">
         {beside && (
-          <MemberList
-            community={community}
-            channel={channel}
-            contacts={screen.contacts}
-            me={screen.view?.me}
-            onPick={onPerson}
-          />
-        )}
-      </aside>
-      {open?.dialog === "members" && (
-        <Dialog title="Members" onClose={close}>
-          <div className="members-dialog">
+          <Part what="the members" reset={community}>
             <MemberList
               community={community}
               channel={channel}
@@ -3287,88 +3309,103 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               me={screen.view?.me}
               onPick={onPerson}
             />
-          </div>
-        </Dialog>
-      )}
-      {open?.dialog === "search" && (
-        <SearchDialog
-          scope={community.name}
-          onPick={(hit) => {
-            close();
-            goToMessage(client, screen, hit);
-          }}
-          onClose={close}
-        />
-      )}
-      {open?.dialog === "settings" && (
-        <CommunitySettings
-          client={client}
-          screen={screen}
-          community={community}
-          onLeave={owner ? undefined : () => void leaveCommunity(community.name)}
-          onClose={close}
-        />
-      )}
-      {open?.dialog === "report" && <ReportDialog message={open.message} name={open.name} onClose={close} />}
-      {open?.dialog === "reports" && (
-        <ReportsDialog
-          screen={screen}
-          community={community}
-          onMember={(id) => setOpen({ dialog: "member", id })}
-          onClose={close}
-        />
-      )}
-      {open?.dialog === "waiting" && (
-        <WaitingDialog screen={screen} community={community} onMember={(id) => setOpen({ dialog: "member", id })} onClose={close} />
-      )}
-      {open?.dialog === "invite" && <InviteDialog client={client} screen={screen} standing={screen.inviteLink} onClose={close} />}
-      {open?.dialog === "createChannel" && (
-        <CreateChannel client={client} screen={screen} community={community} category={open.category} onClose={close} />
-      )}
-      {open?.dialog === "createCategory" && <CreateCategory client={client} screen={screen} onClose={close} />}
-      {open?.dialog === "category" &&
-        (() => {
-          const k = community.categories.find((x) => x.id === open.id);
-          return k ? <CategorySettings client={client} screen={screen} community={community} category={k} onClose={close} /> : null;
-        })()}
-      {open?.dialog === "channel" &&
-        (() => {
-          const c = community.channels.find((x) => x.id === open.id);
-          return c ? <ChannelSettings client={client} screen={screen} community={community} channel={c} start={open.start} onClose={close} /> : null;
-        })()}
-      {open?.dialog === "member" &&
-        (() => {
-          const m = members.get(open.id);
-          return m ? (
-            <MemberCard
-              client={client}
-              screen={screen}
-              community={community}
-              member={m}
-              onRemove={() => setOpen({ dialog: "remove", id: m.id, name: nameExactly(m), card: true })}
-              onClose={close}
-              profile={<MemberProfile member={m} me={screen.view?.me} />}
-              first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
-              between={
-                <>
-                  {screen.home && <HelpSetting hex={m.identity} home={screen.home} />}
-                  <BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />
-                </>
-              }
-            />
-          ) : null;
-        })()}
-      {open?.dialog === "remove" && (
-        <RemoveDialog
-          client={client}
-          screen={screen}
-          community={community}
-          member={open}
-          name={open.name}
-          onClose={close}
-          onCancel={() => setOpen(open.card && members.has(open.id) ? { dialog: "member", id: open.id } : null)}
-        />
-      )}
+          </Part>
+        )}
+      </aside>
+      <DialogPart reset={open} onClose={close}>
+        {open?.dialog === "members" && (
+          <Dialog title="Members" onClose={close}>
+            <div className="members-dialog">
+              <MemberList
+                community={community}
+                channel={channel}
+                contacts={screen.contacts}
+                me={screen.view?.me}
+                onPick={onPerson}
+              />
+            </div>
+          </Dialog>
+        )}
+        {open?.dialog === "search" && (
+          <SearchDialog
+            scope={community.name}
+            onPick={(hit) => {
+              close();
+              goToMessage(client, screen, hit);
+            }}
+            onClose={close}
+          />
+        )}
+        {open?.dialog === "settings" && (
+          <CommunitySettings
+            client={client}
+            screen={screen}
+            community={community}
+            onLeave={owner ? undefined : () => void leaveCommunity(community.name)}
+            onClose={close}
+          />
+        )}
+        {open?.dialog === "report" && <ReportDialog message={open.message} name={open.name} onClose={close} />}
+        {open?.dialog === "reports" && (
+          <ReportsDialog
+            screen={screen}
+            community={community}
+            onMember={(id) => setOpen({ dialog: "member", id })}
+            onClose={close}
+          />
+        )}
+        {open?.dialog === "waiting" && (
+          <WaitingDialog screen={screen} community={community} onMember={(id) => setOpen({ dialog: "member", id })} onClose={close} />
+        )}
+        {open?.dialog === "invite" && <InviteDialog client={client} screen={screen} standing={screen.inviteLink} onClose={close} />}
+        {open?.dialog === "createChannel" && (
+          <CreateChannel client={client} screen={screen} community={community} category={open.category} onClose={close} />
+        )}
+        {open?.dialog === "createCategory" && <CreateCategory client={client} screen={screen} onClose={close} />}
+        {open?.dialog === "category" &&
+          (() => {
+            const k = community.categories.find((x) => x.id === open.id);
+            return k ? <CategorySettings client={client} screen={screen} community={community} category={k} onClose={close} /> : null;
+          })()}
+        {open?.dialog === "channel" &&
+          (() => {
+            const c = community.channels.find((x) => x.id === open.id);
+            return c ? <ChannelSettings client={client} screen={screen} community={community} channel={c} start={open.start} onClose={close} /> : null;
+          })()}
+        {open?.dialog === "member" &&
+          (() => {
+            const m = members.get(open.id);
+            return m ? (
+              <MemberCard
+                client={client}
+                screen={screen}
+                community={community}
+                member={m}
+                onRemove={() => setOpen({ dialog: "remove", id: m.id, name: nameExactly(m), card: true })}
+                onClose={close}
+                profile={<MemberProfile member={m} me={screen.view?.me} />}
+                first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
+                between={
+                  <>
+                    {screen.home && <HelpSetting hex={m.identity} home={screen.home} />}
+                    <BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />
+                  </>
+                }
+              />
+            ) : null;
+          })()}
+        {open?.dialog === "remove" && (
+          <RemoveDialog
+            client={client}
+            screen={screen}
+            community={community}
+            member={open}
+            name={open.name}
+            onClose={close}
+            onCancel={() => setOpen(open.card && members.has(open.id) ? { dialog: "member", id: open.id } : null)}
+          />
+        )}
+      </DialogPart>
     </div>
   );
 }
@@ -5036,55 +5073,57 @@ function Conversation({
       )}
       <TimerLine place={screen} />
       <MentionOptions value={options}>
-        <Composer
-          ref={composer}
-          channel={channel.id}
-          where={where}
-          conversation={conversation}
-          root={rootId}
-          forum={forum}
-          files={files}
-          commands={commands}
-          maySend={maySend}
-          mayAttach={mayAttach}
-          wait={slowWait}
-          placeholder={
-            root && maySend
-              ? "Reply in thread"
-              : forum && maySend
-                ? "Write a new post"
-                : readOnly === "replaced"
-              ? "A new conversation replaced it"
-              : readOnly === "removed"
-                ? "You're no longer in this group"
-              : readOnly === "waiting" || readOnly === "refused"
-                ? "You haven't joined this group"
-              : readOnly === "blocked"
-                ? `You blocked ${title}`
-              : readOnly === "gone"
-                ? "Its server is gone"
-                : readOnly === "reading"
-                  ? "Its server can't be reached"
-                  : held
-                    ? "Paused: read the notice above"
-                    : channel.canSend
-                      ? `Message ${here}`
-                      : heldBack === "approval"
-                        ? "Waiting for a moderator"
-                        : heldBack === "wait" && verifyWait > 0
-                          ? `You can send here in ${Math.ceil(verifyWait / 60)} minute${Math.ceil(verifyWait / 60) === 1 ? "" : "s"}.`
-                          : "You can't send messages here"
-          }
-          label={root ? "Reply in thread" : forum ? "New post" : `Message ${here}`}
-          nameOf={(m) => webhookName(m, webhooks) ?? label(members.get(m.sender))}
-          onSend={send}
-          onCommand={(c, args) => {
-            list.current?.toEnd();
-            play("messageOut");
-            return client.request({ op: "command", community: where, channel: channel.id, bot: c.bot, name: c.name, args });
-          }}
-          onEditLast={editLast}
-        />
+        <Part what="the message field">
+          <Composer
+            ref={composer}
+            channel={channel.id}
+            where={where}
+            conversation={conversation}
+            root={rootId}
+            forum={forum}
+            files={files}
+            commands={commands}
+            maySend={maySend}
+            mayAttach={mayAttach}
+            wait={slowWait}
+            placeholder={
+              root && maySend
+                ? "Reply in thread"
+                : forum && maySend
+                  ? "Write a new post"
+                  : readOnly === "replaced"
+                ? "A new conversation replaced it"
+                : readOnly === "removed"
+                  ? "You're no longer in this group"
+                : readOnly === "waiting" || readOnly === "refused"
+                  ? "You haven't joined this group"
+                : readOnly === "blocked"
+                  ? `You blocked ${title}`
+                : readOnly === "gone"
+                  ? "Its server is gone"
+                  : readOnly === "reading"
+                    ? "Its server can't be reached"
+                    : held
+                      ? "Paused: read the notice above"
+                      : channel.canSend
+                        ? `Message ${here}`
+                        : heldBack === "approval"
+                          ? "Waiting for a moderator"
+                          : heldBack === "wait" && verifyWait > 0
+                            ? `You can send here in ${Math.ceil(verifyWait / 60)} minute${Math.ceil(verifyWait / 60) === 1 ? "" : "s"}.`
+                            : "You can't send messages here"
+            }
+            label={root ? "Reply in thread" : forum ? "New post" : `Message ${here}`}
+            nameOf={(m) => webhookName(m, webhooks) ?? label(members.get(m.sender))}
+            onSend={send}
+            onCommand={(c, args) => {
+              list.current?.toEnd();
+              play("messageOut");
+              return client.request({ op: "command", community: where, channel: channel.id, bot: c.bot, name: c.name, args });
+            }}
+            onEditLast={editLast}
+          />
+        </Part>
       </MentionOptions>
       {showPins && community && (
         <Dialog title={`Pinned in #${channel.name}`} onClose={() => setShowPins(false)}>
@@ -5113,7 +5152,9 @@ function Conversation({
                     ) : m.message.webhook == null && blocked.has(m.message.sender) ? (
                       <p className="muted">A message from someone you blocked.</p>
                     ) : (
-                      <LoneMessage shown={m} common={pinCommon} />
+                      <Row what={`pinned message ${p.id}`} reset={m}>
+                        <LoneMessage shown={m} common={pinCommon} />
+                      </Row>
                     )}
                     <div className="actions">
                       {mayPin && (
@@ -5322,104 +5363,116 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   return (
     <div className="app home-view" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
-        <header className="community">
-          <h2>Home</h2>
-        </header>
-        <nav aria-label="Conversations">
-          <ul>
-            <li className="channel-row">
-              <button
-                className={open ? "channel" : "channel active"}
-                aria-current={open ? undefined : "page"}
-                onClick={() => show("")}
-              >
-                <span className="sigil" aria-hidden="true">
-                  <UsersIcon size={20} />
-                </span>
-                <span className="channel-name">Friends</span>
-                {home.requests.length > 0 && (
-                  <>
-                    <span className="visually-hidden">{`, ${plural(home.requests.length, "request")}`}</span>
-                    <Count n={home.requests.length} />
-                  </>
-                )}
-              </button>
-            </li>
-          </ul>
-          <h3 className="category">
-            <span>Conversations</span>
-            <span className="row-actions">
-              <button
-                className="icon-button small"
-                onClick={() => setGrouping(true)}
-                aria-label="Start a group"
-                title="Start a group"
-              >
-                <PlusIcon size={16} />
-              </button>
-            </span>
-          </h3>
-          <ul {...holds}>
-            {conversations.map((c) => (
-              <li key={c.key} className="channel-row">
+        <Part what="the sidebar">
+          <header className="community">
+            <h2>Home</h2>
+          </header>
+          <nav aria-label="Conversations">
+            <ul>
+              <li className="channel-row">
                 <button
-                  className={`channel${open?.key === c.key ? " active" : ""}${c.unread && !c.muted ? " unread" : ""}${c.muted ? " quiet" : ""}`}
-                  aria-current={open?.key === c.key ? "page" : undefined}
-                  onClick={() => show(c.key)}
-                  {...placeRow({ kind: c.kind, where: c.key, name: c.name })}
+                  className={open ? "channel" : "channel active"}
+                  aria-current={open ? undefined : "page"}
+                  onClick={() => show("")}
                 >
-                  <Avatar name={c.name} of={addressOf(home, c)} size="small" mark={c.other && stateOf(c.other)} />
-                  {/* Named by its content, not an aria-label, so the name
-                      is the one shown plus its state, without the avatar's
-                      letter. */}
-                  <span className="channel-name" aria-hidden="true">
-                    {c.name}
+                  <span className="sigil" aria-hidden="true">
+                    <UsersIcon size={20} />
                   </span>
-                  {c.other?.status?.ownText && c.other.status.emoji && (
-                    <span className="row-emoji" aria-hidden="true" title={c.other.status.text || undefined}>
-                      {c.other.status.emoji}
-                    </span>
+                  <span className="channel-name">Friends</span>
+                  {home.requests.length > 0 && (
+                    <>
+                      <span className="visually-hidden">{`, ${plural(home.requests.length, "request")}`}</span>
+                      <Count n={home.requests.length} />
+                    </>
                   )}
-                  {c.replaced && (
-                    <span className="fine" aria-hidden="true">
-                      replaced
-                    </span>
-                  )}
-                  <span className="visually-hidden">
-                    {`${c.name}${c.other ? `, ${STATE_NAMES[stateOf(c.other)]}` : ""}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? `, ${plural(c.count, "unread message")}` : ""}${c.muted ? ", muted" : ""}`}
-                  </span>
-                  {c.call && (
-                    <span className="in-call" aria-hidden="true" title="Call in progress">
-                      <SpeakerIcon size={16} />
-                    </span>
-                  )}
-                  {c.unread && <Count n={c.count} />}
-                  {c.muted && <MutedMark />}
                 </button>
               </li>
-            ))}
-          </ul>
-        </nav>
-        <SetupCard screen={screen} />
-        <CallBar />
-        <Foot name={home.displayName} address={home.address} />
+            </ul>
+            <h3 className="category">
+              <span>Conversations</span>
+              <span className="row-actions">
+                <button
+                  className="icon-button small"
+                  onClick={() => setGrouping(true)}
+                  aria-label="Start a group"
+                  title="Start a group"
+                >
+                  <PlusIcon size={16} />
+                </button>
+              </span>
+            </h3>
+            <ul {...holds}>
+              {conversations.map((c) => (
+                <li key={c.key} className="channel-row">
+                  <Row what="a conversation's row" reset={c}>
+                    <button
+                      className={`channel${open?.key === c.key ? " active" : ""}${c.unread && !c.muted ? " unread" : ""}${c.muted ? " quiet" : ""}`}
+                      aria-current={open?.key === c.key ? "page" : undefined}
+                      onClick={() => show(c.key)}
+                      {...placeRow({ kind: c.kind, where: c.key, name: c.name })}
+                    >
+                      <Avatar name={c.name} of={addressOf(home, c)} size="small" mark={c.other && stateOf(c.other)} />
+                      {/* Named by its content, not an aria-label, so the name
+                          is the one shown plus its state, without the avatar's
+                          letter. */}
+                      <span className="channel-name" aria-hidden="true">
+                        {c.name}
+                      </span>
+                      {c.other?.status?.ownText && c.other.status.emoji && (
+                        <span className="row-emoji" aria-hidden="true" title={c.other.status.text || undefined}>
+                          {c.other.status.emoji}
+                        </span>
+                      )}
+                      {c.replaced && (
+                        <span className="fine" aria-hidden="true">
+                          replaced
+                        </span>
+                      )}
+                      <span className="visually-hidden">
+                        {`${c.name}${c.other ? `, ${STATE_NAMES[stateOf(c.other)]}` : ""}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? `, ${plural(c.count, "unread message")}` : ""}${c.muted ? ", muted" : ""}`}
+                      </span>
+                      {c.call && (
+                        <span className="in-call" aria-hidden="true" title="Call in progress">
+                          <SpeakerIcon size={16} />
+                        </span>
+                      )}
+                      {c.unread && <Count n={c.count} />}
+                      {c.muted && <MutedMark />}
+                    </button>
+                  </Row>
+                </li>
+              ))}
+            </ul>
+          </nav>
+          <ErrorBoundary what="the setup card" fallback={() => null}>
+            <SetupCard screen={screen} />
+          </ErrorBoundary>
+          <Part what="the call's bar">
+            <CallBar />
+          </Part>
+          <Foot name={home.displayName} address={home.address} />
+        </Part>
       </aside>
       <main className="conversation">
-        <CallSide where={open?.key ?? null} />
-        {open ? (
-          <ConversationPane
-            conversation={open}
-            call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
-            unread={home.conversations.find((c) => c.key === open.key)?.count ?? 0}
-            onBack={() => setPane("list")}
-            contacts={screen.contacts}
-            friends={home.friends}
-            banners={banners}
-            moveWaits={screen.moveWaits}
-          />
-        ) : (
-          <Friends home={home} banners={banners} onBack={() => setPane("list")} contacts={screen.contacts} />
-        )}
+        <Part what="the call">
+          <CallSide where={open?.key ?? null} />
+        </Part>
+        <Part what="a conversation" reset={open?.key} beside={<BackButton label="Conversations" onClick={() => setPane("list")} />}>
+          {open ? (
+            <ConversationPane
+              conversation={open}
+              call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
+              unread={home.conversations.find((c) => c.key === open.key)?.count ?? 0}
+              onBack={() => setPane("list")}
+              contacts={screen.contacts}
+              friends={home.friends}
+              banners={banners}
+              moveWaits={screen.moveWaits}
+            />
+          ) : (
+            <Friends home={home} banners={banners} onBack={() => setPane("list")} contacts={screen.contacts} />
+          )}
+        </Part>
       </main>
       {grouping && <StartGroup home={home} onClose={() => setGrouping(false)} />}
     </div>
@@ -5530,33 +5583,41 @@ function ConversationPane({
           : null
       }
     />
-    {searching && (
-      <SearchDialog
-        scope={conversation.name}
-        conversation={conversation.key}
-        onPick={(hit) => {
-          setSearching(false);
-          goToMessage(client, null, hit);
-        }}
-        onClose={() => setSearching(false)}
-      />
-    )}
-    {details && conversation.kind === "direct" && (
-      <TimerDialog key={conversation.key} client={client} conversation={conversation} onClose={() => setDetails(false)}>
-        <ConversationServer conversation={conversation} waits={moveWaits} />
-        <Away community={community} />
-      </TimerDialog>
-    )}
-    {details && conversation.kind === "group" && (
-      <GroupDetails
-        key={conversation.key}
-        group={conversation}
-        community={community}
-        friends={friends}
-        waits={moveWaits}
-        onClose={() => setDetails(false)}
-      />
-    )}
+    <DialogPart
+      reset={`${conversation.key}:${searching}:${details}`}
+      onClose={() => {
+        setSearching(false);
+        setDetails(false);
+      }}
+    >
+      {searching && (
+        <SearchDialog
+          scope={conversation.name}
+          conversation={conversation.key}
+          onPick={(hit) => {
+            setSearching(false);
+            goToMessage(client, null, hit);
+          }}
+          onClose={() => setSearching(false)}
+        />
+      )}
+      {details && conversation.kind === "direct" && (
+        <TimerDialog key={conversation.key} client={client} conversation={conversation} onClose={() => setDetails(false)}>
+          <ConversationServer conversation={conversation} waits={moveWaits} />
+          <Away community={community} />
+        </TimerDialog>
+      )}
+      {details && conversation.kind === "group" && (
+        <GroupDetails
+          key={conversation.key}
+          group={conversation}
+          community={community}
+          friends={friends}
+          waits={moveWaits}
+          onClose={() => setDetails(false)}
+        />
+      )}
+    </DialogPart>
     </>
   );
 }

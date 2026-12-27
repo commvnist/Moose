@@ -298,6 +298,8 @@ let held: (() => void)[] | null = null;
 let failing = false;
 /// Why the worker takes nothing to send.
 let refused = "";
+/// What the worker answers to requests this doesn't know.
+let answers: Partial<Record<Request["op"], unknown>> = {};
 /// The requests that come to no answer, each with what is said of it.
 let lost: Partial<Record<Request["op"], string>> = {};
 const again = new Map<string, () => void>();
@@ -452,7 +454,7 @@ async function serve(r: Request): Promise<unknown> {
       arrive({ channel: of, sender: ME, text: r.text, edit: { target: r.target }, targetRef: r.targetRef } as Partial<Kept>);
       return null;
     default:
-      return null;
+      return answers[r.op] ?? null;
   }
 }
 
@@ -534,6 +536,8 @@ const fake = {
   refuse: (why: string) => void (refused = why),
   /// The requests that fail from here on, each with why.
   lose: (which: typeof lost) => void (lost = which),
+  /// What the requests this doesn't know are answered from here on.
+  answer: (which: typeof answers) => void (answers = which),
   held: () => screen.messages[1].length,
 };
 export type Fake = typeof fake;

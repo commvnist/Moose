@@ -550,7 +550,7 @@ export function Messages({
             }}
           />
         ) : (
-          <ErrorBoundary what={`message ${message.id}`} fallback={rowFailed}>
+          <ErrorBoundary what={`message ${message.id}`} fallback={rowFailed} reset={entry.shown}>
             {entry.shown.gone || message.deleting ? (
               <DeletedRow
                 k={key}

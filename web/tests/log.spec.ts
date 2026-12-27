@@ -154,6 +154,55 @@ test("what a person asks for and doesn't get is told, and the control shows what
   await expect(said).toBeHidden();
 });
 
+test("one thing that can't be shown takes nothing else with it, and shows once it can be", async ({ page }) => {
+  await open(page, "n=30");
+  const wrong = page.getByRole("alert").filter({ hasText: "Something went wrong here" });
+  const composer = page.getByRole("textbox", { name: "Message #general" });
+  const at = (name: string) => page.getByRole("navigation", { name: "Channels" }).getByRole("button", { name });
+
+  // A conversation: the others open, and it does again once it can.
+  const bad = await tell(page, (fake) => fake.arrive({ text: null as unknown as string }));
+  await expect(wrong).toBeVisible();
+  await at("design").click();
+  await expect(page.getByRole("textbox", { name: "Message #design" })).toBeVisible();
+  await expect(wrong).toHaveCount(0);
+  await at("general").click();
+  await wrong.getByRole("button", { name: "Try again" }).click();
+  await expect(wrong).toBeVisible();
+  await page.evaluate((id) => (window as unknown as { fake: Fake }).fake.remove(id), Number(bad));
+  await wrong.getByRole("button", { name: "Try again" }).click();
+  await expect(composer).toBeVisible();
+
+  // The members, beside a conversation that goes on.
+  const viewers = (of: string[] | null) =>
+    page.evaluate((of) => {
+      const { fake } = window as unknown as { fake: Fake };
+      const { view } = fake.screen;
+      const { community } = view!;
+      fake.set({ view: { ...view!, community: { ...community!, channels: community!.channels.map((c) => ({ ...c, viewers: of ?? (1 as unknown as string[]) })) } } });
+    }, of);
+  const members = page.getByRole("complementary", { name: "Members" });
+  await viewers(null);
+  await expect(members.getByRole("alert")).toBeVisible();
+  await composer.fill("still here");
+  await composer.press("Enter");
+  await expect(page.locator(".message").last()).toContainText("still here");
+  await viewers(["2".padStart(64, "0")]);
+  await expect(members.getByRole("button", { name: "Maren Holt" })).toBeVisible();
+});
+
+test("a time past the days there are is still written, in a conversation and in a search", async ({ page }) => {
+  await open(page, "n=30");
+  await tell(page, (fake) => fake.arrive({ text: "from far away", serverTime: 1e15 }));
+  await expect(page.locator(".message").last()).toContainText("from far away");
+  const hit = { where: "", channel: 1, id: 3, name: "Jun", place: "", serverTime: 1e15, text: "from far away", files: [] };
+  await page.evaluate((hit) => (window as unknown as { fake: Fake }).fake.answer({ search: { hits: [hit], since: null, others: false } }), hit);
+  await page.getByRole("button", { name: "Search messages" }).click();
+  await page.getByRole("searchbox").fill("far");
+  await page.getByRole("searchbox").press("Enter");
+  await expect(page.getByRole("list", { name: "Matches" }).getByRole("listitem")).toHaveCount(1);
+});
+
 test("in a large community only what changed is drawn again, and the browser goes only through the members in reach", async ({ page }) => {
   await open(page, "n=300&members=1000&channels=60");
   const drawn = async (act: (fake: Fake) => unknown) => {

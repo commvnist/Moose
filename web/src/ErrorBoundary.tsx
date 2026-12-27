@@ -1,5 +1,6 @@
 import { APP } from "./name";
 import { Centered, Logo } from "./ui/Card";
+import { Dialog } from "./ui/Dialog";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
 /// Shows `fallback` in place of `children` once rendering them throws,
@@ -26,6 +27,60 @@ export class ErrorBoundary extends Component<
   override render() {
     return this.state.failed ? this.props.fallback(() => this.setState({ failed: false })) : this.props.children;
   }
+}
+
+/// A part of the app that fails by itself: the rest stays, and it can be
+/// tried again. `beside` stands with what is said then, such as the way back
+/// to the list on a phone.
+export function Part({ what, reset, beside, children }: { what: string; reset?: unknown; beside?: ReactNode; children: ReactNode }) {
+  return (
+    <ErrorBoundary
+      what={what}
+      reset={reset}
+      fallback={(retry) => (
+        <div className="empty" role="alert">
+          {beside}
+          <p>Something went wrong here. The rest of {APP} still works.</p>
+          <button type="button" onClick={retry}>
+            Try again
+          </button>
+        </div>
+      )}
+    >
+      {children}
+    </ErrorBoundary>
+  );
+}
+
+/// The same for one row of a list, which says so in its place.
+export function Row({ what, reset, children }: { what: string; reset?: unknown; children: ReactNode }) {
+  return (
+    <ErrorBoundary what={what} reset={reset} fallback={() => <p className="fine">This can't be shown.</p>}>
+      {children}
+    </ErrorBoundary>
+  );
+}
+
+/// The same for a dialog that can't be opened at all. `reset`: which is open.
+export function DialogPart({ reset, onClose, children }: { reset: unknown; onClose: () => void; children: ReactNode }) {
+  return (
+    <ErrorBoundary
+      what="a dialog"
+      reset={reset}
+      fallback={(retry) => (
+        <Dialog title="This can't be shown" onClose={onClose}>
+          <p>Something went wrong here. The rest of {APP} still works.</p>
+          <div className="actions">
+            <button type="button" onClick={retry}>
+              Try again
+            </button>
+          </div>
+        </Dialog>
+      )}
+    >
+      {children}
+    </ErrorBoundary>
+  );
 }
 
 /// What the page shows when the app itself can't be shown.
