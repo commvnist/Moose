@@ -2313,6 +2313,15 @@ async fn only_the_pinned_recovery_key_changes_keys_and_a_refusal_changes_nothing
     let mut elsewhere = right();
     elsewhere.document = document_listing(&new, "owner@elsewhere.example", 2, &[], &owner.recovery);
     cases.push(("a document naming another address", elsewhere, 400));
+    let mut leaping = right();
+    leaping.document = document_listing(
+        &new,
+        &address,
+        (now() + 3_600) * 1_000,
+        &[],
+        &owner.recovery,
+    );
+    cases.push(("a document whose version leaps", leaping, 400));
     let mut taken = right();
     taken.statement =
         moose_core::identity::sign_rotation(&owner.recovery, owner.id(), other.id(), now());

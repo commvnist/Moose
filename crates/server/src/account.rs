@@ -4408,6 +4408,9 @@ pub async fn rotate_finish(
         ));
     }
     let document = known.document().clone();
+    if identity::version_leaps(document.version, now_seconds()) {
+        return Err(Failure::bad_request(crate::community::CLOCK_MAY_BE_WRONG));
+    }
     if document.address != current.address {
         return Err(Failure::bad_request(&format!(
             "The identity document must name {}.",
