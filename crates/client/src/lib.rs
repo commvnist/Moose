@@ -11197,7 +11197,8 @@ mod tests {
 
     #[test]
     fn an_entry_given_back_that_is_never_taken_or_refused_ends_with_its_message_marked() {
-        for slow_down in [true, false] {
+        // `takes`: after a minute, as a server put back to a backup does.
+        for (slow_down, takes) in [(true, false), (false, false), (true, true)] {
             let (mut e, built) = member();
             let entry = sign_entry(
                 &built.owner,
@@ -11213,7 +11214,7 @@ mod tests {
             e.heard(1, 5, device, entry.clone(), T0 / 1000);
             let mut events = Vec::new();
             let mut given_back = 0;
-            for second in 1..=90 {
+            for second in 1..=120 {
                 let at = T0 + second * 1_000;
                 e.tick(at);
                 let (frames, told) = e.take();
@@ -11226,10 +11227,14 @@ mod tests {
                             if !slow_down {
                                 continue;
                             }
-                            Reply::Error(pb::Error {
-                                code: ErrorCode::RateLimited.into(),
-                                ..Default::default()
-                            })
+                            if takes && second > 61 {
+                                Reply::EntryAccepted(pb::EntryAccepted::default())
+                            } else {
+                                Reply::Error(pb::Error {
+                                    code: ErrorCode::RateLimited.into(),
+                                    ..Default::default()
+                                })
+                            }
                         }
                         _ => continue,
                     };
@@ -11241,7 +11246,8 @@ mod tests {
             assert!(given_back > 0);
             assert!(e.heads_settled(), "slow down: {slow_down}");
             let marked = Event::Notice(Notice::InvalidState { channel: 1, id: 5 });
-            assert!(events.contains(&marked), "{events:?}");
+            assert_eq!(events.contains(&marked), !takes, "{events:?}");
+            assert_eq!(e.log.last() == Some(&entry), takes);
             assert!(!events.contains(&Event::Notice(Notice::HidingChanges)));
         }
     }

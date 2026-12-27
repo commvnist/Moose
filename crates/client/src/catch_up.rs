@@ -50,8 +50,10 @@ pub const MAX_MEMBER_ENTRIES: u64 = 500;
 const MAX_ANSWERS: usize = 256;
 /// How long the server may take to order each entry given back to it (ms),
 /// also while it asks to slow down: past this the catch-up ends as when the
-/// sender supplies nothing, and what later messages name is looked at.
-const GIVEN_BACK_WAIT_MS: u64 = 60_000;
+/// sender supplies nothing, and what later messages name is looked at. A
+/// server put back to a backup says so for up to a minute, until those who
+/// may know of another entry in its place have come back.
+const GIVEN_BACK_WAIT_MS: u64 = 90_000;
 /// Server failures retried before one counts as a refusal, and the first
 /// wait before a retry (ms), tripled for each (1 s, 3 s, 9 s).
 pub(crate) const MAX_TRIES: u32 = 3;
