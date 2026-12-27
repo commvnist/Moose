@@ -3915,12 +3915,10 @@ test("a device that missed a move removes another device at the old home, and bo
       .toBe(true);
     // The move reaches the laptop through Book club's log, which names
     // only members' identities that joined by them: Eve joins with hers,
-    // by an invite from before links named their community's root.
+    // as before communities away from home had member keys.
     const rail = eve.getByRole("navigation", { name: "Servers" });
-    await rail.getByRole("button", { name: "Add a server" }).click();
-    await eve.getByRole("dialog", { name: "Add a server" }).getByLabel("Invite link").fill(withoutRoot(club.invite));
-    await eve.getByRole("dialog", { name: "Add a server" }).getByRole("button", { name: "Continue" }).click();
-    await eve.getByRole("dialog", { name: "Join Book club" }).getByRole("button", { name: "Join Book club" }).click();
+    await joinsByIdentity(eve, club.invite);
+    await rail.getByRole("button", { name: /^Book club/ }).click({ timeout: 30_000 });
     await expect(eve.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 30_000 });
 
     // Her laptop signs in at her home too, then goes off.
@@ -5094,15 +5092,9 @@ test("a conversation's call runs on the server nearest its callers, which admits
     await hana.page.getByRole("button", { name: "Create community" }).click();
     await expect(hana.page.getByRole("heading", { name: "Harbour" })).toBeVisible({ timeout: 30_000 });
     // Valley's server counts only identities for the calls it hosts for
-    // its community's members, so Hana joins with hers, by an invite from
-    // before links named their community's root.
-    await hana.page.goto(withoutRoot(invite));
-    await hana.page.getByRole("button", { name: "Already have a Moose account?" }).click();
-    await hana.page.getByLabel("Your Moose address").fill(`hana@${domainH}`);
-    await hana.page.getByRole("button", { name: "Continue" }).click();
-    const join = hana.page.getByRole("dialog", { name: "Join Valley" });
-    await join.getByRole("button", { name: "Join Valley" }).click();
-    await expect(join).toHaveCount(0, { timeout: 30_000 });
+    // its community's members, so Hana joins with hers, as before
+    // communities away from home had member keys.
+    await joinsByIdentity(hana.page, invite);
     await expect(vera.page.getByRole("complementary", { name: "Members" }).locator(`button[title="hana@${domainH}"]`)).toBeVisible({
       timeout: 30_000,
     });
@@ -11147,9 +11139,19 @@ async function homeAndRooks(browser: Browser, port: number, name: string, peers 
   }
 }
 
-/// `invite` as links were before they named their community's root, by which
-/// a community away from home is joined with the identity.
-const withoutRoot = (invite: string) => invite.replace(/(#[^.]+)\..*$/, "$1");
+/// Joins `page`'s account by `invite` with its identity, as an app did before
+/// communities away from home had member keys: this one goes on with what that
+/// one kept.
+async function joinsByIdentity(page: Page, invite: string) {
+  const { origin } = new URL(page.url());
+  const { host, hash } = new URL(invite);
+  // The app isn't running meanwhile, so it saves nothing over this.
+  await page.goto(`${origin}/healthz`);
+  const { list, servers } = (await keptAccount(page)) as { list: object[]; servers: object };
+  const intent = JSON.stringify({ join: { inviteCode: hash.slice(1).split(".")[0] } });
+  await keptAccount(page, { set: { list: [...list, { server: host, addedAt: Date.now() }], servers: { ...servers, [host]: { snapshot: null, intent, inviteLink: null } } } });
+  await page.goto(origin);
+}
 
 /// Has the page's engine worker keep what it sends on each gateway
 /// connection, for `sentTo`.

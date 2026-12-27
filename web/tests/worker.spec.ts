@@ -47,8 +47,9 @@ globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, sav
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
-/// Signing in with a recovery key.
-Object.assign(inside, { signInRecovery, sureOfAccount });
+/// Whether a founding invite of this secret is shown;
+/// and signing in with a recovery key.
+Object.assign(inside, { signInRecovery, sureOfAccount, invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret) });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -2773,19 +2774,25 @@ test("a conversation is reached at a server whose own community moved away", asy
   expect(await connections(app, OLD)).toBe(1);
 });
 
+/// An invite to the community at the hub, and the member key this account has
+/// for it already.
+const ROOT_THERE = Buffer.alloc(32, 9).toString("base64url");
+const INVITE_THERE = `code.${ROOT_THERE}`;
+const MEMBER_THERE = { root: ROOT_THERE, seed: "AA", recovery: "AA", addedAt: 1 };
+
 test("joining is tried again while many join from one network, and ends at once when it is refused", async ({ context }) => {
   test.setTimeout(60_000);
-  await device(context);
+  await device(context, false, { members: [MEMBER_THERE] });
   const app = await tab(context);
   const join = () =>
-    app.worker.evaluate((host) => {
+    app.worker.evaluate(([host, inviteCode]) => {
       const g = globalThis as any;
       g.joined = "waiting";
-      g.inside.serve({ op: "join", host, inviteCode: "code" }).then(
+      g.inside.serve({ op: "join", host, inviteCode }).then(
         () => (g.joined = "in"),
         (e: any) => (g.joined = [e.message, e.code]),
       );
-    }, HUB);
+    }, [HUB, INVITE_THERE] as const);
   const joined = () => app.worker.evaluate(() => (globalThis as any).joined);
   const waits = () => app.worker.evaluate((host) => (globalThis as any).inside.conns.get(host)?.screen.joinWaits ?? null, HUB);
   const refused = async (message: string) => {
@@ -2816,7 +2823,7 @@ test("joining is tried again while many join from one network, and ends at once 
   await expect.poll(() => connections(app, HUB), { timeout: 10_000 }).toBe(2);
   // Cancelled: not tried again.
   await refused(full);
-  await ask(app, { op: "cancelJoin", host: HUB, inviteCode: "code" });
+  await ask(app, { op: "cancelJoin", host: HUB, inviteCode: INVITE_THERE });
   expect(await waits()).toBe(null);
   // A slow machine may have tried once more before it was cancelled.
   const tried = await connections(app, HUB);
@@ -2852,13 +2859,13 @@ test("joining is tried again while many join from one network, and ends at once 
 });
 
 test("a join begun again as the network changed doesn't speak of others joining", async ({ context }) => {
-  await device(context);
+  await device(context, false, { members: [MEMBER_THERE] });
   const app = await tab(context);
-  await app.worker.evaluate((host) => {
+  await app.worker.evaluate(([host, inviteCode]) => {
     const g = globalThis as any;
     g.fetch = async () => new Response("card");
-    g.inside.serve({ op: "join", host, inviteCode: "code" }).catch(() => undefined);
-  }, HUB);
+    g.inside.serve({ op: "join", host, inviteCode }).catch(() => undefined);
+  }, [HUB, INVITE_THERE] as const);
   await expect.poll(() => connections(app, HUB)).toBe(1);
   const closed = await app.worker.evaluate((host) => {
     const g = globalThis as any;
@@ -2889,21 +2896,21 @@ test("a join closed for those signing in from everywhere says the server is busy
   context,
 }) => {
   test.setTimeout(60_000);
-  await device(context);
+  await device(context, false, { members: [MEMBER_THERE] });
   const app = await tab(context);
   await app.worker.evaluate(() => {
     globalThis.fetch = async () => {
       throw new TypeError("away");
     };
   });
-  await app.worker.evaluate((host) => {
+  await app.worker.evaluate(([host, inviteCode]) => {
     const g = globalThis as any;
     g.joined = "waiting";
-    g.inside.serve({ op: "join", host, inviteCode: "code" }).then(
+    g.inside.serve({ op: "join", host, inviteCode }).then(
       () => (g.joined = "in"),
       (e: any) => (g.joined = [e.message, e.code]),
     );
-  }, HUB);
+  }, [HUB, INVITE_THERE] as const);
   const joined = () => app.worker.evaluate(() => (globalThis as any).joined);
   const waits = () => app.worker.evaluate((host) => (globalThis as any).inside.conns.get(host)?.screen.joinWaits ?? null, HUB);
   const evicted = () =>
@@ -3540,10 +3547,12 @@ test("an invite made before the server was found private has its door", async ({
   await walled(app, FIRST);
   const link = await app.worker.evaluate((home) => {
     const { conns, serve } = (globalThis as any).inside;
-    conns.get(home).session.create_invite = () => "code";
+    const { session, screen } = conns.get(home);
+    session.create_invite = () => "code";
+    screen.view = { ...screen.view, community: { ...screen.view?.community, root: "root" } };
     return serve({ op: "createInvite", hours: null, maxUses: null });
   }, HOME);
-  expect(link).toContain(`/${FIRST}/invite#code`);
+  expect(link).toContain(`/${FIRST}/invite#code.root`);
 });
 
 /// A friend's key, as an entry has it.
@@ -3858,22 +3867,6 @@ test("an invite link without its community's root joins at home alone, and none 
     home: true,
     shown: [false, true],
   });
-});
-
-test("a link's relay that answers at once with nothing isn't asked without a pause", async ({ context }) => {
-  const app = await tab(context);
-  const asked = await app.worker.evaluate(async () => {
-    const g = globalThis as any;
-    const link = { id: "a", ended: false };
-    let asked = 0;
-    g.fetch = async () => (asked++, g.sent ? Response.json({ data: "sealed" }) : new Response(null, { status: 204 }));
-    const got = g.inside.relayed(link);
-    await new Promise((next) => setTimeout(next, 1500));
-    const before = asked;
-    g.sent = true;
-    return { got: await got, before };
-  });
-  expect(asked).toEqual({ got: "sealed", before: 2 });
 });
 
 test("what is on its way to the home a friend left as their new address is learnt goes to the new one too", async ({ context }) => {

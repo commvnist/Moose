@@ -2631,7 +2631,7 @@ function pushNow() {
     servers,
     uploads: uploadsFor(active),
     goneThread: c ? goneThread(c) : null,
-    inviteLink: standing ? linkFor(withNames(standing, screen.view)) : null,
+    inviteLink: standing && namesRoot(standing) ? linkFor(withNames(standing, screen.view)) : null,
     ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active, ownsIt(screen.view)).message } : {}),
     callCheck: saved?.servers[active]?.callCheck === true,
     recovery: unsavedRecovery(),
@@ -15050,10 +15050,10 @@ const KEY32 = /^[\w-]{42}[AEIMQUYcgkosw048]$/;
 
 /// An invite link's secret: its code, then after a dot the community's
 /// root (its founding entry's hash), which links made before roots were
-/// pinned don't carry, then after another the community's space at the
-/// server the link names, for a community hosted there that it didn't
-/// found (none for space 0), then after another dot the key its names are
-/// sealed with (`withNames`), where the app that made it held one.
+/// pinned don't carry (`namesRoot`), then after another the community's
+/// space at the server the link names, for a community hosted there that it
+/// didn't found (none for space 0), then after another dot the key its names
+/// are sealed with (`withNames`), where the app that made it held one.
 function splitInvite(secret: string): {
   code: string;
   root: string | null;
@@ -15073,6 +15073,12 @@ function splitInvite(secret: string): {
   }
   return { code, root: root ?? null, space: space ?? null, names: names ?? null };
 }
+
+/// Whether the invite `link` names its community's root: one that doesn't is
+/// of use at the person's own home only (`join`), so none is shown.
+const namesRoot = (link: string) => splitInvite(new URL(link).hash.slice(1)).root !== null;
+
+const LINK_WITHOUT_ROOT = "This link is from an old version of Moose, or its end was cut off. Ask for a new one.";
 
 /// The saved state of a community joined at `host` by `secret`, hosted
 /// there as another space than its own community's, by its key; null
@@ -16694,7 +16700,7 @@ function invitesOf(c: Conn): Invite[] {
   const links: Record<string, string> = { ...kept?.links };
   const standing = kept?.inviteLink;
   const invites = list.map((i) => ({ ...i, link: links[i.id] ?? null }));
-  if (standing) {
+  if (standing && namesRoot(standing)) {
     const id = invite_id(new URL(standing).hash.slice(1).split(".")[0]);
     for (const i of invites) if (i.id === id) i.link = standing;
   }
@@ -16964,9 +16970,13 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           push();
           return null;
         }
+        if (host !== saved.home && !intent.root) throw new Problem(LINK_WITHOUT_ROOT);
         await rejoin(c, kept, JSON.stringify(intent));
         return null;
       }
+      // Without the root there is no member key to join with, only the
+      // account itself. The home knows that one, and signs it in.
+      if (host !== saved.home && !intent.root) throw new Problem(LINK_WITHOUT_ROOT);
       // Away from home, the community gets a member key of its own, once
       // the vault holds it for this account's other devices, wherever it
       // is hosted. Whoever closes the invite meanwhile doesn't join.
@@ -17963,6 +17973,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "createInvite": {
       const c = shown(on);
+      const root = c.screen.view?.community?.root;
+      if (!root) throw new Problem("This community hasn't loaded yet, so there is no link to it. Try again once you're connected.");
       // Known before the link is made: one without the door opens nothing.
       await isHidden(c.community?.host ?? c.host);
       c.screen.notice = null;
@@ -17979,12 +17991,11 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // Whoever gets it may open it at once.
       const { refused, waiting } = await hands.settled();
       if (refused || waiting) throw new Problem(refused ?? "The server hasn't answered, so there is no link yet. Try again once you're connected.");
-      const root = c.screen.view?.community?.root;
       // At a hub the community moved to, the link names its space there.
       const at = c.community;
       const link = at
-        ? `${originOf(at.host)}/invite#${code}.${root ?? ""}.${at.space}`
-        : `${originOf(c.host)}/invite#${code}${root ? `.${root}` : ""}`;
+        ? `${originOf(at.host)}/invite#${code}.${root}.${at.space}`
+        : `${originOf(c.host)}/invite#${code}.${root}`;
       const named = withNames(link, c.screen.view);
       const kept = keptOf(c);
       if (kept) {
