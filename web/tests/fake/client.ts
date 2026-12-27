@@ -555,5 +555,8 @@ const fake = {
   /// How many on the page hear of each change to the screen.
   listeners: () => listeners.size,
 };
+/// Whether the app started anew by itself, as it says at its start.
+export const cameAnew = false;
+
 export type Fake = typeof fake;
 (window as unknown as { fake: Fake }).fake = fake;

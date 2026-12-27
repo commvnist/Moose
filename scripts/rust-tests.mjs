@@ -28,6 +28,8 @@ const TIMES = join(root, "target/rust-tests-times.json");
 /// How long one test may take before it counts as hung: many times what the
 /// longest takes alone, as a busy machine slows some down tenfold.
 const LONGEST_MS = 900_000;
+/// The same with --at-most, for a test it knows no time of yet.
+const QUICK_MS = 240_000;
 /// What a test says when its surroundings failed it.
 const MACHINE = /No space left on device|connect to the test database server|too many clients already|Too many open files|Cannot allocate memory/;
 
@@ -136,7 +138,7 @@ function runOne({ name, test, program }, done) {
   child.stdout.on("data", hear);
   child.stderr.on("data", hear);
   let hung = false;
-  const limit = setTimeout(() => { hung = true; child.kill("SIGKILL"); }, LONGEST_MS);
+  const limit = setTimeout(() => { hung = true; child.kill("SIGKILL"); }, atMost < Infinity ? QUICK_MS : LONGEST_MS);
   child.on("error", (e) => hear(String(e)));
   child.on("close", (code) => {
     clearTimeout(limit);
