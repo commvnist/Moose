@@ -1074,11 +1074,27 @@ put_in_place() { # put_in_place <file>...
 
 # ---- Running it ----
 
+# PostgreSQL sets its database up as it starts for the first time, and takes one
+# for finished that a power cut left half done. So it does that by itself, and
+# until it is done and on the disk .first is there: then nothing has used the
+# database yet, and it is made anew.
+first_database() {
+    if [ -e "$DIR/.first" ] && has_volume; then
+        { compose down && docker volume rm moose_postgres; } >> "$LOG" 2>&1 || return 1
+    fi
+    if ! has_volume; then put_text "$DIR/.first" "$(date -u +%FT%TZ)" || return 1; fi
+    [ -e "$DIR/.first" ] || return 0
+    compose up -d --wait postgres >> "$LOG" 2>&1 && sync -f "$(docker volume inspect -f '{{.Mountpoint}}' moose_postgres)" 2>> "$LOG" || return 1
+    rm -f "${DIR:?}/.first"
+    write_names "$DIR"
+}
+
 start_stack() {
     { mkdir -p "$DIR/state" && chmod 755 "$DIR/state"; } 2>> "$LOG" || :
     make_asked || :
     make_page \
         && caddy_first \
+        && first_database \
         && compose up -d >> "$LOG" 2>&1 \
         && restart_ill \
         && wait_healthy \
@@ -3904,7 +3920,7 @@ restore_new() { # restore_new <folder>
     ok "Server downloaded"
     compose down >> "$LOG" 2>&1 || :
     # Makes the volumes too, the files' one with the owner the server needs.
-    compose up --no-start >> "$LOG" 2>&1 && compose up -d --wait postgres >> "$LOG" 2>&1 \
+    first_database && compose up --no-start >> "$LOG" 2>&1 && compose up -d --wait postgres >> "$LOG" 2>&1 \
         || fail "The database doesn't start. $(why_not) $SAFE"
     doing "Loading the backup"
     AFTER_RESTORE="$DIR/after-restore.sql"
@@ -4839,7 +4855,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .auto-update .seen asked .asked-backup .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .auto-update .seen asked .asked-backup .first .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi

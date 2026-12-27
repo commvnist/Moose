@@ -58,7 +58,8 @@ services:
     volumes:
       - postgres:/var/lib/postgresql
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "moose", "-d", "moose"]
+      # Not by its socket, at which it answers while it is still being set up.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "moose", "-d", "moose"]
       <<: *check
 
   # Events between server processes, their presence, and LiveKit's call
