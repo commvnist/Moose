@@ -13791,6 +13791,8 @@ let saidForMove: string | null = null;
 async function moveAllow(host: string, way: WayIn): Promise<boolean> {
   if (!saved?.token) return false;
   const to = new URL(originOf(host)).hostname;
+  if ("recovery" in way) await lookWhose(way.recovery);
+  if (!saved) return false;
   // The new home's page never has the recovery key.
   const { document } = keysOf(saved);
   const key = "recovery" in way ? way.recovery.trim() : (unsavedRecovery() ?? "");
@@ -14067,6 +14069,7 @@ async function finishKeyChange(
       sealed.push({ item, ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(text)) });
     }
     sealed.push({ item: "wrap/recovery", ciphertext: wrap_for_recovery(vaultKey, keys.document) });
+    await takeItsWord(listing!.items, change.recovery);
     if (!s.accountUnsure) {
       const last = saidOfAccount(listing!.items, change.recovery);
       sealed.push({ item: SAID_OF_ACCOUNT, ciphertext: sayAccount(change.recovery, keys.document, homeName(s), last === "wrong" ? null : last) });
@@ -15024,8 +15027,7 @@ interface SignInWays {
   byPassword?: true;
   /// The recovery key that friends gave back, and the account it is of.
   cameBack?: Saved["cameBack"];
-  /// After a sign-in with the recovery key: whether the key itself or friends
-  /// showed whose account it is.
+  /// The recovery key itself, or friends, showed whose account it is.
   known?: boolean;
 }
 
@@ -15174,7 +15176,7 @@ async function signInWith(
     ...(listsFrom ? { listsFrom } : {}),
     ...(byPassword ? { keyStore: byPassword } : {}),
     ...(cameBack ? { cameBack } : {}),
-    ...(known === false ? { accountUnsure: true } : {}),
+    ...(known ? {} : { accountUnsure: true }),
     // The person was told just now.
     ...(anyway ? { olderLists: { at: Date.now(), back: false, done: true }, listsAnyway: true } : {}),
   };
@@ -15329,6 +15331,31 @@ function doubtOf(said: SaidOfAccount | null | "wrong", name: string, given: stri
   return said.identity === given ? null : ANOTHER_SAYS;
 }
 
+/// Ends the mark that nothing showed whose account this is where, by what the
+/// vault holds (`items`), its recovery key `recovery` says that it is this.
+async function takeItsWord(items: { item: string; ciphertext: string }[], recovery: string) {
+  if (!saved?.accountUnsure || !isRecoveryKey(recovery)) return;
+  const { identity } = info(keysOf(saved).document);
+  if (doubtOf(saidOfAccount(items, recovery), homeName(saved), identity) !== null) return;
+  delete saved.accountUnsure;
+  await persist();
+  push();
+}
+
+/// Whether nothing shows whose account this is, now that its recovery key was
+/// `typed` in.
+async function askCompared(typed: string): Promise<boolean> {
+  const recovery = typed.trim();
+  if (!saved?.accountUnsure || !saved.token || !isRecoveryKey(recovery)) return false;
+  await takeItsWord(await vaultItems(saved.token), recovery);
+  return !!saved?.accountUnsure;
+}
+
+/// As `askCompared`, before what the key says is lost or needed; where the
+/// home doesn't answer, the mark stays.
+const lookWhose = (typed: string) =>
+  askCompared(typed).catch((error: unknown) => console.warn("moose: whose account the recovery key is for wasn't read:", error));
+
 /// The person says that they compared safety numbers.
 async function sureOfAccount(compared?: boolean) {
   if (!compared || !saved?.accountUnsure) return;
@@ -15427,7 +15454,13 @@ function splitInvite(secret: string): {
 
 /// Whether the invite `link` names its community's root: one that doesn't is
 /// of use at the person's own home only (`join`), so none is shown.
-const namesRoot = (link: string) => splitInvite(new URL(link).hash.slice(1)).root !== null;
+function namesRoot(link: string): boolean {
+  try {
+    return splitInvite(new URL(link).hash.slice(1)).root !== null;
+  } catch {
+    return false;
+  }
+}
 
 const LINK_WITHOUT_ROOT = "This link is from an old version of Moose, or its end was cut off. Ask for a new one.";
 
@@ -16335,7 +16368,11 @@ async function lockOnce(typed?: string): Promise<boolean> {
       lockedTo = info(document).recovery;
       push();
       const held = typed ?? unsavedRecovery();
-      if (held && !saved.accountUnsure) await sayOnce(held, document, homeName(saved), items).catch((error: unknown) => console.warn("moose: what the recovery key is for wasn't stored:", error));
+      const says = async (recovery: string) => {
+        await takeItsWord(items, recovery);
+        if (saved && !saved.accountUnsure) await sayOnce(recovery, document, homeName(saved), items);
+      };
+      if (held) await says(held).catch((error: unknown) => console.warn("moose: what the recovery key is for wasn't stored:", error));
       return true;
     }
     if (put.status !== 409) throw new Error(`saving it answered ${put.status}`);
@@ -16451,6 +16488,8 @@ async function changeRecovery(typed: string) {
   await syncVault("members");
   const current = typed.trim() || unsavedRecovery();
   if (!current) throw new Problem("Enter your current recovery key.");
+  await lookWhose(current);
+  if (!saved?.token) throw new Problem("Sign in again on this device to change your recovery key.");
   const keys = keysOf(saved);
   const fresh = new_recovery_key();
   const freshPublic = recovery_public(fresh);
@@ -17064,7 +17103,7 @@ function invitesOf(c: Conn): Invite[] {
   const kept = keptOf(c);
   const links: Record<string, string> = { ...kept?.links };
   const standing = kept?.inviteLink;
-  const invites = list.map((i) => ({ ...i, link: links[i.id] ?? null }));
+  const invites = list.map((i) => ({ ...i, link: links[i.id] && namesRoot(links[i.id]) ? links[i.id] : null }));
   if (standing && namesRoot(standing)) {
     const id = invite_id(new URL(standing).hash.slice(1).split(".")[0]);
     for (const i of invites) if (i.id === id) i.link = standing;
@@ -18663,6 +18702,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (!isLocked()) await lockToRecovery();
       push();
       return null;
+    case "askCompared":
+      return await askCompared(request.recovery);
     case "checkRecovery":
       await sureOfAccount(request.compared);
       await checkRecovery(request.recovery);

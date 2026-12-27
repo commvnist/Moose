@@ -98,20 +98,31 @@ export function RecoverySetting({
   );
 }
 
-/// Asks someone whose sign-in with the recovery key showed nothing of whose
-/// account it is whether they know by now: beside each place where the key
-/// can say so for the next time.
-export function Compared({ client, value, disabled, onChange }: { client: Client; value: boolean; disabled: boolean; onChange: (value: boolean) => void }) {
+/// Asks whether the person compared safety numbers, once the `recovery` key is
+/// typed and nothing shows that this is the account it was made for. What
+/// they are doing goes on without waiting for this.
+export function Compared({ client, recovery, value, disabled, onChange }: { client: Client; recovery: string; value: boolean; disabled: boolean; onChange: (value: boolean) => void }) {
   const screen = useSyncExternalStore(client.subscribeScreen, client.screen);
-  if (!screen?.accountUnsure) return null;
+  const unsure = !!screen?.accountUnsure;
+  const [asks, setAsks] = useState(false);
+  useEffect(() => {
+    if (!unsure || !recovery.trim()) return;
+    let on = true;
+    // Out of reach, there is nothing to ask about yet.
+    quietly(client.request<boolean>({ op: "askCompared", recovery }).then((answer) => on && setAsks(answer)));
+    return () => {
+      on = false;
+    };
+  }, [client, recovery, unsure]);
+  if (!unsure || !asks) return null;
   return (
     <label className="toggle">
       <input type="checkbox" checked={value} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
       <span>
         <strong>I compared safety numbers with a friend, and they match</strong>
         <small className="muted">
-          When you signed in with your recovery key, nothing showed that this is the account it was made for. Once you have compared them, tick this, and
-          the next sign-in with the key won't warn you. It works without this too.
+          Nothing has shown this device yet that this is the account your recovery key was made for. Tick this once you have compared them, and a sign-in
+          with the key won't warn you of it. You can go on without this.
         </small>
       </span>
     </label>
@@ -165,7 +176,7 @@ export function CheckRecoveryKey({ client, onClose }: { client: Client; onClose:
             disabled={state === "checking"}
           />
         </label>
-        <Compared client={client} value={compared} disabled={state === "checking"} onChange={setCompared} />
+        <Compared client={client} recovery={typed} value={compared} disabled={state === "checking"} onChange={setCompared} />
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd action="Check" busy={state === "checking" && "Checking…"} disabled={!typed.trim()} onCancel={onClose} />
       </form>

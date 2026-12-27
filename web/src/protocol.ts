@@ -347,8 +347,11 @@ export type Request =
   /// Opens what the home keeps for the account with the recovery key, and
   /// brings `stuckIn` up to date.
   /// `compared`, here and with a password or keys changed by the recovery
-  /// key: the person compared safety numbers, where `accountUnsure` asks.
+  /// key: the person compared safety numbers, where `askCompared` said to ask.
   | { op: "checkRecovery"; recovery: string; compared?: boolean }
+  /// Whether nothing shows that this is the account that `recovery`, the
+  /// account's recovery key as far as it is typed, was made for: boolean.
+  | { op: "askCompared"; recovery: string }
   /// Offers the community shown, its owner's, to `member`. `recovery` is the
   /// account's recovery key, which signs the offer; empty uses the one this
   /// device still holds.
@@ -1442,7 +1445,7 @@ export interface Screen {
   /// The person typed it here while this device could show it, so it may come
   /// from here.
   recoveryTyped?: boolean;
-  /// Nothing showed whose account this is as they signed in with the key.
+  /// `Saved.accountUnsure`.
   accountUnsure?: boolean;
   /// The person wrote a message since their account was made here.
   wrote: boolean;

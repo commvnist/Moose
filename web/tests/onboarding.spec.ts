@@ -8976,6 +8976,7 @@ test("the recovery key alone sets a password only for the account it was made fo
   const { page: owner, origin, sql, end } = await oneHome(browser, 301, "mk");
   const { context, page: phone } = await person(browser);
   const { context: second, page: laptop } = await person(browser);
+  const { context: third, page: tablet } = await person(browser);
   try {
     const recovery = (await keptAccount(owner)).recovery as string;
     const items = () => sql("SELECT string_agg(item, ' ' ORDER BY item) FROM vault_items WHERE item LIKE 'wrap/%'");
@@ -9061,8 +9062,26 @@ test("the recovery key alone sets a password only for the account it was made fo
       await check.getByRole("button", { name: "Done" }).click();
       await expect.poll(items, { timeout: 30_000 }).toBe(`wrap/password wrap/recovery${compared ? " wrap/recovery/identity" : ""}`);
     }
+
+    // A device signed in by the password doesn't know either, and takes the
+    // key's own word without asking.
+    await tablet.goto(origin);
+    await tablet.getByLabel("Your name here").fill("quinn");
+    await tablet.getByLabel("Password", { exact: true }).fill("a horse of a third colour");
+    await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
+    await expect(tablet.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+    expect((await keptAccount(tablet)).accountUnsure).toBe(true);
+    await (await settingsOf(tablet, "Recovery")).getByRole("button", { name: "Check recovery key…" }).click();
+    const check = tablet.getByRole("dialog", { name: "Check your recovery key" });
+    await check.getByLabel("Recovery key").fill(recovery);
+    await expect.poll(async () => (await keptAccount(tablet)).accountUnsure, { timeout: 30_000 }).toBeUndefined();
+    await expect(check.getByRole("checkbox")).toHaveCount(0);
+    // The one that made the account was never in doubt.
+    await owner.goto(`${origin}/healthz`);
+    expect((await keptAccount(owner)).accountUnsure).toBeUndefined();
   } finally {
     await second.close();
+    await third.close();
     await context.unrouteAll({ behavior: "ignoreErrors" });
     await context.close();
     await end();
