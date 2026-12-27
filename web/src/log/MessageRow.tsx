@@ -94,8 +94,9 @@ export interface RowProps {
   /// the newest, which offers to call.
   callMine: boolean;
   callLast?: boolean;
-  /// Stands apart from its day's divider, so its time says the day too.
-  dated?: boolean;
+  /// The day it is, for one apart from its day's divider: its time says the
+  /// day too, unless it is today.
+  dated?: string;
   where: string;
   may: number;
   /// Replies in the thread it roots, shown as a link that opens it.

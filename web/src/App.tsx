@@ -43,6 +43,7 @@ import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { useHeldOrder } from "./ui/heldOrder";
+import { useToday } from "./ui/today";
 import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, orSay, quietly, say, wordsOf } from "./ui/Notice";
@@ -2446,6 +2447,8 @@ function Shell({
   /// Opened with a friend link, which Friends takes.
   befriends: boolean;
 }) {
+  // The notices and what is open name days too.
+  useToday();
   const [joining, setJoining] = useState(join);
   // Join was pressed: the dialog stays until the join is answered.
   const [taken, setTaken] = useState(false);

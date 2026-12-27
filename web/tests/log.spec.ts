@@ -762,6 +762,16 @@ test("a reaction by thousands names some of them and says how many more there ar
   expect((await reaction.getAttribute("title"))!.length).toBeLessThan(5000);
 });
 
+test("today's messages are yesterday's once the day is over, with nothing else happening", async ({ page }) => {
+  await page.clock.install({ time: new Date(2026, 11, 26, 23, 50) });
+  await open(page, "n=3");
+  await tell(page, (fake) => fake.arrive({ text: "late" }));
+  const last = page.locator(".day-divider").last();
+  await expect(last).toHaveText("Today");
+  await page.clock.fastForward("15:00");
+  await expect(last).toHaveText("Yesterday");
+});
+
 test("a chosen picture's address lasts only for as long as it shows", async ({ page }) => {
   await page.addInitScript(() => {
     const kept = ((window as unknown as { kept: Set<string> }).kept = new Set());

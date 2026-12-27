@@ -29,6 +29,7 @@ import type { Member, Role, Span, Webhook } from "../protocol";
 import type { Shown } from "../rich";
 import { Log, type LogHandle } from "./Log";
 import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State, wasNotSent } from "./MessageRow";
+import { useToday } from "../ui/today";
 import { dayOf, groupedWith, rowKey } from "./rows";
 
 /// A row: a message, and how it stands where it is on its way.
@@ -139,7 +140,6 @@ export function rowOf({ shown, state, saving }: Entry, common: Common) {
   };
 }
 
-/// Shown in place of a message whose row couldn't be made.
 /// Names said with a reaction; past them, how many more there are.
 const MOST_NAMES = 50;
 
@@ -150,6 +150,7 @@ function reactors(who: string[], members: Parameters<typeof nameIn>[0]): string 
   return shown === who ? names : `${names} and ${who.length - shown.length} others`;
 }
 
+/// Shown in place of a message whose row couldn't be made.
 function rowFailed() {
   return (
     <div className="message unshown" role="note">
@@ -212,6 +213,7 @@ export function Messages({
   onOpenBlocked: (ids: number[]) => void;
   onDrag?: { onDragOver: (e: React.DragEvent<HTMLElement>) => void; onDrop: (e: React.DragEvent<HTMLElement>) => void };
 }) {
+  useToday();
   const { actions } = common;
   const log = useRef<LogHandle>(null);
 
@@ -636,8 +638,9 @@ export function Messages({
 /// A message as it stands apart from its conversation, as a pin.
 export function LoneMessage({ shown, common }: { shown: Shown; common: Common }) {
   const [tools, setTools] = useState(false);
+  const today = useToday();
   const actions = useMemo(() => ({ ...common.actions, tools: () => setTools(true) }), [common.actions]);
   return (
-    <MessageRow {...rowOf({ shown }, { ...common, actions })} grouped={false} dated focused={false} stop tools={tools} editing={false} />
+    <MessageRow {...rowOf({ shown }, { ...common, actions })} grouped={false} dated={today} focused={false} stop tools={tools} editing={false} />
   );
 }
