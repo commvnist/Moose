@@ -1105,14 +1105,14 @@ start_stack() {
 # Docker starts a part again that ended, but not one that runs and no longer
 # answers. A database that answers "not yet" is putting itself right after a
 # power cut, and needs the time. The parts that need another are left until that
-# one is well: it may be all that is wrong with them.
+# one is well: it may be all that is wrong with them. The two at the door need none.
 restart_ill() { # restart_ill [<checks that failed in a row> <seconds it runs already>]
     local s c well code
     well=1
-    for s in postgres valkey livekit moosed front; do
+    for s in postgres valkey livekit moosed caddy front; do
         for c in $(containers "$s"); do
             ! is_healthy "$c" || continue
-            if is_ill "$c" "${1:-1}" "${2:-0}" && { [ -n "$well" ] || [ "$s" = front ]; }; then
+            if is_ill "$c" "${1:-1}" "${2:-0}" && { [ -n "$well" ] || [ "$s" = caddy ] || [ "$s" = front ]; }; then
                 code=2
                 [ "$s" != postgres ] || { code=0; timeout 10 docker exec "$c" pg_isready -q -U moose -d moose 2>> "$LOG" || code=$?; }
                 if [ "$code" -gt 1 ]; then

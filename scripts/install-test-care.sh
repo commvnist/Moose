@@ -185,10 +185,10 @@ rm "$WORK/stack/filler"
 does_here backup
 
 # A part that runs and no longer answers: Docker starts only one that ended.
-stops_answering() {
-    docker kill -s STOP moose-moosed-1 > /dev/null
+stops_answering() { # stops_answering [<service>]
+    docker kill -s STOP "moose-${1:-moosed}-1" > /dev/null
     i=0
-    until [ "$(docker inspect -f '{{.State.Health.Status}}' moose-moosed-1)" = unhealthy ]; do i=$((i + 1)); [ "$i" -lt 300 ] || { echo "FAIL a stopped server passes for a healthy one"; exit 1; }; sleep 1; done
+    until [ "$(docker inspect -f '{{.State.Health.Status}}' "moose-${1:-moosed}-1")" = unhealthy ]; do i=$((i + 1)); [ "$i" -lt 300 ] || { echo "FAIL a stopped ${1:-moosed} passes for a healthy one"; exit 1; }; sleep 1; done
 }
 started="$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)"
 stops_answering
@@ -198,6 +198,14 @@ check "a server that didn't answer for a moment is left alone" "[ \"\$(docker in
 sed 's/restart_ill 6 600/restart_ill 3 1/' "$WORK/stack/install.sh" > "$WORK/sooner.sh"
 MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
 check "one that goes on not answering is started again, and doctor says so" "docker exec moose-moosed-1 moosed status | grep -q 'database: ok' && told restarted | grep -q 'Z moosed\$' && doctor_says 'a part no longer answered and was started again: moosed'"
+# The one door to everything, which needs neither the server nor the database to be well.
+docker kill -s STOP moose-valkey-1 > /dev/null
+stops_answering caddy
+stops_answering valkey
+check "doctor says that the web server doesn't answer" "doctor_says 'The web server (HTTPS) runs but doesn.t answer (caddy)'"
+MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
+check "a web server that hangs is started again, whatever else is wrong" "told restarted | grep -q 'Z.* caddy' && [ \"\$(docker inspect -f '{{.State.Health.Status}}' moose-caddy-1)\" != unhealthy ] && curl -sSk -o /dev/null --max-time 10 https://$DOMAIN/healthz"
+does_here start
 stops_answering
 check "doctor says how to start one that doesn't answer" "doctor_says 'The server runs but doesn.t answer (moosed)' && doctor_says 'To start it again: sudo moose start'"
 does_here start
@@ -374,4 +382,4 @@ check "no other account of the machine can hold up the server's commands or read
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 72 73
+ends_well care 74 75
