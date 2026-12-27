@@ -1632,7 +1632,7 @@ export class Store {
         s.delete(RECOVERY);
         if (system) s.delete(TRIAL);
         return s.put(lock, "lock");
-      });
+      }, "strict");
       this.lock = lock;
       this.key = key;
     });
@@ -1931,7 +1931,7 @@ export class Store {
         s.put(changed, "lock");
       };
       return read;
-    }).catch((error: unknown) => {
+    }, "strict").catch((error: unknown) => {
       throw moved ? new StaleKey() : error;
     });
     return changed!;
@@ -2047,7 +2047,7 @@ export class Store {
         s.delete(since(UNKEPT[1]));
       };
       return now;
-    });
+    }, "strict");
     if (!done || !isAccount || !again) return;
     // The account this tab saved last is this one, under its new mark.
     if (this.saved === mark(sealed)) this.saved = mark(again);
@@ -2112,7 +2112,7 @@ export class Store {
             s.delete(since(UNKEPT[0]));
           };
           return kept;
-        });
+        }, "strict");
       }
     }
     if (!(await this.adopted(key, old, history, opening))) return;
@@ -2255,7 +2255,7 @@ export class Store {
         this.partsOverflowed = false;
         written(s);
         return s.put(sealed, name);
-      });
+      }, "strict");
       this.epoch = epoch;
       this.signIn = signIn;
       this.saved = mark(sealed);
@@ -2285,6 +2285,7 @@ export class Store {
           this.parts = [];
           this.partsOverflowed = false;
         }),
+        lasting(rest),
       );
       if (unkept.length === 0) this.carrying = null;
     });
@@ -2381,7 +2382,7 @@ export class Store {
           s.put(queued, QUEUED[name]);
           put(s);
         });
-      });
+      }, put.lasting ?? lasting(queued));
       return written;
     });
   }
@@ -2392,16 +2393,17 @@ export class Store {
 
   /// Runs `job` in this tab's order, giving it what puts the changes of
   /// `by` into its own transaction.
-  private beside<T>(by: WrittenBy | undefined, job: (put: (s: IDBObjectStore) => void) => Promise<T>): Promise<T> {
+  private beside<T>(by: WrittenBy | undefined, job: (put: ((s: IDBObjectStore) => void) & { lasting?: "strict" }) => Promise<T>): Promise<T> {
     if (!by) return this.exclusive(() => job(() => undefined));
     return this.changing(by.of, by.changes, (written) =>
       this.exclusive(async () => {
         const at = this.lock ? 1 : 0;
         const sealed = written && (await seal(this.key!, written));
-        return job((s) => {
+        const put = (s: IDBObjectStore) => {
           if (sealed) s.put(sealed, DRAFTS[at]);
           else for (const name of DRAFTS) s.delete(name);
-        });
+        };
+        return job(Object.assign(put, { lasting: lasting(sealed || null) }));
       }),
     );
   }
@@ -2774,7 +2776,7 @@ export class Store {
     let rows = 0;
     const write = async (part: Rescued) => {
       const name = `${RESCUED}${String(parts).padStart(9, "0")}`;
-      await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.put(part, name)));
+      await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.put(part, name), "strict"));
       parts += 1;
     };
     await History.readable(
@@ -2960,7 +2962,7 @@ export class Store {
   private write(name: () => string, value: unknown): Promise<void> {
     return this.exclusive(async () => {
       const sealed = await seal(this.key!, value);
-      await this.guarded(this.lock?.generation ?? null, (s) => s.put(sealed, name()));
+      await this.guarded(this.lock?.generation ?? null, (s) => s.put(sealed, name()), lasting(sealed));
     });
   }
 
@@ -3394,7 +3396,7 @@ function request<T>(r: IDBRequest): Promise<T> {
 /// Runs `body` in one transaction over every store of `db`, resolving
 /// once it commits. `body` awaits only requests of that transaction, which
 /// keeps it open.
-function transaction<T>(db: Connection, mode: IDBTransactionMode, body: (tx: IDBTransaction) => Promise<T>): Promise<T> {
+function transaction<T>(db: Connection, mode: IDBTransactionMode, body: (tx: IDBTransaction) => Promise<T>, durability?: "strict"): Promise<T> {
   return db.begin(
     null,
     mode,
@@ -3414,6 +3416,7 @@ function transaction<T>(db: Connection, mode: IDBTransactionMode, body: (tx: IDB
         tx.oncomplete = () => resolve(result);
         tx.onabort = () => reject(tx.error ?? new StorageClosed());
       }),
+    durability,
   );
 }
 
@@ -3725,6 +3728,29 @@ export class History {
     );
   }
 
+  /// Which messages of `place` are kept though `deleted`, `[channel, id]`
+  /// each, names them or the root of their thread.
+  among(place: Place, deleted: [number, number][]): Promise<[number, number][]> {
+    return this.run("look for deleted messages", async () => {
+      const of = new Map<number, Set<number>>();
+      for (const [channel, id] of deleted) of.set(channel, (of.get(channel) ?? new Set()).add(id));
+      const found: [number, number][] = [];
+      for (const [channel, ids] of of) {
+        let after: IDBValidKey = [place.where, place.root, channel];
+        for (;;) {
+          const rows: Row[] = await transaction(this.db, "readonly", (tx) =>
+            request<Row[]>(tx.objectStore(MESSAGES).getAll(IDBKeyRange.bound(after, [place.where, place.root, channel, []], true), REKEY_BATCH)),
+          );
+          if (rows.length === 0) break;
+          after = rows[rows.length - 1].k;
+          const threads = new Set((await this.open(rows)).flatMap((m) => (m.thread && ids.has(m.thread.id) ? [m.id] : [])));
+          for (const { k } of rows) if (ids.has(k[3]) || threads.has(k[3])) found.push([channel, k[3]]);
+        }
+      }
+      return found;
+    });
+  }
+
   private async resealAll(previous: CryptoKey, drops: boolean): Promise<void> {
     let after: Row["k"] | null = null;
     for (;;) {
@@ -3759,7 +3785,8 @@ export class History {
             const now = await request<Row | undefined>(store.get(row.k));
             if (now && sameBytes(now.iv, was)) store.put(row);
           }
-        });
+          // The key before is forgotten next.
+        }, "strict");
       for (;;) {
         try {
           await put();
@@ -4402,7 +4429,8 @@ export class History {
         // It may name a lock that went with that account.
         if (this.generation === null) meta.delete(GENERATION);
         else meta.put(this.generation, GENERATION);
-      });
+        // That they are still to go is forgotten next.
+      }, "strict");
       this.signIn = signIn;
       await this.index.clear(signIn);
     });
@@ -4597,7 +4625,8 @@ export class History {
         }
         bytes = await this.dropOldest(store, bytes, this.limit, dropped);
         countBytes(meta, bytes);
-      });
+        // The copy beside the account goes once they are here.
+      }, "strict");
       return { replaced, dropped };
     } catch (error) {
       // Once for what is tried again and again: where something else fills
