@@ -43,7 +43,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, requests: () => requests, profileKeys: () => saved.profileKeys ?? {} };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, requests: () => requests, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -3621,7 +3621,8 @@ test("a file of a community that moved is asked of the server it is at", async (
     const asked: string[] = [];
     globalThis.fetch = (url) => (asked.push(String(url)), Promise.resolve(new Response(null, { status: 404 })));
     inside.fileSecrets.set(home, 1, 2, 0, { blob: "AAAA", readSecret: "s", key: "k", type: "text/plain", size: 3 });
-    await inside.serve({ op: "file", where: home, channel: 1, message: 2, index: 0 }).catch(() => {});
+    const said = await inside.serve({ op: "openFile", where: home, channel: 1, message: 2, index: 0 }).catch((e: Error) => e.message);
+    if (said !== "This file is no longer available.") throw new Error(said);
     return asked.filter((url) => url.includes("/v1/media/")).map((url) => url.replace(/^\w+:/, ""));
   }, HOME);
   expect(asked).toEqual([`//${HUB}/v1/media/000000?space=9`]);
@@ -3650,7 +3651,7 @@ test("a profile key is kept only from whom the address's home names", async ({ c
   const keys = await app.worker.evaluate(
     async ([ann, bob, annKey]) => {
       const g = globalThis as any;
-      g.published = annKey;
+      g.published = { identity: annKey, address: "ann@here.example", name: "Ann" };
       g.fetch = async () => new Response(new Uint8Array([1]));
       const learn = async (identity: string, key: string) => {
         await g.inside.learnProfileKey("ann@here.example", identity, key);
@@ -3670,7 +3671,7 @@ test("whoever asks to be a friend is shown by a name that can be read", async ({
       const g = globalThis as any;
       const sealed = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringify(of)))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
       const asks = (name: string) => sealed({ sender: identity, senderHex: one, address: "eve@here.example", name, sentAt: 1, recipient: "me", kind: { type: "friendRequest" }, door: null });
-      g.published = identity;
+      g.published = { identity, address: "eve@here.example", name: "Eve" };
       const { fetch } = g;
       g.fetch = (url: string, init?: RequestInit) => {
         if (String(url).endsWith("/v1/inbox")) return Promise.resolve(Response.json({ items: [{ id: 1, item: asks("\u202Eecila") }, { id: 2, item: asks(" ") }] }));
