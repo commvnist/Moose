@@ -785,13 +785,23 @@ not_the_signed() { # not_the_signed <name>
 }
 
 download() { # download <name> <to> <most bytes>
-    local said code
+    local said code had tries
     if [ -d "$FROM" ]; then
         [ -e "$FROM/$1" ] || true > "$NEXT/.gone"
         cp "$FROM/$1" "$2" 2>/dev/null || fail "Couldn't copy $1 from $FROM. $SAFE"
     else
-        code=0
-        said="$(curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-filesize "$3" "$FROM/$1" -o "$2" 2>&1)" || code=$?
+        rm -f "$2"
+        tries=0
+        # Where the network breaks off, what came stays and the rest is asked
+        # for, as long as each try brings some. The whole is checked later.
+        while :; do
+            code=0 had="$(stat -c %s "$2" 2>/dev/null || echo 0)" tries=$((tries + 1))
+            # shellcheck disable=SC2046 # an option and its value, or nothing
+            said="$(curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-filesize "$3" $([ "$had" = 0 ] || echo -C -) "$FROM/$1" -o "$2" 2>&1)" || code=$?
+            case "$code" in 18 | 28 | 35 | 52 | 55 | 56 | 92) ;; *) break ;; esac
+            [ "$tries" -lt 30 ] && [ "$(stat -c %s "$2" 2>/dev/null || echo 0)" -gt "$had" ] || break
+            sleep 2
+        done
         # 63: longer than the most bytes, which the signed one isn't.
         [ "$code" != 63 ] || not_the_signed "$1"
         # Not there, which is another thing than no answer: see `offered`.

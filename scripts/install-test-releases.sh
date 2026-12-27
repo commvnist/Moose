@@ -104,8 +104,24 @@ check "backups go on being encrypted with it" "cmp -s '$WORK/recipient' '$WORK/s
 (export MOOSE_IMAGE=moose:test-broken; does "$WORK/r2" start; does "$WORK/r2" set MOOSE_BOTS=yes) || exit 1
 check "an image in the environment changes nothing for the other commands" "runs_version 99.0.0 && ! grep -q test-broken '$WORK/stack/.env'"
 refused "going on to an older release than ran before the rollback" "99.0.0, which is older than 99.1.0" "$WORK/r1" --newest
-does "$WORK/r2" update --newest
-check "update --newest takes the signed release again" "runs_version 99.1.0"
+# From a page, by a network that breaks off after each 5 MB.
+docker rmi moose-release:99.1.0 > /dev/null 2>&1 || true
+docker run -d --rm --name moose-test-port -p 127.0.0.1:8099:80 -v "$WORK:/srv:ro" "$CADDY" caddy file-server --root /srv --listen :80 > /dev/null
+curl -fsS --retry 20 --retry-delay 1 --retry-connrefused --retry-all-errors http://127.0.0.1:8099/r2/RELEASE > /dev/null
+mkdir "$WORK/breaks"
+cat > "$WORK/breaks/curl" <<EOF
+#!/bin/sh
+case "\$*" in *moose-image*) ;; *) exec $(command -v curl) "\$@" ;; esac
+echo x >> "$WORK/broke-off"
+for a in "\$@"; do [ "\$last" != -o ] || to="\$a"; case "\$a" in http*) from="\$a" ;; esac; last="\$a"; done
+had="\$(stat -c %s "\$to" 2>/dev/null || echo 0)"
+$(command -v curl) -fsS -r "\$had-\$((had + 4999999))" "\$from" >> "\$to" || exit
+[ "\$(stat -c %s "\$to")" = "$(stat -c %s "$WORK/r2/moose-image-linux-amd64.tar.gz")" ] || { echo "curl: (18) transfer closed with bytes remaining to read" >&2; exit 18; }
+EOF
+chmod +x "$WORK/breaks/curl"
+(PATH="$WORK/breaks:$PATH"; does http://127.0.0.1:8099/r2 update --newest) || exit 1
+docker rm -f moose-test-port > /dev/null
+check "update --newest takes the signed release again, though the network breaks off" "runs_version 99.1.0 && [ \"\$(grep -c x '$WORK/broke-off')\" -gt 2 ]"
 as_listed() { # as_listed [<option of curl>]: whether each file is sent as a release's lists say
     while read -r sum path; do
         [ "$(curl -sSk "$@" "https://$DOMAIN/$path" | sha256sum | cut -d ' ' -f 1)" = "$sum" ] || { echo "$path is sent with other bytes"; return 1; }
