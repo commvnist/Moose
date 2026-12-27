@@ -157,6 +157,21 @@ test("a file that couldn't be saved whole is told of and leaves nothing that pas
   await app.close();
 });
 
+test("the window an account moves in goes when its page ends", async () => {
+  const { app } = await launch(home());
+  await expect.poll(() => seen(app)).toBe(true);
+  const windows = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length);
+  await app.evaluate(({ BrowserWindow }) => {
+    const [window] = BrowserWindow.getAllWindows();
+    const moving = new BrowserWindow({ show: false });
+    (window.webContents as unknown as NodeJS.EventEmitter).emit("did-create-window", moving, { url: "http://localhost/" });
+    void moving.loadURL("about:blank").then(() => moving.webContents.forcefullyCrashRenderer());
+  });
+  await expect.poll(windows).toBe(1);
+  expect(await seen(app)).toBe(true);
+  await app.close();
+});
+
 test("what the app says to a terminal that was closed is no error of its own", async () => {
   const { app } = await launch(home());
   await expect.poll(() => seen(app)).toBe(true);

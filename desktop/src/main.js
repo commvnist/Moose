@@ -545,7 +545,11 @@ function guard(/** @type {Electron.WebContents} */ contents) {
     openOutside(url);
     return { action: "deny" };
   });
-  contents.on("did-create-window", (window, { url }) => moves.set(window.webContents, new URL(url).href));
+  contents.on("did-create-window", (window, { url }) => {
+    moves.set(window.webContents, new URL(url).href);
+    // Without its page it is an empty window, and the page that opened it waits until it is closed.
+    window.webContents.on("render-process-gone", () => setImmediate(() => window.isDestroyed() || window.destroy()));
+  });
   contents.on("will-attach-webview", (event) => event.preventDefault());
   // A link holds secrets, so only its server is named.
   contents.on("did-fail-load", (_event, code, reason, href, isMainFrame) => {
