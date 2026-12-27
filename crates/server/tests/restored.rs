@@ -309,35 +309,123 @@ async fn what_one_process_heard_counts_for_the_others() {
     assert_eq!(r.join(LONGEST + 2).await.unwrap(), r.at + 2);
 }
 
-#[tokio::test]
-async fn a_new_change_sent_as_given_back_waits_and_leaves_the_lost_one_its_place() {
-    let r = restored(true).await;
-    let mut theirs = app_knows(&r.server, &r.member, Some(r.at)).await;
-    let mut app = r.owner_knows(Some(r.at + 1)).await;
-    let leave = || Change::Leave(pb::Leave::default());
-    let vouched = |known: &Community, hash| pb::Relay {
-        attester: r.owner.id().to_vec(),
-        attestation: Some(sign_vouch(&r.owner.identity, known, r.at + 1, hash, now())),
-    };
-    let new = r.made(&r.member, leave(), now() + 2).await;
-    let refused = theirs.relay(new, pb::Relay::default()).await.unwrap_err();
-    assert!(
-        refused.message.contains("put back to a backup"),
-        "{refused:?}"
-    );
-    // Nor where another member vouches for one that no clock explains.
-    let at = now() + 60;
-    let new = r.made(&r.member, leave(), at + 290).await;
-    let relay = vouched(&r.known, entry_hash(&new));
-    let (id, device) = (r.owner.id(), r.owner.device.public());
-    let log = &r.server.app.community;
-    let taken = log.submit(&id, &device, &new, "", Some(&relay), None, None, at);
-    match taken.await {
-        Err(Failure::Refused(e)) => assert!(e.message.contains("put back to a backup"), "{e:?}"),
-        other => panic!("{other:?}"),
+/// When this server says that it was restored.
+async fn noted(r: &Restored) -> u64 {
+    let mark = moose_server::db::setting(&r.server.pool, "restored").await;
+    let mark: serde_json::Value = serde_json::from_slice(&mark.unwrap().unwrap()).unwrap();
+    mark["at"].as_u64().unwrap()
+}
+
+fn calls_themselves(who: &Person, name: &str) -> Change {
+    Change::SetNickname(pb::SetNickname {
+        member: who.id().to_vec(),
+        nickname: name.into(),
+        ..Default::default()
+    })
+}
+
+impl Restored {
+    fn vouched(&self, by: &Person, entry: &Signed) -> pb::Relay {
+        let (next, hash) = (self.at + 1, entry_hash(entry));
+        pb::Relay {
+            attester: by.id().to_vec(),
+            attestation: Some(sign_vouch(&by.identity, &self.known, next, hash, now())),
+        }
     }
-    let relay = vouched(&r.known, r.known.head_hash);
-    app.relay(r.lost.clone(), relay).await.unwrap();
+
+    /// Whether `entry`, which `by` gives back `later` seconds from now, is
+    /// taken. Where it isn't, the app has to be told to try again.
+    async fn takes_back(&self, by: &Person, entry: &Signed, relay: pb::Relay, later: u64) -> bool {
+        let (id, device, at) = (by.id(), by.device.public(), now() + later);
+        let log = &self.server.app.community;
+        let taken = log.submit(&id, &device, entry, "", Some(&relay), None, None, at);
+        match taken.await {
+            Ok(_) => true,
+            Err(Failure::Refused(e)) if e.code == ErrorCode::RateLimited => {
+                assert!(e.message.contains("put back to a backup"), "{e:?}");
+                false
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_change_sent_as_given_back_leaves_the_lost_one_its_place() {
+    let r = restored(true).await;
+    drop(app_knows(&r.server, &r.member, Some(r.at)).await);
+    let me = &r.member;
+    // Dated as the restore, which no date tells from a lost one.
+    let new = r
+        .made(me, calls_themselves(me, "new"), noted(&r).await)
+        .await;
+    assert!(!r.takes_back(me, &new, pb::Relay::default(), 0).await);
+    assert!(!r.takes_back(me, &new, r.vouched(me, &new), 0).await);
+    // An attester nobody checks, as the entry is their own.
+    let mut forged = r.vouched(me, &new);
+    forged.attester = r.owner.id().to_vec();
+    assert!(!r.takes_back(me, &new, forged, 0).await);
+    // Sent for them by an account that is in no record.
+    let new = r.made(me, calls_themselves(me, "new"), now()).await;
+    assert!(!r.takes_back(&r.joiner, &new, r.vouched(me, &new), 0).await);
+    // By an identity they made just now, and vouch for.
+    let joins = r.made(&r.joiner, join(&r.joiner, b"welcome"), now()).await;
+    assert!(!r.takes_back(me, &joins, r.vouched(me, &joins), 0).await);
+    // Whom the owner vouches for goes in.
+    let lost = r.vouched(&r.owner, &r.lost);
+    assert!(r.takes_back(&r.owner, &r.lost, lost, 0).await);
+}
+
+/// The restore's time is noted while the old server still takes changes, or
+/// by a clock that was behind: what was lost may be younger.
+#[tokio::test]
+async fn a_lost_change_made_after_the_noted_restore_comes_back() {
+    for after in [60, 15 * 60] {
+        let r = restored(true).await.noted_at(now() - after).await;
+        drop(r.owner_knows(Some(r.at + 1)).await);
+        assert!(noted(&r).await + after <= now());
+        let lost = r.vouched(&r.owner, &r.lost);
+        assert!(r.takes_back(&r.owner, &r.lost, lost, 0).await, "{after}");
+
+        // Another's, given back by another member.
+        let r = restored(true).await.noted_at(now() - after).await;
+        let theirs = calls_themselves(&r.member, "Ada");
+        let theirs = r.made(&r.member, theirs, now()).await;
+        let vouched = r.vouched(&r.owner, &theirs);
+        assert!(r.takes_back(&r.owner, &theirs, vouched, 0).await, "{after}");
+
+        // Or by themselves alone, once others had their minute.
+        let r = restored(true).await.noted_at(now() - after).await;
+        drop(app_knows(&r.server, &r.member, Some(r.at + 1)).await);
+        let theirs = calls_themselves(&r.member, "Ada");
+        let theirs = r.made(&r.member, theirs, now()).await;
+        let alone = || r.vouched(&r.member, &theirs);
+        assert!(!r.takes_back(&r.member, &theirs, alone(), 0).await);
+        assert!(!r.takes_back(&r.member, &theirs, alone(), 30).await);
+        assert!(
+            r.takes_back(&r.member, &theirs, alone(), 65).await,
+            "{after}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_minute_of_who_gives_back_alone_counts_from_what_any_process_heard() {
+    let url = std::env::var("MOOSE_TEST_VALKEY_URL").expect("set MOOSE_TEST_VALKEY_URL");
+    let mut r = restored(true).await;
+    let pool = r.server.pool.clone();
+    r.server = r
+        .server
+        .restart_with(|config| config.valkey_url = Some(url.clone()))
+        .await;
+    let other = TestServer::start_configured(pool, |config| config.valkey_url = Some(url)).await;
+    let me = &r.member;
+    let mine = r.made(me, calls_themselves(me, "Ada"), now()).await;
+    // Nobody who knew the record came to either.
+    assert!(!r.takes_back(me, &mine, r.vouched(me, &mine), 65).await);
+    drop(app_knows(&other, me, Some(r.at + 1)).await);
+    assert!(!r.takes_back(me, &mine, r.vouched(me, &mine), 30).await);
+    assert!(r.takes_back(me, &mine, r.vouched(me, &mine), 65).await);
 }
 
 #[tokio::test]

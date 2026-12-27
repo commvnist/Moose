@@ -2495,15 +2495,10 @@ impl CommunityService {
                 .found(&mut guard, signed, claim_token, packages, accepted)
                 .await;
         };
-        // What was lost completes the record as it is given back.
-        let given_back = relay.is_some()
-            && self
-                .collecting
-                .as_ref()
-                .is_none_or(|w| w.may_be_lost(entry.created_at, own));
-        let collects = match given_back {
-            true => None,
-            false => self.collects(c, Some(&entry), now).await?,
+        // What is given back completes the record.
+        let collects = match relay {
+            Some(_) => None,
+            None => self.collects(c, Some(&entry), now).await?,
         };
         if entry.sequence <= c.head_sequence {
             // A repeat of an entry already stored is accepted again, and not
@@ -2545,6 +2540,17 @@ impl CommunityService {
             collects.or_else(|| self.over_allowance(c, &entry, signer, voucher, signed, now))
         {
             return Err(refusal.into());
+        }
+        if let (Some(relay), Some(collecting)) = (relay, &self.collecting)
+            && !backed_by_more_than_its_author(c, &signer, author, relay)
+            && collecting
+                .word_alone_waits(&self.pool, c.head_sequence, c.members.len(), now)
+                .await
+                .map_err(ServerError::from)?
+        {
+            // Never as a refusal, which an app takes for this server hiding
+            // changes: it gives the entry back again.
+            return Err(ApiError::new(ErrorCode::RateLimited, Waits::Minutes.says()).into());
         }
         if voucher.is_some() && self.refused_lately(&hash, now) {
             return Err(listing_waits().into());
@@ -3894,6 +3900,22 @@ impl From<ServerError> for Failure {
     fn from(e: ServerError) -> Self {
         Failure::Server(e)
     }
+}
+
+/// Whether an entry by `signer`, given back by `author`, has more behind it
+/// than who wrote it (collecting.rs). The signature of `relay` is checked
+/// only where the two differ, so its attester counts only then.
+fn backed_by_more_than_its_author(
+    c: &Community,
+    signer: &PublicKey,
+    author: &PublicKey,
+    relay: &pb::Relay,
+) -> bool {
+    let manages = |who: &PublicKey| crate::log_allowance::manages(c, who);
+    let voucher = PublicKey::from_bytes(&relay.attester)
+        .ok()
+        .filter(|voucher| signer != author && voucher != signer);
+    manages(signer) || voucher.is_some_and(|v| manages(&v) || c.is_member(signer))
 }
 
 /// Whether `relay` is a vouch for exactly the entry's sequence and hash by

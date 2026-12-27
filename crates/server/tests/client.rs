@@ -13829,6 +13829,18 @@ async fn a_change_one_member_cannot_give_back_is_left_to_the_others() {
     assert_eq!(told_of_restore(&a), [Restored::SettingUp]);
     assert_eq!(a.double.commits, 0);
 
+    // Bob manages nothing, and vouches for somebody the backup doesn't know:
+    // that waits a minute from the first app on (src/collecting.rs).
+    sqlx::query(
+        "UPDATE server_settings SET value = convert_to(jsonb_set(j, '{first}',
+             to_jsonb((j->>'first')::bigint - 60))::text, 'UTF8')
+         FROM (SELECT convert_from(value, 'UTF8')::jsonb AS j
+               FROM server_settings WHERE name = 'collecting/0') AS heard
+         WHERE name = 'collecting/0' AND j->>'first' IS NOT NULL",
+    )
+    .execute(&server.pool)
+    .await
+    .unwrap();
     let mut b = back(&server, b).await;
     together(&mut [&mut a, &mut b], 5).await;
     a.clock_ahead_ms += 60_000;

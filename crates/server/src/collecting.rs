@@ -3,9 +3,7 @@
 //! (`Community` log entries with a `Relay`), each on top of the one before.
 //! A new change taken first would have the place of a lost one, and none of
 //! those could come back any more: so new ones wait until the record is
-//! whole. Messages don't, nor does what is given back; but what its date
-//! says was made since the restore is new, also where it is sent as given
-//! back.
+//! whole. Messages don't, nor does what is given back, with one exception.
 //!
 //! An app says where its record ends by the first entries it asks for on a
 //! connection (`GetEntries`), as every version does when it connects.
@@ -22,10 +20,26 @@
 //! that knew enough, whatever is said later. Saying that nothing is missing
 //! ends the wait only if no other app says otherwise within
 //! [`OTHERS_FOLLOW`], and without the wait any member could have made that
-//! change at once. And a change is dated by its author: one dated to before
-//! the restore, which its author gives back, looks like a lost one, and takes
-//! the place of the next. Nothing here tells the two apart: an owner alone
-//! with their record gives their own changes back in the same way.
+//! change at once.
+//!
+//! A new change can be sent as given back, and no date in it helps: its
+//! author writes that, and the restore's own time may be wrong or older than
+//! the last changes lost. So what is given back goes in at once only where
+//! more than its author's word stands behind it:
+//!
+//! - who signed it manages the space, or
+//! - somebody else vouches for it, and either that one manages the space or
+//!   who signed it is in the record. Otherwise anyone could vouch for an
+//!   identity they just made, or for a new key of their own.
+//!
+//! The rest waits until [`OTHERS_FOLLOW`] after the first app that knew the
+//! record, in which those who know more give it back. What is left:
+//!
+//! - an accomplice in the backup's record can vouch at once;
+//! - who managed the space at the backup, and was removed or demoted since,
+//!   still counts as managing it until that is back;
+//! - after the minute anyone can take the place of a lost change, where
+//!   nobody who knew of it came.
 //!
 //! Where nobody comes back who knew the conversation, the wait ends
 //! [`NOBODY_CAME`] after the restore: people in touch open an app within a
@@ -34,9 +48,10 @@
 //! ends after [`LONGEST`].
 //!
 //! All of this goes by the machine's clock. One that was ahead and was put
-//! right since holds nobody up for longer than that. One that was behind at
-//! the restore ends the wait early once it is put right, as nothing says
-//! then how long ago the restore was.
+//! right since holds nobody up for longer than that: a restore noted more
+//! than five minutes from now has no wait at all. One that was behind at the
+//! restore ends the wait early once it is put right, as nothing says then how
+//! long ago the restore was.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -195,15 +210,6 @@ impl Collecting {
         }))
     }
 
-    /// Whether a change dated `made` may be one the server lost: made before
-    /// the restore. One given back by another than its author (`own` false)
-    /// may be from an author whose clock was ahead.
-    pub fn may_be_lost(&self, made: u64, own: bool) -> bool {
-        let restored = self.now.lock().expect("collecting lock").heard.restored;
-        let ahead = if own { 0 } else { MAX_CLOCK_SKEW_SECONDS };
-        made <= restored + ahead
-    }
-
     /// `device` of a member said that its record ends at `known` (`None`: it
     /// has none), where this server's ends at `head`.
     pub async fn hear(
@@ -263,14 +269,9 @@ impl Collecting {
         made: bool,
         now: u64,
     ) -> Result<Option<Waits>, sqlx::Error> {
-        let mut heard = self.now.lock().expect("collecting lock").heard.clone();
+        let mut heard = self.heard(pool, now).await?;
         if heard.over {
             return Ok(None);
-        }
-        // Other processes may have heard apps too.
-        heard.add(stored(pool, self.space, heard.restored).await?);
-        if heard.set_right(now) {
-            self.keep(pool, heard.clone()).await?;
         }
         if heard.is_whole(head, members, now) {
             // Not by a look alone: the clock may be behind for now, and only
@@ -291,6 +292,34 @@ impl Collecting {
             true => Waits::Minutes,
             false => Waits::ForAMember,
         }))
+    }
+
+    /// Whether a change given back on its author's word alone waits, for
+    /// those who may know of another in its place.
+    pub async fn word_alone_waits(
+        &self,
+        pool: &PgPool,
+        head: u64,
+        members: usize,
+        now: u64,
+    ) -> Result<bool, sqlx::Error> {
+        let heard = self.heard(pool, now).await?;
+        let followed = heard
+            .first
+            .is_some_and(|first| now.saturating_sub(first) >= OTHERS_FOLLOW);
+        Ok(!followed && !heard.is_whole(head, members, now))
+    }
+
+    /// What this and other processes heard.
+    async fn heard(&self, pool: &PgPool, now: u64) -> Result<Heard, sqlx::Error> {
+        let mut heard = self.now.lock().expect("collecting lock").heard.clone();
+        if !heard.over {
+            heard.add(stored(pool, self.space, heard.restored).await?);
+            if heard.set_right(now) {
+                self.keep(pool, heard.clone()).await?;
+            }
+        }
+        Ok(heard)
     }
 
     /// Stores `heard` beside what other processes heard.
