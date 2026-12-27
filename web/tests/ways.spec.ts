@@ -93,7 +93,7 @@ test("what a server may have taken isn't sent twice, though the answer and a doo
   expect(there.asked.filter((a) => a.startsWith("POST"))).toHaveLength(1);
 });
 
-test("an answer without end breaks off, and a file is read by its own size", async () => {
+test("an answer without end breaks off, one that refuses a file too, and a file is read by its own size", async () => {
   const { fetch } = global;
   let given = 0;
   const endless = () => new ReadableStream({ pull: (on) => (on.enqueue(new Uint8Array(1024 * 1024)), void given++) });
@@ -106,6 +106,13 @@ test("an answer without end breaks off, and a file is read by its own size", asy
     const file = (await ways.fetch("https://own.example/v1/media/00")).body!.getReader();
     for (let i = 0; i < 80; i++) expect((await file.read()).done).toBe(false);
     await file.cancel();
+    // One that refuses the file isn't one.
+    global.fetch = async () => new Response(endless(), { status: 500 });
+    for (const path of ["v1/media/00", "v1/network"]) {
+      given = 0;
+      await expect((await ways.fetch(`https://own.example/${path}`)).text()).rejects.toThrow();
+      expect(given).toBeLessThan(5);
+    }
     // As Chromium gives one without a body.
     global.fetch = async () => Object.defineProperty(new Response(null, { status: 204 }), "body", { value: new ReadableStream({ start: (on) => on.close() }) });
     expect((await ways.fetch("https://own.example/v1/account/session")).status).toBe(204);

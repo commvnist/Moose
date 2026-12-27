@@ -561,7 +561,8 @@ export type Request =
   /// keep copies of it.
   | { op: "revokeRevealingInvites" }
   /// Adds messages this device kept of `channel` to those shown, older or
-  /// newer than the ones drawn, which `around` names by id.
+  /// newer than the ones drawn, which `around` names by id. "later" where
+  /// all newer ones are shown lets many far above those drawn go.
   | { op: "earlier" | "later"; channel: number; conversation?: string; around: { from: number; to: number } }
   /// Shows the kept messages of `channel` around the one `rank` places after
   /// the oldest: answers its id, or null.
@@ -1980,6 +1981,9 @@ export type Push =
   | { type: "reload" }
   /// The server is now asked to make the account that moves here.
   | { type: "making" }
+  /// The start puts messages back that a repair cut short had saved, and is
+  /// that far, 0 to 1.
+  | { type: "puttingBack"; part: number }
   /// Asks the page to call the system's key store, and answer by
   /// `systemAnswer`.
   | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array }

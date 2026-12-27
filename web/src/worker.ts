@@ -86,7 +86,7 @@ import init, {
 } from "./wasm/moose_wasm.js";
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
-import { FileSecrets, FileTooLarge, Refused, WrongLength, fetchSealed } from "./fileRead";
+import { FileSecrets, FileTooLarge, Refused, WrongLength, fetchSealed, letGo } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
 import { Cleanings } from "./cleaning";
 import { plain } from "./markdown";
@@ -4513,6 +4513,7 @@ function empty(where: string, k: Emptying, channel: number, id: number, sender: 
   const into = history ?? held;
   const place = placeOf(where, k, into);
   if (place) into!.empty(place, channel, id, sender, ref, hidden, (kept) => kept && remember(what, key));
+  readings.get(k.screen.messages)?.get(channel)?.emptied(id, sender);
   for (const lists of [k.screen.messages, k.screen.loaded]) {
     const list = lists?.[channel];
     if (!lists || !list) continue;
@@ -4924,35 +4925,77 @@ function showKept(where: string, k: Keeper) {
   );
 }
 
-/// Places with messages that came back from a repair cut short, of which the
-/// log is still to say which were deleted meanwhile: a version that knows
-/// nothing of the repair may have heard of it, with none of them there to go.
+/// Places with messages that came back from a repair cut short, which may
+/// have been deleted meanwhile: a version that knows nothing of the repair
+/// may have heard of it, with none of them there to go.
 const unlooked = new Set<string>();
 
-/// Drops those that were, of `k`, before any of them is shown.
-async function lookThrough(where: string, k: Keeper, place: Place): Promise<void> {
+/// What became of `m`, message `id` of `channel`, by what this device heard:
+/// null where nothing did.
+function wentAs(k: Keeper, byLog: Set<string>, channel: number, id: number, m: KeptMessage | null): "deleted" | "emptied" | "hidden" | null {
+  const gone = (id: number) => k.dropped.has(`${channel}:${id}`) || byLog.has(`${channel}:${id}`);
+  if (gone(id) || (m?.thread && gone(m.thread.id))) return "deleted";
+  // An edit holds its message's newer text.
+  if (m?.edit && m.targetRef && isDeleted(m.sender, m.targetRef)) return "deleted";
+  if (!m?.ref || m.deleted) return null;
+  if (isDeleted(m.sender, m.ref)) return "emptied";
+  return memory().hidden.has(deletionKey(m.sender, m.ref)) ? "hidden" : null;
+}
+
+/// The messages moderators deleted, as "channel:id", where `where` is still
+/// to be looked through: anywhere else each was dropped as it was heard of.
+const deletedByLog = (where: string, session: Session | null) =>
+  new Set(unlooked.has(where) && session ? (JSON.parse(session.deleted_by_log()) as [number, number][]).map(([channel, id]) => `${channel}:${id}`) : []);
+
+/// Drops what of `k` was deleted, before any of it is shown, and asks the
+/// server for every deletion since the oldest message here: this device
+/// remembers only the last of those it heard of (`REMEMBERED`).
+async function lookThrough(where: string, k: Emptying, place: Place): Promise<void> {
   const from = history;
   const session = sessionIn(k);
   if (!unlooked.has(where) || !from || !session) return;
-  const gone = JSON.parse(session.deleted_by_log()) as [number, number][];
-  if (gone.length > 0) for (const [channel, id] of await from.among(place, gone)) deleted(where, k, channel, id);
+  const byLog = deletedByLog(where, session);
+  const oldest = new Map<number, number>();
+  const found = await from.judged(place, (channel, id, m) => {
+    oldest.set(channel, Math.min(id, oldest.get(channel) ?? id));
+    return wentAs(k, byLog, channel, id, m);
+  });
+  if (sessionIn(k) !== session) return;
+  for (const { channel, id, m, is } of found) {
+    if (is === "deleted") deleted(where, k, channel, id);
+    else empty(where, k, channel, id, m!.sender, m!.ref!, is === "hidden");
+  }
+  for (const [channel, id] of oldest) session.hear_deletions_again(channel, id);
+  sessionOf(where)?.flush();
+  // That they are asked for is saved before it is forgotten why. Where that
+  // fails, the next start looks again.
+  if (!(await persist().then(() => true, () => false))) return;
   unlooked.delete(where);
   if (unlooked.size > 0) return;
   await from.idle();
   await store?.lookedAt();
 }
 
-/// What a repair cut short brought back of places left since goes.
+/// Has the places looked through that a repair cut short brought messages
+/// back of. What is kept of places left goes: the app may have closed before
+/// it did, or the repair brought it back.
 async function lookAtRepaired(): Promise<void> {
   unlooked.clear();
-  if (!history || !store?.unlooked || !saved) return;
+  if (!history || !store || !saved) return;
   for (const where of await history.places()) {
-    if (saved.servers[where] || saved.spaces[where]) unlooked.add(where);
-    else history.forget(where);
+    if (saved.servers[where] || saved.spaces[where]) {
+      if (store.unlooked) unlooked.add(where);
+    } else if (store.unlooked || isLeft(where)) history.forget(where);
   }
-  if (unlooked.size > 0) return;
+  if (!store.unlooked || unlooked.size > 0) return;
   await history.idle();
   await store.lookedAt();
+}
+
+/// Whether the account's lists say that `where` was left.
+function isLeft(where: string): boolean {
+  const left = <T extends { addedAt: number; removedAt?: number }>(list: T[], its: (e: T) => boolean) => list.some(its) && !present(list).some(its);
+  return where.includes("/") ? left(saved!.conversations, (e) => e.conversation === where) : left(saved!.list, (e) => e.server === where);
 }
 
 /// Shows `m`, which this device kept, unless it was deleted since. One that
@@ -5001,6 +5044,11 @@ function readingOf(where: string, k: Keeper, channel: number, bare = false): Rea
       setList: (list) => (messages[channel] = list),
       add: (m) => addKept(where, k, m),
       readTo: () => saved?.read?.[where]?.channels[channel] ?? Infinity,
+      unread: (m) => {
+        const marks = marksOf(where, k);
+        const is = marks && unreadIn(where, k, channel, marks, mutedIn(where, channel))(m);
+        return is === "read" ? null : is;
+      },
       live: () => k.screen.messages === messages,
       changed: (span) => {
         k.screen.spans[channel] = span;
@@ -5249,6 +5297,7 @@ function searchable(where: string, conversation: boolean) {
   // Gone from view already, and found again only if the server refuses.
   const queued = JSON.parse(session?.deletions_queued() || "[]") as [number, number][];
   const deleting = new Set(queued.map(([channel, id]) => `${channel}:${id}`));
+  const byLog = deletedByLog(where, session);
   const entry = conversation ? saved?.conversations.find((e) => e.conversation === where) : undefined;
   const channels = shown.map((c) => c.id);
   return {
@@ -5271,8 +5320,9 @@ function searchable(where: string, conversation: boolean) {
           pending: { key: p.key, failed: p.failed },
         }))
         .reverse(),
-    shows: (h: SearchHit) =>
-      !deleting.has(`${h.channel}:${h.id}`) && (moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
+    shows: (h: SearchHit, m: KeptMessage) =>
+      !deleting.has(`${h.channel}:${h.id}`) &&
+      !wentAs(k, byLog, h.channel, h.id, m) && (moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
     named: (h: SearchHit): FoundMessage => {
       const member = view?.community?.members.find((m) => m.id === h.sender);
       return {
@@ -5308,7 +5358,7 @@ async function search(where: string, conversation: boolean, everywhere: boolean,
   const wanted = terms(query);
   const own = () => [...parts.values()].flatMap((p) => p.pending(wanted));
   const [result, since] = await Promise.all([
-    history.search(places, query, limit, (h) => !blocked().has(h.sender) && parts.get(h.where)!.shows(h), own),
+    history.search(places, query, limit, (h, m) => !blocked().has(h.sender) && parts.get(h.where)!.shows(h, m), own),
     history.oldest(places),
   ]);
   return {
@@ -6411,6 +6461,26 @@ function markSeen() {
   }
 }
 
+/// Whether `channel` of `place` is muted, by itself or with all of a community.
+function mutedIn(place: string, channel: number): boolean {
+  const now = Date.now();
+  return (conns.has(place) && isMuted(placesNow().get(place), now)) || isMuted(placesNow().get(channelPlace(place, channel)), now);
+}
+
+/// How a message of `channel` counts there: "read", "unread", or a
+/// "mention", which is unread too; null for one that never does.
+function unreadIn(place: string, k: Keeper, channel: number, marks: ReadMarks, muted: boolean): (m: ChatMessage) => "read" | "unread" | "mention" | null {
+  const me = k.screen.view?.me;
+  const last = marks.channels[channel];
+  return (m) => {
+    if (last === undefined ? m.serverTime <= marks.since : m.id <= last) return "read";
+    // Reactions and edits change messages already counted; a call
+    // declined was told to its caller as it happened.
+    if (m.sender === me || m.reaction || m.edit || m.deleted || m.call === "declined" || blocked().has(m.sender)) return null;
+    return m.mention || (m.thread && !muted && follows(place, k, channel, m.thread)) ? "mention" : "unread";
+  };
+}
+
 /// The unread messages of a community or conversation by channel, and
 /// in all. A message is unread when another member sent it after the
 /// channel's read mark, or, in a channel never shown, after the place was
@@ -6427,7 +6497,6 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
   const all = conns.has(place) && isMuted(placesNow().get(place), now);
   for (const [key, list] of Object.entries(k.screen.messages)) {
     const channel = Number(key);
-    const last = marks.channels[channel];
     const muted = all || isMuted(placesNow().get(channelPlace(place, channel)), now);
     if (session) {
       list.forEach((m, i) => {
@@ -6437,18 +6506,21 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
         if (judged.has(m)) judged.add(list[i]);
       });
     }
-    let badge: Badge | null = null;
+    const badge: Badge = { count: 0, mentions: 0, ...(muted ? { muted } : {}) };
+    const counts = unreadIn(place, k, channel, marks, muted);
     for (let i = list.length - 1; i >= 0; i--) {
-      const m = list[i];
-      if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
-      // Reactions and edits change messages already counted; a call
-      // declined was told to its caller as it happened.
-      if (m.sender === me || m.reaction || m.edit || m.deleted || m.call === "declined" || blocked().has(m.sender)) continue;
-      badge ??= out.channels[channel] = { count: 0, mentions: 0, ...(muted ? { muted } : {}) };
-      badge.count += 1;
-      if (m.mention || (m.thread && !muted && follows(place, k, channel, m.thread))) badge.mentions += 1;
+      const is = counts(list[i]);
+      if (is === "read") break;
+      if (is) badge.count += 1;
+      if (is === "mention") badge.mentions += 1;
     }
-    if (badge) {
+    for (const m of readings.get(k.screen.messages)?.get(channel)?.unreadAway(marks.channels[channel] ?? -1) ?? []) {
+      if (blocked().has(m.sender)) continue;
+      badge.count += 1;
+      if (m.mention) badge.mentions += 1;
+    }
+    if (badge.count > 0) {
+      out.channels[channel] = badge;
       if (!muted) out.count += badge.count;
       out.mentions += badge.mentions;
     }
@@ -7865,7 +7937,11 @@ async function fetchFile(where: string, channel: number, message: number, index:
       return response;
     }, expected);
   } catch (e) {
-    if (e instanceof Refused) throw new Problem(e.response.status === 404 ? "This file is no longer available." : await refusalOf(e.response, "The server"));
+    if (e instanceof Refused) {
+      if (e.response.status !== 404) throw new Problem(await refusalOf(e.response, "The server"));
+      letGo(e.response);
+      throw new Problem("This file is no longer available.");
+    }
     if (e instanceof WrongLength) throw new Problem(UNOPENABLE);
     if (e instanceof FileTooLarge) throw new Problem("This file is too large for the memory this device has free. Close other apps and try again, or open it on a computer.");
     throw new Problem(began ? "The download was cut off. Try again." : "Can't reach the server. Check your connection and try again.");
@@ -16991,6 +17067,8 @@ async function openAccount(step?: string): Promise<Opened> {
   ]);
   // Messages kept while the app flag is off go.
   if (!KEEP_HISTORY) await History.erase();
+  // A start that ends a repair cut short may take a while.
+  store.onPuttingBack = (part) => postMessage({ type: "puttingBack", part } satisfies Push);
   if (KEEP_HISTORY) {
     const forgotten = await store.finishForgetting().then(
       () => true,

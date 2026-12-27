@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
 } from "react";
 import { flushSync } from "react-dom";
@@ -408,6 +409,7 @@ export function App() {
       <Centered>
         <p className="muted">Loading…</p>
         {keyStoreSlow && <KeyStoreSlow />}
+        <PuttingBack />
       </Centered>
     );
   }
@@ -1332,6 +1334,15 @@ function wrongTries(tries: number, total: number, reset: string): string {
   return since + near;
 }
 
+/// Shown while the start puts back the messages of a repair that was cut
+/// short, which takes minutes for many on a slow device.
+function PuttingBack() {
+  const { subscribe, part } = client.whilePuttingBack;
+  const done = useSyncExternalStore(subscribe, part);
+  if (done === null) return null;
+  return <p className="muted">Putting your messages back after the repair: {Math.floor(done * 100)}%. Keep the app open.</p>;
+}
+
 /// Shown while the system's key store takes its time. The ways that don't
 /// need it are a press away, and it is waited for all the same.
 function KeyStoreSlow() {
@@ -1647,6 +1658,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
           </button>
         )}
         {trying && slow && <KeyStoreSlow />}
+        <PuttingBack />
         {(byAccount || !locked.account) && (
           <button type="button" className="link" onClick={() => setForgot(true)} disabled={busy}>
             {locked.account || store ? "Erase this device…" : locked.pin ? `Forgot your ${noun}?` : "Lost your passkey?"}

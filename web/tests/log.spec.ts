@@ -699,6 +699,84 @@ test("on a phone a warning about the account counts as seen once it is in sight,
   await context.close();
 });
 
+/// Has `count` messages arrive in the open channel, as in a busy hour.
+const talk = (page: Page, count: number) =>
+  page.evaluate(async (count) => {
+    const { fake } = window as unknown as { fake: Fake };
+    for (let i = 1; i <= count; i++) {
+      fake.arrive({ text: `talk ${i}` });
+      if (i % 50 === 0) await new Promise((done) => setTimeout(done, 20));
+    }
+  }, count);
+const held = (page: Page) => page.evaluate(() => (window as unknown as { fake: Fake }).fake.held());
+
+test("a conversation left open holds no more than its newest messages, whatever comes, and the others are there to read back", async ({ page }) => {
+  test.slow();
+  await open(page, "n=300&kind=plain");
+  await talk(page, 3000);
+  const newest = page.locator(".message").last();
+  await expect(newest).toContainText("talk 3000");
+  await expect(newest).toBeInViewport();
+  await expect.poll(() => held(page)).toBeLessThanOrEqual(1050);
+  // What went is read again from what the device kept, in its place.
+  await page.locator(".messages").hover();
+  const top = () => page.evaluate(() => {
+    const view = document.querySelector(".messages")!.getBoundingClientRect();
+    const row = [...document.querySelectorAll<HTMLElement>(".log-row")].find((r) => r.getBoundingClientRect().bottom > view.top + 40);
+    return Number(/talk (\d+)/.exec(row?.textContent ?? "")?.[1] ?? 0);
+  });
+  const read: number[] = [];
+  for (let i = 0; i < 60 && (read.at(-1) ?? 3000) > 1500; i++) {
+    await scroll(page, -1500);
+    read.push(await top());
+  }
+  expect(read.at(-1)).toBeLessThanOrEqual(1500);
+  expect(read.every((n, i) => n > 0 && (i === 0 || n < read[i - 1]))).toBe(true);
+
+  // Nobody who reads further up loses the rows they read.
+  const before = await places(page);
+  await talk(page, 1200);
+  await settled(page);
+  expect(await places(page)).toEqual(before);
+});
+
+test("nothing moves once it is drawn as a conversation opens, and the browser counts nothing as having moved", async ({ page }) => {
+  await page.addInitScript(() => {
+    const seen: { shifts: string[]; moved: string[] } = { shifts: [], moved: [] };
+    Object.assign(window, { seen });
+    if (PerformanceObserver.supportedEntryTypes.includes("layout-shift")) {
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries() as (PerformanceEntry & { value: number; sources: { node?: Element }[] })[]) {
+          if (e.value > 0.005) seen.shifts.push(`${e.value.toFixed(3)} ${e.sources.map((s) => s.node?.className).join(" ")}`);
+        }
+      }).observe({ type: "layout-shift", buffered: true });
+    }
+    let was = new Map<string, number>();
+    // Each row in view once a frame is laid out, before the next.
+    const look = () => {
+      const view = document.querySelector(".messages")?.getBoundingClientRect();
+      const now = new Map<string, number>();
+      for (const row of view ? document.querySelectorAll<HTMLElement>(".log-row") : []) {
+        const r = row.getBoundingClientRect();
+        if (r.bottom > view!.top && r.top < view!.bottom) now.set(row.dataset.key!, r.top);
+      }
+      for (const [key, top] of now) if (was.has(key) && Math.abs(top - was.get(key)!) > 0.5) seen.moved.push(`${key} by ${top - was.get(key)!}`);
+      was = now;
+      requestAnimationFrame(() => setTimeout(look));
+    };
+    look();
+  });
+  await open(page, "n=20600&kind=plain&members=1030&channels=201");
+  await page.waitForTimeout(500);
+  expect(await page.evaluate(() => (window as unknown as { seen: object }).seen)).toEqual({ shifts: [], moved: [] });
+
+  // A call over the whole app still hides them.
+  const newest = page.locator(".message").last();
+  await expect(newest).toBeVisible();
+  await page.evaluate(() => (document.documentElement.dataset.call = "whole"));
+  await expect(newest).toBeHidden();
+});
+
 test("reading back through 100,000 messages moves each row as far as the scroll, and keeps few of them", async ({ page }) => {
   test.slow();
   await open(page);

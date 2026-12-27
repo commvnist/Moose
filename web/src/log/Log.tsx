@@ -28,6 +28,10 @@ const PER_FRAME = 3;
 const BUDGET = 3;
 /// Screens from what isn't held at which it is asked for.
 const ASK = 4;
+/// Messages held from which those far above the newest are let go, where the
+/// newest are read: as many as the worker holds at most (reading.ts). Each
+/// that arrives has the page go through all of them.
+const LONG = 1000;
 /// The tallest that what isn't held makes the list, whatever the history.
 /// Browsers place things to seven digits: past 4 million pixels rows shake
 /// by a pixel or two as they scroll, and past 17 million some show none.
@@ -85,7 +89,8 @@ export function Log({
   row: (index: number) => ReactNode;
   missing: Missing;
   /// Rows that aren't held are near: those above, or those in the hole, from
-  /// its older end ("below") or its newer ("over").
+  /// its older end ("below") or its newer ("over"). "below" also at the
+  /// newest, where more are held than are needed there.
   onAsk: (side: "above" | "below" | "over", drawn: { from: number; to: number }) => void;
   /// The reader went where no row is held: `rank` messages from the oldest.
   onFar: (rank: number) => Promise<string | null>;
@@ -267,7 +272,9 @@ export function Log({
       // Under a press the rows stay where they are, as off the end.
       const following = at.following && !at.pressed;
       if (following || wrong) {
-        const by = layout.drift();
+        // By whole pixels at the end: with a part of one, the browser would
+        // round every row to another place.
+        const by = wrong ? layout.drift() : Math.round(layout.drift());
         layout.shift(by);
         if (!following && by !== 0) {
           at.top += by;
@@ -370,7 +377,7 @@ export function Log({
     if (lies.hole && hole) {
       if (at.to < hole.index && lies.hole.top - (at.top + at.height) < near) onAsk("below", drawn);
       else if (at.from >= hole.index && at.top - lies.hole.bottom < near) onAsk("over", drawn);
-    }
+    } else if (at.following && keys.length * missing.perRow > LONG) onAsk("below", drawn);
   }
 
   /// Draws the rows beyond the screen, a few each frame.
@@ -406,8 +413,8 @@ export function Log({
     pixels.current.each = roomEach();
     layout.set(keys, missing.above * pixels.current.each, hole && { ...hole, height: missing.hole!.count * pixels.current.each }, at.tops);
     if (at.to < at.from) return;
-    const by = layout.drift();
-    if (at.following || Math.abs(by) < 1) return;
+    const by = Math.round(layout.drift());
+    if (at.following || by === 0) return;
     layout.shift(by);
     at.top += by;
     place();
