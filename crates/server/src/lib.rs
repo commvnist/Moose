@@ -110,6 +110,8 @@ pub struct Outgoing {
     /// The event as one encoded server frame, shared by every connection
     /// that sends it.
     pub frame: axum::body::Bytes,
+    /// Its share of what waits here in all, once it does.
+    pub(crate) weighed: hearing::Weighed,
 }
 
 /// Who receives an event: fixed when the event is ordered, so a member
@@ -118,9 +120,26 @@ pub struct Outgoing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Audience {
     /// These members' signed-in devices.
-    Members(std::collections::BTreeSet<moose_core::keys::PublicKey>),
+    Members(Keys),
     /// These devices: a channel's readers.
-    Devices(std::collections::BTreeSet<moose_core::keys::PublicKey>),
+    Devices(Keys),
+}
+
+/// Shared by the events that go to the same ones ([`bus::Events::send_here`]).
+pub type Keys = Arc<std::collections::BTreeSet<moose_core::keys::PublicKey>>;
+
+impl Audience {
+    fn keys(&self) -> &Keys {
+        match self {
+            Audience::Members(keys) | Audience::Devices(keys) => keys,
+        }
+    }
+
+    fn keys_mut(&mut self) -> &mut Keys {
+        match self {
+            Audience::Members(keys) | Audience::Devices(keys) => keys,
+        }
+    }
 }
 
 impl Outgoing {
@@ -135,7 +154,7 @@ impl Outgoing {
             .into_iter()
             .flat_map(|c| c.members.keys().copied())
             .collect();
-        Self::new(space, event, Audience::Members(members))
+        Self::to_these(space, members, event)
     }
 
     /// To `members`' signed-in devices, about `space`.
@@ -144,7 +163,7 @@ impl Outgoing {
         members: std::collections::BTreeSet<moose_core::keys::PublicKey>,
         event: pb::event::Event,
     ) -> Arc<Self> {
-        Self::new(space, event, Audience::Members(members))
+        Self::new(space, event, Audience::Members(Arc::new(members)))
     }
 
     /// To the devices `readers` entitles.
@@ -156,7 +175,7 @@ impl Outgoing {
         Self::new(
             space,
             event,
-            Audience::Devices(readers.devices.keys().copied().collect()),
+            Audience::Devices(Arc::new(readers.devices.keys().copied().collect())),
         )
     }
 
@@ -165,7 +184,7 @@ impl Outgoing {
         identity: moose_core::keys::PublicKey,
         event: pb::event::Event,
     ) -> Arc<Self> {
-        Self::new(0, event, Audience::Members([identity].into()))
+        Self::to_these(0, [identity].into(), event)
     }
 
     fn new(space: u64, event: pb::event::Event, audience: Audience) -> Arc<Self> {
@@ -181,6 +200,7 @@ impl Outgoing {
             event,
             audience,
             frame,
+            weighed: Default::default(),
         })
     }
 
