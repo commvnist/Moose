@@ -1310,8 +1310,9 @@ else if (mayStart()) {
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
   });
+  // It comes as the app starts too, which opens the window itself once all is there for it.
   app.on("activate", () => {
-    if (!win) open(start());
+    if (ready && !win) open(start());
   });
   app
     .whenReady()

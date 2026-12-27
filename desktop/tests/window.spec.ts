@@ -476,6 +476,17 @@ for (const [when, more, arg] of [
   });
 }
 
+test("a click on its icon while it still starts opens no window before its settings are read", async () => {
+  const cwd = path.resolve(import.meta.dirname, "..");
+  const app = await electron.launch({ args: ["-r", "./tests/slow-start.cjs", "."], cwd, env: { ...process.env, XDG_CONFIG_HOME: home() } });
+  // As macOS tells it.
+  const windows = await app.evaluate(({ app, BrowserWindow }) => (app.emit("activate", {}, false), BrowserWindow.getAllWindows().length));
+  expect(windows).toBe(0);
+  const page = await app.firstWindow();
+  await page.waitForURL(`${SERVER}/**`, { waitUntil: "domcontentloaded" });
+  await app.evaluate(({ app }) => app.exit());
+});
+
 // The start of a new version before it is put in place, and what keeps the
 // app from being the only one: both end, or begin, without this test's hands.
 const program = createRequire(import.meta.url)("electron") as unknown as string;
