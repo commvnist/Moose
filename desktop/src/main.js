@@ -39,6 +39,7 @@ import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf } from "./setup/routes.js";
 import { freeSpace } from "./space.js";
 import { inSight, LEAST, sizeOn } from "./size.js";
+import { patiently } from "./patience.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
 import { FILE_MS, Installs, ownFile, UPDATED_ARG } from "./install.js";
@@ -604,7 +605,7 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
       const file = isAppPage(url) || isMovePage(url) ? web.get("/index.html") : web.get(url.pathname);
       if (file) return respond(file, appHeaders(url));
     }
-    return ses.fetch(request, { bypassCustomProtocolHandlers: true });
+    return patiently((asked, more) => ses.fetch(asked, { ...more, bypassCustomProtocolHandlers: true }), request);
   };
   ses.protocol.handle("https", handle);
   ses.protocol.handle("http", handle);
