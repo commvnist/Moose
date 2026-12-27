@@ -37,6 +37,9 @@ pub const LEFT_GRACE_MS: u64 = 10_000;
 /// the log no longer entitles may stay unordered before the group is
 /// replaced.
 pub const COMMIT_WAIT_MS: u64 = 3_000;
+/// How long the app goes on with the keys it has while the welcome of a
+/// device added again in its place is still to come.
+const WELCOME_WAIT_MS: u64 = 4_000;
 /// How often the lowest leaf moves the group to a new epoch with nothing
 /// else changed, so recorded frames can't be replayed into the call for
 /// longer.
@@ -132,9 +135,9 @@ pub(crate) struct Call {
     /// The members whose keys were last given out, for telling who left.
     keyed: BTreeSet<PublicKey>,
     /// A commit added this device again and took nobody else out: until its
-    /// welcome is read, the app goes on with the keys it has, so that nobody
-    /// goes unheard meanwhile.
-    welcome_due: bool,
+    /// welcome is read, but no longer than until then (ms), the app goes on
+    /// with the keys it has, so that nobody goes unheard meanwhile.
+    welcome_due: Option<u64>,
     /// Devices the log no longer entitles were reported held.
     told_unentitled: BTreeSet<PublicKey>,
     /// The server the call is held on, when not this one.
@@ -426,6 +429,22 @@ impl Engine {
             call.published = false;
             call.checked = false;
         }
+        self.welcomes_overdue(u64::MAX);
+    }
+
+    /// Says of each call whose welcome was due by `by` that this device has
+    /// no keys of it any more.
+    fn welcomes_overdue(&mut self, by: u64) {
+        let overdue: Vec<Id> = self
+            .calls
+            .iter()
+            .filter(|(_, call)| call.welcome_due.is_some_and(|t| t <= by))
+            .map(|(id, _)| *id)
+            .collect();
+        for channel in overdue {
+            // Without a group there is nothing to fail.
+            let _ = self.give_keys(channel);
+        }
     }
 
     /// When a call next has something to do on its own (Unix ms). Its
@@ -438,7 +457,8 @@ impl Engine {
             let presence = call.present_at.map(|t| t + PRESENCE_EVERY_MS);
             let acts = self.signed_in && call.published && !call.busy;
             let group = acts.then(|| call.group_wakeup()).flatten();
-            presence.into_iter().chain(group).min()
+            let welcome = call.welcome_due;
+            presence.into_iter().chain(group).chain(welcome).min()
         };
         self.calls.values().filter_map(wakeup).min()
     }
@@ -446,6 +466,7 @@ impl Engine {
     /// Lets time pass for calls: those with something due go on.
     pub(crate) fn calls_tick(&mut self) {
         let now = self.now_ms;
+        self.welcomes_overdue(now);
         let due: Vec<Id> = self
             .calls
             .iter()
@@ -805,8 +826,12 @@ impl Engine {
         if moved {
             call.epoch_ms = now;
         }
-        call.welcome_due = !lost && call.group.is_none() && readded;
-        if (moved || lost) && !call.welcome_due {
+        if lost || call.group.is_some() {
+            call.welcome_due = None;
+        } else if readded {
+            call.welcome_due = Some(now + WELCOME_WAIT_MS);
+        }
+        if (moved || lost) && call.welcome_due.is_none() {
             self.give_keys(channel)?;
             if !self.calls.contains_key(&channel) {
                 return Ok(());
@@ -932,7 +957,11 @@ impl Engine {
         let out_at = self.calls.get(&channel).and_then(|c| c.out_at);
         candidates.retain(|c| out_at.is_none_or(|at| c.epoch >= at.epoch));
         let Some(by) = candidates.pop() else {
-            if self.calls.get(&channel).is_some_and(|c| c.welcome_due) {
+            if self
+                .calls
+                .get(&channel)
+                .is_some_and(|c| c.welcome_due.is_some())
+            {
                 self.give_keys(channel)?;
             }
             // Not added yet: a member adds this device once it is in the
@@ -1241,7 +1270,7 @@ impl Engine {
             return Ok(());
         }
         let call = self.calls.get_mut(&channel).expect("a call");
-        call.welcome_due = false;
+        call.welcome_due = None;
         let (keys, epoch) = match &call.group {
             Some(group) => (
                 group
@@ -1298,6 +1327,7 @@ mod tests {
     use crate::opened::tests::{member, private, sight};
     use crate::tests::{T0, engine};
     use moose_core::community::invite_code_hash;
+    use moose_core::encryption::Renew;
     use moose_core::keys::SigningKey;
 
     #[test]
@@ -1576,11 +1606,15 @@ mod tests {
         }
 
         fn change(&mut self, group: &mut Group, readers: &Readers, welcome: bool) {
+            self.renew(group, readers, &Renew::default(), welcome);
+        }
+
+        fn renew(&mut self, group: &mut Group, readers: &Readers, renew: &Renew, welcome: bool) {
             let epoch = group.epoch();
             let device = &self.other.call_device;
             let package = |_: &PublicKey| Some(self.package.clone());
             let made = device
-                .reconcile(group, readers, &package, true)
+                .reconcile_renewing(group, readers, renew, &package, true)
                 .unwrap()
                 .unwrap();
             group.merge_own_commit(device).unwrap();
@@ -1614,6 +1648,19 @@ mod tests {
                 call: true,
                 ..Default::default()
             });
+        }
+
+        /// This device reads the call's commits, and no welcome yet.
+        fn commits_read(&mut self) {
+            let from = self.call().group.as_ref().map_or(0, Group::epoch);
+            let commits = self.commits.iter().filter(|c| c.epoch >= from);
+            let page = pb::Commits {
+                commits: commits.cloned().collect(),
+                epoch: self.commits.last().unwrap().epoch + 1,
+                ..Default::default()
+            };
+            let channel = self.r.channel;
+            self.r.e.call_commits(channel, page).unwrap();
         }
 
         /// Answers this device's readings of the call until it asks for
@@ -1717,6 +1764,55 @@ mod tests {
         let call = held.call();
         assert!(!call.unordered);
         assert_eq!(call.group.as_ref().unwrap().epoch(), group.epoch());
+    }
+
+    #[test]
+    fn a_device_whose_welcome_does_not_come_says_that_it_has_no_keys() {
+        let told = |held: &mut Held| {
+            let keys = |e: Event| match e {
+                Event::CallKeys { keys, .. } => Some(keys.len()),
+                _ => None,
+            };
+            let (_, events) = held.r.e.take();
+            events.into_iter().filter_map(keys).collect::<Vec<_>>()
+        };
+        for how in ["late", "disconnected", "gone from the log"] {
+            println!("{how}");
+            let (mut held, mut group) = Held::new();
+            let now = held.r.e.now_ms;
+            // Added again in its place, by one commit.
+            let (both, me) = (held.readers.clone(), held.r.e.device.device_key());
+            let again = Renew {
+                if_added: [me].into(),
+                ..Default::default()
+            };
+            held.renew(&mut group, &both, &again, true);
+            told(&mut held);
+            held.commits_read();
+            assert!(held.call().group.is_none());
+            // The app goes on with the keys it has.
+            assert_eq!(told(&mut held), [0; 0]);
+            assert_eq!(held.call().welcome_due, Some(now + WELCOME_WAIT_MS));
+            match how {
+                "late" => {
+                    assert_eq!(held.r.e.calls_wakeup(), Some(now + WELCOME_WAIT_MS));
+                    held.r.e.tick(now + WELCOME_WAIT_MS - 1);
+                    assert_eq!(told(&mut held), [0; 0]);
+                    held.r.e.tick(now + WELCOME_WAIT_MS);
+                }
+                "disconnected" => held.r.e.disconnected(),
+                _ => {
+                    // The log moves on meanwhile, and the commits are read
+                    // again, with no welcome among them any more.
+                    for commit in &mut held.commits {
+                        commit.has_welcome = false;
+                    }
+                    held.commits_read();
+                }
+            }
+            assert_eq!(told(&mut held), [0]);
+            assert_eq!(held.call().welcome_due, None);
+        }
     }
 
     #[test]
