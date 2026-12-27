@@ -762,6 +762,27 @@ test("a reaction by thousands names some of them and says how many more there ar
   expect((await reaction.getAttribute("title"))!.length).toBeLessThan(5000);
 });
 
+test("a chosen picture's address lasts only for as long as it shows", async ({ page }) => {
+  await page.addInitScript(() => {
+    const kept = ((window as unknown as { kept: Set<string> }).kept = new Set());
+    const [make, revoke] = [URL.createObjectURL, URL.revokeObjectURL];
+    URL.createObjectURL = (of) => (kept.add(make.call(URL, of)), [...kept].at(-1)!);
+    URL.revokeObjectURL = (url) => (kept.delete(url), revoke.call(URL, url));
+  });
+  await open(page, "n=30&channels=3");
+  const kept = () => page.evaluate(() => (window as unknown as { kept: Set<string> }).kept.size);
+  await page.evaluate(() => (window as unknown as { fake: Fake }).fake.answer({ attach: "up1" }));
+  const upload = { id: "up1", channel: 1, name: "a.png", sent: 0, total: 9, ready: false };
+  await page.locator('input[type="file"]').first().setInputFiles({ name: "a.png", mimeType: "image/png", buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64") });
+  await page.evaluate((u) => (window as unknown as { fake: Fake }).fake.set({ uploads: [u] as never }), upload);
+  await expect(page.locator(".upload-picture img")).toBeVisible();
+  const shown = await kept();
+  // Its channel gone with it, no one takes it out.
+  await tell(page, (fake) => fake.set({ uploads: [] }));
+  await expect(page.locator(".upload-picture")).toHaveCount(0);
+  expect(await kept()).toBe(shown - 1);
+});
+
 test("a message sent as a file is chosen for it goes with the file", async ({ page }) => {
   await open(page);
   const field = page.getByRole("textbox", { name: "Message #general" });
