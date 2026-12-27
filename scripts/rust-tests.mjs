@@ -28,7 +28,8 @@ const TIMES = join(root, "target/rust-tests-times.json");
 /// How long one test may take before it counts as hung: many times what the
 /// longest takes alone, as a busy machine slows some down tenfold.
 const LONGEST_MS = 900_000;
-/// The same with --at-most, for a test it knows no time of yet.
+/// The same with --at-most, for a test it knows no time of yet. That one fails,
+/// and is left out of the next such run as one that takes long.
 const QUICK_MS = 240_000;
 /// What a test says when its surroundings failed it.
 const MACHINE = /No space left on device|connect to the test database server|too many clients already|Too many open files|Cannot allocate memory/;
@@ -151,6 +152,7 @@ function runOne({ name, test, program }, done) {
     } else {
       const log = join(out, `${name.replace(/[^\w.-]+/g, "_")}.log`);
       writeFileSync(log, said);
+      if (hung && atMost < Infinity) times[name] = ms;
       failed.push({ name, ms, log, hung, machine: MACHINE.test(said), said });
     }
     done();
@@ -185,8 +187,8 @@ await Promise.all([
 // it fails now and then.
 let unsteady = [];
 if (repeat === 1 && failed.length > 0 && failed.length <= 40) {
-  const first = failed;
-  failed = [];
+  const first = failed.filter((f) => !f.hung);
+  failed = failed.filter((f) => f.hung);
   await all(first.map((f) => tests.find((t) => t.name === f.name)), 4);
   unsteady = first.filter((f) => !failed.some((again) => again.name === f.name));
 }
