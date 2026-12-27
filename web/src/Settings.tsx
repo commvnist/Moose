@@ -518,7 +518,7 @@ export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onC
             provider's and password's own security.
           </small>
         </label>
-        <Compared client={client} value={compared} disabled={busy} onChange={setCompared} />
+        <Compared client={client} recovery={recovery} value={compared} disabled={busy} onChange={setCompared} />
         {needs?.password && (
           <>
             <label>

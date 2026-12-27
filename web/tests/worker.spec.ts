@@ -3441,6 +3441,54 @@ for (const [what, said, more, goes] of [
   });
 }
 
+test("a mistyped recovery key is said to be none, and asks the server nothing", async ({ context }) => {
+  const app = await tab(context);
+  const after = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    let asked = 0;
+    g.fetch = async () => (asked++, Response.json({}, { status: 503 }));
+    const why = await g.inside.signInRecovery("ada", "key ?ne", "correct horse battery staple").catch((e: Error) => e.message);
+    return { why, asked };
+  });
+  expect(after).toEqual({ why: "That isn't a recovery key. Check it for a missing or mistyped character.", asked: 0 });
+});
+
+for (const [what, said, asks] of [
+  ["its own word", {}, false],
+  ["nothing", null, true],
+  ["a word nobody with the key gave", { forged: true }, true],
+  ["another account's word", { identity: "another" }, true],
+  ["another server's word", { home: "b.example" }, true],
+  ["another name's word", { name: "bob" }, true],
+] as const) {
+  test(`a device not shown whose account it is ${asks ? "asks" : "doesn't ask"} once the recovery key is typed, with ${what} there`, async ({ context }) => {
+    const app = await amongFriends(context, { friends: [], accountUnsure: true }, {});
+    const after = await app.worker.evaluate(async (said) => {
+      const g = globalThis as any;
+      const { serve, saved, lockToRecovery } = g.inside;
+      g.documents = { AQ: { recovery: "public of key one" } };
+      saved().identity = JSON.stringify({ document: "AQ" });
+      const text = btoa(JSON.stringify({ by: "key one", home: location.hostname, name: "ada", identity: "me", number: 1, ...said }));
+      const items = said ? [{ item: "wrap/recovery/identity", ciphertext: text.replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_"), version: 1 }] : [];
+      const { fetch } = g;
+      let wrote = 0;
+      g.fetch = async (url: string, init: RequestInit = {}) => {
+        if (String(url).includes("/id/")) return new Response(new Uint8Array([1]));
+        if (String(url).endsWith("/v1/account/vault")) return Response.json({ items });
+        if (String(url).endsWith("/wrap/recovery/identity")) wrote++;
+        return fetch(url, init);
+      };
+      // Not while it is being typed, nor by another key.
+      const early = [await serve({ op: "askCompared", recovery: "key ?" }), await serve({ op: "askCompared", recovery: "key other" })];
+      const marked = saved().accountUnsure;
+      const asks = await serve({ op: "askCompared", recovery: "key one" });
+      await lockToRecovery("key one");
+      return { early, marked, asks, still: !!saved().accountUnsure, wrote };
+    }, said);
+    expect(after).toEqual({ early: [false, false], marked: true, asks, still: asks, wrote: 0 });
+  });
+}
+
 test("a recovery key just typed says which account it is for, once", async ({ context }) => {
   const app = await amongFriends(context, { friends: [] }, {});
   const said = await app.worker.evaluate(async () => {
@@ -3879,11 +3927,11 @@ test("an invite link without its community's root joins at home alone, and none 
     const servers = Object.keys(saved().servers);
     // At home it goes on until that answers.
     void said(saved().home);
-    for (let i = 0; i < 100 && !saved().servers[saved().home]; i++) await new Promise((next) => setTimeout(next, 20));
+    const { conns, invitesOf } = (globalThis as any).inside;
+    for (let i = 0; i < 100 && !(saved().servers[saved().home] && conns.get(saved().home)?.session); i++) await new Promise((next) => setTimeout(next, 20));
     // Made by an earlier version: as it founded, and at a hub.
     const links = ["code", "code..3", `code.${"A".repeat(43)}`];
     // Those a community keeps, by their invites' ids.
-    const { conns, invitesOf } = (globalThis as any).inside;
     const c = conns.get(saved().home);
     c.session.invites = () => JSON.stringify(links.map((_, id) => ({ id: `${id}`, state: "open" })));
     saved().servers[saved().home].links = Object.fromEntries(links.map((code, id) => [id, `https://${saved().home}/invite#${code}`]));
