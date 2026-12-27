@@ -92,6 +92,7 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn serve(config: Config) -> std::process::ExitCode {
+    moose_server::upkeep::end_with_a_lost_lock();
     moose_server::open_files::raise_limit();
     let listen = config.listen;
     let started = match moose_server::start(config).await {

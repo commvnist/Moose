@@ -2157,3 +2157,23 @@ async fn a_connection_that_takes_in_no_events_is_let_go() {
     // One that takes them in stays.
     assert!(here(&awake));
 }
+
+/// Docker ends a server that takes 10 seconds to stop; what it does last is
+/// telling the other processes and noting the time.
+#[tokio::test]
+async fn a_client_that_never_finishes_its_request_does_not_hold_up_the_servers_stop() {
+    use tokio::io::AsyncWriteExt as _;
+    let (server, _owner, _client) = founded().await;
+    let mut slow = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    slow.write_all(b"POST /v1/sealed HTTP/1.1\r\nhost: x\r\ncontent-length: 1000\r\n\r\nbegun")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let began = std::time::Instant::now();
+    server.stop().await;
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(8),
+        "stopping took {:?}",
+        began.elapsed()
+    );
+}
