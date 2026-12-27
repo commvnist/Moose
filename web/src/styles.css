@@ -412,6 +412,11 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   display: block;
 }
 
+/* Beside a name too long for its row, it is the name that is cut. */
+.channel > :is(.count, .muted-mark, .fine) {
+  flex: none;
+}
+
 .count {
   margin-left: auto;
   min-width: var(--space-16);

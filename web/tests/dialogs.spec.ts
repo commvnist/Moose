@@ -80,7 +80,7 @@ const screen: Screen = {
 const lock = { pin: null, passkey: null, idle: 0, remote: false } as unknown as LockState;
 
 /// `answers`: what the worker answers to requests besides its first ones.
-async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<string, unknown> = {}) {
+async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<string, unknown> = {}, heading = "Book club") {
   await page.route(/\/assets\/worker-[\w-]+\.js$/, (route) =>
     route.fulfill({
       contentType: "text/javascript",
@@ -97,8 +97,17 @@ async function open(page: Page, changed: Partial<Screen> = {}, answers: Record<s
     }),
   );
   await page.goto("/");
-  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: heading })).toBeVisible();
 }
+
+test("beside a long name, how much is unread in a conversation shows whole", async ({ page }) => {
+  const tab = { key: "a", name: "The one about the long and winding road", kind: "group" as const, replaced: false, unread: true, count: 250, mentions: 0, muted: false, heard: false, call: null, other: null };
+  const conversations = [tab, { ...tab, key: "b", muted: true }, { ...tab, key: "c", replaced: true }];
+  await open(page, { atHome: true, view: null, home: { ...screen.home!, conversations } }, {}, "Home");
+  const marks = page.getByRole("navigation", { name: "Conversations" }).locator(".count, .muted-mark, .fine");
+  await expect(marks).toHaveCount(5);
+  expect(await marks.evaluateAll((all) => all.filter((e) => e.scrollWidth > e.clientWidth).map((e) => e.textContent))).toEqual([]);
+});
 
 test("a dialog is ready to type in, stays when the window narrows, and gives focus back", async ({ page }) => {
   await open(page);
