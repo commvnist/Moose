@@ -2413,6 +2413,32 @@ test("a connection whose server no longer answers is closed and made again", asy
   expect(await asks(false)).toEqual({ waited: 1, closed: true });
 });
 
+test("a call that is back asks at once whether its server still answers, on what may be another network", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const tells = (back: boolean) =>
+    app.worker.evaluate(
+      async ([home, back]) => {
+        const g = globalThis as any;
+        const socket = g.sockets.findLast((s: any) => s.host === home);
+        socket.readyState = 1;
+        const { setTimeout: wait } = g;
+        const waits: (() => void)[] = [];
+        g.setTimeout = (act: () => void, ms: number) => (ms === 10_000 ? waits.push(act) : wait(act, ms));
+        g.inside.conns.get(home).session.call_room = () => {};
+        await g.inside.serve({ op: "callRoom", where: home, channel: 1, devices: [], back });
+        await new Promise((done) => wait(done, 100));
+        for (const over of waits) over();
+        g.setTimeout = wait;
+        return { waited: waits.length, closed: socket.closed === true };
+      },
+      [HOME, back] as const,
+    );
+  expect(await tells(false)).toEqual({ waited: 0, closed: false });
+  expect(await tells(true)).toEqual({ waited: 1, closed: true });
+});
+
 test("a connection that still sends what waits isn't taken for a dead one", async ({ context }) => {
   await device(context);
   const app = await tab(context);

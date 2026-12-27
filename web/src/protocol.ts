@@ -137,7 +137,7 @@ export type Request =
   /// Calls: `where` as in CallEvent. `callRoom` gives LiveKit's
   /// participants (device keys), this device's own included.
   | { op: "joinCall"; where: string; channel: number }
-  | { op: "callRoom"; where: string; channel: number; devices: string[] }
+  | { op: "callRoom"; where: string; channel: number; devices: string[]; back: boolean }
   | { op: "leaveCall"; where: string; channel: number }
   /// Leaves a line in a conversation for its call: that this account
   /// called and no one answered, or declined the call it was rung for.

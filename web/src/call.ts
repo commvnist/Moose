@@ -1281,7 +1281,7 @@ export class Calls {
         live.state.status = "connected";
         this.notice(live, "Reconnected.");
         this.changed();
-        this.tellRoom(live);
+        this.tellRoom(live, true);
         // LiveKit says nothing if it couldn't publish the microphone again.
         void this.syncMicrophone(live).then(() => this.changed());
       })
@@ -1332,12 +1332,12 @@ export class Calls {
 
   /// Tells the engine who is in the room. LiveKit takes everyone out of it as
   /// it connects anew, and says only then that it does: nobody left, so the
-  /// engine hears who is in it once the connection is back.
-  private tellRoom(live: Live) {
+  /// engine hears who is in it once the connection is `back`.
+  private tellRoom(live: Live, back = false) {
     const { room } = live;
     if (this.live !== live || !room || live.state.status === "reconnecting") return;
     const devices = [room.localParticipant.identity, ...room.remoteParticipants.keys()];
-    quietly(this.client.request({ op: "callRoom", where: live.state.where, channel: live.state.channel, devices }));
+    quietly(this.client.request({ op: "callRoom", where: live.state.where, channel: live.state.channel, devices, back }));
   }
 
   /// The call is back once it has both its connection and its keys:
@@ -1471,7 +1471,7 @@ export class Calls {
       if (room?.state !== "connected" || live.state.status !== "reconnecting") return;
       live.state.status = "connected";
       this.changed();
-      this.tellRoom(live);
+      this.tellRoom(live, true);
       void this.syncMicrophone(live).then(() => this.changed());
     }
   }
@@ -1602,6 +1602,10 @@ export class Calls {
     if (live.keys.current.size > 0) {
       live.state.settling = false;
       this.returned(live);
+    } else if (live.joined && !live.state.settling) {
+      // Out of the call's group, as after a long sleep: until it is let in
+      // again nobody hears it, nor it them.
+      live.state.settling = live.state.rejoined = live.returning = true;
     }
     const microphone = live.lk.Track.Source.Microphone;
     live.state.participants = [...devices].map((device) => {

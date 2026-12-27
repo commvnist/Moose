@@ -639,9 +639,21 @@ test("a connection LiveKit makes anew is nobody leaving", async ({ page }) => {
   expect((await rooms()).length).toBe(before);
   await app.lk((lk) => lk.room.handlers.Reconnected());
   await expect.poll(async () => (await rooms()).slice(before)).toEqual([["mine", "ana"]]);
+  // The network may be another now, so the connection to the server is looked at.
+  expect((await app.asked("callRoom")).map((r: any) => r.back)).toEqual([...Array(before).fill(false), true]);
   // Who does leave is told.
   await app.lk((lk) => lk.room.leave("ana"));
   await expect.poll(async () => (await rooms()).at(-1)).toEqual(["mine"]);
+});
+
+test("a device out of its call's group says that it reconnects until it is let in again", async ({ page }) => {
+  const app = await open(page);
+  await talking(app);
+  await keys(app);
+  await expect(app.state).toHaveText("Reconnecting…");
+  await keys(app, ["mine", ME], ["ana", ANA]);
+  await expect(app.state).toHaveText("Connected");
+  await expect(app.bar).toContainText("Reconnected.");
 });
 
 test("whoever speaks into a microphone that is gone is told, and speaks again once it is back", async ({ page }) => {

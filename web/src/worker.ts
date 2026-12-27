@@ -16487,6 +16487,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       else if (request.op === "callRoom") at.session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
       else at.session.leave_call(request.channel, Date.now());
       at.flush();
+      // The call's own connection broke and is back, so the network may be
+      // another: the browser doesn't always say so, and without the server
+      // the call gets no new keys.
+      if (request.op === "callRoom" && request.back) sayWhere(() => true, ANSWER_BACK_MS);
       return null;
     }
     case "callNote": {
