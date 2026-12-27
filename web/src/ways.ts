@@ -9,7 +9,7 @@
 // A door is never logged, and no error's text holds one.
 
 import { behindDoor, isDoor, originOf, serverName, splitDoor } from "./links";
-import { QUIET_MS } from "./refusal";
+import { MOST_REFUSED, QUIET_MS } from "./refusal";
 
 /// What is kept of a server: its door, and whether it is private, so that
 /// links to it need the door.
@@ -425,12 +425,12 @@ export function socketAt(host: string): string {
 /// size: far more than any does.
 const MOST_ANSWERED = 64 * 1024 * 1024;
 
-/// `response`, which breaks off once it runs past `MOST_ANSWERED`.
-function bounded(response: Response): Response {
+/// `response`, which breaks off once it runs past `most`.
+function bounded(response: Response, most: number): Response {
   // Chromium gives one that can't have a body an empty one, which no new
   // answer of that status takes.
   if (!response.body || [204, 205, 304].includes(response.status)) return response;
-  let left = MOST_ANSWERED;
+  let left = most;
   const counted = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
     transform(chunk, on) {
       left -= chunk.byteLength;
@@ -450,7 +450,9 @@ export async function fetch(url: string, init?: RequestInit): Promise<Response> 
   const door = await enter(host);
   const send = async (by: string | null) => {
     const response = await heard(by ? behindDoor(url, by) : url, init);
-    return pathname.includes("/v1/media/") ? response : bounded(response);
+    if (!response.ok) return bounded(response, MOST_REFUSED);
+    // A file is read by the size its message says.
+    return pathname.includes("/v1/media/") ? response : bounded(response, MOST_ANSWERED);
   };
   let response: Response | null = null;
   let failure: unknown = null;
