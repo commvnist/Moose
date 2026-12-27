@@ -8385,6 +8385,11 @@ async function startConversation(kind: "direct" | "group", friends: FriendEntry[
     }, 30_000);
   });
   const key = spaceKey(saved.home, space);
+  // A number in use is no new conversation's: nothing takes the place of
+  // what this device has there, and nobody is invited into it.
+  if (saved.spaces[key] || present(saved.conversations).some((e) => e.conversation === key)) {
+    throw new Problem("Your server gave the new conversation the place of one you have already. Try again in a moment.");
+  }
   const invites = friends.map(inviteFor);
   const timer = kind === "direct" ? timerForNew() : {};
   const intent = startWith(kind, name, invites, timer.timer);
@@ -8408,6 +8413,16 @@ function chosenFriends(identities: string[]): FriendEntry[] {
   return chosen;
 }
 
+/// The root of the log conversation `key` has, while it is listed or kept
+/// here: null where this device doesn't know it.
+function rootKnown(key: string): string | null {
+  const listed = present(saved!.conversations).find((e) => e.conversation === key)?.root;
+  if (listed) return listed;
+  const kept = saved!.spaces[key];
+  if (!kept) return null;
+  return findSpace(key)?.screen.view?.community?.root ?? (kept.intent ? ((JSON.parse(kept.intent) as { root?: string }).root ?? null) : null);
+}
+
 /// Joins a conversation a friend invited this account to. A direct one is
 /// the one with them from then on, but for one that is replaced already.
 /// `sentAt`: when the invite was sent, by their clock.
@@ -8421,6 +8436,11 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>, se
   // An invite handled again, after a newer one: that one stands. And a group
   // is never one with a friend alone, whoever says so.
   if (kind === "direct" && saved.conversations.some((e) => e.conversation === key && (e.kind === "group" || (e.replaced && e.addedAt > (e.removedAt ?? 0))))) return;
+  // Nor does an invite put another log in the place of the one known there,
+  // or make the conversation with somebody else the one with them.
+  const known = rootKnown(key);
+  if (known && known !== invite.root) return;
+  if (kind === "direct" && present(saved.friends).some((f) => f.identity !== from.identity && f.dm === key)) return;
   const stays = kind === "direct" && settleDirect(from.identity, key, sentAt);
   const intent = JSON.stringify({ join: { inviteCode: invite.inviteCode }, root: invite.root });
   const kept = saved.spaces[key];

@@ -61,6 +61,12 @@ class Engine {
 
   constructor(readonly space: string) {}
 
+  /// The server gives the number a test has it give (`spaceGiven`).
+  create_space() {
+    this.events.push({ type: "spaceCreated", space: (globalThis as { spaceGiven?: string }).spaceGiven ?? "50" });
+  }
+  resume_setup() {}
+
   changes_waiting() {
     return 0;
   }
@@ -306,9 +312,10 @@ export default async () => {
     throw new TypeError("Failed to fetch");
   }
 };
-/// The document after a key change, which isn't empty, is another identity's.
+/// The document after a key change, which isn't empty, is another identity's:
+/// the one a test names (`published`).
 export const identity_of = (document?: Uint8Array) => {
-  const identity = document?.length ? "me, new keys" : "me";
+  const identity = document?.length ? ((globalThis as { published?: string }).published ?? "me, new keys") : "me";
   return JSON.stringify({ identity, hex: identity });
 };
 /// Says what a test has the document say (`documents`, by its text), and
@@ -341,6 +348,7 @@ const readable = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringif
 const readAgain = (text: string) => JSON.parse(decodeURIComponent(escape(atob(text.replaceAll("-", "+").replaceAll("_", "/")))));
 export const vault_seal = (_key: string, _item: string, text: Uint8Array) => readable(new TextDecoder().decode(text));
 export const vault_open = (_key: string, _item: string, sealed: string) => new TextEncoder().encode(readAgain(sealed));
+export const open_inbox_item = (_identity: string, item: string) => JSON.stringify(readAgain(item));
 export const inbox_item = (_identity: string, id: string, recipient: string, _now: number, kind: string, door?: string) =>
   readable({ id, recipient, kind: JSON.parse(kind), door: door ?? null });
 /// A card is its own JSON.
