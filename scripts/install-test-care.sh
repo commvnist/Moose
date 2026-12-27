@@ -12,6 +12,10 @@ cd "$(dirname "$0")/.."
 # 10 minutes but what a program insists on. So a copy of that disk is what a
 # power cut leaves. `flushes` does what a database beside it does all the time:
 # it has the disk note all new names, but not what other files hold.
+# A container has only the loop devices there were as it started, which others
+# on this machine may take meanwhile.
+i=0
+while [ "$i" -lt 64 ]; do [ -e "/dev/loop$i" ] || mknod "/dev/loop$i" b 7 "$i" 2>/dev/null || true; i=$((i + 1)); done
 truncate -s 3G "$WORK/disk"
 mkfs.ext4 -q -F "$WORK/disk"
 in_use() { mkdir -p "$WORK/stack" && mount -o loop,commit=600,noauto_da_alloc "$1" "$WORK/stack"; } # in_use <disk>
