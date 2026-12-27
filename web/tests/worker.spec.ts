@@ -5140,6 +5140,51 @@ test("what a repair cut short brings back was written through, and stays gone wh
   await expect.poll(kept).toEqual([[], [ROOM]]);
 });
 
+test("what its writer deleted, or this device removed, stays gone after a repair cut short, and the server is asked for older deletions", async ({ context }) => {
+  test.setTimeout(30_000);
+  const events = [
+    message(1, "words gone"),
+    message(2, "torn"),
+    message(3, "words removed here"),
+    message(4, "newer words", { edit: { target: 1 }, targetRef: "r1" }),
+    message(5, "words that stay"),
+  ];
+  // Heard of while the repair's messages lay beside the account.
+  const more = (before: Tab) =>
+    before.worker.evaluate(() => {
+      const saved = (globalThis as any).inside.saved();
+      saved.deleted = ["bea:r1"];
+      saved.hidden = ["bea:r3"];
+    });
+  const app = await withDamage(context, 2, "after", events, more);
+  await app.worker.evaluate(() => void (globalThis as any).inside.serve({ op: "repairMessages" }).catch(() => {}));
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).deletes), { timeout: 10_000 }).toBe(true);
+  await app.page.waitForTimeout(300);
+  await app.page.close();
+  const next = await tab(context);
+  await expect.poll(() => shows(next)).toEqual(["", "", "words that stay"]);
+  await expect.poll(() => keeps(next)).toEqual(["", "", "words that stay"]);
+  const finds = () => next.worker.evaluate((where) => (globalThis as any).inside.kept().search([{ where, root: "root 7", channels: [1] }], "words", 10, () => true).then((r: any) => r.hits.map((h: any) => h.id)), ROOM);
+  await expect.poll(finds).toEqual([5]);
+  expect(await next.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.heardAgain, ROOM)).toEqual([[1, 1]]);
+});
+
+test("what was kept of a community left goes at the next start where the app closed before it did", async ({ context }) => {
+  await device(context);
+  const before = await tab(context);
+  await before.worker.evaluate(async (m) => {
+    const { kept, saved } = (globalThis as any).inside;
+    kept().keep({ where: "left.example", root: "root 3" }, m);
+    kept().keep({ where: "unknown.example", root: "root 4" }, m);
+    while (kept().unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
+    saved().list.push({ server: "left.example", addedAt: 1, removedAt: 2 });
+  }, message(1, "left"));
+  await save(before);
+  await before.page.close();
+  const next = await tab(context);
+  await expect.poll(() => next.worker.evaluate(() => (globalThis as any).inside.kept().places())).toEqual(["unknown.example"]);
+});
+
 test("damaged messages aren't touched while the app is open elsewhere, nor said to be damaged where the disk is only full", async ({ context }) => {
   const app = await withDamage(context, 2);
   const other = await context.newPage();

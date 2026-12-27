@@ -4693,6 +4693,24 @@ impl Engine {
         }
     }
 
+    /// Asks for every deletion in `channel` after message `after` once more,
+    /// now or as the server next lets this device in: messages from there on
+    /// are back on this device that may have been deleted while it had none
+    /// of them.
+    pub fn hear_deletions_again(&mut self, channel: Id, after: u64) {
+        let ch = self.channels.entry(channel).or_default();
+        ch.deletions_from = match ch.heard_deletions {
+            Some(_) => ch.deletions_from.min(after),
+            None => after,
+        };
+        ch.heard_deletions = Some(ch.heard_deletions.map_or(after, |heard| heard.min(after)));
+        let ready = ch.ready;
+        self.keep(Keep::Soon);
+        if ready {
+            self.ask_deletions(channel);
+        }
+    }
+
     /// Asks for the deletions after message `id` of `channel`, about to be
     /// fetched, that this device never heard of: it has read the newest
     /// messages only, and the server may still hold one deleted since.
@@ -13373,6 +13391,24 @@ mod tests {
         assert_eq!(deletions_asked(&mut e), [(0, 0)]);
         e.ask_deletions(1);
         assert_eq!(deletions_asked(&mut e), [(0, 0)]);
+    }
+
+    #[test]
+    fn deletions_already_heard_are_asked_for_again_from_a_message_that_came_back() {
+        let mut e = engine();
+        let ch = e.channels.entry(1).or_default();
+        (ch.heard_deletions, ch.deletions_from) = (Some(9_000), 8_000);
+        // Not connected: they are asked for as the channel is next read.
+        e.hear_deletions_again(1, 5_000);
+        assert_eq!(deletions_asked(&mut e), []);
+        let ch = e.channels.entry(1).or_default();
+        assert_eq!((ch.heard_deletions, ch.deletions_from), (Some(5_000), 5_000));
+        ch.ready = true;
+        e.hear_deletions_again(1, 6_000);
+        assert_eq!(deletions_asked(&mut e), [(5_000 - DELETIONS_OVERLAP, 0)]);
+        // A channel that never heard of any asks from there too.
+        e.hear_deletions_again(2, 70);
+        assert_eq!(e.channels[&2].heard_deletions, Some(70));
     }
 
     #[test]

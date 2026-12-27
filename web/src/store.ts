@@ -3567,7 +3567,7 @@ export class History {
     places: SearchPlace[],
     query: string,
     limit: number,
-    shows: (hit: SearchHit) => boolean,
+    shows: (hit: SearchHit, m: KeptMessage) => boolean,
     own: () => SearchHit[] = () => [],
   ): Promise<SearchResult> {
     const over = new Map(places.map((p) => [p, this.over(p)]));
@@ -3595,7 +3595,7 @@ export class History {
     handed: Set<Unwritten>,
     over: Map<SearchPlace, number>,
     wanted: string[],
-    shows: (hit: SearchHit) => boolean,
+    shows: (hit: SearchHit, m: KeptMessage) => boolean,
   ): SearchHit[] {
     if (wanted.length === 0 || handed.size === 0) return [];
     const places = [...over.keys()];
@@ -3611,7 +3611,7 @@ export class History {
     return [...latest.values()].flatMap(({ place, keep }) => {
       if (!keep || isDue(keep, over.get(place)!) || !matches(wanted, messageWords(keep))) return [];
       const hit = hitOf(place.where, keep);
-      return shows(hit) ? [hit] : [];
+      return shows(hit, keep) ? [hit] : [];
     });
   }
 
@@ -3797,27 +3797,23 @@ export class History {
       }),
     );
   }
-
-  /// Which messages of `place` are kept though `deleted`, `[channel, id]`
-  /// each, names them or the root of their thread.
-  among(place: Place, deleted: [number, number][]): Promise<[number, number][]> {
+  /// Those of the messages at `place` that `judge` finds something to do
+  /// with, and what; null for one that doesn't open.
+  judged<T>(place: Place, judge: (channel: number, id: number, m: KeptMessage | null) => T | null): Promise<{ channel: number; id: number; m: KeptMessage | null; is: T }[]> {
     return this.run("look for deleted messages", async () => {
-      const of = new Map<number, Set<number>>();
-      for (const [channel, id] of deleted) of.set(channel, (of.get(channel) ?? new Set()).add(id));
-      const found: [number, number][] = [];
-      for (const [channel, ids] of of) {
-        let after: IDBValidKey = [place.where, place.root, channel];
-        for (;;) {
-          const rows: Row[] = await transaction(this.db, "readonly", (tx) =>
-            request<Row[]>(tx.objectStore(MESSAGES).getAll(IDBKeyRange.bound(after, [place.where, place.root, channel, []], true), REKEY_BATCH)),
-          );
-          if (rows.length === 0) break;
-          after = rows[rows.length - 1].k;
-          const threads = new Set((await this.open(rows)).flatMap((m) => (m.thread && ids.has(m.thread.id) ? [m.id] : [])));
-          for (const { k } of rows) if (ids.has(k[3]) || threads.has(k[3])) found.push([channel, k[3]]);
+      const found: { channel: number; id: number; m: KeptMessage | null; is: T }[] = [];
+      let after: IDBValidKey = [place.where, place.root];
+      for (;;) {
+        const rows: Row[] = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(after, [place.where, place.root, []], true), REKEY_BATCH);
+        const opened = new Map((await openKeyed(this.key, rows, this.older)).map(({ k, message }) => [JSON.stringify(k), message]));
+        for (const { k } of rows) {
+          const m = opened.get(JSON.stringify(k)) ?? null;
+          const is = judge(k[2], k[3], m);
+          if (is !== null) found.push({ channel: k[2], id: k[3], m, is });
         }
+        if (rows.length < REKEY_BATCH) return found;
+        after = rows[rows.length - 1].k;
       }
-      return found;
     });
   }
 
@@ -5391,7 +5387,7 @@ class SearchIndex {
     places: Map<SearchPlace, number>,
     query: string,
     limit: number,
-    shows: (hit: SearchHit) => boolean,
+    shows: (hit: SearchHit, m: KeptMessage) => boolean,
   ): Promise<SearchResult> {
     const wanted = terms(query);
     const progress = await this.progress();
@@ -5418,7 +5414,7 @@ class SearchIndex {
       for (const m of await openRows(this.key, await readAll<Row>(this.history, MESSAGES, range), this.older)) {
         if (isDue(m, c.over) || !matches(wanted, messageWords(m))) continue;
         const hit = hitOf(where, m);
-        if (shows(hit)) hits.push(hit);
+        if (shows(hit, m)) hits.push(hit);
       }
       hits.sort((a, b) => b.serverTime - a.serverTime || b.id - a.id);
     }
