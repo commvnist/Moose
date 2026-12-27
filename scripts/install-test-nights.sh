@@ -284,6 +284,18 @@ check "a Docker from before start_interval isn't given it, and asks often all th
 check "nor is a Compose from before it" "[ \"\$(fits 1.44 no)\" = '$often' ]"
 check "a newer one takes the file as it is" "fits 1.52 yes > /dev/null && cmp -s deploy/compose.yaml '$WORK/compose.yaml'"
 
+# What others may have written into a log does nothing to a terminal.
+check "only the text of what is logged is shown" "[ \"\$(printf 'a\\033[31mb\\033]0;title\\007\\010c\\tä\\r\\n' | last_line)\" = \"\$(printf 'ab]0;titlec\\tä')\" ]"
+# A download that never ends, from a side that doesn't say how long it is.
+mkdir "$WORK/endless"
+printf '%s\n' '#!/bin/sh' 'while [ "$1" != -o ]; do shift; done' 'exec cat /dev/zero > "$2"' > "$WORK/endless/curl"
+chmod +x "$WORK/endless/curl"
+endless() {
+    said="$( (PATH="$WORK/endless:$PATH"; FROM=https://a.example; download RELEASE "$WORK/endless/got" 1000000) 2>&1)" && return 1
+    [ "$(stat -c %s "$WORK/endless/got")" -lt 3000000 ] && echo "$said" | grep -q RELEASE
+}
+check "a download that is longer than it can be is stopped" "endless"
+
 # Backups from while the clock was wrong. They are named by the time.
 at() { date -u -d "$1" +%Y%m%dT%H%M%SZ; }
 made() { rm -rf "$DIR/backups"; for t in "$@"; do mkdir -p "$DIR/backups/$(at "$t")"; echo x > "$DIR/backups/$(at "$t")/postgres.dump"; done; }

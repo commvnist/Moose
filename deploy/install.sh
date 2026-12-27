@@ -138,8 +138,11 @@ fail() {
     exit 1
 }
 
-# The last line of what a command said, without colours.
-last_line() { sed 's/\x1b\[[0-9;]*m//g' | grep -v -e '^[[:space:]]*$' -e '^age: report unexpected' | tail -n 1 | cut -c 1-300; }
+# Without colours, and without what else would have a terminal do things: others
+# choose some of what is in a log.
+only_text() { LC_ALL=C sed -u 's/\x1b\[[0-9;]*m//g; s/[\x01-\x08\x0b-\x1f\x7f]//g'; }
+# The last line of what a command said.
+last_line() { only_text | grep -v -e '^[[:space:]]*$' -e '^age: report unexpected' | tail -n 1 | cut -c 1-300; }
 
 ask() { # ask <question>: the answer typed at the terminal, or fails without one
     local answer
@@ -807,13 +810,15 @@ download() { # download <name> <to> <most bytes>
         while :; do
             code=0 had="$(stat -c %s "$2" 2>/dev/null || echo 0)" tries=$((tries + 1))
             # shellcheck disable=SC2046 # an option and its value, or nothing
-            said="$(curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-filesize "$3" $([ "$had" = 0 ] || echo -C -) "$FROM/$1" -o "$2" 2>&1)" || code=$?
+            # Nor does it write more than the most bytes, which a curl before 8.4
+            # doesn't see to where the other side names no length.
+            said="$(ulimit -c 0; ulimit -f $(($3 / 512 + 1)); curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-filesize "$3" $([ "$had" = 0 ] || echo -C -) "$FROM/$1" -o "$2" 2>&1)" || code=$?
             case "$code" in 18 | 28 | 35 | 52 | 55 | 56 | 92) ;; *) break ;; esac
             [ "$tries" -lt 30 ] && [ "$(stat -c %s "$2" 2>/dev/null || echo 0)" -gt "$had" ] || break
             sleep 2
         done
-        # 63: longer than the most bytes, which the signed one isn't.
-        [ "$code" != 63 ] || not_the_signed "$1"
+        # 63, or 153 where the system stopped it: longer than the most bytes, which the signed one isn't.
+        case "$code" in 63 | 153) not_the_signed "$1" ;; esac
         # Not there, which is another thing than no answer: see `offered`.
         case "$said" in *'returned error: 404'*) true > "$NEXT/.gone" ;; esac
         [ "$code" = 0 ] || fail "Couldn't download $1 from $FROM. $(printf '%s\n' "$said" | last_line) $SAFE"
@@ -4742,7 +4747,7 @@ logs() { # logs [-f] [<part>]
     [ -n "$c" ] || fail "Docker has no container for $part. To make it again: sudo $MOOSE start"
     trap - INT PIPE
     # shellcheck disable=SC2086 # $follow is one option or none
-    docker logs --since 48h $follow "$c" 2>&1
+    if [ -t 1 ]; then docker logs --since 48h $follow "$c" 2>&1 | only_text; else docker logs --since 48h $follow "$c" 2>&1; fi
 }
 
 # ---- The accounts here ----
