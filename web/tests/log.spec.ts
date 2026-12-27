@@ -751,6 +751,17 @@ test("the keyboard reaches and scrolls the list in every state", async ({ page }
   }
 });
 
+test("a reaction by thousands names some of them and says how many more there are", async ({ page }) => {
+  await open(page, "n=30");
+  await tell(page, (fake) => {
+    const id = fake.arrive({ text: "loved" });
+    for (let i = 0; i < 2000; i++) fake.arrive({ sender: i.toString(16).padStart(64, "0"), reaction: { target: id, emoji: "👍", remove: false }, targetRef: `ref${id}` });
+  });
+  const reaction = page.locator(".message", { hasText: "loved" }).locator(".reaction");
+  await expect(reaction).toHaveAccessibleName(/^👍, 2000 reactions from .* and 1950 others$/);
+  expect((await reaction.getAttribute("title"))!.length).toBeLessThan(5000);
+});
+
 test("a message sent as a file is chosen for it goes with the file", async ({ page }) => {
   await open(page);
   const field = page.getByRole("textbox", { name: "Message #general" });

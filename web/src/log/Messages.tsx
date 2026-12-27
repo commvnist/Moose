@@ -128,7 +128,7 @@ export function rowOf({ shown, state, saving }: Entry, common: Common) {
     relayedBy: hook ? name : undefined,
     commandFor: message.commandFor ? (bot ? nameIn(members, message.commandFor) : "a bot") : undefined,
     repliedName: replied ? (webhookName(replied, webhooks) ?? nameIn(members, replied.sender)) : undefined,
-    who: joined(shown.reactions.map((r) => r.who.map((id) => nameIn(members, id)).join(", "))),
+    who: joined(shown.reactions.map((r) => reactors(r.who, members))),
     mentioned: joined(mentionNames(shown.text, members, common.roles)),
     callMine: mine,
     where: common.where,
@@ -140,6 +140,16 @@ export function rowOf({ shown, state, saving }: Entry, common: Common) {
 }
 
 /// Shown in place of a message whose row couldn't be made.
+/// Names said with a reaction; past them, how many more there are.
+const MOST_NAMES = 50;
+
+function reactors(who: string[], members: Parameters<typeof nameIn>[0]): string {
+  // Where it would say "1 others", that one's name.
+  const shown = who.length > MOST_NAMES + 1 ? who.slice(0, MOST_NAMES) : who;
+  const names = shown.map((id) => nameIn(members, id)).join(", ");
+  return shown === who ? names : `${names} and ${who.length - shown.length} others`;
+}
+
 function rowFailed() {
   return (
     <div className="message unshown" role="note">
