@@ -889,8 +889,30 @@ const running = new Promise<void>((holds) => {
 
 /// Tells the other tabs the key of a message that wasn't sent, once this one
 /// sends it again or removes it.
+/// `takes`: whoever still sends that one is to take it back, for the person
+/// removed it elsewhere; `took` answers, whether it could. A tab of 0.17.1
+/// passes over both.
+type OfUnsent = string | { takes: string } | { took: string; done: boolean };
 const unsentChannel = new BroadcastChannel("moose-unsent");
-unsentChannel.onmessage = ({ data: key }: MessageEvent<string>) => {
+const answersTaken = new Set<(key: string, done: boolean) => void>();
+unsentChannel.onmessage = ({ data }: MessageEvent<OfUnsent>) => {
+  if (typeof data !== "string") {
+    if ("takes" in data) {
+      const kept = unsent.get(data.takes);
+      if (!kept || kept.pending.failed || kept.tab !== TAB) return;
+      const done = stopSending(data.takes);
+      unsentChannel.postMessage({ took: data.takes, done } satisfies OfUnsent);
+      if (done) push();
+      return;
+    }
+    if (data.done && unsent.has(data.took)) {
+      forgetUnsent(data.took);
+      push();
+    }
+    for (const heard of answersTaken) heard(data.took, data.done);
+    return;
+  }
+  const key = data;
   if (!unsent.get(key)?.pending.failed) return;
   drop(key);
   push();
@@ -5019,6 +5041,8 @@ function isLeft(where: string): boolean {
 /// can't be shown doesn't keep the others from it: it is read at each start.
 function addKept(where: string, k: Keeper, m: KeptMessage) {
   if (k.dropped.has(`${m.channel}:${m.id}`)) return;
+  // Over since it was read: its place alone may stay.
+  if (!m.disappeared && isOver(k, m)) return;
   try {
     addMessage(k.screen, m, where);
   } catch (error) {
@@ -7090,6 +7114,78 @@ function storedBefore(where: string, { screen }: Keeper, ref: string) {
   for (const [key, edit] of keptEdits) if (edit.sent === ref && placeOfKey(key) === where) keepEdit(key, null);
 }
 
+/// Message `key` was removed before it went: this tab neither shows nor
+/// sends it any more, whatever its engine has of it.
+function forgetUnsent(key: string) {
+  const kept = unsent.get(key);
+  const at = kept && sessionOf(kept.where);
+  const id = kept?.request.sendId;
+  if (id) owed.delete(id);
+  const done = id && at?.session.forget_queued(unb64(id));
+  if (done) saver.found([{ place: kept.where, text: b64(done) }]);
+  if (at) at.screen.pending = at.screen.pending.filter((p) => p.key !== key);
+  settled(key, "removed");
+  at?.flush();
+}
+
+/// Takes back message `key`, which this tab is to send: false where it may be
+/// at the server already.
+function stopSending(key: string): boolean {
+  const kept = unsent.get(key);
+  const id = kept?.request.sendId;
+  if (!id) return false;
+  // What waits for an engine hasn't gone from here.
+  if (!owed.has(id)) {
+    const done = sessionOf(kept.where)?.session.take_back(unb64(id));
+    if (!done) return false;
+    saver.found([{ place: kept.where, text: b64(done) }]);
+  }
+  forgetUnsent(key);
+  return true;
+}
+
+/// How long the tab that sends a message has to take it back, and how often
+/// it is asked: one that ends meanwhile leaves its messages to another.
+const TAKES_MS = 1_000;
+const TAKES_TIMES = 5;
+
+/// Removes message `key`, on its way still, wherever it is sent from: false
+/// where that can't be stopped any more, null where no tab says so.
+async function removeUnsent(key: string): Promise<boolean | null> {
+  for (let i = 0; i < TAKES_TIMES; i++) {
+    const kept = unsent.get(key);
+    // Taken away by the tab that had it.
+    if (!kept) return true;
+    if (kept.pending.failed) {
+      // Being tried again here, which stops as it is gone.
+      const again = sessionOf(kept.where)?.screen.pending.some((p) => p.key === key && !p.failed);
+      if (again || (await claim(key, true))) forgetUnsent(key);
+      else drop(key);
+      return true;
+    }
+    if ((kept.tab ?? TAB) === TAB) {
+      const done = stopSending(key);
+      if (done) unsentChannel.postMessage({ took: key, done } satisfies OfUnsent);
+      return done;
+    }
+    const answer = await new Promise<boolean | null>((resolve) => {
+      const heard = (of: string, done: boolean) => {
+        if (of === key) end(done);
+      };
+      const end = (is: boolean | null) => {
+        clearTimeout(timer);
+        answersTaken.delete(heard);
+        resolve(is);
+      };
+      const timer = setTimeout(() => end(null), TAKES_MS);
+      answersTaken.add(heard);
+      unsentChannel.postMessage({ takes: key } satisfies OfUnsent);
+    });
+    if (answer !== null) return answer;
+  }
+  return null;
+}
+
 /// Takes the row of message `key` away here: another tab has it.
 function drop(key: string) {
   const screen = sessionOf(unsent.get(key)?.where ?? outgoing.get(key)?.where ?? "")?.screen;
@@ -8141,6 +8237,9 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   showUnsent(s.key, screen, s.session);
   showEdits(s.key, screen, s.session);
   showKept(s.key, s);
+  // The place a community of another server is followed from has its thread.
+  const seen = s.of === null ? c : conns.get(s.of);
+  if (seen?.community === s) void fetchThread(seen);
   if (c.signedIn) {
     s.session.open_space(Date.now());
     afterSpace(c, s);
@@ -17816,14 +17915,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // The engine still sends one that didn't fail, but for one that waits
       // for the server's answer (`awaitsServer`).
       if (at && screen?.pending.some((p) => p.key === request.key && !p.failed)) {
-        const kept = unsent.get(request.key);
-        const done = kept?.request.sendId && at.session.take_back(unb64(kept.request.sendId));
-        if (!done) return null;
-        saver.found([{ place: kept.where, text: b64(done) }]);
-        screen.pending = screen.pending.filter((p) => p.key !== request.key);
-        settled(request.key, "removed");
-        at.flush();
+        const done = await removeUnsent(request.key);
         push();
+        if (done === null) throw new Problem("This message is being sent from another tab of this app, which doesn't answer. Remove it there.");
+        if (!done) throw new Problem("This message is being sent already. Once it is there, you can delete it.");
         return null;
       }
       if (screen) screen.pending = screen.pending.filter((p) => p.key !== request.key);
