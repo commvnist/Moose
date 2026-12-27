@@ -8141,6 +8141,9 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   showUnsent(s.key, screen, s.session);
   showEdits(s.key, screen, s.session);
   showKept(s.key, s);
+  // The place a community of another server is followed from has its thread.
+  const seen = s.of === null ? c : conns.get(s.of);
+  if (seen?.community === s) void fetchThread(seen);
   if (c.signedIn) {
     s.session.open_space(Date.now());
     afterSpace(c, s);
