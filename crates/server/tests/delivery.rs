@@ -1940,6 +1940,39 @@ async fn put_in_two(
     answer[9..12].parse().unwrap()
 }
 
+/// An app that sends all of a file before it reads the answer, as browsers
+/// do, still gets one from a server that couldn't store it. Without one, it
+/// takes its own connection for the trouble.
+#[tokio::test]
+async fn an_upload_the_disk_has_no_place_for_is_told_so() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    // More than the connection holds by itself.
+    let file = File::of(&vec![7; 16_000_000]);
+    let ready = client.create_upload(file.create(channel)).await.unwrap();
+    let folder = server.app.config.media_dir.clone();
+    let away = folder.with_extension("away");
+    std::fs::rename(&folder, &away).unwrap();
+    let mut socket = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let head = format!(
+        "PUT /v1/media/{} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        hex(&ready.blob),
+        ready.token,
+        file.sealed.len()
+    );
+    socket.write_all(head.as_bytes()).await.unwrap();
+    let sent = socket.write_all(&file.sealed).await;
+    let mut answer = String::new();
+    let read = socket.read_to_string(&mut answer).await;
+    std::fs::rename(&away, &folder).unwrap();
+    sent.unwrap();
+    read.unwrap();
+    assert!(answer.contains("couldn't be stored"), "{answer}");
+    // Once there is a place for it, the same upload goes through.
+    assert_eq!(put(&server, &ready, file.sealed).await, 204);
+}
+
 async fn media_bytes(server: &TestServer) -> i64 {
     sqlx::query_scalar("SELECT bytes FROM media_usage")
         .fetch_one(&server.pool)

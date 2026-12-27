@@ -665,6 +665,7 @@ impl Media {
             }
             Err(e) => return internal(e),
         };
+        let mut stream = body.into_data_stream();
         // The account may have been suspended or deleted since. A sealed
         // upload names nobody.
         let uploader = if uploader.len() == MARK_BYTES {
@@ -676,7 +677,10 @@ impl Media {
             let keys = crate::operator::keys_anywhere(app, &uploader).await;
             match crate::operator::shut_out(&self.pool, &keys).await {
                 Ok(None) => {}
-                Ok(Some(why)) => return status(StatusCode::FORBIDDEN, &why.message),
+                Ok(Some(why)) => {
+                    read_out(&mut stream, size).await;
+                    return status(StatusCode::FORBIDDEN, &why.message);
+                }
                 Err(e) => return internal(e),
             }
         }
@@ -695,10 +699,12 @@ impl Media {
                     "This upload's token is wrong, used or too old. Attach the file again.",
                 );
             }
-            Err(e) => return disk_error(e),
+            Err(e) => {
+                read_out(&mut stream, size).await;
+                return disk_error(e);
+            }
         };
         let mut received: u64 = 0;
-        let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(c) => c,
@@ -717,6 +723,7 @@ impl Media {
             }
             if let Err(e) = file.write_all(&chunk).await {
                 discard(&part).await;
+                read_out(&mut stream, size - received).await;
                 return disk_error(e);
             }
         }
@@ -1315,6 +1322,18 @@ fn owner_of(dir: &Path) -> String {
 async fn discard(part: &Path) {
     if let Err(e) = tokio::fs::remove_file(part).await {
         tracing::warn!(error = %e, "an upload's part file couldn't be deleted; the sweep will");
+    }
+}
+
+/// Takes the `left` bytes of an upload that is refused, and keeps none: an
+/// app still sending when the connection closes is only told that it did,
+/// takes that for its own connection, and sends the file again.
+async fn read_out(stream: &mut axum::body::BodyDataStream, left: u64) {
+    let mut read = 0;
+    while read < left
+        && let Some(Ok(chunk)) = stream.next().await
+    {
+        read += chunk.len() as u64;
     }
 }
 
