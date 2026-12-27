@@ -147,6 +147,10 @@ class Engine {
     return JSON.stringify({ served: true, hidden: null });
   }
   sign_in_only() {}
+  /// Nobody here shows an address asked about.
+  claims() {
+    return "[]";
+  }
   disconnected() {}
   open_space() {}
   tick() {}
@@ -306,8 +310,11 @@ export default async () => {
     throw new TypeError("Failed to fetch");
   }
 };
-/// The document after a key change, which isn't empty, is another identity's.
+/// The document after a key change, which isn't empty, is another identity's;
+/// or it is of whom a test says (`people`, by its text).
 export const identity_of = (document?: Uint8Array) => {
+  const person = (globalThis as { people?: Record<string, object> }).people?.[new TextDecoder().decode(document)];
+  if (person) return JSON.stringify(person);
   const identity = document?.length ? "me, new keys" : "me";
   return JSON.stringify({ identity, hex: identity });
 };

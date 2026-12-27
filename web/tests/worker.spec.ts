@@ -3827,3 +3827,92 @@ test("what a person confirms is what they were shown, or nothing is done", async
   await expect(ask(app, { op: "followMove", heard: true, address: "ada@new.example", removed: true })).rejects.toThrow("has just changed");
   expect(await look("(i) => [i.saved().heardMove, i.saved().moveMine ?? false]")).toEqual(["moved", false]);
 });
+
+test("what a person confirms as they were shown it is done", async ({ context }) => {
+  const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
+  const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
+  await device(context, false, {
+    ...{ identity: JSON.stringify({ document: "", identitySeed: "seed" }), recovery: "K1", recoveryMadeAt: Date.now() },
+    // A friend before, whose conversation goes on.
+    friends: [{ identity: key(4), address: "eve@here.example", name: "Eve", dm: ROOM, addedAt: 1, removedAt: 2 }],
+  });
+  const app = await tab(context);
+  const look = <T>(of: string): Promise<T> => app.worker.evaluate((of) => (0, eval)(`(${of})`)((globalThis as any).inside), of);
+  await app.worker.evaluate(
+    ([key, hex]) => {
+      const g = globalThis as any;
+      const own = { recovery: "public of K1", devices: [{ device: "device", label: "", issuedAt: 1 }] };
+      g.documents = { "": own, moved: { ...own, version: 2, address: "ada@new.example" } };
+      g.people = { eve: { identity: key, hex, name: "Eve", address: "eve@here.example", version: 1, held: { key, recovery: "" } } };
+      g.marks = true;
+      g.asked = [];
+      g.fetch = async (path: string, how: RequestInit = {}) => {
+        const asked = `${how.method ?? "GET"} ${path}`;
+        g.asked.push(asked);
+        if (asked === "GET /.well-known/moose/id/eve") return new Response("eve");
+        if (asked === "GET /v1/account/vault") return Response.json({ items: g.items });
+        if (asked === `PUT /v1/inbox/contacts/${key}` || /^DELETE \/v1\/inbox\/\d+$/.test(asked) || asked === "PUT /v1/account/session") return new Response(null, { status: 204 });
+        throw new TypeError("offline");
+      };
+      g.inside.saved().token = "a session";
+    },
+    [key(4), hex(4)] as const,
+  );
+  const asked = () => app.worker.evaluate(() => (globalThis as any).asked as string[]);
+
+  // Two friend requests: one refused, one taken.
+  const eve = `identity: "${key(4)}", hex: "${hex(4)}", address: "eve@here.example", name: "Eve", sentAt: 1`;
+  await look(`(i) => void i.waits([{ id: 5, identity: "${key(3)}", hex: "${hex(3)}", address: "dan@here.example", name: "Dan", sentAt: 1 }, { id: 6, ${eve} }])`);
+  await ask(app, { op: "answerRequest", id: 5, identity: hex(3), accept: false });
+  expect(await look("(i) => i.requests().map((r) => r.id)")).toEqual([6]);
+  await ask(app, { op: "answerRequest", id: 6, identity: hex(4), accept: true });
+  expect(await look("(i) => i.requests().length")).toBe(0);
+  expect(await look("(i) => i.saved().friends.map((f) => [f.identity, f.removedAt ?? null])")).toEqual([[key(4), null]]);
+  expect(await asked()).toEqual(expect.arrayContaining(["DELETE /v1/inbox/5", `PUT /v1/inbox/contacts/${key(4)}`, "DELETE /v1/inbox/6"]));
+
+  // The recovery key as it is, with the space a paste leaves around it.
+  await ask(app, { op: "recoverySaved", key: " K1 " });
+  expect(await look("(i) => i.saved().recovery")).toBe(null);
+
+  // The account a link sent, to a device that is signed out of it.
+  await look(`(i) => {
+    globalThis.items = i.sealedLists("v", { identitySeed: "seed", document: "", list: [], friends: [], conversations: [] }, "a seed");
+    i.sent({ token: "another session", name: "ada", vaultKey: "v" });
+  }`);
+  await ask(app, { op: "linkUse", address: await look<string>("() => `ada@${location.host}`") });
+  expect(await look("(i) => [i.saved().token, i.saved().vaultKey]")).toEqual(["another session", "v"]);
+
+  // The move they were asked about; then the same, asked of what this device
+  // already followed and nobody vouched for.
+  await look(`(i) => { i.saved().heardMove = "moved"; i.moveAsked(); }`);
+  await ask(app, { op: "followMove", heard: true, address: "ada@new.example", removed: false });
+  const moved = "(i) => [i.saved().heardMove ?? null, i.saved().moveMine ?? false, JSON.parse(i.saved().identity).document]";
+  expect(await look(moved)).toEqual([null, true, "moved"]);
+  await look("(i) => void delete i.saved().moveMine");
+  await ask(app, { op: "followMove", heard: false, address: "ada@new.example", removed: false });
+  expect(await look(moved)).toEqual([null, true, "moved"]);
+});
+
+test("a new device signs in to the account a link sent it, as shown", async ({ context }) => {
+  const app = await loaded(context);
+  const used = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    await g.inside.serve({ op: "init" });
+    const own = { address: `ada@${location.hostname}`, devices: [{ device: "device", label: "", issuedAt: 1 }] };
+    g.documents = { "": own, AQID: own };
+    const items = g.inside.sealedLists("a vault key", { identitySeed: "seed", document: "", list: [], friends: [], conversations: [] }, "a seed").map((i: object) => ({ version: 1, ...i }));
+    g.fetch = async (path: string) => {
+      if (path === "/v1/account/vault") return Response.json({ items });
+      if (path === "/.well-known/moose/id/ada") return new Response(Uint8Array.of(1, 2, 3));
+      throw new TypeError("offline");
+    };
+    const linked = { token: "t", name: "ada", vaultKey: "a vault key" };
+    await g.inside.store().saveSigningIn({ deviceSeed: "s", deviceKey: "device", certificate: "c", certified: "ada", linked });
+    const shown = `ada@${location.host}`;
+    const other = await g.inside.serve({ op: "linkUse", address: "mallory@here.example" }).then(() => "used", (e: Error) => e.message);
+    const before = !!g.inside.saved();
+    await g.inside.serve({ op: "linkUse", address: shown });
+    return { other, before, token: g.inside.saved().token, waits: await g.inside.store().loadSigningIn() };
+  });
+  expect(used).toEqual({ other: "Start linking again.", before: false, token: "t", waits: null });
+});
