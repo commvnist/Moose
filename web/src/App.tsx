@@ -35,7 +35,7 @@ import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { WorkerError } from "./client";
 import { client, profiles } from "./session";
 import { takeBack } from "./Deleting";
-import { DialogPart, ErrorBoundary, Part, Row } from "./ErrorBoundary";
+import { DialogPart, ErrorBoundary, Part, Row, type Retry } from "./ErrorBoundary";
 import { Avatar } from "./ui/Avatar";
 import { ask, withdraw } from "./ui/ask";
 import { Centered, Logo } from "./ui/Card";
@@ -2561,10 +2561,10 @@ function Shell({
 }
 
 /// Stands where a notice would: it may have been one about the account.
-const noticesFailed = (retry: () => void) => (
+const noticesFailed = (retry: Retry) => (
   <div className="banner" role="alert">
     <p>A notice can't be shown.</p>
-    <button type="button" onClick={retry}>
+    <button type="button" onClick={() => retry()}>
       Try again
     </button>
   </div>

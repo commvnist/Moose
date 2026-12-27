@@ -3,11 +3,15 @@ import { Centered, Logo } from "./ui/Card";
 import { Dialog } from "./ui/Dialog";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
+/// Draws again what failed, and does `then` once that is there. As this type
+/// it can't be a button's `onClick` by itself, which would give it the event.
+export type Retry = (then?: () => void) => void;
+
 /// Shows `fallback` in place of `children` once rendering them throws,
 /// rather than React taking the whole page down with them; logs what
 /// threw, named by `what`. A change of `reset` renders the children again.
 export class ErrorBoundary extends Component<
-  { what: string; fallback: (retry: (then?: () => void) => void) => ReactNode; reset?: unknown; children: ReactNode },
+  { what: string; fallback: (retry: Retry) => ReactNode; reset?: unknown; children: ReactNode },
   { failed: boolean; resetFor: unknown }
 > {
   override state = { failed: false, resetFor: this.props.reset };
@@ -24,8 +28,12 @@ export class ErrorBoundary extends Component<
     console.error(`moose: ${this.props.what} couldn't be shown:`, error, info.componentStack);
   }
 
+  // Anything else for `then` would be thrown at by React, where no boundary
+  // catches it.
+  private readonly retry: Retry = (then) => this.setState({ failed: false }, typeof then === "function" ? then : undefined);
+
   override render() {
-    return this.state.failed ? this.props.fallback((then) => this.setState({ failed: false }, then)) : this.props.children;
+    return this.state.failed ? this.props.fallback(this.retry) : this.props.children;
   }
 }
 
@@ -94,7 +102,7 @@ export function DialogPart({ reset, onClose, children }: { reset: unknown; onClo
 }
 
 /// What the page shows when the app itself can't be shown.
-export function AppFailed({ retry }: { retry: () => void }) {
+export function AppFailed({ retry }: { retry: Retry }) {
   return (
     <Centered>
       <Logo />
@@ -103,7 +111,7 @@ export function AppFailed({ retry }: { retry: () => void }) {
         {APP} hit a problem showing this page. Your messages and keys are safe on this device.
       </p>
       <div className="row">
-        <button type="button" onClick={retry}>
+        <button type="button" onClick={() => retry()}>
           Try again
         </button>
         <button type="button" className="primary" onClick={() => location.reload()}>
