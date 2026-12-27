@@ -634,7 +634,8 @@ impl Follower {
             f.silent = matches!(heads, Err(PullError::Unreachable(_)));
             let reached = !f.silent && !matches!(heads, Err(PullError::Unreadable(_)));
             if f.reached != Some(reached) {
-                failover::note_reachable(&self.app, *id, reached).await;
+                let through = f.head.as_ref().map(|h| h.messages_through);
+                failover::note_reachable(&self.app, *id, reached, through).await;
                 f.reached = Some(reached);
                 if reached {
                     // The wait grows anew for what may fail from now on.

@@ -14,6 +14,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     prost_build::Config::new()
         // Much larger than the other answers.
         .boxed(".moose.v1.Response.result.host_state")
+        // Nearly every frame is an answer: boxed, each would cost an allocation.
+        .enum_attribute(
+            ".moose.v1.ServerFrame.frame",
+            "#[allow(clippy::large_enum_variant)]",
+        )
         .compile_fds(descriptors)?;
     Ok(())
 }

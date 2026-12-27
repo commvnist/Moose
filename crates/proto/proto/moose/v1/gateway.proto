@@ -197,6 +197,23 @@ message Ready {
   // The largest file it takes, in bytes before padding, so that an app needn't
   // work on a larger one first. 0: a server before this field.
   uint64 max_file = 25;
+  // The failovers in this conversation's log this server knows the message
+  // ids of, oldest first; for members. One in the log and not here: a server
+  // before this field took it, or nobody passed it on. Its ids may then name
+  // other messages than those the hub before gave them to.
+  repeated Takeover takeovers = 26;
+}
+
+// Where a failover's new hub goes on in the message ids of the one before.
+message Takeover {
+  uint64 entry = 1;   // the sequence of its HubMove in the log
+  // Every message the hub before listed up to this id is held, but those
+  // deleted since. The copy may hold some above it, too.
+  uint64 copied = 2;
+  // The new hub's own ids begin here or later. One between `copied` and this
+  // is either held, and the message the hub before gave it to, or lost: a
+  // request that names it is refused NOT_FOUND, and it is never given again.
+  uint64 first = 3;
 }
 
 // The side of a split of a conversation's log that won against this

@@ -707,17 +707,21 @@ pub async fn expire(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
 
 /// Records whether a replica's hub answered its follower: the first
 /// failure since it last answered starts the time a failover waits for,
-/// and an answer ends it.
-pub async fn note_reachable(app: &App, id: u64, reached: bool) {
+/// and an answer ends it. `through` is the highest message id it named when
+/// it last answered.
+pub async fn note_reachable(app: &App, id: u64, reached: bool, through: Option<u64>) {
     let noted = if reached {
         sqlx::query("UPDATE spaces SET hub_unreachable_since = NULL WHERE id = $1 AND replica")
+            .bind(id as i64)
     } else {
         sqlx::query(
-            "UPDATE spaces SET hub_unreachable_since = coalesce(hub_unreachable_since, now())
+            "UPDATE spaces SET hub_unreachable_since = coalesce(hub_unreachable_since, now()),
+                    hub_through = coalesce($2, hub_through)
              WHERE id = $1 AND replica",
         )
+        .bind(id as i64)
+        .bind(through.and_then(|id| i64::try_from(id).ok()))
     }
-    .bind(id as i64)
     .execute(&app.pool)
     .await;
     if let Err(e) = noted {
@@ -1819,14 +1823,16 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
     let Some(state) = service.state().await else {
         return Ok(true);
     };
-    let row: Option<(Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT moved_from, moved_space, failed_over_through FROM spaces WHERE id = $1",
+    type Landed = (Option<String>, Option<i64>, Option<i64>, i64);
+    let row: Option<Landed> = sqlx::query_as(
+        "SELECT moved_from, moved_space, failed_over_through, replica_checked
+         FROM spaces WHERE id = $1",
     )
     .bind(id as i64)
     .fetch_optional(&app.pool)
     .await
     .map_err(|e| e.to_string())?;
-    let Some((Some(from_domain), Some(from_space), through)) = row else {
+    let Some((Some(from_domain), Some(from_space), through, checked)) = row else {
         return Ok(true);
     };
     // The failover is the latest move, and this copy still the hub.
@@ -1862,7 +1868,9 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
         from_space: from_space as u64,
         space: id,
         entry: Some(entry.clone()),
-        messages_through: through.unwrap_or(0) as u64,
+        // What the other side stored past this, its apps send again: a
+        // message this copy lacks may lie below the highest it has.
+        messages_through: checked as u64,
         superseded: superseded.clone(),
     };
     let path = "/v1/peer/failover";

@@ -2554,7 +2554,7 @@ pub(crate) async fn pass_log(
                 delete_entries_from(app, source, copied.state.head_sequence + 1).await?;
                 copied.broken = false;
             }
-            store_attestations(app, source, &copied.state, &page.attestations).await?;
+            store_attestations(app, source, &copied.state, &page).await?;
             return Ok(());
         }
         // Taken in once the page is stored: a page refused half way, or a
@@ -3455,15 +3455,16 @@ async fn store_attestations(
     app: &App,
     source: &Source,
     state: &Community,
-    attestations: &[pb::AttestationEvent],
+    page: &pb::PeerLog,
 ) -> Result<(), Copying> {
     let id = source.id;
     let mut tx = begin_write(app, source).await?;
+    crate::takeovers::keep_told(&mut tx, id, &page.takeovers).await?;
     sqlx::query("DELETE FROM attestations WHERE space = $1")
         .bind(i(id))
         .execute(&mut *tx)
         .await?;
-    for a in attestations {
+    for a in &page.attestations {
         let (Ok(signer), Some(signed)) = (PublicKey::from_bytes(&a.signer), &a.attestation) else {
             continue;
         };
@@ -3552,6 +3553,14 @@ async fn id_ceiling(tx: &mut sqlx::PgConnection) -> Result<u64, ServerError> {
     Ok(u(last).saturating_add(MAX_ID_JUMP).min(MAX_MESSAGE_ID))
 }
 
+/// What a failover leaves free after the last message id known of the hub
+/// that is gone, and up to as much again at random: more than it gives in any
+/// time a copy lags. Random, so that where two servers take the same
+/// conversation over, neither gives the other's ids to other messages; the
+/// loser's requests still wait in apps. 128 failovers in a row fit into
+/// [`MAX_ID_JUMP`], 2^27 into [`MAX_MESSAGE_ID`].
+const FAILOVER_GAP: u64 = 1 << 24;
+
 /// Why a copy's message ids couldn't be made this server's.
 #[derive(Debug, thiserror::Error)]
 pub enum MessageIds {
@@ -3588,9 +3597,41 @@ pub async fn advance_message_ids(
         .bind(i(space))
         .fetch_one(&mut *tx)
         .await?;
-    let Some(max) = max else {
-        return Ok(());
-    };
+    match max {
+        Some(max) => give_past(tx, max, max).await.map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// As [`advance_message_ids`] for a failover, whose hub may have given ids
+/// this copy never heard of: past them too, by [`FAILOVER_GAP`]. Returns the
+/// first id that may be given now.
+///
+/// The gap counts from the copy, not from where the ids here are, so that a
+/// hub that takes over many conversations at once leaves one gap for all.
+pub async fn leave_gap(tx: &mut sqlx::PgConnection, space: u64) -> Result<u64, MessageIds> {
+    let (max, checked, heard): (i64, i64, Option<i64>) = sqlx::query_as(
+        "SELECT (SELECT coalesce(max(id), 0) FROM messages WHERE space = $1), replica_checked, hub_through
+         FROM spaces WHERE id = $1",
+    )
+    .bind(i(space))
+    .fetch_one(&mut *tx)
+    .await?;
+    let max = max.max(checked);
+    // The hub's word alone: not for more than its messages could ask.
+    let ceiling = id_ceiling(tx).await?;
+    let heard = heard.map(u).filter(|id| *id <= ceiling).unwrap_or(0);
+    let last = u(max).max(heard);
+    let mut random = [0; 8];
+    getrandom::getrandom(&mut random).expect("the operating system's random source");
+    let gap = FAILOVER_GAP + u64::from_le_bytes(random) % FAILOVER_GAP;
+    let to = last.saturating_add(gap).min(MAX_MESSAGE_ID).max(last);
+    Ok(u(give_past(tx, max, i(to)).await?) + 1)
+}
+
+/// Moves the sequence to `to` where it is before it, for a copy whose highest
+/// id is `max`. Returns the last id given then, or one before it.
+async fn give_past(tx: &mut sqlx::PgConnection, max: i64, to: i64) -> Result<i64, MessageIds> {
     // One landing at a time: each only looks at the sequence at first, and
     // two that have looked would wait for each other to move it.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('advance_message_ids'))")
@@ -3599,8 +3640,8 @@ pub async fn advance_message_ids(
     let given: Option<i64> = sqlx::query_scalar(LAST_ID_GIVEN)
         .fetch_one(&mut *tx)
         .await?;
-    if given.is_some_and(|given| given >= max) {
-        return Ok(());
+    if let Some(given) = given.filter(|given| *given >= to) {
+        return Ok(given);
     }
     let ceiling = id_ceiling(tx).await?;
     if u(max) > ceiling {
@@ -3619,10 +3660,10 @@ pub async fn advance_message_ids(
         "SELECT setval('messages_id_seq', $1) FROM messages_id_seq
          WHERE NOT (last_value >= $1 AND is_called)",
     )
-    .bind(max)
+    .bind(to)
     .execute(&mut *tx)
     .await?;
-    Ok(())
+    Ok(to)
 }
 
 /// Answers asking again for `source`'s copy with `reason` for `seconds`:

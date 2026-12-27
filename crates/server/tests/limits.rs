@@ -1773,6 +1773,7 @@ async fn strangers_never_hold_the_copy_places_of_people_here() {
             entries: log.iter().skip(at).take(2).cloned().collect(),
             head: None,
             attestations: vec![],
+            takeovers: vec![],
         }
         .encode_to_vec()
     };
