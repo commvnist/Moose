@@ -356,6 +356,9 @@ interface Live {
   /// The one person called declined, or this account did, on another device
   /// as this one was joining.
   declined: boolean;
+  /// Each other device's session in LiveKit's room, as the engine was last
+  /// told: one that joins again has another.
+  sessions: Map<string, string>;
   /// Every device that has been in LiveKit's room since this one joined.
   met: Set<string>;
 }
@@ -726,6 +729,7 @@ export class Calls {
       answerTimer: null,
       since: rejoin?.since ?? null,
       declined: false,
+      sessions: new Map(),
       speaker: undefined,
       met: new Set(),
     };
@@ -1340,7 +1344,7 @@ export class Calls {
     live.room = room;
     const report = () => {
       if (this.live !== live) return;
-      queueMicrotask(() => this.tellRoom(live));
+      this.tellSoon(live);
       void this.suit(live, SAVING_AFTER_MS);
       this.roster(live);
     };
@@ -1455,8 +1459,27 @@ export class Calls {
   private tellRoom(live: Live, back = false) {
     const { room } = live;
     if (this.live !== live || !room || live.state.status === "reconnecting") return;
-    const devices = [room.localParticipant.identity, ...room.remoteParticipants.keys()];
-    quietly(this.client.request({ op: "callRoom", where: live.state.where, channel: live.state.channel, devices, back }));
+    const me = room.localParticipant.identity;
+    const tell = (others: string[], back: boolean) =>
+      quietly(this.client.request({ op: "callRoom", where: live.state.where, channel: live.state.channel, devices: [me, ...others], back }));
+    const others = [...room.remoteParticipants.keys()];
+    const stayed = others.filter((device) => !this.anew(live, device));
+    live.sessions = new Map([...room.remoteParticipants].map(([device, { sid }]) => [device, sid]));
+    // Whoever left and came back unseen has lost the call's group with it.
+    if (stayed.length < others.length) tell(stayed, false);
+    tell(others, back);
+  }
+
+  /// Tells it once LiveKit has said all it has to say now.
+  private tellSoon(live: Live) {
+    queueMicrotask(() => this.tellRoom(live));
+  }
+
+  /// Whether `device` joined LiveKit's room again since the engine was last
+  /// told who is in it.
+  private anew(live: Live, device: string): boolean {
+    const was = live.sessions.get(device);
+    return was !== undefined && was !== live.room?.remoteParticipants.get(device)?.sid;
   }
 
   /// The call is back once it has both its connection and its keys:
@@ -1744,6 +1767,8 @@ export class Calls {
     const me = room?.localParticipant.identity ?? null;
     const inRoom = new Set(room ? [room.localParticipant.identity, ...room.remoteParticipants.keys()] : []);
     for (const device of inRoom) live.met.add(device);
+    // LiveKit may take one session for another without a word.
+    if ([...inRoom].some((device) => device !== me && this.anew(live, device))) this.tellSoon(live);
     const was = new Map(live.state.participants.map((p) => [p.device, p]));
     const devices = new Set([...live.keys.current.keys(), ...inRoom]);
     const publishing = room

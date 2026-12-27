@@ -909,6 +909,33 @@ test("a connection LiveKit makes anew is nobody leaving", async ({ page }) => {
   await expect.poll(async () => (await rooms()).at(-1)).toEqual(["mine"]);
 });
 
+test("whoever leaves a call and is back before that shows is told of as having left", async ({ page }) => {
+  const app = await open(page);
+  await talking(app);
+  const told = async () => (await app.asked("callRoom")).map((r: any) => [r.devices, r.back]);
+  await expect.poll(async () => (await told()).at(-1)).toEqual([["mine", "ana"], false]);
+  const ways: [string, boolean, (lk: any) => void][] = [
+    // LiveKit's one update has both.
+    ["at once", false, (lk) => { lk.room.leave("ana"); lk.room.enter("ana"); }],
+    ["without a word", false, (lk) => { lk.room.remoteParticipants.get("ana").sid = "another"; lk.room.handlers.ConnectionQualityChanged(); }],
+    ["while this device had no connection", true, (lk) => {
+      lk.room.leave("ana");
+      lk.room.handlers.Reconnecting();
+      lk.room.enter("ana");
+      lk.room.handlers.Reconnected();
+    }],
+  ];
+  for (const [how, back, come] of ways) {
+    const before = (await told()).length;
+    await app.lk(come);
+    await expect.poll(async () => (await told()).slice(before), how).toEqual([[["mine"], false], [["mine", "ana"], back]]);
+    // Once is enough.
+    await app.lk((lk) => lk.room.handlers.ConnectionQualityChanged());
+    await page.clock.runFor(1_000);
+    expect((await told()).length, how).toBe(before + 2);
+  }
+});
+
 test("a device out of its call's group says that it reconnects until it is let in again", async ({ page }) => {
   const app = await open(page);
   await talking(app);
