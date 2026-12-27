@@ -691,6 +691,22 @@ async fn servers_changing(
     .await
 }
 
+/// Stores a group of two steps in `space`, under a name its log is long
+/// enough for.
+async fn stored_steps(server: &TestServer, space: u64) {
+    for step in [
+        "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($1, 2, 2, 1, 0)",
+        "INSERT INTO group_commits (space, channel, epoch, commit, head_sequence)
+         VALUES ($1, 2, 1, '\\x0701', 1), ($1, 2, 2, '\\x0702', 1)",
+    ] {
+        sqlx::query(step)
+            .bind(space as i64)
+            .execute(&server.pool)
+            .await
+            .unwrap();
+    }
+}
+
 /// A group's steps are read on from the last one taken: a copy whose old hub
 /// gives steps that don't go on from there, or past what can be stored, is
 /// given up.
@@ -717,7 +733,7 @@ async fn a_copy_whose_groups_steps_dont_go_on_is_given_up() {
         .await;
         let (a, b) = (&all[0], &all[1]);
         let chat = conversation(a).await;
-        stored_traffic(a, chat.space, 5_000, 7).await;
+        stored_steps(a, chat.space).await;
         let mut at_b_bob = bob_at_home(b, &chat).await;
         let asked = ask_move(&mut at_b_bob, A, chat.space, &chat.root)
             .await
@@ -756,7 +772,7 @@ async fn a_copy_takes_steps_stored_at_a_time_that_cant_be() {
     .await;
     let (a, b) = (&all[0], &all[1]);
     let chat = conversation(a).await;
-    stored_traffic(a, chat.space, 5_000, 7).await;
+    stored_steps(a, chat.space).await;
     let mut at_b_bob = bob_at_home(b, &chat).await;
     let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
     let taken: (i64, bool) = sqlx::query_as(
