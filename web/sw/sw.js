@@ -233,8 +233,9 @@ function either(fromNetwork, looked, good) {
   return Promise.race([answered, late.then((kept) => kept ?? answered)]);
 }
 
+/// One that failed is asked for again with a time after its name (src/fetched.ts).
 function asset(request) {
-  return keptOrFetched(request, caches.match(request, { cacheName: CACHE }));
+  return keptOrFetched(request, caches.match(request, { cacheName: CACHE, ignoreSearch: true }));
 }
 
 async function keptOrFetched(request, looked) {
@@ -244,7 +245,7 @@ async function keptOrFetched(request, looked) {
 /// A file of the release before, for a tab still running it: from that
 /// release's kept cache, else the network.
 function earlier(request) {
-  return keptOrFetched(request, caches.match(request));
+  return keptOrFetched(request, caches.match(request, { ignoreSearch: true }));
 }
 
 // -- Pushes ----------------------------------------------------------------------

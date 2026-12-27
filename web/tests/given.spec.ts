@@ -138,6 +138,54 @@ for (const [what, answer] of Object.entries(ANSWERS)) {
   });
 }
 
+test("a password is suggested and checked once what that needs loads, however often it didn't, and no account is made before", async ({ browser }) => {
+  const page = await app(browser, false);
+  let comes: "no" | "never" | "yes" = "no";
+  const waiting: (() => Promise<void>)[] = [];
+  await page.context().route(/\/assets\/(common|words)-[\w-]+\.js(\?\d+)?$/, (route) => {
+    if (comes === "no") return route.abort();
+    if (comes === "yes") return route.fallback();
+    waiting.push(() => route.fallback());
+  });
+  await page.goto(claim());
+  await page.getByLabel("Community name").fill("Garden club");
+  await page.getByLabel("What should people call you?").fill("Ada");
+  const instead = page.getByRole("button", { name: "Use a password instead" });
+  if (await instead.count()) await instead.click();
+  const said = page.getByRole("alert").filter({ hasText: "Part of the app didn't load. Check your connection, then try again." });
+  const suggest = page.getByRole("button", { name: "Suggest a password" });
+  const create = page.getByRole("button", { name: "Create community" });
+  const password = page.getByLabel("Choose a password");
+
+  await suggest.click();
+  await expect(said).toHaveCount(1);
+  await password.fill("correct horse battery");
+  await expect(page.locator("#new-password-hint")).toContainText("then try again");
+  await create.click();
+  await expect(said).toHaveCount(2);
+  await expect(password).toHaveValue("correct horse battery");
+
+  // No answer at all: it says that it is at work, then that it didn't come.
+  comes = "never";
+  await create.click();
+  await expect(page.getByRole("button", { name: "Setting things up…" })).toBeVisible();
+  await expect(create).toBeEnabled({ timeout: 20_000 });
+  await expect(said).toHaveCount(2);
+  await expect(founded(page)).toHaveCount(0);
+  await expect(password).toHaveValue("correct horse battery");
+
+  comes = "yes";
+  await Promise.all(waiting.map((goOn) => goOn()));
+  await suggest.click();
+  await expect(page.getByLabel("Suggested password")).toHaveValue(/^\w+( \w+){4}$/);
+  await password.fill("password12345");
+  await create.click();
+  await expect(page.getByRole("alert")).toContainText("most common passwords");
+  await password.fill("correct horse battery");
+  await create.click();
+  await expect(founded(page)).toBeVisible({ timeout: 30_000 });
+});
+
 test("the Android app says so where its page can't read the engine", async ({ browser }) => {
   const page = await app(browser);
   await page.context().route("**/assets/*.wasm", (route) => route.fulfill({ status: 404, body: "" }));

@@ -1,4 +1,4 @@
-import { NOT_LOADED } from "./given";
+import { fetched, needed } from "./fetched";
 
 /// The fewest characters (Unicode code points) a new password may have.
 /// The password guards the account's keys against its own server, which
@@ -8,7 +8,8 @@ export const MIN_PASSWORD = 12;
 let common: Promise<Set<string>> | null = null;
 
 /// The list as it was read, for the worker that is handed it (given.ts).
-export const readCommon = () => import("./passwords/common.txt?raw").then((m) => m.default);
+const commonText = fetched(() => import("./passwords/common.txt?raw"));
+export const readCommon = () => commonText().then((m) => m.default);
 
 const listOf = (text: string) => new Set(text.split(/\r?\n/).filter(Boolean));
 
@@ -22,12 +23,12 @@ export function giveCommon(text: Promise<string>) {
 /// The 10,000 most common passwords (src/passwords/README.md), loaded once,
 /// when first needed.
 function commonPasswords(): Promise<Set<string>> {
-  common ??= readCommon().then(listOf, () => {
+  common ??= readCommon().then(listOf, (e: unknown) => {
     // The next time tries again.
     common = null;
-    throw new Error(NOT_LOADED);
+    throw e;
   });
-  return common;
+  return needed(common);
 }
 
 function letters(text: string): string {
