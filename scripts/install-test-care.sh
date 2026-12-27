@@ -565,6 +565,13 @@ offer "$WORK/r7" 99.7.0
 night; passes 864000; night
 check "after a rollback it stays where it is at night too" "runs 99.4.0 && [ \"\$(told newer)\" = yes ]"
 
+# What the server says of its clock.
+says_clock() { printf '#!/bin/sh\ncase "$*" in *" moosed status") echo "version: 99.4.0"; echo "database: ok"; echo "clock: %s"; exit ;; esac\nexec "%s" "$@"\n' "$1" "$docker" > "$WORK/stand-in/docker"; }
+says_clock 'jumped by 8 days on 19 Dec 2026 at 05:00 UTC, or the server was off for so long'
+check "doctor tells of a clock that jumped, and what to do" "(PATH='$WORK/stand-in:$PATH'; doctor_says ' ! .*clock jumped by 8 days') && grep -q 'timedatectl set-ntp true' '$WORK/out'"
+says_clock ok
+check "and says nothing of one that didn't" "(PATH='$WORK/stand-in:$PATH'; doctor_says 'The database answers') && ! grep -q -i 'clock' '$WORK/out'"
+
 chmod 644 "$WORK/stack/.lock"
 does_here backup
 only_roots() { for f in .lock .copy-lock .tell-lock backup.log start.log; do [ ! -e "$WORK/stack/$f" ] || [ "$(stat -c %a "$WORK/stack/$f")" = 600 ] || { echo "$f"; return 1; }; done; }
@@ -580,4 +587,4 @@ check "a power cut brings back no readable backup that was encrypted" none_reada
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 104 105
+ends_well care 106 107

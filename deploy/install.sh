@@ -5102,7 +5102,7 @@ look_at_server() {
     elif [ -n "$out" ]; then attention "It runs version $value, and $out" "To go over to it: sudo $MOOSE update. What is new: $RELEASES"
     elif [ -n "$newest" ] && [ "$(($(date +%s) - $(seconds_of "$(told asked)")))" -lt 259200 ]; then ok "It runs version $value, the newest there was on $(day_of "$(told asked)")"
     else ok "It runs version $value. To see if there's a newer one: sudo $MOOSE update"; fi
-    for name in database conversations valkey calls servers; do
+    for name in database conversations valkey calls servers clock; do
         value="$(printf '%s\n' "$said" | sed -n "s/^$name: //p")"
         case "$name/$value" in
             database/ok*) ok "The database answers: ${value#ok, }" ;;
@@ -5117,6 +5117,7 @@ look_at_server() {
             servers/[1-9]*)
                 attention "Other servers yours works with: $value" \
                     "Which, and what to ask their owners: sudo $MOOSE logs | grep 'changed its key'" ;;
+            clock/jumped*) attention "The server's clock $value" "If this machine was off for so long and its time is right (to see it: date), there is nothing to do. If not, to have it set itself: sudo timedatectl set-ntp true" ;;
             valkey/failed*) ! is_healthy "$(container valkey)" || wrong "The server processes can't reach each other: $value" "See: sudo $MOOSE logs valkey" ;;
         esac
     done
