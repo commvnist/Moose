@@ -3572,6 +3572,11 @@ pub async fn advance_message_ids(
     let Some(max) = max else {
         return Ok(());
     };
+    // One landing at a time: each only looks at the sequence at first, and
+    // two that have looked would wait for each other to move it.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('advance_message_ids'))")
+        .execute(&mut *tx)
+        .await?;
     let given: Option<i64> = sqlx::query_scalar(LAST_ID_GIVEN)
         .fetch_one(&mut *tx)
         .await?;
