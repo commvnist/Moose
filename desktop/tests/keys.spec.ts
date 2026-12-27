@@ -124,3 +124,27 @@ test("a keyring keeps a secret across runs, for its own origin, and a copied pro
     other.stop();
   }
 });
+
+test("a locked keyring neither keeps the app from opening nor loses what it holds", async () => {
+  test.skip(process.platform !== "linux" || !has("gnome-keyring-daemon") || !has("dbus-daemon"), "needs gnome-keyring and dbus-daemon");
+  const home = temp("home");
+  const data = temp("keys");
+  const as = async <T>(unlocked: boolean, act: (page: Page) => Promise<T>) => {
+    const login = await keyring(data, unlocked);
+    try {
+      const { app, page } = await launch(home, login.env);
+      if (page.url().startsWith("moose-app:")) await enter(page);
+      const answer = await act(page);
+      await app.close();
+      return answer;
+    } finally {
+      login.stop();
+    }
+  };
+  const blob = (await as(true, (page) => call(page, "sealKey", secret))).blob!;
+  // The system asks the person for its password, here nobody: the page waits,
+  // and says so (web/src/system.ts). An answer of "lost" would have it take the key for gone.
+  const soon = (page: Page, asked: Promise<Answer>) => Promise.race([asked.catch(() => null), page.waitForTimeout(3_000).then(() => "waits")]);
+  expect(await as(false, async (page) => [await soon(page, call(page, "openKey", blob)), await page.evaluate(() => document.readyState)])).toEqual(["waits", "complete"]);
+  expect(await as(true, (page) => call(page, "openKey", blob))).toEqual({ secret, again: false });
+});
