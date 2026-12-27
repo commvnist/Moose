@@ -907,10 +907,23 @@ get_rest() {
     for f in $STACK $TOOLS; do [ "$f" = install.sh ] || fetch "$f"; done
 }
 
+# Docker says it has an image before all of it is on the disk. After a power cut
+# soon after that, it would hold one whose programs are empty, and take it for
+# whole for ever.
+flush_images() {
+    local f
+    for f in "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null)" /var/lib/containerd; do
+        [ ! -d "$f" ] || sync -f "$f" 2>> "$LOG" || sync
+    done
+}
+
 # Has Docker hold the server image of the release next/ is about.
 get_image() {
     local size mb free folder
-    ! image_id "moose-release:$VERSION" >/dev/null || return 0
+    if image_id "moose-release:$VERSION" >/dev/null; then
+        [ "$(version_of "moose-release:$VERSION")" = "an unknown version" ] || return 0
+        docker rmi -f "moose-release:$VERSION" >> "$LOG" 2>&1 || :
+    fi
     runs_here
     size="$(size_of "$IMAGE_FILE")" mb=$((${size:-0} / 1000000))
     # The file, and what Docker makes of it: unpacked it's a few times that.
@@ -923,6 +936,7 @@ get_image() {
     fetch "$IMAGE_FILE"
     docker load -q -i "$NEXT/$IMAGE_FILE" >> "$LOG" 2>&1 || fail "Docker couldn't load the server image. $(last_line < "$LOG") $SAFE"
     rm -f "${NEXT:?}/${IMAGE_FILE:?}"
+    flush_images
     image_id "moose-release:$VERSION" >/dev/null || fail "The release's image isn't called moose-release:$VERSION, so it wasn't used. $SAFE"
     ok "Downloaded the server $VERSION ($mb MB), signed with the release key"
 }
@@ -1002,7 +1016,7 @@ pull() { # pull <compose|compose_next> [--policy missing]
     if [ "${MOOSE_PULL:-}" = never ] || is_ours "$(image_name "$how")"; then
         set -- --policy missing postgres valkey livekit caddy
     fi
-    said="$("$how" pull --quiet "$@" 2>&1)" && return 0
+    said="$("$how" pull --quiet "$@" 2>&1)" && { flush_images; return 0; }
     printf '%s\n' "$said" >> "$LOG"
     fail "Couldn't download the server. Docker said: $(printf '%s\n' "$said" | last_line) $SAFE"
 }
@@ -1518,6 +1532,8 @@ backups() {
     done | grep -x '[0-9]\{8\}T[0-9]\{6\}Z' | sort \
         | awk -v now="$(date -u +%Y%m%dT%H%M%SZ)" '($0 "") > now { print; next } { past[++n] = $0 } END { for (i = 1; i <= n; i++) print past[i] }'
 }
+newest_first() { backups | sed '1!G;h;$!d'; }
+is_to_come() { [ "$1" != "$(printf '%s\n' "$1" "$(date -u +%Y%m%dT%H%M%SZ)" | sort | head -n 1)" ]; } # is_to_come <backup>
 
 # Where a backup has both kinds, as when encrypting it was cut off, what its
 # sums name counts.
@@ -1563,8 +1579,6 @@ check_recipient() {
 # Gets ready to encrypt. PROBE is a key of this run alone, which opens what
 # it encrypts too: with that it reads it back, as the owner's isn't here.
 start_encrypting() {
-newest_first() { backups | sed '1!G;h;$!d'; }
-is_to_come() { [ "$1" != "$(printf '%s\n' "$1" "$(date -u +%Y%m%dT%H%M%SZ)" | sort | head -n 1)" ]; } # is_to_come <backup>
     check_recipient
     ensure_age
     PROBE="$("$AGE_KEYGEN" 2>> "$LOG" | keys_in)"
@@ -3996,6 +4010,7 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
             say "To let in a device, or a person who already has an account, give them this link."
             say "Anyone who has it can see that this server exists:"
             say "    $(link)"
+            say_setup_link
             back_up_change
             ;;
         off)
@@ -4047,7 +4062,6 @@ forget_old() {
     local i undone
     i=0 undone=""
     ! is_undone || undone=1
-            say_setup_link
     # After a change, a minute for servers to answer and apps to come back.
     while ask_who_is_out; [ -n "$now" ] && [ "$i" -lt 20 ] && { [ -n "$(servers_out)" ] || [ "$(who_is_out devices)" != 0 ]; }; do
         i=$((i + 1))
@@ -4066,7 +4080,19 @@ forget_old() {
     change_private "Ending the other link" MOOSE_DOOR_BEFORE "" MOOSE_DOOR_UNDONE ""
     if [ -n "$undone" ]; then ok "Only the link from before the undone change works now. If it got out: sudo $MOOSE private new-link"
     else ok "Only one link works now. To see it: sudo $MOOSE private link"; fi
+    say_setup_link
     back_up_change
+}
+
+# A server nobody has set up yet: the link for that was given out before, with
+# an address that strangers get the empty page at now.
+say_setup_link() {
+    local link
+    link="$(docker exec "$(container moosed)" moosed claim-link 2>> "$LOG")" || return 0
+    say ""
+    say "It isn't set up yet, and the link for that is another one now:"
+    say "    $link"
+    say ""
 }
 
 say_what_stops() { # say_what_stops <old or other> <new or right>
@@ -4117,21 +4143,9 @@ agree() { # agree <question>
     [ -z "$yes" ] || return 0
     [ "$(ask "$1 Type yes:" || echo "?")" = yes ] || { has_terminal || fail "This needs an answer typed at a terminal, or --yes. $SAFE"; fail "Not done. $SAFE"; }
 }
-    say_setup_link
 
 # What the server says of who wouldn't get in by the link there is now.
 ask_who_is_out() {
-# A server nobody has set up yet: the link for that was given out before, with
-# an address that strangers get the empty page at now.
-say_setup_link() {
-    local link
-    link="$(docker exec "$(container moosed)" moosed claim-link 2>> "$LOG")" || return 0
-    say ""
-    say "It isn't set up yet, and the link for that is another one now:"
-    say "    $link"
-    say ""
-}
-
     local c
     c="$(container moosed)"
     is_healthy "$c" || fail "The server isn't running, so it can't say who would be shut out. Start it: sudo $MOOSE start. $SAFE"

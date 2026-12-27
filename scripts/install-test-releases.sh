@@ -57,7 +57,10 @@ refused "a release signed with another key" "isn't signed with a key this server
 refused "an older release" "98.0.0, which is older than 99.0.0" "$WORK/old"
 mkdir "$WORK/bin" && printf '#!/bin/sh\necho "unknown option -- Y" >&2\nexit 1\n' > "$WORK/bin/ssh-keygen" && chmod +x "$WORK/bin/ssh-keygen"
 (PATH="$WORK/bin:$PATH"; refused "a release where ssh-keygen can't check it" "it takes OpenSSH 8.1 or later" "$WORK/r2") || exit 1
+# What a power cut leaves of an image that Docker had just taken in.
+printf 'FROM %s\nUSER 0\nRUN : > /usr/local/bin/moosed\nUSER 10001\n' "$IMAGE" | docker build --quiet -t moose-release:99.1.0 - > /dev/null
 does "$WORK/r2" update
+check "an image that is here without its programs is loaded anew" "runs_version 99.1.0"
 check "an update takes the next signed release, with its script" "runs_version 99.1.0 && cmp -s '$WORK/r2/install.sh' '$WORK/stack/install.sh' && [ \"\$(docker images --format '{{.Tag}}' moose-release)\" = 99.1.0 ]"
 does "$WORK/r2" rollback
 check "a rollback goes back a release" "runs_version 99.0.0"
@@ -148,4 +151,4 @@ if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; t
 fi
 check "an install over another server's data is refused" "grep -q \"still holds a server's data\" '$WORK/out9c'"
 
-ends_well releases 34
+ends_well releases 35
