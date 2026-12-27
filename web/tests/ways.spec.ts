@@ -92,6 +92,24 @@ test("what a server may have taken isn't sent twice, though the answer and a doo
   expect(there.asked.filter((a) => a.startsWith("POST"))).toHaveLength(1);
 });
 
+test("an answer without end breaks off, and a file is read by its own size", async () => {
+  const { fetch } = global;
+  let given = 0;
+  const endless = () => new ReadableStream({ pull: (on) => (on.enqueue(new Uint8Array(1024 * 1024)), void given++) });
+  global.fetch = async () => new Response(endless(), { headers: { "x-kept": "yes" } });
+  try {
+    const answer = await ways.fetch("https://own.example/v1/network");
+    expect(answer.headers.get("x-kept")).toBe("yes");
+    await expect(answer.arrayBuffer()).rejects.toThrow();
+    expect(given).toBeLessThan(80);
+    const file = (await ways.fetch("https://own.example/v1/media/00")).body!.getReader();
+    for (let i = 0; i < 80; i++) expect((await file.read()).done).toBe(false);
+    await file.cancel();
+  } finally {
+    global.fetch = fetch;
+  }
+});
+
 test("what a wall turned away is sent through the new door", async () => {
   const there = server("anew.example", [FIRST]);
   ways.takeWays({ "anew.example": { door: FIRST, hidden: true } });

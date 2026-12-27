@@ -370,13 +370,35 @@ export function socketAt(host: string): string {
   return (w?.through && w.door ? behindDoor(plain, w.door) : plain).replace(/^http/, "ws");
 }
 
+/// The most an answer may hold that isn't a file, which is read to its own
+/// size: far more than any does.
+const MOST_ANSWERED = 64 * 1024 * 1024;
+
+/// `response`, which breaks off once it runs past `MOST_ANSWERED`.
+function bounded(response: Response): Response {
+  if (!response.body) return response;
+  let left = MOST_ANSWERED;
+  const counted = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+    transform(chunk, on) {
+      left -= chunk.byteLength;
+      if (left < 0) on.error(new TypeError("the answer is too long"));
+      else on.enqueue(chunk);
+    },
+  });
+  const { status, statusText, headers } = response;
+  return new Response(response.body.pipeThrough(counted), { status, statusText, headers });
+}
+
 /// The global `fetch`, for Moose's servers: through the door where one leads
 /// in. What a private server's wall answered never counts as the server's:
 /// the request goes again through a newer door, or fails with `ShutOut`.
 export async function fetch(url: string, init?: RequestInit): Promise<Response> {
-  const { host } = new URL(url, location.origin);
+  const { host, pathname } = new URL(url, location.origin);
   const door = await enter(host);
-  const send = (by: string | null) => globalThis.fetch(by ? behindDoor(url, by) : url, init);
+  const send = async (by: string | null) => {
+    const response = await globalThis.fetch(by ? behindDoor(url, by) : url, init);
+    return pathname.includes("/v1/media/") ? response : bounded(response);
+  };
   let response: Response | null = null;
   let failure: unknown = null;
   try {
