@@ -4901,7 +4901,8 @@ function showKept(where: string, k: Keeper) {
   if (!place) return;
   k.keptFor = session;
   k.hidden = Math.max(k.hidden ?? 0, overAt(place));
-  k.keptShown = history.newest(place, KEPT_FIRST).then(
+  const from = history;
+  k.keptShown = lookThrough(where, k, place).then(() => from.newest(place, KEPT_FIRST)).then(
     ({ messages, earlier }) => {
       if (sessionIn(k) !== session) return;
       for (const m of messages) addKept(where, k, m);
@@ -4918,6 +4919,37 @@ function showKept(where: string, k: Keeper) {
       if (k.keptFor === session) k.keptFor = null;
     },
   );
+}
+
+/// Places with messages that came back from a repair cut short, of which the
+/// log is still to say which were deleted meanwhile: a version that knows
+/// nothing of the repair may have heard of it, with none of them there to go.
+const unlooked = new Set<string>();
+
+/// Drops those that were, of `k`, before any of them is shown.
+async function lookThrough(where: string, k: Keeper, place: Place): Promise<void> {
+  const from = history;
+  const session = sessionIn(k);
+  if (!unlooked.has(where) || !from || !session) return;
+  const gone = JSON.parse(session.deleted_by_log()) as [number, number][];
+  if (gone.length > 0) for (const [channel, id] of await from.among(place, gone)) deleted(where, k, channel, id);
+  unlooked.delete(where);
+  if (unlooked.size > 0) return;
+  await from.idle();
+  await store?.lookedAt();
+}
+
+/// What a repair cut short brought back of places left since goes.
+async function lookAtRepaired(): Promise<void> {
+  unlooked.clear();
+  if (!history || !store?.unlooked || !saved) return;
+  for (const where of await history.places()) {
+    if (saved.servers[where] || saved.spaces[where]) unlooked.add(where);
+    else history.forget(where);
+  }
+  if (unlooked.size > 0) return;
+  await history.idle();
+  await store.lookedAt();
 }
 
 /// Shows `m`, which this device kept, unless it was deleted since. One that
@@ -17000,6 +17032,7 @@ async function openAccount(step?: string): Promise<Opened> {
   }
   store.onAside = () => void lookForAside();
   await lookForAside();
+  await lookAtRepaired().catch((error: unknown) => console.error("moose: messages a repair brought back weren't looked at:", error));
   // A home that doesn't answer soon isn't waited for: what this device
   // keeps shows, and connects once that is settled.
   const settled = settleKeys();

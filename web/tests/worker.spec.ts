@@ -4870,11 +4870,12 @@ const repairs = ({ worker }: Tab): Promise<number | null | string> =>
   worker.evaluate(() => (globalThis as any).inside.serve({ op: "repairMessages" }).catch((e: Error) => e.message));
 /// An account with three messages kept, in a tab whose database is damaged as
 /// `damaged` says.
-async function withDamage(context: BrowserContext, torn: number | "shut", stops: "after" | "before" | null = null): Promise<Tab> {
+async function withDamage(context: BrowserContext, torn: number | "shut", stops: "after" | "before" | null = null, events = [message(1, "one"), message(2, "two"), message(3, "three")], more: (before: Tab) => Promise<unknown> = async () => {}): Promise<Tab> {
   await device(context);
   const before = await tab(context);
-  await says(before, HOME, { space: "7", events: [message(1, "one"), message(2, "two"), message(3, "three")] });
-  expect(await keeps(before)).toEqual(["one", "three", "two"]);
+  await says(before, HOME, { space: "7", events });
+  expect(await keeps(before)).toEqual(events.map((m) => m.text).sort());
+  await more(before);
   await save(before);
   await before.page.close();
   const app = await loaded(context);
@@ -4925,6 +4926,55 @@ for (const [stops, left] of [["before", ["one", "three", "two"]], ["after", ["on
     await expect.poll(() => keeps(next)).toEqual(left);
   });
 }
+
+test("what a repair cut short brings back was written through, and stays gone where it was deleted meanwhile", async ({ context }) => {
+  test.setTimeout(30_000);
+  const events = [message(1, "root"), message(2, "torn"), message(3, "reply", { thread: { id: 1, hash: "h1" } }), message(4, "stays")];
+  // Of a place the person left on the older version.
+  const more = (before: Tab) =>
+    before.worker.evaluate(async (m) => {
+      const history = (globalThis as any).inside.kept();
+      history.keep({ where: "left.example/3", root: "root 3" }, m);
+      while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
+    }, message(9, "left"));
+  const app = await withDamage(context, 2, "after", events, more);
+  await app.worker.evaluate(() => {
+    const all = globalThis as any;
+    all.parts = [];
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (this: IDBObjectStore, value: any, ...key: [IDBValidKey?]) {
+      if (String(key[0]).startsWith("rescue")) all.parts.push(this.transaction.durability);
+      return put.call(this, value, ...key);
+    };
+    void all.inside.serve({ op: "repairMessages" }).catch(() => {});
+  });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).deletes), { timeout: 10_000 }).toBe(true);
+  const parts: string[] = await app.worker.evaluate(() => (globalThis as any).parts);
+  expect(parts.length).toBeGreaterThan(2);
+  expect(new Set(parts)).toEqual(new Set(["strict"]));
+  await app.page.waitForTimeout(300);
+  await app.page.close();
+  // The older version heard that the root was deleted, and had nothing of it.
+  const next = await loaded(context);
+  await next.worker.evaluate(() => ((globalThis as any).deletedByLog = [[1, 1]]));
+  expect(await starts(next)).toBe(true);
+  await expect.poll(() => shows(next)).toEqual(["stays"]);
+  await expect.poll(() => keeps(next)).toEqual(["stays"]);
+  const kept = () =>
+    next.worker.evaluate(async () => {
+      const keys = (name: string, store: string) =>
+        new Promise<unknown[]>((done) => {
+          indexedDB.open(name).onsuccess = (e: any) => {
+            const db: IDBDatabase = e.target.result;
+            const asked = db.transaction(store).objectStore(store).getAllKeys();
+            asked.onsuccess = () => (db.close(), done(asked.result));
+          };
+        });
+      const rescue = (await keys("moose", "kv")).filter((key) => String(key).startsWith("rescue"));
+      return [rescue, (await keys("moose-history", "messages")).map((key: any) => key[0])];
+    });
+  await expect.poll(kept).toEqual([[], [ROOM]]);
+});
 
 test("damaged messages aren't touched while the app is open elsewhere, nor said to be damaged where the disk is only full", async ({ context }) => {
   const app = await withDamage(context, 2);

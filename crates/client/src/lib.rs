@@ -4399,6 +4399,19 @@ impl Engine {
         self.keep_queued(channel, text);
     }
 
+    /// Every message moderators deleted, as the log held here says, by
+    /// channel and id.
+    pub fn deleted_by_log(&self) -> Vec<(Id, u64)> {
+        let deletion = |entry: &Signed| match decode_entry(entry)?.change? {
+            Change::DeleteMessage(d) => {
+                let id = <[u8; 8]>::try_from(d.message_id.as_slice()).ok()?;
+                Some((d.channel, u64::from_be_bytes(id)))
+            }
+            _ => None,
+        };
+        self.log.iter().filter_map(deletion).collect()
+    }
+
     /// The messages whose deletion ([`Engine::delete_message`]) still waits
     /// to be sent, by channel and id.
     pub fn deletions_queued(&self) -> Vec<(Id, u64)> {
@@ -12023,6 +12036,21 @@ mod tests {
         let done = no_longer_queued(1, &[7; 16]).encode_to_vec();
         assert!(!e.take_over(&done, T0).unwrap());
         assert!(e.take_over(b"\xff", T0).is_err());
+    }
+
+    #[test]
+    fn the_log_says_after_a_restart_which_messages_moderators_deleted() {
+        let mut r = crate::names_keys::Read::owned();
+        let (channel, by) = (r.channel, r.owner_key());
+        assert_eq!(r.e.deleted_by_log(), []);
+        let gone = pb::DeleteMessage {
+            channel,
+            message_id: 7u64.to_be_bytes().to_vec(),
+            ..Default::default()
+        };
+        r.write(&by, Change::DeleteMessage(gone), None);
+        let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+        assert_eq!(kept.deleted_by_log(), [(channel, 7)]);
     }
 
     #[test]

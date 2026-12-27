@@ -1206,8 +1206,11 @@ const RESCUED_ALL = IDBKeyRange.bound(RESCUED, `${RESCUED}\uffff`);
 interface Rescue {
   /// "reading": nothing is deleted yet, and it starts over. "read": all is
   /// in the parts, and the damaged one may be there still. "deleted": the
-  /// parts go into the new one.
-  step: "reading" | "read" | "deleted";
+  /// parts go into the new one. "back": all are in it.
+  step: "reading" | "read" | "deleted" | "back";
+  /// It was cut short, and an older version may have run since: what that
+  /// heard deleted wasn't there to go (`Store.unlooked`).
+  cut?: true;
   /// The sign-in whose messages they are (`SIGN_IN`).
   signIn: string | undefined;
   /// How many messages that open are among them.
@@ -2720,28 +2723,44 @@ export class Store {
       navigator.locks.request(REPAIR_LOCK, async () => {
         await alone();
         const begun = await this.rescue();
-        if (!begun || begun.step === "reading") {
+        const anew = !begun || begun.step === "reading" || begun.step === "back";
+        const cut = begun?.cut && begun.signIn === this.signIn ? ({ cut: true } as const) : {};
+        if (anew) {
           await this.dropRescued();
           const damage = await History.damageIn();
           if (!damage) return null;
           if (!(await this.hasRoom())) throw new Error(NO_ROOM_TO_SAVE);
-          const saved = await this.saveReadable(damage).catch(async (error: unknown) => {
+          const saved = await this.saveReadable(damage, cut).catch(async (error: unknown) => {
             await this.dropRescued().catch(() => undefined);
             throw isFull(error) ? new Error(NO_ROOM_TO_SAVE) : error;
           });
           await alone();
-          await this.rescueStep({ step: "read", signIn: this.signIn, saved });
+          await this.rescueStep({ step: "read", signIn: this.signIn, saved, ...cut });
           await History.erase();
         }
-        return this.putBack(this.key!, !begun || begun.step === "reading");
+        return this.putBack(this.key!, anew);
       }),
     );
   }
 
   /// Goes on with a repair that was cut short, where there is one.
   private async finishRepair(key: CryptoKey): Promise<void> {
-    if (!(await this.rescue())) return;
+    const rescue = await this.rescue();
+    if (!rescue) return;
+    if (rescue.step === "back" && rescue.signIn === this.signIn) {
+      this.unlooked = true;
+      return;
+    }
     await navigator.locks.request(REPAIR_LOCK, { signal: AbortSignal.timeout(REPAIR_WAIT_MS) }, () => this.putBack(key));
+  }
+
+  /// Whether messages came back from a repair that was cut short, and it
+  /// isn't looked at yet whether they were deleted meanwhile (`lookedAt`).
+  unlooked = false;
+
+  async lookedAt(): Promise<void> {
+    this.unlooked = false;
+    await this.dropRescued();
   }
 
   private rescue(): Promise<Rescue | undefined> {
@@ -2768,8 +2787,8 @@ export class Store {
 
   /// Writes what can still be read of the kept messages beside the account,
   /// and reads it back. Answers how many messages of it open.
-  private async saveReadable(damage: Damage): Promise<number> {
-    await this.rescueStep({ step: "reading", signIn: this.signIn, saved: 0 });
+  private async saveReadable(damage: Damage, cut: { cut?: true }): Promise<number> {
+    await this.rescueStep({ step: "reading", signIn: this.signIn, saved: 0, ...cut });
     if (damage === "shut") return 0;
     const older = this.lock?.renewing ?? this.lock?.rekeying ?? null;
     let parts = 0;
@@ -2811,10 +2830,12 @@ export class Store {
       await this.dropRescued();
       return 0;
     }
+    if (rescue.step === "back") return rescue.saved;
+    const cut = !erased || rescue.cut ? ({ cut: true } as const) : {};
     if (rescue.step === "read") {
       // Not one made since, by a version that knows of no repair.
       if (!erased && (await History.damageIn())) await History.erase();
-      await this.rescueStep({ ...rescue, step: "deleted" });
+      await this.rescueStep({ ...rescue, ...cut, step: "deleted" });
     }
     const older = this.lock?.renewing ?? this.lock?.rekeying ?? null;
     const history = await History.open(key, this.lock?.generation ?? null, this.signIn, () => undefined, HISTORY_LIMIT, false, older);
@@ -2827,7 +2848,10 @@ export class Store {
     } finally {
       history.close();
     }
-    await this.dropRescued();
+    if (cut.cut) {
+      await this.rescueStep({ ...rescue, ...cut, step: "back" });
+      this.unlooked = true;
+    } else await this.dropRescued();
     return rescue.saved;
   }
 
@@ -3420,6 +3444,15 @@ function transaction<T>(db: Connection, mode: IDBTransactionMode, body: (tx: IDB
   );
 }
 
+/// How a write is to end that takes the place of what was there. A browser
+/// puts a large value in a file of its own, which reaches the disk with
+/// certainty only where the write itself is "strict": after a power cut the
+/// record could name a file that is empty, and the one before is gone.
+const lasting = (...records: (Sealed | null | undefined)[]): "strict" | undefined =>
+  records.some((r) => r && r.data.byteLength > OWN_FILE) ? "strict" : undefined;
+/// Half of what Chromium keeps beside its other values.
+const OWN_FILE = 32_768;
+
 /// Every message this device received, kept so it can be read with no
 /// server reachable. Calls run one after another, in the order made.
 export class History {
@@ -3724,6 +3757,22 @@ export class History {
           await note(store, meta, row, []);
         }
         countBytes(meta, bytes);
+        // The part itself is deleted next.
+      }, "strict"),
+    );
+  }
+
+  /// The places messages are kept of.
+  places(): Promise<string[]> {
+    return this.run("look where messages are of", () =>
+      transaction(this.db, "readonly", async (tx) => {
+        const found: string[] = [];
+        for (;;) {
+          const after = found.length > 0 ? IDBKeyRange.lowerBound([found[found.length - 1], []], true) : undefined;
+          const next = await request<IDBCursor | null>(tx.objectStore(MESSAGES).openKeyCursor(after));
+          if (!next) return found;
+          found.push((next.key as Key)[0]);
+        }
       }),
     );
   }

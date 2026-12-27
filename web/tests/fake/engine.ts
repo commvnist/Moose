@@ -122,6 +122,10 @@ class Engine {
   former() {
     return "{}";
   }
+  /// The messages its log says were deleted, as a test has it.
+  deleted_by_log() {
+    return JSON.stringify((globalThis as { deletedByLog?: [number, number][] }).deletedByLog ?? []);
+  }
   deletions_queued() {
     return JSON.stringify(this.texts.flatMap((t) => (t.deletes ? [[t.channel, t.deletes]] : [])));
   }

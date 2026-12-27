@@ -2371,6 +2371,12 @@ impl Session {
         json!(edits).to_string()
     }
 
+    /// The messages moderators deleted, as the log held here says: JSON
+    /// `[[channel, id]]`.
+    pub fn deleted_by_log(&self) -> String {
+        json!(self.engine.deleted_by_log()).to_string()
+    }
+
     /// The deletions still to be sent: JSON `[[channel, id]]`.
     pub fn deletions_queued(&self) -> String {
         json!(self.engine.deletions_queued()).to_string()
