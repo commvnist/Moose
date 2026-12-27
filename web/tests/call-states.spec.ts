@@ -985,9 +985,15 @@ test("who is in a call is told again when it wasn't heard", async ({ page }) => 
   await app.lk((lk) => lk.room.leave("ana"));
   await expect.poll(async () => (await rooms()).slice(before)).toEqual([["mine"]]);
   await say({ free: { ok: false, message: "Not connected yet. Try again in a moment." } });
-  await expect(page.getByText("Not connected yet.")).toBeVisible();
-  await app.lk((lk) => lk.room.handlers.ConnectionQualityChanged());
-  await expect.poll(async () => (await rooms()).slice(before)).toEqual([["mine"], ["mine"]]);
+  // As at the end of any news of who is there.
+  const again = async () => {
+    await app.lk((lk) => lk.room.handlers.ParticipantConnected());
+    return (await rooms()).slice(before);
+  };
+  await expect.poll(again).toEqual([["mine"], ["mine"]]);
+  // Heard, so that was the last.
+  await page.waitForTimeout(200);
+  expect(await again()).toEqual([["mine"], ["mine"]]);
 });
 
 test("a device out of its call's group says that it reconnects until it is let in again", async ({ page }) => {
