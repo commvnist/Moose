@@ -7,7 +7,7 @@ import { Component, type ErrorInfo, type ReactNode } from "react";
 /// rather than React taking the whole page down with them; logs what
 /// threw, named by `what`. A change of `reset` renders the children again.
 export class ErrorBoundary extends Component<
-  { what: string; fallback: (retry: () => void) => ReactNode; reset?: unknown; children: ReactNode },
+  { what: string; fallback: (retry: (then?: () => void) => void) => ReactNode; reset?: unknown; children: ReactNode },
   { failed: boolean; resetFor: unknown }
 > {
   override state = { failed: false, resetFor: this.props.reset };
@@ -25,7 +25,7 @@ export class ErrorBoundary extends Component<
   }
 
   override render() {
-    return this.state.failed ? this.props.fallback(() => this.setState({ failed: false })) : this.props.children;
+    return this.state.failed ? this.props.fallback((then) => this.setState({ failed: false }, then)) : this.props.children;
   }
 }
 
@@ -41,7 +41,17 @@ export function Part({ what, reset, beside, children }: { what: string; reset?: 
         <div className="empty" role="alert">
           {beside}
           <p>Something went wrong here. The rest of {APP} still works.</p>
-          <button type="button" onClick={retry}>
+          <button
+            type="button"
+            onClick={(e) => {
+              const around = e.currentTarget.closest<HTMLElement>("dialog, [tabindex]");
+              // The button is gone then, and what it leaves the focus to is the page.
+              retry(() => {
+                if (!around || (document.activeElement && document.activeElement !== document.body)) return;
+                (around.querySelector<HTMLElement>("[data-autofocus]") ?? around).focus({ preventScroll: true });
+              });
+            }}
+          >
             Try again
           </button>
         </div>
@@ -71,7 +81,7 @@ export function DialogPart({ reset, onClose, children }: { reset: unknown; onClo
         <Dialog title="This can't be shown" onClose={onClose}>
           <p>Something went wrong here. The rest of {APP} still works.</p>
           <div className="actions">
-            <button type="button" onClick={retry}>
+            <button type="button" onClick={() => retry()}>
               Try again
             </button>
           </div>

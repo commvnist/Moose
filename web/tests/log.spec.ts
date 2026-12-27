@@ -834,6 +834,30 @@ test("a number compared for someone isn't there to mark their new key by, once t
   await expect(dialog.getByRole("button", { name: "Mark as verified" })).toBeDisabled();
 });
 
+test("Try again in a dialog that failed leaves the focus in the dialog", async ({ page }) => {
+  await open(page, "n=30&members=200");
+  await page.setViewportSize({ width: 800, height: 700 });
+  // One member whom nothing can show, until it can.
+  const roles = (of: unknown) =>
+    page.evaluate((of) => {
+      const { fake } = window as unknown as { fake: Fake };
+      const { view } = fake.screen;
+      const { community } = view!;
+      fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m, i) => (i === 3 ? { ...m, name: of as string } : m)) } } });
+    }, of);
+  await page.getByRole("button", { name: "Members" }).click();
+  const dialog = page.getByRole("dialog", { name: "Members" });
+  await expect(dialog.locator(".member").first()).toBeVisible();
+  await roles({ no: "name" });
+  const again = dialog.getByRole("button", { name: "Try again" });
+  await expect(again).toBeVisible();
+  await roles("Dee");
+  await again.focus();
+  await page.keyboard.press("Enter");
+  await expect(dialog.locator(".member").first()).toBeVisible();
+  expect(await page.evaluate(() => !!document.activeElement?.closest("dialog"))).toBe(true);
+});
+
 test("today's messages are yesterday's once the day is over, with nothing else happening", async ({ page }) => {
   await page.clock.install({ time: new Date(2026, 11, 26, 23, 50) });
   await open(page, "n=3");
