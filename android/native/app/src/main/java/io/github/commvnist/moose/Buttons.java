@@ -3,7 +3,10 @@ package io.github.commvnist.moose;
 import android.app.UiModeManager;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
+import android.graphics.ColorFilter;
 import android.graphics.Insets;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.view.View;
 import android.view.ViewGroup;
@@ -23,7 +26,7 @@ final class Buttons extends View {
     private static final int LIGHT = 0xffffffff;
     private static final int DARK = 0xff16161b;
     /** Either kind of button can be seen on it. */
-    private static final int BETWEEN = 0xff60606f;
+    private static final int BETWEEN = 0xff73738a;
 
     private final Window window;
     private Insets at = Insets.NONE;
@@ -38,7 +41,10 @@ final class Buttons extends View {
     /** Over all that `window` shows. */
     static void over(Window window) {
         Buttons buttons = new Buttons(window);
-        ((ViewGroup) window.getDecorView()).addView(buttons, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        ViewGroup all = (ViewGroup) window.getDecorView();
+        all.addView(buttons, new ViewGroup.LayoutParams(0, 0));
+        // Not in the view itself: Capacitor pads the window for the bars, and no view in it reaches the strip then.
+        all.getOverlay().add(buttons.new Strip(all));
         buttons.requestApplyInsets();
     }
 
@@ -60,7 +66,7 @@ final class Buttons extends View {
         WindowCompat.getInsetsController(window, this).setAppearanceLightNavigationBars(now == 0 ? !dark : now == LIGHT);
         if (now == ground) return;
         ground = now;
-        invalidate();
+        window.getDecorView().invalidate();
     }
 
     @Override
@@ -68,7 +74,7 @@ final class Buttons extends View {
         // Where a tap is the system's: with three buttons the whole of their strip, and nothing with gestures.
         at = insets.getInsets(WindowInsets.Type.tappableElement());
         look();
-        invalidate();
+        window.getDecorView().invalidate();
         return insets;
     }
 
@@ -77,19 +83,40 @@ final class Buttons extends View {
         look();
     }
 
-    @Override
-    protected void onDraw(Canvas canvas) {
-        if (ground == 0) return;
-        strip(canvas, 0, getHeight() - at.bottom, getWidth(), getHeight());
-        strip(canvas, 0, 0, at.left, getHeight());
-        strip(canvas, getWidth() - at.right, 0, getWidth(), getHeight());
-    }
+    /** The ground itself, over all else in the window. */
+    private final class Strip extends Drawable {
+        private final View all;
 
-    private void strip(Canvas canvas, int left, int top, int right, int bottom) {
-        if (left >= right || top >= bottom) return;
-        canvas.save();
-        canvas.clipRect(left, top, right, bottom);
-        canvas.drawColor(ground);
-        canvas.restore();
+        Strip(View all) {
+            this.all = all;
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            if (ground == 0) return;
+            int right = all.getWidth(), bottom = all.getHeight();
+            fill(canvas, 0, bottom - at.bottom, right, bottom);
+            fill(canvas, 0, 0, at.left, bottom);
+            fill(canvas, right - at.right, 0, right, bottom);
+        }
+
+        private void fill(Canvas canvas, int left, int top, int right, int bottom) {
+            if (left >= right || top >= bottom) return;
+            canvas.save();
+            canvas.clipRect(left, top, right, bottom);
+            canvas.drawColor(ground);
+            canvas.restore();
+        }
+
+        @Override
+        public void setAlpha(int alpha) {}
+
+        @Override
+        public void setColorFilter(ColorFilter filter) {}
+
+        @Override
+        public int getOpacity() {
+            return PixelFormat.TRANSLUCENT;
+        }
     }
 }

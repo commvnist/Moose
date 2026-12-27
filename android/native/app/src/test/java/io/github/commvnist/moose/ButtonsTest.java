@@ -15,7 +15,7 @@ public class ButtonsTest {
         assertEquals(0, Buttons.ground(false, false, light));
         assertEquals(0xffffffff, Buttons.ground(true, false, light));
         assertEquals(0xff16161b, Buttons.ground(false, false, dark));
-        assertEquals(0xff60606f, Buttons.ground(true, false, auto));
-        assertEquals(0xff60606f, Buttons.ground(false, false, auto));
+        assertEquals(0xff73738a, Buttons.ground(true, false, auto));
+        assertEquals(0xff73738a, Buttons.ground(false, false, auto));
     }
 }
