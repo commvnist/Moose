@@ -329,10 +329,14 @@ test("what can't be shown is tried again by every button that says so, and shows
   await page.keyboard.press("Escape");
 
   // The app itself.
+  const starts = () => page.evaluate(() => (window as unknown as { fake: Fake }).fake.starts);
+  const before = await starts();
   const servers = await page.evaluate(() => (window as unknown as { fake: Fake }).fake.screen.servers);
   await set({ servers: null });
   await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
   await tried(page.getByRole("heading", { name: "Something went wrong" }), () => set({ servers }));
+  // What the worker runs goes on: started again, it would all run twice.
+  expect(await starts()).toBe(before);
 });
 
 test("a member who can't be shown takes only their own row, which says who they are", async ({ page }) => {
@@ -472,7 +476,7 @@ test("in a large community only what changed is drawn again, and every member st
 });
 
 test("a screen reader reaches each of 5,000 members by name", async ({ page }) => {
-  test.skip(!CHROMIUM || MOBILE, "only Chromium tells what it gives a screen reader");
+  test.skip(!CHROMIUM, "only Chromium tells what it gives a screen reader");
   test.slow();
   await open(page, "n=30&members=5000");
   await allListed(page, 5000);
@@ -492,19 +496,43 @@ test("a screen reader reaches each of 5,000 members by name", async ({ page }) =
 
 test("members far down the list come while it is quiet, and not while somebody types; until then each row says its place", async ({ page }) => {
   test.slow();
+  // Somebody presses keys from the start on, so that the rest doesn't come
+  // before this has looked, however fast the computer is.
+  await page.addInitScript(() => {
+    const hand = () => setInterval(() => dispatchEvent(new KeyboardEvent("keydown", { key: "Shift" })), 50);
+    let pressing = hand();
+    Object.assign(globalThis, { rest: () => clearInterval(pressing), press: () => (pressing = hand()) });
+  });
   await open(page, "n=30&members=5000");
   const listed = () => page.locator("aside.members .member").count();
-  // Read at once, as they go on coming.
-  const wrong = await page.evaluate(() =>
-    [...document.querySelectorAll("aside.members section")].flatMap((group) => {
-      const of = Number(/\d+$/.exec(group.getAttribute("aria-label")!)![0]);
-      const rows = [...group.querySelectorAll("[role=listitem]")].map((r) => [Number(r.getAttribute("aria-posinset")), Number(r.getAttribute("aria-setsize"))]);
-      return rows.filter(([at, all], i) => all !== of || at < 1 || at > of || (i > 0 && at <= rows[i - 1][0]));
-    }),
-  );
+  // Read as the first are there, and again and again as more come.
+  const { wrong, counts } = await page.evaluate(async () => {
+    const { rest, press } = globalThis as unknown as { rest(): void; press(): void };
+    const wrong: number[][] = [];
+    const counts: number[] = [];
+    const look = () => {
+      let count = 0;
+      for (const group of document.querySelectorAll("aside.members section")) {
+        const of = Number(/\d+$/.exec(group.getAttribute("aria-label")!)![0]);
+        const rows = [...group.querySelectorAll("[role=listitem]")].map((r) => [Number(r.getAttribute("aria-posinset")), Number(r.getAttribute("aria-setsize"))]);
+        wrong.push(...rows.filter(([at, all], i) => all !== of || at < 1 || at > of || (i > 0 && at <= rows[i - 1][0])));
+        count += rows.length;
+      }
+      counts.push(count);
+      return count;
+    };
+    look();
+    rest();
+    while (look() < 1000) await new Promise((done) => requestAnimationFrame(done));
+    press();
+    return { wrong, counts };
+  });
   expect(wrong).toEqual([]);
+  expect(counts[0]).toBeGreaterThan(0);
+  expect(counts[0]).toBeLessThan(1000);
 
   await page.getByRole("textbox", { name: /Message/ }).first().click();
+  await page.evaluate(() => (globalThis as unknown as { rest(): void }).rest());
   await page.keyboard.press("a");
   const before = await listed();
   expect(before).toBeLessThan(5000);
