@@ -20,6 +20,7 @@
 mod common;
 
 use common::*;
+use moose_core::tokens::{Blinded, Class};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -312,4 +313,256 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
     for task in readers_running {
         task.abort();
     }
+}
+
+/// The processor time the server's threads took so far, in seconds.
+fn server_cpu() -> f64 {
+    let mut ticks = 0u64;
+    for task in std::fs::read_dir("/proc/self/task").unwrap() {
+        // One that has just ended is gone.
+        let Ok(stat) = std::fs::read_to_string(task.unwrap().path().join("stat")) else {
+            continue;
+        };
+        let (name, rest) = stat.rsplit_once(") ").unwrap();
+        if name.ends_with("(the-server") {
+            let of = |i: usize| rest.split(' ').nth(i).unwrap().parse::<u64>().unwrap();
+            ticks += of(11) + of(12);
+        }
+    }
+    ticks as f64 / 100.0
+}
+
+/// What messages wait while every member's app fetches new tokens, as after a
+/// member was suspended: within five minutes, each at a moment of its own.
+/// The server has two processors to itself (`taskset`), the database and the
+/// members others. MOOSE_LOAD_MEMBERS (default 5000), MOOSE_LOAD_CHANNELS (10)
+/// and MOOSE_LOAD_WINDOW (300 seconds) change the load.
+#[test]
+#[ignore = "a load test: run it by hand, in release, when sealed sending or what renews its tokens changes"]
+fn new_tokens_for_every_member_at_once_hold_no_message_up() {
+    let build = || tokio::runtime::Builder::new_multi_thread();
+    let server_runs = build()
+        .worker_threads(2)
+        .thread_name("the-server")
+        // One that ends takes the count of its work with it.
+        .thread_keep_alive(Duration::from_secs(3600))
+        .on_thread_start(|| {
+            let thread = std::fs::read_link("/proc/thread-self").unwrap();
+            let id = thread.file_name().unwrap();
+            let pinned = std::process::Command::new("taskset")
+                .args(["-cp", "0,1"])
+                .arg(id)
+                .output();
+            assert!(pinned.unwrap().status.success());
+        })
+        .enable_all()
+        .build()
+        .unwrap();
+    let members_run = build().worker_threads(3).enable_all().build().unwrap();
+    let (server, owner, owner_client) = server_runs.block_on(async {
+        founded_with(|config| {
+            config.behind_proxy = true;
+            config.idle_timeout = Duration::from_secs(3600);
+        })
+        .await
+    });
+    members_run.block_on(members_fetch_tokens(server, owner, owner_client));
+}
+
+async fn members_fetch_tokens(server: TestServer, owner: Person, mut owner_client: Client) {
+    let members = setting("MOOSE_LOAD_MEMBERS", 5000) as usize;
+    let channels = setting("MOOSE_LOAD_CHANNELS", 10) as usize;
+    let window = setting("MOOSE_LOAD_WINDOW", 300);
+    let mut ids = vec![];
+    for n in 0..channels {
+        let change = Change::CreateChannel(pb::CreateChannel {
+            name: format!("room-{n}"),
+            ..Default::default()
+        });
+        let entry = owner_client.entry(&owner.identity, change).await;
+        ids.push(owner_client.submit(entry).await.unwrap().sequence);
+    }
+    let general = ids[0];
+    let entry = owner_client.entry(&owner.identity, invite(b"load")).await;
+    owner_client.submit(entry).await.unwrap();
+    // What an app asks for (crates/client/src/sealed.rs), at most eight kinds
+    // a request, and those for mentions in one of their own.
+    let mut kinds = vec![(0, Class::Upload, 8)];
+    for &channel in &ids {
+        kinds.extend([(channel, Class::Send, 2), (channel, Class::Control, 1)]);
+        kinds.push((channel, Class::SendFiles, 1));
+    }
+    // Members may not mention everyone, so nobody asks for that.
+    let mentions = [(0, Class::Mention, 2)];
+    let fetches: Vec<Vec<u8>> = kinds
+        .chunks(8)
+        .chain(mentions.chunks(8))
+        .enumerate()
+        .map(|(i, kinds)| {
+            let batches = kinds.iter().map(|&(channel, class, n)| pb::TokenBatch {
+                class: class.to_u32(),
+                channel,
+                blinded: Blinded::new(n).blinded.clone(),
+            });
+            let request = Request::GetSendTokens(pb::GetSendTokens {
+                batches: batches.collect(),
+            });
+            let frame = pb::ClientFrame {
+                request_id: 1_000 + i as u64,
+                space: 0,
+                request: Some(request),
+            };
+            frame.encode_to_vec()
+        })
+        .collect();
+    let fetches = Arc::new(fetches);
+
+    let started = Instant::now();
+    let clock = Instant::now();
+    let arrivals: Arc<Mutex<Vec<(u32, u64)>>> = Arc::default();
+    let answers: Arc<Mutex<Vec<(u64, usize)>>> = Arc::default();
+    let refusals: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (go, goes) = tokio::sync::watch::channel(false);
+    for index in 0..members {
+        let person = Person::new();
+        let document = person.document(1, vec![]);
+        let at = address(index);
+        let (mut client, ready) = Client::login_from(&server, &person, document, Some(&at)).await;
+        ready.unwrap();
+        let entry = client.entry(&person.identity, join(&person, b"load")).await;
+        client.submit(entry).await.unwrap();
+        let (mut sink, mut stream) = client.socket.split();
+        let (arrivals, answers, refusals) = (arrivals.clone(), answers.clone(), refusals.clone());
+        let (fetches, mut goes, asked_too) = (fetches.clone(), goes.clone(), answers.clone());
+        tokio::spawn(async move {
+            if goes.wait_for(|go| *go).await.is_err() {
+                return;
+            }
+            // Spread evenly over the window, in no order.
+            let share = (index * 7919 % members) as f64 / members as f64;
+            tokio::time::sleep(Duration::from_secs_f64(share * window as f64)).await;
+            for fetch in fetches.iter() {
+                let asked = clock.elapsed().as_micros() as u64;
+                asked_too.lock().unwrap().push((asked, index));
+                sink.send(WsMessage::Binary(fetch.clone().into()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            std::future::pending::<()>().await;
+        });
+        tokio::spawn(async move {
+            while let Some(Ok(message)) = stream.next().await {
+                let WsMessage::Binary(bytes) = message else {
+                    continue;
+                };
+                let at = clock.elapsed().as_micros() as u64;
+                match pb::ServerFrame::decode(bytes.as_ref()).unwrap().frame {
+                    Some(Frame::Event(e)) => {
+                        if let Some(pb::event::Event::Message(m)) = e.event {
+                            let (_, number, sent) = read_envelope(&m.envelope);
+                            arrivals.lock().unwrap().push((number, at - sent));
+                        }
+                    }
+                    Some(Frame::Response(r)) => match r.result {
+                        Some(Reply::Error(e)) => refusals.lock().unwrap().push(e.message),
+                        Some(Reply::SendTokens(t)) => {
+                            let empty = t.batches.iter().any(|b| b.evaluated.is_empty());
+                            if empty {
+                                refusals.lock().unwrap().push("tokens left out".into());
+                            }
+                            answers.lock().unwrap().push((at, usize::MAX));
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        });
+    }
+    eprintln!("{members} members on in {:.1?}", started.elapsed());
+    // The owner read nothing meanwhile, and the server lets such a one go.
+    owner_client = Client::login(&server, &owner).await.0;
+    // Only its owner is in the group: the server sends to who may read.
+    let me = device(&owner);
+    let entries = owner_client.entries().await.unwrap();
+    let founding = readers_at(&entries, general, 0).head;
+    let mut group = me.create_group(general, 0, founding).unwrap();
+    let head = owner_client.head().await;
+    let readers = readers_at(&entries, general, head.sequence);
+    let commit = me
+        .reconcile(&mut group, &readers, &|_| None, false)
+        .unwrap();
+    let commit = commit.expect("the group's first change");
+    let request = Request::SubmitCommit(pb::SubmitCommit {
+        channel: general,
+        epoch: 0,
+        commit: commit.commit,
+        head_sequence: readers.head.sequence,
+        ..Default::default()
+    });
+    owner_client.request(request).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let per_member = fetches.len();
+    let mut number = 0;
+    for (what, seconds, fetching) in [("before", 60, false), ("while fetching", window, true)] {
+        let cpu = server_cpu();
+        let phase = Instant::now();
+        let first = number;
+        go.send(fetching).unwrap();
+        let mut next = tokio::time::Instant::now();
+        while phase.elapsed() < Duration::from_secs(seconds) {
+            tokio::time::sleep_until(next).await;
+            let sent = (next.into_std() - clock).as_micros() as u64;
+            next += Duration::from_millis(500);
+            let send = Request::SendMessage(pb::SendMessage {
+                channel: general,
+                epoch: 1,
+                envelope: envelope(0, number, sent),
+                ..Default::default()
+            });
+            let frame = pb::ClientFrame {
+                request_id: 100_000 + u64::from(number),
+                space: 0,
+                request: Some(send),
+            };
+            let frame = WsMessage::Binary(frame.encode_to_vec().into());
+            owner_client.socket.send(frame).await.unwrap();
+            number += 1;
+        }
+        let took = phase.elapsed().as_secs_f64();
+        let cpu = server_cpu() - cpu;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let mut waited: Vec<u64> = arrivals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.0 >= first)
+            .map(|a| a.1)
+            .collect();
+        waited.sort_unstable();
+        assert_eq!(waited.len(), (number - first) as usize * members);
+        let ms = |share: f64| quantile(&waited, share) as f64 / 1000.0;
+        eprintln!(
+            "{what}: {} messages to {members}: half within {:.1} ms, 95% {:.1}, 99% {:.1}, all {:.1}; the server took {:.0}% of one processor",
+            number - first,
+            ms(0.5),
+            ms(0.95),
+            ms(0.99),
+            ms(1.0),
+            cpu / took * 100.0,
+        );
+    }
+    let refusals = refusals.lock().unwrap();
+    assert!(
+        refusals.is_empty(),
+        "{} refused: {:?}",
+        refusals.len(),
+        refusals.first()
+    );
+    let all = answers.lock().unwrap();
+    let answered = all.iter().filter(|a| a.1 == usize::MAX).count();
+    eprintln!("{answered} of {} fetches answered", members * per_member);
+    assert_eq!(answered, members * per_member);
 }
