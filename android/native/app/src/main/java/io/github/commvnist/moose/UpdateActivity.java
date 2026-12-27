@@ -60,6 +60,7 @@ public final class UpdateActivity extends AppCompatActivity {
         Themes.beforeStart(this);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+        Themes.buttons(getWindow());
         setContentView(R.layout.updates);
         RoomActivity.keepClearOfBars(findViewById(R.id.update_page));
         update = new AppUpdate(this);

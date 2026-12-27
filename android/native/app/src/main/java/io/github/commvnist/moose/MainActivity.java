@@ -55,6 +55,7 @@ public class MainActivity extends BridgeActivity {
         Themes.beforeStart(this);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+        Themes.buttons(getWindow());
         servers = new Servers(this);
         updates = new Updates(this);
         Questions questions = new Questions(this);
@@ -94,7 +95,7 @@ public class MainActivity extends BridgeActivity {
         })), "mooseUpdates");
         view.addJavascriptInterface(new Themes(theme -> view.post(() -> {
             // The page learns from its view what the phone's own is, once it goes by that again.
-            if (Routes.isAppPage(view.getUrl()) && Themes.take(this, theme)) view.post(() -> view.dispatchConfigurationChanged(getResources().getConfiguration()));
+            if (Routes.isAppPage(view.getUrl()) && Themes.take(this, theme)) view.post(() -> getWindow().getDecorView().dispatchConfigurationChanged(getResources().getConfiguration()));
         })), "mooseTheme");
         view.addJavascriptInterface(new ServersBridge(view::getUrl, servers::remember, servers::forget, to -> client.open(view, setupPage(to)), view::post), "mooseServers");
         // Capacitor loads the bare setup page whenever the activity is made,
@@ -143,7 +144,6 @@ public class MainActivity extends BridgeActivity {
         room.stopped();
     }
 
-    @Override
     /** Another size of text, say: made anew for it, the activity would end a call. */
     @Override
     public void onConfigurationChanged(Configuration now) {
@@ -155,6 +155,7 @@ public class MainActivity extends BridgeActivity {
         move.textSized(percent);
     }
 
+    @Override
     public void onDestroy() {
         call.end();
         move.destroyed();

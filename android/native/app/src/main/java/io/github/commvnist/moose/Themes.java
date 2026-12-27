@@ -4,6 +4,7 @@ import android.app.UiModeManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
+import android.view.Window;
 import android.webkit.JavascriptInterface;
 import androidx.appcompat.app.AppCompatDelegate;
 import java.util.function.Consumer;
@@ -42,6 +43,11 @@ final class Themes {
     /** Before an activity is made: what was chosen last. */
     static void beforeStart(Context context) {
         AppCompatDelegate.setDefaultNightMode(mode(kept(context).getString(KEPT, "system")));
+    }
+
+    /** Has Android's navigation buttons be seen in `window`, whatever the theme. */
+    static void buttons(Window window) {
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.VANILLA_ICE_CREAM) Buttons.over(window);
     }
 
     /** From now on `theme`. False where it is that already. */
