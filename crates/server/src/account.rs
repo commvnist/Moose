@@ -1842,7 +1842,15 @@ async fn insert_passkey(
         .bind(name)
         .bind(serde_json::to_value(passkey).map_err(|e| ServerError::Corrupt(e.to_string()))?)
         .execute(tx)
-        .await?;
+        .await
+        .map_err(|e| match e.as_database_error() {
+            Some(why) if why.is_unique_violation() => Failure::new(
+                StatusCode::CONFLICT,
+                ErrorCode::AlreadyDone,
+                "That passkey is in use already. Make another one.",
+            ),
+            _ => e.into(),
+        })?;
     Ok(())
 }
 
