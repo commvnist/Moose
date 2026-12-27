@@ -3216,8 +3216,10 @@ type EngineEvent =
   /// "over" once none of that holds.
   | { type: "restored"; state: "over" | "settingUp" | "joinLost" | "differs" }
   /// This device is in the group of `channels` again, which the app of `by`
-  /// changed `times` times within a day as nobody may.
-  | { type: "takenOut"; channels: number[]; by: string; times: number }
+  /// changed `times` times within a day as nobody may. Without `signed` it was
+  /// given up `times` times for a change nobody can read, which only the server
+  /// says `by` sent; whoever may remove members is told.
+  | { type: "takenOut"; channels: number[]; by: string; times: number; signed: boolean }
   | ({ type: "message"; history: boolean; profileKey: string | null } & ArrivedMessage)
   | { type: "uploadReady"; handle: number; blob: string; token: string }
   | { type: "uploadRefused"; handle: number; message: string }
@@ -3872,9 +3874,14 @@ function breaking(
   screen: Pick<Screen, "notice"> & { view: View | null },
   event: Extract<EngineEvent, { type: "takenOut" }>,
 ) {
-  if (event.times & (event.times - 1)) return;
   const who = screen.view?.community?.members.find((m) => m.id === event.by);
-  screen.notice = `${who?.nickname || who?.name || "A member"}'s app broke the encryption here ${event.times} times today. It was repaired each time, and messages may have waited for that. Their app may need an update. If it goes on, whoever may remove members can remove them.`;
+  const name = who?.nickname || who?.name || "a member";
+  if (!event.signed) {
+    screen.notice = `The encryption of a channel broke ${event.times} times today, each time after a change that this server says was sent by ${name}'s app. Messages there wait until it's repaired. That is only the server's word, and it can be a fault in their app: an update may help. If it goes on, you can remove them.`;
+    return;
+  }
+  if (event.times & (event.times - 1)) return;
+  screen.notice = `${name === "a member" ? "A member" : name}'s app broke the encryption here ${event.times} times today. It was repaired each time, and messages may have waited for that. Their app may need an update. If it goes on, whoever may remove members can remove them.`;
 }
 
 /// Where a message of this id is in `list`, or would go.

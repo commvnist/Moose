@@ -5112,10 +5112,66 @@ fn told_of_place(peer: &Peer, channel: u64) -> (Vec<Place>, Vec<(PublicKey, usiz
         _ => None,
     });
     let named = peer.events.iter().filter_map(|e| match e {
-        Event::TakenOut { by, times, .. } => Some((*by, *times)),
+        Event::TakenOut {
+            by,
+            times,
+            signed: true,
+            ..
+        } => Some((*by, *times)),
         _ => None,
     });
     (places.collect(), named.collect())
+}
+
+/// Whom the server named to `peer` for changes nobody can read, and for how
+/// many.
+fn told_who_sent(peer: &Peer) -> Vec<(PublicKey, usize)> {
+    let named = peer.events.iter().filter_map(|e| match e {
+        Event::TakenOut {
+            by,
+            times,
+            signed: false,
+            ..
+        } => Some((*by, *times)),
+        _ => None,
+    });
+    named.collect()
+}
+
+/// Also in a large group, where nothing else ends it.
+#[tokio::test]
+async fn whoever_may_remove_members_is_told_who_sent_what_nobody_can_read() {
+    for large in [false, true] {
+        println!("large: {large}");
+        let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+        if large {
+            many_absent(&server).await;
+        }
+        let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
+        for round in 0..2 {
+            assert_eq!(told_who_sent(&owner_peer), []);
+            // A group nobody can join, and a change nobody can read.
+            if round == 0 {
+                meddler.replace_by_nothing(general).await;
+            } else {
+                meddler.follow(general).await;
+                meddler.spoil(general).await;
+            }
+            let text = format!("round {round}");
+            let now = bob_peer.clock();
+            bob_peer.engine.send_text(general, &text, now);
+            let mut secs = 0;
+            while !owner_peer.heard(&text) {
+                assert!(secs < 1_200, "still waiting");
+                let more = if large { 20 } else { 2 };
+                pass(&mut owner_peer, &mut bob_peer, more).await;
+                secs += more;
+            }
+        }
+        assert_eq!(told_who_sent(&owner_peer), [(meddler.id, 2)]);
+        assert_eq!(told_who_sent(&bob_peer), []);
+        assert_eq!(told_of_place(&owner_peer, general).1, []);
+    }
 }
 
 /// Lets `secs` pass on each peer's clock, as both run on.
@@ -5261,10 +5317,12 @@ async fn crowd_beside_one_member(stay: bool) {
 /// waited in vain for someone online to start it again.
 #[tokio::test]
 async fn people_who_join_while_every_earlier_member_is_away_read_each_other_within_seconds() {
-    for absent in [0, 4] {
-        println!("absent members: {absent}");
+    for many in [false, true] {
+        println!("many absent members: {many}");
         let (server, _owner, owner_peer, general) = set_up().await;
-        absent_members(&server, absent).await;
+        if many {
+            many_absent(&server).await;
+        }
         drop(owner_peer);
         let (bob, carol) = (Person::new(), Person::new());
         let mut bob_peer = Peer::of(&server, &bob, joining()).await;
@@ -5388,7 +5446,7 @@ async fn a_device_waits_its_turn_where_its_person_appears_offline() {
         let (server, owner, owner_peer, _) = set_up().await;
         let _ = away(owner_peer).await;
         if many {
-            absent_members(&server, 4).await;
+            many_absent(&server).await;
         } else {
             let asked = Request::SetStatus(pb::SetStatus {
                 hidden: Some(true),
@@ -5690,11 +5748,27 @@ async fn absent_members(server: &TestServer, members: usize) {
     }
 }
 
+/// So many join that the group counts as large, two devices each, and none of
+/// them connects again.
+async fn many_absent(server: &TestServer) {
+    for _ in 0..33 {
+        let member = Person::new();
+        let phone = SigningKey::generate();
+        let (mut raw, _) = Client::login(server, &member).await;
+        let entry = raw.entry(&member.identity, join(&member, b"welcome")).await;
+        raw.submit(entry).await.unwrap();
+        let document = Some(document_listing(&member, &[&member.device, &phone], 2));
+        let list = Change::UpdateIdentity(pb::UpdateIdentity { document });
+        let entry = raw.entry(&member.identity, list).await;
+        raw.submit(entry).await.unwrap();
+    }
+}
+
 /// To the others it is in the group still: nobody would add it.
 #[tokio::test]
 async fn a_device_taken_out_of_a_large_group_is_added_anew_and_later_starts_it_itself() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    absent_members(&server, 4).await;
+    many_absent(&server).await;
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
@@ -5726,7 +5800,7 @@ async fn a_device_taken_out_of_a_large_group_is_added_anew_and_later_starts_it_i
 #[tokio::test]
 async fn a_device_that_lost_its_data_is_added_to_a_large_group_again() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
-    absent_members(&server, 4).await;
+    many_absent(&server).await;
     let bob = Person::new();
     let mut bob_peer = Peer::of(&server, &bob, joining()).await;
     alongside(&mut owner_peer, bob_peer.ready(general)).await;
@@ -13779,7 +13853,7 @@ async fn a_large_group_another_device_starts_again_is_left_to_it_for_a_minute() 
 async fn another_starts_it_again(large: bool) {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     if large {
-        absent_members(&server, 4).await;
+        many_absent(&server).await;
     }
     let mut other = Meddler::join(&server, &mut owner_peer, general).await;
     owner_peer.engine.disconnected();

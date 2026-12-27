@@ -10,8 +10,8 @@ use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
 use crate::sealed::random_below;
 use crate::{
-    BTreeSet, Candidate, Change, ClientError, ENTRIES_PAGE, Engine, Event, Id, Pending,
-    commit_frame, decode_entry, parse_group_id, replaces,
+    BTreeSet, Change, ClientError, ENTRIES_PAGE, Engine, Event, Id, Pending, commit_frame,
+    decode_entry, parse_group_id, replaces,
 };
 
 /// The changes are given back after up to this long, at random, so that of
@@ -379,18 +379,18 @@ impl Engine {
     }
 
     /// Lets go of a group the server lost, keeping its keys. Where another
-    /// device started it again, `candidates` let this one in.
+    /// device started it again, a commit from `page` on lets this one in.
     pub(crate) fn let_go_of_lost(
         &mut self,
         slot: Id,
-        candidates: Vec<Candidate>,
+        page: &pb::Commits,
     ) -> Result<(), ClientError> {
         self.let_go(slot)?;
         // The server counts from an older step again.
         self.slots.entry(slot).or_default().out_at = None;
         self.restoring.lost.insert(slot);
         self.tell_restored();
-        self.try_welcomes(slot, candidates);
+        self.try_page(slot, page);
         Ok(())
     }
 
