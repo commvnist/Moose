@@ -672,11 +672,11 @@ async fn an_append_lost_to_a_database_outage_leaves_no_gap() {
         .fetch_one(&server.pool)
         .await
         .unwrap();
-    // Inserts into the log now take 2 seconds, leaving time to cut the
-    // database off in the middle of one.
+    // An insert into the log now takes until the database is cut off in the
+    // middle of it.
     sqlx::query(
         "CREATE FUNCTION slow_insert() RETURNS trigger LANGUAGE plpgsql AS
-         $$ BEGIN PERFORM pg_sleep(2); RETURN NEW; END $$",
+         $$ BEGIN PERFORM pg_sleep(60); RETURN NEW; END $$",
     )
     .execute(&server.pool)
     .await
@@ -692,7 +692,16 @@ async fn an_append_lost_to_a_database_outage_leaves_no_gap() {
         let admin = admin.clone();
         let database = database.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let under_way = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                WHERE datname = $1 AND wait_event = 'PgSleep')";
+            while !sqlx::query_scalar::<_, bool>(under_way)
+                .bind(&database)
+                .fetch_one(&admin)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER DATABASE {database} ALLOW_CONNECTIONS false"
             )))
@@ -2156,4 +2165,132 @@ async fn a_connection_that_takes_in_no_events_is_let_go() {
     }
     // One that takes them in stays.
     assert!(here(&awake));
+}
+
+/// Docker ends a server that takes 10 seconds to stop; what it does last is
+/// telling the other processes and noting the time.
+#[tokio::test]
+async fn a_client_that_never_finishes_its_request_does_not_hold_up_the_servers_stop() {
+    use tokio::io::AsyncWriteExt as _;
+    let (server, _owner, _client) = founded().await;
+    let mut slow = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    slow.write_all(b"POST /v1/sealed HTTP/1.1\r\nhost: x\r\ncontent-length: 1000\r\n\r\nbegun")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let began = std::time::Instant::now();
+    server.stop().await;
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(8),
+        "stopping took {:?}",
+        began.elapsed()
+    );
+}
+
+/// The link the install command showed is all its owner has: only that
+/// command makes another, and setting the server up ends it.
+#[tokio::test]
+async fn a_setup_link_works_after_restarts_until_another_is_made_or_the_server_is_set_up() {
+    let server = TestServer::start().await;
+    let shown = server.app.community.new_claim_token().await.unwrap();
+    let shown = shown.unwrap();
+    let server = server.restart().await.restart().await;
+    let holds = async |server: &TestServer, token: &str| {
+        let community = &server.app.community;
+        community.claim_token_matches(token).await.unwrap()
+    };
+    assert!(holds(&server, &shown).await, "a restart ended it");
+    let newer = server.app.community.new_claim_token().await.unwrap();
+    let newer = newer.unwrap();
+    assert!(!holds(&server, &shown).await, "replaced, and still good");
+    let owner = Person::new();
+    let (mut client, _) = Client::login(&server, &owner).await;
+    client
+        .submit_with_token(found(&owner), &shown)
+        .await
+        .unwrap_err();
+    client
+        .submit_with_token(found(&owner), &newer)
+        .await
+        .unwrap();
+    assert!(!holds(&server, &newer).await);
+    let server = server.restart().await;
+    assert_eq!(server.claim_token, None);
+    assert!(!holds(&server, &newer).await);
+}
+
+/// A few thousand people signing in at once wait seconds for the database,
+/// each told of all the others meanwhile. One closed for falling behind
+/// would only come again.
+#[tokio::test]
+async fn a_connection_that_waits_for_the_database_misses_no_event_and_stays_open() {
+    const EVENTS: u64 = 5_000;
+    let (server, owner, mut client) = founded().await;
+    let general = Change::CreateChannel(pb::CreateChannel {
+        name: "general".into(),
+        ..Default::default()
+    });
+    let general = client.entry(&owner.identity, general).await;
+    client.submit(general).await.unwrap();
+    let tell = async |waiting: &str| {
+        let sql = "SELECT count(*) > 0 FROM pg_stat_activity WHERE datname = current_database()
+                     AND wait_event_type = 'Lock' AND query LIKE $1";
+        while !sqlx::query_scalar::<_, bool>(sql)
+            .bind(format!("%{waiting}%"))
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        for id in 1..=EVENTS {
+            let event = pb::StoredMessage {
+                id,
+                ..Default::default()
+            };
+            let event = pb::event::Event::Message(event);
+            let out = moose_server::Outgoing::to_identity(owner.id(), event);
+            server.app.events.send_here(out);
+            if id % 100 == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+    };
+    let held = async |table: &str| {
+        let mut tx = server.pool.begin().await.unwrap();
+        let lock = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        sqlx::query(sqlx::AssertSqlSafe(lock))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    };
+    let all_told = async |client: &mut Client| {
+        for id in 1..=EVENTS {
+            let told = client.event_where(|e| match e {
+                pb::event::Event::Message(m) => Some(m.id),
+                _ => None,
+            });
+            assert_eq!(told.await, id);
+        }
+    };
+    // As it asks for something.
+    let tx = held("messages").await;
+    let ask = Request::GetHistory(pb::GetHistory {
+        channel: 1,
+        ..Default::default()
+    });
+    let (_, ()) = tokio::join!(client.request(ask), async {
+        tell("FROM messages m").await;
+        tx.commit().await.unwrap();
+    });
+    all_told(&mut client).await;
+    drop(client);
+    // As it signs in.
+    let tx = held("key_packages").await;
+    let ((mut client, _), ()) = tokio::join!(Client::login(&server, &owner), async {
+        tell("key_packages").await;
+        tx.commit().await.unwrap();
+    });
+    all_told(&mut client).await;
 }

@@ -1,35 +1,74 @@
 //! The database pool and its schema.
 
+pub mod line;
+
 use std::time::{Duration, Instant};
 
 use sqlx::migrate::{Migrate as _, MigrateError};
-use sqlx::postgres::{PgConnection, PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use sqlx::{Connection as _, Executor as _};
 
 use crate::error::ServerError;
 
+/// What the database is to do about a server gone without a word, as
+/// [`line`] does about the database: end its connections, and with them the
+/// locks they hold, after a minute and not after two hours.
+const WHERE_THE_SERVER_IS_GONE: [(&str, &str); 4] = [
+    ("tcp_keepalives_idle", "30"),
+    ("tcp_keepalives_interval", "10"),
+    ("tcp_keepalives_count", "3"),
+    ("tcp_user_timeout", "60000"),
+];
+
 /// Connects, retrying for up to 60 seconds while the database starts, and
 /// brings the schema up to date.
 pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
+    let pool = pool(url, line::PATIENCE).await?;
+    migrate(&pool).await?;
+    Ok(pool)
+}
+
+/// As [`connect`], with the schema as it is and `patience` with a database
+/// that doesn't answer.
+pub async fn pool(url: &str, patience: line::Patience) -> Result<PgPool, sqlx::Error> {
+    let mut options: PgConnectOptions = url.parse()?;
+    options = options.options(WHERE_THE_SERVER_IS_GONE);
+    // One reached through a file is on this machine, and gone with it.
+    let mut database = None;
+    if options.get_socket().is_none() && !options.get_host().starts_with('/') {
+        let at = line::Database {
+            host: options.get_host().trim_matches(['[', ']']).to_owned(),
+            port: options.get_port(),
+        };
+        let port = line::start(at.clone(), patience).await?;
+        // The host stays named for TLS, which checks it.
+        options = options.hostaddr(std::net::Ipv4Addr::LOCALHOST).port(port);
+        database = Some(at);
+    }
     let mut attempt = 0;
-    let pool = loop {
-        match PgPoolOptions::new()
-            .max_connections(20)
-            .acquire_timeout(std::time::Duration::from_secs(5))
-            .connect(url)
-            .await
-        {
-            Ok(pool) => break pool,
+    loop {
+        let connecting = async {
+            // By itself first: through the line, all it would tell is that
+            // the connection closed.
+            if let Some(database) = &database {
+                database.is_there(Duration::from_secs(5)).await?;
+            }
+            PgPoolOptions::new()
+                .max_connections(20)
+                .acquire_timeout(Duration::from_secs(5))
+                .connect_with(options.clone())
+                .await
+        };
+        match connecting.await {
+            Ok(pool) => return Ok(pool),
             Err(e) if attempt < 30 => {
                 attempt += 1;
                 tracing::warn!(error = %e, attempt, "database not reachable yet; retrying in 2 s");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
             Err(e) => return Err(e),
         }
-    };
-    migrate(&pool).await?;
-    Ok(pool)
+    }
 }
 
 /// How long a process waits while another changes the schema: an index on

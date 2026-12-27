@@ -272,6 +272,16 @@ impl Media {
         self.dir.join(format!("{}.part", hex(id)))
     }
 
+    /// Gives the whole file `part` its name `to`, for good: the folder is
+    /// written out too, or a power cut could leave the file under its old
+    /// name, though the database says it is here.
+    async fn settle(&self, part: &Path, to: &Path) -> std::io::Result<()> {
+        tokio::fs::rename(part, to).await?;
+        #[cfg(unix)]
+        tokio::fs::File::open(&self.dir).await?.sync_all().await?;
+        Ok(())
+    }
+
     /// Where `space`'s copier writes a file before it is its copy's: a name
     /// of its own, so copiers given the same id never write over another's.
     fn copy_part(&self, id: &[u8], space: i64) -> PathBuf {
@@ -655,6 +665,7 @@ impl Media {
             }
             Err(e) => return internal(e),
         };
+        let mut stream = body.into_data_stream();
         // The account may have been suspended or deleted since. A sealed
         // upload names nobody.
         let uploader = if uploader.len() == MARK_BYTES {
@@ -666,7 +677,10 @@ impl Media {
             let keys = crate::operator::keys_anywhere(app, &uploader).await;
             match crate::operator::shut_out(&self.pool, &keys).await {
                 Ok(None) => {}
-                Ok(Some(why)) => return status(StatusCode::FORBIDDEN, &why.message),
+                Ok(Some(why)) => {
+                    read_out(&mut stream, size).await;
+                    return status(StatusCode::FORBIDDEN, &why.message);
+                }
                 Err(e) => return internal(e),
             }
         }
@@ -685,10 +699,12 @@ impl Media {
                     "This upload's token is wrong, used or too old. Attach the file again.",
                 );
             }
-            Err(e) => return disk_error(e),
+            Err(e) => {
+                read_out(&mut stream, size).await;
+                return disk_error(e);
+            }
         };
         let mut received: u64 = 0;
-        let mut stream = body.into_data_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = match chunk {
                 Ok(c) => c,
@@ -707,6 +723,7 @@ impl Media {
             }
             if let Err(e) = file.write_all(&chunk).await {
                 discard(&part).await;
+                read_out(&mut stream, size - received).await;
                 return disk_error(e);
             }
         }
@@ -752,7 +769,7 @@ impl Media {
             return Ok(false);
         }
         let to = self.path(&id);
-        tokio::fs::rename(part, &to).await.map_err(|e| {
+        self.settle(part, &to).await.map_err(|e| {
             std::io::Error::new(
                 e.kind(),
                 format!(
@@ -1138,7 +1155,17 @@ impl Media {
         given_way: Option<u64>,
     ) -> Result<CopiedFile, ServerError> {
         let part = self.copy_part(&blob.id, i(space));
-        tokio::fs::write(&part, bytes).await?;
+        let written = async {
+            let mut file = tokio::fs::File::create(&part).await?;
+            file.write_all(bytes).await?;
+            // On the disk before the database says that it is here: after a
+            // power cut it would be empty, and never asked for again.
+            file.sync_all().await
+        };
+        if let Err(e) = written.await {
+            discard(&part).await;
+            return Err(e.into());
+        }
         let stored = async {
             let mut tx = self.pool.begin().await?;
             let used: i64 = sqlx::query_scalar("SELECT bytes FROM media_usage FOR UPDATE")
@@ -1192,7 +1219,7 @@ impl Media {
                 .bind(i(blob.size))
                 .execute(&mut *tx)
                 .await?;
-            tokio::fs::rename(&part, self.path(&place)).await?;
+            self.settle(&part, &self.path(&place)).await?;
             tx.commit().await?;
             self.note_filled(used as u64 + blob.size);
             Ok::<_, ServerError>(CopiedFile::Stored)
@@ -1295,6 +1322,18 @@ fn owner_of(dir: &Path) -> String {
 async fn discard(part: &Path) {
     if let Err(e) = tokio::fs::remove_file(part).await {
         tracing::warn!(error = %e, "an upload's part file couldn't be deleted; the sweep will");
+    }
+}
+
+/// Takes the `left` bytes of an upload that is refused, and keeps none: an
+/// app still sending when the connection closes is only told that it did,
+/// takes that for its own connection, and sends the file again.
+async fn read_out(stream: &mut axum::body::BodyDataStream, left: u64) {
+    let mut read = 0;
+    while read < left
+        && let Some(Ok(chunk)) = stream.next().await
+    {
+        read += chunk.len() as u64;
     }
 }
 

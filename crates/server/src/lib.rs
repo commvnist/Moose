@@ -29,6 +29,7 @@ pub mod front;
 pub mod fuzzing;
 pub mod gateway;
 pub mod health;
+mod hearing;
 pub mod helpers;
 pub mod host;
 pub mod identity;
@@ -64,6 +65,7 @@ pub mod status;
 pub mod tickets;
 pub mod trouble;
 mod turns;
+pub mod upkeep;
 pub mod uploaders;
 pub mod web;
 pub mod webhooks;
@@ -87,6 +89,7 @@ use crate::community::CommunityService;
 use crate::config::Config;
 use crate::error::ServerError;
 use crate::limits::{ClientLimiter, Limiter, Places};
+use crate::upkeep::{keep_running, step};
 
 /// Bytes from the operating system's random source.
 pub fn random_bytes<const N: usize>() -> [u8; N] {
@@ -354,8 +357,8 @@ pub struct App {
     unable: health::Outage,
 }
 
-/// A started server and, if no community was founded yet, the one-time
-/// token that founds it.
+/// A started server and, if no community was founded yet and none was made
+/// before, the one-time token that founds it.
 pub struct Started {
     pub app: Arc<App>,
     pub claim_token: Option<String>,
@@ -418,7 +421,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
     let claim_token = if community.is_founded().await {
         None
     } else {
-        community.new_claim_token().await?
+        community.first_claim_token().await?
     };
     let accounts = Accounts::load(&pool, &config.web_origin).await?;
     let spaces =
@@ -916,6 +919,13 @@ pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
     Ok(())
 }
 
+/// How long requests under way are waited for as the server stops: a slow
+/// phone's download could take it past the 10 seconds Docker gives it, which
+/// then ends it before it told the other processes and noted the time.
+const STOP_WITHIN: Duration = Duration::from_secs(5);
+
+type Running = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// Serves until the listener fails or `shutdown` completes, and runs the
 /// hourly expiry of old network prefixes, sessions and ceremonies meanwhile.
 pub async fn serve(
@@ -925,189 +935,267 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let bus = bus::spawn(app.clone());
     let calls = calls::Calls::spawn(app.clone());
-    let watching = app.clone();
-    let ended = tokio::spawn(async move { operator::watch(&watching).await });
+    let kept = |what, run: fn(Arc<App>) -> Running| {
+        let app = app.clone();
+        keep_running(what, move || run(app.clone()))
+    };
+    let ended = kept("closing suspended accounts' connections", |app| {
+        Box::pin(async move { operator::watch(&app).await })
+    });
     let app_for_leave = app.clone();
     let expiring = app.clone();
-    let expiry = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(3600));
-        let mut told: Option<std::time::Instant> = None;
-        let mut senders = senders::Looks::default();
-        loop {
-            tick.tick().await;
-            if let Err(e) = expiring.community.expire().await {
-                tracing::warn!(error = %e, "expiring network prefixes failed; retrying in an hour");
-            }
-            if let Err(e) = signin::passwords_due(&expiring, None).await {
-                tracing::warn!(error = ?e, "putting the new passwords that waited in place failed; retrying in an hour");
-            }
-            if let Err(e) = account::expire(&expiring.pool).await {
-                tracing::warn!(error = %e, "expiring account sessions failed; retrying in an hour");
-            }
-            if let Err(e) = helpers::expire(&expiring.pool).await {
-                tracing::warn!(error = %e, "expiring what friends were asked for failed; retrying in an hour");
-            }
-            if let Err(e) = expiring.places.seal_earlier(&expiring.pool).await {
-                tracing::warn!(error = %e, "hashing anew where accounts signed in from failed; retrying in an hour");
-            }
-            if let Err(e) = servers::expire(&expiring).await {
-                tracing::warn!(error = %e, "forgetting servers not met any more failed; retrying in an hour");
-            }
-            if let Err(e) = link::expire(&expiring.pool).await {
-                tracing::warn!(error = %e, "expiring link relays failed; retrying in an hour");
-            }
-            if let Err(e) = inbox::expire(&expiring.pool).await {
-                tracing::warn!(error = %e, "expiring inbox items failed; retrying in an hour");
-            }
-            if let Err(e) = tickets::expire(&expiring.pool).await {
-                tracing::warn!(error = %e, "expiring call ticket nonces failed; retrying in an hour");
-            }
-            if let Err(e) = failover::expire(&expiring.pool).await {
-                tracing::warn!(error = %e, "expiring servers' spans of contact and members' reachability reports failed; retrying in an hour");
-            }
-            if let Err(e) = push::expire(&expiring.pool).await {
-                tracing::warn!(error = %e, "expiring unrenewed wakes failed; retrying in an hour");
-            }
-            if let Err(e) = push_line::expire(&expiring.pool).await {
-                tracing::warn!(error = %e, "forgetting pushes no phone fetched failed; retrying in an hour");
-            }
-            if let Err(e) = webhooks::expire(&expiring).await {
-                tracing::warn!(error = %e, "expiring webhook posts failed; retrying in an hour");
-            }
-            if let Err(e) = relay::expire(&expiring.pool).await {
-                tracing::warn!(error = %e, "expiring relayed requests' nonces failed; retrying in an hour");
-            }
-            if let Err(e) = sealed::expire(&expiring.pool, gateway::now_seconds()).await {
-                tracing::warn!(error = %e, "forgetting spent send tokens failed; retrying in an hour");
-            }
-            if let Err(e) = reports::expire(&expiring.pool, gateway::now_seconds()).await {
-                tracing::warn!(error = %e, "expiring old reports failed; retrying in an hour");
-            }
-            if let Err(e) = expiring.delivery.expire(&expiring.community).await {
-                tracing::warn!(error = %e, "expiring commits and messages failed; retrying in an hour");
-            }
-            if let Err(e) = expiring.spaces.sweep().await {
-                tracing::warn!(error = %e, "deleting emptied conversations failed; retrying in an hour");
-            }
-            for space in expiring.spaces.all().await {
-                if let Err(e) = expiring.delivery.expire(&space).await {
-                    tracing::warn!(error = %e, space = space.space(), "expiring a conversation's messages failed; retrying in an hour");
+    let expiry = keep_running("the hourly upkeep", move || {
+        let expiring = expiring.clone();
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            let mut told: Option<std::time::Instant> = None;
+            let mut senders = senders::Looks::default();
+            loop {
+                tick.tick().await;
+                // By a clock set ahead by mistake, what these delete would
+                // all go, and nobody could bring it back.
+                let sure = expiring.delivery.clock.is_sure(gateway::now_seconds());
+                step("expiring network prefixes", expiring.community.expire()).await;
+                step("putting the new passwords that waited in place", async {
+                    let due = signin::passwords_due(&expiring, None).await;
+                    due.map_err(|e| format!("{e:?}"))
+                })
+                .await;
+                if sure {
+                    step(
+                        "expiring account sessions",
+                        account::expire_sessions(&expiring.pool),
+                    )
+                    .await;
                 }
-            }
-            // After those, so files of messages expired above go this hour.
-            if let Err(e) = expiring.media.sweep(gateway::now_seconds()).await {
-                tracing::warn!(error = %e, "deleting unused files failed; retrying in an hour");
-            }
-            if let Err(e) = forget_unlisted(&expiring).await {
-                tracing::warn!(error = %e, "identity documents and report keys nobody here lists are kept, since a conversation here couldn't be read or they couldn't be deleted; retrying in an hour");
-            }
-            if told.is_none_or(|at| at.elapsed() >= Duration::from_secs(24 * 3600)) {
-                told = Some(std::time::Instant::now());
-                if let Err(e) = expiring.media.shares.tell().await {
-                    tracing::warn!(error = %e, "reading what files outside the community hold failed; retrying tomorrow");
+                step(
+                    "expiring what accounts asked for",
+                    account::expire_others(&expiring.pool),
+                )
+                .await;
+                step(
+                    "expiring what friends were asked for",
+                    helpers::expire(&expiring.pool),
+                )
+                .await;
+                step(
+                    "hashing anew where accounts signed in from",
+                    expiring.places.seal_earlier(&expiring.pool),
+                )
+                .await;
+                step(
+                    "forgetting servers not met any more",
+                    servers::expire(&expiring),
+                )
+                .await;
+                step("expiring link relays", link::expire(&expiring.pool)).await;
+                if sure {
+                    step("expiring inbox items", inbox::expire(&expiring.pool)).await;
                 }
-            }
-            if senders.due(std::time::Instant::now()) {
-                match senders::forget(&expiring).await {
-                    Ok(done) => senders.found(done),
-                    Err(e) => {
-                        senders.found(false);
-                        tracing::warn!(error = %e, "forgetting who sent what failed; retrying in an hour");
+                step(
+                    "expiring call ticket nonces",
+                    tickets::expire(&expiring.pool),
+                )
+                .await;
+                step(
+                    "expiring servers' spans of contact and members' reachability reports",
+                    failover::expire(&expiring.pool),
+                )
+                .await;
+                if sure {
+                    step("expiring unrenewed wakes", push::expire(&expiring.pool)).await;
+                }
+                step(
+                    "forgetting pushes no phone fetched",
+                    push_line::expire(&expiring.pool),
+                )
+                .await;
+                step("expiring webhook posts", webhooks::expire(&expiring)).await;
+                step(
+                    "expiring relayed requests' nonces",
+                    relay::expire(&expiring.pool),
+                )
+                .await;
+                step(
+                    "forgetting spent send tokens",
+                    sealed::expire(&expiring.pool, gateway::now_seconds()),
+                )
+                .await;
+                if sure {
+                    step(
+                        "expiring old reports",
+                        reports::expire(&expiring.pool, gateway::now_seconds()),
+                    )
+                    .await;
+                }
+                step(
+                    "expiring commits and messages",
+                    expiring.delivery.expire(&expiring.community),
+                )
+                .await;
+                step("deleting emptied conversations", expiring.spaces.sweep()).await;
+                for space in expiring.spaces.all().await {
+                    step(
+                        &format!("expiring the messages of conversation {}", space.space()),
+                        expiring.delivery.expire(&space),
+                    )
+                    .await;
+                }
+                // After those, so files of messages expired above go this hour.
+                step(
+                    "deleting unused files",
+                    expiring.media.sweep(gateway::now_seconds()),
+                )
+                .await;
+                // They are kept while a conversation here can't be read.
+                step(
+                    "forgetting identity documents and report keys nobody here lists",
+                    forget_unlisted(&expiring),
+                )
+                .await;
+                if told.is_none_or(|at| at.elapsed() >= Duration::from_secs(24 * 3600)) {
+                    told = Some(std::time::Instant::now());
+                    if let Err(e) = expiring.media.shares.tell().await {
+                        tracing::warn!(error = %e, "reading what files outside the community hold failed; retrying tomorrow");
                     }
                 }
+                if senders.due(std::time::Instant::now()) {
+                    match senders::forget(&expiring).await {
+                        Ok(done) => senders.found(done),
+                        Err(e) => {
+                            senders.found(false);
+                            tracing::warn!(error = %e, "forgetting who sent what failed; retrying in an hour");
+                        }
+                    }
+                }
+                expiring.swept.send_replace(true);
             }
-            expiring.swept.send_replace(true);
         }
     });
     let disappearing = app.clone();
-    let disappear = tokio::spawn(async move {
-        let clock = &disappearing.delivery.clock;
-        let mut wait = clock.first_sweep(gateway::now_seconds());
-        loop {
-            tokio::time::sleep(wait).await;
-            match expiry::sweep(&disappearing, gateway::now_seconds()).await {
-                // Their files go with them.
-                Ok(()) => disappearing.delivery.deleted.notify_one(),
-                Err(e) => {
-                    tracing::warn!(error = %e, "deleting messages that disappear failed; retrying within the hour");
+    let disappear = keep_running("deleting messages that disappear", move || {
+        let disappearing = disappearing.clone();
+        async move {
+            let clock = &disappearing.delivery.clock;
+            let mut wait = clock.first_sweep(gateway::now_seconds());
+            loop {
+                tokio::time::sleep(wait).await;
+                match expiry::sweep(&disappearing, gateway::now_seconds()).await {
+                    // Their files go with them.
+                    Ok(()) => disappearing.delivery.deleted.notify_one(),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "deleting messages that disappear failed; retrying within the hour");
+                    }
                 }
+                wait = clock.next_sweep(gateway::now_seconds());
             }
-            wait = clock.next_sweep(gateway::now_seconds());
         }
     });
     let looking = app.clone();
-    let looked = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(expiry::NOTED_EVERY).await;
-            expiry::note(&looking).await;
+    let looked = keep_running("noting the time for messages that disappear", move || {
+        let looking = looking.clone();
+        async move {
+            loop {
+                tokio::time::sleep(expiry::NOTED_EVERY).await;
+                expiry::note(&looking).await;
+            }
         }
     });
     let running = app.clone();
-    let runs = tokio::spawn(async move {
-        signin::keep_alive(&running.pool, signin::ALIVE_EVERY).await;
+    let runs = keep_running("noting that the server runs", move || {
+        let running = running.clone();
+        async move {
+            signin::keep_alive(&running.pool, signin::ALIVE_EVERY).await;
+        }
     });
     // The files of messages people delete go at once, not within the hour.
     // Where another process took the deletion, its own loop does this.
     let emptying = app.clone();
-    let emptied = tokio::spawn(async move {
-        loop {
-            emptying.delivery.deleted.notified().await;
-            if let Err(e) = emptying.media.sweep(gateway::now_seconds()).await {
-                tracing::warn!(error = %e, "deleting deleted messages' files failed; retrying within the hour");
+    let emptied = keep_running("deleting deleted messages' files", move || {
+        let emptying = emptying.clone();
+        async move {
+            loop {
+                emptying.delivery.deleted.notified().await;
+                if let Err(e) = emptying.media.sweep(gateway::now_seconds()).await {
+                    tracing::warn!(error = %e, "deleting deleted messages' files failed; retrying within the hour");
+                }
             }
         }
     });
     // Copies of moving conversations whose copier stopped, resumed here
     // at start and then as soon as their lease lapses.
     let copying = app.clone();
-    let copies = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(moves::LEASE_SECONDS as u64));
-        loop {
-            tick.tick().await;
-            if let Err(e) = moves::sweep(&copying).await {
-                tracing::warn!(error = %e, "resuming copies of moving conversations failed; retrying in 90 seconds");
+    let copies = keep_running("resuming copies of moving conversations", move || {
+        let copying = copying.clone();
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(moves::LEASE_SECONDS as u64));
+            loop {
+                tick.tick().await;
+                if let Err(e) = moves::sweep(&copying).await {
+                    tracing::warn!(error = %e, "resuming copies of moving conversations failed; retrying in 90 seconds");
+                }
             }
         }
     });
     // Apart from the hourly upkeep, which no slow old hub may hold up.
     let fetching = app.clone();
-    let lacking = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(3600));
-        loop {
-            tick.tick().await;
-            if let Err(e) = moves::fetch_lacking(&fetching).await {
-                tracing::warn!(error = %e, "fetching files conversations hosted here lack failed; retrying in an hour");
+    let lacking = keep_running("fetching files conversations here lack", move || {
+        let fetching = fetching.clone();
+        async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            loop {
+                tick.tick().await;
+                if let Err(e) = moves::fetch_lacking(&fetching).await {
+                    tracing::warn!(error = %e, "fetching files conversations hosted here lack failed; retrying in an hour");
+                }
             }
         }
     });
     // Replicas kept here, followed by every process.
-    let replicas = tokio::spawn(replicas::follow(app.clone()));
+    let replicas = kept("following replicas", |app| Box::pin(replicas::follow(app)));
     // The servers each failover that landed here names, told until each
     // answers.
-    let telling = tokio::spawn(failover::tell(app.clone()));
+    let telling = kept("telling servers of failovers", |app| {
+        Box::pin(failover::tell(app))
+    });
     // The network's list, and the conversations network peers ask to copy.
-    let networking = tokio::spawn(network::follow(app.clone()));
+    let networking = kept("following the network's list", |app| {
+        Box::pin(network::follow(app))
+    });
     // Pushes to this server's accounts' devices.
     let pushing = tokio::spawn(push::run(app.clone()));
     let waking = tokio::spawn(push::run_wakes(app.clone()));
-    let missing = tokio::spawn(missed::run(app.clone()));
-    let claims = tokio::spawn(delivery::forget_claims(app.clone()));
+    let missing = kept("waking devices that missed something", |app| {
+        Box::pin(missed::run(app))
+    });
+    let claims = kept("forgetting claims", |app| {
+        Box::pin(delivery::forget_claims(app))
+    });
     // The load card, measured a second after start, then each minute.
     let measuring = app.clone();
-    let load = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let mut tick = tokio::time::interval(servers::LOAD_EVERY);
-        loop {
-            tick.tick().await;
-            measuring.server.measure_load();
+    let load = keep_running("measuring the load", move || {
+        let measuring = measuring.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut tick = tokio::time::interval(servers::LOAD_EVERY);
+            loop {
+                tick.tick().await;
+                measuring.server.measure_load();
+            }
         }
     });
-    let files = tokio::spawn(open_files::watch());
-    let watching = tokio::spawn(health::watch(app.clone()));
-    let troubled = tokio::spawn(trouble::watch(app.clone()));
-    let reading = tokio::spawn(servers::read_keys(app.clone()));
-    let greeting = tokio::spawn(doors::follow(app.clone()));
-    let asked = tokio::spawn(helpers::take_requests(app.clone()));
+    let files = keep_running("watching open files", open_files::watch);
+    let watching = kept("watching what the server needs", |app| {
+        Box::pin(health::watch(app))
+    });
+    let troubled = kept("watching for trouble", |app| Box::pin(trouble::watch(app)));
+    let reading = kept("reading other servers' keys", |app| {
+        Box::pin(servers::read_keys(app))
+    });
+    let greeting = kept("greeting other servers", |app| Box::pin(doors::follow(app)));
+    let asked = kept("taking requests for accounts' friends", |app| {
+        Box::pin(helpers::take_requests(app))
+    });
     // Streams never finish by themselves: they end as the server stops,
     // so its graceful shutdown doesn't wait on them.
     let stopping = app.clone();
@@ -1120,12 +1208,24 @@ pub async fn serve(
     // only its own and tapped listeners.
     let listener = metered::Listener::new(listener, app.allowances.clone())
         .tap_io(|_: &mut metered::Metered| {});
-    let result = axum::serve(
+    let mut stopped = app.stopping.subscribe();
+    let overdue = async move {
+        let _ = stopped.wait_for(|stopped| *stopped).await;
+        tokio::time::sleep(STOP_WITHIN).await;
+    };
+    let serving = axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
-    .await;
+    .into_future();
+    let result = tokio::select! {
+        result = serving => result,
+        () = overdue => {
+            tracing::info!("stopping though some requests are still under way");
+            Ok(())
+        }
+    };
     bus::leave(&app_for_leave).await;
     expiry::note(&app_for_leave).await;
     expiry.abort();

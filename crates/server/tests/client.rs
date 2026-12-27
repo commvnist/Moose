@@ -2321,11 +2321,11 @@ async fn a_refused_send_gives_up_only_its_own_files() {
             .iter()
             .find(|(id, _, _)| id == blob)
             .map(|(_, removed, attached)| (*removed, *attached))
-            .unwrap()
     };
-    // The refused message's file is given up; the sent one's stays.
-    assert_eq!(state(&ready[0].0), (true, false));
-    assert_eq!(state(&ready[1].0), (false, true));
+    // The refused message's file is given up, or a sweep took it away
+    // since; the sent one's stays.
+    assert!(matches!(state(&ready[0].0), None | Some((true, false))));
+    assert_eq!(state(&ready[1].0), Some((false, true)));
 }
 
 #[tokio::test]
@@ -13002,7 +13002,7 @@ async fn shown_once(peer: &mut Peer, reference: [u8; 16]) -> Text {
     let Event::Message(shown) = peer.until(ours).await else {
         unreachable!()
     };
-    peer.run_for(Duration::from_millis(700)).await;
+    drained(peer).await;
     assert!(!peer.events.iter().any(ours), "shown twice");
     assert!(
         !peer
@@ -13012,7 +13012,6 @@ async fn shown_once(peer: &mut Peer, reference: [u8; 16]) -> Text {
         "said to have failed: {:?}",
         peer.events
     );
-    assert!(peer.engine.queued().is_empty());
     *shown
 }
 

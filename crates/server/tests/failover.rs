@@ -1293,6 +1293,8 @@ async fn a_replica_reaching_its_hub_is_not_deleted_by_another_homes_notice() {
     let mut split = split_conversation(&all).await;
     let log = split.chat.at_a_alice.entries().await.unwrap();
     let entry = bobs_failover_on(&log, log.len() - 2, &split.chat.bob, 4242);
+    // Stored as complete, but not served by this process yet.
+    c.app.spaces.forget(split.at_c).await;
     let status = tell_from(
         b,
         C,

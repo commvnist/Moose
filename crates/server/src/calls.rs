@@ -36,6 +36,7 @@ use crate::community::CommunityService;
 use crate::config::LiveKitConfig;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
+use crate::upkeep::keep_running;
 use crate::{App, Outgoing};
 
 /// How long a call token admits its holder to the room.
@@ -1029,51 +1030,64 @@ impl Calls {
     /// Checks the rooms of each space whose log moved, and every room each
     /// sweep interval, until the server stops.
     pub fn spawn(app: Arc<App>) -> Vec<tokio::task::JoinHandle<()>> {
-        let Some(mut waiting) = app.calls.waiting.lock().expect("calls lock").take() else {
+        let Some(waiting) = app.calls.waiting.lock().expect("calls lock").take() else {
             return vec![];
         };
         if !app.calls.watched() {
             return vec![];
         }
         let rechecking = app.clone();
-        let recheck = tokio::spawn(async move {
-            let calls = &rechecking.calls;
-            while let Some(what) = waiting.recv().await {
-                let checked = match &what {
-                    Recheck::Space(space, channel) => {
-                        calls.recheck_space(&rechecking, *space, *channel).await
+        let waiting = Arc::new(tokio::sync::Mutex::new(waiting));
+        let recheck = keep_running("checking calls", move || {
+            let (rechecking, waiting) = (rechecking.clone(), waiting.clone());
+            async move {
+                let calls = &rechecking.calls;
+                let mut waiting = waiting.lock().await;
+                while let Some(what) = waiting.recv().await {
+                    let checked = match &what {
+                        Recheck::Space(space, channel) => {
+                            calls.recheck_space(&rechecking, *space, *channel).await
+                        }
+                        Recheck::Outside(room) => {
+                            calls.refresh_outside_room(&rechecking, room).await
+                        }
+                        Recheck::All => {
+                            let swept = calls.sweep(&rechecking).await;
+                            swept.and(calls.settle(&rechecking).await)
+                        }
+                    };
+                    if let Err(e) = checked {
+                        tracing::warn!(error = %e, "checking calls failed; the next sweep retries");
                     }
-                    Recheck::Outside(room) => calls.refresh_outside_room(&rechecking, room).await,
-                    Recheck::All => {
-                        let swept = calls.sweep(&rechecking).await;
-                        swept.and(calls.settle(&rechecking).await)
-                    }
-                };
-                if let Err(e) = checked {
-                    tracing::warn!(error = %e, "checking calls failed; the next sweep retries");
                 }
             }
         });
         let settling = app.clone();
-        let settle = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(SETTLE_INTERVAL);
-            loop {
-                tick.tick().await;
-                if let Err(e) = settling.calls.settle(&settling).await {
-                    tracing::warn!(error = %e, "settling calls held on other servers failed; retrying in 30 seconds");
+        let settle = keep_running("settling calls", move || {
+            let settling = settling.clone();
+            async move {
+                let mut tick = tokio::time::interval(SETTLE_INTERVAL);
+                loop {
+                    tick.tick().await;
+                    if let Err(e) = settling.calls.settle(&settling).await {
+                        tracing::warn!(error = %e, "settling calls held on other servers failed; retrying in 30 seconds");
+                    }
                 }
             }
         });
         let crashed = crate::crashed_calls::spawn(app.clone());
-        let sweep = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(SWEEP_INTERVAL);
-            loop {
-                tick.tick().await;
-                // Where LiveKit doesn't answer, health.rs says so, once.
-                if let Err(e) = app.calls.sweep(&app).await
-                    && app.calls.check().await.is_ok()
-                {
-                    tracing::warn!(error = %e, "reading calls from LiveKit failed; retrying in 5 minutes");
+        let sweep = keep_running("reading calls", move || {
+            let app = app.clone();
+            async move {
+                let mut tick = tokio::time::interval(SWEEP_INTERVAL);
+                loop {
+                    tick.tick().await;
+                    // Where LiveKit doesn't answer, health.rs says so, once.
+                    if let Err(e) = app.calls.sweep(&app).await
+                        && app.calls.check().await.is_ok()
+                    {
+                        tracing::warn!(error = %e, "reading calls from LiveKit failed; retrying in 5 minutes");
+                    }
                 }
             }
         });

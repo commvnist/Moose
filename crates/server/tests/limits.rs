@@ -1668,6 +1668,49 @@ async fn many_names_of_one_machine_never_hold_up_copies_from_another() {
     }
 }
 
+/// As after a start with thousands of copies: reading them back holds up
+/// none followed already.
+#[tokio::test]
+async fn thousands_of_copies_to_read_back_hold_up_no_message() {
+    let (all, good, copy) = with_silent(1).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut tx = b.pool.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, landed, replica, moved_from, moved_space,
+                             moved_root, copied_at)
+         SELECT 1000 + n, creator, kind, false, true, 'w0.example', 1000 + n, moved_root, now()
+         FROM spaces, generate_series(1, 4000) n WHERE id = $1",
+    )
+    .bind(copy as i64)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO governance_log (space, sequence, hash, entry)
+         SELECT 1000 + n, sequence, hash, entry
+         FROM governance_log, generate_series(1, 4000) n WHERE space = $1",
+    )
+    .bind(copy as i64)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let id = message(a, &good).await;
+    let stored = Instant::now();
+    until("the message reaching its copy", || async {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)")
+            .bind(copy as i64)
+            .bind(id)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    let took = stored.elapsed();
+    assert!(took < Duration::from_secs(4), "a message took {took:?}");
+}
+
 #[tokio::test]
 async fn first_copies_from_silent_servers_leave_their_places_to_others() {
     let (all, _, copy) = with_silent(4).await;

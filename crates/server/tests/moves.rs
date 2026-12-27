@@ -1721,6 +1721,51 @@ async fn message_ids_are_given_once_while_conversations_land() {
     assert_eq!(twice, 0, "ids given twice, of {}", given.len());
 }
 
+/// Several conversations that land at the same time, as after a server was
+/// away for a while, all land: none waits for another that waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conversations_that_land_at_once_all_do() {
+    let server = TestServer::start().await;
+    let together = std::sync::Arc::new(tokio::sync::Barrier::new(4));
+    let mut landing = Vec::new();
+    for space in 1..=4u64 {
+        let (pool, together) = (server.pool.clone(), together.clone());
+        landing.push(tokio::spawn(async move {
+            let mut failed = Vec::new();
+            for _ in 0..50 {
+                let mut tx = pool.begin().await.unwrap();
+                sqlx::query(
+                    "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time)
+                     SELECT last_value + 100 + $1, $1, 1, '\\x01', 1, '\\x', 0 FROM messages_id_seq",
+                )
+                .bind(space as i64)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+                together.wait().await;
+                let landed = moose_server::moves::advance_message_ids(&mut tx, space).await;
+                match landed {
+                    Ok(()) => tx.commit().await.unwrap(),
+                    Err(e) => {
+                        tx.rollback().await.unwrap();
+                        failed.push(e.to_string());
+                    }
+                }
+                together.wait().await;
+                sqlx::query("DELETE FROM messages WHERE space = $1")
+                    .bind(space as i64)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            failed
+        }));
+    }
+    for space in landing {
+        assert_eq!(space.await.unwrap(), Vec::<String>::new());
+    }
+}
+
 /// Where a landing reads how far ids were given, it never reads further than
 /// they were: it would leave ids to be given that the conversation holds.
 #[tokio::test]

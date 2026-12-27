@@ -57,6 +57,22 @@ impl ApiError {
         )
     }
 
+    /// What someone is told whose request failed with `e`.
+    pub fn failed(e: &ServerError) -> Self {
+        // PostgreSQL's code for a disk without room.
+        let full = |e: &sqlx::Error| {
+            e.as_database_error()
+                .is_some_and(|e| e.code().as_deref() == Some("53100"))
+        };
+        match e {
+            ServerError::Database(e) if full(e) => Self::new(
+                ErrorCode::Internal,
+                "This server's disk is full, so nothing new can be stored. Ask its owner to make room.",
+            ),
+            _ => Self::internal(),
+        }
+    }
+
     /// A write to, or the opening of, a conversation still moving here.
     pub fn landing() -> Self {
         Self::new(
@@ -98,7 +114,7 @@ impl ApiError {
 }
 
 /// A failure inside the server (database, invariant). It is logged with its
-/// cause and reaches the client as [`ApiError::internal`].
+/// cause and reaches the client as [`ApiError::failed`].
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
     #[error("database: {0}")]

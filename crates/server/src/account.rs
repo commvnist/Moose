@@ -279,9 +279,9 @@ impl Failure {
 
 impl From<ServerError> for Failure {
     fn from(e: ServerError) -> Self {
-        let (status, error) = match e {
+        let (status, error) = match &e {
             ServerError::SetAside(_) => (StatusCode::SERVICE_UNAVAILABLE, ApiError::set_aside()),
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal()),
+            e => (StatusCode::INTERNAL_SERVER_ERROR, ApiError::failed(e)),
         };
         Self {
             status,
@@ -651,6 +651,13 @@ impl Quiet {
 
 /// Deletes expired sessions and ceremonies; the server runs it hourly.
 pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
+    expire_sessions(pool).await?;
+    expire_others(pool).await
+}
+
+/// Deletes the sessions nobody used for as long as they last: signing the
+/// device out for good, so only by a clock that is sure.
+pub(crate) async fn expire_sessions(pool: &PgPool) -> Result<(), ServerError> {
     // The row of a device that showed its key is its right to come back.
     sqlx::query(
         "DELETE FROM account_sessions
@@ -660,6 +667,10 @@ pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
     .bind(signin::RETURN_DAYS)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+pub(crate) async fn expire_others(pool: &PgPool) -> Result<(), ServerError> {
     sqlx::query("DELETE FROM ceremonies WHERE expires_at < now()")
         .execute(pool)
         .await?;
