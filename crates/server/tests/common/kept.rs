@@ -473,7 +473,14 @@ impl Recorder {
 pub async fn banned_from(server: &TestServer, person: &Person) {
     let owner = Person::new();
     let (mut client, _) = Client::login(server, &owner).await;
-    let claim = server.claim_token.clone().unwrap();
+    // A server that was started before gives another only when asked.
+    let claim = match server.claim_token.clone() {
+        Some(claim) => claim,
+        None => {
+            let again = server.app.community.new_claim_token().await;
+            again.unwrap().unwrap()
+        }
+    };
     client
         .submit_with_token(found(&owner), &claim)
         .await

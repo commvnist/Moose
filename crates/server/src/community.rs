@@ -2931,7 +2931,7 @@ impl CommunityService {
         let landed: Option<i64> = sqlx::query_scalar(
             "UPDATE spaces SET landed = true, replica = false, copier = NULL, progress_at = NULL,
                     hub_unreachable_since = NULL,
-                    failed_over_through = (SELECT coalesce(max(id), 0) FROM messages WHERE space = $1)
+                    failed_over_through = replica_checked
              WHERE id = $1 AND replica AND NOT landed AND copied_at IS NOT NULL
                AND hub_unreachable_since <= now() - make_interval(secs => $2)
              RETURNING replica_checked",
@@ -2971,6 +2971,9 @@ impl CommunityService {
             }
             Err(crate::moves::MessageIds::Server(e)) => return Err(e.into()),
         };
+        crate::takeovers::vouch(&mut tx, self.space, false)
+            .await
+            .map_err(ServerError::from)?;
         let taken = pb::Takeover {
             entry: applied.sequence,
             copied: copied as u64,

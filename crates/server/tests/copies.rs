@@ -51,6 +51,16 @@ async fn until_complete(server: &TestServer, copy: u64) {
     .await;
 }
 
+/// As if `server` had deleted `space`.
+async fn no_longer_holds(server: &TestServer, space: u64) {
+    sqlx::query("DELETE FROM spaces WHERE id = $1")
+        .bind(space as i64)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    server.app.spaces.forget(space).await;
+}
+
 /// Waits until no copy from `from` is under way on `server`, each complete
 /// or given up.
 async fn until_no_copy_from(server: &TestServer, from: &str) {
@@ -145,7 +155,7 @@ async fn a_conversation_that_moved_passes_its_files_only_to_a_copy_from_where_it
     let back = until_ready(&mut at_a_alice, B, 9, &chat.root).await;
     assert_eq!(holds_file(a).await, Some((back, Some(100))));
     // Given up, the copy from there takes it along: b holds it.
-    b.app.spaces.forget(9).await;
+    no_longer_holds(b, 9).await;
     until_no_copy_from(a, B).await;
     assert_eq!(holds_file(a).await, None);
 }
@@ -234,7 +244,7 @@ async fn a_copy_given_up_leaves_another_space_only_the_files_it_took_from_there(
         assert_eq!(holds_file(a).await, Some((9, Some(100))));
 
         // Its hub answers no more for it, so it is given up.
-        b.app.spaces.forget(9).await;
+        no_longer_holds(b, 9).await;
         until_no_copy_from(a, B).await;
         assert_eq!(
             holds_file(a).await,

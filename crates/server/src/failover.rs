@@ -1823,18 +1823,18 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
     let Some(state) = service.state().await else {
         return Ok(true);
     };
-    type Landed = (Option<String>, Option<i64>, Option<i64>, i64);
-    let row: Option<Landed> = sqlx::query_as(
-        "SELECT moved_from, moved_space, failed_over_through, replica_checked
-         FROM spaces WHERE id = $1",
-    )
-    .bind(id as i64)
-    .fetch_optional(&app.pool)
-    .await
-    .map_err(|e| e.to_string())?;
-    let Some((Some(from_domain), Some(from_space), through, checked)) = row else {
+    // What the other side stored past `through`, its apps send again: a
+    // message this copy lacks may lie below the highest it has.
+    let row: Option<(Option<String>, Option<i64>, i64)> =
+        sqlx::query_as("SELECT moved_from, moved_space, replica_checked FROM spaces WHERE id = $1")
+            .bind(id as i64)
+            .fetch_optional(&app.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    let Some((Some(from_domain), Some(from_space), through)) = row else {
         return Ok(true);
     };
+    let through = through as u64;
     // The failover is the latest move, and this copy still the hub.
     let here = community::Hub {
         domain: app.config.domain.clone(),
@@ -1868,9 +1868,7 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
         from_space: from_space as u64,
         space: id,
         entry: Some(entry.clone()),
-        // What the other side stored past this, its apps send again: a
-        // message this copy lacks may lie below the highest it has.
-        messages_through: checked as u64,
+        messages_through: through,
         superseded: superseded.clone(),
     };
     let path = "/v1/peer/failover";
@@ -1908,7 +1906,7 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
             hub,
             failover: &entry,
             entries: answer.entries,
-            messages_after: through.unwrap_or(0) as u64,
+            messages_after: through,
         };
         give_way_to_refusal(app, &service, side, &retell)
             .await
@@ -1930,7 +1928,7 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
     }
     if answer.lost && superseded.is_none() {
         let retell = named_servers(app, &state, &from);
-        give_way(app, &service, answer, through.unwrap_or(0) as u64, &retell)
+        give_way(app, &service, answer, through, &retell)
             .await
             .map_err(|e| format!("{e:?}"))?;
     }
@@ -1944,7 +1942,8 @@ struct RefusedBy<'a> {
     failover: &'a Signed,
     /// Its entries after the split, as it answered.
     entries: Vec<Signed>,
-    /// The highest message id this copy held when the failover landed.
+    /// The message id up to which this copy held all its hub listed when the
+    /// failover landed.
     messages_after: u64,
 }
 

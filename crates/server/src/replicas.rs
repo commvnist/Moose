@@ -220,7 +220,9 @@ impl Followed {
     }
 
     fn log_behind(&self, head: &pb::PeerHead) -> bool {
-        self.copied.broken || head.log_head > self.copied.state.head_sequence
+        self.copied.broken
+            || self.copied.uncompared
+            || head.log_head > self.copied.state.head_sequence
     }
 
     fn messages_behind(&self, head: &pb::PeerHead) -> bool {
@@ -801,6 +803,11 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
                 } else {
                     STATUSES_EVERY
                 };
+        }
+        if let Some(copied) = f.copied.went_back_to.take() {
+            // The hub before listed what was checked since.
+            f.checked = f.checked.min(copied);
+            f.marks = VecDeque::from([(now, f.copied.messages_after)]);
         }
         if let Some(settled) = f.settled(now) {
             moves::fill_gaps(app, &f.source, &mut f.copied, &mut f.checked, settled).await?;

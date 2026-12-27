@@ -13,6 +13,9 @@ BEGIN;
 DO $$
 DECLARE
     once TEXT;
+    -- More than twice what a server that takes a conversation over leaves
+    -- free (`FAILOVER_GAP` in moves.rs, up to 2^25).
+    further CONSTANT BIGINT := 1 << 26;
     -- Whether the database is known to lack what was written after the
     -- backup: `moose restore` and `moose restored yes` say so. A server
     -- that only finds its database in a new place can't know: moving it to
@@ -22,16 +25,32 @@ DECLARE
                         AND convert_from(value, 'UTF8')::json->>'steps_moved' = 'false'
                      FROM server_settings WHERE name = 'restored'), false);
 BEGIN
-    -- Past every message written since the backup, and no further: a
-    -- conversation can move to another server only while its ids are at
-    -- most 2^32 ahead of that server's, so this leaves room for about 250
-    -- restores. Where `moose restore` replaces a database in use, it names
-    -- that one's last number, which is past the backup's when a backup is put
-    -- back twice, or a restore is taken back.
+    -- Past every message written since the backup, also where this server took
+    -- a conversation over meanwhile, and no further: a conversation can move
+    -- to another server only while its ids are at most 2^32 ahead of that
+    -- server's, so this leaves room for about 60 restores. Where
+    -- `moose restore` replaces a database in use, it names that one's last
+    -- number, which is past the backup's when a backup is put back twice, or a
+    -- restore is taken back.
     IF to_regclass('messages_id_seq') IS NOT NULL THEN
         PERFORM setval('messages_id_seq', greatest(
             nextval('messages_id_seq'),
-            nullif(current_setting('moose.numbered', true), '')::bigint) + (1 << 24));
+            nullif(current_setting('moose.numbered', true), '')::bigint) + further);
+    END IF;
+
+    -- The same for each conversation, for whoever goes on from here: where it
+    -- lives here, the place of a deleted message, in no channel, says how far
+    -- numbers were given. A copy may be taken over here again, with the same
+    -- numbers left free as before the restore.
+    IF to_regclass('takeovers') IS NOT NULL THEN
+        INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, deleted_hash)
+            SELECT s.id, (SELECT last_value FROM messages_id_seq), 0, '', 0, '', 0, sha256('')
+            FROM (SELECT id FROM spaces WHERE landed
+                  UNION SELECT 0 WHERE EXISTS (SELECT 1 FROM governance_log WHERE space = 0)) s
+            ON CONFLICT DO NOTHING;
+        UPDATE spaces SET given_through = greatest(given_through,
+                greatest(replica_checked, (SELECT max(id) FROM messages WHERE space = spaces.id)) + further)
+            WHERE NOT landed;
     END IF;
 
     -- One-time keys, of which the devices have thrown the used ones away.
