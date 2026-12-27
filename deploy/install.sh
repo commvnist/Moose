@@ -3967,6 +3967,7 @@ change_settings() {
         settings_list | grep -q "^$name|" || fail "There's no setting $name that can be changed. For the list: sudo $MOOSE set. $SAFE"
         case "$pair" in
             MOOSE_NETWORK=?* | NETWORK=?*) fail "An invite lets in whoever sees it, and others on this machine can see what's typed here. Use: sudo $MOOSE set MOOSE_NETWORK, which asks for it. $SAFE" ;;
+            MOOSE_NOTICE_URL=?* | NOTICE_URL=?*) fail "Whoever knows that address can read what is sent there, and others on this machine can see what's typed here. Use: sudo $MOOSE set MOOSE_NOTICE_URL, which asks for it. $SAFE" ;;
             *=*) ;;
             *) value="$(ask "The value for $name:")" || fail "'$pair' has no value. Use: sudo $MOOSE set $name=value. $SAFE" ;;
         esac
@@ -4006,7 +4007,7 @@ notice() {
     said="$(docker exec "$(container moosed)" moosed notice 2>&1)" || status=$?
     case "$status" in
         0) ok "Sent a test to the address in MOOSE_NOTICE_URL. Look whether it came" ;;
-        3) fail "No address is set. To have one of yours told when something is wrong: sudo $MOOSE set MOOSE_NOTICE_URL=https://ntfy.example.org/a-long-random-name" ;;
+        3) fail "No address is set. To have one of yours told when something is wrong: sudo $MOOSE set MOOSE_NOTICE_URL. It asks for one like https://ntfy.example.org/a-long-random-name" ;;
         *) fail "The test didn't get there. $(printf '%s\n' "$said" | sed -n 's/^moosed: //p' | last_line)" ;;
     esac
 }

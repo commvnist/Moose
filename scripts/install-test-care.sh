@@ -272,9 +272,13 @@ fi
 started="$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)"
 does_here set MOOSE_BACKUP_TIME=05:08 MOOSE_BACKUP_WEEKS=9
 check "the nightly backup gets another time, without a restart" "[ \"\$(told backup-at) \$(told backup-weeks)\" = '05:08 9' ] && grep -q -e '^8 5 \* \* \* root ' -e '^OnCalendar=\*-\*-\* 05:08' ${nightly%% *} && [ \"\$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)\" = '$started' ]"
-for wrong in MOOSE_BACKUP_TIME=24:00 MOOSE_BACKUP_TIME= MOOSE_BACKUP_WEEKS=0 MOOSE_BACKUP_WEEKS=1000 MOOSE_UPDATE_DAYS=0 MOOSE_UPDATE_DAYS=31 MOOSE_NOTICE_URL=http://a.example/x MOOSE_NOTICE_URL=https://127.0.0.1/x; do fails_here set "$wrong"; done
+for wrong in MOOSE_BACKUP_TIME=24:00 MOOSE_BACKUP_TIME= MOOSE_BACKUP_WEEKS=0 MOOSE_BACKUP_WEEKS=1000 MOOSE_UPDATE_DAYS=0 MOOSE_UPDATE_DAYS=31; do fails_here set "$wrong"; done
+notice_to() { at_terminal "set MOOSE_NOTICE_URL"; types "The value for MOOSE_NOTICE_URL" "$1"; ends; } # notice_to <address>
+for wrong in http://a.example/x https://127.0.0.1/x; do if notice_to "$wrong"; then show_screen; echo "FAIL $wrong was taken"; exit 1; fi; done
 check "what can't be right is refused, and nothing changes" "runs_with no && [ \"\$(told backup-at)\" = 05:08 ] && ! doctor_says \"isn't a setting\" > /dev/null"
-does_here set MOOSE_NOTICE_URL=https://localhost/secret-topic
+fails_here set MOOSE_NOTICE_URL=https://localhost/secret-topic
+check "an address that is to stay secret isn't taken where others can see it" "grep -q 'which asks for it' '$WORK/out' && ! grep -q secret-topic '$WORK/stack/.env'"
+notice_to https://localhost/secret-topic || { show_screen; echo "FAIL an address wasn't taken"; exit 1; }
 fails_here notice
 check "an address that leads to this machine isn't reached" "grep -q 'The test didn.t get there' '$WORK/out' && ! grep -q secret-topic '$WORK/out'"
 does_here set
@@ -370,4 +374,4 @@ check "no other account of the machine can hold up the server's commands or read
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 71 72
+ends_well care 72 73

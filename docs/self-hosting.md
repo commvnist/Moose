@@ -209,11 +209,12 @@ The server can also tell an address of yours, such as a topic at
 [ntfy](https://ntfy.sh) that your phone follows:
 
 ```sh
-sudo moose set MOOSE_NOTICE_URL=https://ntfy.example.org/a-long-random-name
+sudo moose set MOOSE_NOTICE_URL
 sudo moose notice
 ```
 
-The second line sends a test. From then on the address gets a sentence of
+The first line asks for the address, such as
+`https://ntfy.example.org/a-long-random-name`. The second sends a test. From then on the address gets a sentence of
 plain text, by `POST`, once a backup, the disk, an update, looking for new
 versions or calls have been in trouble for 10 minutes, and again each week
 while that lasts. It says nothing of your server's name, its members or what
