@@ -50,7 +50,8 @@ public final class UpdateJob extends JobService {
             try {
                 if (job.getJobId() == DAILY) look();
                 else install();
-            } catch (IOException e) {
+            } catch (IOException | RuntimeException e) {
+                // Of any kind: this process is the one that brings the notifications.
                 Log.i("Moose", "couldn't look for updates", e);
             }
             jobFinished(job, false);
