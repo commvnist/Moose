@@ -71,6 +71,17 @@ kill -KILL "-$cutting"
 wait "$cutting" 2>/dev/null || :
 MOOSE_DIR="$WORK/cut" sh deploy/install.sh "$DOMAIN" > "$WORK/outc" 2>&1 < /dev/null || { cat "$WORK/outc"; exit 1; }
 check "an install that a power cut stopped while its database was made is finished by the same command" "curl -fsSk https://$DOMAIN/healthz >/dev/null && [ ! -e '$WORK/cut/.first' ]"
+# That mark left on a server that is used doesn't have its database thrown away.
+keeps_it() { # keeps_it: with .first there
+    docker exec moose-postgres-1 psql -U moose -d moose -Atqc "INSERT INTO server_settings VALUES ('note', 'kept') ON CONFLICT (name) DO UPDATE SET value = excluded.value"
+    date > "$WORK/cut/.first"
+    MOOSE_DIR="$WORK/cut" sh "$WORK/cut/install.sh" start > "$WORK/outc" 2>&1 < /dev/null || { cat "$WORK/outc"; return 1; }
+    [ "$(docker exec moose-postgres-1 psql -U moose -d moose -Atqc "SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'")" = kept ] && [ ! -e "$WORK/cut/.first" ]
+}
+check "a server that is used keeps its database, whatever says that it was just being made" keeps_it
+rm -rf "$WORK/cut/good" "$WORK/cut/backups"
+docker rm -f moose-moosed-1 > /dev/null
+check "also where only the database itself can tell" keeps_it
 (cd "$WORK/cut" && docker compose down -v >/dev/null 2>&1)
 rm -rf "$WORK/cut"
 
@@ -79,7 +90,7 @@ docker run -d --rm --name moose-dns-check -p 80:80 -p 443:443 "$CADDY" caddy res
 
 # A resolving domain: installed, served over HTTPS, and a claim link shown.
 MOOSE_DIR="$WORK/stack" sh deploy/install.sh "$DOMAIN" > "$WORK/out2" 2>&1 || { cat "$WORK/out2"; exit 1; }
-check "each part is asked often until it is up, and seldom from then on" "[ \"\$(docker ps -q --filter name=moose- | xargs docker inspect -f '{{if .Config.Healthcheck}}{{.Config.Healthcheck.Interval}} {{.Config.Healthcheck.StartInterval}}{{end}}' | grep . | sort -u)\" = '30s 1s' ]"
+check "every part is asked whether it is well, often until it is up, and seldom from then on" "[ \"\$(docker ps -q --filter name=moose- | xargs docker inspect -f '{{if .Config.Healthcheck}}{{.Config.Healthcheck.Interval}} {{.Config.Healthcheck.StartInterval}}{{else}}never{{end}}' | sort -u)\" = '30s 1s' ]"
 check "the database takes the connections of many server processes" "[ \"\$(query 'SHOW max_connections')\" -ge 300 ]"
 check "claim link printed" "grep -Eq 'https://$DOMAIN/claim#[a-z2-9]{32}\$' '$WORK/out2'"
 check "the script is kept for updates" "[ -f '$WORK/stack/install.sh' ]"
@@ -308,4 +319,4 @@ done
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" update --newest > "$WORK/out8b" 2>&1 || { cat "$WORK/out8b"; exit 1; }
 check "update --newest follows new versions again" "[ \"\$(runs)\" = \"\$(docker image inspect -f '{{.Id}}' moose:test-next)\" ]"
 
-ends_well install 86
+ends_well install 88

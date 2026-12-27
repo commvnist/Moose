@@ -135,6 +135,58 @@ rm -f "$WORK/gone"
 if PATH="$WORK/stand-in:$PATH" moose_here set MOOSE_BOTS=no > "$WORK/out" 2>&1; then echo "FAIL a change went through without Docker"; exit 1; fi
 wait
 check "where Docker went away in a change, the server goes back once it is there again" "runs_with yes && [ ! -e '$WORK/stack/.changing' ] && ! grep -q DOWN '$WORK/out'"
+
+# The server is stopped by a command that is killed before it runs again.
+# With $WORK/no-dump there, no backup can be made while the server is stopped.
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$*" in
+    *pg_dump*) [ ! -e "$WORK/no-dump" ] || [ -n "\$("$docker" ps -q --filter name=moose-moosed-1)" ] || exit 1 ;;
+    *' up '*) [ ! -e "$WORK/fails" ] || { echo 'no such luck' >&2; exit 1; }; [ -n "\$("$docker" ps -q --filter name=moose-moosed-1)" ] || { echo \$\$ > "$WORK/asked"; exec sleep 1000; } ;;
+esac
+exec "$docker" "\$@"
+EOF
+comes_back_from() { # comes_back_from <command of moose>...
+    rm -f "$WORK/asked"
+    PATH="$WORK/stand-in:$PATH" MOOSE_DIR="$WORK/stack" setsid sh "$WORK/stack/install.sh" "$@" > "$WORK/out" 2>&1 < /dev/null &
+    cutting=$!
+    until [ -s "$WORK/asked" ]; do kill -0 "$cutting" 2>/dev/null || { cat "$WORK/out"; echo "the server was never stopped"; return 1; }; sleep 0.05; done
+    kill -KILL "-$cutting" "$(cat "$WORK/asked")" 2>/dev/null || :
+    wait "$cutting" 2>/dev/null || :
+    ! curl -fsSk "https://$DOMAIN/healthz" >/dev/null 2>&1 || { echo "the server was up"; return 1; }
+    minute
+    runs_with yes && [ ! -e "$WORK/stack/.changing" ] && [ ! -e "$WORK/stack/.restoring" ]
+}
+does_here backup
+: > "$WORK/no-dump"
+check "a restore that couldn't back up what there was, and is stopped then, leaves a server that comes back" "comes_back_from restore '$(newest)' --yes"
+rm "$WORK/no-dump"
+check "so does the word that the database went back in time" "comes_back_from restored yes"
+does_here restored no
+
+# Neither the new nor the old starts. That is tried again, less and less often.
+: > "$WORK/fails"
+if PATH="$WORK/stand-in:$PATH" moose_here set MOOSE_BOTS=no > "$WORK/out" 2>&1; then echo "FAIL a change went through though nothing starts"; exit 1; fi
+rm "$WORK/fails"
+docker stop moose-moosed-1 >/dev/null
+tried() { sed -n 3p "$WORK/stack/.changing"; }
+check "a server that doesn't start is noted, and doctor says so" "grep -q DOWN '$WORK/out' && [ \"\$(tried)\" = 1 ] && doctor_says \"wasn't seen running since\""
+does_here backup
+minute
+check "it isn't tried again at once, and other commands work meanwhile" "[ \"\$(tried)\" = 1 ]"
+touch -d '-2 minutes' "$WORK/stack/.changing"
+minute
+check "but after a while, and then it runs" "runs_with yes && [ ! -e '$WORK/stack/.changing' ]"
+# Cut off as what is to go back to was being renewed.
+mv "$WORK/stack/good" "$WORK/stack/good.old"; date > "$WORK/stack/.changing"
+minute
+check "a change is undone also where what to go back to was just being replaced" "[ ! -e '$WORK/stack/.changing' ] && [ -s '$WORK/stack/good/.env' ] && runs_with yes"
+# One that was only stopped needs nothing to go back to.
+mv "$WORK/stack/good" "$WORK/good"; docker stop moose-moosed-1 >/dev/null
+printf '%s\nstart\n0\n' "$(date -u +%FT%TZ)" > "$WORK/stack/.changing"
+minute
+check "a server that was only stopped comes back without that too" "[ ! -e '$WORK/stack/.changing' ] && runs_with yes"
+[ -d "$WORK/stack/good" ] || mv "$WORK/good" "$WORK/stack/good"
 cat > "$WORK/stand-in/docker" <<EOF
 #!/bin/sh
 case "\$*" in *' up '*) [ ! -e "$WORK/stack/.changing" ] || { echo \$\$ > "$WORK/asked"; exec sleep 1000; } ;; esac
@@ -185,10 +237,14 @@ rm "$WORK/stack/filler"
 does_here backup
 
 # A part that runs and no longer answers: Docker starts only one that ended.
-stops_answering() {
-    docker kill -s STOP moose-moosed-1 > /dev/null
+# What is first in the link's container only starts the program that does the work.
+hangs() { # hangs <service>
+    if [ "$1" = valkey ]; then docker exec moose-valkey-1 killall -STOP valkey-server; else docker kill -s STOP "moose-$1-1" > /dev/null; fi
+}
+stops_answering() { # stops_answering [<service>]
+    hangs "${1:-moosed}"
     i=0
-    until [ "$(docker inspect -f '{{.State.Health.Status}}' moose-moosed-1)" = unhealthy ]; do i=$((i + 1)); [ "$i" -lt 300 ] || { echo "FAIL a stopped server passes for a healthy one"; exit 1; }; sleep 1; done
+    until [ "$(docker inspect -f '{{.State.Health.Status}}' "moose-${1:-moosed}-1")" = unhealthy ]; do i=$((i + 1)); [ "$i" -lt 300 ] || { echo "FAIL a stopped ${1:-moosed} passes for a healthy one"; exit 1; }; sleep 1; done
 }
 started="$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)"
 stops_answering
@@ -198,10 +254,23 @@ check "a server that didn't answer for a moment is left alone" "[ \"\$(docker in
 sed 's/restart_ill 6 600/restart_ill 3 1/' "$WORK/stack/install.sh" > "$WORK/sooner.sh"
 MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
 check "one that goes on not answering is started again, and doctor says so" "docker exec moose-moosed-1 moosed status | grep -q 'database: ok' && told restarted | grep -q 'Z moosed\$' && doctor_says 'a part no longer answered and was started again: moosed'"
+# The one door to everything, which needs neither the server nor the database to be well.
+hangs valkey
+stops_answering caddy
+stops_answering valkey
+check "doctor says that the web server doesn't answer" "doctor_says 'The web server (HTTPS) runs but doesn.t answer (caddy)'"
+MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
+check "a web server that hangs is started again, whatever else is wrong" "told restarted | grep -q 'Z.* caddy' && [ \"\$(docker inspect -f '{{.State.Health.Status}}' moose-caddy-1)\" != unhealthy ] && curl -sSk -o /dev/null --max-time 10 https://$DOMAIN/healthz"
+does_here start
 stops_answering
 check "doctor says how to start one that doesn't answer" "doctor_says 'The server runs but doesn.t answer (moosed)' && doctor_says 'To start it again: sudo moose start'"
 does_here start
 check "and that works" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
+hangs valkey
+stops_answering postgres
+stops_answering valkey
+does_here start
+check "so does it where the database and what links the processes hang" "curl -fsSk https://$DOMAIN/healthz >/dev/null && docker exec moose-moosed-1 moosed status | grep -q 'database: ok'"
 docker ps -q --filter label=com.docker.compose.project=moose | xargs docker restart > /dev/null
 check "just after a start, doctor waits for the parts to be up" "moose_here doctor > '$WORK/out' 2>&1 && ! grep -q 'doesn.t answer' '$WORK/out'"
 
@@ -371,7 +440,14 @@ does_here backup
 only_roots() { for f in .lock .copy-lock .tell-lock backup.log start.log; do [ ! -e "$WORK/stack/$f" ] || [ "$(stat -c %a "$WORK/stack/$f")" = 600 ] || { echo "$f"; return 1; }; done; }
 check "no other account of the machine can hold up the server's commands or read its logs" "only_roots && [ -e '$WORK/stack/.lock' ] && { [ -d /run/systemd/system ] || [ -e '$WORK/stack/backup.log' ]; }"
 
+# With a key, the readable files of the older backups are gone for good.
+does_here backup
+gets_key
+lose_power
+none_readable() { ls "$WORK"/after/backups/*/postgres.dump.age > /dev/null && ! find "$WORK/after/backups" -name postgres.dump -o -name .env | grep .; }
+check "a power cut brings back no readable backup that was encrypted" none_readable
+
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 72 73
+ends_well care 83 84

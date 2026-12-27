@@ -38,7 +38,9 @@
 # back to it. The file .changing is there from the first replaced file until
 # one of the two runs, so a run after a power cut knows to go back too. A
 # restore fills a database beside the one in use and then swaps their names,
-# so it can be taken back the same way until it runs.
+# so it can be taken back the same way until it runs. The server is never
+# stopped without such a mark, and none goes before it was seen running:
+# whatever stops the script meanwhile, the job each minute goes on from there.
 #
 # Not in POSIX, but in each sh there is here: `local`.
 # shellcheck disable=SC3043
@@ -735,9 +737,24 @@ wait_https() { # wait_https <domain> <seconds>
 
 why_no_https() {
     local said
-    said="$(docker logs --tail 300 "$(container caddy)" 2>&1 | grep '"level":"error"' | grep -i 'certificate\|acme\|challenge' \
-        | sed -n 's/.*"error":"\(\([^"\\]\|\\.\)*\)".*/\1/p' | last_line)"
+    said="$(why_no_certificate)"
     printf '%s' "${said:-$(printf '%s\n' "$HTTPS_SAID" | last_line)}"
+}
+why_no_certificate() {
+    docker logs --tail 300 "$(container caddy)" 2>&1 | grep '"level":"error"' | grep -i 'certificate\|acme\|challenge' \
+        | sed -n 's/.*"error":"\(\([^"\\]\|\\.\)*\)".*/\1/p' | last_line
+}
+
+# When the certificate that this machine shows ends, in seconds, and how much
+# of its time is left, in percent. The web server renews it with a third left.
+# Nothing where it is the machine's own, or none is shown.
+certificate() { # certificate <domain>
+    local from ends now
+    [ "$(setting MOOSE_TLS)" != internal ] || return 0
+    from="$(curl -sSkvo /dev/null --max-time 5 --resolve "$1:443:127.0.0.1" "https://$1/healthz" 2>&1 | sed -n 's/^\* *\(start\|expire\) date: /\1 /p')"
+    ends="$(seconds_of "$(printf '%s\n' "$from" | sed -n 's/^expire //p')")" from="$(seconds_of "$(printf '%s\n' "$from" | sed -n 's/^start //p')")" now="$(date +%s)"
+    [ "$ends" -gt "$from" ] && [ "$from" -gt 0 ] || return 0
+    echo "$ends $(((ends - now) * 100 / (ends - from)))"
 }
 
 say_https() { # say_https <domain>: what https_now or wait_https found
@@ -798,21 +815,25 @@ not_the_signed() { # not_the_signed <name>
 }
 
 download() { # download <name> <to> <most bytes>
-    local said code had tries
+    local said code had tries ends left
     if [ -d "$FROM" ]; then
         [ -e "$FROM/$1" ] || true > "$NEXT/.gone"
         cp "$FROM/$1" "$2" 2>/dev/null || fail "Couldn't copy $1 from $FROM. $SAFE"
     else
         rm -f "$2"
         tries=0
+        # Other commands wait meanwhile, so it ends: after 10 minutes, and 20
+        # seconds more for each MB. That is a line of 400 kbit/s.
+        ends=$(($(date +%s) + 600 + $3 / 50000))
         # Where the network breaks off, what came stays and the rest is asked
         # for, as long as each try brings some. The whole is checked later.
         while :; do
-            code=0 had="$(stat -c %s "$2" 2>/dev/null || echo 0)" tries=$((tries + 1))
+            code=0 had="$(stat -c %s "$2" 2>/dev/null || echo 0)" tries=$((tries + 1)) left=$((ends - $(date +%s)))
+            [ "$left" -gt 0 ] || { code=28 said="It took longer than $(((600 + $3 / 50000) / 60)) minutes"; break; }
             # shellcheck disable=SC2046 # an option and its value, or nothing
             # Nor does it write more than the most bytes, which a curl before 8.4
             # doesn't see to where the other side names no length.
-            said="$(ulimit -c 0; ulimit -f $(($3 / 512 + 1)); curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-filesize "$3" $([ "$had" = 0 ] || echo -C -) "$FROM/$1" -o "$2" 2>&1)" || code=$?
+            said="$(ulimit -c 0; ulimit -f $(($3 / 512 + 1)); curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 60 --max-time "$left" --max-filesize "$3" $([ "$had" = 0 ] || echo -C -) "$FROM/$1" -o "$2" 2>&1)" || code=$?
             case "$code" in 18 | 28 | 35 | 52 | 55 | 56 | 92) ;; *) break ;; esac
             [ "$tries" -lt 30 ] && [ "$(stat -c %s "$2" 2>/dev/null || echo 0)" -gt "$had" ] || break
             sleep 2
@@ -961,9 +982,13 @@ flush_images() {
 
 # Has Docker hold the server image of the release next/ is about.
 get_image() {
-    local size mb free folder
+    local size mb free folder state
     if image_id "moose-release:$VERSION" >/dev/null; then
         [ "$(version_of "moose-release:$VERSION")" = "an unknown version" ] || return 0
+        # A power cut left it without its programs. As long as a container of it
+        # is there, one that never ran too, Docker takes the same broken files again.
+        for state in created exited dead restarting; do docker ps -aq --filter "ancestor=moose-release:$VERSION" --filter "status=$state"; done \
+            | sort -u | xargs -r docker rm -f >> "$LOG" 2>&1 || :
         docker rmi -f "moose-release:$VERSION" >> "$LOG" 2>&1 || :
     fi
     runs_here
@@ -1076,23 +1101,48 @@ put_in_place() { # put_in_place <file>...
 
 # PostgreSQL sets its database up as it starts for the first time, and takes one
 # for finished that a power cut left half done. So it does that by itself, and
-# until it is done and on the disk .first is there: then nothing has used the
-# database yet, and it is made anew.
+# until it is done and on the disk .first is there. One that is found so is
+# made anew, if nothing at all says that a server used it.
 first_database() {
-    if [ -e "$DIR/.first" ] && has_volume; then
-        { compose down && docker volume rm moose_postgres; } >> "$LOG" 2>&1 || return 1
+    local there
+    there="$(docker volume ls -q 2>> "$LOG")" || return 1
+    there="$(printf '%s\n' "$there" | grep -x moose_postgres)" || there=""
+    if [ -e "$DIR/.first" ] && [ -n "$there" ]; then
+        if never_used; then
+            { compose down && docker volume rm moose_postgres; } >> "$LOG" 2>&1 || return 1
+            there=""
+        else
+            rm -f "${DIR:?}/.first" 2>> "$LOG" || return 1
+            write_names "$DIR"
+        fi
     fi
-    if ! has_volume; then put_text "$DIR/.first" "$(date -u +%FT%TZ)" || return 1; fi
+    if [ -z "$there" ]; then put_text "$DIR/.first" "$(date -u +%FT%TZ)" || return 1; fi
     [ -e "$DIR/.first" ] || return 0
     compose up -d --wait postgres >> "$LOG" 2>&1 && sync -f "$(docker volume inspect -f '{{.Mountpoint}}' moose_postgres)" 2>> "$LOG" || return 1
-    rm -f "${DIR:?}/.first"
+    # Nothing uses the database while that says it may be thrown away.
+    rm -f "${DIR:?}/.first" 2>> "$LOG" || return 1
     write_names "$DIR"
+}
+
+# Whether no server ever used the database: nothing here is of one, and on the
+# disk the database has no table of anyone's. What PostgreSQL makes for itself
+# has numbers below 16384.
+never_used() {
+    local at files
+    [ ! -d "$GOOD" ] && [ ! -d "$GOOD.old" ] && [ -z "$(containers moosed)" ] && { is_half_restored || [ -z "$(backups)" ]; } || return 1
+    at="$(docker volume inspect -f '{{.Mountpoint}}' moose_postgres 2>> "$LOG")" && [ -d "$at" ] || return 1
+    files="$(find "$at" -type f -path '*/base/*' -name '[1-9]*' 2>> "$LOG")" || return 1
+    [ -z "$(printf '%s\n' "$files" | sed 's|.*/||; s/[^0-9].*//' | awk '$1 >= 16384')" ]
 }
 
 start_stack() {
     { mkdir -p "$DIR/state" && chmod 755 "$DIR/state"; } 2>> "$LOG" || :
     make_asked || :
+    # Compose waits for the parts that others need, but starts none again that
+    # hangs. It gives up on that one.
     make_page \
+        && restart_ill \
+        && wait_for_data \
         && caddy_first \
         && first_database \
         && compose up -d >> "$LOG" 2>&1 \
@@ -1102,20 +1152,33 @@ start_stack() {
         && use_file livekit livekit.yaml /etc/livekit.yaml
 }
 
+# The database and the link between processes, where they run but aren't well
+# yet: they were just started again, or the database is putting itself right.
+wait_for_data() {
+    local s c until_then
+    for s in postgres:600 valkey:60; do
+        until_then=$(($(date +%s) + ${s#*:})) c="$(container "${s%:*}")"
+        while [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)" = running ] && ! is_healthy "$c" && [ "$(date +%s)" -lt "$until_then" ]; do sleep 1; done
+    done
+    return 0
+}
+
 # Docker starts a part again that ended, but not one that runs and no longer
 # answers. A database that answers "not yet" is putting itself right after a
 # power cut, and needs the time. The parts that need another are left until that
-# one is well: it may be all that is wrong with them.
+# one is well: it may be all that is wrong with them. The two at the door
+# and the link between processes need none.
 restart_ill() { # restart_ill [<checks that failed in a row> <seconds it runs already>]
     local s c well code
     well=1
-    for s in postgres valkey livekit moosed front; do
+    for s in postgres valkey livekit moosed caddy front; do
         for c in $(containers "$s"); do
             ! is_healthy "$c" || continue
-            if is_ill "$c" "${1:-1}" "${2:-0}" && { [ -n "$well" ] || [ "$s" = front ]; }; then
+            if is_ill "$c" "${1:-1}" "${2:-0}" && { [ -n "$well" ] || case "$s" in valkey | caddy | front) ;; *) false ;; esac; }; then
                 code=2
                 [ "$s" != postgres ] || { code=0; timeout 10 docker exec "$c" pg_isready -q -U moose -d moose 2>> "$LOG" || code=$?; }
                 if [ "$code" -gt 1 ]; then
+                    was_cut_off || only_start || :
                     # shellcheck disable=SC2086 # setsid and its option, or nothing
                     $HELD docker restart -t 30 "$c" >> "$LOG" 2>&1 && RESTARTED="$RESTARTED $s"
                 fi
@@ -1135,12 +1198,23 @@ is_ill() { # is_ill <container> <checks that failed in a row> <seconds it runs a
 }
 
 # Each minute: a change that was cut off is undone, also where only the command
-# that made it was stopped, or Docker, and the machine ran on.
+# that made it was stopped, or Docker, and the machine ran on. One that doesn't
+# start is tried again and again, after 1 minute, 2, 4 and so on up to 64.
 end_cut_off() {
-    was_cut_off && ! is_half_restored && [ -d "$GOOD" ] && docker_is_up || return 0
+    was_cut_off && ! is_half_restored && { is_only_start || [ -d "$GOOD" ] || [ -d "$GOOD.old" ]; } && is_time_again && docker_is_up || return 0
     (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
     # In a process of its own, which gives the lock back.
-    (begin) || :
+    (TRY_AGAIN=1; begin) || :
+}
+TRY_AGAIN=""
+is_time_again() {
+    local tries since
+    tries="$(tries)"
+    [ "$tries" -gt 0 ] || return 0
+    [ "$tries" -le 7 ] || tries=7
+    since=$(($(date +%s) - $(stat -c %Y "$DIR/.changing" 2>/dev/null || echo 0)))
+    # A time to come is of a clock that was wrong.
+    [ "$since" -lt 0 ] || [ "$since" -ge $((60 << (tries - 1))) ]
 }
 
 # Each minute: one that hasn't answered for some minutes. At most once in ten
@@ -1151,6 +1225,7 @@ restart_stuck() {
     ! was_cut_off || return 0
     lock
     restart_ill 6 600
+    [ -z "$RESTARTED" ] || ! wait_healthy || seen_running
     unlock
     [ -z "$RESTARTED" ] || { tell restarted "$(date -u +%FT%TZ)$RESTARTED"; ok "Started again, as it no longer answered:$RESTARTED"; }
 }
@@ -1220,6 +1295,8 @@ tell_it() {
         line update-days "$(update_days)"
         say_offer
         say_behind
+        last="$(certificate "$(setting MOOSE_DOMAIN)")"
+        [ -z "$last" ] || [ "${last#* }" -ge 25 ] || line certificate-ends "$(date -u -d "@${last% *}" +%FT%TZ)"
         [ ! -f "$DIR/.held" ] || line held yes
         ! asks_on || line buttons on
         if is_nightly_on; then line nightly yes; line backup-at "$(nightly_at)"; else line nightly no; fi
@@ -1481,14 +1558,12 @@ go_back() { # go_back <domain>
         esac
     fi
     BACK=no
-    if start_stack; then BACK=yes
-    elif ! docker_is_up; then
-        docker_is_up 300 || without_docker
-        ! start_stack || BACK=yes
+    if start_marked; then
+        BACK=yes
+        wait_https "$1" 30 || :
+    else
+        docker_is_up || without_docker
     fi
-    [ "$BACK" = no ] || wait_https "$1" 30 || :
-    rm -f "${DIR:?}/.changing"
-    write_names "$DIR"
 }
 
 # An app or a server that was told the link of the change that is undone would
@@ -1520,14 +1595,16 @@ go_back_later() { fail "The server has to go back to what ran before, and can't 
 # Puts the files good/ holds back in place: all of them, or returns 1.
 good_files() {
     local f
+    for f in $STATE; do rm -f "${DIR:?}/$f.new"; done
     for f in $STATE; do
-        [ ! -f "$GOOD/$f" ] || copy_whole "$GOOD/$f" "$DIR/$f.new" || {
+        # What is the same already needs no room.
+        [ ! -f "$GOOD/$f" ] || cmp -s "$GOOD/$f" "$DIR/$f" || copy_whole "$GOOD/$f" "$DIR/$f.new" || {
             for f in $STATE; do rm -f "${DIR:?}/$f.new"; done
             return 1
         }
     done
-    rm -f "${DIR:?}/.held"
-    for f in $STATE; do [ ! -f "$GOOD/$f" ] || put_in_use "$DIR/$f.new" "$DIR/$f" || return 1; done
+    [ -f "$GOOD/.held" ] || rm -f "${DIR:?}/.held"
+    for f in $STATE; do [ ! -f "$DIR/$f.new" ] || put_in_use "$DIR/$f.new" "$DIR/$f" || return 1; done
 }
 
 # Whether good/ has all it is for. A script from before 0.10.0 may have left
@@ -1554,6 +1631,42 @@ docker_is_up() { # docker_is_up [<seconds to wait for it>]
 
 was_cut_off() { [ -f "$DIR/.changing" ] || [ -f "$DIR/.restoring" ]; }
 
+# With "start" in its second line, .changing says that the files and the database
+# are as they are to be, and the server only has to be started. The first line
+# is when it was stopped, the third how often it was tried in vain.
+is_only_start() { [ ! -f "$DIR/.restoring" ] && [ "$(sed -n 2p "$DIR/.changing" 2>/dev/null)" = start ]; }
+tries() {
+    local n
+    n="$(sed -n 3p "$DIR/.changing" 2>/dev/null)"
+    case "$n" in '' | *[!0-9]* | ?????*) n=0 ;; esac
+    echo "$n"
+}
+cut_at() { { cat "$DIR/.changing" 2>/dev/null || cat "$DIR/.restoring" 2>/dev/null || date -u +%FT%TZ; } | head -n 1; }
+only_start() {
+    ! is_only_start || return 0
+    if put_text "$DIR/.changing" "$(cut_at)
+start
+0"; then rm -f "${DIR:?}/.restoring"; write_names "$DIR"; return 0; fi
+    # Without room it is a mark all the same, only of more to be done.
+    [ ! -f "$DIR/.restoring" ] || mv -f "$DIR/.restoring" "$DIR/.changing"
+    return 1
+}
+
+# The only ones to stop the server and to start it by itself: not without a
+# mark, and that stays until it runs.
+stop_server() {
+    was_cut_off || only_start || return 1
+    containers moosed | xargs -r $HELD docker stop -t 30 >> "$LOG" 2>&1 || :
+}
+start_marked() {
+    only_start || :
+    if start_stack || { ! docker_is_up && docker_is_up 300 && start_stack; }; then seen_running; return 0; fi
+    ! is_only_start || ! docker_is_up || put_text "$DIR/.changing" "$(sed -n '1,2p' "$DIR/.changing")
+$(($(tries) + 1))" || :
+    return 1
+}
+seen_running() { rm -f "${DIR:?}/.changing"; write_names "$DIR"; }
+
 # A change cut off half way (a power cut, a killed script) left files of
 # two versions, so what ran before is put back before anything else.
 recover() {
@@ -1562,14 +1675,29 @@ recover() {
     # What there is now is all there is then.
     if [ -d "$GOOD" ] && ! is_whole_good && [ -n "$(setting MOOSE_DOMAIN)" ]; then rm -rf "${GOOD:?}"; fi
     # A restore on a new machine has nothing to go back to: it's run again.
-    ! is_half_restored && [ -d "$GOOD" ] && was_cut_off || return 0
+    ! is_half_restored && was_cut_off || return 0
+    [ -d "$GOOD" ] || { is_only_start && [ -n "$TRY_AGAIN" ]; } || return 0
+    # One that was tried in vain keeps no other command from being given.
+    if is_only_start && [ "$(tries)" != 0 ] && [ -z "$TRY_AGAIN" ]; then return 0; fi
     if ! has_volume; then
         # Nothing to run: need_database says so, and a restore brings it back.
-        good_files || go_back_later
+        [ ! -d "$GOOD" ] || good_files || go_back_later
         rm -f "${DIR:?}/.changing" "${DIR:?}/.restoring"
         return 0
     fi
-    cut="$(cat "$DIR/.changing" 2>/dev/null || cat "$DIR/.restoring")" good="$(cat "$GOOD/version")"
+    cut="$(cut_at)"
+    if is_only_start; then
+        doing "Starting the server, which was stopped on $cut"
+        no_interrupt
+        read_tls
+        start_marked || fail "The server was stopped on $cut and doesn't start. Messages and files are untouched. It is tried again by itself, or at once with: sudo $MOOSE start. Why: $(why_not)"
+        let_interrupt
+        ok "The server runs again"
+        return 0
+    fi
+    good="$(cat "$GOOD/version")"
+    # A restore changes none of the files, so what its owner wrote is still there.
+    if [ ! -f "$DIR/.changing" ] && ! cmp -s "$DIR/.env" "$GOOD/.env"; then copy_whole "$DIR/.env" "$DIR/.env.failed" || go_back_later; fi
     doing "Putting back $good, as a change was cut off half way"
     no_interrupt
     read_tls
@@ -1579,6 +1707,7 @@ recover() {
     [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. To start it: sudo $MOOSE start.${KEPT:+ $KEPT} Why: $(why_not)"
     tell undone "$(date -u +%FT%TZ)"
     ok "Back on $good, as a change was cut off half way ($cut)"
+    [ ! -f "$DIR/.env.failed" ] || warn "What you had changed in .env by hand is in $DIR/.env.failed; .env is as it last worked"
     [ -z "$KEPT" ] || warn "$KEPT"
     say_shown
 }
@@ -1717,7 +1846,11 @@ encrypt_old_backups() {
             fi
             done=$((done + 1))
         fi
-        [ ! -s "$d/postgres.dump.age" ] || [ ! -s "$d/env.age" ] || rm -f "$d/postgres.dump" "$d/.env"
+        if [ -s "$d/postgres.dump.age" ] && [ -s "$d/env.age" ] && { [ -e "$d/postgres.dump" ] || [ -e "$d/.env" ]; }; then
+            # On the disk too, or a power cut brings them back.
+            rm -f "$d/postgres.dump" "$d/.env"
+            write_names "$d"
+        fi
     done
     PROBE=""
     [ "$done" != 0 ] || return 0
@@ -2187,8 +2320,6 @@ gather_files() { # gather_files <the backup's folder>
 }
 
 # shellcheck disable=SC2086 # setsid and its option, or nothing
-stop_server() { containers moosed | xargs -r $HELD docker stop -t 30 >> "$LOG" 2>&1 || :; }
-
 # Puts a backup's files back beside those there now. None are deleted:
 # what the database doesn't name, the server leaves alone.
 put_files_back() { # put_files_back <the backup's folder>
@@ -2220,16 +2351,18 @@ check_plain() { # check_plain <the backup's folder>
     [ -z "$odd" ] || fail "There is something in the backup that is neither a file nor a folder, which none made by a server has, so it isn't put back: $odd. $SAFE"
 }
 check_owned() { # check_owned <folder>: only root, who uses sudo or the server can change what is in it, or put another in its place
-    local odd at me
+    local odd at me server
     me="${SUDO_UID:-0}"
-    odd="$(find "$1" \( ! -uid 0 ! -uid "$me" ! -uid 10001 -o ! -type l -perm -0002 \) -print -quit 2>> "$LOG")" || fail "Couldn't look through $1. $(last_line < "$LOG") $SAFE"
+    # Docker may give the server's files another number than it has inside (userns-remap).
+    server="$(files_folder)" && server="$(stat -c %u "$server" 2>/dev/null)" || server=10001
+    odd="$(find "$1" \( ! -uid 0 ! -uid "$me" ! -uid 10001 ! -uid "$server" -o ! -type l -perm -0002 \) -print -quit 2>> "$LOG")" || fail "Couldn't look through $1. $(last_line < "$LOG") $SAFE"
     at="$(cd "$1" && pwd -P)" || fail "Couldn't look through $1. $SAFE"
     while [ -z "$odd" ] && [ "$at" != / ]; do
         at="$(dirname "$at")"
         # In one like /tmp nobody can move what is another's.
         odd="$(find "$at" -maxdepth 0 \( ! -uid 0 ! -uid "$me" -o ! -perm -1000 \( -perm -0002 -o -perm -0020 ! -gid 0 ! -gid "${SUDO_GID:-0}" \) \) 2>> "$LOG")" || fail "Couldn't look at $at. $(last_line < "$LOG") $SAFE"
     done
-    [ -z "$odd" ] || fail "$odd belongs to another account or can be changed by one, also while the backup is put back. If you know what the backup holds, copy it to where only root can write first, such as /root (with the folder 'files' beside it, if there is one), and restore it from there. $SAFE"
+    [ -z "$odd" ] || fail "$odd belongs to another account or can be changed by one, also while the backup is put back. If you know what the backup holds, copy it to where only root can write first (with the folder 'files' beside it, if there is one), as with: sudo cp -r $1 /root/ Then restore it from there. $SAFE"
 }
 
 check_backup() { # check_backup <its folder>
@@ -2432,7 +2565,7 @@ finish_install() { # finish_install <domain>
 
 run_installed() { # run_installed <domain> [restored]
     doing "Starting the server"
-    start_stack || fail "The server didn't start. $(why_not) $SAFE"
+    start_marked || fail "The server didn't start. $(why_not) $SAFE"
     ok "Server $(version_of "$(image_of moosed)") runs"
     doing "Waiting for its HTTPS certificate (up to 2 minutes)"
     wait_https "$1" 120 || fail "The server runs, but https://$1 doesn't work yet: $(why_no_https) Check that ports 80 and 443 are open to the internet. $SAFE"
@@ -2555,7 +2688,7 @@ update() { # update [--newest] [--releases]
             # The rollback's MOOSE_IMAGE names one version for good; this
             # puts back what was there before it.
             sed -i '/^MOOSE_IMAGE=/d' "$NEXT/.env"
-            sed -n '2{/./p;}' "$DIR/.held" >> "$NEXT/.env"
+            sed -n '2{/^MOOSE_IMAGE=/p;}' "$DIR/.held" >> "$NEXT/.env"
             : > "$NEXT/.newest"
         fi
         if is_held; then refuse_while_held; else
@@ -2937,6 +3070,21 @@ copies_there() { printf 'umask 077; exec rsync --server -tOre.LsfxC --ignore-exi
 copy_ssh() {
     printf 'ssh -F none -i %s -p %s -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=%s -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=4' \
         "$COPIES/key" "$(copy_part port)" "$COPIES/known"
+}
+
+# A server set up anew from a folder that was kept whole, as the guide has it
+# where a database is damaged, goes on copying its backups to where it did.
+bring_copies() { # bring_copies <the backup's folder>
+    local from
+    from="$(cd "$1/../.." 2>/dev/null && pwd -P)/copies"
+    [ "$(basename "$(dirname "$1")")" = backups ] && [ -s "$from/to" ] && [ -f "$from/on" ] && [ ! -e "$COPIES" ] || return 0
+    if (check_owned "$from") >> "$LOG" 2>&1 && rm -rf "${COPIES:?}.new" && cp -a "$from" "$COPIES.new" 2>> "$LOG" \
+        && chown -R 0:0 "$COPIES.new" && chmod -R go-rwx "$COPIES.new" && mv "$COPIES.new" "$COPIES"; then
+        ok "Backups are copied each night to $(copy_part who):$(copy_part folder), as before"
+    else
+        rm -rf "${COPIES:?}.new"
+        warn "Backups were copied to another machine each night. That couldn't be taken over, so set it up again: sudo $MOOSE backup-copy. Why: $(last_line < "$LOG")"
+    fi
 }
 
 # backup-copy: has backups copied to another machine each night.
@@ -3721,8 +3869,7 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     doing "Backing up what there is now"
     # In a process of its own, so a failure starts the server again.
     if ! (take_backup && printf '%s' "$BACKUP" > "$NEXT/.backup"); then
-        rm -f "${DIR:?}/.restoring"
-        start_stack || say "The server doesn't start again: $(why_not)"
+        start_marked || say "The server doesn't start again yet: $(why_not) It is tried again by itself."
         say "What there is now has to be backed up before a backup takes its place. If that"
         say "can't be done because the database itself is damaged:"
         say "$IF_DAMAGED"
@@ -3829,6 +3976,14 @@ take_held() { # take_held <the backup's folder> <release, or nothing for an own 
     agree "Is that right?"
 }
 
+# What a backup's .held says, line by line. No key shows who wrote it, and its
+# second line goes into .env once the server follows new versions again.
+say_held() { # say_held <.held>
+    sed -n '1{s/[^A-Za-z0-9 -]//g;p;}' "$1" | grep . || echo "a day that isn't known"
+    sed -n '2s/^\(MOOSE_IMAGE=[A-Za-z0-9./:@_-]*\)$/\1/p' "$1" | grep . || echo
+    sed -n '3{/^release$/p;}' "$1"
+}
+
 restore_new() { # restore_new <folder>
     local f was now image follows held keeps ran older
     held="$1/.held" older=1
@@ -3898,7 +4053,7 @@ restore_new() { # restore_new <folder>
     # shellcheck disable=SC2086 # a list of names
     put_in_place $STACK $TOOLS
     if [ -z "$keeps" ]; then rm -f "${DIR:?}/.held"
-    elif [ -n "$held" ] && [ "$held" != "$DIR/.held" ]; then put_text "$DIR/.held" "$(cat "$held")" || fail "$(no_room) $SAFE"; fi
+    elif [ -n "$held" ] && [ "$held" != "$DIR/.held" ]; then put_text "$DIR/.held" "$(say_held "$held")" || fail "$(no_room) $SAFE"; fi
     # What its owner chose goes along, but not onto a server that has a choice.
     case "$(cat "$1/.auto-update" 2>/dev/null)" in on) f=on ;; off) f=off ;; *) f="" ;; esac
     [ -z "$f" ] || [ -e "$NIGHTLY_UPDATES" ] || put_text "$NIGHTLY_UPDATES" "$f" || fail "$(no_room) $SAFE"
@@ -3931,6 +4086,7 @@ restore_new() { # restore_new <folder>
     # The server is this one now. Restoring again would drop what people
     # write from here on.
     keep_key "$1"
+    bring_copies "$1"
     rm -f "${DIR:?}/.restoring"
     write_names "$DIR"
     ok "Messages, accounts and files are in place"
@@ -4070,14 +4226,15 @@ Nothing was changed." ;;
         ok "Noted. Nothing else has to be done"
         return
     fi
+    need_good
     get_after_restore
     no_interrupt
     doing "Telling the server that its database went back"
-    stop_server
+    stop_server || fail "$(no_room) $SAFE"
     postgres psql -U moose -d moose -v ON_ERROR_STOP=1 -q -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 \
         || said="$(last_line < "$LOG")"
     SAFE="Messages and files are untouched. Run the same command again to finish."
-    start_stack || fail "The server didn't start. $(why_not) $SAFE"
+    start_marked || fail "The server didn't start. $(why_not) It is tried again by itself. $SAFE"
     [ -z "${said:-}" ] || fail "That didn't work: $said. Your server runs as before."
     tell gap ""
     ok "The server runs, and people's apps set the channels' encryption up again"
@@ -4107,12 +4264,11 @@ start() { # start [--at-boot]
     SAFE="Messages and files are untouched. What's wrong: sudo $MOOSE doctor"
     check_door "$DIR"
     doing "Starting the server"
-    if ! start_stack; then
+    if ! start_marked; then
+        ! all_run || seen_running
         ! is_full || ! all_run || fail "The server runs, but its disk is full, so people can't send and nothing can be changed. Free some space (old backups in $DIR/backups can go, say), then run this again. $SAFE"
         fail "The server didn't start. $(why_not) $SAFE"
     fi
-    # Without what ran before, `recover` left a change that was cut off as it is.
-    [ -d "$GOOD" ] || rm -f "${DIR:?}/.changing"
     ok "The server runs"
     wait_https "$domain" 30 || :
     say_https "$domain"
@@ -4477,6 +4633,10 @@ attention() { # attention <what> [<what to do>]
 look_at_change() {
     [ -z "$(told undone)" ] || attention "A change was cut off and then undone, on $(date -u -d "$(told undone)" '+%-d %b %Y at %H:%M UTC')" "If you still want it, give its command again."
     flock -n "$DIR/.lock" true || return 0
+    if is_only_start; then
+        wrong "The server was stopped, on $(day_of "$(cut_at)"), and wasn't seen running since" "It is started again by itself, or at once with: sudo $MOOSE start"
+        return
+    fi
     ! was_cut_off || wrong "A change was cut off half way" "To put back what ran before it: sudo $MOOSE start"
 }
 
@@ -4594,7 +4754,7 @@ look_at_restored() {
 }
 
 look_at_https() { # look_at_https <domain>
-    local until_then days
+    local until_then days said
     https_now "$1"
     case "$HTTPS" in
         yes) ok "https://$1 works" ;;
@@ -4607,11 +4767,14 @@ look_at_https() { # look_at_https <domain>
             return ;;
     esac
     [ "$TLS" != internal ] || return 0
-    until_then="$(curl -sSkvo /dev/null --max-time 5 --resolve "$1:443:127.0.0.1" "https://$1/healthz" 2>&1 | sed -n 's/^\* *expire date: //p')"
-    days=$((($(date -d "${until_then:-now}" +%s 2>/dev/null || date +%s) - $(date +%s)) / 86400))
-    if [ -z "$until_then" ]; then return 0
-    elif [ "$days" -ge 14 ]; then ok "Its certificate is good for $days more days, and renews itself"
-    else attention "Its certificate ends in $days days and should have renewed itself by now" "Port 80 or 443 may be closed from outside. See: sudo $MOOSE logs caddy"; fi
+    until_then="$(certificate "$1")"
+    [ -n "$until_then" ] || return 0
+    days=$(((${until_then% *} - $(date +%s)) / 86400))
+    if [ "${until_then#* }" -ge 25 ]; then ok "Its certificate is good for $days more days, and renews itself"
+    else
+        said="$(why_no_certificate)"
+        $([ "$days" -ge 7 ] && echo attention || echo wrong) "Its certificate ends in $days days and should have renewed itself by now. Then nobody can use the server${said:+. Why it wasn't renewed: $said}" "Check that $1 points at this machine, and that ports 80 and 443 are open to it from outside. More: sudo $MOOSE logs caddy"
+    fi
 }
 
 look_at_private() { # look_at_private <domain>
@@ -4837,6 +5000,7 @@ uninstall() { # uninstall [--delete-data]
     if [ "${1:-}" = --delete-data ]; then
         say "This deletes the server $domain for good: every account, message and file, its"
         say "settings, and the backups in $DIR/backups. It can't be undone."
+        ! copies_on || say "Backups are no longer copied to $(copy_part who):$(copy_part folder) either. Those that are there stay."
         typed="$(ask "To go on, type $domain:")" || fail "This needs an answer typed at a terminal. Nothing was deleted."
         [ "$typed" = "$domain" ] || fail "That isn't $domain. Nothing was deleted."
     fi

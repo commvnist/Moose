@@ -295,6 +295,59 @@ endless() {
     [ "$(stat -c %s "$WORK/endless/got")" -lt 3000000 ] && echo "$said" | grep -q RELEASE
 }
 check "a download that is longer than it can be is stopped" "endless"
+# One that brings a little each time, and is never done. The clock runs fast.
+mkdir "$WORK/slow"
+cat > "$WORK/slow/curl" <<EOF
+#!/bin/sh
+echo "\$*" >> "$WORK/slow/asked"
+while [ "\$1" != -o ]; do shift; done
+echo x >> "\$2"
+exit 28
+EOF
+cat > "$WORK/slow/date" <<EOF
+#!/bin/sh
+[ "\$*" = +%s ] || exec $(command -v date) "\$@"
+n=\$(cat "$WORK/slow/now" 2>/dev/null || echo 1000000); echo \$((n + 100)) > "$WORK/slow/now"; echo "\$n"
+EOF
+printf '#!/bin/sh\n' > "$WORK/slow/sleep"
+chmod +x "$WORK/slow/curl" "$WORK/slow/date" "$WORK/slow/sleep"
+slow() {
+    said="$( (PATH="$WORK/slow:$PATH"; FROM=https://a.example; download RELEASE "$WORK/slow/got" 1000000) 2>&1)" && return 1
+    [ "$(wc -l < "$WORK/slow/asked")" -lt 10 ] && grep -q -- '--max-time' "$WORK/slow/asked" && echo "$said" | grep -q 'longer than 10 minutes'
+}
+check "a download that never ends, slowly, is given up" "slow"
+# A certificate that wasn't renewed, long before nobody can use the server.
+mkdir "$WORK/shows"
+cat > "$WORK/shows/curl" <<EOF
+#!/bin/sh
+cat "$WORK/shows/certificate" >&2
+EOF
+chmod +x "$WORK/shows/curl"
+ends() { # ends <days since it began> <days left>: what is noted for the owner
+    printf '* Server certificate:\n*  start date: %s\n*  expire date: %s\n' "$(date -u -d "-$1 days" '+%b %e %T %Y GMT')" "$(date -u -d "$2 days 1 hour" '+%b %e %T %Y GMT')" > "$WORK/shows/certificate"
+    (PATH="$WORK/shows:$PATH"; tell; told certificate-ends; TLS=""; HTTPS=yes; https_now() { :; }; look_at_https a.example 2>&1)
+}
+renewed() {
+    setting() { case "$1" in MOOSE_DOMAIN) echo a.example ;; esac; }
+    ends 65 25 | grep -q 'good for 25 more days' && ! ends 65 25 | grep -q T..: || return 1
+    ends 70 20 | grep -q "^$(date -u -d '20 days 1 hour' +%F)T" && ends 70 20 | grep -q '! .*ends in 20 days and should have renewed' || return 1
+    # One of 45 days is renewed when 15 are left.
+    ends 31 14 | grep -q 'good for 14 more days' && ends 40 5 | grep -q '✗ .*ends in 5 days and should have renewed' || return 1
+    setting() { case "$1" in MOOSE_DOMAIN) echo a.example ;; MOOSE_TLS) echo internal ;; esac; }
+    [ -z "$(PATH="$WORK/shows:$PATH"; certificate a.example)" ]
+}
+check "a certificate that should have been renewed is noted and said while there is time" "(renewed)"
+# A server whose files have another number outside its container than inside.
+remapped() {
+    files_folder() { echo "$WORK/remapped/volume"; }
+    mkdir -p "$WORK/remapped/volume" "$WORK/remapped/b/files" && chown 0:0 "$WORK/remapped" && chmod 755 "$WORK/remapped"
+    echo a > "$WORK/remapped/b/files/m" && chown 110001 "$WORK/remapped/volume" "$WORK/remapped/b/files/m"
+    (check_owned "$WORK/remapped/b/files") || return 1
+    chown 110002 "$WORK/remapped/b/files/m"
+    said="$( (check_owned "$WORK/remapped/b/files") 2>&1)" && return 1
+    echo "$said" | grep -q "sudo cp -r $WORK/remapped/b/files /root/"
+}
+[ "$(id -u)" != 0 ] || check "a server's own backup is its own where Docker gives its files another number" "(remapped)"
 
 # Backups from while the clock was wrong. They are named by the time.
 started="$(date -u '+%F %T UTC')"
