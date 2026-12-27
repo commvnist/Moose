@@ -49,7 +49,7 @@ globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, sav
 Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
 /// Whether a founding invite of this secret is shown, and what a link's relay
 /// gives; and signing in with a recovery key.
-Object.assign(inside, { invitesOf, signInRecovery, sureOfAccount, invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret), relayed: (link) => relayGet((linking = link), 1) });
+Object.assign(inside, { invitesOf, saidForMove: () => saidForMove, signInRecovery, sureOfAccount, invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret), relayed: (link) => relayGet((linking = link), 1) });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -3469,7 +3469,11 @@ for (const [what, said, asks] of [
       g.documents = { AQ: { recovery: "public of key one" } };
       saved().identity = JSON.stringify({ document: "AQ" });
       const text = btoa(JSON.stringify({ by: "key one", home: location.hostname, name: "ada", identity: "me", number: 1, ...said }));
-      const items = said ? [{ item: "wrap/recovery/identity", ciphertext: text.replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_"), version: 1 }] : [];
+      const items = [
+        { item: "wrap/recovery", ciphertext: "AAAA", version: 1 },
+        { item: "identity", ciphertext: btoa(JSON.stringify("{}")).replace(/=+$/, ""), version: 1 },
+        ...(said ? [{ item: "wrap/recovery/identity", ciphertext: text.replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_"), version: 1 }] : []),
+      ];
       const { fetch } = g;
       let wrote = 0;
       g.fetch = async (url: string, init: RequestInit = {}) => {
@@ -3482,12 +3486,70 @@ for (const [what, said, asks] of [
       const early = [await serve({ op: "askCompared", recovery: "key ?" }), await serve({ op: "askCompared", recovery: "key other" })];
       const marked = saved().accountUnsure;
       const asks = await serve({ op: "askCompared", recovery: "key one" });
+      // "Check…" looks for itself, and says it too.
+      saved().accountUnsure = true;
+      const checked = await serve({ op: "checkRecovery", recovery: "key one" });
       await lockToRecovery("key one");
-      return { early, marked, asks, still: !!saved().accountUnsure, wrote };
+      return { early, marked, asks, checked, still: !!saved().accountUnsure, wrote };
     }, said);
-    expect(after).toEqual({ early: [false, false], marked: true, asks, still: asks, wrote: 0 });
+    expect(after).toEqual({ early: [false, false], marked: true, asks, checked: asks, still: asks, wrote: 0 });
   });
 }
+
+test("a vault that never comes holds up neither a move nor what the recovery key does", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [], accountUnsure: true }, {});
+  const after = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const { serve, saved, saidForMove } = g.inside;
+    const devices = [{ device: "device", label: "", issuedAt: 1 }];
+    g.documents = { AQ: { recovery: "public of key one", devices }, BQ: { recovery: "public of key fresh", version: 2, devices } };
+    saved().identity = JSON.stringify({ document: "AQ" });
+    // Time runs fifty times as fast.
+    const { fetch, setTimeout: later } = g;
+    const limit = AbortSignal.timeout.bind(AbortSignal);
+    g.setTimeout = (run: () => void, ms = 0, ...more: unknown[]) => later(run, ms / 50, ...more);
+    AbortSignal.timeout = (ms) => limit(ms / 50);
+    let silent = "/v1/account/vault";
+    let asked = 0;
+    g.fetch = async (url: string, init: RequestInit = {}) => {
+      if (String(url).includes("/id/")) return new Response(new Uint8Array([1]));
+      if (!String(url).endsWith(silent)) return fetch(url, init);
+      asked++;
+      return new Promise((_, stop) => init.signal?.addEventListener("abort", () => stop(new DOMException("too late", "TimeoutError"))));
+    };
+    const does = (request: object) =>
+      Promise.race([
+        serve(request).then(
+          (answer: unknown) => answer,
+          (e: Error) => e.message,
+        ),
+        new Promise((done) => later(done, 8000, "still waits")),
+      ]);
+    const move = { op: "moveAllow", host: "new.example", way: { recovery: "key one" } };
+    const moved = [await does(move), saidForMove()];
+    const looked = asked > 0;
+    silent = "/.well-known/moose/server";
+    const left = [await does(move), saidForMove()];
+    silent = "/v1/account/vault";
+    const password = "correct horse battery staple";
+    return {
+      moved,
+      looked,
+      left,
+      checked: await does({ op: "checkRecovery", recovery: "key one" }),
+      password: await does({ op: "changePassword", current: "", next: password, recovery: "key one" }),
+      keys: await does({ op: "changeKeysStart", recovery: "key one", passkey: false, password }),
+      recovery: await does({ op: "changeRecovery", recovery: "key one" }),
+      now: saved().recovery,
+      marked: saved().accountUnsure,
+    };
+  });
+  const unreachable = "Can't reach your server. Check your connection and try again.";
+  expect(after).toEqual({
+    ...{ moved: [true, null], looked: true, left: [false, null] },
+    ...{ checked: unreachable, password: null, keys: unreachable, recovery: null, now: "key fresh", marked: true },
+  });
+});
 
 test("a recovery key just typed says which account it is for, once", async ({ context }) => {
   const app = await amongFriends(context, { friends: [] }, {});

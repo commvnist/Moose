@@ -9050,10 +9050,16 @@ test("the recovery key alone sets a password only for the account it was made fo
       await settings.getByRole("button", { name: "Check recovery key…" }).click();
       const check = laptop.getByRole("dialog", { name: "Check your recovery key" });
       await check.getByLabel("Recovery key").fill(recovery);
-      if (compared) await check.getByRole("checkbox", { name: "I compared safety numbers" }).check();
-      await check.getByRole("button", { name: "Check", exact: true }).click();
+      const box = check.getByRole("checkbox", { name: "I compared safety numbers" });
+      // Asked while the key stands there, and after a check that came first.
+      if (!compared) await expect(box).toBeVisible();
+      await check.getByLabel("Recovery key").press("Enter");
       await expect(check.getByRole("status")).toContainText("it opens what your server keeps for you", { timeout: 30_000 });
+      await expect(box).toBeVisible();
+      await expect(box).not.toBeChecked();
+      if (compared) await box.check();
       await check.getByRole("button", { name: "Done" }).click();
+      await expect(check).toHaveCount(0);
       await expect.poll(items, { timeout: 30_000 }).toBe(`wrap/password wrap/recovery${compared ? " wrap/recovery/identity" : ""}`);
     }
 

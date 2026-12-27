@@ -400,6 +400,10 @@ export class PasswordRegistration {
   free() {}
 }
 export const recovery_order = () => "an order";
+export const wrap_for_password = () => "AAAA";
+export const new_recovery_key = () => "key fresh";
+/// The document "BQ" is the one with a new recovery key.
+export const with_recovery = () => "BQ";
 export const wrap_for_recovery = () => "AAAA";
 export const unwrap_for_recovery = () => "a vault key";
 export const recovery_account = (key: string, home: string, name: string, identity: string, number: number) =>

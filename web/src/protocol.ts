@@ -345,7 +345,7 @@ export type Request =
   /// Brings `vaultLocked` and `stuckIn` up to date with the home.
   | { op: "refreshRecovery" }
   /// Opens what the home keeps for the account with the recovery key, and
-  /// brings `stuckIn` up to date.
+  /// brings `stuckIn` up to date. Answers as `askCompared` does.
   /// `compared`, here and with a password or keys changed by the recovery
   /// key: the person compared safety numbers, where `askCompared` said to ask.
   | { op: "checkRecovery"; recovery: string; compared?: boolean }

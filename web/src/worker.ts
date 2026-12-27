@@ -9127,8 +9127,20 @@ const LOOK_BACK_MS = 3_600_000;
 const ACCOUNT_TIMEOUT_MS = 30_000;
 /// Those that can carry megabytes: the vault, read or sent with changed
 /// keys or a new account, which a move fills, and an inbox. They take as
-/// long as the connection needs.
+/// long as the connection needs, once the vault has begun to come (`begun`).
 const LARGE = /^\/v1\/(inbox$|account\/(vault|rotate\/finish$|(passkey|password)\/register\/finish$))/;
+
+/// The answer to a request of the account's, which has to begin in time:
+/// where one never does, all that waits for the vault would wait with it.
+async function begun(ask: (signal: AbortSignal) => Promise<Response>): Promise<Response> {
+  const late = new AbortController();
+  const timer = setTimeout(() => late.abort(), ACCOUNT_TIMEOUT_MS);
+  try {
+    return await ask(late.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /// What limits the time a request to `path` takes.
 function limitOf(path: string): { signal?: AbortSignal } {
@@ -13442,15 +13454,21 @@ let saidForMove: string | null = null;
 /// Answers false where the home can't be reached: the account then leaves
 /// without its word.
 async function moveAllow(host: string, way: WayIn): Promise<boolean> {
+  saidForMove = null;
   if (!saved?.token) return false;
   const to = new URL(originOf(host)).hostname;
-  if ("recovery" in way) await lookWhose(way.recovery);
-  if (!saved) return false;
   // The new home's page never has the recovery key.
-  const { document } = keysOf(saved);
   const key = "recovery" in way ? way.recovery.trim() : (unsavedRecovery() ?? "");
-  saidForMove = isRecoveryKey(key) && !saved.accountUnsure ? sayAccount(key, document, homeName(saved), null, to) : null;
+  const says = () => {
+    if (!saved || saved.accountUnsure || !isRecoveryKey(key)) return;
+    saidForMove = sayAccount(key, keysOf(saved).document, homeName(saved), null, to);
+  };
+  says();
   if (!(await fetch("/.well-known/moose/server", { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) }).catch(() => null))) return false;
+  if ("recovery" in way && saved?.accountUnsure) {
+    await lookWhose(key);
+    says();
+  }
   await proveSession();
   const response = await stillHome("POST", "/v1/account/move/allow", { to, proof: await wayShown(way, "move", to) });
   // A home up to 0.15.2 asks for nothing.
@@ -14192,17 +14210,20 @@ async function sentAs(token: string, method: string, path: string, body: unknown
   try {
     // Bytes go as they are; anything else as JSON.
     const raw = body instanceof Uint8Array;
-    const response = await fetch(path, {
-      method,
-      headers: {
-        authorization: `Bearer ${token}`,
-        ...headers,
-        ...(body ? { "content-type": raw ? "application/octet-stream" : "application/json" } : {}),
-      },
-      body: raw ? (body as Uint8Array<ArrayBuffer>) : body ? JSON.stringify(body) : undefined,
-      // Pictures take as long as the connection needs.
-      ...(raw ? {} : limitOf(path)),
-    });
+    const send = (limit: { signal?: AbortSignal }) =>
+      fetch(path, {
+        method,
+        headers: {
+          authorization: `Bearer ${token}`,
+          ...headers,
+          ...(body ? { "content-type": raw ? "application/octet-stream" : "application/json" } : {}),
+        },
+        body: raw ? (body as Uint8Array<ArrayBuffer>) : body ? JSON.stringify(body) : undefined,
+        ...limit,
+      });
+    const reads = method === "GET" && path === "/v1/account/vault";
+    // Pictures take as long as the connection needs.
+    const response = await (reads ? begun((signal) => send({ signal })) : send(raw ? {} : limitOf(path)));
     // A server from before this question was one answers it with the app's page.
     const page = response.ok && (response.headers.get("content-type") ?? "").startsWith("text/html");
     return page ? new Response(null, { status: 404 }) : response;
@@ -15000,10 +15021,17 @@ async function askCompared(typed: string): Promise<boolean> {
   return !!saved?.accountUnsure;
 }
 
-/// As `askCompared`, before what the key says is lost or needed; where the
-/// home doesn't answer, the mark stays.
-const lookWhose = (typed: string) =>
-  askCompared(typed).catch((error: unknown) => console.warn("moose: whose account the recovery key is for wasn't read:", error));
+/// As `askCompared`, for what goes on without the answer: where the home
+/// doesn't give the vault, or takes long, the mark stays.
+const lookWhose = (typed: string): Promise<boolean> =>
+  within(
+    askCompared(typed).catch((error: unknown) => {
+      console.warn("moose: whose account the recovery key is for wasn't read:", error);
+      return false;
+    }),
+    HOME_TIMEOUT_MS,
+    false,
+  );
 
 /// The person says that they compared safety numbers.
 async function sureOfAccount(compared?: boolean) {
@@ -16031,8 +16059,8 @@ async function lockOnce(typed?: string): Promise<boolean> {
 
 /// Opens what the home keeps for the account with the recovery key
 /// `typed`, which fails unless it all opens, and notes the member keys it
-/// can't replace.
-async function checkRecovery(typed: string) {
+/// can't replace. Answers as `askCompared` does.
+async function checkRecovery(typed: string): Promise<boolean> {
   if (!saved?.token || !saved.vaultKey) throw new Problem("Sign in again on this device to check your recovery key.");
   const unreachable = "Can't reach your server. Check your connection and try again.";
   const newest = await homeDocument(homeName(saved));
@@ -16053,10 +16081,11 @@ async function checkRecovery(typed: string) {
     const find = (name: string) => items.find((i) => i.item === name)?.ciphertext ?? "";
     try {
       vault_open(unwrap_for_recovery(find("wrap/recovery"), typed.trim()), "identity", find("identity"));
-      return true;
     } catch {
       return false;
     }
+    await takeItsWord(items, typed.trim());
+    return true;
   };
   if (!(await opens(saved.token)) && !((await lockToRecovery()) && saved?.token && (await opens(saved.token)))) {
     throw new Problem("This is your recovery key, but your server didn't store what it opens. Try again in a moment.");
@@ -16070,6 +16099,7 @@ async function checkRecovery(typed: string) {
   }
   push();
   await syncVault("members");
+  return !!saved?.accountUnsure;
 }
 
 /// The member recovery keys that the recovery key `current` opens, sealed
@@ -18332,11 +18362,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     case "askCompared":
-      return await askCompared(request.recovery);
+      return await lookWhose(request.recovery);
     case "checkRecovery":
       await sureOfAccount(request.compared);
-      await checkRecovery(request.recovery);
-      return null;
+      return await checkRecovery(request.recovery);
     case "changeRecovery":
       await changeRecovery(request.recovery);
       await helpers.read();
