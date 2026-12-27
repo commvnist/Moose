@@ -581,12 +581,19 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 }
 
 .conversation {
+  /* What a message and the field have for themselves, beside the lists. */
+  container: conversation / inline-size;
   position: relative;
   display: flex;
   flex-direction: column;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+}
+
+/* Older browsers hold what is fixed to the window in a container. */
+[data-call="whole"] .conversation {
+  container-type: normal;
 }
 
 /* Under a page's header, while something is wrong: a plain strip, never

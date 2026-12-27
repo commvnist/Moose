@@ -275,12 +275,12 @@ test.describe("under a finger", () => {
 
   test("the message field keeps room for words beside its buttons at every text size", async ({ page }) => {
     await open(page, { atHome: true }, talk(3, LONG));
-    for (const width of [320, 360, 412]) {
+    for (const width of [320, 360, 368, 412, 601, 640, 700, 800]) {
       await page.setViewportSize({ width, height: 800 });
       for (const size of SIZES) {
         await textSize(page, size);
         const letters = () => page.locator(".composer textarea").evaluate((e) => e.clientWidth / parseFloat(getComputedStyle(e).fontSize));
-        await expect.poll(letters, `${size} at ${width}`).toBeGreaterThan(5);
+        await expect.poll(letters, `${size} at ${width}`).toBeGreaterThan(8);
       }
     }
   });
