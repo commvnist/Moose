@@ -1433,22 +1433,13 @@ impl Delivery {
         if others.filter(|by| *by != session.identity).count() == 0 {
             return Ok(());
         }
-        let names = community
-            .inspect(|c| {
-                [started_by, last].map(|by| {
-                    let member = c.members.get(&by?)?;
-                    Some(member.identity.document().address.to_string())
-                })
-            })
-            .await;
-        let [started_by, last_change_by] = names.unwrap_or_default();
+        // Names nobody: a wrong welcome can make somebody else's change the one
+        // that can't be read. `commit_senders` has who sent each.
         tracing::warn!(
             space = community.space(),
             group,
-            started_by = started_by.as_deref().unwrap_or("unknown"),
-            last_change_by = last_change_by.as_deref().unwrap_or("unknown"),
-            "a group's encryption was started anew; if that happens again and again, one of \
-             these two may have a faulty or a changed app, more likely whoever is named each time"
+            "a group's encryption was started anew; if that happens again and again, somebody \
+             there may have a faulty or a changed app"
         );
         Ok(())
     }
