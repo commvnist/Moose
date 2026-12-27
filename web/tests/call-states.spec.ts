@@ -649,6 +649,13 @@ test("a connection LiveKit makes anew is nobody leaving", async ({ page }) => {
 test("a device out of its call's group says that it reconnects until it is let in again", async ({ page }) => {
   const app = await open(page);
   await talking(app);
+  // Not as it is still being set up.
+  await keys(app);
+  await expect(app.state).toHaveText("Connecting…");
+  await keys(app, ["mine", ME], ["ana", ANA]);
+  await expect(app.state).toHaveText("Connected");
+  await expect(app.bar).not.toContainText("Reconnected.");
+  await page.clock.runFor(6_000);
   await keys(app);
   await expect(app.state).toHaveText("Reconnecting…");
   await keys(app, ["mine", ME], ["ana", ANA]);

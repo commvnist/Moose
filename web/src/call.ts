@@ -141,6 +141,9 @@ function validFrom(token: string): number {
   }
 }
 
+/// How long after connecting a call may still be setting up its group.
+const JOINING_MS = 5_000;
+
 const NO_MICROPHONE = "Your microphone isn't available.";
 const NO_CAMERA = "Your camera isn't available.";
 
@@ -275,6 +278,8 @@ interface Live {
   screenSounds: Map<string, ScreenSound>;
   /// Connected, so there is something to publish the microphone to.
   joined: boolean;
+  /// When it first connected, in ms.
+  joinedAt: number;
   /// How often its connection dropped (see `drops`).
   drops: number;
   /// Changes to the microphone, one at a time, in order.
@@ -599,6 +604,7 @@ export class Calls {
       meters: new Map(),
       screenSounds: new Map(),
       joined: false,
+      joinedAt: 0,
       drops: 0,
       microphone: Promise.resolve(),
       captured: null,
@@ -1308,6 +1314,7 @@ export class Calls {
     }
     live.state.status = "connected";
     live.joined = true;
+    live.joinedAt = Date.now();
     live.tries.connected();
     if (live.rejoin) {
       live.state.cameraStopped = live.rejoin.showing.camera && live.state.canVideo;
@@ -1605,7 +1612,9 @@ export class Calls {
     } else if (live.joined && !live.state.settling) {
       // Out of the call's group, as after a long sleep: until it is let in
       // again nobody hears it, nor it them.
-      live.state.settling = live.state.rejoined = live.returning = true;
+      live.state.settling = true;
+      // As people join at once, their groups may replace one another first.
+      if (Date.now() - live.joinedAt > JOINING_MS) live.state.rejoined = live.returning = true;
     }
     const microphone = live.lk.Track.Source.Microphone;
     live.state.participants = [...devices].map((device) => {
