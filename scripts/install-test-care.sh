@@ -285,6 +285,9 @@ printf '%s\nstart\n0\n' "$(date -u +%FT%TZ)" > "$WORK/stack/.changing"
 minute
 check "a server that was only stopped comes back without that too" "[ ! -e '$WORK/stack/.changing' ] && runs_with yes"
 [ -d "$WORK/stack/good" ] || mv "$WORK/good" "$WORK/stack/good"
+# As the script would have it: on the disk before the power goes.
+sync -f "$WORK/stack"
+does_here set MOOSE_MAX_FILE_MB=70
 cat > "$WORK/stand-in/docker" <<EOF
 #!/bin/sh
 case "\$*" in *' up '*) [ ! -e "$WORK/stack/.changing" ] || { echo \$\$ > "$WORK/asked"; exec sleep 1000; } ;; esac
