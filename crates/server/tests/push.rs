@@ -521,9 +521,26 @@ async fn a_subscription_its_push_service_calls_gone_is_deleted() {
     panic!("the gone subscription was kept");
 }
 
+/// What a name server says of the names these tests give, so that they need
+/// none.
+fn looked_up(name: &str) -> std::io::Result<Vec<std::net::IpAddr>> {
+    let failed = |why| {
+        let why = format!("failed to lookup address information: {why}");
+        Err(std::io::Error::other(why))
+    };
+    match name {
+        "push.example" => Ok(vec!["9.9.9.9".parse().unwrap()]),
+        "inside.example" => Ok(vec!["10.0.0.1".parse().unwrap()]),
+        "nobody.example" => failed("Name or service not known"),
+        "unanswered.example" => failed("Temporary failure in name resolution"),
+        _ => panic!("{name} was looked up"),
+    }
+}
+
 #[tokio::test]
 async fn subscriptions_must_be_https_and_well_formed() {
-    let server = TestServer::start_on(fresh_database().await).await;
+    let configure = |c: &mut moose_server::config::Config| c.push_look_up = Some(looked_up);
+    let server = TestServer::start_configured(fresh_database().await, configure).await;
     let http = Http::new(&server);
     let erin = Person::new();
     let token = session(&server, &erin, "erin").await;
@@ -568,12 +585,18 @@ async fn subscriptions_must_be_https_and_well_formed() {
         204
     );
     // A name that leads nowhere public is refused, and why is said.
-    let (status, answer) = put(browser.subscription("https://localhost/sub")).await;
-    assert_eq!(status, 403, "{answer}");
-    assert!(answer.to_string().contains("public address"), "{answer}");
+    let (status, inside) = put(browser.subscription("https://inside.example/sub")).await;
+    assert_eq!(status, 403, "{inside}");
+    assert!(inside.to_string().contains("public address"), "{inside}");
+    // One that nobody has gets the same answer.
+    let (status, nobody) = put(browser.subscription("https://nobody.example/sub")).await;
+    assert_eq!(status, 403, "{nobody}");
+    for part in ["code", "message"] {
+        assert_eq!(nobody[part], inside[part]);
+    }
     // One that can't be looked up now may be there later.
     assert_eq!(
-        put(browser.subscription("https://ntfy.invalid/sub"))
+        put(browser.subscription("https://unanswered.example/sub"))
             .await
             .0,
         204
@@ -663,7 +686,8 @@ async fn push_to(server: &TestServer, subscription: Value) {
 #[tokio::test]
 async fn a_push_service_s_name_is_reached_at_public_addresses_only() {
     let (log, _logged) = Log::kept();
-    let server = TestServer::start_configured(fresh_database().await, |_| {}).await;
+    let configure = |c: &mut moose_server::config::Config| c.push_look_up = Some(looked_up);
+    let server = TestServer::start_configured(fresh_database().await, configure).await;
     let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = inside.local_addr().unwrap().port();
     let endpoint = format!("https://localhost:{port}/sub");
@@ -674,7 +698,7 @@ async fn a_push_service_s_name_is_reached_at_public_addresses_only() {
             reqwest::Method::PUT,
             "/v1/push/subscription",
             Some(&token),
-            Some(Browser::new().subscription("https://push.invalid/sub")),
+            Some(Browser::new().subscription("https://push.example/sub")),
         )
         .await;
     assert_eq!(status, 204, "{answer}");

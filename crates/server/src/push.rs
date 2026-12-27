@@ -326,7 +326,7 @@ impl Push {
             subject: format!("https://{}", config.domain),
             client,
             any_endpoint: config.push_any_endpoint,
-            names: Names::default(),
+            names: Names::answered_by(config.push_look_up),
             recent: Mutex::new(HashMap::new()),
             by_session: Limiter::new(PUSHES_PER_MINUTE / 60.0, PUSHES_PER_MINUTE),
             queue,

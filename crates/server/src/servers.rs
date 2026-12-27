@@ -358,6 +358,8 @@ pub(crate) struct Names {
     by_person: Limiter<String>,
     asking: Arc<Places<String>>,
     wait: Duration,
+    /// Answers instead of a name server (`Config::push_look_up`).
+    answers: Option<crate::config::LookUp>,
     /// By person, the name last found to lead nowhere public: what holds
     /// for it while they have none looked up.
     private: Mutex<HashMap<String, String>>,
@@ -369,20 +371,31 @@ impl Default for Names {
             by_person: Limiter::new(1.0 / 60.0, 10.0),
             asking: Places::new(1, LOOKED_UP),
             wait: Duration::from_secs(5),
+            answers: None,
             private: Mutex::default(),
         }
     }
 }
 
 impl Names {
+    pub(crate) fn answered_by(answers: Option<crate::config::LookUp>) -> Self {
+        Self {
+            answers,
+            ..Self::default()
+        }
+    }
+
     /// Whether the name `host`, which `person` gave, leads to no public
     /// address, and [`PublicOnly`] never connects to another; no while it
     /// can't be told, as where too many are being looked up. A name that
     /// leads nowhere counts like one in this server's own network, or the
     /// answer would tell which names there are.
     pub(crate) async fn only_private(&self, person: &str, host: &str) -> bool {
-        let name = host.to_string();
+        let (name, answers) = (host.to_string(), self.answers);
         self.only_private_by(person, host, async move {
+            if let Some(answers) = answers {
+                return answers(&name);
+            }
             let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
             Ok(found.map(|a| a.ip()).collect())
         })

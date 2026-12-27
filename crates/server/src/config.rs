@@ -7,6 +7,9 @@ use webauthn_rs::prelude::Url;
 
 use crate::doors::Door;
 
+/// The addresses of a name.
+pub type LookUp = fn(&str) -> std::io::Result<Vec<std::net::IpAddr>>;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// The domain clients address this server by, e.g. `chat.example.org`.
@@ -150,6 +153,10 @@ pub struct Config {
     /// private addresses included. Not read from the environment: only
     /// tests, whose stand-in push service listens on 127.0.0.1, set it.
     pub push_any_endpoint: bool,
+    /// What looking up the name of a push service someone gives answers,
+    /// instead of asking a name server. Not read from the environment: only
+    /// tests set it. Where a push goes is looked up as ever.
+    pub push_look_up: Option<LookUp>,
     /// Where attachments' sealed bytes are kept. Defaults to
     /// `/var/lib/moose/media`, where the image makes it.
     pub media_dir: std::path::PathBuf,
@@ -343,6 +350,7 @@ impl Config {
             recount_every: std::time::Duration::from_secs(3600),
             peer_origins,
             push_any_endpoint: false,
+            push_look_up: None,
             valkey_url,
             web_origin,
             web_dir,
