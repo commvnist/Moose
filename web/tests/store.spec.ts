@@ -1872,3 +1872,25 @@ test("what a release without sign-ins kept opens, takes one, and still opens the
     await next.close();
   }
 });
+
+test("a lock set while the kept messages are damaged still opens the account", async ({ tab }) => {
+  const page = await tab();
+  const damaged = () => {
+    const open = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (name: string, version?: number) => {
+      if (name !== "moose-history") return open(name, version);
+      const failed: any = { error: new DOMException("Internal error.", "UnknownError") };
+      setTimeout(() => failed.onerror?.());
+      return failed;
+    };
+  };
+  await page.evaluate(damaged);
+  await page.evaluate(async () => {
+    await store.save({ home: "here.example" }, []);
+    await is.lock(true).catch(() => {});
+  });
+  await page.close();
+  const next = await tab();
+  await next.evaluate(damaged);
+  expect(await next.evaluate(() => is.opens("pin"))).toBe("here.example");
+});

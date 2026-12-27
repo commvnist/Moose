@@ -744,6 +744,13 @@ class StorageStuck extends StorageClosed {
 const STORAGE_FAILS = ["QuotaExceededError", "UnknownError", "NotReadableError", "InvalidStateError", "TransactionInactiveError"];
 export const storageFailed = (error: unknown) =>
   error instanceof StorageClosed || (error instanceof DOMException && STORAGE_FAILS.includes(error.name));
+/// What they say where what a database holds is damaged. Some say the same
+/// of a full disk or a wrong question, so it is looked into (`damageIn`).
+const DAMAGE = ["UnknownError", "NotReadableError", "DataError", "EncodingError", "NotFoundError", "InvalidAccessError"];
+const saysDamage = (error: unknown) => error instanceof DOMException && DAMAGE.includes(error.name);
+/// What is wrong with the kept messages: their database doesn't open, or it
+/// opens and some of it can't be read or written.
+export type Damage = "shut" | "torn";
 /// Whether a transaction was ended before it was done: as its connection
 /// closed, which the next one finds, or by an error in what it ran.
 export const wasAborted = (error: unknown) => error instanceof DOMException && error.name === "AbortError";
@@ -967,8 +974,8 @@ class Connection {
 
   /// Runs `run` with a transaction over `stores`, or all there are. A
   /// connection found closed as it begins is made again first.
-  async begin<T>(stores: string | null, mode: IDBTransactionMode, run: (tx: IDBTransaction) => Promise<T>): Promise<T> {
-    return run(this.started(this.now, stores, mode) ?? this.started(await this.again(), stores, mode, true)!);
+  async begin<T>(stores: string | null, mode: IDBTransactionMode, run: (tx: IDBTransaction) => Promise<T>, durability?: "strict"): Promise<T> {
+    return run(this.started(this.now, stores, mode, durability) ?? this.started(await this.again(), stores, mode, durability, true)!);
   }
 
   close() {
@@ -976,9 +983,14 @@ class Connection {
     this.now?.close();
   }
 
-  private started(db: IDBDatabase | null, stores: string | null, mode: IDBTransactionMode, last = false): IDBTransaction | null {
+  /// Whether it has the stores `names`.
+  has(...names: string[]): boolean {
+    return names.every((name) => this.now?.objectStoreNames.contains(name));
+  }
+
+  private started(db: IDBDatabase | null, stores: string | null, mode: IDBTransactionMode, durability?: "strict", last = false): IDBTransaction | null {
     try {
-      return db && db.transaction(stores ?? [...db.objectStoreNames], mode);
+      return db && db.transaction(stores ?? [...db.objectStoreNames], mode, durability && { durability });
     } catch (error) {
       if (this.over || !(error instanceof DOMException && error.name === "InvalidStateError")) throw error;
       if (this.now === db) this.now = null;
@@ -1166,6 +1178,38 @@ const FORGETTING_LOCK = "moose-forgetting";
 /// How long deleting them may take before the app goes on without kept
 /// messages: another tab may never let go of them.
 const FORGET_WAIT_MS = 5000;
+/// While the kept messages are repaired: how far that is (`Rescue`), and
+/// beside it, numbered, what could be read of them (`Rescued`), until it is
+/// in the new database. An app that doesn't know them leaves them alone.
+const RESCUE = "rescue";
+const RESCUED = "rescued/";
+const RESCUED_ALL = IDBKeyRange.bound(RESCUED, `${RESCUED}\uffff`);
+interface Rescue {
+  /// "reading": nothing is deleted yet, and it starts over. "read": all is
+  /// in the parts, and the damaged one may be there still. "deleted": the
+  /// parts go into the new one.
+  step: "reading" | "read" | "deleted";
+  /// The sign-in whose messages they are (`SIGN_IN`).
+  signIn: string | undefined;
+  /// How many messages that open are among them.
+  saved: number;
+}
+/// As they lie in the messages' database: sealed, under the same names.
+type Rescued = { rows: Row[] } | { files: { key: Key; index: number; of: KeptFile; sealed: Uint8Array }[] };
+/// Held while they are repaired, and shared by each tab that opens them.
+const REPAIR_LOCK = "moose-history-repair";
+/// How long opening them waits for another tab's repair.
+const REPAIR_WAIT_MS = 5_000;
+/// How long one reading may take before nothing more is asked of a damaged
+/// database: nothing of it is deleted then.
+const RESCUE_READ_MS = 20_000;
+/// A database that doesn't open is tried once more after this long.
+const SHUT_AGAIN_MS = 1_000;
+/// What must fit beside the account for a failure not to be the full disk's.
+const ROOM_TRIED = 1_000_000;
+const OPEN_ELSEWHERE = "Moose is open elsewhere on this device. Close it there, then try again. Nothing was deleted.";
+const NO_ROOM_TO_SAVE =
+  "There isn't enough free space on this device to save what can still be read. Free some space, then try again. Nothing was deleted.";
 /// One tab at a time changes the drafts, each only its own.
 const DRAFTS_LOCK = "moose-drafts";
 
@@ -1870,8 +1914,8 @@ export class Store {
   }
 
   /// Goes on with that, where there is any, for the storage key `key`. With
-  /// `opening`, the kept messages may wait for room: until a later start has
-  /// it, both keys stay, and each message opens with the one that sealed it.
+  /// `opening`, the kept messages may wait, as for room: until a later start has
+  /// them sealed again, both keys stay, and each message opens with the one that sealed it.
   private async finish(key: CryptoKey, history: History | boolean, opening = false): Promise<void> {
     if (this.lock?.rekeying) await this.rekey(key, history, opening);
     if (this.lock?.renewing) await this.renew(key, history, opening);
@@ -1893,7 +1937,7 @@ export class Store {
   }
 
   /// Has the kept messages sealed again under `key` too. Answers whether
-  /// they all are: with `opening`, they wait where there is no room.
+  /// they all are: with `opening`, they wait where that fails.
   private async adopted(key: CryptoKey, old: CryptoKey, history: History | boolean, opening: boolean): Promise<boolean> {
     const { generation, took } = this.lock!;
     try {
@@ -1901,11 +1945,15 @@ export class Store {
       // Where the room was seen to be there, none of them has to go for it.
       const drops = took === undefined;
       if (history instanceof History) await history.adopt(key, generation, old, drops);
-      else if (history) await History.adoptAll(key, generation, this.signIn, old, drops);
+      else if (history) {
+        await this.finishRepair(key);
+        await History.adoptAll(key, generation, this.signIn, old, drops);
+      }
       return true;
     } catch (error) {
-      if (!opening || !(error instanceof NoRoom || isFull(error))) throw error;
-      console.warn("moose: kept messages wait for room to be sealed again:", error);
+      // The account opens without them: they may be damaged for good.
+      if (!opening || error instanceof StaleKey) throw error;
+      console.warn("moose: kept messages wait to be sealed again:", error);
       return false;
     }
   }
@@ -2335,6 +2383,8 @@ export class Store {
       for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...ASKING, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, RECOVERY_COPY, TRIAL, TRACES]) s.delete(name);
       for (const name of UNKEPT) s.delete(since(name));
       s.delete(FILLER_OWN);
+      s.delete(RESCUE);
+      s.delete(RESCUED_ALL);
       s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
       if (this.device) {
         const out = (await request<string[] | undefined>(s.get(SIGNED_OUT))) ?? [];
@@ -2553,12 +2603,20 @@ export class Store {
   /// `failing` hears that messages can't be written, and once they can.
   async openHistory(onStale: () => void, failing: (failing: boolean) => void = () => {}, limit = HISTORY_LIMIT): Promise<History> {
     const older = this.lock?.renewing ?? this.lock?.rekeying ?? null;
+    // One that was cut short: what it saved comes back before anything is
+    // read or deleted here.
+    await this.finishRepair(this.key!);
     // Only while they are this tab's own to take, as `older` does at once.
     const own = () => this.exclusive(() => this.peek([]));
     if (older) await own();
-    const history = await History.open(this.key!, this.lock?.generation ?? null, this.signIn, onStale, limit, true, older);
-    await own();
-    await history.claim();
+    const history = await shared(() => History.open(this.key!, this.lock?.generation ?? null, this.signIn, onStale, limit, true, older));
+    try {
+      await own();
+      await history.claim();
+    } catch (error) {
+      history.close();
+      throw error;
+    }
     history.failing = failing;
     history.carry = () => this.carry();
     history.handed = (all) => this.hand(all);
@@ -2574,6 +2632,167 @@ export class Store {
   async hold(left: boolean): Promise<Held> {
     this.held = new Held(left ? await this.unkept() : [], (all) => this.hand(all));
     return this.held;
+  }
+
+  /// As `hold`, in place of the history open here, which is damaged: what it
+  /// hasn't written waits beside the account.
+  holdInstead(): Held {
+    this.held = new Held(this.history?.unwritten() ?? [], (all) => this.hand(all));
+    this.history?.close();
+    this.history = null;
+    return this.held;
+  }
+
+  /// What is wrong with the kept messages where using them failed with
+  /// `error`; null where nothing is, or where it may be the disk that is
+  /// full, another tab or the browser: only damage lets the person delete
+  /// them (`repairHistory`).
+  async damage(error: unknown): Promise<Damage | null> {
+    if (!saysDamage(error) || !(await this.hasRoom())) return null;
+    return History.damageIn();
+  }
+
+  /// Whether this device's storage still takes something, beside the account.
+  private async hasRoom(): Promise<boolean> {
+    // Random, as the browser would press anything else into nothing.
+    const filler = new Uint8Array(ROOM_TRIED);
+    for (let at = 0; at < filler.length; at += 65_536) crypto.getRandomValues(filler.subarray(at, at + 65_536));
+    const name = `${FILLER}/room`;
+    try {
+      await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.put(filler, name)));
+      await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.delete(name)));
+      return true;
+    } catch (error) {
+      if (error instanceof StaleKey) throw error;
+      return false;
+    }
+  }
+
+  /// Makes the messages' database anew where it is damaged, with what can
+  /// still be read of the old one: that is written beside the account and
+  /// read back before anything is deleted, and stays there until it is in
+  /// the new one, so that a cut anywhere loses nothing of it. Only as the
+  /// person asks, and not while `others` run: what they keep meanwhile would
+  /// be deleted unread. Answers how many messages were saved, null where all
+  /// of them can be read after all and nothing was done. The history here is
+  /// closed (`holdInstead`), and the next start opens it.
+  repairHistory(others: () => Promise<boolean>): Promise<number | null> {
+    const alone = async () => {
+      if (await others()) throw new Error(OPEN_ELSEWHERE);
+    };
+    return navigator.locks.request(FORGETTING_LOCK, () =>
+      navigator.locks.request(REPAIR_LOCK, async () => {
+        await alone();
+        const begun = await this.rescue();
+        if (!begun || begun.step === "reading") {
+          await this.dropRescued();
+          const damage = await History.damageIn();
+          if (!damage) return null;
+          if (!(await this.hasRoom())) throw new Error(NO_ROOM_TO_SAVE);
+          const saved = await this.saveReadable(damage).catch(async (error: unknown) => {
+            await this.dropRescued().catch(() => undefined);
+            throw isFull(error) ? new Error(NO_ROOM_TO_SAVE) : error;
+          });
+          await alone();
+          await this.rescueStep({ step: "read", signIn: this.signIn, saved });
+          await History.erase();
+        }
+        return this.putBack(this.key!, !begun || begun.step === "reading");
+      }),
+    );
+  }
+
+  /// Goes on with a repair that was cut short, where there is one.
+  private async finishRepair(key: CryptoKey): Promise<void> {
+    if (!(await this.rescue())) return;
+    await navigator.locks.request(REPAIR_LOCK, { signal: AbortSignal.timeout(REPAIR_WAIT_MS) }, () => this.putBack(key));
+  }
+
+  private rescue(): Promise<Rescue | undefined> {
+    return call<Rescue | undefined>(this.db, "readonly", (s) => s.get(RESCUE));
+  }
+
+  /// Written through to the disk: what is deleted next may go from it first.
+  private rescueStep(step: Rescue): Promise<void> {
+    return this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.put(step, RESCUE), "strict"));
+  }
+
+  private dropRescued(): Promise<void> {
+    return this.exclusive(() =>
+      this.guarded(this.lock?.generation ?? null, (s) => {
+        s.delete(RESCUED_ALL);
+        return s.delete(RESCUE);
+      }),
+    );
+  }
+
+  private rescuedParts(): Promise<string[]> {
+    return call<string[]>(this.db, "readonly", (s) => s.getAllKeys(RESCUED_ALL));
+  }
+
+  /// Writes what can still be read of the kept messages beside the account,
+  /// and reads it back. Answers how many messages of it open.
+  private async saveReadable(damage: Damage): Promise<number> {
+    await this.rescueStep({ step: "reading", signIn: this.signIn, saved: 0 });
+    if (damage === "shut") return 0;
+    const older = this.lock?.renewing ?? this.lock?.rekeying ?? null;
+    let parts = 0;
+    let rows = 0;
+    const write = async (part: Rescued) => {
+      const name = `${RESCUED}${String(parts).padStart(9, "0")}`;
+      await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.put(part, name)));
+      parts += 1;
+    };
+    await History.readable(
+      async (found) => {
+        await write({ rows: found });
+        rows += found.length;
+      },
+      // Pictures can be fetched again: the messages matter more.
+      (files) => write({ files }).then(() => true, (error: unknown) => {
+        if (!isFull(error)) throw error;
+        return false;
+      }),
+    );
+    let [back, saved] = [0, 0];
+    for (const name of await this.rescuedParts()) {
+      const part = await call<Rescued>(this.db, "readonly", (s) => s.get(name));
+      if (!("rows" in part)) continue;
+      back += part.rows.length;
+      saved += (await openRows(this.key!, part.rows, older)).length;
+    }
+    if (back !== rows) throw new Error("What was saved of your messages didn't read back. Nothing was deleted. Try again.");
+    return saved;
+  }
+
+  /// Puts what a repair saved into the new database, part by part. Safe to
+  /// repeat. `erased`: the damaged one is known to be gone.
+  private async putBack(key: CryptoKey, erased = false): Promise<number> {
+    const rescue = await this.rescue();
+    if (!rescue) return 0;
+    // Nothing was deleted yet, or it is another account's.
+    if (rescue.step === "reading" || rescue.signIn !== this.signIn) {
+      await this.dropRescued();
+      return 0;
+    }
+    if (rescue.step === "read") {
+      // Not one made since, by a version that knows of no repair.
+      if (!erased && (await History.damageIn())) await History.erase();
+      await this.rescueStep({ ...rescue, step: "deleted" });
+    }
+    const older = this.lock?.renewing ?? this.lock?.rekeying ?? null;
+    const history = await History.open(key, this.lock?.generation ?? null, this.signIn, () => undefined, HISTORY_LIMIT, false, older);
+    try {
+      await history.claim();
+      for (const name of await this.rescuedParts()) {
+        await history.putBack(await call<Rescued>(this.db, "readonly", (s) => s.get(name)));
+        await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.delete(name)));
+      }
+    } finally {
+      history.close();
+    }
+    await this.dropRescued();
+    return rescue.saved;
   }
 
   /// What the history hadn't written when the app ended: what went with
@@ -2734,7 +2953,7 @@ export class Store {
   /// generation is `generation` (null: no lock set), and the sign-in and the
   /// account's keys are those this tab knows; throws `StaleKey` otherwise,
   /// since another tab replaced them.
-  private guarded(generation: string | null, run: (s: IDBObjectStore) => IDBRequest): Promise<void> {
+  private guarded(generation: string | null, run: (s: IDBObjectStore) => IDBRequest, durability?: "strict"): Promise<void> {
     return this.db.begin(
       STORE,
       "readwrite",
@@ -2756,6 +2975,7 @@ export class Store {
           tx.oncomplete = () => resolve();
           tx.onabort = () => reject(stale ? new StaleKey() : (tx.error ?? new StorageClosed()));
         }),
+      durability,
     );
   }
 }
@@ -2814,10 +3034,16 @@ async function forgetPushNames(): Promise<void> {
   });
 }
 
-/// `promise`, or a failure when it takes longer than `FORGET_WAIT_MS`.
-function inTime<T>(promise: Promise<T>): Promise<T> {
+/// Runs `open` while no tab repairs the kept messages; fails where one does
+/// for long.
+function shared<T>(open: () => Promise<T>): Promise<T> {
+  return navigator.locks.request(REPAIR_LOCK, { mode: "shared", signal: AbortSignal.timeout(REPAIR_WAIT_MS) }, open) as Promise<T>;
+}
+
+/// `promise`, or a failure when it takes longer than `ms`.
+function inTime<T>(promise: Promise<T>, ms = FORGET_WAIT_MS): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("It takes too long.")), FORGET_WAIT_MS);
+    const timer = setTimeout(() => reject(new Error("It takes too long.")), ms);
     promise.then(resolve, reject).finally(() => clearTimeout(timer));
   });
 }
@@ -3178,6 +3404,8 @@ export class History {
   private failures = 0;
   private again: ReturnType<typeof setTimeout> | null = null;
   private ended = false;
+  /// Hears of each failure to read or write here.
+  broke: (error: unknown) => void = () => {};
   /// Who hears of each message emptied, while the app runs.
   private emptying = new WeakMap<Emptying, (kept: boolean) => void>();
   /// Hears that writing fails again and again, and once it works.
@@ -3223,10 +3451,7 @@ export class History {
     catchUp = true,
     older: CryptoKey | null = null,
   ): Promise<History> {
-    const db = await Connection.open(HISTORY_DB, (db) => {
-      db.createObjectStore(MESSAGES, { keyPath: "k" }).createIndex("t", "t");
-      db.createObjectStore(META);
-    });
+    const db = await openMessages();
     // Tabs of the key before write nothing from here on.
     if (older && generation) {
       await transaction(db, "readwrite", async (tx) => {
@@ -3360,9 +3585,110 @@ export class History {
       await history.claim();
       await history.adopt(key, generation, previous, drops);
     } finally {
-      history.db.close();
-      history.index.close();
+      history.close();
     }
+  }
+
+  close() {
+    this.end();
+    this.db.close();
+    this.index.close();
+  }
+
+  /// Resolves once what was asked for so far is done, or takes too long.
+  idle(): Promise<unknown> {
+    return inTime(this.work).catch(() => undefined);
+  }
+
+  /// What is wrong with the database: null where all of it can be read, and
+  /// it can be written to. Throws where that can't be told.
+  static async damageIn(): Promise<Damage | null> {
+    let db: Connection;
+    try {
+      db = await openMessages().catch(async (error: unknown) => {
+        if (!saysDamage(error)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, SHUT_AGAIN_MS));
+        return openMessages();
+      });
+    } catch (error) {
+      if (!saysDamage(error)) throw error;
+      return "shut";
+    }
+    try {
+      if (!db.has(MESSAGES, META)) return "shut";
+      const whole =
+        (await readOut(db, MESSAGES, null, RESCUE_ROWS, async () => true)) && (await readOut(db, META, null, RESCUE_NOTES, async () => true));
+      if (!whole) return "torn";
+      await transaction(db, "readwrite", async (tx) => {
+        const row = { k: ["", "", 0, 0], t: 0, n: 0, iv: new Uint8Array(12), data: new ArrayBuffer(ROW_TRIED) } satisfies Row;
+        await request(tx.objectStore(MESSAGES).put(row));
+        await request(tx.objectStore(MESSAGES).delete(row.k));
+      });
+      return null;
+    } catch (error) {
+      if (!saysDamage(error)) throw error;
+      return "torn";
+    } finally {
+      db.close();
+    }
+  }
+
+  /// Gives `rows` and `files` what can still be read of the database, a part
+  /// at a time; `files` answers whether to go on.
+  static async readable(
+    rows: (rows: Row[]) => Promise<void>,
+    files: (files: { key: Key; index: number; of: KeptFile; sealed: Uint8Array }[]) => Promise<boolean>,
+  ): Promise<void> {
+    const db = await openMessages();
+    try {
+      await readOut<Row>(db, MESSAGES, null, RESCUE_ROWS, async (found) => {
+        // One that doesn't open is taken along as it is, as `openRows` leaves it.
+        const sound = found.map(([, row]) => row).filter((row) => Array.isArray(row?.k) && row.k.length === 4 && row.data && row.iv);
+        if (sound.length > 0) await rows(sound.map((row) => ({ ...row, n: Number.isFinite(row.n) ? row.n : row.data.byteLength + 64 })));
+        return true;
+      });
+      await readOut<KeptFile>(db, META, IDBKeyRange.bound([FILES], [FILES, []]), RESCUE_NOTES, async (found) => {
+        for (const [key, of] of found) {
+          const [, where, root, channel, id, index] = key as FileKey;
+          const sealed = await soon(readAll<Uint8Array>(db, META, IDBKeyRange.only([FILE, where, root, channel, id, index]))).catch((error: unknown) => {
+            if (!saysDamage(error)) throw error;
+            return [];
+          });
+          if (sealed[0] && !(await files([{ key: [where, root, channel, id], index, of, sealed: sealed[0] }]))) return false;
+        }
+        return true;
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  /// Puts back `part` of what a repair saved. What is here since stays.
+  putBack(part: Rescued): Promise<void> {
+    return this.run("put back messages", () =>
+      transaction(this.db, "readwrite", async (tx) => {
+        await this.checkGeneration(tx);
+        const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
+        if ("files" in part) {
+          for (const { key, index, of, sealed } of part.files) {
+            const row = await request<Row | undefined>(store.get(key));
+            if (!row || !sameBytes(row.iv, of.iv)) continue;
+            meta.put(sealed, [FILE, ...key, index] satisfies FileKey);
+            meta.put(of, [FILES, ...key, index] satisfies FileKey);
+          }
+          return;
+        }
+        let bytes = await bytesIn(meta);
+        for (const row of part.rows) {
+          if (await request(store.getKey(row.k))) continue;
+          store.put(row);
+          bytes += row.n;
+          // What names what is looked for again as it is needed (`link`).
+          await note(store, meta, row, []);
+        }
+        countBytes(meta, bytes);
+      }),
+    );
   }
 
   private async resealAll(previous: CryptoKey, drops: boolean): Promise<void> {
@@ -4194,7 +4520,10 @@ export class History {
     const done = this.work.then(job);
     this.work = done.catch((error: unknown) => {
       if (error instanceof StaleKey) this.onStale();
-      else console.error(`moose: couldn't ${what} kept on this device:`, error);
+      else {
+        console.error(`moose: couldn't ${what} kept on this device:`, error);
+        this.broke(error);
+      }
     });
     return done;
   }
@@ -4507,6 +4836,93 @@ async function openKeyed(key: CryptoKey, rows: Row[], older: CryptoKey | null): 
     console.warn(`moose: ${rows.length - messages.length} kept messages didn't open and aren't shown`);
   }
   return messages;
+}
+
+function openMessages(): Promise<Connection> {
+  return Connection.open(HISTORY_DB, (db) => {
+    db.createObjectStore(MESSAGES, { keyPath: "k" }).createIndex("t", "t");
+    db.createObjectStore(META);
+  });
+}
+
+/// How many rows are read at a time out of a damaged database.
+const RESCUE_ROWS = 200;
+/// The same of what lies beside them, a picture among it.
+const RESCUE_NOTES = 20;
+/// The bytes of a row written, and taken back, to see that one can be.
+const ROW_TRIED = 4_000;
+const soon = <T>(promise: Promise<T>) => inTime(promise, RESCUE_READ_MS);
+
+/// Gives `take` what of `store` in `range` can be read, about `count` at a
+/// time, until it answers false. Where the reading breaks off, it goes on
+/// from the other end, and then by the messages' times, whose list lies
+/// apart. Answers whether all of it could be read. Throws where the browser
+/// says something else than damage, or nothing.
+async function readOut<T>(
+  db: Connection,
+  store: string,
+  range: IDBKeyRange | null,
+  count: number,
+  take: (found: [IDBValidKey, T][]) => Promise<boolean>,
+): Promise<boolean> {
+  const ask = <R>(run: (s: IDBObjectStore) => IDBRequest) => soon(transaction(db, "readonly", (tx) => request<R>(run(tx.objectStore(store)))));
+  const orNull = <R>(asked: Promise<R>) =>
+    asked.catch((error: unknown) => {
+      if (!saysDamage(error)) throw error;
+      return null;
+    });
+  let whole = true;
+  /// What `keys` hold: at once, or each by itself where that breaks off.
+  const values = async (keys: IDBValidKey[]): Promise<[IDBValidKey, T][]> => {
+    const all = await orNull(ask<T[]>((s) => s.getAll(IDBKeyRange.bound(keys[0], keys[keys.length - 1]))));
+    if (all?.length === keys.length) return keys.map((key, i) => [key, all[i]]);
+    const found: [IDBValidKey, T][] = [];
+    for (const key of keys) {
+      const value = await orNull(ask<T | undefined>((s) => s.get(key)));
+      if (value === null || value === undefined) whole = false;
+      else found.push([key, value]);
+    }
+    return found;
+  };
+  const past = (key: IDBValidKey) => (range ? IDBKeyRange.bound(key, range.upper, true, range.upperOpen) : IDBKeyRange.lowerBound(key, true));
+  let last: IDBValidKey | null = null;
+  for (;;) {
+    const from: IDBKeyRange | null = last === null ? range : past(last);
+    const keys: IDBValidKey[] | null = await orNull(ask<IDBValidKey[]>((s) => s.getAllKeys(from, count)));
+    if (keys === null) break;
+    if (keys.length === 0) return whole;
+    if (!(await take(await values(keys)))) return whole;
+    last = keys[keys.length - 1];
+  }
+  /// The keys a cursor over `of` still gives, which aren't had yet.
+  const had = new Set<string>();
+  const walk = async (of: (s: IDBObjectStore) => IDBObjectStore | IDBIndex, within: IDBKeyRange | null, direction: IDBCursorDirection) => {
+    const keys: IDBValidKey[] = [];
+    await orNull(
+      transaction(db, "readonly", async (tx) => {
+        let cursor = await soon(request<IDBCursor | null>(of(tx.objectStore(store)).openKeyCursor(within, direction)));
+        while (cursor) {
+          const key = cursor.primaryKey;
+          const name = JSON.stringify(key);
+          if ((last === null || indexedDB.cmp(key, last) > 0) && !had.has(name)) {
+            had.add(name);
+            keys.push(key);
+          }
+          cursor.continue();
+          cursor = await soon(request<IDBCursor | null>(cursor.request as IDBRequest));
+        }
+      }),
+    );
+    for (const key of keys) {
+      const value = await orNull(ask<T | undefined>((s) => s.get(key)));
+      if (value !== null && value !== undefined && !(await take([[key, value]]))) return false;
+    }
+    return true;
+  };
+  const rest = last === null ? range : past(last);
+  for (const direction of ["next", "prev"] as const) if (!(await walk((s) => s, rest, direction))) return false;
+  if (store === MESSAGES) for (const direction of ["next", "prev"] as const) await walk((s) => s.index("t"), null, direction);
+  return false;
 }
 
 /// Reads the rows of `store` in `range`, in key order.

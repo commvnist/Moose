@@ -227,6 +227,7 @@ const screen: Screen = {
   stuckIn: [],
   warning: null,
   warningEnds: false,
+  repairable: null,
   storageFails: false,
   signIn: null,
   startedOver: false,

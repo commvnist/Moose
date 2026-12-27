@@ -680,3 +680,20 @@ test("a sign-in that was over before the person said it wasn't theirs isn't said
     await page.unroute(/\/assets\/worker-[\w-]+\.js$/);
   }
 });
+
+for (const [repairable, saved, said] of [
+  ["torn", 3, "3 messages were saved."],
+  ["torn", 1, "1 message was saved."],
+  ["shut", 0, "None of the old messages could be read."],
+  ["torn", null, "All messages kept on this device can be read again."],
+] as const) {
+  test(`damaged messages are repaired from their warning, and it says how that went (${repairable}, ${saved})`, async ({ page }) => {
+    await open(page, { warning: "The messages kept on this device are damaged.", repairable }, { repairMessages: saved });
+    await page.getByRole("button", { name: "Repair…" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog).toContainText(repairable === "torn" ? "saves those that can still be read" : "none of them can be saved");
+    await dialog.getByRole("button", { name: "Repair" }).click();
+    await expect(dialog.getByRole("status")).toContainText(said);
+    await expect(dialog.getByRole("button", { name: "Done" })).toBeVisible();
+  });
+}

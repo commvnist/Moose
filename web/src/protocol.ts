@@ -444,6 +444,10 @@ export type Request =
   | { op: "lockLeftSeen" }
   /// The person has read the warning that `warningEnds` says ends so.
   | { op: "warningDone" }
+  /// Makes the kept messages anew where they are damaged (`repairable`), with
+  /// what can still be read. Answers how many that is, null where nothing was
+  /// damaged after all. The page is to be reloaded then.
+  | { op: "repairMessages" }
   /// Has what this device holds of the vault's `items`, which `lacking`
   /// named, count as the newest.
   | { op: "useListsHere"; items: string[] }
@@ -1436,6 +1440,10 @@ export interface Screen {
   warning: string | null;
   /// `warning` tells of something that is over, and goes once read.
   warningEnds: boolean;
+  /// `warning` says that the messages kept on this device are damaged, which
+  /// `repairMessages` mends: "torn", some of them can perhaps be read still;
+  /// "shut", none can.
+  repairable: "torn" | "shut" | null;
   /// `warning` says that nothing can be stored on this device, so the app
   /// connects to no server for now.
   storageFails: boolean;

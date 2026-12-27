@@ -103,6 +103,7 @@ import { channelPlace } from "./levels";
 import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from "./PlaceMenu";
 import { FriendSetting } from "./Befriend";
 import { useRestartable } from "./restart";
+import { RepairMessages } from "./RepairMessages";
 import { ChangeKeys, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { time } from "./dates";
 import { InviteDialog } from "./Invites";
@@ -4145,7 +4146,7 @@ function AccountWarning({ screen }: { screen: Screen }) {
   const close = () => setOpen(null);
   const address = screen.home?.address;
   const signIn = address ? screen.signIn : null;
-  const { warning } = screen;
+  const { warning, repairable } = screen;
   const lacking = screen.home?.lacking;
   useNotice(
     !!warning && {
@@ -4156,6 +4157,7 @@ function AccountWarning({ screen }: { screen: Screen }) {
       actions: [
         ...(screen.warningEnds ? [{ label: "OK", run: () => client.request({ op: "warningDone" }) }] : []),
         ...(screen.warningEnds && lacking ? [{ label: "Use what this device has…", run: () => useListsHere(lacking) }] : []),
+        ...(repairable ? [{ label: "Repair…", dialog: (close: () => void) => <RepairMessages of={repairable} onClose={close} /> }] : []),
         ...(signIn ? [{ label: signIn === "anew" ? "Make it again…" : "Sign in again…", run: () => setOpen(signIn) }] : []),
         ...(signIn && screen.startedOver ? [{ label: "Start fresh…", run: () => setOpen("fresh") }] : []),
       ],

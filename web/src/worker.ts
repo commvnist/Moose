@@ -230,6 +230,7 @@ import {
   type Held,
   type WrittenBy,
   type WrittenChanges,
+  type Damage,
   type BlockedEntry,
 } from "./store";
 import { legible } from "./legible";
@@ -1536,7 +1537,7 @@ async function takeTrial(trial: Trial): Promise<boolean> {
   if (!news.some(({ way }) => way.kind === "account" || way.kind === "pin")) return false;
   const first = !at.isLockSet();
   try {
-    await at.startKeeping(news, { blob: trial.system.blob, hash: trial.system.hash }, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, proof, homeLock());
+    await at.startKeeping(news, { blob: trial.system.blob, hash: trial.system.hash }, keptForLock(), at.isRemote() ? homeLock() : null, proof, homeLock());
   } finally {
     // Also where it failed with the messages still to be sealed again, which
     // the next start goes on with: the lock is the new one then.
@@ -1562,7 +1563,7 @@ async function renewAccountWay(item: string) {
     pin: at.way("pin") ? "keep" : null,
     account: { secret, way: { kind: "account", item } },
   };
-  await at.relock({ kind: "system", secret: system }, next, history ?? KEEP_HISTORY, null, homeLock());
+  await at.relock({ kind: "system", secret: system }, next, keptForLock(), null, homeLock());
   noteOwnKey({ item, secret });
   lockChannel.postMessage("changed");
 }
@@ -1734,7 +1735,7 @@ async function setLock(request: Extract<Request, { op: "lockSet" }>) {
   // Remote wipe stays as it is unless asked, and goes with the lock.
   const remote = (request.remote ?? store.isRemote()) && !!(pin || passkey);
   try {
-    await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock());
+    await store.relock(proof, { pin, passkey }, keptForLock(), remote ? homeLock() : null, homeLock());
   } catch (error) {
     if (isFull(error) && store.isUnfinished()) {
       throw new Problem("This device is full. The lock is set, but part of what's stored here still opens without it. Free up some space, then open the app again.");
@@ -1761,7 +1762,7 @@ async function setFinger({ current, finger }: Extract<Request, { op: "lockFinger
     way = { secret: await fingerSecret(phoneBytes(finger.opened), salt), way: { kind: "finger", sealed, salt } };
   }
   await at
-    .relock(proof, { ...at.asIs(), finger: way }, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, homeLock())
+    .relock(proof, { ...at.asIs(), finger: way }, keptForLock(), at.isRemote() ? homeLock() : null, homeLock())
     .catch((error: unknown) => lockFailure(error, proof));
   wakeAll();
   lockChannel.postMessage("changed");
@@ -1825,7 +1826,7 @@ async function setKept({ current, pin, asks, remote: wanted }: Extract<Request, 
   else if (!set && typed && pin === "keep" && (asks || typed.kind === "pin")) next[typed.kind] = "keep";
   const remote = asks && (wanted ?? at.isRemote());
   await at
-    .relock(proof, next, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock(), seal)
+    .relock(proof, next, keptForLock(), remote ? homeLock() : null, homeLock(), seal)
     .catch((error: unknown) => lockFailure(error, proof));
   accountProof = null;
   wakeAll();
@@ -1853,7 +1854,7 @@ async function stopSystem(current: { pin: string } | undefined) {
     await persist();
   }
   await at
-    .relock(proof, next, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, homeLock(), null)
+    .relock(proof, next, keptForLock(), at.isRemote() ? homeLock() : null, homeLock(), null)
     .catch((error: unknown) => lockFailure(error, proof));
   noteOwnKey(null);
   wakeAll();
@@ -1892,6 +1893,7 @@ function emptyScreen(host: string): Screen {
     stuckIn: [],
     warning: null,
     warningEnds: false,
+    repairable: null,
     storageFails: false,
     signIn: null,
     startedOver: false,
@@ -2638,6 +2640,7 @@ function pushNow() {
     signIn: signInAgain(),
     storageFails: storageWarning !== null,
     warningEnds: accountWarning() !== null && accountWarning() === olderWarning(),
+    repairable: accountWarning() === KEPT_DAMAGED ? damage : null,
     startedOver: !!listWarning && startedOver && !inHome(),
     // With no community shown (none at home), Home is.
     atHome: atHome || !(saved?.servers[active] || waiting.has(active)),
@@ -11397,6 +11400,52 @@ let keepWarning: string | null = null;
 const KEEP_FAILS = "New messages can't be stored on this device right now. Free some space on it, then open the app again.";
 const KEEPS_NONE =
   "Messages can't be stored on this device right now. They are kept until the app is opened again; close it everywhere on this device, then open it again.";
+/// What is wrong with the kept messages, where that is damage, which only
+/// the person mends (`repairMessages`).
+let damage: Damage | null = null;
+let looksForDamage = false;
+const KEPT_DAMAGED = "The messages kept on this device are damaged, and new ones can't be added. Repair them to go on.";
+
+/// Looks whether using the kept messages failed with `error` because they
+/// are damaged, and then says so.
+async function lookForDamage(error: unknown) {
+  if (damage || looksForDamage || !store) return;
+  looksForDamage = true;
+  try {
+    damage = await store.damage(error);
+  } catch (e) {
+    if (e instanceof StaleKey) stale();
+    else console.error("moose: couldn't tell whether the kept messages are damaged:", e);
+  } finally {
+    looksForDamage = false;
+  }
+  if (!damage) return;
+  keepWarning = KEPT_DAMAGED;
+  push();
+}
+
+/// Makes the kept messages anew with what can still be read of them, as the
+/// person asked. The page starts again after it, and what comes meanwhile
+/// waits beside the account until then. Answers how many were saved; null
+/// where nothing was damaged after all.
+async function repairMessages(): Promise<number | null> {
+  if (!damage || !saved) throw new Problem("There's nothing to repair. Reload the page to see how things stand.");
+  if (await othersRun()) throw new Problem("Moose is open elsewhere on this device. Close it there, then try again. Nothing was deleted.");
+  if (history) {
+    await history.idle();
+    held = globalStore().holdInstead();
+    history = null;
+  }
+  return globalStore().repairHistory(othersRun);
+}
+
+/// The kept messages, for a change of the device's lock, which seals them
+/// again: that can't end while they are damaged.
+function keptForLock(): History | boolean {
+  if (damage) throw new Problem("The messages kept on this device are damaged. Repair them first: Moose shows how in the notice at the top.");
+  return history ?? KEEP_HISTORY;
+}
+
 /// The drafts and messages not sent that were set aside and the person
 /// hasn't read of.
 let asideNames: string[] = [];
@@ -16178,9 +16227,10 @@ const HISTORY_WAIT_MS = 5000;
 
 async function openHistory(): Promise<History> {
   const opened = await globalStore().openHistory(stale, (failing) => {
-    keepWarning = failing ? KEEP_FAILS : null;
+    keepWarning = damage ? KEPT_DAMAGED : failing ? KEEP_FAILS : null;
     push();
   });
+  opened.broke = (error) => void lookForDamage(error);
   opened.over = overAt;
   opened.linked = (place, channel) => {
     const k = placeKnown(place.where);
@@ -16251,16 +16301,19 @@ async function openAccount(step?: string): Promise<Opened> {
       },
     );
     if (forgotten) {
+      let failed: unknown = null;
       history = await (raw ? openHistory() : within(openHistory(), HISTORY_WAIT_MS)).catch((error: unknown) => {
         if (error instanceof StaleKey) throw error;
         console.error("moose: couldn't open the kept messages:", error);
+        failed = error;
         return null;
       });
       // The account goes on without them, and what comes waits beside it.
       // Making an account here deletes one that is damaged.
       if (raw && !history) {
-        keepWarning = KEEPS_NONE;
+        keepWarning = isFull(failed) ? KEEP_FAILS : KEEPS_NONE;
         held = await store.hold(true);
+        void lookForDamage(failed);
       }
     } else {
       keepWarning = KEEPS_NONE;
@@ -17153,6 +17206,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "latest":
       await reading(request)?.rest();
       return null;
+    case "repairMessages":
+      return repairMessages();
     case "warningDone":
       if (saved?.olderLists) saved.olderLists.done = true;
       await persist();

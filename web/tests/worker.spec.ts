@@ -4052,6 +4052,127 @@ test("a message tried again gives back the room of its files where one of them f
   expect(await one.worker.evaluate(() => (globalThis as any).givenUp)).toBe(2);
 });
 
+/// Has the messages' database say it is damaged until it is deleted: it
+/// doesn't open ("shut"), or the message `torn` can't be read. `stops`: what
+/// a repair does to it never ends, once it was deleted or before.
+const damaged = ({ worker }: Tab, torn: number | "shut", stops: "after" | "before" | null = null) =>
+  worker.evaluate(
+    ([torn, stops]) => {
+      let bad = true;
+      const broken = () => {
+        const failed: any = { error: new DOMException("Internal error.", "UnknownError") };
+        setTimeout(() => failed.onerror?.());
+        return failed;
+      };
+      const open = indexedDB.open.bind(indexedDB);
+      indexedDB.open = (name: string, version?: number) => (bad && torn === "shut" && name === "moose-history" ? broken() : open(name, version));
+      const drop = indexedDB.deleteDatabase.bind(indexedDB);
+      indexedDB.deleteDatabase = (name: string) => {
+        if (name !== "moose-history") return drop(name);
+        (globalThis as any).deletes = true;
+        if (stops === "before") return {} as IDBOpenDBRequest;
+        bad = false;
+        const deleting = drop(name);
+        return stops ? ({} as IDBOpenDBRequest) : deleting;
+      };
+      if (torn === "shut") return;
+      for (const how of ["get", "getAll"] as const) {
+        const real = IDBObjectStore.prototype[how] as any;
+        (IDBObjectStore.prototype as any)[how] = function (this: IDBObjectStore, of: any, ...more: unknown[]) {
+          const covers = (key: unknown[]) => (of instanceof IDBKeyRange ? of.includes(key) : !of || indexedDB.cmp(of, key) === 0);
+          const its = bad && this.name === "messages" && covers(["here.example/7", "root 7", 1, torn]);
+          return its ? broken() : real.call(this, of, ...more);
+        };
+      }
+    },
+    [torn, stops] as const,
+  );
+const warns = ({ worker }: Tab): Promise<string | null> => worker.evaluate(() => (globalThis as any).inside.accountWarning());
+const repairs = ({ worker }: Tab): Promise<number | null | string> =>
+  worker.evaluate(() => (globalThis as any).inside.serve({ op: "repairMessages" }).catch((e: Error) => e.message));
+/// An account with three messages kept, in a tab whose database is damaged as
+/// `damaged` says.
+async function withDamage(context: BrowserContext, torn: number | "shut", stops: "after" | "before" | null = null): Promise<Tab> {
+  await device(context);
+  const before = await tab(context);
+  await says(before, HOME, { space: "7", events: [message(1, "one"), message(2, "two"), message(3, "three")] });
+  expect(await keeps(before)).toEqual(["one", "three", "two"]);
+  await save(before);
+  await before.page.close();
+  const app = await loaded(context);
+  await damaged(app, torn, stops);
+  expect(await starts(app)).toBe(true);
+  await expect.poll(() => warns(app), { timeout: 10_000 }).toContain("are damaged");
+  return app;
+}
+
+for (const [torn, saved, left] of [[2, 3, ["later", "meanwhile", "one", "three"]], ["shut", 0, ["later", "meanwhile"]]] as const) {
+  test(`damaged messages are made anew as the person asks, with ${saved} of 4 that can still be read`, async ({ context }) => {
+    const app = await withDamage(context, torn);
+    await says(app, HOME, { space: "7", events: [message(4, "meanwhile")] });
+    expect(await app.worker.evaluate(() => (globalThis as any).deletes)).toBeUndefined();
+    expect(await repairs(app)).toBe(saved);
+    // Until the page starts again it waits beside the account.
+    await says(app, HOME, { space: "7", events: [message(5, "later")] });
+    await expect.poll(() => shows(app)).toContain("later");
+    await save(app);
+    await app.page.close();
+    const next = await tab(context);
+    expect(await warns(next)).toBeNull();
+    await expect.poll(() => keeps(next)).toEqual(left);
+    // Found again as well.
+    if (saved > 0) {
+      const finds = () => next.worker.evaluate((where) => (globalThis as any).inside.kept().search([{ where, root: "root 7", channels: [1] }], "three", 10, () => true).then((r: any) => r.hits.length), ROOM);
+      await expect.poll(finds).toBe(1);
+    }
+    const kept = await next.worker.evaluate(async () => {
+      const db: IDBDatabase = await new Promise((done) => (indexedDB.open("moose").onsuccess = (e: any) => done(e.target.result)));
+      const asked = db.transaction("kv").objectStore("kv").getAllKeys();
+      return new Promise<unknown[]>((done) => (asked.onsuccess = () => (db.close(), done(asked.result))));
+    });
+    expect(kept.filter((key) => String(key).startsWith("rescue"))).toEqual([]);
+  });
+}
+
+for (const [stops, left] of [["before", ["one", "three", "two"]], ["after", ["one", "three"]]] as const) {
+  test(`a repair of the messages cut short ${stops} the old ones are deleted loses nothing that was saved`, async ({ context }) => {
+    test.setTimeout(30_000);
+    const app = await withDamage(context, 2, stops);
+    await app.worker.evaluate(() => void (globalThis as any).inside.serve({ op: "repairMessages" }).catch(() => {}));
+    await expect.poll(() => app.worker.evaluate(() => (globalThis as any).deletes), { timeout: 10_000 }).toBe(true);
+    await app.page.waitForTimeout(300);
+    await app.page.close();
+    // It goes on at the next start, by itself: the person asked for it.
+    const next = await tab(context);
+    await expect.poll(() => keeps(next)).toEqual(left);
+  });
+}
+
+test("damaged messages aren't touched while the app is open elsewhere, nor said to be damaged where the disk is only full", async ({ context }) => {
+  const app = await withDamage(context, 2);
+  const other = await context.newPage();
+  await other.goto(origin);
+  await other.evaluate(() => void navigator.locks.request("moose-tab-another", () => new Promise(() => {})));
+  expect(await repairs(app)).toContain("open elsewhere");
+  expect(await app.worker.evaluate(() => (globalThis as any).deletes)).toBeUndefined();
+  await other.close();
+  await app.page.close();
+
+  const full = await loaded(context);
+  await damaged(full, "shut");
+  await full.worker.evaluate(() => {
+    const real = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (this: IDBObjectStore, value: any, ...more: [IDBValidKey?]) {
+      if (!(value instanceof Uint8Array)) return real.call(this, value, ...more);
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    };
+  });
+  expect(await starts(full)).toBe(true);
+  await full.page.waitForTimeout(2_000);
+  expect(await warns(full)).toContain("can't be stored on this device right now");
+  expect(await repairs(full)).toContain("nothing to repair");
+});
+
 test("what a server has due in more than 24 days isn't looked at all the time until then", async ({ context }) => {
   await device(context);
   const app = await tab(context);
