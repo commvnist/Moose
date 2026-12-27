@@ -298,7 +298,7 @@ check "a download that is longer than it can be is stopped" "endless"
 
 # Backups from while the clock was wrong. They are named by the time.
 started="$(date -u '+%F %T UTC')"
-at() { date -u -d "$started $1" +%Y%m%dT%H%M%SZ; }
+at() { date -u -d "$started $(echo "$1" | sed 's/dayago/ days ago/')" +%Y%m%dT%H%M%SZ; }
 made() { rm -rf "$DIR/backups"; for t in "$@"; do mkdir -p "$DIR/backups/$(at "$t")"; echo x > "$DIR/backups/$(at "$t")/postgres.dump"; done; }
 there() { [ "$(backups | wc -l)" = "$1" ] || { backups; return 1; }; }
 made '3 years' '1 day ago' '2 days ago'
@@ -306,10 +306,11 @@ later="$(at '3 years')"
 check "a backup from while the clock was ahead isn't taken for the newest" "[ \"\$(backups | tail -n 1)\" = '$(at '1 day ago')' ] && [ \"\$(newest_first | tail -n 1)\" = '$later' ]"
 drop_old_backups
 check "it stays while there are few" "there 3"
+# 7 days, and of 4 weeks those that these days leave out: 2 or 3.
 # shellcheck disable=SC2046 # a time in each word
 made 3years $(for n in $(seq 40); do echo "${n}dayago"; done)
 drop_old_backups
-check "and goes when the others are enough" "[ ! -d '$DIR/backups/$later' ] && [ \"\$(backups | tail -n 1)\" = '$(at '1 day ago')' ] && [ \"\$(backups | wc -l)\" -ge 10 ]"
+check "and goes when the others are enough" "[ ! -d '$DIR/backups/$later' ] && [ \"\$(backups | tail -n 1)\" = '$(at '1 day ago')' ] && [ \"\$(backups | wc -l)\" -ge 9 ]"
 made '6 years' '6 years 1 hour' '6 years 1 day' now
 drop_old_backups
 check "with the clock behind, a new one is the newest and no other goes for it" "there 4 && ! is_to_come \"\$(backups | tail -n 1)\""
