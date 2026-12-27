@@ -783,6 +783,26 @@ ipcMain.handle("moose:forget-server", (event, /** @type {unknown} */ origin) => 
   if (from && from.protocol === "moose-app:" && from.host === "setup" && typeof origin === "string") forgetServer(origin);
 });
 
+/// How exactly a disk keeps a file's time, at worst (FAT).
+const FILE_TIME_MS = 2_000;
+
+/// A file couldn't be written to its end, as on a full disk. What is there of
+/// it goes, as by its name it would pass for the whole.
+async function notSaved(/** @type {string} */ file, /** @type {number} */ since) {
+  try {
+    // Not one from before, which it couldn't even begin to replace.
+    if (file && (await stat(file)).mtimeMs >= since) await rm(file);
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") console.error(`couldn't remove a file that was saved only in part: ${error}`);
+  }
+  await dialog.showMessageBox({
+    type: "warning",
+    buttons: ["OK"],
+    message: file ? `${path.basename(file)} wasn't saved` : "The file wasn't saved",
+    detail: "The disk may be full, or the folder may not be there any more. Make room or choose another folder, and save it again.",
+  });
+}
+
 /// The page asked to come to the front, as when a notification is clicked:
 /// for that Chromium only raises a window, and not one that is in the tray.
 ipcMain.handle("moose:to-front", (event) => {
@@ -1195,6 +1215,7 @@ if (!app.requestSingleInstanceLock()) {
       // Asked by Electron, as a dialog of ours that waits here would hold up
       // every request of the page until it is answered.
       item.setSaveDialogOptions({ title: "Save File", defaultPath: path.join(app.getPath("downloads"), item.getFilename()) });
+      item.once("done", (_event, state) => state === "interrupted" && !quitting && void notSaved(item.getSavePath(), item.getStartTime() * 1000 - FILE_TIME_MS));
     });
   });
   app.on("second-instance", (_event, argv) => {
