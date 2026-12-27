@@ -10900,7 +10900,7 @@ function expectAnswer(c: Conn, ws: WebSocket) {
 
 /// The network is back, or the device awake: connects at once where a wait
 /// is left from before, and asks whether the open connections still work.
-function networkBack() {
+function networkBack(within = ANSWER_BACK_MS) {
   for (const c of allConns()) {
     if (c.socket) {
       if (c.socket.readyState !== WebSocket.CONNECTING) continue;
@@ -10915,9 +10915,9 @@ function networkBack() {
     c.backoff = 1000;
     connect(c);
   }
-  sayWhere(() => true, ANSWER_BACK_MS);
+  sayWhere(() => true, within);
 }
-addEventListener("online", networkBack);
+addEventListener("online", () => networkBack());
 
 /// A server wakes a device whose connection ends before its app said
 /// something after a message (crates/server/src/missed.rs), so the app does,
@@ -17336,7 +17336,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // The call's own connection broke and is back, so the network may be
       // another: the browser doesn't always say so, and without the server
       // the call gets no new keys.
-      if (request.op === "callRoom" && request.back) sayWhere(() => true, ANSWER_CALL_MS);
+      if (request.op === "callRoom" && request.back) networkBack(ANSWER_CALL_MS);
       return null;
     }
     case "callNote": {

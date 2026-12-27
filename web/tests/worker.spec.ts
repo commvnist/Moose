@@ -2788,6 +2788,30 @@ test("a call that is back asks at once whether its server still answers, on what
   expect(await tells(true)).toEqual({ waited: 1, closed: true });
 });
 
+test("a call that is back has a connection that waits, or was begun before, made at once", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await expect.poll(() => connections(app, HOME)).toBe(1);
+  const back = (drops: boolean) =>
+    app.worker.evaluate(
+      async ([home, drops]) => {
+        const g = globalThis as any;
+        const c = g.inside.conns.get(home);
+        c.session.call_room = () => {};
+        c.backoff = 30_000;
+        if (drops) c.socket.onclose({ code: 1006, reason: "" });
+        await new Promise((done) => setTimeout(done, 300));
+        await g.inside.serve({ op: "callRoom", where: home, channel: 1, devices: [], back: true });
+      },
+      [HOME, drops] as const,
+    );
+  await back(true);
+  await expect.poll(() => connections(app, HOME)).toBe(2);
+  // That one is still being made.
+  await back(false);
+  await expect.poll(() => connections(app, HOME), { timeout: 5_000 }).toBe(3);
+});
+
 test("a connection that still sends what waits isn't taken for a dead one", async ({ context }) => {
   await device(context);
   const app = await tab(context);
