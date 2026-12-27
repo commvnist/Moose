@@ -10314,6 +10314,9 @@ function sayWhere(due: (c: Conn) => boolean, within = ANSWER_MS) {
 /// sent, looked at each `DRAIN_MS`.
 const ANSWER_MS = 160_000;
 const ANSWER_BACK_MS = 10_000;
+/// The same where a call's own connection was just made again: the network
+/// carries, and without its new keys the call is silent.
+const ANSWER_CALL_MS = 4_000;
 const DRAIN_MS = 5_000;
 
 /// Closes `ws`, just asked something, unless anything comes over it in time,
@@ -16490,7 +16493,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // The call's own connection broke and is back, so the network may be
       // another: the browser doesn't always say so, and without the server
       // the call gets no new keys.
-      if (request.op === "callRoom" && request.back) sayWhere(() => true, ANSWER_BACK_MS);
+      if (request.op === "callRoom" && request.back) sayWhere(() => true, ANSWER_CALL_MS);
       return null;
     }
     case "callNote": {

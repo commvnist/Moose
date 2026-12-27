@@ -2425,7 +2425,7 @@ test("a call that is back asks at once whether its server still answers, on what
         socket.readyState = 1;
         const { setTimeout: wait } = g;
         const waits: (() => void)[] = [];
-        g.setTimeout = (act: () => void, ms: number) => (ms === 10_000 ? waits.push(act) : wait(act, ms));
+        g.setTimeout = (act: () => void, ms: number) => (ms === 4_000 ? waits.push(act) : wait(act, ms));
         g.inside.conns.get(home).session.call_room = () => {};
         await g.inside.serve({ op: "callRoom", where: home, channel: 1, devices: [], back });
         await new Promise((done) => wait(done, 100));
