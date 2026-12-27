@@ -29,6 +29,9 @@ if MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$WORK/damaged" -
     echo "FAIL a damaged backup was put back"; exit 1
 fi
 check "a damaged backup is refused" "grep -q 'is damaged' '$WORK/outb2' && [ \"\$(query \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = after ]"
+echo AGE-SECRET-KEY-PQ-1QQQQ > "$WORK/some-key"
+if moose_here restore "$(basename "$backup")" --yes --key-file "$WORK/some-key" > "$WORK/outb2" 2>&1; then echo "FAIL a key was given and a backup put back that has none"; exit 1; fi
+check "a backup that isn't encrypted is refused where a key is given" "grep -q \"isn't encrypted.*Nothing was changed\" '$WORK/outb2' && [ \"\$(query \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = after ]"
 sleep 1
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" restore "$(basename "$backup")" --yes > "$WORK/outb3" 2>&1 || { cat "$WORK/outb3"; exit 1; }
 check "a restore brings the database and files back" "[ \"\$(query \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ] && (cd '$WORK/stack' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed"
@@ -274,4 +277,4 @@ MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" >
 check "a restore asks nothing about private mode, but says that strangers will see the server" "grep -q 'strangers will see it' '$WORK/outb5a' && grep -q 'sudo .* private on' '$WORK/outb5a'"
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
-ends_well backups 55
+ends_well backups 56

@@ -1998,6 +1998,7 @@ open_backup() { # open_backup <the backup's folder>
             warn "That key doesn't open this backup"
         done
     else
+        [ -z "$KEY_FILE" ] || fail "You named a key, but $1 isn't encrypted, so it isn't a backup that this key was made for. If it is the one you mean, give the command without --key-file. $SAFE"
         SETTINGS="$(cat "$1/.env")"
     fi
     [ -n "$(backup_setting MOOSE_DOMAIN)" ] || fail "The backup $1 is from 0.7.0 or earlier, or its .env was changed: it doesn't name its server as MOOSE_DOMAIN. This version can't read such a backup. $SAFE"
