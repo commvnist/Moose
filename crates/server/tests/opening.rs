@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use app::*;
 use common::*;
-use moose_client::{Engine, HOLDS_OPENED, Notice};
+use moose_client::{Engine, Event, HOLDS_OPENED, Notice};
 use moose_core::community::sign_vouch;
 use moose_core::encryption::GroupMode;
 use moose_core::permissions::Permissions;
@@ -41,8 +41,17 @@ fn view(channel: u64, allow: bool) -> Change {
 }
 
 async fn with_plans() -> Plans {
-    let (server, owner, mut owner_app, general) =
-        set_up(|c| c.group_mode = GroupMode::PerChannel).await;
+    let (server, owner, mut owner_app, general) = set_up(|c| {
+        c.group_mode = GroupMode::PerChannel;
+        // No LiveKit answers: a call's group needs only the settings.
+        c.livekit = Some(moose_server::config::LiveKitConfig {
+            public_url: "ws://127.0.0.1:9".into(),
+            api_url: "http://127.0.0.1:9".into(),
+            api_key: "moose".into(),
+            api_secret: "a-test-secret-of-at-least-32-chars".into(),
+        });
+    })
+    .await;
     let (mallory, bob) = (Person::new(), Person::new());
     let mut mallory_app = App::joining(&server, &mallory).await;
     let mut bob_app = App::joining(&server, &bob).await;
@@ -164,8 +173,28 @@ async fn opened() -> Plans {
         a.heard("before")
     })
     .await;
+    let plans = p.plans;
+    p = let_in(p, plans).await;
+
+    p.owner_app.say(plans, "secret");
+    // Other channels go on.
+    say(&mut p.owner_app, p.general, "lunch?", [&mut p.bob_app]).await;
+    p.owner_app = again(&p.server, p.owner_app).await;
+    let everyone = [&mut p.owner_app, &mut p.mallory_app, &mut p.bob_app];
+    run_for(Duration::from_secs(5), everyone).await;
+    for app in [&p.owner_app, &p.mallory_app, &p.bob_app] {
+        assert!(!app.heard("secret"));
+    }
+    // Nor does the owner's app give them the keys of what was said before.
+    assert!(!p.mallory_app.heard("before") && !p.bob_app.heard("before"));
+    p
+}
+
+/// The server takes Mallory's entry opening `channel` to everybody, and starts
+/// anew.
+async fn let_in(mut p: Plans, channel: u64) -> Plans {
     let mut admin = Client::login(&p.server, &p.owner).await.0;
-    let opening = admin.entry(&p.mallory.identity, view(p.plans, true)).await;
+    let opening = admin.entry(&p.mallory.identity, view(channel, true)).await;
     drop(admin);
     sqlx::query("INSERT INTO governance_log (space, sequence, hash, entry) VALUES (0, $1, $2, $3)")
         .bind(p.head as i64 + 1)
@@ -179,26 +208,16 @@ async fn opened() -> Plans {
     p.owner_app = again(&p.server, p.owner_app).await;
     p.mallory_app = again(&p.server, p.mallory_app).await;
     p.bob_app = again(&p.server, p.bob_app).await;
-    let (head, plans) = (p.head, p.plans);
+    let head = p.head;
     let everyone = [&mut p.owner_app, &mut p.mallory_app, &mut p.bob_app];
     run("the opening", everyone, |apps| {
         apps.iter().all(|a| a.head() == head)
     })
     .await;
-    let opening = p.owner_app.engine.opening(plans).unwrap();
-    assert_eq!(opening.by, p.mallory.id());
-
-    p.owner_app.say(plans, "secret");
-    // Other channels go on.
-    say(&mut p.owner_app, p.general, "lunch?", [&mut p.bob_app]).await;
-    p.owner_app = again(&p.server, p.owner_app).await;
-    let everyone = [&mut p.owner_app, &mut p.mallory_app, &mut p.bob_app];
-    run_for(Duration::from_secs(5), everyone).await;
-    for app in [&p.owner_app, &p.mallory_app, &p.bob_app] {
-        assert!(!app.heard("secret"));
+    if HOLDS_OPENED {
+        let opening = p.owner_app.engine.opening(channel).unwrap();
+        assert_eq!(opening.by, p.mallory.id());
     }
-    // Nor does the owner's app give them the keys of what was said before.
-    assert!(!p.mallory_app.heard("before") && !p.bob_app.heard("before"));
     p
 }
 
@@ -242,4 +261,73 @@ async fn what_waited_goes_on_once_the_owner_sets_who_sees_the_channel() {
     let others = [&mut p.mallory_app, &mut p.bob_app];
     run_for(Duration::from_secs(5), others).await;
     assert!(!p.mallory_app.heard("secret") && !p.bob_app.heard("secret"));
+}
+
+/// The keys `app` was given last for the call in `channel`, by whose they are.
+fn frame_keys(app: &App, channel: u64) -> Vec<(PublicKey, [u8; 16])> {
+    let given = app.events.iter().rev().find_map(|e| match e {
+        Event::CallKeys {
+            channel: c, keys, ..
+        } if *c == channel => Some(keys.iter().map(|k| (k.device, k.key)).collect()),
+        _ => None,
+    });
+    given.unwrap_or_default()
+}
+
+/// The owner is alone in a call as somebody comes into it whom the server let
+/// in: they never have the key the owner speaks with, and the owner's app
+/// leaves within seconds.
+#[tokio::test]
+async fn a_call_is_left_once_somebody_a_server_let_in_joins_it() {
+    if !HOLDS_OPENED {
+        return;
+    }
+    let mut p = with_plans().await;
+    let mut admin = Client::login(&p.server, &p.owner).await.0;
+    let talks = Change::CreateChannel(pb::CreateChannel {
+        kind: pb::ChannelKind::Voice.into(),
+        name: "talks".into(),
+        ..Default::default()
+    });
+    let entry = admin.entry(&p.owner.identity, talks).await;
+    let talks = admin.submit(entry).await.unwrap().sequence;
+    let entry = admin.entry(&p.owner.identity, view(talks, false)).await;
+    p.head = admin.submit(entry).await.unwrap().sequence;
+    drop(admin);
+    let head = p.head;
+    let everyone = [&mut p.owner_app, &mut p.mallory_app, &mut p.bob_app];
+    run("the call's channel", everyone, |apps| {
+        apps.iter().all(|a| a.head() == head)
+    })
+    .await;
+    let mut p = let_in(p, talks).await;
+
+    let (owner, mallory) = (&mut p.owner_app, &mut p.mallory_app);
+    let (me, them) = (owner.engine.device_key(), mallory.engine.device_key());
+    owner.engine.join_call(talks, "", owner.clock());
+    owner.engine.call_room(talks, &[me], owner.clock());
+    run_for(Duration::from_secs(1), [&mut *owner, &mut *mallory]).await;
+    let mine = |app: &App| {
+        let mut keys = frame_keys(app, talks).into_iter();
+        keys.find(|(d, _)| *d == me).map(|(_, key)| key)
+    };
+    let spoken_with = mine(owner).unwrap();
+
+    mallory.engine.join_call(talks, "", mallory.clock());
+    mallory
+        .engine
+        .call_room(talks, &[me, them], mallory.clock());
+    owner.engine.call_room(talks, &[me, them], owner.clock());
+    let left = |app: &App| {
+        let left = |e: &Event| matches!(e, Event::CallLeft { channel, .. } if *channel == talks);
+        app.events.iter().any(left)
+    };
+    let began = std::time::Instant::now();
+    while !left(owner) && began.elapsed() < Duration::from_secs(20) {
+        run_for(Duration::from_millis(20), [&mut *owner, &mut *mallory]).await;
+        assert_ne!(mine(mallory), Some(spoken_with));
+    }
+    println!("left after {:?}: {}", began.elapsed(), left(owner));
+    assert!(left(owner), "still in the call with them");
+    assert!(began.elapsed() < Duration::from_secs(5));
 }
