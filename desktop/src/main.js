@@ -38,7 +38,7 @@ import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf } from "./setup/routes.js";
 import { freeSpace } from "./space.js";
-import { LEAST, sizeOn } from "./size.js";
+import { inSight, LEAST, sizeOn } from "./size.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
 import { FILE_MS, Installs, ownFile, UPDATED_ARG } from "./install.js";
@@ -803,6 +803,13 @@ async function notSaved(/** @type {string} */ file, /** @type {number} */ since)
   });
 }
 
+/// The screen the window was on may be gone since it was hidden.
+function toSight(/** @type {BrowserWindow} */ window) {
+  if (inSight(window.getBounds(), screen.getAllDisplays().map((one) => one.bounds))) return;
+  const { x, y } = screen.getPrimaryDisplay().workArea;
+  window.setPosition(x, y);
+}
+
 /// The page asked to come to the front, as when a notification is clicked:
 /// for that Chromium only raises a window, and not one that is in the tray.
 ipcMain.handle("moose:to-front", (event) => {
@@ -810,6 +817,7 @@ ipcMain.handle("moose:to-front", (event) => {
   const window = BrowserWindow.fromWebContents(event.sender);
   if (!window) return;
   if (window.isMinimized()) window.restore();
+  toSight(window);
   window.show();
 });
 
@@ -1110,6 +1118,7 @@ if (!app.requestSingleInstanceLock()) {
   reveal = () => {
     if (!win) return open(start());
     if (win.isMinimized()) win.restore();
+    toSight(win);
     win.show();
     win.focus();
   };

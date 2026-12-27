@@ -116,6 +116,22 @@ test("a page that hangs is asked about while it does, and opened anew at the per
   await app.close();
 });
 
+test("a window whose screen is gone comes back to one that is there", async () => {
+  const { app } = await launch(home({ closeToTray: true }));
+  await expect.poll(() => seen(app)).toBe(true);
+  const at = () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getPosition());
+  await app.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    window.setPosition(9000, 9000);
+    window.close();
+  });
+  await expect.poll(at).toEqual([9000, 9000]);
+  await app.evaluate(({ app }) => app.emit("second-instance", {}, []));
+  await expect.poll(at).toEqual([0, 0]);
+  expect(await seen(app)).toBe(true);
+  await app.close();
+});
+
 test("a file that couldn't be saved whole is told of and leaves nothing that passes for it", async () => {
   const dir = home();
   const { app } = await launch(dir);
