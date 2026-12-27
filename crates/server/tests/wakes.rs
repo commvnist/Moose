@@ -1244,3 +1244,38 @@ async fn a_device_that_came_back_through_its_home_is_not_woken() {
     r.browser.none().await;
     r.browser.none().await;
 }
+
+/// Whoever sends an item again tells its recipient's open apps, and rings no
+/// phone: anyone could keep one ringing so.
+#[tokio::test]
+async fn an_item_sent_again_rings_no_phone() {
+    use moose_core::inbox::{Kind, sign_item};
+    let server = TestServer::start_configured(fresh_database().await, |c| {
+        c.push_any_endpoint = true;
+    })
+    .await;
+    let bob = Person::new();
+    Client::login(&server, &bob).await;
+    make_home_account(&server, &bob, "bob").await;
+    let http = reqwest::Client::new();
+    let alice = Person::new();
+    let post = async || {
+        let kind = Kind::FriendRequest { dms_at_home: false };
+        let document = alice.document(1, vec![]);
+        let item = sign_item(&alice.identity, document, [1; 16], bob.id(), now(), kind);
+        let url = format!("http://{}/v1/inbox/bob", server.addr);
+        let posted = http
+            .post(url)
+            .json(&json!({ "item": B64.encode(item.encode_to_vec()) }));
+        assert_eq!(posted.send().await.unwrap().status(), 204);
+    };
+    let (mut rings, _) = subscribed(&server, "bob").await;
+    post().await;
+    rings.next().await;
+    // A new one: one phone rings only every 30 seconds.
+    let (mut stays, _) = subscribed(&server, "bob").await;
+    for _ in 0..3 {
+        post().await;
+    }
+    stays.none().await;
+}

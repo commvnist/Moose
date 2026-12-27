@@ -105,6 +105,14 @@ Servers
 - **A device whose disk runs completely full** can lose what Moose stored on it,
   as with earlier versions. Keep a few GB free and your recovery key at hand. A
   repair is being tested for the next version.
+- **After a community moved to another server twice in a row** because servers
+  failed, up to a week of messages the server in between never had can be
+  missing on the second. The first server, once back, still has them.
+- **A server you connected to a database through a pooler of your own** may not
+  start, if the pooler refuses settings it doesn't know. The installed setup has
+  none.
+- **In a call,** when the network changes several times within half a minute, it
+  can take up to 30 seconds to notice a connection that is gone.
 
 ## [0.17.1] - 2026-12-26
 
