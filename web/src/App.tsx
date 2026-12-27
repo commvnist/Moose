@@ -4428,10 +4428,16 @@ function Conversation({
     [all, me, online, blocked],
   );
   const rootId = community?.root ?? null;
-  const root = useMemo(
+  const found = useMemo(
     () => (rootId === null ? null : (shownAll.find((s) => s.message.id === rootId)?.message ?? null)),
     [shownAll, rootId],
   );
+  // Deleted while its thread is open, that stays, with what was being
+  // written in it: the channel in its place would take those words.
+  const stood = useRef<ChatMessage | null>(null);
+  if (found) stood.current = found;
+  const root = found ?? (rootId === null ? null : stood.current);
+  const threadGone = !!root && !found;
   const forum = channel.forum && !root;
   const threaded = !!community;
   const span = root ? null : (screen.spans[channel.id] ?? null);
@@ -4520,7 +4526,9 @@ function Conversation({
   const mayPin = threaded && community.pins !== null && channel.canManageMessages && !readOnly;
   const counts = useMemo(() => (threaded && !root ? replyCounts(all) : undefined), [threaded, root, all]);
   const held = peer?.keyChange?.hold === true;
-  const maySend = channel.canSend && !readOnly && !held;
+  // A thread whose first message isn't here yet takes nothing: it would go
+  // to the channel.
+  const maySend = channel.canSend && !readOnly && !held && (rootId === null || !!found);
   const mayAttach = maySend && channel.canAttach;
   const ready = screen.ready.includes(channel.id);
   const awaits = screen.awaits[channel.id];
@@ -5049,7 +5057,7 @@ function Conversation({
               editing={editing}
               empty={
                 <div className="empty">
-                  {nothingHere(`This is the start of ${peer ? `your conversation with ${here}` : here}. Say hello!`)}
+                  {threadGone ? THREAD_GONE : nothingHere(`This is the start of ${peer ? `your conversation with ${here}` : here}. Say hello!`)}
                 </div>
               }
               onAsk={ask}
@@ -5130,6 +5138,10 @@ function Conversation({
                     ? "Its server can't be reached"
                     : held
                       ? "Paused: read the notice above"
+                      : threadGone
+                        ? "You can't reply here any more"
+                        : rootId !== null && !root
+                          ? "Opening the thread…"
                       : channel.canSend
                         ? `Message ${here}`
                         : heldBack === "approval"
@@ -5358,6 +5370,7 @@ const Post = memo(function Post({
   );
 });
 
+const THREAD_GONE = "This thread's first message isn't here any more.";
 const NO_MESSAGES: ChatMessage[] = [];
 const NONE_UNHIDDEN: ReadonlySet<string> = new Set();
 const NO_PINS: ThreadRef[] = [];

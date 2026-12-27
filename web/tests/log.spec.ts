@@ -191,6 +191,22 @@ test("one thing that can't be shown takes nothing else with it, and shows once i
   await expect(members.getByRole("button", { name: "Maren Holt" })).toBeVisible();
 });
 
+test("words for a thread stay out of the channel once the thread's first message is gone", async ({ page }) => {
+  await open(page, "n=30&kind=plain");
+  await page.locator('[data-message="30"]').hover();
+  await page.getByRole("button", { name: "Reply in thread" }).click();
+  const field = page.locator(".composer textarea");
+  await expect(field).toHaveAccessibleName("Reply in thread");
+  await field.fill("only for the thread");
+  await tell(page, (fake) => fake.remove(30));
+  await expect(field).toBeDisabled();
+  await expect(field).toHaveValue("only for the thread");
+  await expect(page.getByText("This thread's first message isn't here any more.")).toBeVisible();
+  await page.getByRole("navigation", { name: "Channels" }).getByRole("button", { name: "general" }).click();
+  await expect(field).toHaveAccessibleName("Message #general");
+  await expect(field).toHaveValue("");
+});
+
 test("a time past the days there are is still written, in a conversation and in a search", async ({ page }) => {
   await open(page, "n=30");
   await tell(page, (fake) => fake.arrive({ text: "from far away", serverTime: 1e15 }));
