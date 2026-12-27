@@ -605,6 +605,41 @@ test("a call goes back to the system's speaker where the browser has none by the
   await expect.poll(() => app.lk((lk) => lk.sink)).toBe("headset");
 });
 
+test("no microphone opens once the call is over, whatever the browser says of the one chosen", async ({ page }) => {
+  await devices(page, { microphone: "headset", noise: "off" }, { audioinput: ["default", "headset"], audiooutput: ["default"] });
+  const app = await open(page);
+  for (const inCall of [false, true]) {
+    const asks = () => app.lk((lk) => { lk.asking = new Promise((go) => (lk.go = go)); });
+    if (inCall) {
+      await ringing(app);
+      await asks();
+    } else {
+      await app.call();
+      await asks();
+      await token(app);
+    }
+    const before = inCall ? await app.lk((lk) => lk.captures) as number : 0;
+    // Captured anew with the noise suppression now chosen.
+    if (inCall) {
+      await page.evaluate(() => {
+        const key = "moose.voice";
+        const newValue = JSON.stringify({ microphone: "headset", noise: "standard" });
+        localStorage.setItem(key, newValue);
+        dispatchEvent(new StorageEvent("storage", { key, newValue }));
+      });
+    }
+    await expect.poll(() => app.lk((lk) => lk.captures)).toBe(before + 1);
+    await app.bar.getByRole("button", { name: "Leave call" }).click();
+    // Taken out before the browser answers.
+    await app.lk((lk) => { (window as any).there.audioinput.pop(); lk.go(); lk.asking = null; });
+    await page.clock.runFor(1_000);
+    await page.waitForTimeout(300);
+    expect(await app.lk((lk) => lk.captures), "it is not asked for another").toBe(before + 1);
+    expect(await heard(app)).toBe(false);
+    await app.lk((lk) => { (window as any).there.audioinput.push("headset"); Object.assign(lk, { captures: 0, room: null, microphone: null }); });
+  }
+});
+
 test("push to talk is heard through strong noise suppression, and only while the key is held", async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("moose.voice", JSON.stringify({ mode: "ptt", talkKey: "F8", noise: "strong" })));
   const app = await open(page);

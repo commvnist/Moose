@@ -433,6 +433,7 @@ export class Calls {
 
   /// Goes over to `device`, or to the system's default for null.
   private async use(live: Live, room: Room, kind: MediaDeviceKind, device: string | null) {
+    if (this.live !== live) return;
     if (kind === "audiooutput") live.speaker = undefined;
     // Firefox has no output by the name of "default".
     const standard = kind === "audiooutput" ? "" : "default";
@@ -959,6 +960,14 @@ export class Calls {
     return () => status !== "connected" || live.drops !== drops;
   }
 
+  /// As `onDevice` for `live`: once that is over, nothing is opened any more.
+  private capture<T>(live: Live, chosen: string | null, ask: (deviceId?: { exact: string }) => Promise<T>): Promise<T> {
+    return onDevice(chosen, (deviceId) => {
+      if (this.live !== live) throw new Error("the call ended");
+      return ask(deviceId);
+    });
+  }
+
   /// Brings the microphone in line with mute and push to talk: captured
   /// whenever unmuted, and heard only while it `sends`. With push to talk
   /// the microphone is published as silence, so nothing is heard before
@@ -978,7 +987,7 @@ export class Calls {
         if (state.canSpeak && !state.muted && !published()) {
           live.captured?.stop();
           live.captured = null;
-          const track = await onDevice(voiceSettings().microphone, (id) => live.lk.createLocalAudioTrack(microphoneOptions(id)));
+          const track = await this.capture(live, voiceSettings().microphone, (id) => live.lk.createLocalAudioTrack(microphoneOptions(id)));
           live.captured = track;
           try {
             if (!this.sends(live)) this.silence(live);
@@ -1008,6 +1017,8 @@ export class Calls {
           this.works(NO_MICROPHONE);
         } else this.silence(live);
       } catch (e) {
+        // What becomes of it is no fault of the call that may be on by now.
+        if (this.live !== live) return;
         console.error("the microphone couldn't be turned on or off", e);
         if (dropped()) {
           this.silence(live);
@@ -1090,8 +1101,9 @@ export class Calls {
     const track = live.room?.localParticipant.getTrackPublication(live.lk.Track.Source.Microphone)?.track as LocalAudioTrack | undefined;
     if (!track) return;
     try {
-      if (recapture) await onDevice(voiceSettings().microphone, (id) => track.restartTrack(microphoneOptions(id)));
+      if (recapture) await this.capture(live, voiceSettings().microphone, (id) => track.restartTrack(microphoneOptions(id)));
     } catch (e) {
+      if (this.live !== live) return;
       console.error("the microphone couldn't be captured again", e);
       live.state.muted = true;
       this.silence(live);
@@ -1099,6 +1111,7 @@ export class Calls {
       this.changed();
       return;
     }
+    if (this.live !== live) return;
     const strong = voiceSettings().noise === "strong" && !live.unfiltered;
     const filter = new NoiseFilter((e) => {
       this.unfilter(live, e);
@@ -1215,7 +1228,7 @@ export class Calls {
     if (me.getTrackPublication(live.lk.Track.Source.Camera)) return void (await me.setCameraEnabled(true));
     if (live.asksCamera) return live.asksCamera;
     live.asksCamera = (async () => {
-      const [track] = await onDevice(voiceSettings().camera, (deviceId) => me.createTracks({ video: deviceId ? { deviceId } : true }));
+      const [track] = await this.capture(live, voiceSettings().camera, (deviceId) => me.createTracks({ video: deviceId ? { deviceId } : true }));
       live.startsCamera = track;
       try {
         if (this.live !== live) throw new Error("the call ended");
