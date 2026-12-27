@@ -6775,7 +6775,8 @@ async fn who_comes_back_to_a_call_at_once_is_in_its_group_without_a_wait() {
             b.engine.leave_call(voice, now);
             alongside(&mut a, b.join_call(voice)).await;
         }
-        (a.events.clear(), b.events.clear());
+        a.events.clear();
+        b.events.clear();
         a.room(voice, &room);
         b.room(voice, &room);
         let began = std::time::Instant::now();
