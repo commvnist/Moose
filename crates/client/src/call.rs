@@ -865,7 +865,7 @@ impl Engine {
     ) -> Result<(), ClientError> {
         let now = self.now_ms;
         let call = self.calls.get_mut(&channel).expect("syncing a call");
-        let from = call.rounds.begin(now, false);
+        let from = call.rounds.begin(now, false, 0);
         if now < from {
             call.read_again_at = Some(from);
             self.call_idle(channel);
@@ -1575,15 +1575,16 @@ mod tests {
             println!("spoiled by what cannot be read: {spoiled}");
             let (mut held, group) = Held::new();
             let (channel, now) = (held.r.channel, held.r.e.now_ms);
-            // The first round was at once; this one waits.
+            // The first two rounds are at once; this one waits.
+            held.call().rounds.over(now);
             held.call().rounds.over(now);
             if spoiled {
                 held.spoil(&group);
                 held.r.e.sync_call(channel);
                 assert!(held.read().is_empty());
             } else {
-                let from = held.call().rounds.begin(now, false);
-                assert_eq!(from, now + 5_000);
+                let from = held.call().rounds.begin(now, false, 1);
+                assert_eq!(from, now + 1_001);
             }
             assert!(held.call().rounds.waits());
             let at = group.epoch() + u64::from(spoiled);
@@ -1594,7 +1595,7 @@ mod tests {
             assert_eq!(call.group.as_ref().unwrap().start(), at);
             assert!(!call.unordered && !call.rounds.waits());
             // Spoiled once more, it waits longer.
-            assert_eq!(call.rounds.begin(now, false), now + 15_000);
+            assert_eq!(call.rounds.begin(now, false, 0), now + 2_000);
         }
     }
 

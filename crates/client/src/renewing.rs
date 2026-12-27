@@ -80,9 +80,7 @@ impl Engine {
             let entry = decode_entry(signed)?;
             (entry.created_at > since).then_some(entry)
         });
-        let renew = lately
-            .filter_map(|e| e.change)
-            .filter(|change| only_renews(change));
+        let renew = lately.filter_map(|e| e.change).filter(only_renews);
         renew.take(HOURLY).count() == HOURLY
     }
 
