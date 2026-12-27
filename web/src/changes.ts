@@ -219,3 +219,16 @@ export function apply(was: Screen | null, change: Change): Screen {
   const from = change.set && "host" in change.set ? {} : (was ?? {});
   return applyTo(from as Record<string, unknown>, change) as unknown as Screen;
 }
+
+/// Hands `screen` to each of `listeners`: one that can't take it, as the
+/// number on the app's icon, keeps it from none of the others, so the app
+/// itself still shows it, or says that it can't.
+export function tell(listeners: Iterable<(screen: Screen) => void>, screen: Screen) {
+  for (const listener of listeners) {
+    try {
+      listener(screen);
+    } catch (error) {
+      console.error("moose: something couldn't take in what the app shows:", error);
+    }
+  }
+}

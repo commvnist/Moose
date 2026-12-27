@@ -279,7 +279,11 @@ function SignedOut({ children }: { children: React.ReactNode }) {
 
 export function App() {
   const [account, setAccount] = useState<boolean | null>(null);
-  const [screen, setScreen] = useState<Screen | null>(null);
+  /// Null as the page opens, or with no account. Drawn anew after it failed,
+  /// the app goes on with what the worker runs: opened a second time there,
+  /// the account's sessions would run twice.
+  const [going] = useState(() => (client.screen()?.home ? client.screen() : null));
+  const [screen, setScreen] = useState(going);
   const [failure, setFailure] = useState<Error | null>(null);
   const [removed, setRemoved] = useState<{ keysChanged: boolean } | null>(null);
   const [moved, setMoved] = useState(false);
@@ -314,8 +318,8 @@ export function App() {
       setAccount(false);
       setScreen(null);
     });
-    client
-      .open<InitReply>({ op: "init", step: stepAtStart() }, setFailure)
+    const start = going ? Promise.resolve<InitReply>({ account: true }) : client.open<InitReply>({ op: "init", step: stepAtStart() }, setFailure);
+    start
       .then((r) => {
         setFailure(null);
         if ("locked" in r) {

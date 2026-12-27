@@ -1,6 +1,6 @@
 // The page's side of the worker: requests with replies, and screen updates.
 
-import { apply } from "./changes";
+import { apply, tell } from "./changes";
 import { cleaners } from "./cleaning";
 import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
 import { NO_PART, NOT_LOADED, NOT_WHOLE, type Given } from "./given";
@@ -117,7 +117,7 @@ export class Client {
           for (const listener of this.noticeListeners) listener(data);
         } else if (data.type === "screen") {
           this.last = apply(this.last, data.change);
-          for (const listener of this.listeners) listener(this.last);
+          tell(this.listeners, this.last);
         }
         return;
       }
