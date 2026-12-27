@@ -996,7 +996,8 @@ fn apps_join_keys_no_more_than_once_in_ten_minutes() {
     }
     // They are joined all the same.
     assert!(written.len() >= 6, "{written:?}");
-    let apart = |w: &[u64]| w[1] - w[0] >= 10 || w[1] == 60;
+    // Another app's puts this one's off only for as long as it takes to come.
+    let apart = |w: &[u64]| w[1] - w[0] >= 10 || w.contains(&60);
     assert!(written.windows(2).all(apart), "{written:?}");
 }
 
@@ -1617,7 +1618,7 @@ fn names_a_key(r: &mut Read, who: &SigningKey) {
 }
 
 #[test]
-fn a_key_somebody_names_starts_the_wait_to_name_anew_over() {
+fn a_key_somebody_names_at_the_end_of_the_wait_has_an_hour_to_come() {
     let (mut r, bob) = lost_in_a_group();
     let at = r.e.may_name_anew_at().unwrap();
     r.e.set_time(at);
@@ -1626,8 +1627,8 @@ fn a_key_somebody_names_starts_the_wait_to_name_anew_over() {
     let _ = r.e.take();
     let named = r.log().names_steps.values().map(|s| s.at).max().unwrap();
     assert!(named * 1000 >= at);
-    let days = 3 * 24 * 60 * 60 * 1000;
-    assert_eq!(r.e.may_name_anew_at(), Some(named * 1000 + days));
+    let hour = 60 * 60 * 1000;
+    assert_eq!(r.e.may_name_anew_at(), Some(named * 1000 + hour));
     assert!(!r.e.name_anew(at));
 }
 
@@ -1757,26 +1758,47 @@ fn a_member_who_goes_on_naming_keys_puts_off_no_joining() {
             names_untruly(r, &bob, n, &[first, other], told);
         });
         assert!(
-            joined.first().is_some_and(|m| *m <= 45),
+            joined.first().is_some_and(|m| *m <= 22),
             "{told}: {joined:?}"
         );
     }
 }
 
 #[test]
-fn a_member_who_goes_on_naming_keys_puts_naming_anew_off_only_once() {
+fn members_who_go_on_naming_keys_put_naming_anew_off_by_an_hour_at_most() {
     let (mut r, bob) = lost_in_a_group();
-    let day = 24 * 60 * 60 * 1000;
-    let start = r.e.now_ms;
-    let mut n = 0;
-    for days in [2, 4] {
-        r.e.set_time(start + days * day);
-        n += 1;
-        names_untruly(&mut r, &bob, n, &[], false);
-        let _ = r.e.take();
-        assert!(!r.e.name_anew(r.e.now_ms));
+    let carol = SigningKey::generate();
+    r.admit(&carol);
+    let _ = r.e.take();
+    let (start, minute) = (r.e.now_ms, 60 * 1000);
+    let due = 3 * 24 * 60;
+    let mut named = 0;
+    for at in [2 * 24 * 60, due - 61, due - 50, due - 10, due + 5] {
+        for who in [&bob, &carol] {
+            r.e.set_time(start + at * minute);
+            named += 1;
+            names_untruly(&mut r, who, named, &[], false);
+            let _ = r.e.take();
+            assert!(!r.e.name_anew(r.e.now_ms), "{at}");
+        }
     }
-    assert!(r.e.name_anew(start + 5 * day + 1_000));
+    assert!(!r.e.name_anew(start + (due + 9) * minute));
+    assert!(r.e.name_anew(start + (due + 11) * minute));
+}
+
+/// Whoever joins by a link reads what there is, though a member's newest key
+/// opens nothing but their own name.
+#[test]
+fn a_link_carries_the_key_that_opens_the_most_names() {
+    let (mut r, bob) = (Read::owned(), SigningKey::generate());
+    r.admit(&bob);
+    let real = r.step("plans");
+    assert_eq!(r.e.names_key_for_links(), Some(real));
+    let alone = part(&mut r, &bob, "Rob");
+    assert_eq!(r.e.newest_names_key_held(), Some(alone));
+    let carried = r.e.names_key_for_links().unwrap();
+    let opened = NamesKeys::of(r.log(), [carried]);
+    assert!(opened.holds(&real) && opened.holds(&r.first));
 }
 
 #[test]
@@ -1840,7 +1862,7 @@ fn two_keys_named_while_this_device_was_away_say_nothing_of_who_named_them() {
     assert!(r.e.newest_never_came());
     names_untruly(&mut r, &bob, 3, &[first], false);
     assert!(r.e.newest_never_came());
-    r.e.set_time(r.e.now_ms + 3 * 24 * 60 * 60 * 1000);
+    r.e.set_time(r.e.now_ms + 8 * 24 * 60 * 60 * 1000);
     names_untruly(&mut r, &bob, 4, &[first], false);
     assert!(!r.e.newest_never_came());
 }

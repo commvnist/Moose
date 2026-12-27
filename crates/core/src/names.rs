@@ -198,6 +198,15 @@ impl NamesKeys {
         roots
     }
 
+    /// The key held that opens the most names others wrote, of several alike
+    /// the newest.
+    pub fn opens_most(&self, log: &Community) -> Option<NamesKey> {
+        if self.roots.len() < 2 {
+            return self.newest(log);
+        }
+        self.to_link(log).into_iter().next()
+    }
+
     /// The keys the next one links: those held that no other one held opens,
     /// or [`MAX_OLDER`] of them. First comes whichever opens the most names
     /// that those before it don't, then, where none opens any more, the next

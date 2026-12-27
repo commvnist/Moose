@@ -28,8 +28,6 @@
 //! device ever gets, and after a while each goes on as if it weren't there:
 //! [`Engine::newest_never_came`].
 
-use std::collections::BTreeMap;
-
 use moose_core::community::Community;
 use moose_core::identity::{self, Document};
 use moose_core::keys::PublicKey;
@@ -46,6 +44,9 @@ use crate::{CarriedNamesKeys, Engine, Id, Keep, Pending};
 /// who can read the names: over a weekend. Naming anew takes nothing from
 /// anyone who can: the next app that holds both keys joins them.
 const NAMED_ANEW_AFTER_MS: u64 = 3 * 24 * 60 * 60 * 1000;
+/// How long a key that somebody names at the end of that time has to come:
+/// whoever named it is online and tells it at once.
+const NAMED_LATE_COMES_MS: u64 = 60 * 60 * 1000;
 
 /// How long the newest names key has to come by itself, with the welcome into
 /// a channel or a message there, before it is asked for; after each time
@@ -68,8 +69,9 @@ const NAMES_ASK_APART_MS: (u64, u64) = (5_000, 5 * 60 * 1000);
 pub(crate) const KEY_WAIT_MS: u64 = 10 * 60 * 1000;
 
 /// For how long a member whose key never came in that time is taken for one
-/// who tells nobody theirs. They may have lost it with their only device.
-const KEPT_KEY_COUNTS_MS: u64 = 24 * 60 * 60 * 1000;
+/// who tells nobody theirs. They may have lost it with their only device,
+/// which costs them little: nobody waits for their next one.
+const KEPT_KEY_COUNTS_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// The log's newest names key where this device lacks it.
 pub(crate) struct Missing {
@@ -173,18 +175,13 @@ impl Engine {
                 .contains(Permissions::CHANGE_NICKNAME)
             && self.has_read_all();
         let since = self.names_lacked_since.filter(|_| may)?;
-        // One key of each member who named any meanwhile: whoever goes on
-        // naming them and tells nobody would put it off for good.
-        let mut named = BTreeMap::new();
-        for step in c.names_steps.values() {
-            let at = step.at.saturating_mul(1000);
-            if at >= since {
-                let first = named.entry(step.by).or_insert(at);
-                *first = at.min(*first);
-            }
-        }
-        let named = named.into_values().max().unwrap_or(since);
-        Some(named.saturating_add(NAMED_ANEW_AFTER_MS))
+        let due = since.saturating_add(NAMED_ANEW_AFTER_MS);
+        // One named before that never came. The first named about then may
+        // yet, and no later one: whoever goes on naming them and tells nobody
+        // would put it off for good.
+        let named = c.names_steps.values().map(|s| s.at.saturating_mul(1000));
+        let comes = named.map(|at| at.saturating_add(NAMED_LATE_COMES_MS));
+        Some(comes.filter(|&at| at > due).min().unwrap_or(due))
     }
 
     /// Notes from when on this device lacks every key of the names here.

@@ -3366,9 +3366,14 @@ impl Engine {
             .get(&self.community.as_ref()?.names_key_newest?)
     }
 
-    /// The newest names key this device holds, for a link to carry: whoever
-    /// joins reads the names it and the older ones opens, and the rest from
-    /// the first message.
+    /// The names key for a link to carry: the one that opens the most names
+    /// here. Whoever joins reads those at once, and the rest from the first
+    /// message, which carries the newest.
+    pub fn names_key_for_links(&self) -> Option<NamesKey> {
+        self.names_keys.opens_most(self.community.as_ref()?)
+    }
+
+    /// The newest names key this device holds.
     pub fn newest_names_key_held(&self) -> Option<NamesKey> {
         self.names_keys.newest(self.community.as_ref()?)
     }

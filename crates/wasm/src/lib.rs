@@ -2927,7 +2927,7 @@ impl Session {
                 "root": b64(&c.root_hash),
                 // The names key, base64url, for invites to carry; null
                 // while this device holds none the log names.
-                "namesKey": self.engine.newest_names_key_held().map(|k| b64(&k)),
+                "namesKey": self.engine.names_key_for_links().map(|k| b64(&k)),
                 // Names that show as placeholders can't be opened by anyone
                 // any more, and this member may write them again.
                 "namesLost": self.engine.names_lost(),
