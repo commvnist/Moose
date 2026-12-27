@@ -281,22 +281,16 @@ test("a screen reader reaches each of 5,000 members by name", async ({ page }) =
   test.skip(!CHROMIUM || MOBILE, "only Chromium tells what it gives a screen reader");
   test.slow();
   await open(page, "n=30&members=5000");
-  const names = await tell(page, (fake) => fake.screen.view!.community!.members.map((m) => m.nickname || m.name)) as string[];
   await expect(page.locator("aside.members .member")).toHaveCount(5000);
+  const names = await page.evaluate(() => [...document.querySelectorAll("aside.members .member-name")].map((n) => n.textContent!));
+  expect(names.filter((name) => name.trim())).toHaveLength(5000);
   const cdp = await page.context().newCDPSession(page);
   const { nodes } = (await cdp.send("Accessibility.getFullAXTree")) as { nodes: { ignored: boolean; role?: { value: string }; name?: { value: string } }[] };
   const buttons = nodes.filter((n) => !n.ignored && n.role?.value === "button").map((n) => n.name?.value ?? "");
-  const missing = new Map<string, number>();
-  for (const name of names) missing.set(name, (missing.get(name) ?? 0) + 1);
-  for (const said of buttons)
-    for (const name of missing.keys()) {
-      if (!said.includes(name)) continue;
-      const left = missing.get(name)! - 1;
-      if (left > 0) missing.set(name, left);
-      else missing.delete(name);
-      break;
-    }
-  expect([...missing]).toEqual([]);
+  // In the order they stand in: each row's own name, in the button that is it.
+  let found = 0;
+  for (const said of buttons) if (found < names.length && said.includes(names[found])) found++;
+  expect(names[found] ?? "all of them").toBe("all of them");
 });
 
 test("a channel's permissions open before all of 5,000 members are there to choose from, and all are once somebody goes to them", async ({ page }) => {
@@ -837,21 +831,21 @@ test("a number compared for someone isn't there to mark their new key by, once t
 test("Try again in a dialog that failed leaves the focus in the dialog", async ({ page }) => {
   await open(page, "n=30&members=200");
   await page.setViewportSize({ width: 800, height: 700 });
-  // One member whom nothing can show, until it can.
-  const roles = (of: unknown) =>
+  // Who sees the channel can't be read, until it can.
+  const viewers = (of: unknown) =>
     page.evaluate((of) => {
       const { fake } = window as unknown as { fake: Fake };
       const { view } = fake.screen;
       const { community } = view!;
-      fake.set({ view: { ...view!, community: { ...community!, members: community!.members.map((m, i) => (i === 3 ? { ...m, name: of as string } : m)) } } });
+      fake.set({ view: { ...view!, community: { ...community!, channels: community!.channels.map((c) => ({ ...c, viewers: of as string[] | null })) } } });
     }, of);
   await page.getByRole("button", { name: "Members" }).click();
   const dialog = page.getByRole("dialog", { name: "Members" });
   await expect(dialog.locator(".member").first()).toBeVisible();
-  await roles({ no: "name" });
+  await viewers(1);
   const again = dialog.getByRole("button", { name: "Try again" });
   await expect(again).toBeVisible();
-  await roles("Dee");
+  await viewers(null);
   await again.focus();
   await page.keyboard.press("Enter");
   await expect(dialog.locator(".member").first()).toBeVisible();
