@@ -210,17 +210,13 @@ rm -f "$WORK/fails"
 touch -d '-2 minutes' "$WORK/stack/.changing"
 minute
 check "and it is started again after that" "runs_with yes && [ ! -e '$WORK/stack/.changing' ]"
-# No room to count the tries.
-fill() {
-    fallocate -l "$(df --output=avail -B1 "$WORK/stack" | tail -n 1)" "$WORK/stack/filler" 2>/dev/null || true
-    cat /dev/zero >> "$WORK/stack/filler" 2>/dev/null || true
-}
+# The tries can't be counted, as on a full disk.
 : > "$WORK/fails"; : > "$WORK/tries"
 only_stopped
-fill
+mkdir "$WORK/stack/.changing.new"
 (PATH="$WORK/stand-in:$PATH"; minute; minute; minute) > "$WORK/minute" 2>&1 || true
-rm "$WORK/stack/filler" "$WORK/fails"
-check "without room to count them, it doesn't try each minute either" "[ \"\$(grep -c x '$WORK/tries')\" -le 1 ] && [ -e '$WORK/stack/.changing' ]"
+rmdir "$WORK/stack/.changing.new"; rm "$WORK/fails"
+check "where they can't be counted, it doesn't try each minute either" "[ \"\$(grep -c x '$WORK/tries')\" = 1 ] && [ \"\$(sed -n 3p '$WORK/stack/.changing')\" = 0 ]"
 does_here start
 
 # Stopped on purpose, which nothing but `start` undoes.
@@ -303,6 +299,10 @@ check "a version that isn't as signed isn't told of, and the backup is made" "[ 
 MOOSE_RELEASE="$WORK/r2" does_here backup --nightly
 check "each night it learns which version is the newest, and changes nothing" "[ \"\$(told newest) \$(told newest-date) \$(told newer) \$(told runs)\" = '99.2.0 2026-01-02 yes 99.1.0' ] && [ ! -e '$WORK/stack/next' ]"
 check "doctor names it" "doctor_says 'It runs version .*, and 99.2.0 is out, since 2 Jan 2026'"
+fill() {
+    fallocate -l "$(df --output=avail -B1 "$WORK/stack" | tail -n 1)" "$WORK/stack/filler" 2>/dev/null || true
+    cat /dev/zero >> "$WORK/stack/filler" 2>/dev/null || true
+}
 last="$(told backup)"
 echo damaged > "$WORK/stack/backup-recipient"
 fails_here backup --nightly

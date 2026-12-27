@@ -57,7 +57,7 @@ cat > "$WORK/cutting/docker" <<EOF
 #!/bin/sh
 case "\$*" in
     *'up -d' | *'up -d --wait postgres')
-        "$docker" compose up --no-start >/dev/null 2>&1
+        "$docker" compose up --no-start postgres >/dev/null 2>&1
         "$docker" run --rm --network none -v moose_postgres:/var/lib/postgresql --entrypoint sh "$postgres" -c 'mkdir -p "\$PGDATA" && chown -R postgres /var/lib/postgresql && su postgres -c "\$(command -v initdb) -U moose -D \$PGDATA"' >/dev/null 2>&1 && : > "$WORK/half"
         exec sleep 1000 ;;
 esac
