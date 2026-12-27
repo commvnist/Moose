@@ -692,6 +692,22 @@ test("whoever speaks into a microphone that is gone is told, and speaks again on
   await expect(app.bar).not.toContainText("isn't available");
 });
 
+test("whoever speaks while the system has the microphone is told, until it is back", async ({ page }) => {
+  const app = await open(page);
+  await talking(app);
+  const taken = (muted: boolean) =>
+    app.lk(`(lk) => void Object.defineProperty(lk.microphone.mediaStreamTrack, "muted", { value: ${muted}, configurable: true })` as never);
+  const words = "Something else on this device is using your microphone.";
+  await taken(true);
+  await page.clock.runFor(2_000);
+  await expect(app.bar).not.toContainText(words);
+  await page.clock.runFor(5_000);
+  await expect(app.bar).toContainText(words);
+  await taken(false);
+  await page.clock.runFor(1_000);
+  await expect(app.bar).not.toContainText(words);
+});
+
 test("whoever left a call for someone let into its channel sees who it was, and joins anyway", async ({ page }) => {
   const SAM = "03".repeat(32);
   const opened = { by: SAM, entry: 42, seen: [ANA], count: 1, everyone: false };

@@ -145,6 +145,10 @@ function validFrom(token: string): number {
 const JOINING_MS = 5_000;
 
 const NO_MICROPHONE = "Your microphone isn't available.";
+const TAKEN = "Something else on this device is using your microphone. Others can't hear you.";
+/// How long the microphone may be taken before the person is told: as it
+/// starts or changes, it is for a moment.
+const TAKEN_AFTER_MS = 5_000;
 const NO_CAMERA = "Your camera isn't available.";
 
 /// Why a call ended that the app couldn't keep or get back.
@@ -280,6 +284,8 @@ interface Live {
   joined: boolean;
   /// When it first connected, in ms.
   joinedAt: number;
+  /// Since when the system has kept the microphone silent.
+  takenSince: number | null;
   /// How often its connection dropped (see `drops`).
   drops: number;
   /// Changes to the microphone, one at a time, in order.
@@ -605,6 +611,7 @@ export class Calls {
       screenSounds: new Map(),
       joined: false,
       joinedAt: 0,
+      takenSince: null,
       drops: 0,
       microphone: Promise.resolve(),
       captured: null,
@@ -1502,7 +1509,16 @@ export class Calls {
       }
     }
     const own = live.own;
-    if (!own) return false;
+    // Taken by the system, for a phone call say: it isn't over, but silent,
+    // and LiveKit stops sending it.
+    if (!own?.source.muted || !live.state.talking) live.takenSince = null;
+    else live.takenSince ??= now;
+    const taken = live.takenSince !== null && now - live.takenSince >= TAKEN_AFTER_MS;
+    const said = this.error === TAKEN;
+    if (taken && !this.error) this.error = TAKEN;
+    else if (!taken) this.works(TAKEN);
+    const told = said !== (this.error === TAKEN);
+    if (!own) return told;
     const level = own.meter.level();
     if (level > SPEAKING_LEVEL) live.ownLoudAt = now;
     own.loudSince = level > MUTED_SPEECH_LEVEL ? (own.loudSince ?? now) : null;
@@ -1510,7 +1526,7 @@ export class Calls {
       own.mutedSpeechUntil = now + MUTED_SPEECH_SHOWN_MS;
     }
     const mutedSpeech = !live.state.talking && now < own.mutedSpeechUntil;
-    if (mutedSpeech === live.state.mutedSpeech) return false;
+    if (mutedSpeech === live.state.mutedSpeech) return told;
     live.state.mutedSpeech = mutedSpeech;
     return true;
   }
