@@ -1667,6 +1667,7 @@ start
 # mark, and that stays until it runs.
 stop_server() {
     was_cut_off || only_start || return 1
+    # shellcheck disable=SC2086 # setsid and its option, or nothing
     containers moosed | xargs -r $HELD docker stop -t 30 >> "$LOG" 2>&1 || :
 }
 start_marked() {
@@ -2330,7 +2331,6 @@ gather_files() { # gather_files <the backup's folder>
     done < "$1/files.list"
 }
 
-# shellcheck disable=SC2086 # setsid and its option, or nothing
 # Puts a backup's files back beside those there now. None are deleted:
 # what the database doesn't name, the server leaves alone.
 put_files_back() { # put_files_back <the backup's folder>
