@@ -2780,6 +2780,18 @@ impl Delivery {
             self.expire_by_age().await?;
         }
         let days = community.retention_days().await;
+        // Channels are numbered by the entry that created them, so one
+        // created while this runs has an id above `head` and is never taken
+        // for deleted. No group started after the names are read is taken
+        // for gone either: it was committed under a later head.
+        let (channels, head) = community.channel_ids().await;
+        let channels: Vec<i64> = channels.into_iter().map(i).collect();
+        let (groups, groups_head) = community.groups().await;
+        let names: Vec<i64> = groups.into_iter().map(|(name, _)| i(name)).collect();
+        // One connection for all of it: the pool asks each whether it still
+        // works before it is used and after, and thousands of conversations
+        // take their turn here.
+        let mut conn = self.pool.acquire().await?;
         if sure && days > 0 {
             let cutoff = now.saturating_sub(u64::from(days) * 86_400);
             // A thread's root stays while a reply in it is within
@@ -2793,17 +2805,18 @@ impl Delivery {
             )
             .bind(i(cutoff))
             .bind(sp(community))
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         }
-        let mut conn = self.pool.acquire().await?;
-        clear_deleted(&mut conn, sp(community), 0).await?;
-        drop(conn);
-        // Channels are numbered by the entry that created them, so one
-        // created while this runs has an id above `head` and is never taken
-        // for deleted.
-        let (channels, head) = community.channel_ids().await;
-        let channels: Vec<i64> = channels.into_iter().map(i).collect();
+        let any_deleted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND deleted_hash IS NOT NULL)",
+        )
+        .bind(sp(community))
+        .fetch_one(&mut *conn)
+        .await?;
+        if any_deleted {
+            clear_deleted(&mut conn, sp(community), 0).await?;
+        }
         // Every text channel that ever held a message has segments, so the
         // deleted ones are found there rather than by scanning messages.
         let gone: Vec<i64> = sqlx::query_scalar(
@@ -2813,26 +2826,25 @@ impl Delivery {
         .bind(&channels)
         .bind(i(head))
         .bind(sp(community))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
-        for delete in [
-            "DELETE FROM messages WHERE space = $2 AND channel = ANY($1)",
-            "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
-        ] {
-            sqlx::query(delete)
-                .bind(&gone)
-                .bind(sp(community))
-                .execute(&self.pool)
-                .await?;
+        if !gone.is_empty() {
+            for delete in [
+                "DELETE FROM messages WHERE space = $2 AND channel = ANY($1)",
+                "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
+            ] {
+                sqlx::query(delete)
+                    .bind(&gone)
+                    .bind(sp(community))
+                    .execute(&mut *conn)
+                    .await?;
+            }
         }
         // A group's commits go once no channel belongs to it (deleting the
         // channel it is named by alone keeps them) and no channel's current
         // segment is still in it. Its row stays, so a group given the same
         // name later starts at the epoch this one reached and never reuses
-        // an MLS group id. A group started after the names were read was
-        // committed under a later head, so it is never taken for gone.
-        let (groups, head) = community.groups().await;
-        let names: Vec<i64> = groups.into_iter().map(|(name, _)| i(name)).collect();
+        // an MLS group id.
         sqlx::query(
             "DELETE FROM group_commits c USING groups g
              WHERE c.space = g.space AND c.channel = g.channel
@@ -2841,16 +2853,16 @@ impl Delivery {
                              AND s.group_name = g.channel AND s.ended_at_head IS NULL)",
         )
         .bind(&names)
-        .bind(i(head))
+        .bind(i(groups_head))
         .bind(sp(community))
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         // Once its holder may take it again too.
         let lapsed = crate::gateway::now_seconds().saturating_sub(COMMIT_LEASE_SECONDS);
         sqlx::query("DELETE FROM commit_leases WHERE space = $1 AND expires_at < $2")
             .bind(sp(community))
             .bind(i(lapsed))
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await?;
         sqlx::query(
             "DELETE FROM call_groups WHERE space = $3 AND channel <> ALL($1) AND channel <= $2",
@@ -2858,13 +2870,14 @@ impl Delivery {
         .bind(&channels)
         .bind(i(head))
         .bind(sp(community))
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         // Under the community's read lock, so a device whose member joins
         // meanwhile keeps the packages it publishes. A device publishes once
         // a connection: one still connected connects again, so that it does
         // if its member comes back by another device. As no member, it
         // publishes none here, and the next sweep leaves it alone.
+        let its = &mut conn;
         let swept = community
             .with_member_devices(|devices| async move {
                 // One package a device comes back: a device may hold a hundred
@@ -2878,10 +2891,11 @@ impl Delivery {
                 )
                 .bind(devices)
                 .bind(sp(community))
-                .fetch_all(&self.pool)
+                .fetch_all(&mut **its)
                 .await
             })
             .await?;
+        drop(conn);
         for (n, package) in swept.iter().enumerate() {
             // A connection that falls behind on these closes too: after many
             // left at once, they are told in turns.
