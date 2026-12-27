@@ -32,6 +32,7 @@ does_here backup
 fails_here backup-copy "$OTHER@127.0.0.1:kept" --port 2222
 check "a copy that others could read isn't set up unless asked for" "grep -q 'moose backup-key' '$WORK/out' && [ ! -e '$WORK/stack/copies' ]"
 for bad in 'kept' "$OTHER@127.0.0.1:" "$OTHER@127.0.0.1:../x" "-oProxyCommand=x@h:k" "$OTHER@127.0.0.1:a;b" "$OTHER@127.0.0.1:a b" "$OTHER@127.0.0.1:." "$OTHER@127.0.0.1:.ssh" "$OTHER@127.0.0.1:x/.config"; do fails_here backup-copy "$bad" --readable; done
+for bad in 0 65536 '22 -oProxyCommand=x' ''; do fails_here backup-copy "$OTHER@127.0.0.1:kept" --port "$bad" --readable; grep -q -e '--port takes a number' "$WORK/out" || { cat "$WORK/out"; exit 1; }; done
 # What stood in the file with the keys, without an end to its last line.
 su - "$OTHER" -c 'mkdir -m 700 .ssh && printf "ssh-ed25519 AAAA mine" > .ssh/authorized_keys'
 paste_line() { su - "$OTHER" -c "$(grep '^mkdir -p ~/.ssh' "$WORK/said")"; }
@@ -166,12 +167,33 @@ confirm kept2
 check "another folder gets a key of its own, and the copies" "[ -d '/home/$OTHER/kept2/$(basename "$(newest)")' ] && [ \"\$(grep -c '^restrict,' /home/$OTHER/.ssh/authorized_keys)\" = 2 ]"
 # The guide's way where the database is damaged.
 cp -a "$WORK/stack" "$WORK/moose-before"
-(cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
-rm -rf "$WORK/stack"
-MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/r1/install.sh" restore "$WORK/moose-before/backups/$(cd "$WORK/moose-before/backups" && ls -d 2*Z | tail -n 1)" --yes --skip-dns-check > "$WORK/out" 2>&1 < /dev/null || { cat "$WORK/out"; exit 1; }
+anew="$WORK/moose-before/backups/$(cd "$WORK/moose-before/backups" && ls -d 2*Z | tail -n 1)"
+was_to="$(cat "$WORK/moose-before/copies/to")"
+no_server() { (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1) || true; rm -rf "$WORK/stack"; }
+# Somebody else had that folder, and wrote into it what is no port.
+printf 'who %s@127.0.0.1\nport 2222 -oProxyCommand=touch$IFS%s/ran\nfolder kept2\n' "$OTHER" "$WORK" > "$WORK/moose-before/copies/to"
+no_server
+MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/r1/install.sh" restore "$anew" --yes --skip-dns-check > "$WORK/said" 2>&1 < /dev/null || { cat "$WORK/said"; exit 1; }
+does_here auto-update off
+does_here backup --nightly
+check "what lay beside a backup and names no other machine isn't taken over, nor is any of it run" "grep -q 'Which one can.t be told' '$WORK/said' && [ ! -e '$WORK/stack/copies' ] && [ ! -e '$WORK/ran' ]"
+mkdir "$WORK/stack/copies" && cp "$WORK/moose-before/copies/"* "$WORK/stack/copies/"
+fails_here backup-copy now
+check "nor where it is the server's own that was changed" "grep -q 'doesn.t name a machine, a folder there and a port' '$WORK/out' && [ ! -e '$WORK/ran' ]"
+printf '%s\n' "$was_to" > "$WORK/moose-before/copies/to"
+no_server
+MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/r1/install.sh" restore "$anew" --yes --skip-dns-check > "$WORK/said" 2>&1 < /dev/null || { cat "$WORK/said"; exit 1; }
+check "with nobody to ask, a server set up anew says where it copied to, and doesn't" "grep -q '$OTHER@127.0.0.1:kept2 (port 2222)' '$WORK/said' && grep -q 'backup-copy $OTHER@127.0.0.1:kept2 --port 2222' '$WORK/said' && [ ! -e '$WORK/stack/copies' ]"
+no_server
+mkdir "$WORK/stack" && cp "$WORK/r1/install.sh" "$WORK/stack/install.sh"
+at_terminal "restore '$anew' --yes --skip-dns-check"
+types "are they to go there again?" yes
+types "Do it now?" ""
+i=0
+while kill -0 "$terminal" 2>/dev/null && [ "$i" -lt 100 ]; do i=$((i + 1)); echo >&7 2>/dev/null || :; sleep 0.2; done
+ends || { show_screen; echo "FAIL a restore at a terminal"; exit 1; }
 rm -rf "$WORK/moose-before"
-said_so() { grep -q 'Backups are copied each night to .*:kept2, as before' "$WORK/out"; }
-check "a server set up anew from its own folder says that it goes on copying" said_so
+check "once its owner says yes, it goes on copying there" "grep -aq 'Backups are copied each night to .*:kept2, as before' '$WORK/screen'"
 does_here auto-update off
 does_here backup
 does_here backup-copy now
@@ -204,4 +226,4 @@ check "turned off, nothing of it stays here" "[ ! -e '$WORK/stack/backups/.out' 
 does_here backup-copy off
 check "also when it is off already" "grep -q 'copied to another machine' '$WORK/out'"
 
-ends_well copies 30
+ends_well copies 33
