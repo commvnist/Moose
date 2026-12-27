@@ -128,6 +128,12 @@ test("a download is made whole by a server that gives no parts, and given up whe
   expect(asked).toBe(1);
 });
 
+test("no room is made for a file larger than the one its server has", async () => {
+  const { ask } = breaking(whole, whole.length);
+  await expect(fetchSealed(ask, 2 ** 50, noWait)).rejects.toBeInstanceOf(WrongLength);
+  await expect(fetchSealed(async () => new Response("gone", { status: 404 }), 2 ** 50, noWait)).rejects.toMatchObject({ message: "answered 404" });
+});
+
 test("a part that isn't the one asked for is refused", async () => {
   const { ask } = breaking(whole, 300_000);
   const wrong = async (from: number) => {

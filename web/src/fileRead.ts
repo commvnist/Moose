@@ -42,9 +42,11 @@ export class WrongLength extends Error {}
 /// The answer ended before all of the file was there.
 class CutShort extends WrongLength {}
 
-/// What came of a sealed file so far: the first `at` of its bytes.
+/// What came of a sealed file so far: the first `at` of its bytes. The room
+/// for it is made once a server says it has a file of that size, as a message
+/// can name any.
 interface Part {
-  sealed: Uint8Array;
+  sealed: Uint8Array | null;
   at: number;
 }
 
@@ -53,12 +55,13 @@ interface Part {
 /// runs past `expected`, so a server or a sender can't make a reader take
 /// more than the message says. Given a `part`, it goes on from there, and
 /// what comes stays in it where the answer breaks off.
-export async function readSealed(response: Response, expected: number, part: Part = { sealed: new Uint8Array(expected), at: 0 }): Promise<Uint8Array> {
+export async function readSealed(response: Response, expected: number, part: Part = { sealed: null, at: 0 }): Promise<Uint8Array> {
   const length = response.headers.get("content-length");
   if (!response.body || (length !== null && Number(length) !== expected - part.at)) {
     void response.body?.cancel();
     throw new WrongLength();
   }
+  const sealed = (part.sealed ??= new Uint8Array(expected));
   const reader = response.body.getReader();
   for (;;) {
     const { done, value } = await reader.read();
@@ -67,11 +70,11 @@ export async function readSealed(response: Response, expected: number, part: Par
       void reader.cancel();
       throw new WrongLength();
     }
-    part.sealed.set(value, part.at);
+    sealed.set(value, part.at);
     part.at += value.length;
   }
   if (part.at !== expected) throw new CutShort();
-  return part.sealed;
+  return sealed;
 }
 
 /// The waits before a download that broke off goes on; they begin anew each
@@ -94,7 +97,7 @@ export async function fetchSealed(
   expected: number,
   wait: (ms: number) => Promise<unknown> = (ms) => new Promise((done) => setTimeout(done, ms)),
 ): Promise<Uint8Array> {
-  const part: Part = { sealed: new Uint8Array(expected), at: 0 };
+  const part: Part = { sealed: null, at: 0 };
   // The most there ever was: with a server that gives no parts, only what
   // goes past it counts as more.
   let most = 0;
