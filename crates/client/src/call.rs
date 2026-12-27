@@ -6,7 +6,8 @@
 //! engine who LiveKit lists in the room ([`Engine::call_room`]); the
 //! engine adds each of them that the log entitles (View Channel and
 //! Connect), removes at once any device the log no longer entitles, and
-//! after 10 seconds any device that left the room. The device at the
+//! after 10 seconds any device that left the room; one that comes back
+//! before that is added again in its place. The device at the
 //! lowest leaf commits; another commits only once a needed change has
 //! waited 3 seconds. A device in the room but not added within 10 seconds
 //! of finding a live group, or that refuses a commit, or whose removal of a device the
@@ -89,6 +90,10 @@ pub(crate) struct Call {
     in_room: bool,
     /// Devices that left the room, with when (ms).
     left: BTreeMap<PublicKey, u64>,
+    /// Devices that left the room and came back within their grace: an app
+    /// opened or joined anew has nothing of the group its place is in, so each
+    /// is added again.
+    returned: BTreeSet<PublicKey>,
     /// Since when (ms) this device has had no group while the call has a
     /// live one: waiting for a welcome.
     waiting_since: Option<u64>,
@@ -126,6 +131,10 @@ pub(crate) struct Call {
     read_again_at: Option<u64>,
     /// The members whose keys were last given out, for telling who left.
     keyed: BTreeSet<PublicKey>,
+    /// A commit added this device again and took nobody else out: until its
+    /// welcome is read, the app goes on with the keys it has, so that nobody
+    /// goes unheard meanwhile.
+    welcome_due: bool,
     /// Devices the log no longer entitles were reported held.
     told_unentitled: BTreeSet<PublicKey>,
     /// The server the call is held on, when not this one.
@@ -223,9 +232,12 @@ impl Engine {
         let room: BTreeSet<PublicKey> = devices.iter().copied().filter(|d| *d != me).collect();
         for gone in call.room.difference(&room) {
             call.left.insert(*gone, now);
+            call.returned.remove(gone);
         }
         for back in &room {
-            call.left.remove(back);
+            if call.left.remove(back).is_some() {
+                call.returned.insert(*back);
+            }
         }
         call.room = room;
         call.in_room = devices.contains(&me);
@@ -583,6 +595,7 @@ impl Engine {
                 };
                 if let Some(group) = &mut call.group {
                     group.merge_own_commit(&self.call_device)?;
+                    call.returned.retain(|d| !group.added().contains(d));
                 }
                 call.led_here = call.sent_commit.take();
                 call.unordered = false;
@@ -624,7 +637,7 @@ impl Engine {
                     self.leave_with(channel, &e.message);
                 }
             }
-            Pending::CallWelcome { channel, rest, .. } => self.try_call_welcomes(channel, rest),
+            Pending::CallWelcome { channel, rest, .. } => self.try_call_welcomes(channel, rest)?,
             Pending::CallClaim { channel, device } => self.call_claimed(channel, device, None)?,
             Pending::CallCommit { channel } => {
                 let Some(call) = self.calls.get_mut(&channel) else {
@@ -691,6 +704,10 @@ impl Engine {
         let mut refused = false;
         let mut behind = false;
         let mut merged_own = false;
+        let mut readded = false;
+        let keyed = call.keyed.clone();
+        let me = self.device.device_key();
+        let mut returned = std::mem::take(&mut call.returned);
         let commits: &[_] = if lost { &[] } else { &page.commits };
         for commit in commits {
             let Some(g) = group.as_mut() else { break };
@@ -703,6 +720,7 @@ impl Engine {
             if sent.as_deref() == Some(commit.commit.as_slice()) {
                 // This device's own commit, whose answer was lost.
                 g.merge_own_commit(&self.call_device)?;
+                returned.retain(|d| !g.added().contains(d));
                 led = Some(commit);
                 moved = true;
                 merged_own = true;
@@ -724,9 +742,12 @@ impl Engine {
             });
             match result {
                 Ok(_) => {
+                    returned.retain(|d| !g.added().contains(d));
                     led = Some(commit);
                     moved = true;
                     if !g.is_active() {
+                        let members: BTreeSet<_> = g.members().into_iter().map(|(_, d)| d).collect();
+                        readded = g.added().contains(&me) && keyed.is_subset(&members);
                         out_at = Some(OutAt::of(commit));
                         break;
                     }
@@ -756,6 +777,7 @@ impl Engine {
         }
         let now = self.now_ms;
         let call = self.calls.get_mut(&channel).expect("syncing a call");
+        call.returned = returned;
         call.out_at = out_at.or(call.out_at);
         if replaced {
             call.rounds.over(now);
@@ -782,7 +804,8 @@ impl Engine {
         if moved {
             call.epoch_ms = now;
         }
-        if moved || lost {
+        call.welcome_due = !lost && call.group.is_none() && readded;
+        if (moved || lost) && !call.welcome_due {
             self.give_keys(channel)?;
             if !self.calls.contains_key(&channel) {
                 return Ok(());
@@ -821,8 +844,7 @@ impl Engine {
             }
             let mut candidates = page.commits;
             candidates.retain(|c| c.has_welcome);
-            self.try_call_welcomes(channel, candidates);
-            return Ok(());
+            return self.try_call_welcomes(channel, candidates);
         }
         call.waiting_since = None;
         self.plan_call_commit(channel, &readers)
@@ -846,6 +868,7 @@ impl Engine {
         drop_group(&self.call_device, call.group.replace(group));
         call.unordered = true;
         call.led_here = None;
+        call.returned.clear();
         call.replacing = replacing;
         call.waiting_since = None;
         call.removal_since = None;
@@ -900,13 +923,21 @@ impl Engine {
         self.start_call_group(channel, at, readers, true)
     }
 
-    fn try_call_welcomes(&mut self, channel: Id, mut candidates: Vec<pb::GroupCommit>) {
+    fn try_call_welcomes(
+        &mut self,
+        channel: Id,
+        mut candidates: Vec<pb::GroupCommit>,
+    ) -> Result<(), ClientError> {
         let out_at = self.calls.get(&channel).and_then(|c| c.out_at);
         candidates.retain(|c| out_at.is_none_or(|at| c.epoch >= at.epoch));
         let Some(by) = candidates.pop() else {
+            if self.calls.get(&channel).is_some_and(|c| c.welcome_due) {
+                self.give_keys(channel)?;
+            }
             // Not added yet: a member adds this device once it is in the
             // room, or it starts a group of its own after the wait.
-            return self.call_idle(channel);
+            self.call_idle(channel);
+            return Ok(());
         };
         let epoch = by.epoch;
         self.request(
@@ -923,6 +954,7 @@ impl Engine {
                 call: true,
             }),
         );
+        Ok(())
     }
 
     fn call_welcome(
@@ -948,6 +980,7 @@ impl Engine {
                 drop_group(&self.call_device, call.group.replace(group));
                 call.unordered = false;
                 call.led_here = Some(by.commit);
+                call.returned.clear();
                 call.replacing = false;
                 call.waiting_since = None;
                 call.epoch_ms = now;
@@ -959,18 +992,14 @@ impl Engine {
             }
             Ok(group) => {
                 drop_group(&self.call_device, Some(group));
-                self.try_call_welcomes(channel, rest);
-                Ok(())
+                self.try_call_welcomes(channel, rest)
             }
             Err(EncryptionError::UnknownHead) => {
                 self.fetch_entries();
                 self.call_idle(channel);
                 Ok(())
             }
-            Err(_) => {
-                self.try_call_welcomes(channel, rest);
-                Ok(())
-            }
+            Err(_) => self.try_call_welcomes(channel, rest),
         }
     }
 
@@ -1027,14 +1056,15 @@ impl Engine {
         let to_add: Vec<PublicKey> = target
             .devices
             .keys()
-            .filter(|d| !members.contains(*d) && !call.unclaimable.contains_key(*d))
+            .filter(|d| !members.contains(*d) || call.returned.contains(*d))
+            .filter(|d| !call.unclaimable.contains_key(*d))
             .copied()
             .collect();
         let update_due = !call.unordered && now >= call.epoch_ms + UPDATE_EVERY_MS;
         let needed = gone || !to_add.is_empty() || update_due || call.replacing;
         let lowest = leaves
             .iter()
-            .filter(|(_, _, d)| target.devices.contains_key(d))
+            .filter(|(_, _, d)| target.devices.contains_key(d) && !call.returned.contains(d))
             .map(|(leaf, _, _)| *leaf)
             .min();
         let mine = group.own_leaf();
@@ -1131,9 +1161,12 @@ impl Engine {
         let packages = |d: &PublicKey| claims.get(d).cloned().flatten().filter(|p| !p.is_empty());
         let update_due = !call.unordered && self.now_ms >= call.epoch_ms + UPDATE_EVERY_MS;
         let always = call.replacing || update_due;
-        let made = self
-            .call_device
-            .reconcile(group, &target, &packages, always);
+        let renew = moose_core::encryption::Renew {
+            if_added: call.returned.clone(),
+            ..Default::default()
+        };
+        let made = (self.call_device)
+            .reconcile_renewing(group, &target, &renew, &packages, always);
         let made = match made {
             Ok(made) => made,
             // What a member's own commit put into the group keeps anyone from
@@ -1208,6 +1241,7 @@ impl Engine {
             return Ok(());
         }
         let call = self.calls.get_mut(&channel).expect("a call");
+        call.welcome_due = false;
         let (keys, epoch) = match &call.group {
             Some(group) => (
                 group
