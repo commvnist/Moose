@@ -3091,21 +3091,22 @@ kbd {
   display: none;
 }
 
-/* On a small screen two at once leave the messages no room: what stands open
-   goes first, as it is answered with one press. Then the banner is back. */
-@media (max-width: 37.5em) or (max-height: 30em) {
-  .shell:has(> .app > .conversation > .left-open) {
+/* Where one pane fills the screen, two at once leave the messages no room:
+   beside what stands open there, which is answered with one press, a notice
+   that can wait does (src/notices.ts says which). */
+@media (max-width: 37.5em), (max-height: 31.25em) and (max-width: 62.5em) {
+  .shell:has(> .app[data-pane="main"] > .conversation > .left-open):has(> .banner[data-waits]) {
     grid-template-rows: minmax(0, 1fr);
   }
 
-  .shell:has(> .app > .conversation > .left-open) > .banner {
+  .shell:has(> .app[data-pane="main"] > .conversation > .left-open) > .banner[data-waits] {
     display: none;
   }
 }
 
 /* With the rail above the page. */
 @media (max-width: 37.5em) {
-  .shell:has(> .app > .conversation > .left-open) {
+  .shell:has(> .app[data-pane="main"] > .conversation > .left-open):has(> .banner[data-waits]) {
     grid-template-rows: auto minmax(0, 1fr);
   }
 }

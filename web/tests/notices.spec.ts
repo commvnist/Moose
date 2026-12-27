@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { readdirSync, readFileSync } from "node:fs";
-import { NoticeQueue, ORDER, type Level, type NoticeItem } from "../src/notices";
+import { canWait, NoticeQueue, ORDER, type Level, type NoticeItem } from "../src/notices";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -39,6 +39,12 @@ test("one notice shows, the most serious first, whatever order they came in", ()
   notices.put(item("d", "ask"));
   notices.put(item("b", "ask", { text: "changed" }));
   expect(ids(notices.standing())).toEqual(["new-sign-in:7", "recovery-key", "b", "d", "a"]);
+});
+
+test("only what loses nothing by it waits for something else", () => {
+  expect(ORDER.filter((id) => canWait(item(id, "ask")))).toEqual(["forgets-unvisited", "battery", "low-room", "server-trouble", "server-needs-owner", "no-password", "notifications"]);
+  expect(canWait(item("new-sign-in:7", "ask"))).toBe(false);
+  expect(canWait(item("not-named", "tip"))).toBe(false);
 });
 
 test("one put off still stands on the page, and comes back once its time is up", () => {

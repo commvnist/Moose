@@ -24,6 +24,7 @@ import { EmojiPicker } from "../EmojiPicker";
 import { emojiMap, Markdown, Previews, Reactions, RepliedTo } from "../MessageParts";
 import type { ChatMessage, CustomEmoji, LinkPreview, PendingMessage } from "../protocol";
 import type { Shown } from "../rich";
+import { leftEdit } from "../drafts";
 import { Avatar } from "../ui/Avatar";
 import { CopyButton, useCopy } from "../ui/Copy";
 import { EditBox } from "./EditBox";
@@ -46,10 +47,10 @@ export interface RowActions {
   openThread(id: number): void;
   edit(key: string): void;
   /// Closes the row's editor.
-  stopEdit(key: string): void;
+  /// `byItself`: the person closed nothing, so the focus stays with the log.
+  stopEdit(key: string, byItself?: boolean): void;
   /// What is in the row's editor, null while that is what the message says.
-  /// `timed`: the message disappears.
-  typed(key: string, text: string | null, timed: boolean): void;
+  typed(key: string, text: string | null, message: ChatMessage): void;
   /// Gives up an edit that wasn't taken.
   dropEdit(m: ChatMessage): void;
   saveEdit(m: Shown, text: string, previews: LinkPreview[]): Promise<void>;
@@ -257,7 +258,8 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
             <EditBox
               shown={shown}
               asked={editing}
-              onTyped={(text) => actions.typed(k, text, !!message.disappearsAfter)}
+              left={leftEdit(where, message)}
+              onTyped={(text) => actions.typed(k, text, message)}
               onSave={(text, previews) => actions.saveEdit(shown, text, previews)}
               onDone={() => actions.stopEdit(k)}
               onCancel={() => {

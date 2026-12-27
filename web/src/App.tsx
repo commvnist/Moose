@@ -5091,10 +5091,10 @@ function Conversation({
       community?.onThread(id);
     },
     edit: setEditing,
-    stopEdit: (key) => {
+    stopEdit: (key, byItself) => {
       // Another message may be the one edited now.
       setEditing((was) => (was === key ? null : was));
-      composer.current?.focus();
+      if (!byItself) composer.current?.focus();
     },
     typed: () => {},
     saveEdit,
@@ -5362,7 +5362,7 @@ function Conversation({
               onLatest={onLatest}
               onWrite={() => composer.current?.focus()}
               onKeep={(text) => {
-                if (text === null) return say("The message you were editing disappears after a time, so your change went with it.");
+                if (text === null) return say("The message you were editing disappears after a time, so your change isn't kept.");
                 if (!composer.current) return;
                 composer.current.keep(text);
                 say("The message you were editing is no longer here. What you wrote is in the message field.");
