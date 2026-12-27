@@ -40,3 +40,16 @@ test("a padded size that isn't the size padded is refused, and none means unpadd
   expect(() => attachment_fetch_len(1000, 1025)).toThrow();
   expect(() => attachment_fetch_len(1000, 1000)).toThrow();
 });
+
+test("a file sealed and opened in several groups of chunks keeps every byte in its place", async () => {
+  // Past two groups of eight megabytes, and one that ends on a group's edge.
+  for (const size of [128 * 65_536, 2 * 128 * 65_536 + 70_001]) {
+    const bytes = Buffer.alloc(size);
+    for (let at = 0; at < size; at += 4096) bytes.writeUInt32LE(at, Math.min(at, size - 4));
+    const sealed = new Uint8Array(await (await sealFile(new Blob([bytes]), KEY)).arrayBuffer());
+    expect(sealed.length).toBe(attachment_sealed_len(size));
+    const opened = openFile(sealed, KEY, "video/mp4");
+    expect(opened.type).toBe("video/mp4");
+    expect(bytes.equals(Buffer.from(await opened.arrayBuffer()))).toBe(true);
+  }
+});

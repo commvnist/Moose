@@ -7,13 +7,30 @@ import { attachment_chunk, attachment_open_chunk, attachment_padme, attachment_s
 
 export const UNOPENABLE = "This file couldn't be opened.";
 
+/// The chunks of a file as they are made. Every eight megabytes go into a blob
+/// of their own, which a browser may keep on the disk, so that a large file
+/// isn't in memory twice.
+class Parts {
+  private blobs: Blob[] = [];
+  private chunks: Uint8Array<ArrayBuffer>[] = [];
+
+  push(chunk: Uint8Array<ArrayBuffer>) {
+    this.chunks.push(chunk);
+    if (this.chunks.length === 128) this.blobs.push(new Blob(this.chunks.splice(0)));
+  }
+
+  blob(type = ""): Blob {
+    return new Blob([...this.blobs, ...this.chunks], { type });
+  }
+}
+
 /// `file` sealed under `key` (base64url), as the parts of a blob.
 export async function sealFile(file: Blob, key: string): Promise<Blob> {
   const [chunk] = attachment_chunk();
   const count = Math.max(1, Math.ceil(file.size / chunk));
   // Read about a megabyte at a time, sealing each chunk of it.
   const perRead = 16;
-  const parts: Uint8Array<ArrayBuffer>[] = [];
+  const parts = new Parts();
   for (let first = 0; first < count; first += perRead) {
     const bytes = new Uint8Array(await file.slice(first * chunk, (first + perRead) * chunk).arrayBuffer());
     for (let i = first; i < Math.min(count, first + perRead); i++) {
@@ -22,7 +39,7 @@ export async function sealFile(file: Blob, key: string): Promise<Blob> {
       parts.push(sealed as Uint8Array<ArrayBuffer>);
     }
   }
-  return new Blob(parts);
+  return parts.blob();
 }
 
 /// What `file` is padded to before sealing, so that its size tells the server
@@ -40,7 +57,7 @@ export function openFile(sealed: Uint8Array, key: string, type: string): Blob {
   const [, sealedChunk] = attachment_chunk();
   if (sealed.length === 0) throw new Error(UNOPENABLE);
   const count = Math.ceil(sealed.length / sealedChunk);
-  const parts: Uint8Array<ArrayBuffer>[] = [];
+  const parts = new Parts();
   for (let i = 0; i < count; i++) {
     try {
       const piece = sealed.subarray(i * sealedChunk, (i + 1) * sealedChunk);
@@ -49,7 +66,7 @@ export function openFile(sealed: Uint8Array, key: string, type: string): Blob {
       throw new Error(UNOPENABLE);
     }
   }
-  return new Blob(parts, { type });
+  return parts.blob(type);
 }
 
 /// An opened file cut back to its `size`: a padded file's zero bytes past
