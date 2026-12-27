@@ -103,6 +103,30 @@ fn commit_every(devices: usize) -> f64 {
     (devices as f64 / 5.0).max(10.0)
 }
 
+/// Whether somebody other than `session`'s member, who may read in `group`,
+/// joined after the first of the log's entries `since` and by the last. The
+/// first change after a join is that join's: someone alone online as a crowd
+/// arrives lets each in at once.
+async fn lets_someone_in(
+    community: &CommunityService,
+    session: &Session,
+    group: u64,
+    since: std::ops::Range<u64>,
+) -> bool {
+    let Some(view) = community.group(group).filter(|_| !since.is_empty()) else {
+        return false;
+    };
+    let new = |c: &moose_core::community::Community| {
+        let mut readers = view.readers.devices.values();
+        readers.any(|who| {
+            let member = c.members.get(who).filter(|_| *who != session.identity);
+            member
+                .is_some_and(|m| since.start < m.joined_sequence && m.joined_sequence <= since.end)
+        })
+    };
+    community.inspect(new).await.unwrap_or(false)
+}
+
 /// Spaces whose commits and messages are stored at once. Each holds one of
 /// the pool's 20 connections and may ask for a second meanwhile, so this
 /// leaves some for everything else; the rest wait here, as long as it takes.
@@ -1098,14 +1122,16 @@ impl Delivery {
         result
     }
 
-    /// Counts a change to `group` that its member is about to have ordered.
+    /// Counts a change to `group` that its member is about to have ordered,
+    /// unless a join asked for it ([`lets_someone_in`]).
     /// The server can't tell a change nobody can read from any other, and
     /// each has everyone fetch a new group, so what one member may have
     /// ordered in a group is bounded: [`COMMITS_AT_ONCE`], and one more each
     /// [`commit_every`]. One past that is only late: apps send it again each
     /// second, and others may make the same change meanwhile. Whoever may
     /// remove members is let be, since the changes after removals are theirs
-    /// to make. Kept in the database, so that every process counts alike.
+    /// to make. Kept in the database, so that every process counts alike. One
+    /// that ends later than any could is from before the clock was set back.
     async fn pace_commit(
         &self,
         community: &CommunityService,
@@ -1128,8 +1154,12 @@ impl Delivery {
             "INSERT INTO commit_pace AS p (space, group_name, identity, full_at)
              VALUES ($1, $2, $3, clock_timestamp() + make_interval(secs => $4))
              ON CONFLICT (space, group_name, identity) DO UPDATE
-                 SET full_at = greatest(p.full_at, clock_timestamp()) + make_interval(secs => $4)
-                 WHERE p.full_at <= clock_timestamp() + make_interval(secs => $5)",
+                 SET full_at = CASE
+                     WHEN p.full_at BETWEEN clock_timestamp()
+                         AND clock_timestamp() + make_interval(secs => $5) THEN p.full_at
+                     ELSE clock_timestamp() END + make_interval(secs => $4)
+                 WHERE p.full_at <= clock_timestamp() + make_interval(secs => $5)
+                     OR p.full_at > clock_timestamp() + 2 * make_interval(secs => $4 + $5)",
         )
         .bind(sp(community))
         .bind(i(group))
@@ -1263,7 +1293,10 @@ impl Delivery {
         // Charged only once the commit will be stored, so commits that lose
         // a race cost nothing.
         self.charge(session, c.commit.len() + c.welcome.len() + c.tree.len())?;
-        if kind == Kind::Channel {
+        let joined = head..c.head_sequence;
+        if kind == Kind::Channel
+            && (replaces || !lets_someone_in(community, session, group, joined).await)
+        {
             self.pace_commit(community, session, group, &mut tx).await?;
         }
         // A call group's row also says when it last moved, so a call read

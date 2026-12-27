@@ -5104,6 +5104,76 @@ async fn a_device_a_member_took_out_is_back_within_seconds_and_is_heard() {
     }
 }
 
+/// The first evening of a new community: whoever founded it is away, and one
+/// member, who manages nothing, is online as thirty people join, one each
+/// EVERY_MS (500). The server lets one member make only so many changes to a
+/// group's encryption at once. Each stays, or closes the app once they said
+/// hello, so that the one member lets everybody in.
+#[tokio::test]
+async fn a_crowd_that_joins_beside_one_member_reads_and_writes_within_seconds() {
+    for stay in [true, false] {
+        crowd_beside_one_member(stay).await;
+    }
+}
+
+async fn crowd_beside_one_member(stay: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const PEOPLE: usize = 30;
+    let every = std::env::var("EVERY_MS").map_or(500, |v| v.parse().unwrap());
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    let mut alice_peer = Peer::of(&server, &Person::new(), joining()).await;
+    alongside(&mut owner_peer, alice_peer.ready(general)).await;
+    away(owner_peer).await;
+
+    let last = if stay { PEOPLE } else { 0 };
+    let text = |n: usize| format!("from {n}");
+    let (ready, done) = (AtomicUsize::new(1), AtomicUsize::new(0));
+    let waits = std::sync::Mutex::new(vec![]);
+    let (ready, done, waits) = (&ready, &done, &waits);
+    // Each says something once everybody is in, and hears everybody.
+    let talks = async move |n: usize, mut peer: Peer| {
+        let hellos = |p: &Peer| (1..=PEOPLE).all(|n| p.heard(&format!("hello {n}")));
+        while ready.load(Ordering::Relaxed) <= PEOPLE || (n == 0 && !hellos(&peer)) {
+            peer.run_for(Duration::from_millis(100)).await;
+        }
+        peer.send(general, &text(n)).await;
+        while !(0..=last).all(|other| other == n || peer.heard(&text(other))) {
+            peer.run_for(Duration::from_millis(100)).await;
+        }
+        done.fetch_add(1, Ordering::Relaxed);
+        while done.load(Ordering::Relaxed) <= last {
+            peer.run_for(Duration::from_millis(100)).await;
+        }
+        peer.double.commits
+    };
+    let joins = async |n: usize| {
+        tokio::time::sleep(Duration::from_millis(every * n as u64)).await;
+        let began = std::time::Instant::now();
+        let mut peer = Peer::of(&server, &Person::new(), joining()).await;
+        peer.ready(general).await;
+        peer.send(general, &format!("hello {n}")).await;
+        waits.lock().unwrap().push(began.elapsed());
+        ready.fetch_add(1, Ordering::Relaxed);
+        if stay {
+            return talks(n, peer).await;
+        }
+        away(peer).await;
+        0
+    };
+    let crowd = futures_util::future::join_all((1..=PEOPLE).map(joins));
+    let all = futures_util::future::join(talks(0, alice_peer), crowd);
+    let within = Duration::from_millis(every * PEOPLE as u64) + Duration::from_secs(60);
+    let (alices, others) = tokio::time::timeout(within, all).await.expect("all talk");
+    let mut waits = waits.lock().unwrap().clone();
+    waits.sort_unstable();
+    println!(
+        "all stay: {stay}; written after {:?} in the middle, {:?} at most; {alices} changes by the one online, {others:?} by the others",
+        waits[PEOPLE / 2],
+        waits[PEOPLE - 1]
+    );
+    assert!(waits[PEOPLE - 1] < Duration::from_secs(15), "{waits:?}");
+}
+
 /// Also where more devices may read than a group may have for a device that
 /// waited in vain for someone online to start it again.
 #[tokio::test]
