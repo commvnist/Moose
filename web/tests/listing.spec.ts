@@ -293,8 +293,10 @@ test("a message that arrives has only those looked at that it touches, however m
     let pages = Array.from({ length: held }, (_, i) => message(i + 1, i % 10 === 9 ? { reaction: { target: i, emoji: "👍", remove: false }, targetRef: `r${i}` } : {}));
     const show = () => listing.rows(listing.listed(listing.shown(pages, NONE, ME, true, nobody), null, true, null), [], row, shows, null, false);
     show();
-    const of = [{}, { reaction: { target: 8, emoji: "🎉", remove: false }, targetRef: "r8" }, { edit: { target: 5 }, targetRef: "r5", sender: PEOPLE[1] }, { replyTo: 3, targetRef: "r3" }, { thread: { id: 7, hash: "h7" } }];
+    // Last, one in a thread whose first message the server counts it on.
+    const of = [{}, { reaction: { target: 8, emoji: "🎉", remove: false }, targetRef: "r8" }, { edit: { target: 5 }, targetRef: "r5", sender: PEOPLE[1] }, { replyTo: 3, targetRef: "r3" }, { thread: { id: 7, hash: "h7" } }, { thread: { id: 9, hash: "h9" } }];
     return of.map((more, i) => {
+      if (i === of.length - 1) pages = pages.with(8, message(9, { replies: 1 }));
       pages = [...pages, message(held + 1 + i, more)];
       looked = 0;
       expect(show().at(-1)!.shown.message.id).toBeGreaterThan(held - 2);

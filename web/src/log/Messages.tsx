@@ -28,7 +28,7 @@ import { mentionNames } from "../mentions";
 import type { Member, Role, Span, Webhook } from "../protocol";
 import type { Counts } from "../folding";
 import type { Shown } from "../rich";
-import { changed, Made, placeOf, Places, replaced } from "../sorted";
+import { changes, Made, patched, placeOf, Places } from "../sorted";
 import { Log, type LogHandle } from "./Log";
 import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State, wasNotSent } from "./MessageRow";
 import { useToday } from "../ui/today";
@@ -232,8 +232,8 @@ export function Messages({
   const places = useMemo(() => new Places(), []);
   const keys = useMemo(() => {
     const { entries: was, keys } = last.current;
-    const c = changed(was, entries);
-    last.current = { entries, keys: c ? replaced(keys, c.from, c.was, entries.slice(c.from, c.now).map((e) => rowKey(e.shown.message))) : keys };
+    const parts = changes(was, entries, idOf);
+    last.current = { entries, keys: patched(keys, parts.map((p) => ({ from: p.from, to: p.was, by: entries.slice(p.at, p.now).map((e) => rowKey(e.shown.message)) }))) };
     places.take(last.current.keys);
     return last.current.keys;
   }, [entries, places]);

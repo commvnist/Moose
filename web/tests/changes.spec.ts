@@ -71,6 +71,23 @@ test("a message among a thousand costs the page that message, and leaves the res
   expect(page.home).toBe(before!.home);
 });
 
+test("an answer in an old thread costs the page it and the thread's first message, and leaves the rest the same objects", () => {
+  const send = pair();
+  const now = screen();
+  send(now);
+  now.messages[1][20] = { ...now.messages[1][20], replies: 1 };
+  now.messages[1].push(message(1001, { thread: { id: 21, hash: "h" } }));
+  const { before, page, bytes } = send(now);
+  expect(bytes).toBeLessThan(2_000);
+  const same = page.messages[1].filter((m, i) => m === before!.messages[1][i]);
+  expect(same).toHaveLength(999);
+  // One goes, one comes between, and one is changed, all at once.
+  now.messages[1] = now.messages[1].filter((m) => m.id !== 500);
+  now.messages[1].splice(700, 0, message(701.5));
+  now.messages[1][900] = { ...now.messages[1][900], mention: true };
+  expect(send(now).bytes).toBeLessThan(2_000);
+});
+
 test("nothing changed sends nothing", () => {
   const send = pair();
   const now = screen();
