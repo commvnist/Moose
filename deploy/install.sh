@@ -3044,6 +3044,21 @@ copy_ssh() {
         "$COPIES/key" "$(copy_part port)" "$COPIES/known"
 }
 
+# A server set up anew from a folder that was kept whole, as the guide has it
+# where a database is damaged, goes on copying its backups to where it did.
+bring_copies() { # bring_copies <the backup's folder>
+    local from
+    from="$(cd "$1/../.." 2>/dev/null && pwd -P)/copies"
+    [ "$(basename "$(dirname "$1")")" = backups ] && [ -s "$from/to" ] && [ -f "$from/on" ] && [ ! -e "$COPIES" ] || return 0
+    if (check_owned "$from") >> "$LOG" 2>&1 && rm -rf "${COPIES:?}.new" && cp -a "$from" "$COPIES.new" 2>> "$LOG" \
+        && chown -R 0:0 "$COPIES.new" && chmod -R go-rwx "$COPIES.new" && mv "$COPIES.new" "$COPIES"; then
+        ok "Backups are copied each night to $(copy_part who):$(copy_part folder), as before"
+    else
+        rm -rf "${COPIES:?}.new"
+        warn "Backups were copied to another machine each night. That couldn't be taken over, so set it up again: sudo $MOOSE backup-copy. Why: $(last_line < "$LOG")"
+    fi
+}
+
 # backup-copy: has backups copied to another machine each night.
 backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] | now | off]
     local to port readable who folder kind said answer now busy
@@ -4043,6 +4058,7 @@ restore_new() { # restore_new <folder>
     # The server is this one now. Restoring again would drop what people
     # write from here on.
     keep_key "$1"
+    bring_copies "$1"
     rm -f "${DIR:?}/.restoring"
     write_names "$DIR"
     ok "Messages, accounts and files are in place"
@@ -4953,6 +4969,7 @@ uninstall() { # uninstall [--delete-data]
     if [ "${1:-}" = --delete-data ]; then
         say "This deletes the server $domain for good: every account, message and file, its"
         say "settings, and the backups in $DIR/backups. It can't be undone."
+        ! copies_on || say "Backups are no longer copied to $(copy_part who):$(copy_part folder) either. Those that are there stay."
         typed="$(ask "To go on, type $domain:")" || fail "This needs an answer typed at a terminal. Nothing was deleted."
         [ "$typed" = "$domain" ] || fail "That isn't $domain. Nothing was deleted."
     fi

@@ -728,7 +728,10 @@ sudo sh /root/install.sh restore /root/moose-before/backups/20261219T101500Z
 ```
 
 The first line keeps all backups and settings, so look that it worked before
-you go on. Where the disk is failing, move to a new machine instead.
+you go on. If backups were
+[copied to another machine](#copies-on-another-machine), that goes on too, as
+long as the backup you name is in the folder that line made. Where the disk is
+failing, move to a new machine instead.
 
 ## Moving to a new machine
 
@@ -756,6 +759,9 @@ strangers see the server as soon as it starts; the command says so, and
 `sudo moose private on` hides it. A backup older than your last change of
 links brings back the links of then: a newer one doesn't work any more, and one
 you ended works again. The command says how to end it.
+
+If the old machine copied its backups to another one, the new one doesn't yet:
+[set that up](#copies-on-another-machine) again there with `sudo moose backup-copy`.
 
 People's apps carry on by themselves once DNS points at the new machine. The
 same command brings a server back after its machine is lost. If the backup was

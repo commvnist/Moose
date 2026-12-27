@@ -164,6 +164,18 @@ does_here backup-copy now
 check "a set-up that isn't finished changes nothing" "grep -q 'The backups are at .*:kept,' '$WORK/out' && [ ! -e '/home/$OTHER/kept2' ]"
 confirm kept2
 check "another folder gets a key of its own, and the copies" "[ -d '/home/$OTHER/kept2/$(basename "$(newest)")' ] && [ \"\$(grep -c '^restrict,' /home/$OTHER/.ssh/authorized_keys)\" = 2 ]"
+# The guide's way where the database is damaged.
+cp -a "$WORK/stack" "$WORK/moose-before"
+(cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
+rm -rf "$WORK/stack"
+MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/r1/install.sh" restore "$WORK/moose-before/backups/$(cd "$WORK/moose-before/backups" && ls -d 2*Z | tail -n 1)" --yes --skip-dns-check > "$WORK/out" 2>&1 < /dev/null || { cat "$WORK/out"; exit 1; }
+rm -rf "$WORK/moose-before"
+said_so() { grep -q 'Backups are copied each night to .*:kept2, as before' "$WORK/out"; }
+check "a server set up anew from its own folder says that it goes on copying" said_so
+does_here auto-update off
+does_here backup
+does_here backup-copy now
+check "and does" "[ -d '/home/$OTHER/kept2/$(basename "$(newest)")' ]"
 : > "$WORK/stack/backup-recipient"
 fails_here backup-copy now
 check "with a key set, one that is still readable isn't sent" "grep -q 'is still readable, so it isn.t copied' '$WORK/out' && told copy-failed | grep -q 'Z other\$'"
@@ -192,4 +204,4 @@ check "turned off, nothing of it stays here" "[ ! -e '$WORK/stack/backups/.out' 
 does_here backup-copy off
 check "also when it is off already" "grep -q 'copied to another machine' '$WORK/out'"
 
-ends_well copies 28
+ends_well copies 30
