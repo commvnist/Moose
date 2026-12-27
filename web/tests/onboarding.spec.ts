@@ -7520,6 +7520,10 @@ interface Core {
   with_address(seed: string, document: string, address: string): string;
   without_device(seed: string, document: string, device: string): string;
   new_recovery_key(): string;
+  new_identity(displayName: string, name: string, host: string, label: string, now: number): string;
+  with_recovery(seed: string, document: string, recovery: string, next: string, now: number): string;
+  vault_key(): string;
+  wrap_for_recovery(key: string, document: string): string;
   recovery_public(recovery: string): string;
   helper_set(seed: string, address: string, friends: string, recovery: string): string;
   helper_tie(typed: string, address: string, id: string, key: string, asked: number): string | undefined;
@@ -8965,6 +8969,72 @@ test("a device the person lost is signed out, and new keys are offered or its da
     await expect(keys).toHaveCount(0, { timeout: 60_000 });
     expect(sql("SELECT encode(identity_key, 'hex') FROM home_accounts")).not.toBe(old);
   } finally {
+    await end();
+  }
+});
+
+test("the recovery key alone sets a password only for the account it was made for", async ({ browser }) => {
+  test.setTimeout(180_000);
+  const { page: owner, origin, sql, end } = await oneHome(browser, 301, "mk");
+  const { context, page: phone } = await person(browser);
+  try {
+    const recovery = (await keptAccount(owner)).recovery as string;
+    const items = () => sql("SELECT string_agg(item, ' ' ORDER BY item) FROM vault_items WHERE item LIKE 'wrap/%'");
+    await expect.poll(items, { timeout: 30_000 }).toBe("wrap/password wrap/recovery wrap/recovery/identity");
+    // Another identity's vault, which the key's public half is enough to seal.
+    const keys = await core();
+    const host = new URL(origin).hostname;
+    const other = JSON.parse(keys.new_identity("Quinn", "quinn", host, "phone", Date.now())) as Record<"identitySeed" | "document" | "recovery", string>;
+    const document = keys.with_recovery(other.identitySeed, other.document, other.recovery, recovery, Date.now());
+    const key = keys.vault_key();
+    const identity = keys.vault_seal(key, "identity", new TextEncoder().encode(JSON.stringify({ ...other, document })));
+    let serves: "another, named" | "another" | "its own" = "another, named";
+    let sets = 0;
+    await context.route("**/v1/account/password/change/**", (route) => {
+      sets++;
+      return route.continue();
+    });
+    await context.route(
+      (url) => url.pathname === "/v1/account/vault",
+      async (route) => {
+        const response = await route.fetch({ url: route.request().url().replace(host, "127.0.0.1") });
+        const answer = (await response.json()) as { items: { item: string; ciphertext: string }[] };
+        if (serves !== "its own") {
+          const named = answer.items.filter((i) => i.item === "wrap/recovery/identity");
+          answer.items = [
+            { ...answer.items[0], item: "identity", ciphertext: identity },
+            { ...answer.items[0], item: "wrap/recovery", ciphertext: keys.wrap_for_recovery(key, document) },
+            ...(serves === "another" ? [] : named),
+          ];
+        }
+        await route.fulfill({ response, json: answer });
+      },
+    );
+    await phone.goto(origin);
+    await phone.getByRole("button", { name: "Forgot your password?" }).click();
+    await phone.getByRole("button", { name: "Use your recovery key" }).click();
+    await phone.getByLabel("Your name here").fill("quinn");
+    await phone.getByLabel("Recovery key").fill(recovery);
+    await phone.getByLabel("New password").fill("a horse of another colour");
+    const signIn = phone.getByRole("button", { name: "Sign in", exact: true });
+    await signIn.click();
+    await expect(phone.getByRole("alert")).toContainText("isn't the account this recovery key was made for", { timeout: 30_000 });
+    serves = "another";
+    await signIn.click();
+    await expect(phone.getByText("didn't show that this is the account your recovery key was made for")).toBeVisible({ timeout: 30_000 });
+    await expect(phone.getByRole("button", { name: "Sign in anyway" })).toBeEnabled();
+    await phones(phone, phone.locator("form.sign-in"), "61-phone-recovery-unconfirmed");
+    expect(sets).toBe(0);
+    serves = "its own";
+    // Typed anew, it is asked about anew.
+    await phone.getByLabel("Recovery key").fill("");
+    await phone.getByLabel("Recovery key").fill(recovery);
+    await signIn.click();
+    await expect(phone.getByRole("heading", { name: "Quilting" })).toBeVisible({ timeout: 60_000 });
+    expect(sets).toBe(2);
+  } finally {
+    await context.unrouteAll({ behavior: "ignoreErrors" });
+    await context.close();
     await end();
   }
 });
