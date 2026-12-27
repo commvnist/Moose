@@ -5773,6 +5773,85 @@ async fn who_manages_the_community_is_asked_to_end_the_tokens_of_a_suspended_mem
     assert!(!asked(&mut more.others[1].1, 1_000).await);
 }
 
+/// Whether an app is asked to end tokens, which is looked into as an account
+/// is suspended, whosever it is.
+async fn asked_as_a_stranger_is_suspended(room: &mut Room, name: &str) -> bool {
+    make_strangers_account(&room.server, &Person::new(), name).await;
+    moose_server::operator::suspend(&room.server.pool, name)
+        .await
+        .unwrap();
+    let ask = room
+        .client
+        .event_where(|e| matches!(e, pb::event::Event::RenewRights(_)).then_some(()));
+    let within = std::time::Duration::from_millis(1_500);
+    tokio::time::timeout(within, ask).await.is_ok()
+}
+
+#[tokio::test]
+async fn devices_a_member_goes_on_removing_leave_room_to_end_a_suspended_members_tokens() {
+    use moose_core::identity::{
+        DocumentContent, MAX_REVOKED, issue_device_certificate, revoke_device, sign_document,
+    };
+    let mut room = Room::of(2).await;
+    make_strangers_account(&room.server, &room.others[1].0, "eve").await;
+    let end = || Change::SetCommunity(pb::SetCommunity::default());
+    let lost: Vec<_> = (0..4).map(|_| SigningKey::generate().public()).collect();
+    let (who, client) = &mut room.others[0];
+    let listed = lost.iter().copied().chain([who.device.public()]);
+    let removed = (0..MAX_REVOKED).map(|_| SigningKey::generate().public());
+    let mut document = DocumentContent {
+        recovery: who.recovery.public(),
+        address: moose_core::address::Address::parse("someone@home.example").unwrap(),
+        display_name: "Someone".into(),
+        devices: listed
+            .map(|d| issue_device_certificate(&who.identity, d, "Laptop", 1))
+            .collect(),
+        revoked: removed.collect(),
+        version: 2,
+    };
+    let sign = |document: &DocumentContent| sign_document(&who.identity, document);
+    let mut documents = vec![sign(&document)];
+    // Only their name is another: nobody lost anything.
+    document.version += 1;
+    document.display_name = "Someone else".into();
+    documents.push(sign(&document));
+    for device in &lost {
+        revoke_device(&mut document, device);
+        document.version += 1;
+        documents.push(sign(&document));
+    }
+    let mut documents = documents
+        .into_iter()
+        .map(|d| Change::UpdateIdentity(pb::UpdateIdentity { document: Some(d) }));
+    client
+        .submit_change(&who.identity, documents.next().unwrap())
+        .await;
+    client
+        .submit_change(&who.identity, documents.next().unwrap())
+        .await;
+    assert!(!asked_as_a_stranger_is_suspended(&mut room, "a").await);
+    for (n, name) in ["b", "c", "d"].into_iter().enumerate() {
+        let (who, client) = &mut room.others[0];
+        client
+            .submit_change(&who.identity, documents.next().unwrap())
+            .await;
+        let asked = asked_as_a_stranger_is_suspended(&mut room, name).await;
+        assert_eq!(asked, n < 2, "{n}");
+        if asked {
+            room.client.submit_change(&room.owner.identity, end()).await;
+        }
+    }
+    // However many devices went.
+    moose_server::operator::suspend(&room.server.pool, "eve")
+        .await
+        .unwrap();
+    let ask = room
+        .client
+        .event_where(|e| matches!(e, pb::event::Event::RenewRights(_)).then_some(()));
+    let within = std::time::Duration::from_secs(20);
+    tokio::time::timeout(within, ask).await.unwrap();
+}
+
 /// What the server does once 5,000 members' apps fetch tokens anew.
 #[tokio::test]
 #[ignore = "a measurement: run it by hand, in release"]

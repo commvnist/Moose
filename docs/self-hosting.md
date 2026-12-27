@@ -1037,7 +1037,7 @@ appear offline; the list of
 changes says so. If none is, it ends once one opens, after an hour and five
 minutes at the latest, or as soon as someone removes the person from the
 community. The same goes for a device removed from an account that has had more
-than 100 devices removed.
+than 100 devices removed, twice an hour at most.
 
 What the person's friends were asked for, to get the account back, ends, and
 nothing new is taken while the account is suspended. The friends stay chosen.

@@ -6,8 +6,9 @@
 //!
 //! What the server can gain by asking for no reason is that everybody fetches
 //! tokens again, which it could have them do anyway by taking none. So an app
-//! writes one only where the log's newest is ten minutes old, whoever wrote
-//! it and from whichever device.
+//! writes one only where the log holds fewer than [`HOURLY`] of the last
+//! hour, whoever wrote them and from whichever device. There is no least time
+//! between two, which a second suspension would have to wait out.
 
 use moose_core::permissions::Permissions;
 use moose_proto::v1::{self as pb, community_entry::Change};
@@ -20,8 +21,9 @@ const LEAST_MS: u64 = 1_000;
 const SPREAD_MS: u64 = 9_000;
 /// What the lists of changes say of such an entry, after its author's name.
 pub const RENEWED: &str = "ended what a suspended account or a removed device could still send";
-/// The least time between two such entries in a log.
-const APART_SECONDS: u64 = 10 * 60;
+/// The most such entries an hour in a log. The server asks for no more than
+/// two of them for devices that members removed.
+const HOURLY: usize = 6;
 
 /// An entry this app is to write.
 #[derive(Debug, Clone, Copy)]
@@ -44,7 +46,7 @@ impl Engine {
         let Some(c) = self.community.as_ref().filter(|_| self.may_renew_rights()) else {
             return;
         };
-        if self.renewing.is_some_and(|r| r.rights == c.rights) || self.renewed_lately() {
+        if self.renewing.is_some_and(|r| r.rights == c.rights) || self.renewed_enough() {
             return;
         }
         self.renewing = Some(Renewing {
@@ -68,18 +70,20 @@ impl Engine {
             })
     }
 
-    /// Whether the log holds one of the last ten minutes. The log is what a
-    /// person's devices share, and what a new connection doesn't change.
-    fn renewed_lately(&self) -> bool {
-        let since = self.now.saturating_sub(APART_SECONDS);
+    /// Whether the log holds as many of the last hour as it may. The log is
+    /// what a person's devices share, and what a new connection doesn't
+    /// change.
+    fn renewed_enough(&self) -> bool {
+        let since = self.now.saturating_sub(60 * 60);
         // Entries are in order of time.
         let lately = self.log.iter().rev().map_while(|signed| {
             let entry = decode_entry(signed)?;
             (entry.created_at > since).then_some(entry)
         });
-        lately
+        let renew = lately
             .filter_map(|e| e.change)
-            .any(|change| only_renews(&change))
+            .filter(|change| only_renews(change));
+        renew.take(HOURLY).count() == HOURLY
     }
 
     /// Whether one this app is about to write is still needed: nothing has
@@ -88,7 +92,7 @@ impl Engine {
         let rights = self.community.as_ref().map(|c| c.rights);
         self.may_renew_rights()
             && self.renewing.is_some_and(|r| Some(r.rights) == rights)
-            && !self.renewed_lately()
+            && !self.renewed_enough()
     }
 
     pub(crate) fn renewing_wakeup(&self) -> Option<u64> {
@@ -166,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn asked_for_it_an_app_ends_tokens_once_in_ten_minutes_with_an_entry_that_says_nothing_else() {
+    fn asked_for_it_an_app_ends_tokens_with_an_entry_that_says_nothing_else() {
         let mut r = Read::owned();
         // Somebody left, so a new names key is due: not with this one.
         let gone = SigningKey::generate();
@@ -180,15 +184,25 @@ mod tests {
         accept(&mut r);
         assert!(r.log().rights > rights);
         assert_eq!(r.log().names_key_newest, key);
-        // The server goes on asking, on another connection too.
-        for _ in 0..9 {
-            assert_eq!(asked(&mut r), []);
-            r.e.disconnected();
-            r.e.signed_in = true;
-            assert_eq!(after(&mut r, 50_000), []);
+    }
+
+    #[test]
+    fn six_in_an_hour_may_follow_at_once_and_then_none_whatever_the_server_asks() {
+        let mut r = Read::owned();
+        for hour in 0..2 {
+            for n in 0..HOURLY {
+                assert_eq!(asked(&mut r), empty(), "{hour} {n}");
+                accept(&mut r);
+            }
+            // On another connection too.
+            for _ in 0..9 {
+                assert_eq!(asked(&mut r), []);
+                r.e.disconnected();
+                r.e.signed_in = true;
+                assert_eq!(after(&mut r, 50_000), []);
+            }
+            assert_eq!(after(&mut r, 3_600_000), []);
         }
-        assert_eq!(after(&mut r, 60_000), []);
-        assert_eq!(asked(&mut r), empty());
     }
 
     #[test]
@@ -200,10 +214,6 @@ mod tests {
         r.write(&other, Change::Leave(pb::Leave {}), None);
         assert_eq!(after(&mut r, LEAST_MS + SPREAD_MS), []);
         assert_eq!(r.e.renewing_wakeup(), None);
-        // Another of the person's devices wrote it just before.
-        let me = r.owner_key();
-        r.write(&me, empty().remove(0), None);
-        assert_eq!(asked(&mut r), []);
     }
 
     #[test]
@@ -245,19 +255,12 @@ mod tests {
     }
 
     #[test]
-    fn one_whose_answer_was_lost_is_written_again_only_if_asked_and_it_never_landed() {
-        for landed in [false, true] {
-            let mut r = Read::owned();
-            assert_eq!(asked(&mut r), empty());
-            r.e.disconnected();
-            if landed {
-                let me = r.owner_key();
-                r.write(&me, empty().remove(0), None);
-            }
-            r.e.signed_in = true;
-            assert_eq!(after(&mut r, 60_000), []);
-            let again = if landed { vec![] } else { empty() };
-            assert_eq!(asked(&mut r), again, "landed: {landed}");
-        }
+    fn one_whose_answer_was_lost_is_written_again_only_if_asked() {
+        let mut r = Read::owned();
+        assert_eq!(asked(&mut r), empty());
+        r.e.disconnected();
+        r.e.signed_in = true;
+        assert_eq!(after(&mut r, 60_000), []);
+        assert_eq!(asked(&mut r), empty());
     }
 }

@@ -5,8 +5,10 @@
 //! who manage the community to, until one did: the entry is an empty
 //! `SetCommunity`, after which everybody's app fetches tokens anew.
 //!
-//! Nothing but the asking comes from here. An app writes no more than one in
-//! ten minutes whatever it is asked (moose-client, renewing.rs).
+//! Nothing but the asking comes from here. An app writes none once the log
+//! holds six of the last hour, whatever it is asked (moose-client,
+//! renewing.rs). Any member can go on removing devices of theirs, so those
+//! never use up what a suspension needs: see [`FOR_DEVICES`].
 
 use std::time::Duration;
 
@@ -25,22 +27,19 @@ const SPENT_WITHIN: u64 = PERIOD_SECONDS + crate::sealed::HOUR_BEFORE_SECONDS;
 /// How often it is looked into: someone who may write one may come online, a
 /// notice of a suspension may be lost, or a device be removed of many.
 const EVERY: Duration = Duration::from_secs(60);
+/// For a removed device an entry is asked for only while the last hour has
+/// fewer than this, of the six that apps write in one.
+const FOR_DEVICES: usize = 2;
 
 impl CommunityService {
     /// Whether a member's account ended here, or a member removed a device
     /// without the log's saying so, and tokens of theirs may still be spent.
     async fn tokens_outlast_someone(&self, now: u64) -> Result<bool, ServerError> {
+        // An app waits a second at least before it writes the entry.
         let since = self
             .rights_moved_at(now.saturating_sub(SPENT_WITHIN))
             .await?;
-        // An app waits a second at least before it writes the entry.
-        if self.removed_unsaid_since(since as i64).await? {
-            return Ok(true);
-        }
         let ended = crate::operator::ended_since(&self.pool, since).await?;
-        if ended.is_empty() {
-            return Ok(false);
-        }
         let is_ended = |c: &moose_core::community::Community| {
             c.members.iter().any(|(who, member)| {
                 let keys = keys_of(who, Some(&member.identity));
@@ -48,7 +47,12 @@ impl CommunityService {
                     .any(|k| ended.contains(&Sha256::digest(k.as_bytes())[..]))
             })
         };
-        Ok(self.inspect(is_ended).await.unwrap_or(false))
+        if !ended.is_empty() && self.inspect(is_ended).await.unwrap_or(false) {
+            return Ok(true);
+        }
+        let spent_since = now.saturating_sub(SPENT_WITHIN);
+        Ok(self.removed_unsaid_since(spent_since).await?
+            && self.renewals_since(now.saturating_sub(3600)).await? < FOR_DEVICES)
     }
 }
 
