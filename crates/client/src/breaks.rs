@@ -35,6 +35,10 @@ enum Break {
     Blind(u64),
     /// One person is added anew without a welcome, as soon as they are back.
     TakeOut,
+    /// A new group with everybody in it, and then something for the others to
+    /// change it for, by turns. Its welcomes lack keys if it `withholds` them;
+    /// else it does nothing wrong.
+    Start { withholds: bool },
 }
 
 /// The most changes the server orders of one member in a group of up to
@@ -95,6 +99,8 @@ struct Setting {
     /// What a page of commits holds.
     page: usize,
     minutes: u64,
+    /// For so long after that nothing breaks it.
+    calm: u64,
 }
 
 impl Setting {
@@ -112,6 +118,7 @@ impl Setting {
             listing: false,
             page: PAGE_BYTES,
             minutes,
+            calm: 0,
         }
     }
 }
@@ -194,6 +201,8 @@ struct World {
     trace: bool,
     /// The breakers have begun.
     armed: bool,
+    /// And have stopped.
+    over: bool,
     /// The server bounds the changes to a group as large as it counts.
     paced: bool,
     /// Whom each app names as whose changes broke the group.
@@ -294,6 +303,7 @@ impl World {
             returns: vec![],
             starts_back: 0,
             armed: false,
+            over: false,
             paced: s.paced && counted <= PACED_DEVICES,
             named: BTreeSet::new(),
             trace: std::env::var("TRACE").is_ok(),
@@ -521,11 +531,7 @@ impl World {
         }));
         let breaker = self.breakers().contains(&by);
         self.server.by_breaker = breaker;
-        if self.armed
-            && !breaker
-            && self.s.how != Break::TakeOut
-            && !matches!(self.s.how, Break::Blind(_))
-        {
+        if self.armed && !breaker && self.s.how == Break::Each {
             for n in self.breakers() {
                 // It hears of it, and answers.
                 self.put(self.now + Self::way() * 2, What::Breaks(n));
@@ -552,9 +558,11 @@ impl World {
                     bytes += c.commit.len();
                     first || bytes <= self.s.page
                 };
-                // The owner is told who sent each.
+                // The owner is told who sent each; or all, as if they too
+                // might remove members.
+                let is_told = n == 0 || matches!(self.s.how, Break::Start { .. });
                 let told = |c: &pb::GroupCommit| pb::GroupCommit {
-                    sent_by: if n == 0 { c.sent_by.clone() } else { vec![] },
+                    sent_by: if is_told { c.sent_by.clone() } else { vec![] },
                     ..c.clone()
                 };
                 Reply::Commits(pb::Commits {
@@ -656,12 +664,14 @@ impl World {
                 })
             }
             Request::GetHistory(h) => {
-                let none = h.pins || h.deletions || h.thread != 0 || !h.ids.is_empty();
+                let none = h.pins || h.deletions || h.thread != 0;
                 let before = if h.before == 0 { u64::MAX } else { h.before };
                 let rows = self.server.messages.iter().rev();
-                let rows = rows.filter(|m| !none && m.id < before);
+                let most = (h.limit as usize).max(h.ids.len()).max(1);
+                let named = |m: &pb::StoredMessage| h.ids.is_empty() || h.ids.contains(&m.id);
+                let rows = rows.filter(|m| !none && m.id < before && named(m));
                 Reply::Messages(pb::Messages {
-                    messages: rows.take(h.limit.max(1) as usize).cloned().collect(),
+                    messages: rows.take(most).cloned().collect(),
                     ..Default::default()
                 })
             }
@@ -717,8 +727,14 @@ impl World {
 
     /// One change by the breaker `n`, from what the server told it.
     fn breaks(&mut self, n: usize) {
+        if self.over {
+            return;
+        }
         if self.s.how == Break::TakeOut {
             return self.take_out(n);
+        }
+        if let Break::Start { withholds } = self.s.how {
+            return self.starts_with_all(n, withholds);
         }
         if self.s.how == Break::Each && self.server.by_breaker {
             return;
@@ -759,6 +775,43 @@ impl World {
         if let Break::Blind(each) = self.s.how {
             self.put(self.now + each, What::Breaks(n));
         }
+    }
+
+    fn starts_with_all(&mut self, n: usize, withholds: bool) {
+        if !self.breaks.is_multiple_of(2) {
+            self.breaks += 1;
+            self.put(self.now + 20_000, What::Breaks(n));
+            return self.feed(n);
+        }
+        let readers = self.apps[0].current_readers(self.channel).unwrap();
+        let epoch = self.server.epoch;
+        let packages = |d: &PublicKey| {
+            let (_, last) = self.server.packages.get(d.as_bytes().as_slice())?;
+            Some(last.clone())
+        };
+        let device = &mut self.apps[n].device;
+        (device.renews, device.withholds) = (true, withholds);
+        let group = device.create_group(self.channel, epoch, readers.head);
+        let mut group = group.unwrap();
+        let commit = device.reconcile(&mut group, &readers, &packages, true);
+        let commit = commit.unwrap().unwrap();
+        group.delete(device).unwrap();
+        let submit = pb::SubmitCommit {
+            channel: self.channel,
+            epoch,
+            commit: commit.commit,
+            welcome: commit.welcome.unwrap(),
+            tree: commit.tree.unwrap(),
+            head_sequence: readers.head.sequence,
+            ..Default::default()
+        };
+        let wait = match self.order(n, &submit) {
+            Ok(_) => 20_000,
+            // Of a group that somebody just started.
+            Err((_, wait)) => wait,
+        };
+        self.breaks += usize::from(wait == 20_000);
+        self.put(self.now + wait, What::Breaks(n));
     }
 
     /// The first app is added anew without a welcome, where it is in the
@@ -951,6 +1004,8 @@ struct Told {
     read_ms: u64,
     middle_ms: u64,
     never: usize,
+    /// How many weren't read by all in the end.
+    unread: usize,
     /// The longest somebody who came back took to be in the group, and how
     /// many of them started a new one.
     back_ms: u64,
@@ -960,6 +1015,10 @@ struct Told {
     starts: usize,
     /// Every breaker was named to the owner, and nobody to anybody else.
     named: bool,
+    /// To how many somebody was named.
+    named_by: usize,
+    /// Somebody who broke nothing was named to anybody.
+    wronged: bool,
     /// How often the first app was back, and the longest it was out.
     outs: usize,
     out_ms: u64,
@@ -981,6 +1040,8 @@ fn broken(s: Setting) -> Told {
     }
     let end = w.now + s.minutes * 60_000;
     w.run(s.minutes * 60_000);
+    w.over = true;
+    w.run(s.calm * 60_000);
     // How long it takes once they stop is measured too, for what waited.
     let texts: Vec<_> = w.texts.iter().filter(|t| t.at + 1_000 < end).collect();
     let until = |at: Option<u64>, t: &Text| at.unwrap_or(end) - t.at;
@@ -993,11 +1054,13 @@ fn broken(s: Setting) -> Told {
     };
     let mut sent: Vec<u64> = texts.iter().map(|t| until(t.stored, t)).collect();
     sent.sort_unstable();
+    let late = texts.iter().filter(|t| read(t).is_none()).count();
     let told = Told {
         sent_ms: *sent.last().unwrap(),
         middle_ms: sent[sent.len() / 2],
         read_ms: texts.iter().map(|t| until(read(t), t)).max().unwrap(),
         never: texts.iter().filter(|t| t.stored.is_none()).count(),
+        unread: late,
         back_ms: (w.returns.iter().copied())
             .chain(w.back.values().map(|since| end - since))
             .max()
@@ -1010,13 +1073,20 @@ fn broken(s: Setting) -> Told {
             let who = breaking.map(|n| (0, w.apps[n].identity()));
             who.collect::<BTreeSet<_>>() == w.named
         },
+        named_by: {
+            let to: BTreeSet<_> = w.named.iter().map(|(n, _)| n).collect();
+            to.len()
+        },
+        wronged: {
+            let who: BTreeSet<_> = w.breakers().map(|n| w.apps[n].identity()).collect();
+            w.named.iter().any(|(_, by)| !who.contains(by))
+        },
         outs: w.outs.len(),
         out_ms: (w.outs.iter().copied())
             .chain(w.out_since.map(|since| end - since))
             .max()
             .unwrap_or(0),
     };
-    let late = texts.iter().filter(|t| read(t).is_none()).count();
     println!(
         "{s:?}\n  {} breaks, {} new groups, {} MB sent and fetched; {} texts: {} changes refused as too many, {} for their size; waited {:.1} s in the middle, {:.1} s at most, {:.1} s to be read by all; not sent {}, not read by all {late}; the first out {} times, {:.1} s at most; {} came back, in {:.1} s at most, and started {} groups; {:?}",
         w.breaks,
@@ -1051,6 +1121,9 @@ fn how_long_texts_wait_while_a_group_is_broken_all_the_time() {
     let members = number("MEMBERS", 3) as usize;
     let how = match std::env::var("HOW").as_deref() {
         Ok("out") => Break::TakeOut,
+        Ok("start") => Break::Start {
+            withholds: number("WITHHOLDS", 1) == 1,
+        },
         Ok("blind") => Break::Blind(number("EVERY_MS", 300)),
         _ => Break::Each,
     };
@@ -1062,6 +1135,7 @@ fn how_long_texts_wait_while_a_group_is_broken_all_the_time() {
         fed: number("FED", 0) == 1,
         listing: number("LISTING", 0) == 1,
         page: number("PAGE", PAGE_BYTES as u64) as usize,
+        calm: number("CALM", 0),
         ..Setting::of(
             members,
             number("BREAKERS", 1) as usize,
@@ -1110,6 +1184,22 @@ fn a_group_whose_commits_are_a_page_each_is_started_once_for_each_break() {
         assert!(told.breaks > 1 && told.starts <= most, "{}", told.starts);
         assert!(!paced || told.sent_ms <= 45_000, "{} ms", told.sent_ms);
         assert!(told.named);
+    }
+}
+
+/// What breaks a group may show only at a later change of somebody else.
+#[test]
+fn who_starts_groups_that_break_later_is_named_and_nobody_else() {
+    for (members, withholds) in [(5, true), (12, true), (12, false)] {
+        let told = broken(Setting {
+            calm: 5,
+            ..Setting::of(members, 1, Break::Start { withholds }, 6)
+        });
+        assert!(told.breaks > 10, "{} breaks", told.breaks);
+        assert_eq!((told.never, told.unread, told.wronged), (0, 0, false));
+        assert!(told.sent_ms <= 45_000, "a text waited {} ms", told.sent_ms);
+        // Every app is told who sent what, and sees it by itself.
+        assert_eq!(told.named_by, if withholds { members - 1 } else { 0 });
     }
 }
 

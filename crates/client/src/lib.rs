@@ -235,6 +235,10 @@ struct Candidate {
     group: Vec<u8>,
     /// The head an add-only commit names, unverified.
     head: Option<Head>,
+    /// Who the server says sent it, where it says so.
+    sent_by: Option<PublicKey>,
+    /// The log entry the server knows it by.
+    logged: u64,
 }
 
 impl Candidate {
@@ -250,7 +254,14 @@ impl Candidate {
             epoch: commit.epoch,
             group,
             head: moose_core::encryption::commit_head_hint(&commit.commit),
+            sent_by: PublicKey::from_bytes(&commit.sent_by).ok(),
+            logged: commit.head_sequence,
         })
+    }
+
+    /// Whether it starts its group.
+    fn starts(&self) -> bool {
+        parse_group_id(&self.group).is_some_and(|(_, start)| start == self.epoch)
     }
 }
 
@@ -8474,8 +8485,15 @@ impl Engine {
                     let mut sent_by = None;
                     if let Some(by) = wrong_by {
                         self.note_meddling(slot, by, before, commit.epoch);
-                    } else if let Ok(by) = PublicKey::from_bytes(&commit.sent_by) {
-                        self.note_sent(slot, by, before, &[commit.epoch]);
+                    } else if let Ok(by) = PublicKey::from_bytes(&commit.sent_by)
+                        && s.group
+                            .as_ref()
+                            .is_some_and(|g| self.device.holds_its_keys(g))
+                    {
+                        // Lacking keys, as in a group an earlier version
+                        // joined, it can't read some that are as they should
+                        // be.
+                        self.note_unread(slot, by, before, &[commit.epoch]);
                         sent_by = Some((by, before));
                     }
                     // A group that replaced this one later on is joined, also
@@ -8787,7 +8805,8 @@ impl Engine {
         s.outside.replaced_at = Some(commit.epoch);
         s.outside.started_by = None;
         if let Some(group) = s.group.take() {
-            if unread_by.is_none() {
+            // By the welcome, where it brought one ([`Self::welcome`]).
+            if unread_by.is_none() && !commit.has_welcome {
                 let before = group.head().map_or(0, |h| h.sequence);
                 let by = PublicKey::from_bytes(&commit.sent_by).ok();
                 s.outside.started_by = by.map(|by| (by, before, commit.epoch));
@@ -8852,7 +8871,7 @@ impl Engine {
         if let Some(unread) = &mut seek.unread {
             let more = unread.more(slot, there.iter().filter(|c| c.epoch > seek.from));
             let (by, before) = (unread.by, unread.before);
-            self.note_sent(slot, by, before, &more);
+            self.note_unread(slot, by, before, &more);
         }
         let s = self.slots.entry(slot).or_default();
         let last = there.last().map(|c| c.epoch + 1);
@@ -8962,6 +8981,11 @@ impl Engine {
         };
         // Opening a welcome uses up the key package it was made with.
         self.keep(Keep::Now);
+        if let Some(by) = candidate.sent_by
+            && self.is_to_blame(slot, &candidate, &joined, tree)
+        {
+            self.note_unread(slot, by, candidate.logged, &[candidate.epoch]);
+        }
         match joined {
             // The group must be the one the ordered commit names, standing
             // where the server ordered it, or its epochs would name others'
@@ -8995,6 +9019,38 @@ impl Engine {
             Err(_) => self.try_welcomes(slot, rest),
         }
         Ok(())
+    }
+
+    /// Whether whoever sent the commit with this welcome is why this device
+    /// couldn't join by it, and nobody before them.
+    fn is_to_blame(
+        &self,
+        slot: Id,
+        candidate: &Candidate,
+        joined: &Result<Group, EncryptionError>,
+        tree: &[u8],
+    ) -> bool {
+        // A group as it was handed on says nothing of who spoiled it.
+        let started =
+            candidate.starts() && self.log_head() >= candidate.logged && !self.log_differs();
+        match joined {
+            Ok(group) => {
+                started
+                    && (group.epoch() != candidate.epoch + 1 || group.group_id() != candidate.group)
+            }
+            Err(EncryptionError::KeysWithheld) => true,
+            // The group holds this device, but no package of its opens the
+            // welcome. One used up before looks the same, so this counts only
+            // for a group that replaced the one this device was in.
+            Err(EncryptionError::NotWelcomed) => {
+                let replaced = self.slots.get(&slot).and_then(|s| s.outside.replaced_at);
+                let me = self.device.device_key();
+                started
+                    && replaced == Some(candidate.epoch)
+                    && tree.windows(32).any(|w| w == me.as_bytes())
+            }
+            Err(_) => started,
+        }
     }
 
     /// With the group at the server's epoch: commits it to the log's
@@ -10553,7 +10609,7 @@ impl Engine {
                 }
             };
             ch.seen.insert(m.id);
-            ch.missing.done_with(m.id);
+            ch.missing.opened(m.id, self.now_ms);
             if !first_opening(ch, &mut self.opened_recent, channel, o.body_id, m.id) {
                 continue;
             }

@@ -856,10 +856,10 @@ impl Engine {
     }
 
     /// The slot's group was given up for changes at `epochs` that nobody can
-    /// read and that the server says `by` sent. It says so only to those who may
+    /// read, or join by, and that the server says `by` sent. It says so only to those who may
     /// remove members, who are told at once: until somebody does, the group may
     /// be broken more than it works.
-    pub(crate) fn note_sent(&mut self, slot: Id, by: PublicKey, before: u64, epochs: &[u64]) {
+    pub(crate) fn note_unread(&mut self, slot: Id, by: PublicKey, before: u64, epochs: &[u64]) {
         if self.has_reason(by, before) {
             return;
         }
@@ -1106,7 +1106,7 @@ impl Engine {
         };
         let s = self.slots.entry(slot).or_default();
         if let Some((by, before, epoch)) = s.outside.started_by.take() {
-            self.note_sent(slot, by, before, &[epoch]);
+            self.note_unread(slot, by, before, &[epoch]);
         }
         // No other device may read here, so none will ever add this one: an
         // identity that was the channel's only reader moved to new keys,

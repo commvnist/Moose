@@ -18,6 +18,9 @@ const MAX_MESSAGES: usize = 500;
 /// app connected for days doesn't run out.
 pub(crate) const SAVED_UP: usize = 4;
 const ASK_BACK_MS: u64 = 15 * 60 * 1000;
+/// And so soon after a message opened that keys were asked for: whoever is
+/// taken out of the group again and again lacks some each time.
+const HELPED_BACK_MS: u64 = 60 * 1000;
 /// A request nobody answered in this long is made again.
 const SILENCE_MS: u64 = 5 * 60 * 1000;
 /// How often an epoch's key is asked for at once, the second time of other
@@ -101,6 +104,15 @@ impl MissingKeys {
     /// Whether some message waits for a key.
     fn lacks_any(&self) -> bool {
         !self.messages.is_empty()
+    }
+
+    /// Message `id` opened.
+    pub(crate) fn opened(&mut self, id: u64, now: u64) {
+        let asked = |(epoch, _): &(u64, bool)| self.epochs.contains_key(epoch);
+        if self.messages.get(&id).is_some_and(asked) {
+            self.back_at = self.back_at.min(now + HELPED_BACK_MS);
+        }
+        self.done_with(id);
     }
 
     /// Message `id` opened, or never will.
@@ -640,6 +652,50 @@ mod tests {
             missing.answered(member, true, &taken, &group, 7);
         }
         assert_eq!(missing.lacking(&group, 7), BTreeSet::new());
+    }
+
+    /// Else, after four, a text waits a quarter of an hour for its key.
+    #[test]
+    fn requests_whose_keys_opened_something_come_back_within_a_minute() {
+        let e = engine();
+        let head = Head {
+            sequence: 0,
+            hash: [0; 32],
+        };
+        let member = moose_core::keys::SigningKey::generate().public();
+        for (opens, asks) in [(true, 12), (false, 4)] {
+            let mut group = e.device.create_group(7, 100, head).unwrap();
+            let mut missing = MissingKeys::default();
+            let mut asked = 0;
+            for n in 0..12 {
+                let now = 1 + n * HELPED_BACK_MS;
+                missing.note(n, 10 + n, false);
+                let reasons = Reasons {
+                    missing_older: false,
+                    wrong_key: None,
+                    failed_from: BTreeSet::new(),
+                };
+                let me = e.device.device_key();
+                if missing.ask(now, &group, 7, reasons, me).is_err() {
+                    continue;
+                }
+                asked += 1;
+                let taken = KeyringTaken {
+                    added: 1,
+                    epochs: [10 + n].into(),
+                    reached: 0,
+                };
+                group.adopt_channel_keys(7, vec![HeldKey::confirmed(10 + n, [1; 32])]);
+                missing.answered(member, true, &taken, &group, 7);
+                if opens {
+                    missing.opened(n, now);
+                } else {
+                    missing.done_with(n);
+                }
+            }
+            assert_eq!(asked, asks);
+            group.delete(&e.device).unwrap();
+        }
     }
 
     #[test]

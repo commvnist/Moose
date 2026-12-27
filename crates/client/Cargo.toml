@@ -11,3 +11,6 @@ publish = false
 moose-core.workspace = true
 moose-proto.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+moose-core = { workspace = true, features = ["spoiling"] }
