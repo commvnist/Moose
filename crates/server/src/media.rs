@@ -272,6 +272,16 @@ impl Media {
         self.dir.join(format!("{}.part", hex(id)))
     }
 
+    /// Gives the whole file `part` its name `to`, for good: the folder is
+    /// written out too, or a power cut could leave the file under its old
+    /// name, though the database says it is here.
+    async fn settle(&self, part: &Path, to: &Path) -> std::io::Result<()> {
+        tokio::fs::rename(part, to).await?;
+        #[cfg(unix)]
+        tokio::fs::File::open(&self.dir).await?.sync_all().await?;
+        Ok(())
+    }
+
     /// Where `space`'s copier writes a file before it is its copy's: a name
     /// of its own, so copiers given the same id never write over another's.
     fn copy_part(&self, id: &[u8], space: i64) -> PathBuf {
@@ -752,7 +762,7 @@ impl Media {
             return Ok(false);
         }
         let to = self.path(&id);
-        tokio::fs::rename(part, &to).await.map_err(|e| {
+        self.settle(part, &to).await.map_err(|e| {
             std::io::Error::new(
                 e.kind(),
                 format!(
@@ -1202,7 +1212,7 @@ impl Media {
                 .bind(i(blob.size))
                 .execute(&mut *tx)
                 .await?;
-            tokio::fs::rename(&part, self.path(&place)).await?;
+            self.settle(&part, &self.path(&place)).await?;
             tx.commit().await?;
             self.note_filled(used as u64 + blob.size);
             Ok::<_, ServerError>(CopiedFile::Stored)
