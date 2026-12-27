@@ -30,7 +30,7 @@ export const FILE_MS = 6 * 3600_000;
  * @typedef {{ version: string, sums: string, urgent: boolean, waited: number, at: number }} Waiting */
 /** A file that is here and checked, ready to be put in place.
  * @typedef {{ version: string, sums: string, file: string, hash: string }} Ready */
-/** What is kept from one look to the next. `auto` is null until the person has chosen; `trying` is written before a version is put in place, `hidden` whether the app was in the tray then. `asked`: the version with which the person was last asked for `auto`; `offered`: the one they were last asked when to install. `late`: the version that came to nothing as the app started (trial.js), and how often; 0.17.1 passes over it.
+/** What is kept from one look to the next. `auto` is null until the person has chosen; `trying` is written before a version is put in place, `hidden` whether the app was in the tray then. `asked`: the version with which the person was last asked for `auto`; `offered`: the one they were last asked when to install. `late`: the version that came to nothing as the app started (trial.js) or was cut short, and how often; 0.17.1 passes over it.
  * @typedef {{ auto: boolean | null, waiting: Waiting[], ready: Ready | null, trying: string | null, hidden: boolean, failed: string | null, asked: string | null, offered: string | null, late: { version: string, times: number } | null }} Kept */
 /** What the releases page says of one version: its list, "gone", or null for no answer that counts.
  * @typedef {{ sums: string, urgent: boolean } | "gone" | null} Said */
@@ -42,6 +42,8 @@ export const nothingKept = () => ({ auto: null, waiting: [], ready: null, trying
 const STARTS = 2;
 /** Whether the version that is ready had its tries at the app's start. @param {Kept} kept */
 export const triedOften = ({ ready, late }) => !!ready && late?.version === ready.version && late.times >= STARTS;
+/** Whether it isn't tried by itself at all any more: it was cut short once more after that, and may be what takes the computer down. @param {Kept} kept */
+export const cutAgain = ({ ready, late }) => !!ready && late?.version === ready.version && late.times > STARTS;
 
 /** The versions that wait after a look at `now`. Every one is asked for: one
  * taken back goes, one whose files changed waits from the start, and one
@@ -166,15 +168,22 @@ export class Installs {
 
   /** Reads what was kept, and works out how the last try went: true where a
    * version was to be put in place and isn't what runs. Never throws: with
-   * a full disk, or a folder it can't write to, the app opens all the same. */
-  async open() {
+   * a full disk, or a folder it can't write to, the app opens all the same.
+   * `own`: the AppImage that runs. As long as it is the old one the try was
+   * only cut short, by a power cut or a disk that hung: that says nothing
+   * about the version, which stays ready. One that doesn't start is marked by
+   * `failed`. On Windows nothing tells the two apart. */
+  async open(/** @type {string | undefined} */ own = undefined) {
     try {
       this.kept = readKept(JSON.parse(await readFile(this.#state, "utf8")));
     } catch (error) {
       if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") console.error(`couldn't read what is known of updates: ${error}`);
     }
     const { trying, ready } = this.kept;
-    const failed = trying !== null && isNewer(trying, this.io.current);
+    const cut = trying !== null && isNewer(trying, this.io.current);
+    const short = cut && own !== undefined && ready?.version === trying && (await sha256Of(own).catch(() => null)) !== ready.hash;
+    const failed = cut && !short;
+    if (short) this.#cameToNothing(trying);
     if (trying !== null) {
       this.kept.trying = null;
       if (failed) this.kept.failed = trying;
@@ -385,14 +394,16 @@ export class Installs {
   /** The version taken isn't put in place now, and stays ready. `late`: it came to nothing as the app started. */
   async putOff(late = false) {
     const { trying } = this.kept;
-    if (late && trying) {
-      const times = (this.kept.late?.version === trying ? this.kept.late.times : 0) + 1;
-      this.kept.late = { version: trying, times };
-      // Whatever they said of it before, they are asked about it now.
-      if (times === STARTS) this.kept.offered = null;
-    }
+    if (late && trying) this.#cameToNothing(trying);
     this.kept.trying = null;
     await this.#save();
+  }
+
+  #cameToNothing(/** @type {string} */ version) {
+    const times = (this.kept.late?.version === version ? this.kept.late.times : 0) + 1;
+    this.kept.late = { version, times };
+    // Whatever they said of it before, they are asked about it now.
+    if (times === STARTS) this.kept.offered = null;
   }
 
   /** The version taken couldn't be put in place. */

@@ -12,7 +12,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { app, BrowserWindow, dialog, powerMonitor } from "electron";
-import { argsAgain, besideOf, NoRoom, replaceAppImage, toSay, triedOften, UPDATED_ARG, WontStart, withoutRoom } from "./install.js";
+import { argsAgain, besideOf, cutAgain, NoRoom, replaceAppImage, toSay, triedOften, UPDATED_ARG, WontStart, withoutRoom } from "./install.js";
 import { APP } from "./name.js";
 import { starts } from "./trial.js";
 
@@ -376,8 +376,8 @@ export function selfUpdate(installs, on) {
     async start(/** @type {() => boolean} */ may, /** @type {() => boolean} */ hidden) {
       let before = false;
       try {
-        const cut = await installs.open();
         const own = process.env.APPIMAGE;
+        const cut = await installs.open(WINDOWS ? undefined : own);
         if (cut && !WINDOWS && own && (await installs.placed(own))) {
           leaving = true;
           // As the person started it, with its window and its link.
@@ -402,7 +402,7 @@ export function selfUpdate(installs, on) {
       setInterval(() => {
         if (seen()) unseenSince = Date.now();
         // The computer in use is no matter; asleep, it would be cut off.
-        else if (!ASKS && installs.kept.auto && installs.kept.ready && installs.kept.ready.version !== untried && Date.now() - unseenSince >= HIDDEN_MS && on.restartable()) {
+        else if (!ASKS && installs.kept.auto && installs.kept.ready && installs.kept.ready.version !== untried && !cutAgain(installs.kept) && Date.now() - unseenSince >= HIDDEN_MS && on.restartable()) {
           // If it can't be now, not again before as long.
           unseenSince = Date.now();
           void apply(() => true, { still: () => !seen() && on.restartable() });

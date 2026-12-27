@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { argsAgain, due, Installs, look, NoRoom, ownFile, replaceAppImage, toSay, triedOften, withoutRoom } from "../src/install.js";
+import { argsAgain, cutAgain, due, Installs, look, NoRoom, ownFile, replaceAppImage, toSay, triedOften, withoutRoom } from "../src/install.js";
 import { keys } from "./website.js";
 
 const HOUR = 3600_000;
@@ -411,6 +411,73 @@ test("how often a version came to nothing at the app's start is kept with it, an
   assert.equal(triedOften(next.kept), false);
   await late(next);
   assert.deepEqual(next.kept.late, { version: "1.2.0", times: 1 });
+});
+
+test("an AppImage's try that was cut short says nothing about the version, and isn't made at every start", async () => {
+  const page = /** @type {Record<string, any>} */ ({ "1.1.0": offered("1.1.0") });
+  const { installs, dir } = app(page);
+  const own = path.join(folder(), "Moose.AppImage");
+  writeFileSync(own, "the old one");
+  await installs.open(own);
+  await installs.setAuto(true);
+  await installs.look("1.1.0");
+  await installs.answered("offered", "1.1.0");
+  /// The computer goes off as it is tried, or the disk takes no word that it was given up.
+  const cut = async (/** @type {Installs} */ one) => {
+    assert.ok(await one.take(() => false));
+    const next = app(page, dir).installs;
+    assert.equal(await next.open(own), false);
+    assert.equal(await next.placed(own), false);
+    assert.deepEqual([next.kept.trying, next.kept.failed, next.kept.ready?.version, files(dir)], [null, null, "1.1.0", ["1.1.0-app.exe"]]);
+    assert.deepEqual(JSON.parse(readFileSync(path.join(dir, "updates.json"), "utf8")), next.kept);
+    return next;
+  };
+  const says = (/** @type {Installs} */ one) => [one.kept.late?.times, triedOften(one.kept), cutAgain(one.kept), toSay(one.kept, { failed: null, asks: false })?.what];
+  const once = await cut(installs);
+  assert.deepEqual(says(once), [1, false, false, undefined]);
+  const twice = await cut(once);
+  assert.deepEqual(says(twice), [2, true, false, "ready"]);
+  await twice.answered("offered", "1.1.0");
+  const again = await cut(twice);
+  assert.deepEqual(says(again), [3, true, true, undefined], "asked once");
+
+  // One that did show that it doesn't start has failed.
+  assert.ok(await again.take(() => false));
+  await again.failed();
+  assert.deepEqual([again.kept.failed, again.kept.ready], ["1.1.0", null]);
+});
+
+test("a file that was cut in the folder too is fetched anew, never put in place", async () => {
+  const page = { "1.1.0": offered("1.1.0") };
+  const { installs, dir } = app(page);
+  const own = path.join(folder(), "Moose.AppImage");
+  writeFileSync(own, "the old one");
+  await installs.open(own);
+  await installs.look("1.1.0");
+  const file = /** @type {string} */ (await installs.take(() => false));
+  writeFileSync(file, "install");
+  const next = app(page, dir).installs;
+  await next.open(own);
+  assert.equal(next.kept.ready?.version, "1.1.0");
+  assert.equal(await next.take(() => false), null);
+  assert.deepEqual([next.kept.ready, next.kept.trying, files(dir)], [null, null, []]);
+  assert.equal(await next.look("1.1.0"), true);
+  assert.equal(readFileSync(path.join(dir, "1.1.0-app.exe"), "utf8"), "installer of 1.1.0");
+});
+
+test("the new AppImage in its place is no try that was cut short, nor is anything on Windows", async () => {
+  const page = { "1.1.0": offered("1.1.0") };
+  for (const own of [path.join(folder(), "Moose.AppImage"), undefined]) {
+    const { installs, dir } = app(page);
+    await installs.open(own);
+    await installs.look("1.1.0");
+    assert.ok(await installs.take(() => false));
+    if (own) writeFileSync(own, "installer of 1.1.0");
+    const next = app(page, dir).installs;
+    assert.equal(await next.open(own), true);
+    assert.deepEqual([next.kept.failed, next.kept.ready, next.kept.late], ["1.1.0", null, null]);
+    if (own) assert.equal(await next.placed(own), true);
+  }
 });
 
 test("a look while a version is tried leaves the folder it is tried in, and the next start takes away what is left", async () => {
