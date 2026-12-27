@@ -19,8 +19,9 @@ AMD processor, and not an ARM one, as in a Raspberry Pi or many of the
 cheapest rented machines. It's tested on Ubuntu 22.04 and 24.04 and Debian 12 and 13.
 It needs Linux 4.10 or newer (`uname -r` says which you have), or two of its
 services don't start.
-2 GB of memory is ample for a quiet server. The software takes about 1 GB of
-disk; members' files take what you allow them.
+2 GB of memory is ample for a quiet server, and for a video call of eight. The
+software takes about 1.2 GB of disk, and an update needs 2 GB free besides;
+members' files take what you allow them, and backups come on top.
 
 **Docker,** with Compose:
 
