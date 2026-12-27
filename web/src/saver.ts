@@ -32,6 +32,10 @@ export interface Disk {
 
 /// How long a change that nothing waits for may stay unsaved.
 const SOON_MS = 1500;
+/// A whole save holds megabytes in a large community, so there such changes
+/// wait longer: this many times what the last one took, up to `LATEST_MS`.
+const REST = 50;
+const LATEST_MS = 10_000;
 /// The longest wait before a save that failed is tried again by itself.
 const RETRY_MS = 60_000;
 
@@ -51,8 +55,9 @@ export function end(holder: { session: { free(): void } | null }) {
 interface Changed {
   place: string;
   /// Puts the session's present state where `Disk.save` finds it, and says
-  /// whether it did: not for a session that no longer runs its place.
-  refresh: () => boolean;
+  /// whether it did: not for a session that no longer runs its place, and
+  /// "same" where that state was there already.
+  refresh: () => boolean | "same";
 }
 
 export class Saver {
@@ -72,6 +77,11 @@ export class Saver {
   private wait = 0;
   /// Whole saves that failed since one worked.
   private failed = 0;
+  /// What the last whole save took (ms).
+  private lasted = 0;
+  /// Somebody asked for the whole save to come, so it is made even where no
+  /// engine's state changed: what else is saved may have.
+  private asked = false;
 
   constructor(
     private readonly disk: Disk,
@@ -85,7 +95,7 @@ export class Saver {
   took(
     session: object,
     place: string,
-    refresh: () => boolean,
+    refresh: Changed["refresh"],
     keep: Keep,
     texts: string[],
     send: () => void,
@@ -97,7 +107,7 @@ export class Saver {
       this.save().then(send, failed);
       return;
     }
-    if (keep !== "nothing") this.soon(keep === "now" ? 0 : this.soonMs);
+    if (keep !== "nothing") this.soon(keep === "now" ? 0 : Math.max(this.soonMs, Math.min(REST * this.lasted, LATEST_MS)));
     // What asks for a whole save from here on goes after this, so it can't
     // join one that comes before.
     if (texts.length > 0 || this.running > 0) this.next = null;
@@ -111,6 +121,11 @@ export class Saver {
 
   /// Saves everything.
   save(): Promise<void> {
+    this.asked = true;
+    return this.due();
+  }
+
+  private due(): Promise<void> {
     this.next ??= this.run(() => this.whole());
     return this.next;
   }
@@ -156,7 +171,7 @@ export class Saver {
     this.wait = ms;
     this.timer = setTimeout(() => {
       this.timer = null;
-      this.save().catch(this.soonFailed);
+      this.due().catch(this.soonFailed);
     }, ms);
   }
 
@@ -167,9 +182,14 @@ export class Saver {
     const changed = this.changed;
     this.changed = new Map();
     const held = new Set<QueuedText>();
+    const began = performance.now();
+    // After one that failed, what is there already isn't on the disk.
+    const needed = this.asked || this.behind || this.failed > 0 || this.texts.length > 0;
+    let moved = false;
+    this.asked = false;
     try {
       for (const [session, { place, refresh }] of changed) {
-        let there: boolean;
+        let there: boolean | "same";
         try {
           there = refresh();
         } catch (error) {
@@ -177,8 +197,11 @@ export class Saver {
           changed.delete(session);
           throw error;
         }
+        if (there === true) moved = true;
         if (there) for (const t of this.texts) if (t.place === place) held.add(t);
       }
+      // A question asked, and its answer, often change nothing that is kept.
+      if (!needed && !moved) return;
       await this.disk.save(this.texts.filter((t) => !held.has(t)));
     } catch (error) {
       for (const [session, c] of changed) if (!this.changed.has(session)) this.changed.set(session, c);
@@ -187,6 +210,7 @@ export class Saver {
       throw error;
     }
     this.failed = 0;
+    this.lasted = performance.now() - began;
     this.texts = this.texts.filter((t) => !held.has(t));
     this.behind = false;
   }

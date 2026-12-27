@@ -310,7 +310,14 @@ async function loadEngine() {
 
 // -- Small helpers ----------------------------------------------------------
 
+/// The browser's own way to and from base64, where it has one: for the state
+/// of a large community it takes a tenth of the time.
+type Native = { toBase64?(how: { alphabet: "base64url"; omitPadding: true }): string };
+const fromNative = (Uint8Array as { fromBase64?(text: string, how: { alphabet: "base64url" }): Uint8Array<ArrayBuffer> }).fromBase64?.bind(Uint8Array);
+
 function b64(bytes: Uint8Array): string {
+  const native = (bytes as Native).toBase64?.({ alphabet: "base64url", omitPadding: true });
+  if (native !== undefined) return native;
   // In chunks: a string grown a character at a time made this most of the
   // cost of saving an engine's state.
   const CHUNK = 0x8000;
@@ -322,6 +329,8 @@ function b64(bytes: Uint8Array): string {
 }
 
 function unb64(text: string): Uint8Array {
+  // Plain base64 too, which the native way refuses as base64url.
+  if (fromNative && !/[+/]/.test(text)) return fromNative(text, { alphabet: "base64url" });
   const s = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
   // A plain loop: through a function for each character this took most of
   // the time of reading an engine's state.
@@ -2990,11 +2999,13 @@ interface Taken {
 }
 
 /// Puts the state of `session`, the engine at `place`, in `kept`, for the
-/// next whole save.
-function keepState(place: string, kept: { snapshot: string | null } | undefined, session: Session): boolean {
+/// next whole save, and says whether it differs from what was there.
+function keepState(place: string, kept: { snapshot: string | null } | undefined, session: Session): boolean | "same" {
   if (!kept) return false;
   try {
-    kept.snapshot = b64(session.snapshot());
+    const now = b64(session.snapshot());
+    if (now === kept.snapshot) return "same";
+    kept.snapshot = now;
   } catch (error) {
     console.error(`moose: the engine of ${place} can't be read:`, error);
     setTimeout(() => readAgain(place, session));
@@ -12043,12 +12054,13 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
       saved!.read,
       saved!.notify?.tokens,
     ]);
-  const before = state();
-  let reopened = false;
+  // Not with the servers' states, which are megabytes.
   if (item === "servers") {
     apply(JSON.parse(merged) as ListEntry[]);
     return;
   }
+  const before = state();
+  let reopened = false;
   if (item === "members") {
     saved.members = JSON.parse(merged) as MemberEntry[];
     // A community this device opened with the identity before the vault
@@ -12181,6 +12193,14 @@ function devices(state: Saved): HomeScreen["devices"] {
 
 function keysOf(state: Saved): Keys {
   return JSON.parse(state.identity) as Keys;
+}
+
+/// The address of this account, as its document says: asked for each member
+/// shown, each time something is.
+let ownAddress = { by: "", address: "" };
+function addressOf(state: Saved): string {
+  if (ownAddress.by !== state.identity) ownAddress = { by: state.identity, address: info(keysOf(state).document).address };
+  return ownAddress.address;
 }
 
 /// Shared by all who ask (`info`), so nobody changes it.
@@ -15420,7 +15440,7 @@ function openProfile(key: string, address: string, sealed: Uint8Array): Profile 
 /// their messages carried.
 function profileKeyOf(address: string): string | null {
   if (!saved) return null;
-  if (address === info(keysOf(saved).document).address) return saved.profileKey ?? null;
+  if (address === addressOf(saved)) return saved.profileKey ?? null;
   return saved.profileKeys?.[address] ?? null;
 }
 
