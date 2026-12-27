@@ -56,8 +56,7 @@ public class MainActivity extends BridgeActivity {
         RoomWatch.beforeStart(this, asked);
         Themes.beforeStart(this);
         super.onCreate(savedInstanceState);
-        // Making the first WebView has Android forget the theme that was just taken.
-        getDelegate().applyDayNight();
+        Themes.afterWebView(this);
         dress();
         bridge.getWebView().dispatchConfigurationChanged(getResources().getConfiguration());
         Themes.buttons(getWindow());

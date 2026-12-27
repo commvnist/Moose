@@ -1,12 +1,15 @@
 package io.github.commvnist.moose;
 
+import android.app.Activity;
 import android.app.UiModeManager;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
 import androidx.appcompat.app.AppCompatDelegate;
+import androidx.core.content.res.ResourcesCompat;
 import java.util.function.Consumer;
 
 /**
@@ -43,6 +46,17 @@ final class Themes {
     /** Before an activity is made: what was chosen last. */
     static void beforeStart(Context context) {
         AppCompatDelegate.setDefaultNightMode(mode(kept(context).getString(KEPT, "system")));
+    }
+
+    /** Making the first WebView has Android forget the theme that was taken for `activity`, and AppCompat doesn't notice. */
+    static void afterWebView(Activity activity) {
+        int mode = AppCompatDelegate.getDefaultNightMode();
+        if (mode != AppCompatDelegate.MODE_NIGHT_YES && mode != AppCompatDelegate.MODE_NIGHT_NO) return;
+        Configuration now = new Configuration(activity.getResources().getConfiguration());
+        int night = mode == AppCompatDelegate.MODE_NIGHT_YES ? Configuration.UI_MODE_NIGHT_YES : Configuration.UI_MODE_NIGHT_NO;
+        now.uiMode = now.uiMode & ~Configuration.UI_MODE_NIGHT_MASK | night;
+        activity.getResources().updateConfiguration(now, null);
+        ResourcesCompat.ThemeCompat.rebase(activity.getTheme());
     }
 
     /** Has Android's navigation buttons be seen in `window`, whatever the theme. */
