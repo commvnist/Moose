@@ -636,6 +636,9 @@ pub(crate) async fn clear_deleted(
 ) -> Result<(), sqlx::Error> {
     use sqlx::Connection as _;
     let mut tx = conn.begin().await?;
+    // `OFFSET 0` has the replies of each looked up by their index, whatever
+    // the planner takes the table to hold: just after a restore it would
+    // compare every message with every reply.
     for sql in [
         "SELECT count(*) FROM (
              SELECT FROM messages WHERE space = $1 AND ($2 = 0 OR id = $2) AND deleted_hash IS NOT NULL
@@ -649,7 +652,8 @@ pub(crate) async fn clear_deleted(
            AND m.id <> (SELECT max(id) FROM messages WHERE space = $1)
            AND NOT EXISTS (SELECT 1 FROM messages t WHERE t.space = m.space AND t.channel = m.channel
                            AND t.thread = m.id AND t.thread <> 0
-                           AND t.deletes IS NULL AND t.deleted_hash IS NULL)",
+                           AND t.deletes IS NULL AND t.deleted_hash IS NULL
+                           OFFSET 0)",
         "WITH cleared AS (
              UPDATE messages m SET envelope = ''
              WHERE m.space = $1 AND ($2 = 0 OR m.id = $2) AND m.deleted_hash IS NOT NULL AND m.envelope <> ''
