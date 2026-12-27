@@ -343,6 +343,18 @@ impl Engine {
         ch.outbox.extend(next.into_iter().chain(held));
     }
 
+    /// The channels where a text waits as they are open against the rules,
+    /// with what each's [`Opening::mark`] is: for a program, which has nobody
+    /// to ask, to say so.
+    pub fn texts_waiting(&self) -> Vec<(Id, u64)> {
+        let open = self.openings.open.iter();
+        let waits = open.filter(|&(channel, _)| {
+            let outbox = self.channels.get(channel).map(|ch| &ch.outbox);
+            outbox.is_some_and(|o| o.iter().any(|next| self.waits_for_person(*channel, next)))
+        });
+        waits.map(|(channel, o)| (*channel, o.mark())).collect()
+    }
+
     /// How `channel` is open against the rules, where what is written there
     /// waits for that.
     pub fn opening(&self, channel: Id) -> Option<&Opening> {
