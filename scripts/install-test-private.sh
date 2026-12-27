@@ -90,6 +90,7 @@ kept="$(ls "$WORK/stack/backups")"
 sleep 1
 # shellcheck disable=SC2086 # its options
 does_private on --yes $cut
+check "a server that nobody has set up yet has a new link for that, by its own address" "grep -Eq 'https://$DOMAIN/$(of_env DOOR)/claim#[a-z2-9]{32}\$' '$WORK/outv'"
 check "private mode gives its link" "grep -qx '    https://$DOMAIN/$door/' '$WORK/outv'"
 check "the newest backup knows of private mode at once, and none goes for it" "[ \"\$(backed_up MOOSE_PRIVATE)\" = true ] && [ \"\$(ls '$WORK/stack/backups' | sed '\$d')\" = '$kept' ]"
 rm -rf "$WORK"/stack/backups/20260103T0?0000Z
@@ -168,4 +169,4 @@ gone
 docker rm -fv test-front test-friend test-friend-db >/dev/null
 docker network rm test-friends >/dev/null
 
-ends_well private 48
+ends_well private 49
