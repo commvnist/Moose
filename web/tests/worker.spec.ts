@@ -43,7 +43,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
+globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
@@ -705,6 +705,45 @@ test("a file lost on its way to the server stays in the message and is sent agai
   });
 });
 
+test("a file waits for a server that starts again, and is sent again where its connection died without a word", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const later = g.setTimeout;
+    // Five seconds pass in a moment, and two minutes soon after.
+    g.setTimeout = (run: any, ms: number, ...rest: unknown[]) => later(run, ms === 5_000 ? 50 : ms === 120_000 ? 200 : ms, ...rest);
+    g.puts = 0;
+    g.XMLHttpRequest = class {
+      upload = {};
+      status = 204;
+      responseText = "";
+      open() {}
+      setRequestHeader() {}
+      abort(this: any) {
+        this.onabort();
+        this.onloadend();
+      }
+      send(this: any) {
+        g.puts++;
+        if (g.puts === 2) return;
+        if (g.puts === 1) this.status = 502;
+        later(() => (this.onload(), this.onloadend()));
+      }
+    };
+    await g.inside.serve({ op: "attach", conversation: room, channel: 1, file: new File(["words"], "a.txt", { type: "text/plain" }) });
+  }, ROOM);
+  await expect
+    .poll(() =>
+      one.worker.evaluate((room) => {
+        const g = globalThis as any;
+        return { puts: g.puts, files: g.inside.uploadsFor(room).map((u: any) => u.ready), notice: g.inside.sessionOf(room).screen.notice };
+      }, ROOM),
+    )
+    .toEqual({ puts: 3, files: [true], notice: null });
+});
+
 test("the recovery key used to get back in isn't kept once the account has new keys", async ({ context }) => {
   await device(context, false, { cameBack: { recovery: "the old key", identity: "" } });
   const app = await tab(context);
@@ -1313,6 +1352,244 @@ test("a device that keeps no messages keeps none of those it shows", async ({ co
   expect(await keeps(next)).toEqual([]);
 });
 
+test("what a tab was still sending as it closed is sent and shown by one of those that stay, and by the last", async ({ context }) => {
+  test.setTimeout(60_000);
+  await device(context);
+  const [one, two, three] = [await tab(context), await tab(context), await tab(context)];
+  await write(one, "note");
+  await ask(one, { op: "react", target: 5, targetRef: "r", emoji: "x", channel: 1, remove: false });
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  // They save their own accounts over the one that has it.
+  for (const each of [two, three]) await save(each);
+  await one.page.close();
+  const stay = [two, three];
+  const all = async () => (await Promise.all(stay.map((each) => sends(each)))).flat().sort();
+  await expect.poll(all, { timeout: 20_000 }).toEqual(["", "note"]);
+  const shown = async () => (await Promise.all(stay.map((each) => rows(each)))).flat();
+  await expect.poll(shown).toEqual([["note", "on its way"]]);
+  // Nor does the other take it a while later.
+  await two.page.waitForTimeout(1_000);
+  expect(await all()).toEqual(["", "note"]);
+  const has = (await rows(two)).length > 0 ? two : three;
+  const last = has === two ? three : two;
+  await has.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await has.page.close();
+  await expect.poll(() => rows(last), { timeout: 20_000 }).toEqual([["note", "on its way"]]);
+  expect((await sends(last)).sort()).toEqual(["", "note"]);
+});
+
+test("a text taken over that this device had seen arrive, though not on the screen, doesn't stay on its way", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "note");
+  const ref = await one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts[0].ref, ROOM);
+  await says(two, HOME, { space: "7", events: [message(1, "note", { sender: "me", ref })] });
+  // So many came after it that it left the list.
+  await two.worker.evaluate((room) => ((globalThis as any).inside.sessionOf(room).screen.messages[1] = []), ROOM);
+  await one.page.close();
+  await expect.poll(() => sends(two), { timeout: 20_000 }).toEqual(["note"]);
+  expect(await rows(two)).toEqual([["note", "on its way"]]);
+  // The server knows it again; the engine doesn't give it a second time.
+  await says(two, HOME, { space: "7", takes: "note", events: [{ type: "stored", channel: 1, ref }] });
+  expect(await rows(two)).toEqual([]);
+  await two.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await two.page.close();
+  expect(await rows(await tab(context))).toEqual([]);
+});
+
+test("what a tab sent before it closed isn't sent again by another that has it, and what it can't tell apart is shown as not sent", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "arrived");
+  await write(one, "unknown");
+  const ref = await one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts[0].ref, ROOM);
+  // The server had it, and the tab ended before it kept the answer.
+  await says(two, HOME, { space: "7", events: [message(1, "arrived", { sender: "me", ref })] });
+  // As an app from before tabs took over keeps the other.
+  await two.worker.evaluate(async () => {
+    const store = (globalThis as any).inside.store();
+    await store.changeUnsent("me", (unsent: any, _drafts: any, _gone: any, waits: any) => delete waits[unsent.unknown.request.sendId]);
+  });
+  await one.page.close();
+  await expect.poll(() => rows(two), { timeout: 20_000 }).toEqual([["unknown", "not sent"]]);
+  expect(await sends(two)).toEqual([]);
+  expect(await shows(two)).toEqual(["arrived"]);
+  await ask(two, { op: "sendAgain", key: "unknown" });
+  expect(await sends(two)).toEqual(["unknown"]);
+});
+
+test("what a tab that only stands still was sending is left to it", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "mine");
+  const still = one.worker.evaluate(() => {
+    const until = Date.now() + 4_000;
+    while (Date.now() < until);
+  });
+  // One that starts meanwhile leaves it too.
+  const three = await tab(context);
+  await two.page.waitForTimeout(1_500);
+  expect(await sends(two)).toEqual([]);
+  expect(await rows(three)).toEqual([["mine", "on its way"]]);
+  await still;
+  const kept = await one.worker.evaluate(async () => Object.values((await (globalThis as any).inside.store().written("me")).waits as Record<string, any>).length);
+  expect(kept).toBe(1);
+  expect(await sends(one)).toEqual(["mine"]);
+  expect(await sends(two)).toEqual([]);
+});
+
+test("what a tab was sending is shown as not sent, once, where an older app beside it kept no word of who sends it", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "note");
+  // As 0.17.1 writes the record: with the fields it knows.
+  await two.worker.evaluate(async () => {
+    const store = (globalThis as any).inside.store();
+    await store.changeUnsent("me", (_unsent: any, _drafts: any, _gone: any, waits: any) => {
+      for (const id of Object.keys(waits)) delete waits[id];
+    });
+  });
+  await save(two);
+  await one.page.close();
+  await expect.poll(() => rows(two), { timeout: 20_000 }).toEqual([["note", "not sent"]]);
+  expect(await sends(two)).toEqual([]);
+  // The next to start shows it too, and so does an older app.
+  const three = await tab(context);
+  await expect.poll(() => rows(three)).toEqual([["note", "not sent"]]);
+  await ask(two, { op: "sendAgain", key: "note" });
+  expect([await sends(two), await rows(three)]).toEqual([["note"], []]);
+});
+
+test("a tab taken for gone that goes on sends the same message, and leaves nothing to be sent once it arrived", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "note");
+  const its = (tab: Tab) => tab.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts.map((t: any) => t.sendId), ROOM);
+  const name = await one.worker.evaluate(() => (globalThis as any).inside.TAB as string);
+  await two.worker.evaluate((name) => (globalThis as any).inside.ended(name), name);
+  // The server stores what comes twice under one send id once.
+  expect(await its(two)).toEqual(await its(one));
+  expect(await its(one)).toHaveLength(1);
+  const sent = await one.worker.evaluate((room) => {
+    const [text] = (globalThis as any).inside.sessionOf(room).session.texts;
+    return { ref: text.ref as string };
+  }, ROOM);
+  await says(two, HOME, { space: "7", takes: "note", events: [message(1, "note", { sender: "me", ref: sent.ref })] });
+  // The other wakes, saves what it had, and hears of it last.
+  await save(one);
+  await says(one, HOME, { space: "7", takes: "note", events: [message(1, "note", { sender: "me", ref: sent.ref })] });
+  for (const each of [one, two]) {
+    expect(await rows(each)).toEqual([]);
+    expect(await shows(each)).toEqual(["note"]);
+  }
+  await Promise.all([one, two].map(({ page }) => page.close()));
+  const next = await tab(context);
+  await next.page.waitForTimeout(500);
+  expect([await sends(next), await rows(next)]).toEqual([[], []]);
+});
+
+test("what one tab wrote is sent by another in the order it was written in", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  const names = ["first", "second", "third", "fourth", "fifth"];
+  for (const each of names) await write(one, each);
+  await ask(one, { op: "react", target: 5, targetRef: "r", emoji: "x", channel: 1, remove: false });
+  await write(one, "sixth");
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await write(two, "own");
+  await one.page.close();
+  await expect.poll(() => sends(two), { timeout: 20_000 }).toEqual(["own", ...names, "", "sixth"]);
+  await expect.poll(async () => (await rows(two)).map(([text, how]) => `${text} ${how}`).sort()).toEqual([...names, "own", "sixth"].map((text) => `${text} on its way`).sort());
+});
+
+test("a text whose answer never came isn't sent by itself once the server may no longer know it", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "old");
+  await write(one, "newer");
+  const ages = (tab: Tab, days: number) =>
+    tab.worker.evaluate(async (days) => {
+      await (globalThis as any).inside.store().changeUnsent("me", (unsent: any) => {
+        unsent.old.pending.at -= days * 86_400;
+      });
+    }, days);
+  await ages(two, 171);
+  await one.page.close();
+  await expect.poll(async () => (await rows(two)).sort(), { timeout: 20_000 }).toEqual([["newer", "on its way"], ["old", "not sent"]]);
+  expect(await sends(two)).toEqual(["newer"]);
+  // Nor by the tab that has it itself, once it starts again.
+  await ages(two, -171);
+  await two.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await write(two, "own");
+  await save(two);
+  await two.worker.evaluate(async () => {
+    await (globalThis as any).inside.store().changeUnsent("me", (unsent: any) => {
+      unsent.own.pending.at -= 171 * 86_400;
+    });
+  });
+  await two.page.close();
+  const next = await tab(context);
+  await expect.poll(async () => (await rows(next)).filter(([text]) => text === "own"), { timeout: 20_000 }).toEqual([["own", "not sent"]]);
+  expect(await sends(next)).not.toContain("own");
+});
+
+test("on a full disk a message isn't said to be kept, and is once there is room, for whoever sends it then", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  const long = "long ".repeat(700);
+  for (let i = 0; i < 30; i++) await write(one, `${i} ${long}`);
+  const room = (full: boolean) =>
+    one.worker.evaluate((full) => {
+      const all = globalThis as any;
+      all.put ??= IDBObjectStore.prototype.put;
+      IDBObjectStore.prototype.put = full
+        ? () => {
+            throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+          }
+        : all.put;
+    }, full);
+  await room(true);
+  await write(one, "one more").catch(() => undefined);
+  await expect.poll(() => one.worker.evaluate(() => (globalThis as any).inside.accountWarning())).toMatch(/stor|space/i);
+  // None of those before it is gone from the record.
+  const held = () => two.worker.evaluate(async () => Object.values((await (globalThis as any).inside.store().written("me")).waits as Record<string, { message?: string }>).map((w) => w.message!.slice(0, 8)));
+  expect(await held()).toHaveLength(30);
+  await room(false);
+  await save(one);
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  expect(await held()).toContain("one more");
+  await one.page.close();
+  await expect.poll(async () => (await sends(two)).length, { timeout: 20_000 }).toBe(31);
+});
+
+test("messages one tab was given the keys of show in another that still lacks them", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  const lacks = { type: "lacksKeys", channel: 1, lacks: true };
+  for (const each of [one, two]) await says(each, HOME, { space: "7", events: [lacks, message(3, "after")] });
+  await says(one, HOME, { space: "7", events: [message(1, "first"), message(2, "second"), { ...lacks, lacks: false }] });
+  await expect.poll(() => shows(two)).toEqual(["first", "second", "after"]);
+  // One that meets them later asks.
+  const three = await tab(context);
+  await three.worker.evaluate((room) => ((globalThis as any).inside.sessionOf(room).screen.messages = {}), ROOM);
+  await says(three, HOME, { space: "7", events: [lacks] });
+  await expect.poll(() => shows(three)).toEqual(["first", "second", "after"]);
+});
+
+test("what waits in one tab is sent after a start though another tab saved its account last", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "note");
+  await ask(one, { op: "react", target: 5, targetRef: "r", emoji: "x", channel: 1, remove: false });
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await save(two);
+  // Both at once, as when the browser ends.
+  await Promise.all([two, one].map(({ page }) => page.close()));
+  const next = await tab(context);
+  await expect.poll(async () => (await sends(next)).sort(), { timeout: 20_000 }).toEqual(["", "note"]);
+  await expect.poll(() => rows(next)).toEqual([["note", "on its way"]]);
+});
+
 test("a message removed in one tab isn't sent by another tab's account, opened after", async ({ context }) => {
   await device(context);
   const [one, two] = [await tab(context), await tab(context)];
@@ -1333,8 +1610,9 @@ test("a message removed in one tab isn't sent by another tab's account, opened a
   await one.page.close();
   await two.page.close();
   // The browser ends a closed tab's worker, and its lock, in its own time.
-  await expect.poll(() => rows(third), { timeout: 20_000 }).toEqual([["taken back", "not sent"]]);
+  await expect.poll(() => rows(third), { timeout: 20_000 }).toEqual([["taken back", "on its way"]]);
   await ask(third, { op: "discard", key: "taken back" });
+  await third.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   await third.page.close();
   const next = await tab(context);
   expect([await rows(next), await sends(next)]).toEqual([[], []]);
@@ -1603,7 +1881,7 @@ test("an edit refused in one tab and made again or given up in another comes bac
   await expect.poll(() => unsaved(last)).toEqual([null, null]);
 });
 
-test("an edit still on its way as its tab closes is there to save again in another", async ({ context }) => {
+test("an edit still on its way as its tab closes is sent by another", async ({ context }) => {
   await device(context);
   const mine = [1, 2, 3, 5].map((id) => message(id, `was ${id}`, { sender: "me" }));
   // The other tab is there before the edits are made.
@@ -1620,17 +1898,82 @@ test("an edit still on its way as its tab closes is there to save again in anoth
   // Closed sooner, as Firefox may still be writing, it leaves only the draft.
   await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   await one.page.close();
-  await expect.poll(() => unsaved(two)).toEqual([null, "better 2", "better 3", null]);
-  expect(await notice(two, ROOM)).toBe("Your edit wasn't sent. Save it again, or cancel.");
+  // Not what had arrived, nor the one whose message is gone.
+  await expect.poll(() => sends(two)).toEqual(["better 2", "better 3"]);
+  expect(await unsaved(two)).toEqual([null, null, null, null]);
+  expect(await notice(two, ROOM)).toBeNull();
   await expect.poll(() => keptEdits(two)).toHaveLength(2);
-  await ask(two, { op: "dropEdit", channel: 1, id: 3 });
   await two.worker.evaluate(() => (globalThis as any).inside.saver.settled());
   await two.page.close();
   const next = await tab(context);
-  // What the closed tab's account had left to send goes, but not what was
-  // given up, or had arrived.
+  expect(await sends(next)).toEqual(["better 2", "better 3"]);
+  expect(await keptEdits(next)).toEqual([2, 3].map((id) => `${ROOM}\u00001\u0000edit ${id}`));
+});
+
+test("an edit whose answer never came isn't sent by itself once the server may no longer know it", async ({ context }) => {
+  await device(context);
+  const mine = [1, 2].map((id) => message(id, `was ${id}`, { sender: "me" }));
+  const [one, two] = [await tab(context), await tab(context)];
+  for (const each of [one, two]) await says(each, HOME, { space: "7", events: mine });
+  const edits = async (tab: Tab, id: number, days: number) => {
+    await tab.worker.evaluate((days) => ((globalThis as any).queuedAt = Math.floor(Date.now() / 1000) - days * 86_400), days);
+    await ask(tab, { op: "edit", channel: 1, target: id, targetRef: `r${id}`, text: `better ${id}` });
+  };
+  await edits(one, 1, 171);
+  await edits(one, 2, 169);
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await one.page.close();
+  await expect.poll(() => sends(two), { timeout: 20_000 }).toEqual(["better 2"]);
+  // The person has its words.
+  await expect.poll(() => unsaved(two)).toEqual(["better 1", null]);
+  // Nor by the tab that made it, once it starts again.
+  await ask(two, { op: "dropEdit", channel: 1, id: 1 });
+  await edits(two, 1, 171);
+  await save(two);
+  await two.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await two.page.close();
+  const next = await tab(context);
+  await expect.poll(() => unsaved(next)).toEqual(["better 1", null]);
   expect(await sends(next)).toEqual(["better 2"]);
-  expect(await keptEdits(next)).toEqual([`${ROOM}\u00001\u0000edit 2`]);
+});
+
+test("what a closed tab was sending goes on once there is room, where the disk was full as it closed", async ({ context }) => {
+  test.setTimeout(40_000);
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "note");
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await two.worker.evaluate(() => {
+    const all = globalThis as any;
+    [all.put, all.refused] = [IDBObjectStore.prototype.put, 0];
+    IDBObjectStore.prototype.put = () => {
+      all.refused += 1;
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    };
+  });
+  await one.page.close();
+  await expect.poll(() => two.worker.evaluate(() => (globalThis as any).refused), { timeout: 20_000 }).toBeGreaterThan(0);
+  await save(two).catch(() => undefined);
+  expect(await sends(two)).toEqual([]);
+  await two.worker.evaluate(() => void (IDBObjectStore.prototype.put = (globalThis as any).put));
+  await save(two);
+  await expect.poll(() => sends(two), { timeout: 30_000 }).toEqual(["note"]);
+  expect(await rows(two)).toEqual([["note", "on its way"]]);
+});
+
+test("what was taken over for a place goes as the person leaves it", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const left = await app.worker.evaluate(
+    ([room, other]) => {
+      const { owed, forgetKept } = (globalThis as any).inside;
+      for (const [id, place] of [["a", room], ["b", other]]) owed.set(id, { place, tab: "t", text: "" });
+      forgetKept(room);
+      return [...owed.keys()];
+    },
+    [ROOM, OTHER] as const,
+  );
+  expect(left).toEqual(["b"]);
 });
 
 test("a message deleted in one tab takes along its edit that waits in another", async ({ context }) => {
@@ -3204,8 +3547,16 @@ test("what can be large is read from the home however long it takes, and the res
   const app = await loaded(context);
   await app.worker.evaluate(() => {
     const limited: Record<string, boolean> = ((globalThis as any).limited = {});
+    // Those that end at a time whatever arrives, not once nothing does.
+    const timed = new WeakSet<AbortSignal>();
+    const { timeout } = AbortSignal;
+    AbortSignal.timeout = (ms) => {
+      const signal = timeout.call(AbortSignal, ms);
+      timed.add(signal);
+      return signal;
+    };
     globalThis.fetch = async (path, options) => {
-      limited[String(path)] = !!options?.signal;
+      limited[String(path)] = !!options?.signal && timed.has(options.signal);
       throw new TypeError("offline");
     };
     return (globalThis as any).inside.serve({ op: "init" });
@@ -3213,6 +3564,117 @@ test("what can be large is read from the home however long it takes, and the res
   const limited = (path: string) => app.worker.evaluate((p) => (globalThis as any).limited[p], path);
   await expect.poll(() => limited("/v1/account/session")).toBe(true);
   await expect.poll(() => limited("/v1/account/vault")).toBe(false);
+});
+
+test("a connection on which nothing is said before it is signed in is closed and made again", async ({ context }) => {
+  await device(context);
+  const app = await loaded(context);
+  await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const { setTimeout: wait, clearTimeout: stop } = g;
+    const waits = new Map<number, () => void>();
+    let next = -1;
+    g.setTimeout = (act: () => void, ms: number, ...rest: unknown[]) => (ms === 45_000 ? (waits.set(next, act), next--) : wait(act, ms, ...rest));
+    g.clearTimeout = (id: number) => waits.delete(id) || stop(id);
+    /// Three quarters of a minute in which nothing came.
+    g.quiet = () => {
+      const all = [...waits.values()];
+      waits.clear();
+      for (const over of all) over();
+    };
+    await g.inside.serve({ op: "init" });
+  });
+  await expect.poll(() => connections(app, HOME)).toBe(1);
+  await app.worker.evaluate(() => (globalThis as any).quiet());
+  expect(await closed(app)).toBe(1);
+  // The browser says nothing of its end, as it waits for the other side.
+  await expect.poll(() => connections(app, HOME)).toBe(2);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await app.worker.evaluate(() => (globalThis as any).quiet());
+  expect(await closed(app)).toBe(1);
+});
+
+for (const [what, made] of [["found dead", true], ["still being made as the network changes", false]] as const)
+  test(`a connection ${what} is made again before the browser says it ended, and brings nothing any more`, async ({ context }) => {
+    await device(context);
+    const app = await tab(context);
+    await expect.poll(() => connections(app, HOME)).toBe(1);
+    if (made) await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+    await app.worker.evaluate(
+      ([home, made]) => {
+        const g = globalThis as any;
+        const wait = g.setTimeout;
+        g.setTimeout = (act: () => void, ms: number, ...rest: unknown[]) => wait(act, ms === 10_000 ? 0 : ms, ...rest);
+        g.old = g.sockets.findLast((s: any) => s.host === home);
+        g.old.readyState = made ? 1 : 0;
+        dispatchEvent(new Event("online"));
+      },
+      [HOME, made] as const,
+    );
+    // Its close is never told of.
+    await expect.poll(() => connections(app, HOME)).toBe(2);
+    expect(await closed(app)).toBe(1);
+    await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+    await app.worker.evaluate((late) => {
+      const { old } = globalThis as any;
+      old.onmessage({ data: new TextEncoder().encode(late).buffer });
+      old.onclose({ code: 1006, reason: "" });
+    }, JSON.stringify([{ space: "7", events: [message(9, "too late")] }]));
+    await says(app, HOME, { space: "7", events: [message(1, "in time")] });
+    await expect.poll(() => shows(app)).toEqual(["in time"]);
+    await app.page.waitForTimeout(2_000);
+    expect(await connections(app, HOME)).toBe(2);
+  });
+
+test("a connection that died is noticed though its person goes on writing, and by a clock that was put back too", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const asked = (later: number, sent: number) =>
+    app.worker.evaluate(
+      ([home, later, sent]) => {
+        const g = globalThis as any;
+        const c = g.inside.conns.get(home);
+        g.from ??= c.signedInAt;
+        Date.now = () => g.from + later;
+        c.sentAt = g.from + sent;
+        g.sockets.findLast((s: any) => s.host === home).readyState = 1;
+        g.inside.keepOpen();
+        return (g.keptOpen ?? []).length;
+      },
+      [HOME, later, sent] as const,
+    );
+  expect(await asked(59_000, 58_000)).toBe(0);
+  expect(await asked(61_000, 60_500)).toBe(1);
+  // Once, while the answer may still come.
+  expect(await asked(70_000, 69_000)).toBe(1);
+  // Sent by a clock an hour ahead of what it is now.
+  expect(await asked(140_000, 3_600_000)).toBe(2);
+});
+
+test("a message posted without a session goes again where no answer comes", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const limited = await app.worker.evaluate(async (home) => {
+    const g = globalThis as any;
+    let limit: AbortSignal | undefined;
+    g.fetch = (url: string, init: RequestInit) =>
+      String(url).endsWith("/v1/sealed")
+        ? new Promise((_, lost) => {
+            limit = init.signal!;
+            // Its time is over at once.
+            if (limit) lost(new DOMException("over", "TimeoutError"));
+          })
+        : Promise.reject(new TypeError("offline"));
+    const socket = g.sockets.findLast((s: any) => s.host === home);
+    socket.readyState = 1;
+    const say = (part: unknown) => socket.onmessage({ data: new TextEncoder().encode(JSON.stringify([part])).buffer });
+    say({ space: "", events: [{ type: "signedIn", member: true }] });
+    say({ space: "", posts: 1 });
+    await new Promise((done) => setTimeout(done, 300));
+    return [!!limit, g.unposted ?? 0];
+  }, HOME);
+  expect(limited).toEqual([true, 1]);
 });
 
 test("a save that fails and that nobody waits for is no error that nothing catches", async ({ context }) => {
@@ -4325,6 +4787,363 @@ test("one job that fails as the app starts isn't taken for the app not starting"
   await worker.evaluate(() => new Promise<void>((done) => setTimeout(() => (setTimeout(done, 50), (globalThis as any).nothing.here))));
   await holder.evaluate(() => (globalThis as any).free());
   expect(await answer).toBe("opened");
+});
+
+for (const name of ["moose-history", "moose-search"]) {
+  test(`the account opens where ${name} doesn't, and nothing kept or received is lost`, async ({ context }) => {
+    await device(context);
+    const before = await tab(context);
+    await says(before, HOME, { space: "7", events: [message(1, "from before")] });
+    expect(await keeps(before)).toEqual(["from before"]);
+    await before.page.close();
+
+    const app = await loaded(context);
+    await app.worker.evaluate((bad) => {
+      const real = indexedDB.open.bind(indexedDB);
+      indexedDB.open = (name: string, version?: number) => {
+        if (name !== bad) return real(name, version);
+        const failed: any = { error: new DOMException("Internal error opening backing store for indexedDB.open.", "UnknownError") };
+        setTimeout(() => failed.onerror?.());
+        return failed;
+      };
+      // Damaged until it is deleted.
+      const drop = indexedDB.deleteDatabase.bind(indexedDB);
+      indexedDB.deleteDatabase = (name: string) => {
+        if (name === bad) bad = "";
+        return drop(name);
+      };
+    }, name);
+    expect(await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }).then((r: any) => r.account, (e: Error) => e.message))).toBe(true);
+    await says(app, HOME, { space: "7", events: [message(2, "meanwhile")] });
+    await expect.poll(() => shows(app)).toContain("meanwhile");
+    // The search index is made again from the messages, which it held back.
+    if (name === "moose-search") {
+      expect(await keeps(app)).toEqual(["from before", "meanwhile"]);
+      const finds = () => app.worker.evaluate((where) => (globalThis as any).inside.kept().search([{ where, root: "root 7", channels: [1] }], "before", 10, () => true).then((r: any) => r.hits.map((h: any) => h.text)), ROOM);
+      await expect.poll(finds).toEqual(["from before"]);
+    }
+    await save(app);
+    await app.page.close();
+
+    const next = await tab(context);
+    await expect.poll(() => keeps(next)).toEqual(["from before", "meanwhile"]);
+  });
+}
+
+/// Has the browser never answer what `does` to the database `name`.
+const silent = ({ worker }: Tab, does: "open" | "deleteDatabase", name: string) =>
+  worker.evaluate(
+    ([does, name]) => {
+      const g = globalThis as any;
+      const later = g.setTimeout;
+      // The waits for a disk pass in a moment.
+      g.setTimeout = (run: any, ms: number, ...rest: unknown[]) => later(run, ms === 20_000 || ms === 10_000 ? 100 : ms, ...rest);
+      const real = (indexedDB as any)[does].bind(indexedDB);
+      (indexedDB as any)[does] = (of: string, ...rest: unknown[]) => (of === name ? {} : real(of, ...rest));
+    },
+    [does, name] as const,
+  );
+const starts = ({ worker }: Tab) => worker.evaluate(() => (globalThis as any).inside.serve({ op: "init" }).then((r: any) => r.account, (e: Error) => e.message));
+
+test("a start says so where the device's storage never opens, and goes on where only the messages don't", async ({ context }) => {
+  test.setTimeout(30_000);
+  await device(context);
+  const app = await loaded(context);
+  await silent(app, "open", "moose");
+  expect(await starts(app)).toContain("Nothing stored here was deleted.");
+  await app.page.close();
+  const next = await loaded(context);
+  await silent(next, "open", "moose-history");
+  expect(await starts(next)).toBe(true);
+});
+
+test("erasing a device ends with a word where another tab holds what is stored", async ({ context }) => {
+  test.setTimeout(30_000);
+  await device(context);
+  const app = await tab(context);
+  await silent(app, "deleteDatabase", "moose-history");
+  const said = await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "eraseDevice" }).then(() => "erased", (e: Error) => e.message));
+  expect(said).toContain("Close the app everywhere else on this device");
+});
+
+test("erasing a device deletes all but what another tab holds, and tells the other tabs", async ({ context }) => {
+  test.setTimeout(30_000);
+  await device(context);
+  const app = await tab(context);
+  const other = await context.newPage();
+  await other.goto(origin);
+  await other.evaluate(async () => {
+    const g = globalThis as any;
+    // It holds on to the messages, whoever wants them deleted.
+    g.held = await new Promise((done) => {
+      const opening = indexedDB.open("moose-history");
+      opening.onsuccess = () => done(opening.result);
+    });
+    new BroadcastChannel("moose-lock").onmessage = ({ data }) => (g.heard = data);
+  });
+  const names = () => other.evaluate(async () => (await indexedDB.databases()).map(({ name }) => name).filter((name) => name?.startsWith("moose")).sort());
+  await app.worker.evaluate(
+    () =>
+      new Promise<void>((done) => {
+        const opening = indexedDB.open("moose-push", 1);
+        opening.onupgradeneeded = () => opening.result.createObjectStore("names", { keyPath: "id" });
+        opening.onsuccess = () => (opening.result.close(), done());
+      }),
+  );
+  expect(await names()).toEqual(expect.arrayContaining(["moose", "moose-history", "moose-push"]));
+  const said = await app.worker.evaluate(() => (globalThis as any).inside.serve({ op: "eraseDevice" }).then(() => "erased", (e: Error) => e.message));
+  expect(said).toContain("Close the app everywhere else on this device");
+  expect(await names()).toEqual(["moose-history"]);
+  expect(await other.evaluate(() => (globalThis as any).heard)).toBe("signed out");
+  await other.evaluate(() => (globalThis as any).held.close());
+  await expect.poll(names).toEqual([]);
+});
+
+for (const [what, silentOne] of [["refuses its storage", false], ["never answers for it", true]] as const)
+  test(`the app reaches its own server where the browser ${what}`, async ({ context }) => {
+    const page = await context.newPage();
+    await page.goto(origin);
+    const answer = await page.evaluate(
+      async ([ways, silentOne]) => {
+        const g = globalThis as any;
+        const later = g.setTimeout;
+        g.setTimeout = (run: any, ms: number, ...rest: unknown[]) => later(run, ms === 5_000 ? 50 : ms, ...rest);
+        IDBFactory.prototype.open = () => {
+          if (silentOne) return {} as IDBOpenDBRequest;
+          throw new DOMException("denied", "SecurityError");
+        };
+        const { fetch } = await import(ways);
+        g.fetch = async () => new Response("ok");
+        return Promise.race([
+          fetch("/v1/x").then((r: Response) => r.text(), (e: Error) => e.message),
+          new Promise((done) => later(done, 2_000, "nothing")),
+        ]);
+      },
+      ["/src/ways.ts", silentOne] as const,
+    );
+    expect(answer).toBe("ok");
+  });
+
+test("a message tried again gives back the room of its files where one of them fails", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const { inside } = g;
+    g.answers = [204, 204, 204, 400];
+    g.XMLHttpRequest = class {
+      upload = {};
+      status = 0;
+      responseText = "";
+      open() {}
+      setRequestHeader() {}
+      abort() {}
+      send(this: any) {
+        this.status = g.answers.shift();
+        setTimeout(() => (this.onload(), this.onloadend()));
+      }
+    };
+    const attach = (name: string) => inside.serve({ op: "attach", conversation: room, channel: 1, file: new File(["words"], name, { type: "text/plain" }) });
+    const files = [await attach("a.txt"), await attach("b.txt")];
+    await new Promise((done) => setTimeout(done, 300));
+    await inside.serve({ op: "send", conversation: room, key: "k1", channel: 1, text: "both", files });
+    g.givenUp = 0;
+  }, ROOM);
+  await says(one, HOME, { space: "7", refuse: "both" });
+  await expect.poll(() => rows(one)).toEqual([["both", "not sent"]]);
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await ask(one, { op: "sendAgain", key: "k1" });
+  expect(await rows(one)).toEqual([["both", "not sent"]]);
+  expect(await one.worker.evaluate(() => (globalThis as any).givenUp)).toBe(2);
+});
+
+/// Has the messages' database say it is damaged until it is deleted: it
+/// doesn't open ("shut"), or the message `torn` can't be read. `stops`: what
+/// a repair does to it never ends, once it was deleted or before.
+const damaged = ({ worker }: Tab, torn: number | "shut", stops: "after" | "before" | null = null) =>
+  worker.evaluate(
+    ([torn, stops]) => {
+      let bad = true;
+      const broken = () => {
+        const failed: any = { error: new DOMException("Internal error.", "UnknownError") };
+        setTimeout(() => failed.onerror?.());
+        return failed;
+      };
+      const open = indexedDB.open.bind(indexedDB);
+      indexedDB.open = (name: string, version?: number) => (bad && torn === "shut" && name === "moose-history" ? broken() : open(name, version));
+      const drop = indexedDB.deleteDatabase.bind(indexedDB);
+      indexedDB.deleteDatabase = (name: string) => {
+        if (name !== "moose-history") return drop(name);
+        (globalThis as any).deletes = true;
+        if (stops === "before") return {} as IDBOpenDBRequest;
+        bad = false;
+        const deleting = drop(name);
+        return stops ? ({} as IDBOpenDBRequest) : deleting;
+      };
+      if (torn === "shut") return;
+      for (const how of ["get", "getAll"] as const) {
+        const real = IDBObjectStore.prototype[how] as any;
+        (IDBObjectStore.prototype as any)[how] = function (this: IDBObjectStore, of: any, ...more: unknown[]) {
+          const covers = (key: unknown[]) => (of instanceof IDBKeyRange ? of.includes(key) : !of || indexedDB.cmp(of, key) === 0);
+          const its = bad && this.name === "messages" && covers(["here.example/7", "root 7", 1, torn]);
+          return its ? broken() : real.call(this, of, ...more);
+        };
+      }
+    },
+    [torn, stops] as const,
+  );
+const warns = ({ worker }: Tab): Promise<string | null> => worker.evaluate(() => (globalThis as any).inside.accountWarning());
+const repairs = ({ worker }: Tab): Promise<number | null | string> =>
+  worker.evaluate(() => (globalThis as any).inside.serve({ op: "repairMessages" }).catch((e: Error) => e.message));
+/// An account with three messages kept, in a tab whose database is damaged as
+/// `damaged` says.
+async function withDamage(context: BrowserContext, torn: number | "shut", stops: "after" | "before" | null = null, events = [message(1, "one"), message(2, "two"), message(3, "three")], more: (before: Tab) => Promise<unknown> = async () => {}): Promise<Tab> {
+  await device(context);
+  const before = await tab(context);
+  await says(before, HOME, { space: "7", events });
+  expect(await keeps(before)).toEqual(events.map((m) => m.text).sort());
+  await more(before);
+  await save(before);
+  await before.page.close();
+  const app = await loaded(context);
+  await damaged(app, torn, stops);
+  expect(await starts(app)).toBe(true);
+  await expect.poll(() => warns(app), { timeout: 10_000 }).toContain("are damaged");
+  return app;
+}
+
+for (const [torn, saved, left] of [[2, 3, ["later", "meanwhile", "one", "three"]], ["shut", 0, ["later", "meanwhile"]]] as const) {
+  test(`damaged messages are made anew as the person asks, with ${saved} of 4 that can still be read`, async ({ context }) => {
+    const app = await withDamage(context, torn);
+    await says(app, HOME, { space: "7", events: [message(4, "meanwhile")] });
+    expect(await app.worker.evaluate(() => (globalThis as any).deletes)).toBeUndefined();
+    expect(await repairs(app)).toBe(saved);
+    // Until the page starts again it waits beside the account.
+    await says(app, HOME, { space: "7", events: [message(5, "later")] });
+    await expect.poll(() => shows(app)).toContain("later");
+    await save(app);
+    await app.page.close();
+    const next = await tab(context);
+    expect(await warns(next)).toBeNull();
+    await expect.poll(() => keeps(next)).toEqual(left);
+    // Found again as well.
+    if (saved > 0) {
+      const finds = () => next.worker.evaluate((where) => (globalThis as any).inside.kept().search([{ where, root: "root 7", channels: [1] }], "three", 10, () => true).then((r: any) => r.hits.length), ROOM);
+      await expect.poll(finds).toBe(1);
+    }
+    const kept = await next.worker.evaluate(async () => {
+      const db: IDBDatabase = await new Promise((done) => (indexedDB.open("moose").onsuccess = (e: any) => done(e.target.result)));
+      const asked = db.transaction("kv").objectStore("kv").getAllKeys();
+      return new Promise<unknown[]>((done) => (asked.onsuccess = () => (db.close(), done(asked.result))));
+    });
+    expect(kept.filter((key) => String(key).startsWith("rescue"))).toEqual([]);
+  });
+}
+
+for (const [stops, left] of [["before", ["one", "three", "two"]], ["after", ["one", "three"]]] as const) {
+  test(`a repair of the messages cut short ${stops} the old ones are deleted loses nothing that was saved`, async ({ context }) => {
+    test.setTimeout(30_000);
+    const app = await withDamage(context, 2, stops);
+    await app.worker.evaluate(() => void (globalThis as any).inside.serve({ op: "repairMessages" }).catch(() => {}));
+    await expect.poll(() => app.worker.evaluate(() => (globalThis as any).deletes), { timeout: 10_000 }).toBe(true);
+    await app.page.waitForTimeout(300);
+    await app.page.close();
+    // It goes on at the next start, by itself: the person asked for it.
+    const next = await tab(context);
+    await expect.poll(() => keeps(next)).toEqual(left);
+  });
+}
+
+test("what a repair cut short brings back was written through, and stays gone where it was deleted meanwhile", async ({ context }) => {
+  test.setTimeout(30_000);
+  const events = [message(1, "root"), message(2, "torn"), message(3, "reply", { thread: { id: 1, hash: "h1" } }), message(4, "stays")];
+  // Of a place the person left on the older version.
+  const more = (before: Tab) =>
+    before.worker.evaluate(async (m) => {
+      const history = (globalThis as any).inside.kept();
+      history.keep({ where: "left.example/3", root: "root 3" }, m);
+      while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
+    }, message(9, "left"));
+  const app = await withDamage(context, 2, "after", events, more);
+  await app.worker.evaluate(() => {
+    const all = globalThis as any;
+    all.parts = [];
+    const { put } = IDBObjectStore.prototype;
+    IDBObjectStore.prototype.put = function (this: IDBObjectStore, value: any, ...key: [IDBValidKey?]) {
+      if (String(key[0]).startsWith("rescue")) all.parts.push(this.transaction.durability);
+      return put.call(this, value, ...key);
+    };
+    void all.inside.serve({ op: "repairMessages" }).catch(() => {});
+  });
+  await expect.poll(() => app.worker.evaluate(() => (globalThis as any).deletes), { timeout: 10_000 }).toBe(true);
+  const parts: string[] = await app.worker.evaluate(() => (globalThis as any).parts);
+  expect(parts.length).toBeGreaterThan(2);
+  expect(new Set(parts)).toEqual(new Set(["strict"]));
+  await app.page.waitForTimeout(300);
+  await app.page.close();
+  // The older version heard that the root was deleted, and had nothing of it.
+  const next = await loaded(context);
+  await next.worker.evaluate(() => ((globalThis as any).deletedByLog = [[1, 1]]));
+  expect(await starts(next)).toBe(true);
+  await expect.poll(() => shows(next)).toEqual(["stays"]);
+  await expect.poll(() => keeps(next)).toEqual(["stays"]);
+  const kept = () =>
+    next.worker.evaluate(async () => {
+      const keys = (name: string, store: string) =>
+        new Promise<unknown[]>((done) => {
+          indexedDB.open(name).onsuccess = (e: any) => {
+            const db: IDBDatabase = e.target.result;
+            const asked = db.transaction(store).objectStore(store).getAllKeys();
+            asked.onsuccess = () => (db.close(), done(asked.result));
+          };
+        });
+      const rescue = (await keys("moose", "kv")).filter((key) => String(key).startsWith("rescue"));
+      return [rescue, (await keys("moose-history", "messages")).map((key: any) => key[0])];
+    });
+  await expect.poll(kept).toEqual([[], [ROOM]]);
+});
+
+test("damaged messages aren't touched while the app is open elsewhere, nor said to be damaged where the disk is only full", async ({ context }) => {
+  const app = await withDamage(context, 2);
+  const other = await context.newPage();
+  await other.goto(origin);
+  await other.evaluate(() => void navigator.locks.request("moose-tab-another", () => new Promise(() => {})));
+  expect(await repairs(app)).toContain("open elsewhere");
+  expect(await app.worker.evaluate(() => (globalThis as any).deletes)).toBeUndefined();
+  await other.close();
+  await app.page.close();
+
+  const full = await loaded(context);
+  await damaged(full, "shut");
+  await full.worker.evaluate(() => {
+    const real = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (this: IDBObjectStore, value: any, ...more: [IDBValidKey?]) {
+      if (!(value instanceof Uint8Array)) return real.call(this, value, ...more);
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    };
+  });
+  expect(await starts(full)).toBe(true);
+  await full.page.waitForTimeout(2_000);
+  expect(await warns(full)).toContain("can't be stored on this device right now");
+  expect(await repairs(full)).toContain("nothing to repair");
+});
+
+test("what a server has due in more than 24 days isn't looked at all the time until then", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const ticks = await app.worker.evaluate(async (room) => {
+    const { session } = (globalThis as any).inside.sessionOf(room);
+    let ticks = 0;
+    const { tick } = session;
+    session.tick = (now: number) => ((ticks += 1), tick?.call(session, now));
+    session.next_wakeup = () => Date.now() + 40 * 86_400_000;
+    // Has it ask when to be woken.
+    await (globalThis as any).inside.serve({ op: "send", conversation: room, key: "k", channel: 1, text: "hello" });
+    await new Promise((done) => setTimeout(done, 300));
+    return ticks;
+  }, ROOM);
+  expect(ticks).toBe(0);
 });
 
 test("what a person confirms is what they were shown, or nothing is done", async ({ context }) => {

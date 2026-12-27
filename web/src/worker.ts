@@ -86,7 +86,7 @@ import init, {
 } from "./wasm/moose_wasm.js";
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
-import { FileSecrets, WrongLength, readSealed } from "./fileRead";
+import { FileSecrets, FileTooLarge, Refused, WrongLength, fetchSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
 import { Cleanings } from "./cleaning";
 import { plain } from "./markdown";
@@ -231,7 +231,9 @@ import {
   type Expired,
   type Held,
   type WrittenBy,
+  type Waits,
   type WrittenChanges,
+  type Damage,
   type BlockedEntry,
 } from "./store";
 import { legible } from "./legible";
@@ -241,6 +243,7 @@ import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } 
 import { Helpers, type HelperEntry } from "./helpers";
 import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
+import { queuedText } from "./queuedText";
 import { end, Saver, type Keep } from "./saver";
 import { GIVEN, NO_PART, NOT_LOADED, NOT_WHOLE, type Given, type GivenFiles } from "./given";
 import { heardState } from "./host";
@@ -309,7 +312,14 @@ async function loadEngine() {
 
 // -- Small helpers ----------------------------------------------------------
 
+/// The browser's own way to and from base64, where it has one: for the state
+/// of a large community it takes a tenth of the time.
+type Native = { toBase64?(how: { alphabet: "base64url"; omitPadding: true }): string };
+const fromNative = (Uint8Array as { fromBase64?(text: string, how: { alphabet: "base64url" }): Uint8Array<ArrayBuffer> }).fromBase64?.bind(Uint8Array);
+
 function b64(bytes: Uint8Array): string {
+  const native = (bytes as Native).toBase64?.({ alphabet: "base64url", omitPadding: true });
+  if (native !== undefined) return native;
   // In chunks: a string grown a character at a time made this most of the
   // cost of saving an engine's state.
   const CHUNK = 0x8000;
@@ -321,6 +331,8 @@ function b64(bytes: Uint8Array): string {
 }
 
 function unb64(text: string): Uint8Array {
+  // Plain base64 too, which the native way refuses as base64url.
+  if (fromNative && !/[+/]/.test(text)) return fromNative(text, { alphabet: "base64url" });
   const s = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
   // A plain loop: through a function for each character this took most of
   // the time of reading an engine's state.
@@ -625,7 +637,7 @@ function hearDoorSoon(c: Conn) {
   setTimeout(() => {
     if (c.socket !== socket || !c.signedIn || doorOf(c.host)) return;
     closedForDoor.add(socket);
-    socket.close();
+    hangUp(socket);
   }, HEAR_DOOR_MS);
 }
 
@@ -773,6 +785,7 @@ function stored() {
   storageWarning = null;
   storedAt = Date.now();
   history?.tryNow();
+  if (opened) lookAgain();
   // What wasn't sent says so itself.
   for (const c of allConns()) {
     for (const { screen } of [c, ...c.spaces.values()]) {
@@ -798,6 +811,7 @@ function giveUpUnstored() {
     // Gone already, or taken back.
     if (!done) continue;
     saver.found([{ place: where, text: b64(done) }]);
+    along.waits[sendId] = null;
     at.screen.notice = edit ? EDIT_NOT_STORED : NOT_STORED;
     if (edit) {
       keepEdit(key, notSent(edit, EDIT_NOT_STORED));
@@ -865,7 +879,13 @@ lockChannel.onmessage = () => stale();
 /// runs, so they can tell whether what it was sending still goes.
 const TAB = crypto.randomUUID();
 const tabLock = (tab: string) => `moose-tab-${tab}`;
-void navigator.locks.request(tabLock(TAB), () => new Promise(() => {}));
+/// Resolves once it holds that lock.
+const running = new Promise<void>((holds) => {
+  void navigator.locks.request(tabLock(TAB), () => {
+    holds();
+    return new Promise(() => {});
+  });
+});
 
 /// Tells the other tabs the key of a message that wasn't sent, once this one
 /// sends it again or removes it.
@@ -1538,7 +1558,7 @@ async function takeTrial(trial: Trial): Promise<boolean> {
   if (!news.some(({ way }) => way.kind === "account" || way.kind === "pin")) return false;
   const first = !at.isLockSet();
   try {
-    await at.startKeeping(news, { blob: trial.system.blob, hash: trial.system.hash }, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, proof, homeLock());
+    await at.startKeeping(news, { blob: trial.system.blob, hash: trial.system.hash }, keptForLock(), at.isRemote() ? homeLock() : null, proof, homeLock());
   } finally {
     // Also where it failed with the messages still to be sealed again, which
     // the next start goes on with: the lock is the new one then.
@@ -1564,7 +1584,7 @@ async function renewAccountWay(item: string) {
     pin: at.way("pin") ? "keep" : null,
     account: { secret, way: { kind: "account", item } },
   };
-  await at.relock({ kind: "system", secret: system }, next, history ?? KEEP_HISTORY, null, homeLock());
+  await at.relock({ kind: "system", secret: system }, next, keptForLock(), null, homeLock());
   noteOwnKey({ item, secret });
   lockChannel.postMessage("changed");
 }
@@ -1736,7 +1756,7 @@ async function setLock(request: Extract<Request, { op: "lockSet" }>) {
   // Remote wipe stays as it is unless asked, and goes with the lock.
   const remote = (request.remote ?? store.isRemote()) && !!(pin || passkey);
   try {
-    await store.relock(proof, { pin, passkey }, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock());
+    await store.relock(proof, { pin, passkey }, keptForLock(), remote ? homeLock() : null, homeLock());
   } catch (error) {
     if (isFull(error) && store.isUnfinished()) {
       throw new Problem("This device is full. The lock is set, but part of what's stored here still opens without it. Free up some space, then open the app again.");
@@ -1763,7 +1783,7 @@ async function setFinger({ current, finger }: Extract<Request, { op: "lockFinger
     way = { secret: await fingerSecret(phoneBytes(finger.opened), salt), way: { kind: "finger", sealed, salt } };
   }
   await at
-    .relock(proof, { ...at.asIs(), finger: way }, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, homeLock())
+    .relock(proof, { ...at.asIs(), finger: way }, keptForLock(), at.isRemote() ? homeLock() : null, homeLock())
     .catch((error: unknown) => lockFailure(error, proof));
   wakeAll();
   lockChannel.postMessage("changed");
@@ -1827,7 +1847,7 @@ async function setKept({ current, pin, asks, remote: wanted }: Extract<Request, 
   else if (!set && typed && pin === "keep" && (asks || typed.kind === "pin")) next[typed.kind] = "keep";
   const remote = asks && (wanted ?? at.isRemote());
   await at
-    .relock(proof, next, history ?? KEEP_HISTORY, remote ? homeLock() : null, homeLock(), seal)
+    .relock(proof, next, keptForLock(), remote ? homeLock() : null, homeLock(), seal)
     .catch((error: unknown) => lockFailure(error, proof));
   accountProof = null;
   wakeAll();
@@ -1855,7 +1875,7 @@ async function stopSystem(current: { pin: string } | undefined) {
     await persist();
   }
   await at
-    .relock(proof, next, history ?? KEEP_HISTORY, at.isRemote() ? homeLock() : null, homeLock(), null)
+    .relock(proof, next, keptForLock(), at.isRemote() ? homeLock() : null, homeLock(), null)
     .catch((error: unknown) => lockFailure(error, proof));
   noteOwnKey(null);
   wakeAll();
@@ -1895,6 +1915,7 @@ function emptyScreen(host: string): Screen {
     stuckIn: [],
     warning: null,
     warningEnds: false,
+    repairable: null,
     storageFails: false,
     signIn: null,
     startedOver: false,
@@ -1979,10 +2000,12 @@ interface Conn extends Wakeful {
   /// message last came in.
   sentAt: number;
   gotAt: number;
-  /// When any frame last came in; and, where the next one out is a question
-  /// that shows whether its server is still there, how long that may take to
-  /// answer (`sayWhere`).
+  /// How many frames came in, and when the last one did.
+  heard: number;
   heardAt: number;
+  /// When its server was last asked whether it is still there; and, where the
+  /// next frame out asks that, how long the answer may take (`sayWhere`).
+  askedAt: number;
   asks: number | null;
   /// Until when its server asked this device to stay away.
   awayUntil: number;
@@ -2652,6 +2675,7 @@ function pushNow() {
     signIn: signInAgain(),
     storageFails: storageWarning !== null,
     warningEnds: accountWarning() !== null && accountWarning() === olderWarning(),
+    repairable: accountWarning() === KEPT_DAMAGED ? damage : null,
     startedOver: !!listWarning && startedOver && !inHome(),
     // With no community shown (none at home), Home is.
     atHome: atHome || !(saved?.servers[active] || waiting.has(active)),
@@ -2702,6 +2726,21 @@ function afterKept(act: () => void) {
   else act();
 }
 
+/// How long a server may say nothing while a connection is made and signed in.
+const SIGN_IN_MS = 45_000;
+
+/// What each connection does as it ends.
+const endings = new WeakMap<WebSocket, () => void>();
+
+/// Closes `ws` and takes it as ended at once: the browser waits for the other
+/// side to agree, a minute and more where that is gone, and nothing would
+/// connect until then. Not within the caller's own step, which may still be
+/// at work on what the connection brought.
+function hangUp(ws: WebSocket) {
+  ws.close();
+  queueMicrotask(() => endings.get(ws)?.());
+}
+
 function connect(c: Conn) {
   if (!c.session || c.closed) return;
   c.retryTimer = null;
@@ -2732,23 +2771,37 @@ function connect(c: Conn) {
     }
     // Each conversation's session takes only its own space's frames. One
     // that refuses a frame, or breaks on it, keeps it from no other.
+    let bad = false;
     for (const session of sessionsOf(c)) {
       try {
         session.receive(frame, Date.now());
       } catch (error) {
         console.warn(`moose: closing the connection to ${c.host} after a bad frame:`, error);
-        ws.close();
+        bad = true;
       }
     }
     // Also after a bad one: what another session took of it is in its state,
     // and a save due now would count it as handled.
     after(c);
+    if (bad) hangUp(ws);
   };
+  // One that says nothing before this device is signed in is closed: the
+  // browser may never notice that it is dead, and nothing is asked of it yet.
+  const quiet = () => {
+    if (c.socket === ws && !c.signedIn) hangUp(ws);
+  };
+  let signingIn = setTimeout(quiet, SIGN_IN_MS);
   ws.onmessage = (event) => {
+    // One that ended may still bring something.
+    if (c.socket !== ws) return;
+    c.heard += 1;
     c.heardAt = Date.now();
+    clearTimeout(signingIn);
+    if (!c.signedIn) signingIn = setTimeout(quiet, SIGN_IN_MS);
     afterKept(() => take(event.data as ArrayBuffer));
   };
-  const ended = (closed: CloseEvent) => {
+  const ended = (closed: Pick<CloseEvent, "code" | "reason">) => {
+    clearTimeout(signingIn);
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
     if (wasSignedIn && c.via === null && c.host === saved?.home) noticesDue = true;
@@ -2802,6 +2855,7 @@ function connect(c: Conn) {
     if (!wasSignedIn) void lookForDoor(c);
   };
   ws.onclose = (closed) => afterKept(() => ended(closed));
+  endings.set(ws, () => afterKept(() => ended({ code: 1006, reason: "" })));
   c.socket = ws;
 }
 
@@ -2861,6 +2915,7 @@ function afterOwn(c: Conn, session: Session) {
   const events = JSON.parse(json) as EngineEvent[];
   views.gave(session, events, viewMoved);
   const ws = c.socket;
+  keepWaits(c.host, queued);
   saver.took(
     session,
     c.host,
@@ -2961,11 +3016,13 @@ interface Taken {
 }
 
 /// Puts the state of `session`, the engine at `place`, in `kept`, for the
-/// next whole save.
-function keepState(place: string, kept: { snapshot: string | null } | undefined, session: Session): boolean {
+/// next whole save, and says whether it differs from what was there.
+function keepState(place: string, kept: { snapshot: string | null } | undefined, session: Session): boolean | "same" {
   if (!kept) return false;
   try {
-    kept.snapshot = b64(session.snapshot());
+    const now = b64(session.snapshot());
+    if (now === kept.snapshot) return "same";
+    kept.snapshot = now;
   } catch (error) {
     console.error(`moose: the engine of ${place} can't be read:`, error);
     setTimeout(() => readAgain(place, session));
@@ -3027,7 +3084,7 @@ function unsaved(ws: WebSocket | null, error: unknown) {
     // `stored` connects again: the server is there, so nothing says it isn't.
     if (ws) closedUnstored.add(ws);
   } else console.error("moose: couldn't save; reconnecting instead of sending:", error);
-  ws?.close();
+  if (ws) hangUp(ws);
 }
 
 /// The connections closed as what rested on them couldn't be stored.
@@ -3052,6 +3109,8 @@ async function postSealed(c: Conn, session: Session, request: Sealed) {
       credentials: "omit",
       referrerPolicy: "no-referrer",
       cache: "no-store",
+      // It goes again with the same send id, so the server keeps it once.
+      signal: AbortSignal.timeout(ACCOUNT_TIMEOUT_MS),
     });
     if (response.ok) answer = new Uint8Array(await response.arrayBuffer());
     notServed = response.status === 404;
@@ -3070,6 +3129,10 @@ async function postSealed(c: Conn, session: Session, request: Sealed) {
   after(c);
 }
 
+/// The longest a timer can wait: with more, the browser runs it at once,
+/// again and again. What is due later is looked at again then.
+const LONGEST_WAIT_MS = 2 ** 31 - 1;
+
 function schedule(c: Conn) {
   if (c.wakeTimer) clearTimeout(c.wakeTimer);
   c.wakeTimer = null;
@@ -3080,7 +3143,7 @@ function schedule(c: Conn) {
       if (c.session) apart(c.host, c.session, (session) => session.tick(Date.now()));
       after(c);
     },
-    Math.max(0, at - Date.now()),
+    Math.min(Math.max(0, at - Date.now()), LONGEST_WAIT_MS),
   );
 }
 
@@ -3107,6 +3170,9 @@ interface UnsentEdit {
   target: number;
   targetRef: string;
   text: string;
+  sendId: string;
+  /// Unix seconds; 0 where an older version queued it.
+  queuedAt: number;
   emoji: CustomEmoji[];
   previews: LinkPreview[];
 }
@@ -3163,6 +3229,9 @@ type EngineEvent =
   | { type: "deletionRefused"; channel: number; id: number; message: string; ask: boolean }
   | { type: "editRefused"; edit: UnsentEdit; message: string }
   | { type: "deletionKept"; channel: number; id: number }
+  /// The server had the message, edit or reaction with this `ref` before,
+  /// and this device was given it then.
+  | { type: "stored"; channel: number; ref: string }
   /// A channel's pins changed: `pins` as the list `id` (sent by `by`)
   /// gives them.
   /// `by` null, `id` 0 and no pins: the channel pins nothing yet.
@@ -3353,6 +3422,7 @@ const COMMUNITY_EVENTS = new Set([
   "deletionRefused",
   "editRefused",
   "deletionKept",
+  "stored",
   "ready",
   "changed",
   "notice",
@@ -3561,6 +3631,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "lacksKeys":
         screen.lacking = screen.lacking.filter((id) => id !== event.channel);
         if (event.lacks) screen.lacking.push(event.channel);
+        keysCame(c.host, c, event.channel, event.lacks);
         changed = true;
         break;
       case "ready":
@@ -3592,6 +3663,10 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "deletionRefused":
       case "deletionKept":
         deletionEvent(c.host, c, event);
+        changed = true;
+        break;
+      case "stored":
+        storedBefore(c.host, c, event.ref);
         changed = true;
         break;
       case "pins":
@@ -4142,6 +4217,36 @@ interface Keeper extends Wakeful {
   /// How far this device's clock is behind, in seconds, where that keeps
   /// messages that are over from being deleted; else 0.
   behind?: number;
+}
+
+/// The tabs of a device each ask for the keys of what they can't read, and
+/// one may be given them long before another. What it opened is on the disk,
+/// so it is shown in the others too.
+interface KeysCame {
+  where: string;
+  channel: number;
+  /// Asks whether another tab has them.
+  asks: boolean;
+}
+const keysChannel = new BroadcastChannel("moose-keys");
+keysChannel.onmessage = ({ data: { where, channel, asks } }: MessageEvent<KeysCame>) => {
+  const k = placeKnown(where);
+  if (!k || !sessionIn(k)) return;
+  const lacks = k.screen.lacking.includes(channel);
+  if (asks) {
+    if (!lacks) keysCame(where, k, channel, false);
+  } else if (lacks) {
+    k.keptFor = null;
+    showKept(where, k);
+  }
+};
+
+function keysCame(where: string, k: Keeper, channel: number, lacks: boolean) {
+  if (lacks) return keysChannel.postMessage({ where, channel, asks: true } satisfies KeysCame);
+  // Once what they opened is written.
+  void history?.idle().then(() => {
+    if (sessionIn(k)) keysChannel.postMessage({ where, channel, asks: false } satisfies KeysCame);
+  });
 }
 
 /// Shown messages already judged by their keeper's current automod rules.
@@ -4799,7 +4904,8 @@ function showKept(where: string, k: Keeper) {
   if (!place) return;
   k.keptFor = session;
   k.hidden = Math.max(k.hidden ?? 0, overAt(place));
-  k.keptShown = history.newest(place, KEPT_FIRST).then(
+  const from = history;
+  k.keptShown = lookThrough(where, k, place).then(() => from.newest(place, KEPT_FIRST)).then(
     ({ messages, earlier }) => {
       if (sessionIn(k) !== session) return;
       for (const m of messages) addKept(where, k, m);
@@ -4816,6 +4922,37 @@ function showKept(where: string, k: Keeper) {
       if (k.keptFor === session) k.keptFor = null;
     },
   );
+}
+
+/// Places with messages that came back from a repair cut short, of which the
+/// log is still to say which were deleted meanwhile: a version that knows
+/// nothing of the repair may have heard of it, with none of them there to go.
+const unlooked = new Set<string>();
+
+/// Drops those that were, of `k`, before any of them is shown.
+async function lookThrough(where: string, k: Keeper, place: Place): Promise<void> {
+  const from = history;
+  const session = sessionIn(k);
+  if (!unlooked.has(where) || !from || !session) return;
+  const gone = JSON.parse(session.deleted_by_log()) as [number, number][];
+  if (gone.length > 0) for (const [channel, id] of await from.among(place, gone)) deleted(where, k, channel, id);
+  unlooked.delete(where);
+  if (unlooked.size > 0) return;
+  await from.idle();
+  await store?.lookedAt();
+}
+
+/// What a repair cut short brought back of places left since goes.
+async function lookAtRepaired(): Promise<void> {
+  unlooked.clear();
+  if (!history || !store?.unlooked || !saved) return;
+  for (const where of await history.places()) {
+    if (saved.servers[where] || saved.spaces[where]) unlooked.add(where);
+    else history.forget(where);
+  }
+  if (unlooked.size > 0) return;
+  await history.idle();
+  await store.lookedAt();
 }
 
 /// Shows `m`, which this device kept, unless it was deleted since. One that
@@ -5203,7 +5340,9 @@ function newConn(host: string, into = conns, key = host): Conn {
     failedAt: 0,
     sentAt: 0,
     gotAt: -1,
+    heard: 0,
     heardAt: 0,
+    askedAt: 0,
     asks: null,
     awayUntil: 0,
     signedInAt: 0,
@@ -5289,6 +5428,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
   c.screen.spans = {};
   c.screen.view = viewOf(session);
   if (!c.community) {
+    takeUp(c.host, session);
     showUnsent(c.host, c.screen, session);
     showEdits(c.host, c.screen, session);
   }
@@ -5486,6 +5626,7 @@ function joinRefused(c: Conn, kept: SavedServer | undefined, message: string): b
   if (/^You're no longer a member/.test(message)) return false;
   const engine = engineOf(c);
   if (engine && viewOf(engine).member) return false;
+  // Its server, which just spoke, may say as it closes how long to wait.
   if (PASSING.test(message)) (c.community ? connOf(c.community) : c)?.socket?.close();
   else fail(c, message);
   return true;
@@ -5928,17 +6069,19 @@ let writtenAs: string | null = null;
 /// beside it, may hold still (store.ts `Written`), by their send ids.
 const gone = new Map<string, Gone>();
 /// Whether every place has started without those: what this tab saves from
-/// then on no longer holds them.
+/// then on no longer holds them. Only then does it take over what tabs that
+/// end leave (`ended`).
 let opened = false;
 
 function nothing(): Required<WrittenChanges> {
-  return { drafts: {}, unsent: {}, gone: {} };
+  return { drafts: {}, unsent: {}, gone: {}, waits: {} };
 }
 
 const over = (was: Required<WrittenChanges>, now: Required<WrittenChanges>): Required<WrittenChanges> => ({
   drafts: { ...was.drafts, ...now.drafts },
   unsent: { ...was.unsent, ...now.unsent },
   gone: { ...was.gone, ...now.gone },
+  waits: { ...was.waits, ...now.waits },
 });
 
 const isNothing = (changes: Required<WrittenChanges>) => Object.values(changes).every((by) => Object.keys(by).length === 0);
@@ -6025,7 +6168,7 @@ async function othersRun(): Promise<boolean> {
 /// out may have arrived, and under the new keys the server wouldn't know it
 /// again.
 async function notSentBy(was: string): Promise<Required<WrittenChanges>> {
-  const written = await store!.written(was);
+  const written = { ...(await store!.written(was)), waits: {} };
   for (const [key, kept] of Object.entries(written.unsent)) {
     const now = failed(kept);
     if (kept.request.sendId) now.pending.unsure = true;
@@ -6142,6 +6285,8 @@ function forgetKept(place: string) {
         for (const key of Object.keys(drafts)) if (here(key)) erased.drafts[key] = null;
         const messages = { ...kept.unsent, ...carried.unsent };
         for (const [key, x] of Object.entries(messages)) if (x?.where === place) erased.unsent[key] = null;
+        const waits = { ...kept.waits, ...carried.waits };
+        for (const [id, x] of Object.entries(waits)) if (x?.place === place) erased.waits[id] = null;
         along = over(erased, along);
         keepSoon();
       })
@@ -6149,7 +6294,9 @@ function forgetKept(place: string) {
   }
   for (const key of Object.keys(along.drafts)) if (here(key)) along.drafts[key] = null;
   for (const [key, x] of Object.entries(along.unsent)) if (x?.where === place) along.unsent[key] = null;
+  for (const [id, x] of Object.entries(along.waits)) if (x?.place === place) along.waits[id] = null;
   for (const [key, x] of unsent) if (x.where === place) unsent.delete(key);
+  for (const [id, x] of owed) if (x.place === place) owed.delete(id);
   for (const written of [typed, keptEdits, lost]) for (const key of written.keys()) if (here(key)) written.delete(key);
   (history ?? held)?.forget(place);
   if (saved?.read) delete saved.read[place];
@@ -6822,7 +6969,25 @@ function keepUnsent(where: string, pending: PendingMessage, { files: _, draft, .
 function became(sendId: string, how: Gone) {
   gone.set(sendId, how);
   along.gone[sendId] = how;
+  along.waits[sendId] = null;
   keepSoon();
+}
+
+/// Keeps what the engine at `place` says of the texts it is to send, in the
+/// write its sending waits for.
+function keepWaits(place: string, texts: Uint8Array[]) {
+  for (const text of texts) {
+    const its = queuedText(text);
+    if (!its) continue;
+    const id = b64(its.sendId);
+    if (its.done) {
+      along.waits[id] = null;
+      continue;
+    }
+    const message = [...unsent].find(([, kept]) => kept.request.sendId === id)?.[0];
+    const edit = message === undefined ? [...keptEdits].find(([, kept]) => kept.sendId === id)?.[0] : undefined;
+    along.waits[id] = { place, tab: TAB, text: b64(text), ...(message !== undefined && { message }), ...(edit !== undefined && { edit }) };
+  }
 }
 
 /// Forgets what was kept of message `key`: it arrived, or was removed. An
@@ -6836,6 +7001,17 @@ function settled(key: string, how: Gone) {
   const id = kept.request.sendId;
   if (id) became(id, how);
   keepSoon();
+}
+
+/// What waits at `where` with `ref` had arrived, though not on the screen,
+/// where its row or edit would otherwise wait for it for good.
+function storedBefore(where: string, { screen }: Keeper, ref: string) {
+  const row = screen.pending.find((p) => p.ref === ref);
+  if (row) {
+    screen.pending = screen.pending.filter((p) => p !== row);
+    settled(row.key, "arrived");
+  }
+  for (const [key, edit] of keptEdits) if (edit.sent === ref && placeOfKey(key) === where) keepEdit(key, null);
 }
 
 /// Takes the row of message `key` away here: another tab has it.
@@ -6861,9 +7037,10 @@ async function claim(key: string, remove = false): Promise<boolean> {
   // Not stored, as the disk is full: no other tab knows of it.
   if (carried.unsent[key]) return true;
   const taken = await store
-    .changeUnsent(of, (all, _drafts, gone) => {
+    .changeUnsent(of, (all, _drafts, gone, waits) => {
       const kept = all[key];
       if (!kept?.pending.failed) return false;
+      if (kept.request.sendId) delete waits[kept.request.sendId];
       if (remove) {
         delete all[key];
         // An account another tab saved may still send it.
@@ -6881,6 +7058,14 @@ async function claim(key: string, remove = false): Promise<boolean> {
   return taken !== false;
 }
 
+/// The server stores a text once, however often it comes, for as long as it
+/// holds the message, and for 180 days after that was deleted. Ten days
+/// before those can be over since one was written (`at`), it isn't sent by
+/// itself where its answer never came: deleted meanwhile, it would come back.
+/// The same goes for an edit, stored as a message is.
+const KNOWN_AGAIN_SECONDS = 170 * 86_400;
+const waitedLong = (at: number) => Date.now() / 1000 - at > KNOWN_AGAIN_SECONDS;
+
 /// Tabs whose end is waited for, for what they were sending.
 const watched = new Set<string>();
 
@@ -6890,26 +7075,114 @@ function watch(tab: string) {
   void navigator.locks
     .request(tabLock(tab), () => undefined)
     .then(() => ended(tab))
-    .catch((error: unknown) => console.error("moose: messages of another tab not looked at:", error));
+    .catch((error: unknown) => {
+      console.error("moose: messages of another tab not looked at:", error);
+      watched.delete(tab);
+      endedEarly.add(tab);
+      againLater ??= setTimeout(lookAgain, LOOK_AGAIN_MS);
+    });
 }
 
-/// A tab has closed: what it was still sending wasn't sent, unless this
-/// tab's engine has it too.
+/// Tabs that ended before this one had started, or whose messages couldn't be
+/// looked at yet, as on a full disk: they are gone through again once this
+/// has started, storing works, or some time went by.
+const endedEarly = new Set<string>();
+let againLater: ReturnType<typeof setTimeout> | null = null;
+const LOOK_AGAIN_MS = 20_000;
+
+function lookAgain() {
+  if (againLater) clearTimeout(againLater);
+  againLater = null;
+  for (const tab of [...endedEarly]) {
+    endedEarly.delete(tab);
+    watch(tab);
+  }
+}
+
+/// Watches every other tab, those that start later too, once this one has
+/// started: `waits` is what the device kept to be sent as it did.
+async function watchTabs(waits: Record<string, Waits>) {
+  lookAgain();
+  for (const { tab } of Object.values(waits)) if (tab !== TAB) watch(tab);
+  // Whichever of two tabs looks first, the other finds it or is told of it.
+  await running;
+  editsChannel.postMessage({ tab: TAB, keys: [] });
+  const { held = [] } = await navigator.locks.query();
+  for (const { name } of held) if (name?.startsWith(tabLock("")) && name !== tabLock(TAB)) watch(name.slice(tabLock("").length));
+}
+
+/// What this tab took over for a place that has no engine yet, by send id.
+const owed = new Map<string, Waits>();
+
+/// Gives `session`, the engine at `place`, what this tab took over for it.
+/// The server stores a text sent before only once, by its send id.
+function takeUp(place: string, session: Session) {
+  for (const [id, { place: at, text, message, edit }] of [...owed]) {
+    if (at !== place) continue;
+    owed.delete(id);
+    const row = message === undefined ? undefined : unsent.get(message);
+    const lists = Object.values(placeKnown(place)?.screen.messages ?? {});
+    const shown = !!row?.pending.ref && lists.some((list) => list.some((m) => m.ref === row.pending.ref));
+    try {
+      if (!shown && session.take_over(unb64(text), Date.now())) continue;
+    } catch (error) {
+      console.error("moose: what another tab was sending couldn't be taken over:", error);
+      along.waits[id] = null;
+      if (row) keepUnsent(row.where, { ...row.pending, failed: true }, row.request);
+      const its = edit === undefined ? undefined : keptEdits.get(edit);
+      if (its) keepEdit(edit!, notSent(its));
+      continue;
+    }
+    // It arrived.
+    if (message !== undefined) settled(message, "arrived");
+    if (edit !== undefined) keepEdit(edit, null);
+    became(id, "arrived");
+  }
+}
+
+/// A tab has closed: this one goes on with what it was still sending, unless
+/// another tab does. What can't be told to be the same message again wasn't
+/// sent.
 async function ended(tab: string) {
   watched.delete(tab);
   const of = me?.identity;
-  if (!store || !of) return;
+  if (!store || !of || !opened) {
+    endedEarly.add(tab);
+    return;
+  }
   await keepNow();
+  const taken = new Map<string, Waits>();
   const edits = [...keptEdits].flatMap(([key, edit]) => (edit.tab === tab ? [key] : []));
-  const left = await store.changeUnsent(of, (all, drafts) => {
-    for (const [key, kept] of Object.entries(all)) if (kept.tab === tab) all[key] = failed(kept);
+  const left = await store.changeUnsent(of, (all, drafts, gone, waits) => {
+    for (const [id, its] of Object.entries(waits)) {
+      if (its.tab !== tab) continue;
+      // Given up, made again or gone since, it isn't sent.
+      const still = (kept: { tab?: string } | undefined, sendId: string | undefined) => kept?.tab === tab && sendId === id;
+      const row = its.message === undefined ? null : all[its.message];
+      const edit = its.edit === undefined ? null : (drafts[its.edit] as KeptEdit | undefined);
+      const goes =
+        !!(saved?.servers[its.place] ?? saved?.spaces[its.place]) &&
+        !gone[id] &&
+        (row === null || (!!row && !row.pending.failed && !waitedLong(row.pending.at) && still(row, row.request.sendId))) &&
+        (edit === null || (still(edit, edit?.sendId) && !waitedLong(queuedText(unb64(its.text))?.at ?? Infinity) && !arrivedHere(its.edit!, edit?.sent) && !editedGone(placeOfKey(its.edit!), its.edit!, edit!.ref)));
+      if (!goes) {
+        delete waits[id];
+        continue;
+      }
+      const mine = { ...its, tab: TAB };
+      waits[id] = mine;
+      taken.set(id, mine);
+    }
+    for (const [key, kept] of Object.entries(all)) {
+      if (kept.tab === tab) all[key] = taken.has(kept.request.sendId ?? "") ? { ...kept, tab: TAB } : failed(kept);
+    }
     for (const [key, edit] of Object.entries(drafts)) {
       if (edit.tab !== tab) continue;
       edits.push(key);
       if (arrivedHere(key, edit.sent)) {
         delete drafts[key];
         if (edit.sendId) became(edit.sendId, "arrived");
-      } else drafts[key] = notSent(edit as KeptEdit);
+      } else drafts[key] = taken.has(edit.sendId ?? "") ? { ...edit, tab: TAB } : notSent(edit as KeptEdit);
     }
     return { unsent: all, drafts };
   });
@@ -6917,6 +7190,31 @@ async function ended(tab: string) {
   // (`takeNewKeys`).
   if (!left || me?.identity !== of) return;
   const { unsent: now, drafts } = left;
+  const places = new Set<string>();
+  for (const [id, its] of taken) {
+    owed.set(id, its);
+    places.add(its.place);
+    if (its.message !== undefined) unsent.set(its.message, now[its.message]);
+    if (its.edit !== undefined) keptEdits.set(its.edit, drafts[its.edit] as KeptEdit);
+  }
+  const open = [...places].flatMap((place) => sessionOf(place) ?? []);
+  for (const place of places) {
+    const at = sessionOf(place);
+    if (at) takeUp(place, at.session);
+  }
+  // As that left them: some had arrived.
+  for (const { message, edit } of taken.values()) {
+    if (message !== undefined) {
+      const kept = unsent.get(message);
+      if (kept) now[message] = kept;
+      else delete now[message];
+    }
+    if (edit !== undefined) {
+      const kept = keptEdits.get(edit);
+      if (kept) drafts[edit] = kept;
+      else delete drafts[edit];
+    }
+  }
   editsLeft([...new Set(edits)], drafts);
   for (const [key, was] of [...unsent]) {
     if (was.tab !== tab) continue;
@@ -6937,7 +7235,27 @@ async function ended(tab: string) {
     if (row) row.failed = kept.pending.failed;
     if (kept.tab) watch(kept.tab);
   }
+  // Those this tab never showed, as they were written in the other.
+  const mine = new Set([...taken.values()].map(({ message }) => message));
+  for (const [key, kept] of Object.entries(now)) {
+    if (!mine.has(key) && (kept.tab || !kept.pending.failed || unsent.has(key) || along.unsent[key] === null)) continue;
+    unsent.set(key, kept);
+    elsewhere.delete(key);
+    const screen = sessionOf(kept.where)?.screen;
+    if (!screen || screen.pending.some((p) => p.key === key || (p.ref && p.ref === kept.pending.ref))) continue;
+    const { ref } = kept.pending;
+    if (ref && Object.values(placeKnown(kept.where)?.screen.messages ?? {}).some((list) => list.some((m) => m.ref === ref))) settled(key, "arrived");
+    else screen.pending = [...screen.pending, keptRow(key, kept)].sort((a, b) => a.at - b.at);
+  }
   push();
+  for (const at of open) at.flush();
+}
+
+/// The row of a message kept on the device that this tab didn't write.
+function keptRow(key: string, { where, pending, request }: KeptUnsent): PendingMessage {
+  const files = pending.files.length > 0;
+  outgoing.set(key, { request, where, files: files ? null : [] });
+  return { ...pending, ...(files ? { filesGone: true } : {}) };
 }
 
 /// Whether the edit with ref `sent`, kept under `key`, is among the messages
@@ -7031,10 +7349,8 @@ function showUnsent(where: string, screen: { pending: PendingMessage[] }, sessio
   }
   for (const [key, kept] of unsent) {
     if (kept.where !== where || rows.some((p) => p.key === key || (p.ref && p.ref === kept.pending.ref))) continue;
-    const files = kept.pending.files.length > 0;
-    rows.push({ ...kept.pending, ...(files ? { filesGone: true } : {}) });
-    outgoing.set(key, { request: kept.request, where, files: files ? null : [] });
-    if (kept.tab) watch(kept.tab);
+    rows.push(keptRow(key, kept));
+    if (kept.tab && kept.tab !== TAB) watch(kept.tab);
   }
   screen.pending = rows.sort((a, b) => a.at - b.at);
 }
@@ -7104,11 +7420,22 @@ async function retrySend(key: string) {
     // By the name it was to go by: the file of one that can't be cleaned has
     // its own.
     const files = sent.files.map((u) => ({ ...newUpload(u.where, u.channel, u.root, u.file, u.pixels), name: u.name }));
-    await Promise.all(files.map((u) => putUpload(u)));
-    // It arrived meanwhile, or was removed.
-    if (outgoing.get(key) !== sent) return;
-    sent.files = files;
-    deliverMessage(pending, sent.request, sent.where, files);
+    let over = false;
+    try {
+      await Promise.all(files.map((u) => putUpload(u, () => over)));
+      // It arrived meanwhile, or was removed.
+      if (outgoing.get(key) !== sent) {
+        files.forEach(abandon);
+        return;
+      }
+      deliverMessage(pending, sent.request, sent.where, files);
+      sent.files = files;
+    } catch (e) {
+      // None of them goes with it, and each is uploaded anew the next time.
+      over = true;
+      files.forEach(abandon);
+      throw e;
+    }
   } catch (e) {
     pending.failed = true;
     keepUnsent(sent.where, pending, sent.request);
@@ -7526,22 +7853,22 @@ async function fetchFile(where: string, channel: number, message: number, index:
       // Damaged here: fetched again.
     }
   }
-  let response: Response;
-  try {
-    response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, {
-      headers: { authorization: `Bearer ${f.readSecret}` },
-      cache: "no-store",
-    });
-  } catch {
-    throw new Problem("Can't reach the server. Check your connection and try again.");
-  }
-  if (response.status === 404) throw new Problem("This file is no longer available.");
-  if (!response.ok) throw new Problem(await refusalOf(response, "The server"));
   let sealed: Uint8Array;
+  let began = false;
   try {
-    sealed = await readSealed(response, expected);
+    sealed = await fetchSealed(async (from) => {
+      const response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, {
+        headers: { authorization: `Bearer ${f.readSecret}`, ...(from > 0 ? { range: `bytes=${from}-` } : {}) },
+        cache: "no-store",
+      });
+      began = true;
+      return response;
+    }, expected);
   } catch (e) {
-    throw new Problem(e instanceof WrongLength ? UNOPENABLE : "The download was cut off. Try again.");
+    if (e instanceof Refused) throw new Problem(e.response.status === 404 ? "This file is no longer available." : await refusalOf(e.response, "The server"));
+    if (e instanceof WrongLength) throw new Problem(UNOPENABLE);
+    if (e instanceof FileTooLarge) throw new Problem("This file is too large for the memory this device has free. Close other apps and try again, or open it on a computer.");
+    throw new Problem(began ? "The download was cut off. Try again." : "Can't reach the server. Check your connection and try again.");
   }
   try {
     const opened = opens(sealed);
@@ -7659,12 +7986,32 @@ function openSpace(key: string) {
 /// from another server's log after this snapshot was saved), so it signs
 /// in with that one and the server stores it. The texts queued at `place`
 /// since go on from where they were.
+///
+/// A text too old for the server to know again (`waitedLong`) isn't sent by
+/// itself any more: the person decides.
 function restore(place: string, snapshot: string, host: string, document = keysOf(saved!).document): Session {
   const session = Session.restore(unb64(snapshot), serverName(host));
   for (const text of saver.queuedAt(place)) session.queue_again(unb64(text));
   for (const id of gone.keys()) {
     const done = session.forget_queued(unb64(id));
     if (done) saver.found([{ place, text: b64(done) }]);
+  }
+  for (const { where, pending, request } of [...unsent.values()]) {
+    if (where !== place || pending.failed || !request.sendId || !waitedLong(pending.at)) continue;
+    const done = session.forget_queued(unb64(request.sendId));
+    if (!done) continue;
+    saver.found([{ place, text: b64(done) }]);
+    keepUnsent(where, { ...pending, failed: true }, request);
+  }
+  for (const { channel, target, targetRef, text, sendId, queuedAt } of editsIn(session)) {
+    if (!waitedLong(queuedAt)) continue;
+    const done = session.forget_queued(unb64(sendId));
+    if (!done) continue;
+    saver.found([{ place, text: b64(done) }]);
+    const key = editKey(place, channel, target);
+    const kept = keptEdits.get(key);
+    // Not in place of a later one.
+    if (!kept || (kept.ref === targetRef && (kept.sendId ?? sendId) === sendId)) keepEdit(key, notSent({ ...kept, text, ref: targetRef }));
   }
   session.set_document(document, Date.now());
   return session;
@@ -7710,6 +8057,7 @@ function startSpace(c: Conn, s: Space, restored: Session | null, intent: string 
   s.screen.view = viewOf(s.session);
   notePeople(s);
   const screen = s.of === null ? s.screen : (conns.get(s.of)?.screen ?? s.screen);
+  takeUp(s.of ?? s.key, s.session);
   showUnsent(s.key, screen, s.session);
   showEdits(s.key, screen, s.session);
   showKept(s.key, s);
@@ -7731,7 +8079,7 @@ function afterSpace(c: Conn, s: Space) {
         if (s.session) apart(keptAs(s), s.session, (session) => session.tick(Date.now()));
         afterSpace(c, s);
       },
-      Math.max(0, at - Date.now()),
+      Math.min(Math.max(0, at - Date.now()), LONGEST_WAIT_MS),
     );
   }
 }
@@ -7742,6 +8090,7 @@ function spaceGave(c: Conn, s: Space, session: Session) {
   const events = JSON.parse(json) as EngineEvent[];
   views.gave(session, events, viewMoved);
   const ws = c.socket;
+  keepWaits(s.of ?? s.key, queued);
   saver.took(
     session,
     s.of ?? s.key,
@@ -7866,6 +8215,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "lacksKeys":
         screen.lacking = screen.lacking.filter((id) => id !== event.channel);
         if (event.lacks) screen.lacking.push(event.channel);
+        keysCame(s.key, s, event.channel, event.lacks);
         changed = true;
         break;
       case "ready":
@@ -7899,6 +8249,10 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "deletionRefused":
       case "deletionKept":
         deletionEvent(s.key, s, event);
+        changed = true;
+        break;
+      case "stored":
+        storedBefore(s.key, s, event.ref);
         changed = true;
         break;
       case "moved":
@@ -10446,17 +10800,20 @@ const KEEP_OPEN_MS = 60_000;
 
 /// Keeps open each signed-in connection that has sent nothing for
 /// `KEEP_OPEN_MS`, while the page is hidden too: its server closes a silent
-/// one all the same.
+/// one all the same. One that heard nothing for as long is asked as well, or
+/// somebody who goes on writing would never learn that it is dead.
 function keepOpen() {
   const now = Date.now();
-  sayWhere((c) => now - Math.max(c.sentAt, c.signedInAt) >= KEEP_OPEN_MS);
+  // One in the future is from before this device's clock was put back.
+  const ago = (...times: number[]) => now - Math.max(...times.filter((at) => at <= now));
+  sayWhere((c) => ago(0, c.sentAt, c.signedInAt) >= KEEP_OPEN_MS || ago(0, c.heardAt, c.askedAt, c.signedInAt) >= KEEP_OPEN_MS);
 }
 
 function sayWhere(due: (c: Conn) => boolean, within = ANSWER_MS) {
   const now = Date.now();
   for (const c of allConns()) {
     if (!c.signedIn || !c.session || c.socket?.readyState !== WebSocket.OPEN || !due(c)) continue;
-    c.sentAt = now;
+    c.sentAt = c.askedAt = now;
     c.asks = within;
     apart(c.host, c.session, (session) => session.keep_open(now));
     after(c);
@@ -10478,13 +10835,12 @@ const DRAIN_MS = 5_000;
 /// noticing for many minutes, in which nothing arrives.
 function expectAnswer(c: Conn, ws: WebSocket) {
   if (c.asks === null) return;
-  const asked = Date.now();
-  const within = c.asks;
+  const { heard, asks: within } = c;
   c.asks = null;
   const look = (before: number) => {
-    if (c.socket !== ws || c.heardAt >= asked) return;
+    if (c.socket !== ws || c.heard !== heard) return;
     const left = ws.bufferedAmount;
-    if (left >= before || (left === 0 && before === Infinity)) return ws.close();
+    if (left >= before || (left === 0 && before === Infinity)) return hangUp(ws);
     // All of it sent, the answer may take its time from here.
     setTimeout(() => look(left), left > 0 ? DRAIN_MS : within);
   };
@@ -10500,7 +10856,7 @@ function networkBack() {
       // Begun on the network that is gone, it could take minutes to fail.
       c.backoff = 1000;
       closedAnew.add(c.socket);
-      c.socket.close();
+      hangUp(c.socket);
       continue;
     }
     if (!c.retryTimer || c.closed || c.halted || c.awayUntil > Date.now()) continue;
@@ -11525,6 +11881,52 @@ let keepWarning: string | null = null;
 const KEEP_FAILS = "New messages can't be stored on this device right now. Free some space on it, then open the app again.";
 const KEEPS_NONE =
   "Messages can't be stored on this device right now. They are kept until the app is opened again; close it everywhere on this device, then open it again.";
+/// What is wrong with the kept messages, where that is damage, which only
+/// the person mends (`repairMessages`).
+let damage: Damage | null = null;
+let looksForDamage = false;
+const KEPT_DAMAGED = "The messages kept on this device are damaged, and new ones can't be added. Repair them to go on.";
+
+/// Looks whether using the kept messages failed with `error` because they
+/// are damaged, and then says so.
+async function lookForDamage(error: unknown) {
+  if (damage || looksForDamage || !store) return;
+  looksForDamage = true;
+  try {
+    damage = await store.damage(error);
+  } catch (e) {
+    if (e instanceof StaleKey) stale();
+    else console.error("moose: couldn't tell whether the kept messages are damaged:", e);
+  } finally {
+    looksForDamage = false;
+  }
+  if (!damage) return;
+  keepWarning = KEPT_DAMAGED;
+  push();
+}
+
+/// Makes the kept messages anew with what can still be read of them, as the
+/// person asked. The page starts again after it, and what comes meanwhile
+/// waits beside the account until then. Answers how many were saved; null
+/// where nothing was damaged after all.
+async function repairMessages(): Promise<number | null> {
+  if (!damage || !saved) throw new Problem("There's nothing to repair. Reload the page to see how things stand.");
+  if (await othersRun()) throw new Problem("Moose is open elsewhere on this device. Close it there, then try again. Nothing was deleted.");
+  if (history) {
+    await history.idle();
+    held = globalStore().holdInstead();
+    history = null;
+  }
+  return globalStore().repairHistory(othersRun);
+}
+
+/// The kept messages, for a change of the device's lock, which seals them
+/// again: that can't end while they are damaged.
+function keptForLock(): History | boolean {
+  if (damage) throw new Problem("The messages kept on this device are damaged. Repair them first: Moose shows how in the notice at the top.");
+  return history ?? KEEP_HISTORY;
+}
+
 /// The drafts and messages not sent that were set aside and the person
 /// hasn't read of.
 let asideNames: string[] = [];
@@ -11949,12 +12351,13 @@ async function takeList(item: VaultList, merged: string, same: boolean) {
       saved!.read,
       saved!.notify?.tokens,
     ]);
-  const before = state();
-  let reopened = false;
+  // Not with the servers' states, which are megabytes.
   if (item === "servers") {
     apply(JSON.parse(merged) as ListEntry[]);
     return;
   }
+  const before = state();
+  let reopened = false;
   if (item === "members") {
     saved.members = JSON.parse(merged) as MemberEntry[];
     // A community this device opened with the identity before the vault
@@ -12087,6 +12490,14 @@ function devices(state: Saved): HomeScreen["devices"] {
 
 function keysOf(state: Saved): Keys {
   return JSON.parse(state.identity) as Keys;
+}
+
+/// The address of this account, as its document says: asked for each member
+/// shown, each time something is.
+let ownAddress = { by: "", address: "" };
+function addressOf(state: Saved): string {
+  if (ownAddress.by !== state.identity) ownAddress = { by: state.identity, address: info(keysOf(state).document).address };
+  return ownAddress.address;
 }
 
 /// Shared by all who ask (`info`), so nobody changes it.
@@ -14019,6 +14430,10 @@ function changeKeys(s: Saved, change: KeptKeyChange) {
   whoAmI(s);
   confirmed.clear();
   if (was && KEEP_HISTORY) writtenAs = was;
+  // Under the old keys, what waited goes no more.
+  along.waits = {};
+  carried.waits = {};
+  owed.clear();
 }
 
 /// The account's name at this device's home, from its document until the
@@ -15439,7 +15854,7 @@ function openProfile(key: string, address: string, sealed: Uint8Array): Profile 
 /// their messages carried.
 function profileKeyOf(address: string): string | null {
   if (!saved) return null;
-  if (address === info(keysOf(saved).document).address) return saved.profileKey ?? null;
+  if (address === addressOf(saved)) return saved.profileKey ?? null;
   return saved.profileKeys?.[address] ?? null;
 }
 
@@ -16491,6 +16906,7 @@ async function finishAccount(state: Saved, session: { token: string }) {
   }
   // No state saved before this one holds a text still to be sent.
   opened = true;
+  void watchTabs({}).catch((error: unknown) => console.error("moose: the other tabs aren't watched:", error));
   // Whoever moved here is in.
   await forgetMoveTries(await triesOf(keysOf(state).document));
 }
@@ -16510,9 +16926,10 @@ const HISTORY_WAIT_MS = 5000;
 
 async function openHistory(): Promise<History> {
   const opened = await globalStore().openHistory(stale, (failing) => {
-    keepWarning = failing ? KEEP_FAILS : null;
+    keepWarning = damage ? KEPT_DAMAGED : failing ? KEEP_FAILS : null;
     push();
   });
+  opened.broke = (error) => void lookForDamage(error);
   opened.over = overAt;
   opened.linked = (place, channel) => {
     const k = placeKnown(place.where);
@@ -16583,12 +17000,20 @@ async function openAccount(step?: string): Promise<Opened> {
       },
     );
     if (forgotten) {
+      let failed: unknown = null;
       history = await (raw ? openHistory() : within(openHistory(), HISTORY_WAIT_MS)).catch((error: unknown) => {
-        // Making an account here deletes one that is damaged.
-        if (raw || error instanceof StaleKey) throw error;
+        if (error instanceof StaleKey) throw error;
         console.error("moose: couldn't open the kept messages:", error);
+        failed = error;
         return null;
       });
+      // The account goes on without them, and what comes waits beside it.
+      // Making an account here deletes one that is damaged.
+      if (raw && !history) {
+        keepWarning = isFull(failed) ? KEEP_FAILS : KEEPS_NONE;
+        held = await store.hold(true);
+        void lookForDamage(failed);
+      }
     } else {
       keepWarning = KEEPS_NONE;
       if (raw) held = await store.hold(true);
@@ -16641,8 +17066,11 @@ async function openAccount(step?: string): Promise<Opened> {
   writtenAs = null;
   along = nothing();
   carried = nothing();
+  owed.clear();
+  let waits: Record<string, Waits> = {};
   if (KEEP_HISTORY) {
     const written = await store.written(me!.identity);
+    waits = written.waits;
     for (const [key, kept] of Object.entries(written.unsent)) unsent.set(key, kept);
     for (const [id, how] of Object.entries(written.gone)) gone.set(id, how);
     for (const [key, edit] of Object.entries(written.drafts)) if (edit.ref) keptEdits.set(key, edit as KeptEdit);
@@ -16651,6 +17079,7 @@ async function openAccount(step?: string): Promise<Opened> {
   }
   store.onAside = () => void lookForAside();
   await lookForAside();
+  await lookAtRepaired().catch((error: unknown) => console.error("moose: messages a repair brought back weren't looked at:", error));
   // A home that doesn't answer soon isn't waited for: what this device
   // keeps shows, and connects once that is settled.
   const settled = settleKeys();
@@ -16671,6 +17100,7 @@ async function openAccount(step?: string): Promise<Opened> {
     }
   }
   opened = true;
+  void watchTabs(waits).catch((error: unknown) => console.error("moose: the other tabs aren't watched:", error));
   if (moved !== null) atWork();
   else
     settled.then(atWork, (error: unknown) => {
@@ -16985,8 +17415,12 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       saved = null;
       saver.forget();
       await saver.settled();
-      await (store ? store.erase() : Store.erase()).catch(staleThrows);
+      const failed: unknown = await (store ? store.erase() : Store.erase()).then(() => null, (error: unknown) => error);
+      if (failed instanceof StaleKey) staleThrows(failed);
+      // Also where something isn't deleted yet: another tab may hold it, and
+      // lets go of it as it hears this.
       lockChannel.postMessage("signed out");
+      if (failed) throw failed;
       return null;
     }
     case "preview": {
@@ -17507,6 +17941,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "latest":
       await reading(request)?.rest();
       return null;
+    case "repairMessages":
+      return repairMessages();
     case "warningDone":
       if (saved?.olderLists) saved.olderLists.done = true;
       await persist();

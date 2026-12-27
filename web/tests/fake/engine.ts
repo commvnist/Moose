@@ -10,6 +10,8 @@ interface Text {
   edits?: { target: number; targetRef: string };
   /// The message it deletes, where it is a deletion.
   deletes?: number;
+  /// When it was queued, where a test has it say so (`queuedAt`).
+  queuedAt?: number;
   disappearsAfter?: number;
   targetTime?: number;
 }
@@ -32,6 +34,8 @@ export interface Part {
   /// The largest file its server takes, and that it deletes by the timer.
   maxFile?: number;
   hubClears?: boolean;
+  /// What it has posted sealed, with no session.
+  posts?: number;
   /// What its community is besides.
   community?: Record<string, unknown>;
 }
@@ -45,6 +49,23 @@ const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)
 const read = <T>(from: Uint8Array) => JSON.parse(new TextDecoder().decode(from)) as T;
 const b64 = (from: Uint8Array) =>
   btoa(String.fromCharCode(...from)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+/// A text as the engine has the app keep it (client.proto, `QueuedSince`);
+/// all but its send id is JSON, in the place of its body.
+function kept(text: Text, done = false): Uint8Array {
+  const number = (n: number): number[] => (n < 128 ? [n] : [(n % 128) + 128, ...number(Math.floor(n / 128))]);
+  const field = (at: number, of: Uint8Array) => [at * 8 + 2, ...number(of.length), ...of];
+  const id = Uint8Array.from(atob(text.sendId.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
+  return Uint8Array.from([8, ...number(text.channel), ...field(2, Uint8Array.from([...field(1, bytes(text)), ...field(2, id), ...(text.queuedAt ? [40, ...number(text.queuedAt)] : [])])), ...(done ? [24, 1] : [])]);
+}
+/// What `kept` was given.
+function textIn(from: Uint8Array): { text: Text; done: boolean } {
+  const said = new TextDecoder("latin1").decode(from);
+  const end = from.at(-2) === 24 && from.at(-1) === 1 ? from.length - 2 : from.length;
+  // Its send id, with its field and length, is the last there.
+  const json = from.subarray(said.indexOf('{"'), end - 18);
+  return { text: read<Text>(json), done: end < from.length };
+}
 
 class Engine {
   texts: Text[] = [];
@@ -75,12 +96,25 @@ class Engine {
     return bytes({ space: this.space, texts: this.texts });
   }
   queue_again(text: Uint8Array) {
-    this.texts.push(read<Text>(text));
+    const its = textIn(text);
+    this.texts = this.texts.filter((t) => t.sendId !== its.text.sendId);
+    if (!its.done) this.texts.push(its.text);
+  }
+  take_over(text: Uint8Array) {
+    const its = textIn(text).text;
+    if (this.texts.some((t) => t.sendId === its.sendId)) return true;
+    this.texts.push(its);
+    this.fresh.push(kept(its));
+    this.keep = "queued";
+    return true;
   }
   forget_queued(id: Uint8Array) {
     const held = this.texts.find((t) => t.sendId === b64(id));
     this.texts = this.texts.filter((t) => t !== held);
-    return held && bytes(held);
+    return held && kept(held, true);
+  }
+  take_back(id: Uint8Array) {
+    return this.forget_queued(id);
   }
   queued() {
     return JSON.stringify(
@@ -89,6 +123,10 @@ class Engine {
   }
   former() {
     return "{}";
+  }
+  /// The messages its log says were deleted, as a test has it.
+  deleted_by_log() {
+    return JSON.stringify((globalThis as { deletedByLog?: [number, number][] }).deletedByLog ?? []);
   }
   deletions_queued() {
     return JSON.stringify(this.texts.flatMap((t) => (t.deletes ? [[t.channel, t.deletes]] : [])));
@@ -100,7 +138,7 @@ class Engine {
     this.texts.push({ ref: `gone ${ref}`, sendId: b64(crypto.getRandomValues(new Uint8Array(16))), text: `delete ${id}`, channel, deletes: id });
   }
   edits_queued() {
-    return JSON.stringify(this.texts.flatMap(({ channel, text, edits }) => (edits ? [{ channel, text, ...edits, emoji: [], previews: [] }] : [])));
+    return JSON.stringify(this.texts.flatMap(({ channel, text, edits, sendId, queuedAt }) => (edits ? [{ channel, text, ...edits, sendId, queuedAt, emoji: [], previews: [] }] : [])));
   }
   audit() {
     return "[]";
@@ -188,7 +226,11 @@ class Engine {
     this.events.push({ type: "uploadReady", handle, blob: b64(new Uint8Array(16).fill(7)), token: "t" });
     return handle;
   }
-  remove_upload() {}
+  /// Counted where the worker can read it.
+  remove_upload() {
+    const g = globalThis as { givenUp?: number };
+    g.givenUp = (g.givenUp ?? 0) + 1;
+  }
   join_call() {
     this.out.push(bytes({ joins: this.space }));
   }
@@ -230,9 +272,9 @@ class Engine {
   }
   send_content(channel: number, json: string) {
     const { kind, target, targetRef, disappearsAfter, targetTime, text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json);
-    const made = { ref: sendId, sendId, text, channel, disappearsAfter, targetTime, ...(kind === "edit" ? { edits: { target, targetRef } } : {}) };
+    const made = { ref: sendId, sendId, text, channel, disappearsAfter, targetTime, queuedAt: (globalThis as { queuedAt?: number }).queuedAt, ...(kind === "edit" ? { edits: { target, targetRef } } : {}) };
     this.texts.push(made);
-    this.fresh.push(bytes(made));
+    this.fresh.push(kept(made));
     this.keep = "queued";
     return made.ref;
   }
@@ -251,18 +293,28 @@ class Engine {
     const { maxFile = this.server.maxFile, hubClears = this.server.hubClears } = part;
     this.server = { maxFile, hubClears };
     Object.assign(this.community, part.community);
+    if (part.posts) this.sealed.push({ id: part.posts, frame: bytes("sealed") });
     if (part.maxFile || part.community) this.events.push({ type: "changed" });
     this.events.push(...(part.events ?? []));
+    const done = (was: Text[]) => this.fresh.push(...was.map((t) => kept(t, true)));
+    done(this.texts.filter((t) => t.text === part.takes));
     this.texts = this.texts.filter((t) => t.text !== part.takes);
     const refused = (JSON.parse(this.queued()) as Text[]).find((t) => t.text === part.refuse);
     if (refused) {
       this.texts = this.texts.filter((t) => t.ref !== refused.ref);
+      done([refused]);
       this.events.push({ type: "failed", channel: refused.channel, message: "Refused.", unsent: refused });
     }
     this.keep = "soon";
   }
+  sealed: { id: number; frame: Uint8Array }[] = [];
+  /// Counted where the worker can read it.
+  sealed_unposted() {
+    const g = globalThis as { unposted?: number };
+    g.unposted = (g.unposted ?? 0) + 1;
+  }
   take() {
-    const taken = { frames: this.out.splice(0), sealed: [], events: JSON.stringify(this.events), keep: this.keep, queued: this.fresh, logMoved: false };
+    const taken = { frames: this.out.splice(0), sealed: this.sealed.splice(0), events: JSON.stringify(this.events), keep: this.keep, queued: this.fresh, logMoved: false };
     [this.events, this.fresh, this.keep] = [[], [], "nothing"];
     return taken;
   }
@@ -305,7 +357,7 @@ export class Session {
   static restore(snapshot: Uint8Array) {
     const kept = read<{ space: string; texts: Text[] }>(snapshot);
     const made = session(kept.space);
-    for (const t of kept.texts) (made as unknown as Engine).queue_again(bytes(t));
+    for (const t of kept.texts) (made as unknown as Engine).texts.push(t);
     return made;
   }
 }

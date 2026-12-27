@@ -22,13 +22,10 @@ const ORIGIN = `http://localhost:${PORT}`;
 const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
 const DB = process.env.E2E_DB ?? "moose_e2e";
 
-/// A browser profile with a platform passkey authenticator, with or
-/// without the PRF extension.
-async function person(browser: Browser, prf = true, phone = false): Promise<{ context: BrowserContext; page: Page }> {
-  const context = await browser.newContext(phone ? { viewport: { width: 1280, height: 720 }, isMobile: MOBILE, hasTouch: true } : {});
-  const page = await context.newPage();
-  // Where the app is just going back in the history, as a dialog closes
-  // (src/ui/back.ts), that calls a reload off, and nothing ever loads.
+/// Has `page` reload again where the app is just going back in the history, as
+/// a dialog closes (src/ui/back.ts): that calls a reload off, and nothing ever
+/// loads.
+function reloadsAgain(page: Page) {
   const reload = page.reload.bind(page);
   page.reload = (options) =>
     reload({ timeout: 20_000, ...options }).catch((error: Error) => {
@@ -36,6 +33,14 @@ async function person(browser: Browser, prf = true, phone = false): Promise<{ co
       console.log("the reload was called off; reloading again");
       return reload();
     });
+}
+
+/// A browser profile with a platform passkey authenticator, with or
+/// without the PRF extension.
+async function person(browser: Browser, prf = true, phone = false): Promise<{ context: BrowserContext; page: Page }> {
+  const context = await browser.newContext(phone ? { viewport: { width: 1280, height: 720 }, isMobile: MOBILE, hasTouch: true } : {});
+  const page = await context.newPage();
+  reloadsAgain(page);
   await passkeys(page, prf);
   return { context, page };
 }
@@ -3957,6 +3962,7 @@ test("a device that missed a move removes another device at the old home, and bo
     // and removes the browser she moved from.
     serverE = await startServer(dbE, domainE, portE, club.peers);
     laptop = await laptopContext.newPage();
+    reloadsAgain(laptop);
     await cuttable(laptop, [`//localhost:${club.port}/`]);
     await laptop.goto(originE);
     await expect(laptop.getByRole("heading", { name: "Rook club" })).toBeVisible({ timeout: 30_000 });

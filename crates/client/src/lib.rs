@@ -510,6 +510,9 @@ pub enum Event {
     /// member's, or knows no deletions. Or it may store an edit of it that
     /// this device sent and another device's deletion couldn't name.
     DeletionKept { channel: Id, id: u64 },
+    /// The server had stored this member's message, edit or reaction before,
+    /// and this device was given it then: it doesn't come again.
+    Stored { channel: Id, reference: [u8; 16] },
     /// This identity's join or founding won't happen while it is not a
     /// member: the server refused the entry (a join beaten by another
     /// entry is first signed once more on the new head), or a founding
@@ -739,6 +742,9 @@ pub struct UnsentEdit {
     pub edit: pb::Edit,
     /// As it was sent ([`Sending::lasting`]).
     pub lasting: Lasting,
+    pub send_id: [u8; 16],
+    /// As [`Unsent::queued_at`]; 0 where an older app queued it.
+    pub queued_at: u64,
 }
 
 /// A message named by its server id and the SHA-256 of its envelope: a
@@ -1256,6 +1262,8 @@ impl Queued {
                 channel,
                 edit: edit.clone(),
                 lasting: self.lasting,
+                send_id: self.send_id,
+                queued_at: self.queued_at,
             }),
             _ => None,
         }
@@ -3480,6 +3488,39 @@ impl Engine {
         Ok(())
     }
 
+    /// Queues a text of [`Engine::take_queued`] that another engine of this
+    /// device had still to send as it ended, unless this one has it too, and
+    /// sends it where it can. Answers whether it waits here now: not where
+    /// this one sent it already. As after a restart, it goes as it was to
+    /// go, and the server stores it once where it had been sent.
+    pub fn take_over(&mut self, text: &[u8], now_ms: u64) -> Result<bool, ClientError> {
+        self.set_time(now_ms);
+        let saved = pb::QueuedSince::decode(text).map_err(|_| ClientError::Malformed)?;
+        let text = saved.text.ok_or(ClientError::Malformed)?;
+        let send_id: [u8; 16] = text
+            .send_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| ClientError::Malformed)?;
+        if saved.done || self.sent.iter().any(|t| t.text.send_id == send_id) {
+            return Ok(false);
+        }
+        let held = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.send_id == send_id);
+        if self.channels.values().any(|ch| ch.outbox.iter().any(held)) {
+            return Ok(true);
+        }
+        let text = Queued::restored(text, send_id);
+        self.keep_queued(saved.channel, text.saved());
+        self.channels
+            .entry(saved.channel)
+            .or_default()
+            .outbox
+            .push_back(Outgoing::Text(text));
+        self.send_waiting(saved.channel);
+        self.pump();
+        Ok(true)
+    }
+
     /// Drops the text of `send_id` if one still waits to be sent: it was
     /// removed, or had arrived, where this state doesn't know it. Answers
     /// what [`Engine::take_queued`] would have the app keep of that.
@@ -4363,6 +4404,19 @@ impl Engine {
         self.keep_queued(channel, text);
     }
 
+    /// Every message moderators deleted, as the log held here says, by
+    /// channel and id.
+    pub fn deleted_by_log(&self) -> Vec<(Id, u64)> {
+        let deletion = |entry: &Signed| match decode_entry(entry)?.change? {
+            Change::DeleteMessage(d) => {
+                let id = <[u8; 8]>::try_from(d.message_id.as_slice()).ok()?;
+                Some((d.channel, u64::from_be_bytes(id)))
+            }
+            _ => None,
+        };
+        self.log.iter().filter_map(deletion).collect()
+    }
+
     /// The messages whose deletion ([`Engine::delete_message`]) still waits
     /// to be sent, by channel and id.
     pub fn deletions_queued(&self) -> Vec<(Id, u64)> {
@@ -4908,6 +4962,8 @@ impl Engine {
                 channel,
                 edit: pb::Edit::clone(edit),
                 lasting: deletion.lasting,
+                send_id: deletion.send_id,
+                queued_at: deletion.queued_at,
             };
             self.events.push(Event::EditRefused {
                 edit: Box::new(edit),
@@ -5725,6 +5781,13 @@ impl Engine {
                     }
                     let reference = queued.deletes[0].1;
                     self.forget_sent(channel, &reference);
+                }
+                if let Some(Outgoing::Text(queued)) = &sent
+                    && queued.deletes.is_empty()
+                    && self.channels[&channel].seen.contains(&a.id)
+                {
+                    let reference = self.reference_of(queued);
+                    self.events.push(Event::Stored { channel, reference });
                 }
                 // Stored by an earlier try, whose answer didn't arrive, and
                 // deleted since: never sent again, and shown no more.
@@ -11942,6 +12005,83 @@ mod tests {
         assert_eq!(waiting(&restored), [removed, kept]);
         restored.queue_again(&done).unwrap();
         assert_eq!(waiting(&restored), [kept]);
+    }
+
+    #[test]
+    fn what_another_engine_left_to_send_is_taken_over_once_and_kept() {
+        let mut e = engine();
+        let mut left = Queued::text("left");
+        left.tried = true;
+        // Its file was uploaded before the other ended.
+        let Some(pb::content::Kind::Text(text)) = &mut left.content.kind else {
+            panic!("no text");
+        };
+        text.attachments.push(pb::Attachment {
+            blob: vec![1; 16],
+            name: "a.txt".into(),
+            ..Default::default()
+        });
+        let content = left.content.clone();
+        let id = left.send_id;
+        let since = pb::QueuedSince {
+            channel: 1,
+            text: Some(left.saved()),
+            done: false,
+        }
+        .encode_to_vec();
+        assert!(e.take_over(&since, T0).unwrap());
+        assert!(e.take_over(&since, T0).unwrap());
+        let waiting: Vec<[u8; 16]> = e.queued().iter().map(|u| u.send_id).collect();
+        assert_eq!(waiting, [id]);
+        assert!(matches!(e.channels[&1].outbox.front(),
+            Some(Outgoing::Text(t)) if t.content == content));
+        // The app keeps it as this engine's from now on.
+        let kept = e.take_queued();
+        assert_eq!(kept.len(), 1);
+        let kept = pb::QueuedSince::decode(kept[0].as_slice()).unwrap();
+        assert!(!kept.done && kept.text.unwrap().tried);
+        let done = no_longer_queued(1, &[7; 16]).encode_to_vec();
+        assert!(!e.take_over(&done, T0).unwrap());
+        assert!(e.take_over(b"\xff", T0).is_err());
+    }
+
+    #[test]
+    fn the_log_says_after_a_restart_which_messages_moderators_deleted() {
+        let mut r = crate::names_keys::Read::owned();
+        let (channel, by) = (r.channel, r.owner_key());
+        assert_eq!(r.e.deleted_by_log(), []);
+        let gone = pb::DeleteMessage {
+            channel,
+            message_id: 7u64.to_be_bytes().to_vec(),
+            ..Default::default()
+        };
+        r.write(&by, Change::DeleteMessage(gone), None);
+        let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+        assert_eq!(kept.deleted_by_log(), [(channel, 7)]);
+    }
+
+    #[test]
+    fn a_text_taken_over_that_had_arrived_before_is_said_to_be_stored() {
+        let mut r = crate::names_keys::Read::owned();
+        let (channel, now) = (r.channel, r.e.now_ms);
+        let mut left = Queued::text("left");
+        left.tried = true;
+        let reference = r.e.reference_of(&left);
+        let since = pb::QueuedSince {
+            channel,
+            text: Some(left.saved()),
+            done: false,
+        };
+        // The other engine sent it, and this one was given it.
+        r.e.channels.entry(channel).or_default().seen.insert(5);
+        assert!(r.e.take_over(&since.encode_to_vec(), now).unwrap());
+        assert!(r.send_queued(r.log().head_sequence).is_some());
+        r.accept(5, now / 1_000);
+        let events = r.e.take().1;
+        assert!(events.iter().any(|e| matches!(e,
+            Event::Stored { channel: c, reference: r } if (*c, *r) == (channel, reference))));
+        assert!(!events.iter().any(|e| matches!(e, Event::Message(_))));
+        assert!(r.e.queued().is_empty());
     }
 
     #[test]

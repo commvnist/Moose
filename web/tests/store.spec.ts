@@ -216,6 +216,36 @@ for (const cut of [false, true]) {
   });
 }
 
+test("what takes the place of a record, a key or a copy is written through to the disk", async ({ tab }) => {
+  const loose = await (await tab()).evaluate(
+    async ([place, m]) => {
+      const { put } = IDBObjectStore.prototype;
+      const seen: [string, string][] = [];
+      IDBObjectStore.prototype.put = function (value, key) {
+        const name = this.name === "messages" ? "a message" : String(key);
+        if (this.name === "messages" || this.name === "kv") seen.push([name, this.transaction.durability]);
+        return key === undefined ? put.call(this, value) : put.call(this, value, key);
+      };
+      const history = await store.openHistory(() => {});
+      history.keep(place, m);
+      while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
+      await store.save({ ...(await store.load()), home: "home.example" }, []);
+      // Small, it stays with the others; large, it gets a file of its own.
+      await is.write("few words");
+      await store.changeWritten("me", { drafts: { long: { text: "long ".repeat(20_000) } } });
+      await is.lock(history);
+      const must = ["a message", "account", "account@2", "lock"];
+      return {
+        seen: must.filter((name) => seen.some(([n]) => n === name)),
+        loose: seen.filter(([name, how]) => must.includes(name) && how !== "strict"),
+        drafts: seen.filter(([name]) => name === "drafts").map(([, how]) => how === "strict"),
+      };
+    },
+    [place, message(1, "kept")] as const,
+  );
+  expect(loose).toEqual({ seen: ["a message", "account", "account@2", "lock"], loose: [], drafts: [false, true] });
+});
+
 test("a message deleted while writing fails stays deleted", async ({ tab }) => {
   const left = await (await tab()).evaluate(
     async ([place, m]) => {
@@ -1893,4 +1923,26 @@ test("what a release without sign-ins kept opens, takes one, and still opens the
     expect(read).toEqual({ account: { an: "account" }, texts: again ? ["from before", "from after"] : ["from before"], never: false, marks: 1 });
     await next.close();
   }
+});
+
+test("a lock set while the kept messages are damaged still opens the account", async ({ tab }) => {
+  const page = await tab();
+  const damaged = () => {
+    const open = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (name: string, version?: number) => {
+      if (name !== "moose-history") return open(name, version);
+      const failed: any = { error: new DOMException("Internal error.", "UnknownError") };
+      setTimeout(() => failed.onerror?.());
+      return failed;
+    };
+  };
+  await page.evaluate(damaged);
+  await page.evaluate(async () => {
+    await store.save({ home: "here.example" }, []);
+    await is.lock(true).catch(() => {});
+  });
+  await page.close();
+  const next = await tab();
+  await next.evaluate(damaged);
+  expect(await next.evaluate(() => is.opens("pin"))).toBe("here.example");
 });

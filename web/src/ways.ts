@@ -9,6 +9,7 @@
 // A door is never logged, and no error's text holds one.
 
 import { behindDoor, isDoor, originOf, serverName, splitDoor } from "./links";
+import { QUIET_MS } from "./refusal";
 
 /// What is kept of a server: its door, and whether it is private, so that
 /// links to it need the door.
@@ -99,10 +100,19 @@ function wayTo(host: string): Way {
 // Outside the device lock, which its server may be needed to open, and apart
 // from the account: whoever signs out still has to get in to sign in again.
 const DB = "moose-door";
+/// How long the browser may take over it.
+const KEPT_MS = 5_000;
 
 function kept<T>(act: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
   return new Promise((resolve) => {
-    const open = indexedDB.open(DB, 1);
+    // Nothing is asked of this server before this is known.
+    setTimeout(() => resolve(null), KEPT_MS);
+    let open: IDBOpenDBRequest;
+    try {
+      open = indexedDB.open(DB, 1);
+    } catch {
+      return resolve(null);
+    }
     open.onupgradeneeded = () => open.result.createObjectStore("ways");
     // Without storage, as in some private windows, the browser's cookie does.
     open.onerror = () => resolve(null);
@@ -358,6 +368,44 @@ export function shutOut(host: string): boolean {
 
 // -- Requests --------------------------------------------------------------------
 
+/// The slowest that what a request carries is taken to go (bytes a second):
+/// the browser doesn't tell how much of it went.
+const SLOWEST = 4_000;
+
+const bytesOf = (body: RequestInit["body"]) =>
+  typeof body === "string" ? body.length : body instanceof Blob ? body.size : body instanceof ArrayBuffer || ArrayBuffer.isView(body) ? body.byteLength : 0;
+
+/// The global `fetch`, where a request without a limit of its own fails once
+/// the server has said nothing for `QUIET_MS`, while its answer is read too.
+/// Those are the large ones: they may take as long as they need while
+/// anything of them arrives.
+async function heard(url: string, init: RequestInit = {}): Promise<Response> {
+  if (init.signal) return globalThis.fetch(url, init);
+  const over = new AbortController();
+  const within = async <T>(job: Promise<T>, ms: number): Promise<T> => {
+    const timer = setTimeout(() => over.abort(new DOMException("The server went quiet.", "TimeoutError")), ms);
+    return job.finally(() => clearTimeout(timer));
+  };
+  const response = await within(globalThis.fetch(url, { ...init, signal: over.signal }), QUIET_MS + (bytesOf(init.body) / SLOWEST) * 1000);
+  const { status, statusText, headers } = response;
+  // As in `bounded`: these have no body, whatever the browser gives.
+  if (!response.body || [204, 205, 304].includes(status)) return response;
+  const from = response.body.getReader();
+  const body = new ReadableStream<Uint8Array<ArrayBuffer>>(
+    {
+      async pull(to) {
+        const { done, value } = await within(from.read(), QUIET_MS);
+        if (done) to.close();
+        else to.enqueue(value);
+      },
+      cancel: (why) => from.cancel(why),
+    },
+    // Nothing is read, nor waited for, before somebody asks for it.
+    { highWaterMark: 0 },
+  );
+  return new Response(body, { status, statusText, headers });
+}
+
 /// The address to ask `url` at, once it is known which door leads there.
 export async function reach(url: string): Promise<string> {
   const { host } = new URL(url, location.origin);
@@ -401,7 +449,7 @@ export async function fetch(url: string, init?: RequestInit): Promise<Response> 
   const { host, pathname } = new URL(url, location.origin);
   const door = await enter(host);
   const send = async (by: string | null) => {
-    const response = await globalThis.fetch(by ? behindDoor(url, by) : url, init);
+    const response = await heard(by ? behindDoor(url, by) : url, init);
     return pathname.includes("/v1/media/") ? response : bounded(response);
   };
   let response: Response | null = null;

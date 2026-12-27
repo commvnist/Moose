@@ -151,3 +151,39 @@ test("each door friends gave of a server is tried, and one from a stranger hides
   expect(await ways.enter("many.example")).toBe(SECOND);
   expect(there.asked.join()).not.toMatch(/3{32}|4{32}/);
 });
+
+test("a request without a limit of its own ends once its server says nothing, at first or in the middle, and not before", async () => {
+  const { setTimeout: wait } = global;
+  let waits: (() => void)[] = [];
+  global.setTimeout = (act: () => void, ms: number) => (ms >= 120_000 ? waits.push(act) : wait(act, ms));
+  const { clearTimeout: stop } = global;
+  global.clearTimeout = (id: any) => (typeof id === "number" ? void (waits[id - 1] = () => undefined) : stop(id));
+  const { fetch } = global;
+  /// Two minutes in which nothing came.
+  const quiet = () => waits.splice(0).forEach((over) => over());
+  try {
+    let more: ReadableStreamDefaultController<Uint8Array>;
+    global.fetch = async (_: string, { signal }: RequestInit) => {
+      if (!more) return new Response(new ReadableStream({ start: (to) => ((more = to), signal!.addEventListener("abort", () => to.error(signal!.reason))) }));
+      return new Promise((_, lost) => signal!.addEventListener("abort", () => lost(signal!.reason)));
+    };
+    const reader = (await ways.fetch("https://large.example/v1/inbox")).body!.getReader();
+    for (const part of [1, 2, 3]) {
+      const read = reader.read();
+      more!.enqueue(new Uint8Array([part]));
+      expect((await read).value).toEqual(new Uint8Array([part]));
+      // While nobody waits for it.
+      quiet();
+    }
+    const cut = reader.read().catch((error: Error) => error.name);
+    await new Promise((done) => wait(done, 10));
+    quiet();
+    expect(await cut).toBe("TimeoutError");
+    const never = ways.fetch("https://large.example/v1/inbox", { method: "POST" }).catch((error: Error) => error.name);
+    await new Promise((done) => wait(done, 10));
+    quiet();
+    expect(await never).toBe("TimeoutError");
+  } finally {
+    Object.assign(global, { fetch, setTimeout: wait, clearTimeout: stop });
+  }
+});
