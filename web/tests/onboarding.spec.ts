@@ -2126,7 +2126,10 @@ test.describe.serial("a community from its setup link", () => {
     await dialog.getByRole("button", { name: "Continue" }).click();
     const join = owner.getByRole("dialog", { name: "Join a server" });
     await expect(join.getByRole("alert")).toContainText("c.localhost can't be reached");
-    await expect(join.getByRole("button", { name: "Join" })).toBeDisabled();
+    // It can be asked again, and joined only once it has answered.
+    await expect(join.getByRole("button", { name: "Join" })).toHaveCount(0);
+    await join.getByRole("button", { name: "Try again" }).click();
+    await expect(join.getByRole("alert")).toContainText("c.localhost can't be reached");
     await join.getByRole("button", { name: "Cancel" }).click();
     await expect(rail.locator("button:not(.home, .own)")).toHaveText(["BC", ""]);
   });
@@ -4468,7 +4471,8 @@ test("the app opens with no network from what the device kept, and a new release
     await expect(going).toHaveCount(0);
 
     // Another tab saves its own copy of the account over this one's, which
-    // holds the message on its way: the words stay, and go when asked to.
+    // holds the message on its way: it waits all the same, and goes once by
+    // itself.
     const other = await context.newPage();
     await other.goto(origin);
     await expect(log(other).locator("[data-message]", { hasText: "back on Monday" })).toHaveCount(2, { timeout: 30_000 });
@@ -4483,10 +4487,10 @@ test("the app opens with no network from what the device kept, and a new release
     await other.getByRole("button", { name: "Add emoji" }).click();
     await other.getByRole("button", { name: "thumbs up", exact: true }).first().click();
     await page.reload();
-    await expect(booked).toContainText("Not sent", { timeout: 30_000 });
+    await expect(booked.getByRole("img", { name: "Waiting for a connection" })).toBeVisible({ timeout: 30_000 });
+    await expect(booked).toHaveCount(1);
     await context.setOffline(false);
     await expect(page.getByText("You're offline. Messages go when you're back.")).toHaveCount(0, { timeout: 30_000 });
-    await booked.getByRole("button", { name: "Try again" }).click();
     for (const tab of [page, other]) {
       await expect(log(tab).locator("[data-message]", { hasText: "the hall is booked" })).toHaveCount(1, { timeout: 30_000 });
     }
@@ -8007,7 +8011,9 @@ test("once the device is locked and message text is off, no name is kept for a p
       if (method === "PUT" && slow) await new Promise((done) => setTimeout(done, slow));
       did.push(method);
       if (status < 0) return route.abort();
-      return status ? route.fulfill({ status, json: {} }) : route.fallback();
+      if (status) return route.fulfill({ status, json: {} });
+      // The server itself would refuse it: nobody has the name push.example.
+      return method === "PUT" ? route.fulfill({ status: 204 }) : route.fallback();
     });
     let key = 0;
     await page.context().route("**/v1/push/key", (route) => (key < 0 ? route.abort() : key ? route.fulfill({ status: key, json: {} }) : route.fallback()));
@@ -9055,11 +9061,13 @@ test("the recovery key alone sets a password only for the account it was made fo
     for (const compared of [false, true]) {
       await settings.getByRole("button", { name: "Check recovery key…" }).click();
       const check = laptop.getByRole("dialog", { name: "Check your recovery key" });
-      await check.getByLabel("Recovery key").fill(recovery);
+      // The question names the recovery key too.
+      const typed = check.getByRole("textbox", { name: "Recovery key" });
+      await typed.fill(recovery);
       const box = check.getByRole("checkbox", { name: "I compared safety numbers" });
       // Asked while the key stands there, and after a check that came first.
       if (!compared) await expect(box).toBeVisible();
-      await check.getByLabel("Recovery key").press("Enter");
+      await typed.press("Enter");
       await expect(check.getByRole("status")).toContainText("it opens what your server keeps for you", { timeout: 30_000 });
       await expect(box).toBeVisible();
       await expect(box).not.toBeChecked();
