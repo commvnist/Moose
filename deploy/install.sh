@@ -786,9 +786,21 @@ why_no_certificate() {
 # of its time is left, in percent. The web server renews it with a third left.
 # Nothing where it is the machine's own, or none is shown.
 certificate() { # certificate <domain>
-    local from ends now
-    [ "$(setting MOOSE_TLS)" != internal ] || return 0
-    from="$(curl -sSkvo /dev/null --max-time 5 --resolve "$1:443:127.0.0.1" "https://$1/healthz" 2>&1 | sed -n 's/^\* *\(start\|expire\) date: /\1 /p')"
+    [ "$(setting MOOSE_TLS)" = internal ] || time_of_certificate "$1" -k --resolve "$1:443:127.0.0.1"
+}
+# A proxy of the owner's in front shows one of its own, and this machine's then
+# only matters to that. The sure sign: under its public name the server shows
+# another certificate, one that browsers take.
+is_behind_proxy() { # is_behind_proxy <domain>
+    local own shown
+    own="$(certificate "$1")" shown="$(time_of_certificate "$1")"
+    [ -n "$own" ] && [ -n "$shown" ] && [ "${own% *}" != "${shown% *}" ]
+}
+time_of_certificate() { # time_of_certificate <domain> [<option of curl>...]
+    local domain from ends now
+    domain="$1"
+    shift
+    from="$(curl -sSvo /dev/null --max-time 5 "$@" "https://$domain/healthz" 2>&1 | sed -n 's/^\* *\(start\|expire\) date: /\1 /p')"
     ends="$(seconds_of "$(printf '%s\n' "$from" | sed -n 's/^expire //p')")" from="$(seconds_of "$(printf '%s\n' "$from" | sed -n 's/^start //p')")" now="$(date +%s)"
     [ "$ends" -gt "$from" ] && [ "$from" -gt 0 ] || return 0
     echo "$ends $(((ends - now) * 100 / (ends - from)))"
@@ -1322,12 +1334,12 @@ restart_stuck() {
 }
 
 # Each minute while it is said that the certificate wasn't renewed: once it was,
-# that is no longer said.
+# that is no longer said, nor where a proxy shows another.
 look_if_renewed() {
     local seen
     [ -n "$(told certificate-ends)" ] || return 0
     seen="$(certificate "$(setting MOOSE_DOMAIN)")"
-    if [ -n "$seen" ] && [ "${seen#* }" -ge 25 ]; then tell; fi
+    if [ -n "$seen" ] && { [ "${seen#* }" -ge 25 ] || is_behind_proxy "$(setting MOOSE_DOMAIN)"; }; then tell; fi
 }
 
 # The page strangers get in private mode, an empty file that Caddy serves as it
@@ -1398,7 +1410,7 @@ tell_it() {
         last="$(certificate "$(setting MOOSE_DOMAIN)")"
         # One that can't be seen now, as the web server is down, say, isn't renewed for that.
         if [ -z "$last" ]; then [ "$(setting MOOSE_TLS)" = internal ] || line certificate-ends "$(still certificate-ends)"
-        elif [ "${last#* }" -lt 25 ]; then line certificate-ends "$(date -u -d "@${last% *}" +%FT%TZ)"; fi
+        elif [ "${last#* }" -lt 25 ] && ! is_behind_proxy "$(setting MOOSE_DOMAIN)"; then line certificate-ends "$(date -u -d "@${last% *}" +%FT%TZ)"; fi
         [ ! -f "$DIR/.held" ] || line held yes
         ! asks_on || line buttons on
         if is_nightly_on; then line nightly yes; line backup-at "$(nightly_at)"; else line nightly no; fi
@@ -5038,7 +5050,7 @@ look_at_https() { # look_at_https <domain>
     if [ "${until_then#* }" -ge 25 ]; then ok "Its certificate is good for $days more days, and renews itself"
     else
         said="$(why_no_certificate)"
-        $([ "$days" -ge 7 ] && echo attention || echo wrong) "Its certificate ends in $days days and should have renewed itself by now. Then nobody can use the server${said:+. The reason: $said}" "Check that $1 points at this machine, and that ports 80 and 443 are open to it from outside. More: sudo $MOOSE logs caddy"
+        $([ "$days" -ge 7 ] && echo attention || echo wrong) "Its certificate ends in $days days and should have renewed itself by now. Then nobody who reaches this machine directly can use the server${said:+. The reason: $said}" "Check that $1 points at this machine, and that ports 80 and 443 are open to it from outside. More: sudo $MOOSE logs caddy"
     fi
 }
 
@@ -5135,6 +5147,7 @@ look_at_copies() {
         attention "The last try to copy the backups to another machine, on $(day_of "${failed% *}"), failed$(say_copy_word "${failed#* }")" "To try again, and see what is wrong: sudo $MOOSE backup-copy now"
         return
     fi
+    elif is_behind_proxy "$1"; then ok "People see the certificate of a proxy in front of this machine. Its own wasn't renewed, which only matters to who comes past that proxy"
     if [ -n "$(find "$DIR/backups/.copied" -mtime -3 2>/dev/null)" ]; then
         ok "They were last copied to another machine on $(date -u -r "$DIR/backups/.copied" '+%-d %b %Y at %H:%M UTC')"
         return

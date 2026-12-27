@@ -59,7 +59,7 @@ const KINDS: [(&str, &str); 7] = [
     ),
     (
         CERTIFICATE,
-        "Your Moose server's certificate should have been renewed by now and wasn't. Once it ends, in some days or weeks, nobody can use the server. To see why, type on the server: sudo moose doctor",
+        "Your Moose server's certificate should have been renewed by now and wasn't. Once it ends, in some days or weeks, nobody who reaches the server directly can use it. To see why, type on the server: sudo moose doctor",
     ),
     (
         "calls",
