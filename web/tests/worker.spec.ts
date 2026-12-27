@@ -47,9 +47,9 @@ globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, sav
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
-/// Whether a founding invite of this secret is shown;
-/// and signing in with a recovery key.
-Object.assign(inside, { signInRecovery, sureOfAccount, invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret) });
+/// Whether a founding invite of this secret is shown, and what a link's relay
+/// gives; and signing in with a recovery key.
+Object.assign(inside, { signInRecovery, sureOfAccount, invitesShown: (secret) => namesRoot("https://own.example/invite#" + secret), relayed: (link) => relayGet((linking = link), 1) });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -3867,6 +3867,22 @@ test("an invite link without its community's root joins at home alone, and none 
     home: true,
     shown: [false, true],
   });
+});
+
+test("a link's relay that answers at once with nothing isn't asked without a pause", async ({ context }) => {
+  const app = await tab(context);
+  const asked = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const link = { id: "a", ended: false };
+    let asked = 0;
+    g.fetch = async () => (asked++, g.sent ? Response.json({ data: "sealed" }) : new Response(null, { status: 204 }));
+    const got = g.inside.relayed(link);
+    await new Promise((next) => setTimeout(next, 1500));
+    const before = asked;
+    g.sent = true;
+    return { got: await got, before };
+  });
+  expect(asked).toEqual({ got: "sealed", before: 2 });
 });
 
 test("what is on its way to the home a friend left as their new address is learnt goes to the new one too", async ({ context }) => {
