@@ -2767,6 +2767,7 @@ pub(crate) async fn pass_groups(
             }
             let mut held = copied.held;
             let mut tx = begin_write(app, source).await?;
+            let now = crate::gateway::now_seconds();
             for c in &page.commits {
                 let stored = sqlx::query(
                     "INSERT INTO group_commits (space, channel, epoch, commit, welcome, tree, head_sequence, created_at)
@@ -2780,7 +2781,7 @@ pub(crate) async fn pass_groups(
                 .bind(c.has_welcome.then_some(&c.welcome))
                 .bind(c.has_tree.then_some(&c.tree))
                 .bind(i(c.head_sequence))
-                .bind(c.created_at as f64)
+                .bind(c.created_at.min(now) as f64)
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();

@@ -739,6 +739,36 @@ async fn a_copy_whose_groups_steps_dont_go_on_is_given_up() {
     }
 }
 
+/// When a group's step was stored at the old hub is no reason to lose the
+/// conversation: a time that can't be is taken as now.
+#[tokio::test]
+async fn a_copy_takes_steps_stored_at_a_time_that_cant_be() {
+    let all = servers_changing(|path, body| {
+        if !path.contains("/events?") {
+            return body;
+        }
+        let mut page = pb::PeerCommits::decode(body.as_slice()).unwrap();
+        for commit in &mut page.commits {
+            commit.created_at = u64::MAX;
+        }
+        page.encode_to_vec()
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a).await;
+    stored_traffic(a, chat.space, 5_000, 7).await;
+    let mut at_b_bob = bob_at_home(b, &chat).await;
+    let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let taken: (i64, bool) = sqlx::query_as(
+        "SELECT count(*), bool_and(created_at <= now()) FROM group_commits WHERE space = $1",
+    )
+    .bind(id as i64)
+    .fetch_one(&b.pool)
+    .await
+    .unwrap();
+    assert_eq!(taken, (2, true));
+}
+
 /// A copy whose log, within the entries a copy may have, is larger than
 /// a copier holds in memory: refused, with why, before any of it is kept.
 #[tokio::test]
