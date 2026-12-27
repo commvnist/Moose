@@ -3714,6 +3714,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
           homeRefused = true;
           if (saved.token) void syncList();
           if (CLOCK_OFF.test(event.message) && kept?.intent) joinSoon(c);
+          if (COLLECTS.test(event.message)) joinOnceWhole(c);
         }
         screen.notice = event.message;
         screen.failures += 1;
@@ -3752,6 +3753,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         if (event.channel === null && CLOCK_OFF.test(event.message) && kept?.intent && !screen.view?.member) joinSoon(c);
         screen.notice = HIDING.test(event.message) ? hidingWords(c.host) : event.message;
         screen.failures += 1;
+        if (c.leaving && COLLECTS.test(event.message)) heldLeaves.set(c.host, event.message);
         if (event.unsent) sendFailed(c.host, screen, event.unsent);
         changed = true;
         break;
@@ -3785,7 +3787,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
     // In: no session is made from the intent again, so neither are the
     // keys it would inherit needed.
     kept.intent = null;
-    if (CLOCK_OFF.test(screen.notice ?? "")) screen.notice = null;
+    if (CLOCK_OFF.test(screen.notice ?? "") || COLLECTS.test(screen.notice ?? "")) screen.notice = null;
     if (screen.connection === "online") c.inSince = Date.now();
     delete kept.inherit;
     delete kept.inheritNames;
@@ -5698,7 +5700,21 @@ function joinSoon(c: Conn) {
   setTimeout(() => c.screen.joinsAgain && joinNow(c), CLOCK_WAITS_MS);
 }
 
-/// Joins again at `c`, where a wrong clock kept this device out.
+/// What a server put back to a backup says to a change, a join as well, while
+/// it collects what changed since (crates/server/src/collecting.rs).
+const COLLECTS = /^This server was put back to a backup/;
+/// When a join that it refused is tried again.
+const COLLECTS_WAITS_MS = 60_000;
+
+/// Joins again at `c` later, whose server refused it as `COLLECTS` says. A
+/// new connection joins by itself.
+function joinOnceWhole(c: Conn) {
+  const { socket } = c;
+  setTimeout(() => c.socket === socket && !c.screen.view?.member && joinNow(c), COLLECTS_WAITS_MS);
+}
+
+/// Joins again at `c`, where a wrong clock kept this device out, or its
+/// server was collecting.
 function joinNow(c: Conn) {
   const intent = saved?.servers[c.host]?.intent;
   c.screen.joinsAgain = false;
@@ -8349,6 +8365,9 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "failed":
       case "admissionRefused":
         if (event.type === "admissionRefused" && JOIN_AGAIN.test(event.message) && joinAgain(c, s)) break;
+        // Neither full nor closed to this account: it goes on waiting.
+        if (event.type === "admissionRefused" && COLLECTS.test(event.message) && joinAgain(c, s, COLLECTS_WAITS_MS)) break;
+        if (s.leaving && COLLECTS.test(event.message)) heldLeaves.set(s.key, event.message);
         screen.notice = HIDING.test(event.message) ? hidingWords(c.host) : isGroup(s) ? groupWords(event.message, event.type === "admissionRefused") : event.message;
         screen.failures += 1;
         if (event.type === "admissionRefused") s.refused = true;
@@ -8551,14 +8570,15 @@ const RACES = 8;
 const JOIN_AGAIN = /^Many changes reached this server|: already a member\.$/;
 
 /// Tries the join of `s` again after a wait, random so that those who join
-/// as a group starts don't keep meeting. Answers whether it will. The space
-/// is opened again by a fresh session, so the refused join's keys aren't
-/// kept, and it joins only if its server says this account isn't in.
-function joinAgain(c: Conn, s: Space): boolean {
+/// as a group starts don't keep meeting; or after `later`, as often as it
+/// takes. Answers whether it will. The space is opened again by a fresh
+/// session, so the refused join's keys aren't kept, and it joins only if its
+/// server says this account isn't in.
+function joinAgain(c: Conn, s: Space, later = 0): boolean {
   const { session } = s;
   const { socket } = c;
-  if (!saved?.spaces[s.key]?.intent?.includes('"join"') || s.races >= RACES) return false;
-  s.races += 1;
+  if (!saved?.spaces[s.key]?.intent?.includes('"join"') || (!later && s.races >= RACES)) return false;
+  if (!later) s.races += 1;
   setTimeout(
     () => {
       // A new connection or a newer invite joins by itself.
@@ -8567,7 +8587,7 @@ function joinAgain(c: Conn, s: Space): boolean {
       startSpace(c, s, null, saved?.spaces[s.key]?.intent ?? null);
       s.signedInOn = socket;
     },
-    200 + Math.random() * 800,
+    later + 200 + Math.random() * 800,
   );
   return true;
 }
@@ -13593,7 +13613,9 @@ async function setPassword(token: string, vaultKey: string, next: string, proof:
 /// the recovery key as typed. Leaves the communities and groups in reach
 /// first, as nobody can for the account afterwards. Communities this device
 /// knows nothing of now might be the person's own: it asks, and goes on once
-/// all of them are among those `confirmed`, by their servers.
+/// all of them are among those `confirmed`, by their servers. Where a server
+/// put back to a backup can't take a leave yet, it stops: nobody could take
+/// the account off that member list afterwards.
 async function deleteAccount(recovery: string, confirmed: string[]): Promise<Deleted> {
   if (!saved?.token || movedTo()) throw new Problem("Sign in again on this device to delete your account.");
   const { token } = saved;
@@ -13626,7 +13648,13 @@ async function deleteAccount(recovery: string, confirmed: string[]): Promise<Del
   }
   await refusal(asked);
   if (unread.some((host) => !confirmed.includes(host))) return { deleted: false, unread };
-  const listing = [...(await leaveAll(joined)), ...unread];
+  const { stay, held, when } = await leaveAll(joined);
+  if (held.length > 0) {
+    throw new Problem(
+      `Your account isn't deleted yet, as you can't leave ${held.join(", ")} right now: the server was put back to a backup and is still collecting what changed since. You may have left the others already. Try again ${when}.`,
+    );
+  }
+  const listing = [...stay, ...unread];
   signingOut = true;
   try {
     await refusal(await authed(token, "POST", "/v1/account/delete", { recovery: order }));
@@ -13639,12 +13667,15 @@ async function deleteAccount(recovery: string, confirmed: string[]): Promise<Del
 }
 
 /// Leaves `joined` and every group, and waits until their servers took it,
-/// or for 15 seconds. Answers the names of those that didn't.
-async function leaveAll(joined: Conn[]): Promise<string[]> {
-  const waiting: { name: string; left: () => boolean }[] = [];
+/// or for 15 seconds. Answers the names of those that didn't, apart those
+/// `held` by a server that collects what changed since a backup, and when
+/// to ask those again.
+async function leaveAll(joined: Conn[]): Promise<{ stay: string[]; held: string[]; when: string }> {
+  heldLeaves.clear();
+  const waiting: { key: string; name: string; left: () => boolean }[] = [];
   for (const entry of present(saved?.conversations ?? []).filter((e) => e.kind === "group" && !isGone(e))) {
     const name = title(entry, findSpace(entry.conversation));
-    const group = { name, left: () => findSpace(entry.conversation)?.screen.view?.member !== true };
+    const group = { key: entry.conversation, name, left: () => findSpace(entry.conversation)?.screen.view?.member !== true };
     waiting.push(group);
     try {
       const s = groupOf(entry.conversation);
@@ -13657,16 +13688,22 @@ async function leaveAll(joined: Conn[]): Promise<string[]> {
   }
   const members = (c: Conn) => c.screen.view?.community?.members.length ?? 0;
   for (const c of joined.filter((c) => members(c) > 1)) {
-    waiting.push({ name: c.screen.view?.community?.name || c.host, left: () => c.screen.view?.member !== true });
+    waiting.push({ key: c.host, name: c.screen.view?.community?.name || c.host, left: () => c.screen.view?.member !== true });
     c.leaving = true;
     engineOf(c)?.act(JSON.stringify({ kind: "leave" }), Date.now());
     flush(c);
   }
   const until = Date.now() + 15_000;
-  const listing = () => waiting.filter((w) => !w.left()).map((w) => w.name);
-  while (listing().length > 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
-  return listing();
+  const still = () => waiting.filter((w) => !w.left());
+  while (still().some((w) => !heldLeaves.has(w.key)) && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+  const names = (held: boolean) => still().filter((w) => heldLeaves.has(w.key) === held).map((w) => w.name);
+  const minutes = [...heldLeaves.values()].every((says) => says.includes("in a few minutes"));
+  return { stay: names(false), held: names(true), when: minutes ? "in a few minutes" : "tomorrow" };
 }
+
+/// The leaves that servers refused as `COLLECTS` says, by community or
+/// conversation, and in what words.
+const heldLeaves = new Map<string, string>();
 
 interface AccountNotice {
   id: number;
