@@ -1,6 +1,7 @@
 // Loaded into the app before its own code (window.spec.ts): it takes itself
 // for the AppImage at MOOSE_TEST_APPIMAGE, and gets what the releases page
 // would give out of the folder MOOSE_TEST_RELEASE, or nothing at all with MOOSE_TEST_SILENT.
+// With MOOSE_TEST_BUSY something is always on its way.
 const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -22,6 +23,8 @@ dialog.showMessageBox = /** @type {any} */ (async (/** @type {any[]} */ ...given
   buttons.push(options.buttons);
   return { response: Number(process.env.MOOSE_TEST_ANSWER ?? 0), checkboxChecked: false };
 });
+// As with a message that couldn't be sent: no question comes over that by itself.
+if (process.env.MOOSE_TEST_BUSY) app.on("web-contents-created", (_event, contents) => void (contents.isCurrentlyAudible = () => true));
 net.request = /** @type {any} */ ((/** @type {{ method: string, url: string }} */ { method, url }) => {
   const request = new EventEmitter();
   return Object.assign(request, {

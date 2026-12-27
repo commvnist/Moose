@@ -221,7 +221,9 @@ export function selfUpdate(installs, on) {
   /// its way.
   function tell() {
     if (asking || leaving || ending.signal.aborted) return;
-    if (theirs || notice || wanted || failed ? on.inCall() : on.busy()) return tellOnceFree();
+    // One that no start of the app tries any more has no other way in, and a message that failed may stay for good.
+    const only = !full && !WINDOWS && triedOften(installs.kept) && toSay(installs.kept, { failed, asks: ASKS })?.what === "ready";
+    if (theirs || notice || wanted || failed || only ? on.inCall() : on.busy()) return tellOnceFree();
     const over = on.window();
     if (notice) {
       const say = notice;

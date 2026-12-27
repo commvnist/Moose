@@ -448,6 +448,13 @@ test("a choice made just before the app ends is kept", async () => {
   expect(JSON.parse(readFileSync(path.join(dir, "Moose", "state.json"), "utf8")).closeToTray).toBe(true);
 });
 
+test("a message that couldn't be sent doesn't hold back the question about a version no start tries any more", async () => {
+  process.env.MOOSE_TEST_BUSY = "1";
+  const { app, did } = await updating("#!/bin/sh\nexit 0\n", { auto: true, answer: 1, more: { late: { version: "9.9.9", times: 1 } } }).finally(() => delete process.env.MOOSE_TEST_BUSY);
+  await expect.poll(did).toEqual(["Moose 9.9.9 is ready"]);
+  await app.evaluate(({ app }) => app.exit());
+});
+
 const LINK = "moose://a.example/invite#x";
 test("opened as it ends, the app opens again, once and with the last link", async () => {
   const { app } = await launch(home());
