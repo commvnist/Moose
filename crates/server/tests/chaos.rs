@@ -15,12 +15,16 @@
 
 mod common;
 
+#[path = "chaos/breaker.rs"]
+mod breaker;
 #[path = "chaos/clock.rs"]
 mod clock;
 #[path = "chaos/device.rs"]
 mod device;
 #[path = "chaos/host.rs"]
 mod host;
+#[path = "chaos/restore.rs"]
+mod restore;
 #[path = "chaos/story.rs"]
 mod story;
 #[path = "chaos/truth.rs"]
@@ -32,8 +36,8 @@ use moose_core::encryption::GroupMode;
 use story::{Dice, Step};
 use world::World;
 
-const ONE_SERVER: u64 = 1;
-const TWO_SERVERS: u64 = 2;
+const ONE_SERVER: u64 = 12;
+const TWO_SERVERS: u64 = 14;
 
 /// What a story ended with.
 struct Ended {
@@ -197,7 +201,7 @@ async fn shortened(seed: u64, steps: Vec<Step>, what: &str) -> Vec<Step> {
 
 /// What a failure is about, without who and which.
 fn kind(wrong: &str) -> String {
-    const KINDS: [&str; 16] = [
+    const KINDS: [&str; 17] = [
         "twice",
         "locked out",
         "otherwise than",
@@ -213,6 +217,7 @@ fn kind(wrong: &str) -> String {
         "never answered",
         "isn't signed in",
         "the server logs",
+        "lacks changes",
         " shows ",
     ];
     KINDS
@@ -330,8 +335,8 @@ async fn many_seeds() {
 async fn a_hundred_conversations_outlive_a_split() {
     let _turn = TURN.lock().await;
     clock_moves();
-    let mut failed = Vec::new();
-    for seed in seeds("1..201").filter(|&s| cast(s).servers == 2) {
+    let two = seeds("1..201").filter(|&s| cast(s).servers == 2);
+    all_hold(two.map(|seed| {
         let mut dice = Dice(seed);
         let split = format!(
             "talk:{}:{}:1:60000 split:{}:0:{}:4000",
@@ -342,6 +347,66 @@ async fn a_hundred_conversations_outlive_a_split() {
         );
         let mut steps = story::read(&split);
         steps.extend(story::draw(seed, 5));
+        (seed, steps)
+    }))
+    .await;
+}
+
+/// Servers put back to a backup, by `moose restore` and as a copy of the
+/// disk, after people went on: started by name, for fewer or other ones with
+/// MOOSE_CHAOS_SEEDS. What is promised then stands in chaos/restore.rs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "takes minutes: run it by name"]
+async fn people_go_on_with_a_server_put_back_to_a_backup() {
+    let _turn = TURN.lock().await;
+    clock_moves();
+    all_hold(seeds("1..41").map(|seed| {
+        let mut dice = Dice(seed);
+        let host = dice.below(2);
+        let mut steps = story::read("talk:0:0:1:60000");
+        steps.extend(story::draw(seed, 6));
+        steps.extend(story::read(&format!("backup:0:{host}:0:1000")));
+        steps.extend(story::draw(seed + 1000, 12));
+        steps.extend(story::read(&format!(
+            "restore:{}:{host}:{}:1000",
+            dice.below(1000),
+            dice.below(1000)
+        )));
+        steps.extend(story::draw(seed + 2000, 4));
+        (seed, steps)
+    }))
+    .await;
+}
+
+/// Members with a changed app, one and two, break a channel's encryption or
+/// take one person out of it as fast as the server lets them: started by
+/// name, for fewer or other ones with MOOSE_CHAOS_SEEDS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "takes minutes: run it by name"]
+async fn members_who_break_the_encryption_keep_nobody_out() {
+    let _turn = TURN.lock().await;
+    clock_moves();
+    all_hold(seeds("1..41").map(|seed| {
+        let mut dice = Dice(seed);
+        let act = ["break", "eject"][(seed % 2) as usize];
+        let mut steps = story::draw(seed, 4);
+        steps.extend(story::read(&format!(
+            "{act}:{}:{}:{}:0",
+            dice.below(1000),
+            seed / 2 % 2,
+            dice.below(1000)
+        )));
+        steps.extend(story::draw(seed + 1000, 4));
+        (seed, steps)
+    }))
+    .await;
+}
+
+/// Tells each story, and says which ones ended badly.
+async fn all_hold(stories: impl Iterator<Item = (u64, Vec<Step>)>) {
+    let (mut failed, mut all) = (Vec::new(), 0);
+    for (seed, steps) in stories {
+        all += 1;
         let ended = told(seed, &steps).await;
         if !ended.wrong.is_empty() {
             eprintln!(
@@ -354,7 +419,12 @@ async fn a_hundred_conversations_outlive_a_split() {
             failed.push(seed);
         }
     }
-    assert!(failed.is_empty(), "{} failed: {failed:?}", failed.len());
+    assert!(all > 0, "no story was told");
+    assert!(
+        failed.is_empty(),
+        "{} of {all} failed: {failed:?}",
+        failed.len()
+    );
 }
 
 /// One story again, as a failure gave it.

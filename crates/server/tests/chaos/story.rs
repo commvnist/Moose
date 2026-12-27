@@ -9,8 +9,8 @@ use moose_core::keys::PublicKey;
 use moose_core::permissions::Permissions;
 use moose_proto::v1::{self as pb, community_entry::Change, content::Kind};
 
+use super::breaker::Breaker;
 use super::device::Cut;
-use super::device::Seat;
 use super::world::World;
 
 /// Numbers drawn from a seed (splitmix64).
@@ -78,6 +78,10 @@ pub const ACTS: &[(&str, u64)] = &[
     ("move", 3),
     ("gone", 1),
     ("split", 1),
+    ("backup", 3),
+    ("restore", 2),
+    ("break", 1),
+    ("eject", 1),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +191,7 @@ impl World {
             .iter()
             .filter(|s| s.is_member())
             .filter_map(|s| s.place)
+            .filter(|&p| !self.places[p].gone)
             .collect();
         if all.contains(&0) && by % 5 < 3 {
             return Some(0);
@@ -817,7 +822,7 @@ impl World {
                     .iter()
                     .filter(|s| s.is_member())
                     .filter_map(|s| s.place)
-                    .filter(|p| *p != 0)
+                    .filter(|&p| p != 0 && !self.places[p].gone)
                     .collect();
                 let place = pick(&all, b)?;
                 let seat = self.devices[device].online_at(place)?;
@@ -850,17 +855,7 @@ impl World {
                 let host = b as usize % self.hosts.len();
                 // Whoever is still on their way in would neither write nor
                 // fail over, and a copy takes a moment to have them.
-                for _ in 0..24 {
-                    let coming = |s: &Seat| s.place.is_some_and(|p| p > 0) && s.intent.is_some();
-                    if !self
-                        .here()
-                        .iter()
-                        .any(|&d| self.devices[d].seats.iter().any(coming))
-                    {
-                        break;
-                    }
-                    self.run(5_000).await;
-                }
+                self.let_everyone_in().await;
                 self.run(30_000).await;
                 self.tell(format!(
                     "server {host} goes on alone, then is gone ({step})"
@@ -892,9 +887,155 @@ impl World {
                 self.hosts[host].start().await;
                 self.tell(format!("server {host} is back"));
             }
+            "backup" => {
+                let host = b as usize % self.hosts.len();
+                self.tell(format!("server {host} is backed up ({step})"));
+                self.back_up(host).await;
+            }
+            // The same backup may be put back more than once.
+            "restore" => {
+                let host = b as usize % self.hosts.len();
+                if !self.backups.contains_key(&host) {
+                    return None;
+                }
+                let declared = a % 3 > 0;
+                self.tell(format!(
+                    "server {host} is put back to its backup {} ({step})",
+                    match declared {
+                        true => "by moose restore",
+                        false => "as a copy of its disk",
+                    }
+                ));
+                let down = [0, 3_000, 40_000][c as usize % 3];
+                let meanwhile = [5_000, 60_000, 600_000][c as usize / 3 % 3];
+                self.put_back(host, declared, down, meanwhile).await;
+            }
+            // Members with an app of their own making, one or two, keep the
+            // community's encryption from working for as long as they can.
+            "break" | "eject" => {
+                let mut gang = self.let_breakers_in(1 + b as usize % 2).await;
+                let channels = gang[0].channels().await.unwrap_or_default();
+                let writers: Vec<usize> = self
+                    .here()
+                    .into_iter()
+                    .filter(|&d| self.view(d, 0).is_some())
+                    .collect();
+                let (Some(channel), Some(victim)) = (pick(&channels, c / 6), pick(&writers, a))
+                else {
+                    self.breakers = gang;
+                    return None;
+                };
+                let person = self.devices[victim].person;
+                let victims: Vec<PublicKey> = self
+                    .devices_of(person)
+                    .iter()
+                    .map(|&d| self.devices[d].key.public())
+                    .collect();
+                self.tell(format!(
+                    "{} in {channel} by {} ({step})",
+                    match step.act {
+                        "break" => "the encryption is broken".to_owned(),
+                        _ => format!("{} is taken out", self.people[person].name),
+                    },
+                    gang.iter()
+                        .map(|b| b.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                ));
+                let until = super::clock::now_ms() + [10_000, 20_000, 40_000][c as usize % 3];
+                let (mut ordered, mut round) = (0, a as usize);
+                while super::clock::now_ms() < until {
+                    for one in &mut gang {
+                        one.open(self.hosts[0].door().unwrap(), &self.hosts[0].domain)
+                            .await;
+                        let did = match step.act {
+                            "break" => one.breaks(channel, c / 3 % 2 == 1).await,
+                            _ => one.takes_out(channel, &victims).await,
+                        };
+                        ordered += usize::from(did);
+                    }
+                    if round % 4 == 0 {
+                        let device = writers[round / 4 % writers.len()];
+                        self.write_if_allowed(device, 0, channel, "meanwhile");
+                    }
+                    round += 1;
+                    self.run(500).await;
+                }
+                self.tell(format!("the server ordered {ordered} of their changes"));
+                for one in &mut gang {
+                    one.close();
+                }
+                self.breakers = gang;
+            }
             _ => return None,
         }
         Some(())
+    }
+
+    /// `many` members with a changed app: those there are, and new ones for
+    /// whoever was put out.
+    async fn let_breakers_in(&mut self, many: usize) -> Vec<Breaker> {
+        let mut gang = std::mem::take(&mut self.breakers);
+        for i in 0..many.max(gang.len()) {
+            if gang.len() == i {
+                gang.push(Breaker::new(format!("mal{}", self.told.len() + i)));
+            }
+            for tries in 0..8 {
+                // Whoever was banned comes as somebody else.
+                if tries == 4 {
+                    gang[i] = Breaker::new(format!("mal{}", self.told.len() + i));
+                }
+                gang[i]
+                    .open(self.hosts[0].door().unwrap(), &self.hosts[0].domain)
+                    .await;
+                if gang[i].channels().await.is_some() {
+                    break;
+                }
+                gang[i].join(super::world::COMMUNITY_CODE).await;
+                self.run(1_000).await;
+            }
+        }
+        self.run(3_000).await;
+        gang
+    }
+
+    /// `device` writes in `channel` of `place`, if its person may.
+    fn write_if_allowed(&mut self, device: usize, place: usize, channel: u64, when: &str) {
+        let need = Permissions::VIEW_CHANNEL.union(Permissions::SEND_MESSAGES);
+        let (me, now) = (self.me(device), super::clock::now_ms() / 1000);
+        let may = |c: &Community| c.channel_permissions(&me, channel, now).contains(need);
+        if !self.view(device, place).is_some_and(may) {
+            return;
+        }
+        let body = self.next_text();
+        self.tell(format!(
+            "{} says {body:?} in {place} {channel}, {when}",
+            self.devices[device].name
+        ));
+        let text = pb::Text {
+            body,
+            ..Default::default()
+        };
+        self.say(device, place, channel, Kind::Text(text), None);
+    }
+
+    /// Everyone at hand writes in every conversation `host` has.
+    pub async fn everyone_writes(&mut self, host: usize, when: &str) {
+        for device in self.here() {
+            for place in 0..self.places.len() {
+                let Some(seat) = self.devices[device].online_at(place) else {
+                    continue;
+                };
+                if !seat.is_member() || seat.hub().0 != host {
+                    continue;
+                }
+                let first = seat.engine.text_channels().first().map(|(id, _)| *id);
+                if let Some(channel) = first {
+                    self.write_if_allowed(device, place, channel, when);
+                }
+            }
+        }
+        self.run(500).await;
     }
 
     /// Someone at home on `host` gets one more device.

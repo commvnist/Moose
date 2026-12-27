@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use futures_util::{SinkExt, StreamExt};
-use moose_client::{Engine, Event, Intent, Keep, rich};
+use moose_client::{Engine, Event, Intent, Keep, Restored, rich};
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, client_frame::Request};
@@ -93,6 +93,8 @@ pub struct Seat {
     pub reported_at: u64,
     pub relay_failed_at: u64,
     pub taken_from_older: bool,
+    /// What the app last said of its server having been put back.
+    pub restored: Restored,
     /// How many messages had been written when this session joined.
     pub joined_after: usize,
 }
@@ -131,6 +133,7 @@ impl Seat {
             failed_over_at: 0,
             reported_at: 0,
             relay_failed_at: 0,
+            restored: Restored::Over,
             taken_from_older: false,
             joined_after: 0,
         }
@@ -192,6 +195,19 @@ impl Seat {
         (!texts.is_empty() || edits + deletions + changes > 0).then(|| {
             format!("texts {texts:?}, {edits} edits, {deletions} deletions, {changes} changes")
         })
+    }
+
+    /// Whether it still has to get in, or to set up what it started.
+    pub fn is_on_its_way(&self) -> bool {
+        self.intent
+            .as_ref()
+            .is_some_and(|intent| !self.is_member() || !self.has_done(intent))
+    }
+
+    /// Whether a member has done what `intent` asks for.
+    pub fn has_done(&self, intent: &Intent) -> bool {
+        !matches!(intent, Intent::Start { .. } | Intent::Found { .. })
+            || self.engine.is_set_up(intent)
     }
 
     pub fn is_member(&self) -> bool {

@@ -163,6 +163,111 @@ impl Host {
             .unwrap();
     }
 
+    /// Copies the database into itself, as `pg_dump` sees it while the server
+    /// runs on. Once more replaces the copy.
+    pub async fn back_up(&self) {
+        const COPY: &str = "
+            BEGIN ISOLATION LEVEL REPEATABLE READ;
+            DROP SCHEMA IF EXISTS saved CASCADE;
+            CREATE SCHEMA saved;
+            DO $$
+            DECLARE t text;
+            BEGIN
+                FOR t IN SELECT tablename FROM pg_tables
+                         WHERE schemaname = 'public' AND tablename <> 'story_clock' LOOP
+                    EXECUTE format('CREATE TABLE saved.%I AS TABLE public.%I', t, t);
+                END LOOP;
+            END $$;
+            CREATE TABLE saved.\"the counters\" AS
+                SELECT sequencename, last_value FROM pg_sequences WHERE schemaname = 'public';
+            COMMIT";
+        sqlx::raw_sql(COPY).execute(&self.pool).await.unwrap();
+    }
+
+    /// Puts the copy back in the same tables, by which the server can't tell
+    /// it from what it left, as with a copy of the disk. Files stay.
+    pub async fn put_back(&self) {
+        const BACK: &str = "
+            BEGIN;
+            SET LOCAL session_replication_role = replica;
+            DO $$
+            DECLARE t text;
+            BEGIN
+                FOR t IN SELECT tablename FROM pg_tables
+                         WHERE schemaname = 'saved' AND tablename <> 'the counters' LOOP
+                    EXECUTE format('DELETE FROM public.%I', t);
+                    EXECUTE format('INSERT INTO public.%I SELECT * FROM saved.%I', t, t);
+                END LOOP;
+            END $$;
+            SELECT setval(format('public.%I', sequencename)::regclass,
+                          coalesce(last_value, 1), last_value IS NOT NULL)
+                FROM saved.\"the counters\";
+            COMMIT";
+        sqlx::raw_sql(BACK).execute(&self.pool).await.unwrap();
+    }
+
+    /// The space, channel and number of each message that only one of the
+    /// server and its copy has.
+    pub async fn changed_since(&self) -> Vec<(u64, u64, u64)> {
+        let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "(SELECT space, channel, id FROM public.messages
+              EXCEPT SELECT space, channel, id FROM saved.messages)
+             UNION ALL
+             (SELECT space, channel, id FROM saved.messages
+              EXCEPT SELECT space, channel, id FROM public.messages)",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap();
+        rows.into_iter()
+            .map(|(space, channel, id)| (space as u64, channel as u64, id as u64))
+            .collect()
+    }
+
+    pub async fn last_number(&self) -> i64 {
+        sqlx::query_scalar("SELECT last_value FROM public.messages_id_seq")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    /// How far the server's record of a conversation goes.
+    pub async fn record(&self, space: u64) -> u64 {
+        let last: Option<i64> =
+            sqlx::query_scalar("SELECT max(sequence) FROM public.governance_log WHERE space = $1")
+                .bind(space as i64)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+        last.unwrap_or(0) as u64
+    }
+
+    /// As the owner says it while the server is stopped: `moose restore`,
+    /// which knows the last number the server gave out, or `moose restored
+    /// yes`, which doesn't.
+    pub async fn say_it_went_back(&self, numbered: Option<i64>) {
+        let mut db = self.pool.acquire().await.unwrap();
+        let numbered = numbered.map(|n| n.to_string()).unwrap_or_default();
+        for sql in [
+            "SET search_path = public, pg_catalog",
+            "SET moose.went_back = 'yes'",
+            &format!("SET moose.numbered = '{numbered}'"),
+            include_str!("../../../../deploy/after-restore.sql"),
+        ] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+                .execute(&mut *db)
+                .await
+                .unwrap();
+        }
+        // What was set goes with the connection.
+        db.close().await.unwrap();
+    }
+
+    /// The server itself, for whoever connects to it by other means.
+    pub fn door(&self) -> Option<&TestServer> {
+        self.running.as_ref().map(|r| &r.server)
+    }
+
     /// Whether it waits for its database or another server.
     pub fn is_busy(&self) -> bool {
         self.database.is_busy() || self.ways.iter().any(|(_, way)| way.is_busy())

@@ -33,8 +33,14 @@ fn faces(
     seat: &Seat,
     channel: u64,
     community: &Community,
+    lost: &BTreeSet<(usize, u64, u64)>,
 ) -> BTreeMap<u64, (Reference, PublicKey, Option<Face>)> {
-    let here = || seat.rows.iter().filter(move |((c, _), _)| *c == channel);
+    // What a server that was put back lost, only some still show.
+    let is_lost = |id| seat.place.is_some_and(|p| lost.contains(&(p, channel, id)));
+    let here = || {
+        let rows = seat.rows.iter().filter(move |((c, _), _)| *c == channel);
+        rows.filter(move |(_, row)| !is_lost(row.id))
+    };
     let mut out = BTreeMap::new();
     // Nobody takes the word of a device its person removed.
     let counts =
@@ -105,11 +111,11 @@ impl World {
         self.tell_rooms();
         for _ in 0..10 {
             self.run(60_000).await;
-            if !self
-                .devices
-                .iter()
-                .any(|d| d.seats.iter().any(|s| s.waits().is_some()))
-            {
+            if !self.devices.iter().any(|d| {
+                d.seats
+                    .iter()
+                    .any(|s| self.counts(s) && s.waits().is_some())
+            }) {
                 break;
             }
         }
@@ -131,6 +137,11 @@ impl World {
         }
     }
 
+    /// Whether anything is promised for what `seat` is of.
+    fn counts(&self, seat: &Seat) -> bool {
+        seat.place.is_none_or(|p| !self.places[p].gone)
+    }
+
     /// The devices that lack a name of something they see, or keys of older
     /// messages.
     fn lacking(&self) -> Vec<&str> {
@@ -139,7 +150,8 @@ impl World {
                 .shown_community()
                 .is_some_and(|c| format!("{c:?}").contains("\"…\""))
         };
-        let lacks = |s: &Seat| s.is_member() && (!s.lacks.is_empty() || unnamed(s));
+        let lacks =
+            |s: &Seat| self.counts(s) && s.is_member() && (!s.lacks.is_empty() || unnamed(s));
         self.devices
             .iter()
             .filter(|d| d.seats.iter().any(lacks))
@@ -148,7 +160,7 @@ impl World {
     }
 
     /// Where each conversation is, by the longest log anyone has of it.
-    fn find_places(&mut self) {
+    pub fn find_places(&mut self) {
         for place in 0..self.places.len() {
             let seats = self
                 .devices
@@ -156,12 +168,17 @@ impl World {
                 .flat_map(|d| &d.seats)
                 .filter(|s| s.place == Some(place) && s.is_member());
             if let Some(seat) = seats.max_by_key(|s| s.engine.log().len()) {
-                (self.places[place].host, self.places[place].space) = seat.hub();
+                let (host, space) = seat.hub();
+                self.places[place].is_at(host, space);
             }
         }
     }
 
+    /// `None`: nothing is promised for it.
     fn sight(&self, place: usize) -> Option<Sight> {
+        if self.places[place].gone {
+            return None;
+        }
         let seats = self
             .devices
             .iter()
@@ -201,7 +218,7 @@ impl World {
                     ));
                 }
             }
-            for s in &d.seats {
+            for s in d.seats.iter().filter(|s| self.counts(s)) {
                 if let Some(waits) = s.waits() {
                     wrong.push(format!("{} still waits in {:?}: {waits}", d.name, s.place));
                 }
@@ -348,7 +365,7 @@ impl World {
             .collect();
         let shown: Vec<_> = readers
             .iter()
-            .map(|(d, _, s)| (*d, faces(s, channel, &sight.now)))
+            .map(|(d, _, s)| (*d, faces(s, channel, &sight.now, &self.lost)))
             .collect();
         let mut all: BTreeMap<u64, (usize, Reference, Option<Face>)> = BTreeMap::new();
         let (host, space) = (self.places[place].host, self.places[place].space);
@@ -393,7 +410,12 @@ impl World {
             let excused = writer.seat_of(sent.place).is_none_or(|s| {
                 writer.seats[s].taken_from_older || writer.seats[s].joined_after > n
             });
-            if !excused && sent.refused.is_none() && !self.seen.contains(&sent.reference) {
+            let promised = !sent.unpromised && !self.places[sent.place].gone;
+            if promised
+                && !excused
+                && sent.refused.is_none()
+                && !self.seen.contains(&sent.reference)
+            {
                 wrong.push(format!(
                     "{:?} by {} in {} {} is lost, and nobody was told",
                     sent.text, writer.name, sent.place, sent.channel
@@ -567,7 +589,7 @@ impl World {
         self.run(30_000).await;
         let mut calls: BTreeMap<(usize, u64), Vec<(String, Option<_>)>> = BTreeMap::new();
         for d in &self.devices {
-            for s in d.seats.iter().filter(|s| s.is_member()) {
+            for s in d.seats.iter().filter(|s| s.is_member() && self.counts(s)) {
                 for channel in &s.calls {
                     let keys = s.keys.get(channel).cloned();
                     calls
