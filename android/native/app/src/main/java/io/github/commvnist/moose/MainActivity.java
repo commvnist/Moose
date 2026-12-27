@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -36,6 +37,7 @@ public class MainActivity extends BridgeActivity {
     private InCall call;
     private HomeNetwork home;
     private MoveWindow move;
+    private Runnable closeHung = () -> {};
 
     private final BroadcastReceiver pushNews = new BroadcastReceiver() {
         @Override
@@ -70,6 +72,11 @@ public class MainActivity extends BridgeActivity {
         bridge.getWebView().setWebChromeClient(chrome);
         room = new RoomWatch(this, bridge.getWebView(), () -> chrome.choosing() || move.open(), () -> !servers.hold());
         client.onPageEnd(room::pageEnded);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Hung hung = new Hung(this, room::restart);
+            bridge.getWebView().setWebViewRenderProcessClient(hung);
+            closeHung = hung::close;
+        }
         // The page needs none of these: no files, no content providers, no
         // location, no windows opened by script but the one MoveWindow lets it.
         WebSettings settings = bridge.getWebView().getSettings();
@@ -158,6 +165,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         call.end();
+        closeHung.run();
         move.destroyed();
         home.destroyed();
         super.onDestroy();
