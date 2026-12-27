@@ -11,7 +11,8 @@ test("a text's send id and whether it is done with are read, whatever else it ha
   const body = field(1, Array(300).fill(65));
   const text = field(2, [...body, ...field(2, id), 40, 255, 255, 255, 255, 255, 255, 255, 255, 255, 1, ...field(4, field(2, [9, 9]))]);
   const channel = [8, 200, 1];
-  expect(queuedText(Uint8Array.from([...channel, ...text]))).toEqual({ sendId: Uint8Array.from(id), done: false });
+  expect(queuedText(Uint8Array.from([...channel, ...text]))).toEqual({ sendId: Uint8Array.from(id), at: expect.any(Number), done: false });
+  expect(queuedText(Uint8Array.from([...channel, ...field(2, [...field(2, id), 40, 200, 1])]))?.at).toBe(200);
   expect(queuedText(Uint8Array.from([...channel, ...field(2, field(2, id)), 24, 1]))).toEqual({ sendId: Uint8Array.from(id), done: true });
   expect(queuedText(Uint8Array.from(channel))).toBeNull();
   expect(() => queuedText(Uint8Array.from([...channel, 18, 40, 1]))).toThrow("cut short");

@@ -1,5 +1,5 @@
 // What the app reads of a text its engine gives to be kept (client.proto,
-// `QueuedSince`): only which one it is, and whether it still waits.
+// `QueuedSince`): which one it is, since when, and whether it still waits.
 
 /// The fields of a protobuf message, those with a length as their bytes.
 function* fields(from: Uint8Array): Generator<[field: number, value: number | Uint8Array]> {
@@ -26,15 +26,20 @@ function* fields(from: Uint8Array): Generator<[field: number, value: number | Ui
   }
 }
 
-/// The send id of `text`, and whether it is done with: the server has it, or
-/// it was given up. Null where it names none.
-export function queuedText(text: Uint8Array): { sendId: Uint8Array; done: boolean } | null {
+/// The send id of `text`, when it was queued (Unix seconds, where it says
+/// so), and whether it is done with: the server has it, or it was given up.
+/// Null where it names none.
+export function queuedText(text: Uint8Array): { sendId: Uint8Array; at?: number; done: boolean } | null {
   let sendId: Uint8Array | null = null;
+  let at: number | undefined;
   let done = false;
   for (const [field, value] of fields(text)) {
     if (field === 3) done = value === 1;
     if (field !== 2 || !(value instanceof Uint8Array)) continue;
-    for (const [inner, id] of fields(value)) if (inner === 2 && id instanceof Uint8Array) sendId = id;
+    for (const [inner, its] of fields(value)) {
+      if (inner === 2 && its instanceof Uint8Array) sendId = its;
+      if (inner === 5 && typeof its === "number") at = its;
+    }
   }
-  return sendId?.length ? { sendId, done } : null;
+  return sendId?.length ? { sendId, ...(at ? { at } : {}), done } : null;
 }

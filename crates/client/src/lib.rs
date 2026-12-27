@@ -742,6 +742,9 @@ pub struct UnsentEdit {
     pub edit: pb::Edit,
     /// As it was sent ([`Sending::lasting`]).
     pub lasting: Lasting,
+    pub send_id: [u8; 16],
+    /// As [`Unsent::queued_at`]; 0 where an older app queued it.
+    pub queued_at: u64,
 }
 
 /// A message named by its server id and the SHA-256 of its envelope: a
@@ -1259,6 +1262,8 @@ impl Queued {
                 channel,
                 edit: edit.clone(),
                 lasting: self.lasting,
+                send_id: self.send_id,
+                queued_at: self.queued_at,
             }),
             _ => None,
         }
@@ -4957,6 +4962,8 @@ impl Engine {
                 channel,
                 edit: pb::Edit::clone(edit),
                 lasting: deletion.lasting,
+                send_id: deletion.send_id,
+                queued_at: deletion.queued_at,
             };
             self.events.push(Event::EditRefused {
                 edit: Box::new(edit),

@@ -2365,7 +2365,7 @@ impl Session {
     }
 
     /// The edits still to be sent, oldest first: a JSON array of `{channel,
-    /// target, targetRef, text, emoji, previews}`.
+    /// target, targetRef, text, sendId, queuedAt, emoji, previews}`.
     pub fn edits_queued(&self) -> String {
         let edits: Vec<_> = self.engine.edits_queued().iter().map(edit_json).collect();
         json!(edits).to_string()
@@ -3241,6 +3241,8 @@ fn edit_json(u: &UnsentEdit) -> Value {
         "target": e.target,
         "targetRef": b64(&e.target_ref),
         "text": e.body,
+        "sendId": b64(&u.send_id),
+        "queuedAt": u.queued_at,
         "disappearsAfter": u.lasting.after,
         "targetTime": u.lasting.since,
         "emoji": e.emoji.iter().map(emoji_json).collect::<Vec<_>>(),

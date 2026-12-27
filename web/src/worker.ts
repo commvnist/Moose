@@ -3170,6 +3170,9 @@ interface UnsentEdit {
   target: number;
   targetRef: string;
   text: string;
+  sendId: string;
+  /// Unix seconds; 0 where an older version queued it.
+  queuedAt: number;
   emoji: CustomEmoji[];
   previews: LinkPreview[];
 }
@@ -7056,10 +7059,11 @@ async function claim(key: string, remove = false): Promise<boolean> {
 
 /// The server stores a text once, however often it comes, for as long as it
 /// holds the message, and for 180 days after that was deleted. Ten days
-/// before those can be over since `pending` was written, one whose answer
-/// never came isn't sent by itself: deleted meanwhile, it would come back.
+/// before those can be over since one was written (`at`), it isn't sent by
+/// itself where its answer never came: deleted meanwhile, it would come back.
+/// The same goes for an edit, stored as a message is.
 const KNOWN_AGAIN_SECONDS = 170 * 86_400;
-const waitedLong = (pending: PendingMessage) => Date.now() / 1000 - pending.at > KNOWN_AGAIN_SECONDS;
+const waitedLong = (at: number) => Date.now() / 1000 - at > KNOWN_AGAIN_SECONDS;
 
 /// Tabs whose end is waited for, for what they were sending.
 const watched = new Set<string>();
@@ -7078,7 +7082,9 @@ function watch(tab: string) {
     });
 }
 
-/// Tabs that ended before this one had started.
+/// Tabs that ended before this one had started, or whose messages couldn't be
+/// looked at yet, as on a full disk: they are gone through again once this
+/// has started, storing works, or some time went by.
 const endedEarly = new Set<string>();
 let againLater: ReturnType<typeof setTimeout> | null = null;
 const LOOK_AGAIN_MS = 20_000;
@@ -7156,8 +7162,8 @@ async function ended(tab: string) {
       const goes =
         !!(saved?.servers[its.place] ?? saved?.spaces[its.place]) &&
         !gone[id] &&
-        (row === null || (!!row && !row.pending.failed && !waitedLong(row.pending) && still(row, row.request.sendId))) &&
-        (edit === null || (still(edit, edit?.sendId) && !arrivedHere(its.edit!, edit?.sent) && !editedGone(placeOfKey(its.edit!), its.edit!, edit!.ref)));
+        (row === null || (!!row && !row.pending.failed && !waitedLong(row.pending.at) && still(row, row.request.sendId))) &&
+        (edit === null || (still(edit, edit?.sendId) && !waitedLong(queuedText(unb64(its.text))?.at ?? Infinity) && !arrivedHere(its.edit!, edit?.sent) && !editedGone(placeOfKey(its.edit!), its.edit!, edit!.ref)));
       if (!goes) {
         delete waits[id];
         continue;
@@ -7990,11 +7996,21 @@ function restore(place: string, snapshot: string, host: string, document = keysO
     if (done) saver.found([{ place, text: b64(done) }]);
   }
   for (const { where, pending, request } of [...unsent.values()]) {
-    if (where !== place || pending.failed || !request.sendId || !waitedLong(pending)) continue;
+    if (where !== place || pending.failed || !request.sendId || !waitedLong(pending.at)) continue;
     const done = session.forget_queued(unb64(request.sendId));
     if (!done) continue;
     saver.found([{ place, text: b64(done) }]);
     keepUnsent(where, { ...pending, failed: true }, request);
+  }
+  for (const { channel, target, targetRef, text, sendId, queuedAt } of editsIn(session)) {
+    if (!waitedLong(queuedAt)) continue;
+    const done = session.forget_queued(unb64(sendId));
+    if (!done) continue;
+    saver.found([{ place, text: b64(done) }]);
+    const key = editKey(place, channel, target);
+    const kept = keptEdits.get(key);
+    // Not in place of a later one.
+    if (!kept || (kept.ref === targetRef && (kept.sendId ?? sendId) === sendId)) keepEdit(key, notSent({ ...kept, text, ref: targetRef }));
   }
   session.set_document(document, Date.now());
   return session;

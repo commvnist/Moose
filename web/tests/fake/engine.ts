@@ -10,6 +10,8 @@ interface Text {
   edits?: { target: number; targetRef: string };
   /// The message it deletes, where it is a deletion.
   deletes?: number;
+  /// When it was queued, where a test has it say so (`queuedAt`).
+  queuedAt?: number;
   disappearsAfter?: number;
   targetTime?: number;
 }
@@ -54,7 +56,7 @@ function kept(text: Text, done = false): Uint8Array {
   const number = (n: number): number[] => (n < 128 ? [n] : [(n % 128) + 128, ...number(Math.floor(n / 128))]);
   const field = (at: number, of: Uint8Array) => [at * 8 + 2, ...number(of.length), ...of];
   const id = Uint8Array.from(atob(text.sendId.replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0));
-  return Uint8Array.from([8, ...number(text.channel), ...field(2, Uint8Array.from([...field(1, bytes(text)), ...field(2, id)])), ...(done ? [24, 1] : [])]);
+  return Uint8Array.from([8, ...number(text.channel), ...field(2, Uint8Array.from([...field(1, bytes(text)), ...field(2, id), ...(text.queuedAt ? [40, ...number(text.queuedAt)] : [])])), ...(done ? [24, 1] : [])]);
 }
 /// What `kept` was given.
 function textIn(from: Uint8Array): { text: Text; done: boolean } {
@@ -136,7 +138,7 @@ class Engine {
     this.texts.push({ ref: `gone ${ref}`, sendId: b64(crypto.getRandomValues(new Uint8Array(16))), text: `delete ${id}`, channel, deletes: id });
   }
   edits_queued() {
-    return JSON.stringify(this.texts.flatMap(({ channel, text, edits }) => (edits ? [{ channel, text, ...edits, emoji: [], previews: [] }] : [])));
+    return JSON.stringify(this.texts.flatMap(({ channel, text, edits, sendId, queuedAt }) => (edits ? [{ channel, text, ...edits, sendId, queuedAt, emoji: [], previews: [] }] : [])));
   }
   audit() {
     return "[]";
@@ -270,7 +272,7 @@ class Engine {
   }
   send_content(channel: number, json: string) {
     const { kind, target, targetRef, disappearsAfter, targetTime, text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json);
-    const made = { ref: sendId, sendId, text, channel, disappearsAfter, targetTime, ...(kind === "edit" ? { edits: { target, targetRef } } : {}) };
+    const made = { ref: sendId, sendId, text, channel, disappearsAfter, targetTime, queuedAt: (globalThis as { queuedAt?: number }).queuedAt, ...(kind === "edit" ? { edits: { target, targetRef } } : {}) };
     this.texts.push(made);
     this.fresh.push(kept(made));
     this.keep = "queued";

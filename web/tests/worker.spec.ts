@@ -43,7 +43,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, TAB, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
+globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
 Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
@@ -1908,6 +1908,72 @@ test("an edit still on its way as its tab closes is sent by another", async ({ c
   const next = await tab(context);
   expect(await sends(next)).toEqual(["better 2", "better 3"]);
   expect(await keptEdits(next)).toEqual([2, 3].map((id) => `${ROOM}\u00001\u0000edit ${id}`));
+});
+
+test("an edit whose answer never came isn't sent by itself once the server may no longer know it", async ({ context }) => {
+  await device(context);
+  const mine = [1, 2].map((id) => message(id, `was ${id}`, { sender: "me" }));
+  const [one, two] = [await tab(context), await tab(context)];
+  for (const each of [one, two]) await says(each, HOME, { space: "7", events: mine });
+  const edits = async (tab: Tab, id: number, days: number) => {
+    await tab.worker.evaluate((days) => ((globalThis as any).queuedAt = Math.floor(Date.now() / 1000) - days * 86_400), days);
+    await ask(tab, { op: "edit", channel: 1, target: id, targetRef: `r${id}`, text: `better ${id}` });
+  };
+  await edits(one, 1, 171);
+  await edits(one, 2, 169);
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await one.page.close();
+  await expect.poll(() => sends(two), { timeout: 20_000 }).toEqual(["better 2"]);
+  // The person has its words.
+  await expect.poll(() => unsaved(two)).toEqual(["better 1", null]);
+  // Nor by the tab that made it, once it starts again.
+  await ask(two, { op: "dropEdit", channel: 1, id: 1 });
+  await edits(two, 1, 171);
+  await save(two);
+  await two.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await two.page.close();
+  const next = await tab(context);
+  await expect.poll(() => unsaved(next)).toEqual(["better 1", null]);
+  expect(await sends(next)).toEqual(["better 2"]);
+});
+
+test("what a closed tab was sending goes on once there is room, where the disk was full as it closed", async ({ context }) => {
+  test.setTimeout(40_000);
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "note");
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await two.worker.evaluate(() => {
+    const all = globalThis as any;
+    [all.put, all.refused] = [IDBObjectStore.prototype.put, 0];
+    IDBObjectStore.prototype.put = () => {
+      all.refused += 1;
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    };
+  });
+  await one.page.close();
+  await expect.poll(() => two.worker.evaluate(() => (globalThis as any).refused), { timeout: 20_000 }).toBeGreaterThan(0);
+  await save(two).catch(() => undefined);
+  expect(await sends(two)).toEqual([]);
+  await two.worker.evaluate(() => void (IDBObjectStore.prototype.put = (globalThis as any).put));
+  await save(two);
+  await expect.poll(() => sends(two), { timeout: 30_000 }).toEqual(["note"]);
+  expect(await rows(two)).toEqual([["note", "on its way"]]);
+});
+
+test("what was taken over for a place goes as the person leaves it", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const left = await app.worker.evaluate(
+    ([room, other]) => {
+      const { owed, forgetKept } = (globalThis as any).inside;
+      for (const [id, place] of [["a", room], ["b", other]]) owed.set(id, { place, tab: "t", text: "" });
+      forgetKept(room);
+      return [...owed.keys()];
+    },
+    [ROOM, OTHER] as const,
+  );
+  expect(left).toEqual(["b"]);
 });
 
 test("a message deleted in one tab takes along its edit that waits in another", async ({ context }) => {
