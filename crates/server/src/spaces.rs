@@ -508,19 +508,21 @@ impl Spaces {
                 tracing::warn!(error = %e, space, "a conversation is still set aside; trying again in an hour");
             }
         }
-        if self.events.is_shared() {
-            // Spaces other processes made since this one started, which
-            // no client here opened, are judged here too: the process that
-            // made one may have stopped for good.
-            let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT id FROM spaces WHERE {SERVED}"
-            )))
-            .fetch_all(&self.pool)
-            .await?;
-            for id in ids {
-                if let Err(e) = self.get(id as u64).await {
-                    tracing::warn!(error = %e, space = id, "loading a conversation to judge it failed; retrying in an hour");
-                }
+        // Spaces other processes made since this one started, which no client
+        // here opened, are judged here too: the process that made one may
+        // have stopped for good. So is one made as the database went away,
+        // whose maker never heard of it.
+        let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM spaces WHERE {SERVED}"
+        )))
+        .fetch_all(&self.pool)
+        .await?;
+        for id in ids {
+            // Of one set aside, it was told above.
+            if let Err(e) = self.find(id as u64, true).await
+                && !matches!(e, ServerError::SetAside(_))
+            {
+                tracing::warn!(error = %e, space = id, "loading a conversation to judge it failed; retrying in an hour");
             }
         }
         let stale: Vec<i64> = sqlx::query_scalar(

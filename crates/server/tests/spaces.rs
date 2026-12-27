@@ -195,6 +195,28 @@ async fn a_space_never_founded_is_swept_after_a_day() {
     );
 }
 
+/// One stored as the database went away: its maker never heard of it, and
+/// nothing here loaded it.
+#[tokio::test]
+async fn a_space_stored_unheard_of_is_swept_after_a_day_too() {
+    let (server, alice, _a) = founded().await;
+    make_home_account(&server, &alice, "alice").await;
+    sqlx::query(
+        "INSERT INTO spaces (id, creator, kind, created_at)
+         VALUES (7, $1, 1, now() - interval '25 hours')",
+    )
+    .bind(alice.id().as_bytes().as_slice())
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    server.app.spaces.sweep().await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM spaces")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
 #[tokio::test]
 async fn spaces_survive_a_restart() {
     let (server, _alice, _a, bob, _b, space) = group_with_bob().await;
