@@ -329,7 +329,9 @@ class Engine {
   }
   view() {
     const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], replicaServers: [], automod: [], webhooks: [] };
-    return JSON.stringify({ me: "me", member: true, removed: false, reading: false, ...this.clock, ...this.server, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none, ...this.community } });
+    // Those a test has its person out of (`outOf`, by space).
+    const member = !(globalThis as { outOf?: string[] }).outOf?.includes(this.space);
+    return JSON.stringify({ me: "me", member, removed: false, reading: false, ...this.clock, ...this.server, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none, ...this.community } });
   }
 }
 

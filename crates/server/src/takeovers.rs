@@ -38,15 +38,18 @@ pub async fn known(pool: &PgPool, space: u64) -> Result<Vec<pb::Takeover>, sqlx:
         .collect())
 }
 
-/// Keeps the failover of `space` this server took by log entry `entry`.
+/// Keeps the failover of `space` this server took: its own word on it, over
+/// what others said.
 pub(crate) async fn keep(
     tx: &mut sqlx::PgConnection,
     space: u64,
     taken: &pb::Takeover,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO takeovers (space, entry, copied, first) VALUES ($1, $2, $3, $4)
-         ON CONFLICT (space, entry) DO NOTHING",
+        "INSERT INTO takeovers (space, entry, copied, first, compared, trust)
+         VALUES ($1, $2, $3, $4, true, 2)
+         ON CONFLICT (space, entry) DO UPDATE
+         SET copied = EXCLUDED.copied, first = EXCLUDED.first, compared = true, trust = 2",
     )
     .bind(i(space))
     .bind(i(taken.entry))
@@ -57,17 +60,57 @@ pub(crate) async fn keep(
     Ok(())
 }
 
-/// Keeps what the hub of copy `space` told of failovers before: only of
-/// entries that are failovers in the log copied, and numbers it could hold.
+/// Lets go of what this server only heard of failovers of `space`, as it takes
+/// the conversation over: from then on it is this server's own word. What its
+/// copy showed stays ([`crate::moves`] compares it). Where the hub before
+/// `handed_over` the conversation, all that said stays, being the last word of
+/// the server its members left it to. Nothing stays that the rows contradict:
+/// the newest message is always there, if only its place, so the newest here
+/// is no older than the last id a failover left free.
+pub(crate) async fn vouch(
+    tx: &mut sqlx::PgConnection,
+    space: u64,
+    handed_over: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM takeovers WHERE space = $1 AND trust < 2
+           AND (trust < $2
+             OR first - 1 > coalesce((SELECT max(id) FROM messages WHERE space = $1), 0))",
+    )
+    .bind(i(space))
+    .bind(i16::from(!handed_over))
+    .execute(tx)
+    .await?;
+    Ok(())
+}
+
+/// Why what a hub told of failovers can't be: they are in the order of the
+/// log, each one's first id is above the one's before, and none is above
+/// `ceiling`, the highest taken from another server.
+pub(crate) fn cannot_be(told: &[pb::Takeover], ceiling: u64) -> Option<String> {
+    let rising = |w: &[pb::Takeover]| w[0].entry < w[1].entry && w[0].first < w[1].first;
+    if !told.windows(2).all(rising) || told.iter().any(|t| t.copied >= t.first) {
+        return Some("the failovers it knows of aren't in order".into());
+    }
+    let last = told.last().filter(|t| t.first - 1 > ceiling)?;
+    Some(format!(
+        "message id {} is past {ceiling}, the highest this server takes from another",
+        last.first
+    ))
+}
+
+/// Keeps what the hub of copy `space` told of failovers before, once
+/// [`cannot_be`] passed it: only of entries that are failovers in the log
+/// copied. Of one that this server took itself, it believes no ids it never
+/// gave. Whether any was news.
 pub(crate) async fn keep_told(
     tx: &mut sqlx::PgConnection,
     space: u64,
     told: &[pb::Takeover],
-) -> Result<(), ServerError> {
+    here: &str,
+) -> Result<bool, ServerError> {
+    let mut news = false;
     for t in told.iter().rev().take(MOST) {
-        if t.copied >= t.first || i64::try_from(t.first).is_err() {
-            continue;
-        }
         let entry: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT entry FROM governance_log g WHERE space = $1 AND sequence = $2
                AND NOT EXISTS (SELECT 1 FROM takeovers t WHERE t.space = $1 AND t.entry = $2)",
@@ -78,35 +121,99 @@ pub(crate) async fn keep_told(
         .await?;
         let failover = entry
             .and_then(|e| <Signed as moose_proto::Message>::decode(e.as_slice()).ok())
-            .is_some_and(|e| crate::failover::failover_move(&e).is_some());
-        if failover {
-            keep(tx, space, t).await?;
+            .and_then(|e| crate::failover::failover_move(&e));
+        let Some((_, taken)) = failover else {
+            continue;
+        };
+        if taken.to_domain == here {
+            let given: Option<i64> = sqlx::query_scalar(crate::moves::LAST_ID_GIVEN)
+                .fetch_one(&mut *tx)
+                .await?;
+            if t.first - 1 > given.unwrap_or(0) as u64 {
+                continue;
+            }
         }
+        sqlx::query("INSERT INTO takeovers (space, entry, copied, first) VALUES ($1, $2, $3, $4)")
+            .bind(i(space))
+            .bind(i(t.entry))
+            .bind(i(t.copied))
+            .bind(i(t.first))
+            .execute(&mut *tx)
+            .await?;
+        news = true;
     }
-    Ok(())
+    Ok(news)
 }
 
-/// Refuses message id `id` of `space` where it isn't stored here and a
-/// failover lost it: the hub before may have given it, no later one will.
+/// Refuses message id `id` of `space` where a failover lost it ([`lost`]).
 pub(crate) async fn refuse_lost(
     conn: &mut sqlx::PgConnection,
     space: i64,
     id: i64,
 ) -> Result<Result<(), ApiError>, sqlx::Error> {
-    let lost: bool = sqlx::query_scalar(
+    Ok(if lost(conn, space, id).await? {
+        Err(was_lost())
+    } else {
+        Ok(())
+    })
+}
+
+pub(crate) fn was_lost() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotFound,
+        "This message was lost when the conversation moved to another server.",
+    )
+}
+
+/// Whether message id `id` of `space` isn't stored here and a failover lost
+/// it: the hub before may have given it, no later one will.
+pub(crate) async fn lost(
+    conn: &mut sqlx::PgConnection,
+    space: i64,
+    id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM takeovers WHERE space = $1 AND copied < $2 AND first > $2)
-           AND NOT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)",
+           AND NOT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2 AND channel <> 0)",
     )
     .bind(space)
     .bind(id)
     .fetch_one(conn)
-    .await?;
-    Ok(if lost {
-        Err(ApiError::new(
-            ErrorCode::NotFound,
-            "This message was lost when the conversation moved to another server.",
-        ))
-    } else {
-        Ok(())
-    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failovers_told_are_in_order_and_within_what_is_taken() {
+        let of = |rows: &[(u64, u64, u64)]| -> Vec<pb::Takeover> {
+            let row = |&(entry, copied, first)| pb::Takeover {
+                entry,
+                copied,
+                first,
+            };
+            rows.iter().map(row).collect()
+        };
+        for good in [
+            &[][..],
+            &[(3, 0, 1)],
+            &[(3, 5, 100), (4, 5, 200), (9, 230, 1001)],
+        ] {
+            assert_eq!(cannot_be(&of(good), 1000), None, "{good:?}");
+        }
+        for bad in [
+            &[(3, 5, 100), (4, 5, 100)][..],
+            &[(3, 5, 200), (4, 5, 100)],
+            &[(4, 5, 100), (3, 5, 200)],
+            &[(3, 5, 100), (3, 5, 200)],
+            &[(3, 5, 5)],
+            &[(3, 0, 0)],
+            &[(3, 5, 1002)],
+            &[(3, 5, u64::MAX)],
+        ] {
+            assert!(cannot_be(&of(bad), 1000).is_some(), "{bad:?}");
+        }
+    }
 }
