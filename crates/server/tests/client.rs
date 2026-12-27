@@ -6759,6 +6759,45 @@ async fn two_members_in_a_call_share_its_frame_keys() {
     both_in_call(&mut owner_peer, &mut bob_peer, voice).await;
 }
 
+/// Bob's app joined anew, or only LiveKit lost him for a moment: his place in
+/// the group stands, and an app joined anew has nothing of it.
+#[tokio::test]
+async fn who_comes_back_to_a_call_at_once_is_in_its_group_without_a_wait() {
+    let (_server, _owner, mut a, _bob, mut b, voice) = call_with_bob().await;
+    let mut shared = both_in_call(&mut a, &mut b, voice).await;
+    let room = [a.device_key(), b.device_key()];
+    for anew in [true, false, true] {
+        println!("the app joined anew: {anew}");
+        a.room(voice, &room[..1]);
+        a.run_for(Duration::from_millis(200)).await;
+        if anew {
+            let now = b.clock();
+            b.engine.leave_call(voice, now);
+            alongside(&mut a, b.join_call(voice)).await;
+        }
+        (a.events.clear(), b.events.clear());
+        a.room(voice, &room);
+        b.room(voice, &room);
+        let began = std::time::Instant::now();
+        let (epoch, keys) = alongside(&mut a, b.keys_for(voice, &room)).await;
+        let same = alongside(&mut b, a.keys_for(voice, &room)).await;
+        assert_eq!(same, (epoch, keys));
+        assert!(epoch > shared);
+        // Where it still has the keys, the app goes on with them meanwhile.
+        let without = |e: &Event| matches!(e, Event::CallKeys { keys, .. } if keys.is_empty());
+        assert!(anew || !b.events.iter().any(without));
+        assert!(began.elapsed() < Duration::from_millis(moose_client::ADD_WAIT_MS / 2));
+        shared = epoch;
+        // And that is all: nobody is added again and again.
+        alongside(&mut a, b.run_for(Duration::from_secs(4))).await;
+        let after = |p: &Peer| {
+            let keys = |e: &Event| matches!(e, Event::CallKeys { epoch, .. } if *epoch > shared);
+            p.events.iter().any(keys)
+        };
+        assert!(!after(&a) && !after(&b));
+    }
+}
+
 #[tokio::test]
 async fn a_device_the_room_does_not_list_is_never_added() {
     let (server, _owner, mut owner_peer, _bob, mut bob_peer, voice) = call_with_bob().await;
@@ -10563,6 +10602,41 @@ async fn a_webhook_takes_posts_only_with_its_current_token() {
         statuses.push(post_hook(&server, id, b"second token", r#"{"content":"spam"}"#).await);
     }
     assert!(statuses.contains(&429), "{statuses:?}");
+}
+
+#[tokio::test]
+async fn no_more_posts_wait_than_may_when_many_come_at_once() {
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let id = made_webhook(&mut owner_peer, general, b"token").await;
+    sqlx::query(
+        "INSERT INTO webhook_posts (webhook, channel, content, received_at)
+         SELECT $1, $2, 'x', extract(epoch FROM now())::bigint FROM generate_series(1, 99)",
+    )
+    .bind(id as i64)
+    .bind(general as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    // Holds every post back until all of them are there.
+    let mut held = server.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE webhook_posts IN SHARE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let posts = futures_util::future::join_all(
+        (0..8).map(|_| post_hook(&server, id, b"token", r#"{"content":"x"}"#)),
+    );
+    let let_go = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        held.commit().await.unwrap();
+    };
+    let (statuses, ()) = tokio::join!(posts, let_go);
+    let taken = statuses.iter().filter(|s| **s == 204).count();
+    assert_eq!(
+        (taken, waiting_posts(&server).await),
+        (1, 100),
+        "{statuses:?}"
+    );
 }
 
 /// Whoever made a webhook knows its address, so it is a way in for them.

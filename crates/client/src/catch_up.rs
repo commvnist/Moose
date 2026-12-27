@@ -48,6 +48,10 @@ pub const MAX_MEMBER_ENTRIES: u64 = 500;
 /// Requests for entries answered per connection; past this, requests are
 /// left unanswered (each answer is a stored message of up to 40 KiB).
 const MAX_ANSWERS: usize = 256;
+/// How long the server may take to order each entry given back to it (ms),
+/// also while it asks to slow down: past this the catch-up ends as when the
+/// sender supplies nothing, and what later messages name is looked at.
+const GIVEN_BACK_WAIT_MS: u64 = 60_000;
 /// Server failures retried before one counts as a refusal, and the first
 /// wait before a retry (ms), tripled for each (1 s, 3 s, 9 s).
 pub(crate) const MAX_TRIES: u32 = 3;
@@ -95,8 +99,9 @@ enum Stage {
     Server,
     /// Waiting for the sender's entries until this time (ms).
     Member { until_ms: u64 },
-    /// Giving the server the entries it lacked.
-    Resubmitting,
+    /// Giving the server the entries it lacked: `entry` now, whose answer is
+    /// waited for until `until_ms`.
+    Resubmitting { until_ms: u64, entry: Signed },
     /// The server refused one: fetching again to see whether it now
     /// supplies another entry in its place.
     Verifying,
@@ -412,7 +417,6 @@ impl Engine {
                 // can't be the community's.
                 return self.unreached();
             }
-            current.stage = Stage::Resubmitting;
             current.resubmit = chain.entries().iter().cloned().collect();
             return self.resubmit_next();
         }
@@ -443,6 +447,10 @@ impl Engine {
         let Some(h) = Heard::gossiped(&entry).ok() else {
             return self.unreached();
         };
+        current.stage = Stage::Resubmitting {
+            until_ms: self.now_ms + GIVEN_BACK_WAIT_MS,
+            entry: entry.clone(),
+        };
         let vouch = sign_vouch(&self.keys.identity, community, h.sequence, h.hash, self.now);
         self.request(
             Pending::Relay(entry.clone()),
@@ -462,7 +470,17 @@ impl Engine {
     pub(crate) fn relayed(&mut self, entry: &Signed) {
         let changed = self.take_entry(entry);
         self.after_entry(changed);
-        self.resubmit_next();
+        if self.gives_back(entry) {
+            self.resubmit_next();
+        }
+    }
+
+    /// Whether the catch-up under way waits for the server's answer to
+    /// `entry`, given back to it.
+    pub(crate) fn gives_back(&self, entry: &Signed) -> bool {
+        self.gossip.current.as_ref().is_some_and(
+            |c| matches!(&c.stage, Stage::Resubmitting { entry: asked, .. } if asked == entry),
+        )
     }
 
     /// Whether an honest server may refuse `entry`, given back on top of
@@ -510,6 +528,10 @@ impl Engine {
     /// error that says nothing of the entry (the server failing) is tried
     /// again.
     pub(crate) fn relay_refused(&mut self, entry: &Signed, code: ErrorCode) {
+        // Answered after the wait for it ended.
+        if !self.gives_back(entry) {
+            return;
+        }
         // Another entry in its place is fetched, and a failure tried again,
         // as for any.
         if !matches!(code, ErrorCode::StaleHead | ErrorCode::Internal) && self.may_be_refused(entry)
@@ -572,11 +594,13 @@ impl Engine {
         self.next_catch_up();
     }
 
-    /// When the sender's answer is due (ms), if one is awaited.
+    /// When the answer awaited is due, or the server is tried again (ms).
     pub(crate) fn catch_up_wakeup(&self) -> Option<u64> {
         match self.gossip.current.as_ref()?.stage {
-            Stage::Member { until_ms } | Stage::Retrying { until_ms, .. } => Some(until_ms),
-            _ => None,
+            Stage::Member { until_ms }
+            | Stage::Resubmitting { until_ms, .. }
+            | Stage::Retrying { until_ms, .. } => Some(until_ms),
+            Stage::Server | Stage::Verifying => None,
         }
     }
 
@@ -590,11 +614,12 @@ impl Engine {
         let Some(current) = &mut self.gossip.current else {
             return;
         };
-        match std::mem::replace(&mut current.stage, Stage::Resubmitting) {
+        match std::mem::replace(&mut current.stage, Stage::Server) {
             Stage::Member { .. } => {
                 self.gossip.silent.insert(current.head.device);
                 self.unreached();
             }
+            Stage::Resubmitting { .. } => self.unreached(),
             Stage::Retrying {
                 retry: Retry::Relay(entry),
                 ..

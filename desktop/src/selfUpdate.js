@@ -350,7 +350,7 @@ export function selfUpdate(installs, on) {
       return { hidden: before, leaving };
     },
     async check() {
-      if (!leaving && Date.now() - askedAt >= DAY_MS) await look();
+      if (!leaving && Math.abs(Date.now() - askedAt) >= DAY_MS) await look();
       tell();
     },
     tell,

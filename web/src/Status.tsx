@@ -2,7 +2,7 @@
 // name, and where someone sets their own. What is chosen applies in the
 // worker, for all of the account's devices (statuses.ts).
 
-import { useId, useRef, useState, useSyncExternalStore, type FormEvent, type RefObject } from "react";
+import { useId, useRef, useState, type FormEvent, type RefObject } from "react";
 import { useBlocked } from "./Blocking";
 import { visible } from "./clean";
 import { time } from "./dates";
@@ -12,6 +12,7 @@ import { useProfile } from "./profiles";
 import type { Member } from "./protocol";
 import { client, profiles } from "./session";
 import { openSettings } from "./Settings";
+import { sliceOf } from "./slice";
 import {
   DND_ENDINGS,
   LINE_ENDINGS,
@@ -38,7 +39,7 @@ import "./status.css";
 
 const own = () => client.screen()?.status ?? null;
 /// This account's own status; null without an account.
-export const useOwnStatus = () => useSyncExternalStore(client.subscribeScreen, own);
+export const useOwnStatus = sliceOf(own);
 /// Whether nothing may sound or ring now.
 export const isDndNow = () => isDnd(own());
 

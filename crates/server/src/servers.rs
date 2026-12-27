@@ -302,7 +302,10 @@ pub fn public_address(ip: IpAddr) -> bool {
                 || (s[0] & 0xfe00) == 0xfc00 // unique local
                 || (s[0] & 0xffc0) == 0xfe80 // link-local
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                || (s[0] & 0xffc0) == 0xfec0 // site-local
                 || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64, an IPv4 address in disguise
+                || s[0] == 0x2002 // 6to4, the same
+                || (s[0] == 0x2001 && s[1] == 0) // Teredo, the same
                 || s[..6] == [0, 0, 0, 0, 0, 0]) // IPv4-compatible
         }
     }
@@ -1586,6 +1589,10 @@ mod tests {
             "::ffff:10.0.0.1",
             "64:ff9b::a00:1",
             "::7f00:1",
+            "2002:7f00:1::1",
+            "2002:c0a8:101::1",
+            "2001:0:7f00:1::1",
+            "fec0::1",
         ] {
             assert!(!public_address(private.parse().unwrap()), "{private}");
         }

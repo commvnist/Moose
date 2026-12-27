@@ -168,15 +168,18 @@ export const anyDoorOf = (host: string): string | null => {
   return w ? (w.door ?? w.offered ?? w.spares[0] ?? w.guest ?? null) : null;
 };
 
+/// Whether `host` itself turned `door` down, rather than not answering.
+export const isRefused = (host: string, door: string): boolean => ways.get(host)?.refused.has(door) ?? false;
+
 // -- Getting in ------------------------------------------------------------------
 
 /// Asks whether `door` leads to `host`, which renews a browser's cookie there
-/// too; null where the server can't be reached.
+/// too; null where the server can't be reached or is too busy to say.
 async function enters(host: string, door: string): Promise<boolean | null> {
   const signal = AbortSignal.timeout(ENTER_MS);
   try {
     const { status } = await globalThis.fetch(`${originOf(host)}/${door}/enter`, { cache: "no-store", signal });
-    return status === 204 ? true : status >= 500 ? null : false;
+    return status === 204 ? true : status === 429 || status >= 500 ? null : false;
   } catch {
     // Too slow to say.
     if (signal.aborted) return null;
@@ -385,7 +388,8 @@ async function heard(url: string, init: RequestInit = {}): Promise<Response> {
   };
   const response = await within(globalThis.fetch(url, { ...init, signal: over.signal }), QUIET_MS + (bytesOf(init.body) / SLOWEST) * 1000);
   const { status, statusText, headers } = response;
-  if (!response.body || status === 204) return response;
+  // As in `bounded`: these have no body, whatever the browser gives.
+  if (!response.body || [204, 205, 304].includes(status)) return response;
   const from = response.body.getReader();
   const body = new ReadableStream<Uint8Array<ArrayBuffer>>(
     {
@@ -417,13 +421,37 @@ export function socketAt(host: string): string {
   return (w?.through && w.door ? behindDoor(plain, w.door) : plain).replace(/^http/, "ws");
 }
 
+/// The most an answer may hold that isn't a file, which is read to its own
+/// size: far more than any does.
+const MOST_ANSWERED = 64 * 1024 * 1024;
+
+/// `response`, which breaks off once it runs past `MOST_ANSWERED`.
+function bounded(response: Response): Response {
+  // Chromium gives one that can't have a body an empty one, which no new
+  // answer of that status takes.
+  if (!response.body || [204, 205, 304].includes(response.status)) return response;
+  let left = MOST_ANSWERED;
+  const counted = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+    transform(chunk, on) {
+      left -= chunk.byteLength;
+      if (left < 0) on.error(new TypeError("the answer is too long"));
+      else on.enqueue(chunk);
+    },
+  });
+  const { status, statusText, headers } = response;
+  return new Response(response.body.pipeThrough(counted), { status, statusText, headers });
+}
+
 /// The global `fetch`, for Moose's servers: through the door where one leads
 /// in. What a private server's wall answered never counts as the server's:
 /// the request goes again through a newer door, or fails with `ShutOut`.
 export async function fetch(url: string, init?: RequestInit): Promise<Response> {
-  const { host } = new URL(url, location.origin);
+  const { host, pathname } = new URL(url, location.origin);
   const door = await enter(host);
-  const send = (by: string | null) => heard(by ? behindDoor(url, by) : url, init);
+  const send = async (by: string | null) => {
+    const response = await heard(by ? behindDoor(url, by) : url, init);
+    return pathname.includes("/v1/media/") ? response : bounded(response);
+  };
   let response: Response | null = null;
   let failure: unknown = null;
   try {

@@ -27,8 +27,8 @@ import {
   webContents,
 } from "electron";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
+import { accessSync, constants, existsSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -38,7 +38,8 @@ import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { isAppOrigin, isAppPage, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf } from "./setup/routes.js";
 import { freeSpace } from "./space.js";
-import { LEAST, sizeOn } from "./size.js";
+import { inSight, LEAST, sizeOn } from "./size.js";
+import { patiently } from "./patience.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
 import { makePreview, pinnedFetch } from "./preview.js";
 import { FILE_MS, Installs, ownFile, UPDATED_ARG } from "./install.js";
@@ -198,14 +199,15 @@ async function loadState() {
   for (const origin of servers) appOrigins.add(origin);
 }
 
-/// Saves run one after another, each written whole beside the file and
-/// then renamed over it, so a crash mid-write keeps the previous list.
+/// Saves run one after another, each written whole beside the file, to the
+/// disk itself, and then renamed over it, so that a crash mid-write or a
+/// computer that loses its power keeps the previous list.
 let saving = Promise.resolve();
 
 function saveState() {
   const text = JSON.stringify({ servers, closeToTray, toldVersion, theme });
   saving = saving
-    .then(() => writeFile(`${statePath()}.tmp`, text))
+    .then(() => writeFile(`${statePath()}.tmp`, text, { flush: true }))
     .then(() => rename(`${statePath()}.tmp`, statePath()))
     .catch((error) => console.error(`couldn't save the servers and settings (${statePath()}): ${error}`));
 }
@@ -543,7 +545,11 @@ function guard(/** @type {Electron.WebContents} */ contents) {
     openOutside(url);
     return { action: "deny" };
   });
-  contents.on("did-create-window", (window, { url }) => moves.set(window.webContents, new URL(url).href));
+  contents.on("did-create-window", (window, { url }) => {
+    moves.set(window.webContents, new URL(url).href);
+    // Without its page it is an empty window, and the page that opened it waits until it is closed.
+    window.webContents.on("render-process-gone", () => setImmediate(() => window.isDestroyed() || window.destroy()));
+  });
   contents.on("will-attach-webview", (event) => event.preventDefault());
   // A link holds secrets, so only its server is named.
   contents.on("did-fail-load", (_event, code, reason, href, isMainFrame) => {
@@ -597,7 +603,7 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
       const file = isAppPage(url) || isMovePage(url) ? web.get("/index.html") : web.get(url.pathname);
       if (file) return respond(file, appHeaders(url));
     }
-    return ses.fetch(request, { bypassCustomProtocolHandlers: true });
+    return patiently((asked, more) => ses.fetch(asked, { ...more, bypassCustomProtocolHandlers: true }), request);
   };
   ses.protocol.handle("https", handle);
   ses.protocol.handle("http", handle);
@@ -776,13 +782,42 @@ ipcMain.handle("moose:forget-server", (event, /** @type {unknown} */ origin) => 
   if (from && from.protocol === "moose-app:" && from.host === "setup" && typeof origin === "string") forgetServer(origin);
 });
 
+/// How exactly a disk keeps a file's time, at worst (FAT).
+const FILE_TIME_MS = 2_000;
+
+/// A file couldn't be written to its end, as on a full disk. What is there of
+/// it goes, as by its name it would pass for the whole.
+async function notSaved(/** @type {string} */ file, /** @type {number} */ since) {
+  try {
+    // Not one from before, which it couldn't even begin to replace.
+    if (file && (await stat(file)).mtimeMs >= since) await rm(file);
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") console.error(`couldn't remove a file that was saved only in part: ${error}`);
+  }
+  await dialog.showMessageBox({
+    type: "warning",
+    buttons: ["OK"],
+    message: file ? `${path.basename(file)} wasn't saved` : "The file wasn't saved",
+    detail: "The disk may be full, or the folder may not be there any more. Make room or choose another folder, and save it again.",
+  });
+}
+
+/// The screen the window was on may be gone since it was hidden.
+function toSight(/** @type {BrowserWindow} */ window) {
+  if (inSight(window.getBounds(), screen.getAllDisplays().map((one) => one.bounds))) return;
+  const { x, y } = screen.getPrimaryDisplay().workArea;
+  window.setPosition(x, y);
+}
+
 /// The page asked to come to the front, as when a notification is clicked:
 /// for that Chromium only raises a window, and not one that is in the tray.
 ipcMain.handle("moose:to-front", (event) => {
   if (pageOrigin(event.senderFrame, event.sender.mainFrame, appOrigins) === null) return;
   const window = BrowserWindow.fromWebContents(event.sender);
-  if (window?.isMinimized()) window.restore();
-  window?.show();
+  if (!window) return;
+  if (window.isMinimized()) window.restore();
+  toSight(window);
+  window.show();
 });
 
 const idle = idleClock(powerMonitor, { wayland: process.platform === "linux" && (process.env.XDG_SESSION_TYPE === "wayland" || !!process.env.WAYLAND_DISPLAY) });
@@ -952,8 +987,26 @@ protocol.registerSchemesAsPrivileged([{ scheme: "moose-app", privileges: { stand
 app.enableSandbox();
 if (process.platform === "win32" && app.isPackaged) app.setAppUserModelId(WINDOWS_ID);
 
+// Whoever read what the app says may be gone, as a terminal that was closed:
+// each line would then be an error, told in a dialog.
+for (const out of [process.stdout, process.stderr]) out.on("error", () => {});
+
 if (!app.requestSingleInstanceLock()) {
-  app.quit();
+  // Not only where the app runs already: also where it can't write its own folder.
+  const folder = app.getPath("userData");
+  let mine = true;
+  try {
+    accessSync(folder, constants.W_OK);
+  } catch {
+    mine = false;
+  }
+  if (mine) app.quit();
+  else {
+    void app.whenReady().then(() => {
+      dialog.showErrorBox(`${APP} couldn't start`, `It can't write to its own folder, ${folder}. Give yourself the right to write there, then open ${APP} again.`);
+      app.quit();
+    });
+  }
 } else {
   /** @type {BrowserWindow | null} */
   let win = null;
@@ -983,6 +1036,7 @@ if (!app.requestSingleInstanceLock()) {
     // One that ended twice while hidden (`pageEnded`) isn't waited for any longer.
     win.on("show", () => win?.webContents.isCrashed() && win.webContents.reload());
     win.webContents.on("render-process-gone", (_event, { reason }) => pageEnded(reason));
+    askWhileHung(win);
     // The page counted them, and another starts anew: one of another server, or the setup page, which has none.
     win.webContents.on("did-navigate", () => showUnread(0));
     const stayHidden = hidden && !opened;
@@ -1015,7 +1069,7 @@ if (!app.requestSingleInstanceLock()) {
   const pageEnded = (/** @type {string} */ reason) => {
     if (quitting) return;
     console.error(`the page ended: ${reason}`);
-    const again = Date.now() - endedAt < 60_000;
+    const again = Math.abs(Date.now() - endedAt) < 60_000;
     endedAt = Date.now();
     const reload = () => win?.webContents.isCrashed() && win.webContents.reload();
     if (!again) return void setImmediate(reload);
@@ -1031,6 +1085,44 @@ if (!app.requestSingleInstanceLock()) {
       })
       .then(({ response }) => (response === 0 ? reload() : app.quit()));
   };
+  /// The page hangs, and takes nothing the person does, "Reload" in the menu
+  /// included: they are asked, and asked again while it goes on.
+  const askWhileHung = (/** @type {BrowserWindow} */ over) => {
+    const contents = over.webContents;
+    /// Ends the question once the page is there again.
+    /** @type {AbortController | null} */
+    let hung = null;
+    const ask = async (/** @type {AbortController} */ now) => {
+      if (now.signal.aborted || quitting) return;
+      const { response } = await dialog.showMessageBox(over, {
+        type: "warning",
+        buttons: ["Open Again", "Wait"],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+        message: `${APP} isn't responding`,
+        detail: "You can wait, or open the page again. That ends a call you're in. What was sent is safe.",
+        signal: now.signal,
+      });
+      if (now.signal.aborted) return;
+      if (response === 1) return void setTimeout(ask, 30_000, now);
+      // The person's own word, so `pageEnded` needn't ask once more.
+      endedAt = 0;
+      contents.forcefullyCrashRenderer();
+    };
+    const ended = () => {
+      hung?.abort();
+      hung = null;
+    };
+    contents.on("unresponsive", () => {
+      if (hung) return;
+      hung = new AbortController();
+      void ask(hung);
+    });
+    contents.on("responsive", ended);
+    contents.on("render-process-gone", ended);
+    over.on("closed", ended);
+  };
   nativeTheme.on("updated", () => win?.setBackgroundColor(ground()));
   // Only the window's own page: one an account moves in is another server's, with a choice of its own.
   ipcMain.handle("moose:theme", (event, /** @type {unknown} */ chosen) => {
@@ -1043,6 +1135,7 @@ if (!app.requestSingleInstanceLock()) {
   reveal = () => {
     if (!win) return open(start());
     if (win.isMinimized()) win.restore();
+    toSight(win);
     win.show();
     win.focus();
   };
@@ -1056,7 +1149,8 @@ if (!app.requestSingleInstanceLock()) {
   let askedAt = 0;
   const checkUpdate = async () => {
     if (updates) return updates.check();
-    if (Date.now() - askedAt < 24 * 3600_000) return;
+    // Either way: the clock may have been set back since.
+    if (Math.abs(Date.now() - askedAt) < 24 * 3600_000) return;
     try {
       newer = newerVersion(await newestRelease(), app.getVersion());
       askedAt = Date.now();
@@ -1147,6 +1241,7 @@ if (!app.requestSingleInstanceLock()) {
       // Asked by Electron, as a dialog of ours that waits here would hold up
       // every request of the page until it is answered.
       item.setSaveDialogOptions({ title: "Save File", defaultPath: path.join(app.getPath("downloads"), item.getFilename()) });
+      item.once("done", (_event, state) => state === "interrupted" && !quitting && void notSaved(item.getSavePath(), item.getStartTime() * 1000 - FILE_TIME_MS));
     });
   });
   app.on("second-instance", (_event, argv) => {

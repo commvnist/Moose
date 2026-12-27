@@ -80,6 +80,12 @@ class Engine {
 
   constructor(readonly space: string) {}
 
+  /// The server gives the number a test has it give (`spaceGiven`).
+  create_space() {
+    this.events.push({ type: "spaceCreated", space: (globalThis as { spaceGiven?: string }).spaceGiven ?? "50" });
+  }
+  resume_setup() {}
+
   changes_waiting() {
     return 0;
   }
@@ -179,6 +185,10 @@ class Engine {
     return JSON.stringify({ served: true, hidden: null });
   }
   sign_in_only() {}
+  /// Nobody here shows an address asked about.
+  claims() {
+    return "[]";
+  }
   disconnected() {}
   open_space() {}
   tick() {}
@@ -192,6 +202,11 @@ class Engine {
   }
   inherit_names_keys() {}
   relay_through() {}
+  /// The threads asked for, by their first message, each time.
+  threads: number[] = [];
+  load_thread(_channel: number, root: number) {
+    this.threads.push(root);
+  }
   /// The messages asked for by id, each time.
   asked: number[][] = [];
   load_messages(_channel: number, ids: string) {
@@ -314,7 +329,7 @@ function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "idles" || name === "asked" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
+      if (name === "texts" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");
@@ -352,10 +367,14 @@ export default async () => {
     throw new TypeError("Failed to fetch");
   }
 };
-/// The document after a key change, which isn't empty, is another identity's.
+/// The document after a key change, which isn't empty, is another identity's:
+/// the one a test names (`published`), with what else it says; or it is of
+/// whom a test says (`people`, by its text).
 export const identity_of = (document?: Uint8Array) => {
+  const person = (globalThis as { people?: Record<string, object> }).people?.[new TextDecoder().decode(document)];
+  if (person) return JSON.stringify(person);
   const identity = document?.length ? "me, new keys" : "me";
-  return JSON.stringify({ identity, hex: identity });
+  return JSON.stringify({ identity, hex: identity, ...(document?.length ? (globalThis as { published?: object }).published : {}) });
 };
 /// Says what a test has the document say (`documents`, by its text), and
 /// counts itself (`documentsRead`), both where the worker's code can reach.
@@ -382,11 +401,13 @@ export const attachment_sealed_len = (size: number) => size + 16 * Math.max(1, M
 export const attachment_fetch_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
 export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });
 export const public_key_of = () => "device";
+export const recovery_public = (key: string) => `public of ${key}`;
 /// What is sealed can be read by a test, and by the worker again.
 const readable = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringify(of)))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
 const readAgain = (text: string) => JSON.parse(decodeURIComponent(escape(atob(text.replaceAll("-", "+").replaceAll("_", "/")))));
 export const vault_seal = (_key: string, _item: string, text: Uint8Array) => readable(new TextDecoder().decode(text));
 export const vault_open = (_key: string, _item: string, sealed: string) => new TextEncoder().encode(readAgain(sealed));
+export const open_inbox_item = (_identity: string, item: string) => JSON.stringify(readAgain(item));
 export const inbox_item = (_identity: string, id: string, recipient: string, _now: number, kind: string, door?: string) =>
   readable({ id, recipient, kind: JSON.parse(kind), door: door ?? null });
 /// A card is its own JSON.
@@ -409,4 +430,24 @@ export const merge_entries = (one: string, other: string, key: string) => {
   const at = (e?: Record<string, any>) => (e ? Math.max(e.addedAt ?? 0, e.removedAt ?? 0) : -1);
   for (const e of [...JSON.parse(one), ...JSON.parse(other)]) if (at(e) > at(all.get(e[key]))) all.set(e[key], e);
   return JSON.stringify([...all.values()]);
+};
+
+export const names_meant = (typed: string) => JSON.stringify([typed]);
+export const new_device = () => JSON.stringify({ deviceSeed: "seed", deviceKey: "device" });
+export class PasswordRegistration {
+  request = "a request";
+  finish() {
+    return JSON.stringify({ upload: "an upload", exportKey: "an export key" });
+  }
+  free() {}
+}
+export const recovery_order = () => "an order";
+export const wrap_for_recovery = () => "AAAA";
+export const unwrap_for_recovery = () => "a vault key";
+export const recovery_account = (key: string, home: string, name: string, identity: string, number: number) =>
+  readable({ by: key, home, name, identity, number });
+export const recovery_account_read = (key: string, said: string) => {
+  const { by, forged, ...account } = readAgain(said);
+  if (forged) throw new Error("nobody said so");
+  return JSON.stringify(by === key ? account : null);
 };

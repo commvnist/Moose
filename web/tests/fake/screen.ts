@@ -16,6 +16,7 @@ export function baseScreen(): Screen {
     former: {},
     badges: {},
     loaded: {},
+    goneThread: null,
     pins: {},
     pending: [],
     uploads: [],

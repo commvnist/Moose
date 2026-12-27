@@ -186,6 +186,9 @@ const WELCOME_SEARCH: u64 = 20;
 /// Messages kept per channel while its group can't open them yet; past
 /// this the oldest are dropped (history brings them back once it can).
 const MAX_EARLY: usize = 500;
+/// Channels the log doesn't have of which messages are kept: their entries
+/// are on their way, or never come.
+const MAX_UNKNOWN_CHANNELS: usize = 16;
 /// A keyring request found in history is answered if the server ordered it
 /// at most this long ago (seconds). A requester keeps the secret that opens
 /// the answer only for its connection and asks again on its next one, so
@@ -4269,8 +4272,12 @@ impl Engine {
 
     /// Whether the send `pending`, to go again, carries an edit's words
     /// though its message was deleted since: it doesn't, and what is queued
-    /// goes on without it.
+    /// goes on without it. Or whether it gives back an entry the catch-up
+    /// no longer waits for.
     fn taken_back_since(&mut self, pending: &Pending) -> bool {
+        if let Pending::Relay(entry) = pending {
+            return !self.gives_back(entry);
+        }
         let Pending::Send {
             channel,
             slot,
@@ -4859,11 +4866,14 @@ impl Engine {
                 && self.opening(post.channel).is_none()
                 && !self.waits_for_owner(post.channel)
                 && community.may_relay(&me, post.webhook, self.now);
+            if !ours {
+                continue;
+            }
             let ch = self.channels.entry(post.channel).or_default();
             let queued = ch.outbox.iter().any(
                 |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
             );
-            if ours && !queued {
+            if !queued {
                 ch.outbox.push_back(Outgoing::Text(Queued {
                     lasting: Lasting::text(community.message_timer),
                     ..Queued::relaying(&post)
@@ -6972,7 +6982,7 @@ impl Engine {
 
     fn entries(&mut self, e: pb::Entries) {
         self.fetching_entries = false;
-        let got = e.entries.len();
+        let held = self.log.len();
         for entry in &e.entries {
             let _ = self.take_entry(entry);
             if self.wrong_community {
@@ -6984,8 +6994,14 @@ impl Engine {
             (None, Some(_)) => true,
             _ => false,
         };
-        if behind && got > 0 {
+        // Asked on only from further on: entries that don't bring the log on
+        // would come again just so.
+        if behind && self.log.len() > held {
             return self.fetch_entries();
+        }
+        // Fetched again once the groups have their names.
+        if behind && self.naming.is_some() {
+            return;
         }
         if let Some(side) = self.pending_side.take()
             && self.give_way(side)
@@ -7026,18 +7042,11 @@ impl Engine {
         let Some(from) = side.refused.as_ref().or(side.entries.first()) else {
             return false;
         };
-        let Some((base, previous_hash)) = decode_entry(from).and_then(|e| {
-            Some((
-                usize::try_from(e.sequence.checked_sub(1)?).ok()?,
-                e.previous_hash,
-            ))
+        let Some((base, reaches, previous_hash)) = decode_entry(from).and_then(|e| {
+            let (base, reaches) = split_at::<usize>(e.sequence, side.refused.is_some())?;
+            Some((base, reaches, e.previous_hash))
         }) else {
             return false;
-        };
-        let reaches = if side.refused.is_some() {
-            base + 1
-        } else {
-            base
         };
         if self.log.len() <= reaches {
             // Settled once the log reaches the split.
@@ -7847,7 +7856,12 @@ impl Engine {
                     self.moved_on(slot);
                 }
                 // A notice that only names a device to add ranks no one.
-                if let Some(slot) = slot.filter(|_| !b.ranked.is_empty()) {
+                let most = self.community.as_ref().map_or(0, |c| c.channels.len());
+                let room = self.slots.len() < most + MAX_UNKNOWN_CHANNELS;
+                if let Some(slot) = slot
+                    .filter(|_| !b.ranked.is_empty())
+                    .filter(|slot| room || self.slots.contains_key(slot))
+                {
                     let ranked = b
                         .ranked
                         .iter()
@@ -9683,11 +9697,27 @@ impl Engine {
 
     // -- Messages -------------------------------------------------------------
 
+    /// Whether anything is kept of `channel`: of each the log has, and of a
+    /// few it may be about to bring.
+    fn has_room_for(&self, channel: Id) -> bool {
+        let known = |id: &Id| {
+            self.community
+                .as_ref()
+                .is_some_and(|c| c.channels.contains_key(id))
+        };
+        self.channels.contains_key(&channel)
+            || known(&channel)
+            || self.channels.keys().filter(|&id| !known(id)).count() < MAX_UNKNOWN_CHANNELS
+    }
+
     /// Opens a message as it arrives. One the group can't open yet waits
     /// for the group to catch up, once (`wait`), and on while another look
     /// at the group's commits is due; after that it is dropped.
     fn arrived(&mut self, m: pb::StoredMessage, wait: bool) {
         let channel = m.channel;
+        if !self.has_room_for(channel) {
+            return;
+        }
         let slot = self.slot_of(channel);
         let newest = slot.map_or(0, |s| self.slot_newest(s));
         let may_read_history = self.reads_history(channel);
@@ -10033,20 +10063,20 @@ impl Engine {
         if let (Some(newest), Some(oldest)) = (newest, oldest) {
             back.empty = match back.empty {
                 _ if shown > 0 || !empty => None,
-                None => Some((newest + 1, oldest)),
+                None => Some((newest.saturating_add(1), oldest)),
                 Some((before, _)) => Some((before, oldest)),
             };
         }
         let mut next = oldest;
         let known = self.channels.entry(channel).or_default().empty;
         if let (Some(before), Some((top, end))) = (&mut next, known)
-            && (end + 1..=top).contains(before)
+            && (end.saturating_add(1)..=top).contains(before)
         {
             back.empty = Some((back.empty.map_or(top, |(b, _)| b.max(top)), end));
             *before = end;
         }
         if let Some((before, oldest)) = back.empty
-            && known.is_none_or(|(b, o)| before - oldest > b - o)
+            && known.is_none_or(|(b, o)| before.saturating_sub(oldest) > b.saturating_sub(o))
         {
             self.channels.entry(channel).or_default().empty = back.empty;
             self.keep(Keep::Soon);
@@ -10456,6 +10486,16 @@ fn may_lack_key(group: &Group, channel: Id, m: &pb::StoredMessage) -> bool {
         && !group.holds_confirmed_key(channel, m.epoch)
 }
 
+/// Where a log splits whose other side starts with the entry `sequence`:
+/// the index of the last entry both sides have, and the one this log has to
+/// reach to be judged, which is one more where it must hold what was
+/// `refused`. None for a sequence no log on this device could reach.
+fn split_at<N: TryFrom<u64>>(sequence: u64, refused: bool) -> Option<(N, N)> {
+    let base = sequence.checked_sub(1)?;
+    let reaches = base + u64::from(refused);
+    Some((N::try_from(base).ok()?, N::try_from(reaches).ok()?))
+}
+
 fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
     if early.len() == MAX_EARLY {
         early.remove(0);
@@ -10719,6 +10759,149 @@ mod tests {
         // The 3 s join target needs the network's share left over; the
         // browser takes about twice the native time.
         assert!(result.joined_ms < 1100.0, "{result:?}");
+    }
+
+    /// The engine of a member of a community of a few entries, signed in,
+    /// with what it was built from.
+    fn member() -> (Engine, moose_core::community::BenchmarkLog) {
+        let built = moose_core::community::benchmark_log(3, 10).unwrap();
+        let state = pb::ClientState {
+            identity_seed: built.newcomer.to_seed().to_vec(),
+            device_seed: built.newcomer_device.to_seed().to_vec(),
+            document: Some(built.newcomer_document.clone()),
+            certificate: Some(built.newcomer_certificate.clone()),
+            log: built.log.clone(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut e = Engine::restore(&state, "chat.example").unwrap();
+        (e.member, e.signed_in, e.now_ms, e.now) = (true, true, T0, T0 / 1000);
+        e.take();
+        (e, built)
+    }
+
+    fn asked(frames: &[Vec<u8>]) -> Vec<(u64, Request)> {
+        let decode = |f: &Vec<u8>| {
+            let f = pb::ClientFrame::decode(f.as_slice()).unwrap();
+            (f.request_id, f.request.unwrap())
+        };
+        frames.iter().map(decode).collect()
+    }
+
+    fn answered(id: u64, result: Reply) -> Vec<u8> {
+        pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id: id,
+                result: Some(result),
+            })),
+            space: 0,
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn a_split_is_placed_only_where_a_log_can_reach() {
+        assert_eq!(split_at::<u32>(0, false), None);
+        assert_eq!(split_at::<u32>(3, false), Some((2, 2)));
+        assert_eq!(split_at::<u32>(3, true), Some((2, 3)));
+        let most = u64::from(u32::MAX);
+        assert_eq!(split_at::<u32>(most + 1, false), Some((u32::MAX, u32::MAX)));
+        assert_eq!(split_at::<u32>(most + 1, true), None);
+        assert_eq!(split_at::<u32>(u64::MAX, true), None);
+    }
+
+    #[test]
+    fn entries_that_bring_the_log_no_further_are_not_asked_for_again() {
+        let (mut e, built) = member();
+        let head = pb::Head {
+            sequence: built.state.head_sequence + 1,
+            ..Default::default()
+        };
+        e.fetch_entries();
+        let mut at = T0;
+        let mut fetches = 0;
+        for _ in 0..5 {
+            at += 1_000;
+            e.tick(at);
+            for (id, request) in asked(&e.take().0) {
+                if !matches!(request, Request::GetEntries(_)) {
+                    continue;
+                }
+                fetches += 1;
+                let old = pb::Entries {
+                    entries: vec![built.log[0].clone()],
+                    head: Some(head.clone()),
+                };
+                e.receive(&answered(id, Reply::Entries(old)), at).unwrap();
+            }
+        }
+        assert_eq!(fetches, 1);
+    }
+
+    #[test]
+    fn an_entry_given_back_that_is_never_taken_or_refused_ends_with_its_message_marked() {
+        for slow_down in [true, false] {
+            let (mut e, built) = member();
+            let entry = sign_entry(
+                &built.owner,
+                built.state.head_sequence + 1,
+                Some(built.state.head_hash),
+                T0 / 1000,
+                Change::CreateChannel(pb::CreateChannel {
+                    name: "plans".into(),
+                    ..Default::default()
+                }),
+            );
+            let device = SigningKey::generate().public();
+            e.heard(1, 5, device, entry.clone(), T0 / 1000);
+            let mut events = Vec::new();
+            let mut given_back = 0;
+            for second in 1..=90 {
+                let at = T0 + second * 1_000;
+                e.tick(at);
+                let (frames, told) = e.take();
+                events.extend(told);
+                for (id, request) in asked(&frames) {
+                    let answer = match request {
+                        Request::GetEntries(_) => Reply::Entries(pb::Entries::default()),
+                        Request::SubmitEntry(s) if s.relay.is_some() => {
+                            given_back += 1;
+                            if !slow_down {
+                                continue;
+                            }
+                            Reply::Error(pb::Error {
+                                code: ErrorCode::RateLimited.into(),
+                                ..Default::default()
+                            })
+                        }
+                        _ => continue,
+                    };
+                    e.receive(&answered(id, answer), at).unwrap();
+                }
+                let entries = vec![entry.clone()];
+                e.entries_delivered(device, pb::EntriesDelivery { entries });
+            }
+            assert!(given_back > 0);
+            assert!(e.heads_settled(), "slow down: {slow_down}");
+            let marked = Event::Notice(Notice::InvalidState { channel: 1, id: 5 });
+            assert!(events.contains(&marked), "{events:?}");
+            assert!(!events.contains(&Event::Notice(Notice::HidingChanges)));
+        }
+    }
+
+    #[test]
+    fn messages_of_channels_the_log_never_names_are_kept_for_a_few_only() {
+        let (mut e, _) = member();
+        let before = e.channels.len();
+        for channel in 1_000_000..1_000_100 {
+            let message = pb::StoredMessage {
+                id: 1,
+                channel,
+                ..Default::default()
+            };
+            e.arrived(message, true);
+        }
+        assert_eq!(e.channels.len() - before, 16);
     }
 
     #[test]

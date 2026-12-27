@@ -74,6 +74,8 @@ import init, {
   with_recovery,
   wrap_for_recovery,
   unwrap_for_recovery,
+  recovery_account,
+  recovery_account_read,
   reseal_member,
   without_device,
   take_back,
@@ -174,7 +176,7 @@ import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } f
 import { editsMessage } from "./rich";
 import { judgeStarts, risen } from "./starts";
 import { SEALED_PLACEHOLDERS, claimedName, hasUnread, lacksNames, readable, unnamedGroup, withNames } from "./names";
-import { takesNaming } from "./threads";
+import { replyCount, takesNaming } from "./threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
 import { channelPlace, FOR_GOOD, isMuted, levelIn, nextEnd, threadPlace, type PlaceEntry } from "./levels";
@@ -251,7 +253,7 @@ import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./mo
 import { P } from "./permissions";
 import { noAnswer, refusalOf } from "./refusal";
 import { SignIns, type Ordered } from "./signins";
-import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
+import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -1890,6 +1892,7 @@ function emptyScreen(host: string): Screen {
     former: {},
     badges: {},
     loaded: {},
+    goneThread: null,
     pins: {},
     pending: [],
     uploads: [],
@@ -2043,8 +2046,19 @@ interface Conn extends Wakeful {
   /// Moves to this server under way: it stays open for them, also between
   /// two questions.
   movesHere: number;
+  /// The thread the page shows, by its first message.
+  thread: OpenThread | null;
   /// A move of this community signed and not yet landed or refused.
   moveSigned: ((refused: { message: string; again: boolean } | null) => void) | null;
+}
+
+interface OpenThread {
+  channel: number;
+  root: number;
+  /// Its first message as last seen: a session made anew begins without it.
+  seen?: Pick<ChatMessage, "sender" | "ref" | "sentAt" | "serverTime" | "disappearsAfter" | "received">;
+  /// Its server, asked for it, had it no more.
+  missing?: boolean;
 }
 
 type ReplicaAnswer = Extract<EngineEvent, { type: "replicaProgress" } | { type: "replicaRefused" }>;
@@ -2638,12 +2652,14 @@ function pushNow() {
     host: active,
     servers,
     uploads: uploadsFor(active),
-    inviteLink: standing ? linkFor(withNames(standing, screen.view)) : null,
+    goneThread: c ? goneThread(c) : null,
+    inviteLink: standing && namesRoot(standing) ? linkFor(withNames(standing, screen.view)) : null,
     ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active, ownsIt(screen.view)).message } : {}),
     callCheck: saved?.servers[active]?.callCheck === true,
     recovery: unsavedRecovery(),
     recoveryState: recoveryState(),
     recoveryTyped: recoverySays() === "typed",
+    ...(saved?.accountUnsure ? { accountUnsure: true } : {}),
     wrote: saved?.wrote !== false,
     recoveryLost: copyEndUntold(),
     recoveryCopied: copies.length === 0 || copiesOpen === false ? null : copies.at(-1)!.by.startsWith("wrap/password") ? "password" : "passkey",
@@ -3613,6 +3629,11 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "ready":
         if (!screen.ready.includes(event.channel)) screen.ready.push(event.channel);
         void fetchPinned(c, event.channel);
+        // What came in it meanwhile, too.
+        if (c.thread?.channel === event.channel) {
+          engineOf(c)?.load_thread(event.channel, c.thread.root);
+          void fetchThread(c);
+        }
         changed = true;
         break;
       case "uploadReady":
@@ -3975,6 +3996,81 @@ async function fetchPinned(c: Conn, channel: number) {
   if (rest.length === 0 || !c.screen.ready.includes(channel)) return;
   for (const id of rest) wanted.add(`${c.host}#${channel}:${id}`);
   session.load_messages(channel, JSON.stringify(rest));
+  flush(c);
+}
+
+/// Whether the server has no message `id` of `channel` any more, asked for it
+/// as `session` stands. Only an empty page says so: one that this device can't
+/// open is there all the same. Asked twice, as an empty page may be the answer
+/// to something else asked before.
+async function goneAtServer(c: Conn, session: Session, channel: number, id: number): Promise<boolean> {
+  for (let time = 0; time < 2; time++) {
+    const empty = await new Promise<boolean>((resolve) => {
+      const done = (is: boolean) => {
+        clearTimeout(timer);
+        readers.delete(heard);
+        resolve(is);
+      };
+      const heard = (at: string, of: number, newest: number | null) => {
+        if (at === c.host && of === channel && (newest === null || newest === id)) done(newest === null);
+      };
+      const timer = setTimeout(() => done(false), ASKED_WAIT_MS);
+      readers.add(heard);
+      wanted.add(`${c.host}#${channel}:${id}`);
+      session.load_messages(channel, JSON.stringify([id]));
+      flush(c);
+    });
+    if (!empty || engineOf(c) !== session) return false;
+  }
+  return true;
+}
+
+const threadRoot = (c: Conn, { channel, root }: OpenThread) =>
+  [...(c.screen.messages[channel] ?? []), ...(c.screen.loaded[channel] ?? [])].find((m) => m.id === root);
+
+/// Brings the first message of the open thread where it isn't here: what this
+/// device kept, with no connection too, or else from the server once the
+/// channel can be read. A session made anew begins with the newest messages.
+async function fetchThread(c: Conn) {
+  const { thread } = c;
+  const session = engineOf(c);
+  if (!thread || !session) return;
+  const { channel, root } = thread;
+  await c.keptShown;
+  const still = () => c.thread === thread && engineOf(c) === session && !threadRoot(c, thread) && !c.dropped.has(`${channel}:${root}`);
+  const place = placeOf(c.host, c);
+  if (still() && place && history) {
+    const [m] = await history.some(place, channel, [root]).catch(() => []);
+    if (m && !m.disappeared && still()) {
+      const held = session.held(m.sender, channel, m.title ?? "", m.text) ?? null;
+      if (showBeside(c.host, c.screen, { ...m, held })) push();
+    }
+  }
+  if (c.thread === thread && engineOf(c) === session) readingOf(c.host, c, channel)?.open(root);
+  if (!still() || !c.screen.ready.includes(channel)) return;
+  if ((await goneAtServer(c, session, channel, root)) && still()) {
+    thread.missing = true;
+    push();
+  }
+}
+
+/// The open thread where its first message is known to be deleted or over.
+function goneThread(c: Conn): string | null {
+  const { thread } = c;
+  if (!thread) return null;
+  const { channel, root } = thread;
+  const m = threadRoot(c, thread);
+  if (m) {
+    thread.missing = false;
+    thread.seen = { sender: m.sender || thread.seen?.sender || "", ref: m.ref ?? thread.seen?.ref, sentAt: m.sentAt, serverTime: m.serverTime, disappearsAfter: m.disappearsAfter, received: m.received };
+  }
+  const { seen } = thread;
+  const gone = m
+    ? !!(m.deleted || m.disappeared || m.deleting)
+    : !!thread.missing ||
+      c.dropped.has(`${channel}:${root}`) ||
+      (!!seen && ((!!seen.ref && (isDeleted(seen.sender, seen.ref) || memory().hidden.has(deletionKey(seen.sender, seen.ref)))) || !!isOver(c, seen)));
+  return gone ? `${channel}:${root}` : null;
 }
 
 /// Messages asked for by id as this device may keep them without their time,
@@ -4217,7 +4313,7 @@ function received(
 ): KeptMessage | null {
   if (event.profileKey) {
     const sender = k.screen.view?.community?.members.find((m) => m.id === event.sender);
-    if (sender) learnProfileKey(sender.address, event.profileKey);
+    if (sender) void learnProfileKey(sender.address, sender.identity, event.profileKey);
   }
   if (event.deletion) {
     if (event.targetRef) takeDeletion(where, k, event.channel, event.deletion.target, event.sender, event.targetRef);
@@ -5216,6 +5312,7 @@ function newConn(host: string, into = conns, key = host): Conn {
     community: null,
     keeping: [],
     movesHere: 0,
+    thread: null,
     moveSigned: null,
   };
   into.set(key, c);
@@ -5292,6 +5389,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
     showEdits(c.host, c.screen, session);
   }
   showKept(c.host, c);
+  void fetchThread(c);
   if (c.socket) {
     const old = c.socket;
     c.socket = null;
@@ -5516,8 +5614,10 @@ function fail(c: Conn, message: string, code?: string) {
   const kept = saved?.servers[c.host];
   if (kept?.before) {
     // Joining again, refused: as it was before.
-    const { snapshot, intent } = kept.before;
+    const { snapshot, intent, at } = kept.before;
     Object.assign(kept, { snapshot, intent });
+    if (at) kept.at = at;
+    else if (at === null) delete kept.at;
     delete kept.before;
     if (BANNED.test(message)) kept.banned = true;
     c.backoff = 1000;
@@ -5825,6 +5925,21 @@ function joinAt(c: Conn, domain: string, space: string) {
   const host = hostFor(domain);
   const kept = saved?.servers[c.host];
   if (!saved || !host || !kept?.intent) return;
+  // One this device was in before, joined again or with new keys: it stays
+  // where it is kept, with its messages, and only its log's own server is
+  // followed there.
+  const root = present(saved.list).find((e) => e.server === c.host)?.root;
+  const intent = JSON.parse(kept.intent) as { root?: string; rotate?: unknown };
+  const was = kept.before || kept.inherit !== undefined || intent.rotate !== undefined;
+  if (was && (!root || !intent.root || intent.root === root)) {
+    if (kept.before && kept.before.at === undefined) kept.before.at = kept.at ?? null;
+    kept.at = { host, space };
+    kept.intent = JSON.stringify({ ...intent, ...(root && { root }) });
+    void persist();
+    hostCommunity(c, kept.at, null, kept.intent);
+    push();
+    return;
+  }
   const key = communityKey(host, space);
   const joining = c.joining;
   c.joining = null;
@@ -7232,7 +7347,7 @@ async function retrySend(key: string) {
   try {
     // By the name it was to go by: the file of one that can't be cleaned has
     // its own.
-    const files = sent.files.map((u) => ({ ...newUpload(u.where, u.channel, u.file, u.pixels), name: u.name }));
+    const files = sent.files.map((u) => ({ ...newUpload(u.where, u.channel, u.root, u.file, u.pixels), name: u.name }));
     let over = false;
     try {
       await Promise.all(files.map((u) => putUpload(u, () => over)));
@@ -7263,6 +7378,8 @@ interface Upload {
   id: string;
   where: string;
   channel: number;
+  /// The thread it was added in.
+  root?: number;
   name: string;
   type: string;
   size: number;
@@ -7323,6 +7440,7 @@ function uploadsFor(where: string): UploadChip[] {
     .map((u) => ({
       id: u.id,
       channel: u.channel,
+      ...(u.root !== undefined ? { root: u.root } : {}),
       ...unplaced(u),
       sent: u.sent,
       total: u.total,
@@ -7376,14 +7494,19 @@ function uploadAnswered(
   answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token } : { message: event.message, lost: !reaches(where) });
 }
 
+/// The names of the files that wait in the same field as `u`.
+const besides = (u: Upload) =>
+  [...uploads.values()].filter((o) => o !== u && o.where === u.where && o.channel === u.channel && o.root === u.root).map((o) => o.name);
+
 let uploadsBegun = 0;
 
-function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"], clean = false, batch: string = crypto.randomUUID()): Upload {
+function newUpload(where: string, channel: number, root: number | undefined, file: File, pixels?: Upload["pixels"], clean = false, batch: string = crypto.randomUUID()): Upload {
   const keys = JSON.parse(attachment_keys()) as { key: string; secret: string; readHash: string };
   return {
     id: crypto.randomUUID(),
     where,
     channel,
+    ...(root !== undefined ? { root } : {}),
     name: file.name || "file",
     type: file.type,
     size: file.size,
@@ -7432,9 +7555,9 @@ function refused(u: Upload): TooLarge {
 
 /// Starts sealing and uploading `file`, without its hidden data where `clean`;
 /// answers its id at once.
-async function attach(where: string, channel: number, file: File, pixels: Upload["pixels"], clean: boolean, batch?: string): Promise<string> {
+async function attach(where: string, channel: number, root: number | undefined, file: File, pixels: Upload["pixels"], clean: boolean, batch?: string): Promise<string> {
   if (!sessionOf(where)) throw new Problem("Not connected yet.");
-  const u = newUpload(where, channel, file, pixels, clean, batch);
+  const u = newUpload(where, channel, root, file, pixels, clean, batch);
   // Said at once, before minutes go into reading all of it: not of one that
   // may be small enough once its hidden data is out.
   if (tooLarge(u) && (!clean || !(await mayShrink(file)))) throw refused(u);
@@ -7453,13 +7576,12 @@ function cleanUpload(id: string, clean: boolean, batch?: string) {
   if (was.known && was.hidden !== "goes" && was.hidden !== "stuck") {
     was.clean = clean;
     if (was.hidden === "stays-camera") {
-      const taken = [...uploads.values()].filter((o) => o !== was && o.where === was.where && o.channel === was.channel).map((o) => o.name);
-      was.name = clean ? plainName(was.chosen, cameraKind(was.chosen), taken) : was.chosen.name;
+      was.name = clean ? plainName(was.chosen, cameraKind(was.chosen), besides(was)) : was.chosen.name;
     }
     return push();
   }
   // Its place in the message stays.
-  const u = { ...newUpload(was.where, was.channel, was.chosen, was.pixels, clean, batch), id, ...(was.hidden ? { hidden: "goes" as const } : {}) };
+  const u = { ...newUpload(was.where, was.channel, was.root, was.chosen, was.pixels, clean, batch), id, ...(was.hidden ? { hidden: "goes" as const } : {}) };
   uploads.set(id, u);
   abandon(was);
   push();
@@ -7483,16 +7605,15 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
   if (gone()) return true;
   u.known = true;
   if (found === null) return true;
-  const taken = () => [...uploads.values()].filter((o) => o !== u && o.where === u.where && o.channel === u.channel).map((o) => o.name);
   if (typeof found === "string") {
     u.hidden = found === "author" ? "stays-author" : "stays-camera";
     // Its name goes at least: it often is the time.
-    if (found === "camera" && u.clean) u.name = plainName(u.chosen, cameraKind(u.chosen), taken());
+    if (found === "camera" && u.clean) u.name = plainName(u.chosen, cameraKind(u.chosen), besides(u));
     return true;
   }
   u.hidden = "goes";
   if (!u.clean) return true;
-  u.name = plainName(u.chosen, found, taken());
+  u.name = plainName(u.chosen, found, besides(u));
   push();
   let file: File;
   try {
@@ -7612,9 +7733,12 @@ function removeBlob(u: Upload) {
 /// no more than that is read. Padding is cut off after opening.
 async function fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
   const f = fileSecrets.get(where, channel, message, index);
-  const host = where.includes("/") ? hostOf(where) : where;
+  // A community that moved has its files at the server it is at now.
+  const moved = where.includes("/") ? null : conns.get(where)?.community;
+  const host = where.includes("/") ? hostOf(where) : (moved?.host ?? where);
   // Its server may keep another conversation's file of the same id too.
-  const named = where.includes("/") ? `?space=${spaceOf(where)}` : "";
+  const space = where.includes("/") ? spaceOf(where) : moved && moved.space !== "0" ? moved.space : null;
+  const named = space === null ? "" : `?space=${space}`;
   if (!f) throw new Problem(UNOPENABLE);
   let expected: number;
   try {
@@ -8652,6 +8776,11 @@ async function startConversation(kind: "direct" | "group", friends: FriendEntry[
     }, 30_000);
   });
   const key = spaceKey(saved.home, space);
+  // A number in use is no new conversation's: nothing takes the place of
+  // what this device has there, and nobody is invited into it.
+  if (saved.spaces[key] || present(saved.conversations).some((e) => e.conversation === key)) {
+    throw new Problem("Your server gave the new conversation the place of one you have already. Try again in a moment.");
+  }
   const invites = friends.map(inviteFor);
   const timer = kind === "direct" ? timerForNew() : {};
   const intent = startWith(kind, name, invites, timer.timer);
@@ -8675,6 +8804,16 @@ function chosenFriends(identities: string[]): FriendEntry[] {
   return chosen;
 }
 
+/// The root of the log conversation `key` has, while it is listed or kept
+/// here: null where this device doesn't know it.
+function rootKnown(key: string): string | null {
+  const listed = present(saved!.conversations).find((e) => e.conversation === key)?.root;
+  if (listed) return listed;
+  const kept = saved!.spaces[key];
+  if (!kept) return null;
+  return findSpace(key)?.screen.view?.community?.root ?? (kept.intent ? ((JSON.parse(kept.intent) as { root?: string }).root ?? null) : null);
+}
+
 /// Joins a conversation a friend invited this account to. A direct one is
 /// the one with them from then on, but for one that is replaced already.
 /// `sentAt`: when the invite was sent, by their clock.
@@ -8688,6 +8827,11 @@ function joinConversation(from: FriendEntry, invite: Record<string, unknown>, se
   // An invite handled again, after a newer one: that one stands. And a group
   // is never one with a friend alone, whoever says so.
   if (kind === "direct" && saved.conversations.some((e) => e.conversation === key && (e.kind === "group" || (e.replaced && e.addedAt > (e.removedAt ?? 0))))) return;
+  // Nor does an invite put another log in the place of the one known there,
+  // or make the conversation with somebody else the one with them.
+  const known = rootKnown(key);
+  if (known && known !== invite.root) return;
+  if (kind === "direct" && present(saved.friends).some((f) => f.identity !== from.identity && f.dm === key)) return;
   const stays = kind === "direct" && settleDirect(from.identity, key, sentAt);
   const intent = JSON.stringify({ join: { inviteCode: invite.inviteCode }, root: invite.root });
   const kept = saved.spaces[key];
@@ -11023,6 +11167,8 @@ function setReplicas(key: string, on: boolean) {
 /// before it is asked again: a server it can't read the card of yet is
 /// left out for a minute.
 const NETWORK_KEPT_MS = 60 * 1000;
+/// How many servers of one network are looked at.
+const NETWORK_MOST = 256;
 /// Each server's network peers as it last listed them (`/v1/network`), by
 /// its connection's host, and when; asked once at a time.
 const networks = new Map<string, { at: number; servers: string[] }>();
@@ -11041,7 +11187,10 @@ function networkOf(host: string): string[] {
           cache: "no-store",
           signal: AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS),
         });
-        if (response.ok) servers = ((await response.json()) as { servers: string[] }).servers;
+        if (response.ok) {
+          const { servers: said } = (await response.json()) as { servers?: unknown };
+          servers = (Array.isArray(said) ? said : []).filter((d): d is string => typeof d === "string" && parseHost(d) !== null).slice(0, NETWORK_MOST);
+        }
       } catch (e) {
         console.warn(`moose: couldn't read ${host}'s network:`, e);
       }
@@ -11315,7 +11464,7 @@ async function inboxOnce() {
     if (!(await verified(opened.address, opened.sender))) return false;
     // Answered, or gone from the inbox, meanwhile; or shown already.
     if (inboxStrangers.has(id) && !requests.some((r) => r.id === id)) {
-      const request = { id, identity: opened.sender, hex: opened.senderHex, address: opened.address, name: opened.name, sentAt: opened.sentAt };
+      const request = { id, identity: opened.sender, hex: opened.senderHex, address: opened.address, name: personName(opened.name), sentAt: opened.sentAt };
       requests = [...requests, request].sort((a, b) => a.id - b.id);
       push();
     }
@@ -13184,6 +13333,7 @@ async function changePassword(
     const kept = shown && copies.length > 0 ? typed : undefined;
     await setPassword(token, vaultKey, next, (upload) => ({ recovery: recovery_order(typed, location.hostname, "password", upload, token) }), kept);
     await typedRecovery(shown);
+    void lockToRecovery(typed);
     return lastSight(kept);
   }
   if (passkey) {
@@ -13608,14 +13758,22 @@ async function wayShown(way: WayIn, order: "move" | "add-passkey" | "remove-pass
   }
 }
 
+/// What the recovery key says of the account at the home it moves to, for
+/// that home's vault; null where the key isn't at hand.
+let saidForMove: string | null = null;
+
 /// Has the home let this device name `host` as the account's next one.
 /// Answers false where the home can't be reached: the account then leaves
 /// without its word.
 async function moveAllow(host: string, way: WayIn): Promise<boolean> {
   if (!saved?.token) return false;
+  const to = new URL(originOf(host)).hostname;
+  // The new home's page never has the recovery key.
+  const { document } = keysOf(saved);
+  const key = "recovery" in way ? way.recovery.trim() : (unsavedRecovery() ?? "");
+  saidForMove = isRecoveryKey(key) && !saved.accountUnsure ? sayAccount(key, document, homeName(saved), null, to) : null;
   if (!(await fetch("/.well-known/moose/server", { cache: "no-store", signal: AbortSignal.timeout(HOME_TIMEOUT_MS) }).catch(() => null))) return false;
   await proveSession();
-  const to = new URL(originOf(host)).hostname;
   const response = await stillHome("POST", "/v1/account/move/allow", { to, proof: await wayShown(way, "move", to) });
   // A home up to 0.15.2 asks for nothing.
   if (response.status !== 404 && response.status !== 405) await refusal(response);
@@ -13791,6 +13949,8 @@ let keyChange: {
   /// That key, where this device has a copy of it, to be kept for the new
   /// sign-in.
   copied: string | undefined;
+  /// The recovery key that signed the change.
+  recovery: string;
   password: { registration: PasswordRegistration; password: string; response: string } | null;
 } | null = null;
 
@@ -13884,6 +14044,10 @@ async function finishKeyChange(
       sealed.push({ item, ciphertext: vault_seal(vaultKey, item, new TextEncoder().encode(text)) });
     }
     sealed.push({ item: "wrap/recovery", ciphertext: wrap_for_recovery(vaultKey, keys.document) });
+    if (!s.accountUnsure) {
+      const last = saidOfAccount(listing!.items, change.recovery);
+      sealed.push({ item: SAID_OF_ACCOUNT, ciphertext: sayAccount(change.recovery, keys.document, homeName(s), last === "wrong" ? null : last) });
+    }
     if (passkey) {
       sealed.push({
         item: await passkeyWrapItem(passkey.credentialId),
@@ -14455,6 +14619,7 @@ async function relayGet(link: Linking, slot: number): Promise<string> {
     linkEnded(link);
     let response: Response;
     let body: string;
+    const asked = Date.now();
     try {
       response = await fetch(`/v1/link/${link.id}/${slot}`, { cache: "no-store", signal: AbortSignal.timeout(RELAY_TIMEOUT_MS) });
       body = await response.text();
@@ -14462,7 +14627,11 @@ async function relayGet(link: Linking, slot: number): Promise<string> {
       throw new Problem(NOT_REACHED);
     }
     linkEnded(link);
-    if (response.status === 204) continue;
+    if (response.status === 204) {
+      // One that doesn't wait isn't asked without a pause.
+      await new Promise((resolve) => setTimeout(resolve, asked + 1000 - Date.now()));
+      continue;
+    }
     if (response.status === 404) throw new Problem(LINK_GONE);
     if (!response.ok) throw new Problem(noAnswer("Your server", response.status, "Start again on the new device."));
     return (JSON.parse(body) as { data: string }).data;
@@ -14560,11 +14729,13 @@ async function linkKept(): Promise<{ address: string } | null> {
 
 /// As the new device: signs in to the account a link sent, once the
 /// person confirmed it. A failure keeps it, so trying again finishes.
-async function linkUse(inviteCode?: string) {
-  if (saved) return linkAgain();
+/// `address`: the account they confirmed. An older link may have been
+/// answered since, by whoever saw it.
+async function linkUse(address: string, inviteCode?: string) {
+  if (saved) return linkAgain(address);
   const device = await pendingDevice();
   const account = device.linked;
-  if (!account) throw new Problem("Start linking again.");
+  if (!account || linkedAddress(account).address !== address) throw new Problem("Start linking again.", account ? "LINK_ENDED" : undefined);
   const listed = await authed(account.token, "GET", "/v1/account/vault");
   if (listed.status === 401) {
     if (device.certificate) {
@@ -14585,9 +14756,9 @@ async function linkUse(inviteCode?: string) {
 
 /// As a device that kept its account and is signed out of it: signs in to it
 /// again with what a link sent, keeping everything it has.
-async function linkAgain() {
+async function linkAgain(address: string) {
   const account = sentAgain;
-  if (!saved || !account) throw new Problem("Start linking again.");
+  if (!saved || !account || linkedAddress(account).address !== address) throw new Problem("Start linking again.");
   const listed = await authed(account.token, "GET", "/v1/account/vault");
   if (listed.status === 401) {
     sentAgain = null;
@@ -14799,6 +14970,7 @@ async function signedInBy(
   await onlyOwn(session);
   if (!saved) return;
   if (how.cameBack) saved.cameBack = how.cameBack;
+  if (how.known) delete saved.accountUnsure;
   saved.vaultKey = vaultKey;
   await signedInAgain(session.token, session.name);
 }
@@ -14829,6 +15001,9 @@ interface SignInWays {
   byPassword?: true;
   /// The recovery key that friends gave back, and the account it is of.
   cameBack?: Saved["cameBack"];
+  /// After a sign-in with the recovery key: whether the key itself or friends
+  /// showed whose account it is.
+  known?: boolean;
 }
 
 /// Goes on with the sign-in that was stopped, after reading the vault again.
@@ -14855,7 +15030,7 @@ async function signInWith(
   items: VaultItem[],
   how: SignInWays,
 ) {
-  const { inviteCode, seen, anyway, byPassword, cameBack } = how;
+  const { inviteCode, seen, anyway, byPassword, cameBack, known } = how;
   const open = (item: string, ciphertext: string) => new TextDecoder().decode(vault_open(vaultKey, item, ciphertext));
   /// What `item` holds; null where the home left it out, or gave something
   /// that doesn't open.
@@ -14976,6 +15151,7 @@ async function signInWith(
     ...(listsFrom ? { listsFrom } : {}),
     ...(byPassword ? { keyStore: byPassword } : {}),
     ...(cameBack ? { cameBack } : {}),
+    ...(known === false ? { accountUnsure: true } : {}),
     // The person was told just now.
     ...(anyway ? { olderLists: { at: Date.now(), back: false, done: true }, listsAnyway: true } : {}),
   };
@@ -15039,8 +15215,9 @@ async function underItsName<T>(asTyped: string, signIn: (name: string) => Promis
 /// Signs in with the recovery key to the account whose name was typed, for
 /// someone who has no other way in, and sets `password` as one. `identity`:
 /// the key that the friends who gave the recovery key back know the account
-/// by, as a home could have made up another of that name.
-async function signInRecovery(asTyped: string, recovery: string, password: string, inviteCode?: string, identity?: string) {
+/// by, as a home could have made up another of that name. `anyway`: the
+/// warning that the person goes on from, where nothing shows whose it is.
+async function signInRecovery(asTyped: string, recovery: string, password: string, inviteCode?: string, identity?: string, anyway?: string) {
   const problem = await passwordProblem(password, [asTyped]);
   if (problem) throw new Problem(problem);
   try {
@@ -15062,16 +15239,21 @@ async function signInRecovery(asTyped: string, recovery: string, password: strin
     } catch {
       throw new Problem("This is your recovery key, but the server didn't store what it opens. Sign in another way.");
     }
-    if (identity) {
-      const own = items.find((i) => i.item === "identity");
-      const held = own && (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "identity", own.ciphertext))) as { identitySeed: string });
-      if (!held || public_key_of(held.identitySeed) !== identity) throw new Problem(OTHER_ACCOUNT);
-    }
+    const own = items.find((i) => i.item === "identity");
+    const held = own && (JSON.parse(new TextDecoder().decode(vault_open(vaultKey, "identity", own.ciphertext))) as { identitySeed: string });
+    const given = held ? public_key_of(held.identitySeed) : null;
+    if (identity && given !== identity) throw new Problem(OTHER_ACCOUNT);
+    // That it opens doesn't say whose account it is. Friends do, or else
+    // the key's own word. Nothing here is refused for good: whoever changed
+    // that word would shut the person out.
+    const doubt = identity ? null : doubtOf(saidOfAccount(items, recovery), session.name, given);
+    if (doubt && doubt !== anyway) throw new Problem(doubt, UNCONFIRMED);
     await setPassword(session.token, vaultKey, password, (upload) => ({
       recovery: recovery_order(recovery, location.hostname, "password", upload, session.token),
     }));
-    await signedInBy(session, device, vaultKey, items, { inviteCode, byPassword: true, ...(identity ? { cameBack: { recovery, identity } } : {}) });
+    await signedInBy(session, device, vaultKey, items, { inviteCode, byPassword: true, known: !doubt, ...(identity ? { cameBack: { recovery, identity } } : {}) });
     await typedRecovery();
+    void lockToRecovery(recovery);
   } catch (e) {
     if (!(e instanceof Problem && e.code === LISTS_OLDER)) void signOut(session.token);
     throw e;
@@ -15106,6 +15288,31 @@ async function vaultItems(token: string): Promise<VaultItem[]> {
 }
 
 const OTHER_ACCOUNT = "Your server gave another account than the one your friends know. Don't go on, and tell them.";
+
+/// The code of a sign-in with the recovery key that nothing shows to be to
+/// the key's account, which the person can go on with.
+const UNCONFIRMED = "UNCONFIRMED";
+const HOW_TO_BE_SURE =
+  "compare safety numbers with a friend before you write anything private. Then \"Check…\" beside your recovery key, under Settings › Privacy and security, settles it for the next time.";
+const UNCONFIRMED_SAYS = `Your server has nothing that shows that this is the account your recovery key was made for. If you go on, ${HOW_TO_BE_SURE}`;
+const CHANGED_SAYS = `What your server keeps to show whose account this is wasn't written with your recovery key: somebody changed it. If you go on, ${HOW_TO_BE_SURE}`;
+const ANOTHER_SAYS = `Your recovery key says that it was made for another account than the one your server gave. It may be a made-up one, to read what you write. Go on only if you are sure of your server, and ${HOW_TO_BE_SURE}`;
+
+/// Why what the recovery key `said` doesn't show that the account `name`
+/// here, of the identity `given`, is the key's; null where it does.
+function doubtOf(said: SaidOfAccount | null | "wrong", name: string, given: string | null): string | null {
+  if (said === "wrong") return CHANGED_SAYS;
+  if (said?.home !== location.hostname || said.name !== name) return UNCONFIRMED_SAYS;
+  return said.identity === given ? null : ANOTHER_SAYS;
+}
+
+/// The person says that they compared safety numbers.
+async function sureOfAccount(compared?: boolean) {
+  if (!compared || !saved?.accountUnsure) return;
+  delete saved.accountUnsure;
+  await persist();
+  push();
+}
 
 /// The code of a problem with what the home left out of the vault, which the
 /// person can go on in spite of.
@@ -15171,10 +15378,10 @@ const KEY32 = /^[\w-]{42}[AEIMQUYcgkosw048]$/;
 
 /// An invite link's secret: its code, then after a dot the community's
 /// root (its founding entry's hash), which links made before roots were
-/// pinned don't carry, then after another the community's space at the
-/// server the link names, for a community hosted there that it didn't
-/// found (none for space 0), then after another dot the key its names are
-/// sealed with (`withNames`), where the app that made it held one.
+/// pinned don't carry (`namesRoot`), then after another the community's
+/// space at the server the link names, for a community hosted there that it
+/// didn't found (none for space 0), then after another dot the key its names
+/// are sealed with (`withNames`), where the app that made it held one.
 function splitInvite(secret: string): {
   code: string;
   root: string | null;
@@ -15194,6 +15401,12 @@ function splitInvite(secret: string): {
   }
   return { code, root: root ?? null, space: space ?? null, names: names ?? null };
 }
+
+/// Whether the invite `link` names its community's root: one that doesn't is
+/// of use at the person's own home only (`join`), so none is shown.
+const namesRoot = (link: string) => splitInvite(new URL(link).hash.slice(1)).root !== null;
+
+const LINK_WITHOUT_ROOT = "This link is from an old version of Moose, or its end was cut off. Ask for a new one.";
 
 /// The saved state of a community joined at `host` by `secret`, hosted
 /// there as another space than its own community's, by its key; null
@@ -15352,6 +15565,8 @@ function newAccount(
   const identity = JSON.parse(identityJson) as NewIdentity;
   const vaultKey = vault_key();
   const addedAt = Date.now();
+  // Beside what is sealed: what the recovery key is for.
+  const said = { item: SAID_OF_ACCOUNT, ciphertext: sayAccount(identity.recovery, identity.document, name) };
   const items = sealedVault(
     vaultKey,
     {
@@ -15360,7 +15575,7 @@ function newAccount(
       servers: "open" in admission ? [] : [{ server: host, addedAt }],
     },
     identity,
-  );
+  ).concat(said);
   let intent: unknown = {};
   let inviteLink: string | null = null;
   let setup: string | undefined;
@@ -15416,6 +15631,8 @@ function newAccount(
 const PROFILE_PADDED = 48 * 1024;
 /// A profile is read again after this long, when it is still wanted.
 const PROFILE_FRESH_MS = 10 * 60_000;
+/// How long after one reading a new key has a profile read again.
+const PROFILE_AGAIN_MS = 60_000;
 /// How long the first of several profiles read waits for the others.
 const PROFILES_TOGETHER_MS = 100;
 /// People whose profile keys are kept at most; past it, the oldest go.
@@ -15493,18 +15710,27 @@ function profileKeyOf(address: string): string | null {
   return saved.profileKeys?.[address] ?? null;
 }
 
-/// Keeps the profile key a message from `address` carried, reading their
-/// profile again when it is new.
-function learnProfileKey(address: string, key: string) {
-  if (!saved || address === info(keysOf(saved).document).address) return;
+/// Keeps the profile key a message from `identity` (hex), who says to have
+/// `address`, carried, once that address's home says so too: anyone may claim
+/// another's. Their profile is read again when the key is new, though not
+/// for each of many keys in a row.
+async function learnProfileKey(address: string, identity: string, key: string) {
+  const news = () => saved && address !== info(keysOf(saved).document).address && saved.profileKeys?.[address] !== key;
+  const who = b64OfHex(identity);
+  if (!who || !news() || !(await verified(address, who)) || !saved || !news()) return;
   const keys = (saved.profileKeys ??= {});
-  if (keys[address] === key) return;
   delete keys[address];
   keys[address] = key;
   const addresses = Object.keys(keys);
   for (const old of addresses.slice(0, Math.max(0, addresses.length - PROFILE_KEYS_KEPT))) delete keys[old];
-  profiles.delete(address);
   void persist();
+  const read = profiles.get(address);
+  if (read && Date.now() - read.at < PROFILE_AGAIN_MS) {
+    // Due once that long has passed.
+    profiles.set(address, { at: read.at - PROFILE_FRESH_MS + PROFILE_AGAIN_MS, profile: null });
+    return;
+  }
+  profiles.delete(address);
   void readProfile(address);
 }
 
@@ -15920,8 +16146,18 @@ function saidHeld() {
 }
 
 /// The person says that they saved the recovery key: nothing of it stays.
-async function recoverySaved() {
+async function recoverySaved(key: string) {
   if (!saved) return;
+  // Changed since it was shown: the one they saved opens nothing any more.
+  let is: string | null = null;
+  try {
+    is = recovery_public(key.trim());
+  } catch {
+    // Not a key at all.
+  }
+  if (is !== info(keysOf(saved).document).recovery) {
+    throw new Problem("This isn't your recovery key any more: it was changed since. Close this and save the new one.");
+  }
   dropRecovery();
   recoveryChannel.postMessage(info(keysOf(saved).document).recovery);
   try {
@@ -15989,9 +16225,12 @@ function isLocked(): boolean {
 /// removed may have written anything, and only the recovery key's holder
 /// could tell. Runs among the vault syncs, so a key change under way ends
 /// first. Resolves whether it is stored.
-function lockToRecovery(): Promise<boolean> {
+///
+/// Where this device has that key, or it was just `typed`, the key also says
+/// which account it is for, unless the person isn't sure of that.
+function lockToRecovery(typed?: string): Promise<boolean> {
   const done = vault.idle.then(() =>
-    lockOnce().catch((error: unknown) => {
+    lockOnce(typed).catch((error: unknown) => {
       console.warn("moose: the vault key wasn't sealed to the recovery key:", error);
       return false;
     }),
@@ -16000,7 +16239,56 @@ function lockToRecovery(): Promise<boolean> {
   return done;
 }
 
-async function lockOnce(): Promise<boolean> {
+/// The vault item in which the recovery key's holder says which account it
+/// is for. Apps up to 0.17.1 don't write it, and leave it out where they
+/// change the keys.
+const SAID_OF_ACCOUNT = "wrap/recovery/identity";
+
+interface SaidOfAccount {
+  home: string;
+  name: string;
+  identity: string;
+  number: number;
+}
+
+/// What `items` hold of it: null where there is nothing, or another recovery
+/// key's word, which was the account's before; "wrong" where nobody who
+/// holds `recovery` said it.
+function saidOfAccount(items: { item: string; ciphertext: string }[], recovery: string): SaidOfAccount | null | "wrong" {
+  const said = items.find((i) => i.item === SAID_OF_ACCOUNT);
+  if (!said) return null;
+  try {
+    return JSON.parse(recovery_account_read(recovery, said.ciphertext)) as SaidOfAccount | null;
+  } catch {
+    return "wrong";
+  }
+}
+
+/// `recovery`'s word that it is for the account of `document`, at `home` as
+/// `name`, after its `last` one.
+function sayAccount(recovery: string, document: string, name: string, last: SaidOfAccount | null = null, home = location.hostname): string {
+  return recovery_account(recovery, home, name, info(document).identity, Math.max(Date.now(), (last?.number ?? 0) + 1));
+}
+
+/// Stores that word of `recovery`'s, unless the vault as read (`items`) has
+/// it. One that isn't stored is told to the person as they next sign in with
+/// the key.
+async function sayOnce(recovery: string, document: string, name: string, items: { item: string; version: number; ciphertext: string }[]) {
+  const { identity, recovery: of } = info(document);
+  if (recovery_public(recovery) !== of) return;
+  const said = saidOfAccount(items, recovery);
+  const last = said === "wrong" ? null : said;
+  if (last?.identity === identity && last.home === location.hostname && last.name === name) return;
+  const ciphertext = sayAccount(recovery, document, name, last);
+  const put = await account("PUT", `/v1/account/vault/${SAID_OF_ACCOUNT}`, {
+    ciphertext,
+    recovery: recovery_order(recovery, location.hostname, "account", ciphertext, saved?.token ?? ""),
+    version: items.find((i) => i.item === SAID_OF_ACCOUNT)?.version ?? 0,
+  });
+  if (!put.ok) console.warn(`moose: what the recovery key is for wasn't stored: ${put.status}`);
+}
+
+async function lockOnce(typed?: string): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt++) {
     if (!saved?.vaultKey || !saved.token || movedTo()) return false;
     // The item's version is read before the document, so a device that
@@ -16010,7 +16298,7 @@ async function lockOnce(): Promise<boolean> {
     // Also where the home was set up anew while the app was open.
     if (listed.status === 401) await warnSignedOut();
     if (!listed.ok) return false;
-    const { items } = (await listed.json()) as { items: { item: string; version: number }[] };
+    const { items } = (await listed.json()) as { items: { item: string; version: number; ciphertext: string }[] };
     const newest = await homeDocument(homeName(saved));
     if (!newest) return false;
     await adopt(newest);
@@ -16023,6 +16311,8 @@ async function lockOnce(): Promise<boolean> {
     if (put.ok) {
       lockedTo = info(document).recovery;
       push();
+      const held = typed ?? unsavedRecovery();
+      if (held && !saved.accountUnsure) await sayOnce(held, document, homeName(saved), items).catch((error: unknown) => console.warn("moose: what the recovery key is for wasn't stored:", error));
       return true;
     }
     if (put.status !== 409) throw new Error(`saving it answered ${put.status}`);
@@ -16063,6 +16353,7 @@ async function checkRecovery(typed: string) {
     throw new Problem("This is your recovery key, but your server didn't store what it opens. Try again in a moment.");
   }
   await typedRecovery();
+  void lockToRecovery(typed.trim());
   const opened = resealedMembers(typed.trim(), document);
   for (const m of present(saved?.members ?? [])) {
     if (!saved || opened[m.recovery] || isStuck(m)) continue;
@@ -16270,6 +16561,8 @@ async function handOver(port: MessagePort): Promise<boolean> {
     profileKey: saved.profileKey,
     profile: profiles.get(info(keys.document).address)?.profile ?? null,
     members: saved.members,
+    ...(saidForMove ? { recoverySays: saidForMove } : {}),
+    ...(saved.accountUnsure ? { accountUnsure: true } : {}),
     ...(store?.asksProof() ? { locked: true } : {}),
     ...(given && saved.notify?.on ? { notify: { text: saved.notify.text } } : {}),
   };
@@ -16344,7 +16637,7 @@ function sealedVault(vaultKey: string, values: Record<string, unknown>, by: { do
 /// listed in the identity's next document, which names the new address,
 /// and a new vault key sealing what the old page handed over.
 function movedAccount(name: string) {
-  const { identitySeed, document, changedAt, list, profileKey, members, notify } = movingHandover();
+  const { identitySeed, document, changedAt, list, profileKey, members, notify, recoverySays } = movingHandover();
   const host = location.host;
   const oldName = info(document).address.split("@")[0];
   const device = JSON.parse(new_device()) as { deviceSeed: string; deviceKey: string };
@@ -16356,6 +16649,8 @@ function movedAccount(name: string) {
   const servers = listed ? list : [...list.filter((e) => e.server !== host), { server: host, addedAt: Date.now() }];
   const from = { host: new URL(moving!.from).host, name: oldName };
   const items = sealedLists(vaultKey, { ...movingHandover(), document: made.document, list: servers, cameFrom: from }, device.deviceSeed);
+  // It names the account as it was called before.
+  if (recoverySays && name === oldName) items.push({ item: SAID_OF_ACCOUNT, ciphertext: recoverySays });
   const root = servers.find((e) => e.server === host)?.root;
   const state: Saved = {
     home: host,
@@ -16383,6 +16678,7 @@ function movedAccount(name: string) {
     // This server's community may know the account by a member key.
     ...(members ? { members } : {}),
     ...(movingHandover().locked ? { lockLeft: true } : {}),
+    ...(movingHandover().accountUnsure ? { accountUnsure: true } : {}),
     ...(given && notify ? { notify: { on: true, text: notify.text, levels: {}, push: null, tokens: {} } } : {}),
   };
   return { document: made.document, vaultKey, items, state };
@@ -16696,7 +16992,7 @@ function atWork() {
   void moveProfile();
   void settleRecoveryChange()
     .catch((e: unknown) => console.warn("moose: recovery key change unsettled:", e))
-    .then(lockToRecovery);
+    .then(() => lockToRecovery());
   void ownProfileKey(false)
     .then(() => push())
     .catch((e: unknown) => console.warn("moose: profile key not read:", e));
@@ -16746,7 +17042,7 @@ function invitesOf(c: Conn): Invite[] {
   const links: Record<string, string> = { ...kept?.links };
   const standing = kept?.inviteLink;
   const invites = list.map((i) => ({ ...i, link: links[i.id] ?? null }));
-  if (standing) {
+  if (standing && namesRoot(standing)) {
     const id = invite_id(new URL(standing).hash.slice(1).split(".")[0]);
     for (const i of invites) if (i.id === id) i.link = standing;
   }
@@ -16829,6 +17125,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       else if (request.op === "callRoom") at.session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
       else at.session.leave_call(request.channel, Date.now());
       at.flush();
+      // The call's own connection broke and is back, so the network may be
+      // another: the browser doesn't always say so, and without the server
+      // the call gets no new keys.
+      if (request.op === "callRoom" && request.back) sayWhere(() => true, ANSWER_BACK_MS);
       return null;
     }
     case "callNote": {
@@ -16968,7 +17268,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "preview": {
       const host = request.host ? parseHost(request.host) : location.host;
-      if (!host) throw new Problem("That isn't an invite link.");
+      if (!host) throw new Problem("That isn't an invite link.", "MALFORMED");
       const { code, names } = splitInvite(request.inviteCode);
       const ask = async (at: string) => {
         const preview = await api<{ name: string; member_count: number; sealed_name?: string }>(
@@ -17016,9 +17316,13 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           push();
           return null;
         }
+        if (host !== saved.home && !intent.root) throw new Problem(LINK_WITHOUT_ROOT);
         await rejoin(c, kept, JSON.stringify(intent));
         return null;
       }
+      // Without the root there is no member key to join with, only the
+      // account itself. The home knows that one, and signs it in.
+      if (host !== saved.home && !intent.root) throw new Problem(LINK_WITHOUT_ROOT);
       // Away from home, the community gets a member key of its own, once
       // the vault holds it for this account's other devices, wherever it
       // is hosted. Whoever closes the invite meanwhile doesn't join.
@@ -17206,7 +17510,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         // A file chosen for it that is gone (failed, or removed in another
         // tab) never lets the rest go without it.
         if (files.length < asked.length) throw new Problem("A file chosen for this message is gone. Attach it again, or send without it.");
-        if (files.some((u) => u.where !== where || u.channel !== request.channel)) {
+        if (files.some((u) => u.where !== where || u.channel !== request.channel || u.root !== request.thread?.id)) {
           throw new Problem("Those files belong to another conversation.");
         }
         if (files.some((u) => !u.blob || u.sent < u.total || u.put)) {
@@ -17337,6 +17641,23 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       readingOf(active, c, request.channel)?.open(request.root);
       session.load_thread(request.channel, request.root);
       flush(c);
+      c.thread = { channel: request.channel, root: request.root };
+      push();
+      void fetchThread(c);
+      return null;
+    }
+    case "closeThread": {
+      const c = conns.get(request.community);
+      // Another may have been opened since.
+      if (c?.thread?.channel !== request.channel || c.thread.root !== request.root) return null;
+      // Nobody gets back to one whose first message shows no more: what waits
+      // there would for ever. With replies it keeps its place, and one still
+      // being deleted may come back.
+      const first = threadRoot(c, c.thread);
+      const shows = !!first && (!!first.deleting || replyCount(first, c.screen.messages[request.channel] ?? []) > 0);
+      if (goneThread(c) && !shows) for (const u of [...uploads.values()]) if (u.where === c.host && u.channel === request.channel && u.root === request.root) dropUpload(u);
+      c.thread = null;
+      push();
       return null;
     }
     case "setPins": {
@@ -17380,7 +17701,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await keepDrafts(request.drafts);
       return null;
     case "attach":
-      return attach(writtenAt(request), request.channel, request.file, request.size, request.clean ?? true, request.batch);
+      return attach(writtenAt(request), request.channel, request.root, request.file, request.size, request.clean ?? true, request.batch);
     case "cleanUploads": {
       const batch = crypto.randomUUID();
       for (const id of request.ids) cleanUpload(id, request.clean, batch);
@@ -17409,20 +17730,22 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return linkFor(friendLink(saved!.home, address.slice(0, address.lastIndexOf("@")), me.identity));
     }
     case "keyDoubtNumbers": {
-      const doubt = keyChecks.open(request.address);
+      const doubt = doubtShown(request);
       if (!doubt || !me) return null;
       const number = (held: HeldKey) => (JSON.parse(contact_check(me!.identity, held.key)) as { number: string }).number;
       return { held: number(doubt.held), seen: number(doubt.seen) };
     }
     case "keyDoubtHome": {
       // Which of the two their home gives now.
-      const doubt = keyChecks.open(request.address);
+      const doubt = doubtShown(request);
       const now = doubt && (await answerOf(request.address, true).catch(() => null));
       return !now ? "away" : now.identity === doubt.seen.key ? "seen" : now.identity === doubt.held.key ? "held" : "other";
     }
-    case "keyDoubtDone":
-      keyChecks.done(request.address);
+    case "keyDoubtDone": {
+      const doubt = doubtShown(request);
+      if (doubt) keyChecks.done(request.address, doubt.held.key, doubt.seen.key);
       return null;
+    }
     case "keyChangeSeen": {
       const identity = b64OfHex(request.identity);
       if (identity) keyChangeSeen(identity);
@@ -17628,7 +17951,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         throw new Problem(`${who.name} is already your friend.`);
       }
       const theirs = requests.find((r) => r.identity === who.identity);
-      if (theirs) return serve({ op: "answerRequest", id: theirs.id, accept: true, anyway: request.anyway });
+      if (theirs) return serve({ op: "answerRequest", id: theirs.id, identity: theirs.hex, accept: true, anyway: request.anyway });
       await nobodyElse(who, request.anyway === true);
       await allow(who.identity, false);
       saved.asked[who.identity] = { address: who.address, name: who.name, at: Date.now() };
@@ -17640,6 +17963,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (!saved || !me) throw new Problem("Make an account first.");
       const request_ = requests.find((r) => r.id === request.id);
       if (!request_) throw new Problem("That request was already answered.");
+      if (request_.hex !== request.identity) throw new Problem("That is another request by now. Look at your requests again.");
       // Read now: a pass during the lookups below may swap the map.
       const theyHost = requestHosts.get(request_.id) ?? false;
       if (request.accept) {
@@ -17816,6 +18140,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       joinNow(shown(on));
       return null;
     case "changePassword":
+      await sureOfAccount(request.compared);
       return await changePassword(request.current, request.next, request.recovery, request.passkey);
     case "askPassword":
       return await askPassword(request.next, request.current);
@@ -18000,6 +18325,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "createInvite": {
       const c = shown(on);
+      const root = c.screen.view?.community?.root;
+      if (!root) throw new Problem("This community hasn't loaded yet, so there is no link to it. Try again once you're connected.");
       // Known before the link is made: one without the door opens nothing.
       await isHidden(c.community?.host ?? c.host);
       c.screen.notice = null;
@@ -18016,12 +18343,11 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // Whoever gets it may open it at once.
       const { refused, waiting } = await hands.settled();
       if (refused || waiting) throw new Problem(refused ?? "The server hasn't answered, so there is no link yet. Try again once you're connected.");
-      const root = c.screen.view?.community?.root;
       // At a hub the community moved to, the link names its space there.
       const at = c.community;
       const link = at
-        ? `${originOf(at.host)}/invite#${code}.${root ?? ""}.${at.space}`
-        : `${originOf(c.host)}/invite#${code}${root ? `.${root}` : ""}`;
+        ? `${originOf(at.host)}/invite#${code}.${root}.${at.space}`
+        : `${originOf(c.host)}/invite#${code}.${root}`;
       const named = withNames(link, c.screen.view);
       const kept = keptOf(c);
       if (kept) {
@@ -18116,7 +18442,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "signUpAgain":
       return signUpAgain(request.password);
     case "signInRecovery":
-      await signInRecovery(request.name, request.recovery.trim(), request.password, request.inviteCode);
+      await signInRecovery(request.name, request.recovery.trim(), request.password, request.inviteCode, undefined, request.anyway);
       return null;
     case "signInPassword": {
       const { session, exportKey, device } = await underItsName(request.name, (name) =>
@@ -18159,7 +18485,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "linkKept":
       return await linkKept();
     case "linkUse":
-      await linkUse(request.inviteCode);
+      await linkUse(request.address, request.inviteCode);
       return null;
     case "linkDecline":
       await linkDecline();
@@ -18193,6 +18519,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       keyChange?.password?.registration.free();
       keyChange = null;
       keysTaken = null;
+      await sureOfAccount(request.compared);
       const shown = showsRecovery();
       const typed = request.recovery.trim();
       const copied = shown && copies.length > 0 && isRecoveryKey(typed) ? typed : undefined;
@@ -18266,6 +18593,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
           anyway: !!request.anyway,
           shown,
           copied,
+          recovery: typed,
           password:
             registration && request.password !== null
               ? { registration, password: request.password, response: started.password_response ?? "" }
@@ -18313,6 +18641,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       push();
       return null;
     case "checkRecovery":
+      await sureOfAccount(request.compared);
       await checkRecovery(request.recovery);
       return null;
     case "changeRecovery":
@@ -18330,12 +18659,17 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return await fromBefore(request.claim);
     case "followMove": {
       if (!saved) return null;
-      const heard = saved.heardMove;
-      if (heard && heardScreen()?.removed) {
+      const asked = request.heard ? heardScreen() : { address: movedTo()?.address, removed: false };
+      if (asked?.address !== request.address || asked.removed !== request.removed) {
+        throw new Problem("What this device heard of your account has just changed. Look at the question again.");
+      }
+      // The other one, if both were heard, is still to be asked about.
+      const heard = request.heard && saved.heardMove;
+      if (heard && asked.removed) {
         await removed();
         return null;
       }
-      delete saved.heardMove;
+      if (heard) delete saved.heardMove;
       saved.moveMine = true;
       if (heard) await adopt(heard, "own");
       else void tellHome();
@@ -18356,7 +18690,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         connect(c);
       }
       if (!request.wait) return null;
-      return { leads: (await enter(request.host)) === request.door, known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
+      const leads = (await enter(request.host)) === request.door;
+      return { leads, refused: isRefused(request.host, request.door), known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
     }
     case "linkTo": {
       const hidden = await isHidden(request.host);
@@ -18382,11 +18717,21 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "recoveryOpen":
       return await openRecovery(request.by);
     case "recoverySaved": {
-      await recoverySaved();
+      await recoverySaved(request.key);
       push();
       return null;
     }
   }
+}
+
+/// The open doubt a page shows, if it is still the one it shows: what a
+/// person answers about two keys counts for no others.
+function doubtShown({ address, held, seen }: { address: string; held: string; seen: string }) {
+  const doubt = keyChecks.open(address);
+  if (doubt && (hexOf(doubt.held.key) !== held || hexOf(doubt.seen.key) !== seen)) {
+    throw new Problem(`What is known of ${doubt.name}'s keys has just changed. Close this and look again.`);
+  }
+  return doubt;
 }
 
 /// What people are told of a failure that has no sentence of the app's.

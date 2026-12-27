@@ -363,6 +363,8 @@ pub async fn servers_linking_with(
 
 /// The path of a request, and the door that came with it.
 type Asked = (String, Option<String>);
+/// What a request for a path is answered in place of the body given.
+type Changing = Box<dyn FnMut(&str, Vec<u8>) -> Vec<u8> + Send>;
 
 /// Stands between servers and notes what each request asks for, and the
 /// door that came with it.
@@ -373,6 +375,7 @@ pub struct Recorder {
     /// Where requests go on to; without one, each is answered as by a proxy
     /// whose server is off.
     behind: Arc<Mutex<Option<webauthn_rs::prelude::Url>>>,
+    changing: Arc<Mutex<Option<Changing>>>,
 }
 
 impl Recorder {
@@ -384,6 +387,7 @@ impl Recorder {
                 .unwrap(),
             asked: Arc::default(),
             behind: Arc::default(),
+            changing: Arc::default(),
         };
         let noting = recorder.clone();
         let router = axum::Router::new()
@@ -397,6 +401,11 @@ impl Recorder {
         let to = Host::parse(domain).unwrap();
         let behind = config.peer_origins.insert(to, self.origin.clone());
         *self.behind.lock().unwrap() = behind;
+    }
+
+    /// Has `change` make of each answer's body what is passed on.
+    pub fn change(&self, change: impl FnMut(&str, Vec<u8>) -> Vec<u8> + Send + 'static) {
+        *self.changing.lock().unwrap() = Some(Box::new(change));
     }
 
     /// The paths asked for, without what follows a `?`.
@@ -444,6 +453,13 @@ impl Recorder {
         };
         let (status, mut headers) = (answer.status(), answer.headers().clone());
         headers.remove(header::TRANSFER_ENCODING);
+        if self.changing.lock().unwrap().is_some() {
+            let body = answer.bytes().await.unwrap().to_vec();
+            headers.remove(header::CONTENT_LENGTH);
+            let mut changing = self.changing.lock().unwrap();
+            let body = changing.as_mut().expect("just there")(&path, body);
+            return (status, headers, body).into_response();
+        }
         // As it comes: one that streams has no end to wait for.
         let body = futures_util::stream::unfold(answer, async |mut answer| {
             let chunk = answer.chunk().await.transpose()?;

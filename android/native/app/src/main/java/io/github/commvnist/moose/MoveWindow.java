@@ -248,12 +248,18 @@ final class MoveWindow implements Moves.Phone, WebViewCompat.WebMessageListener 
         WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(over, over.getDecorView());
         bars.setAppearanceLightStatusBars(!dark);
         bars.setAppearanceLightNavigationBars(!dark);
+        Themes.buttons(over);
         ViewCompat.setOnApplyWindowInsetsListener(root, (all, insets) -> {
             Insets taken = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.ime());
             all.setPadding(taken.left, taken.top, taken.right, taken.bottom);
             // Else the WebView makes room for them once more.
             return WindowInsetsCompat.CONSUMED;
         });
+    }
+
+    /** The phone's size of text is another. */
+    void textSized(int percent) {
+        if (page != null) page.getSettings().setTextZoom(percent);
     }
 
     private void back() {

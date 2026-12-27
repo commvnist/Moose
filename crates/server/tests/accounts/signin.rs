@@ -803,6 +803,27 @@ async fn a_passkey_sets_a_password_at_once() {
 }
 
 #[tokio::test]
+async fn a_passkey_an_account_has_already_is_refused_in_words() {
+    let a = Settled::new().await;
+    let http = &a.http;
+    let (body, passkey) = passkey_made(&a).await;
+    sqlx::query("INSERT INTO passkeys (credential_id, name, passkey) VALUES ($1, 'owner', '{}')")
+        .bind(&passkey.credential_id)
+        .execute(&a.server.pool)
+        .await
+        .unwrap();
+    let order = DeviceOrder::AddPasskey(&passkey.credential_id);
+    let order = ordered(http, &a.owner.device, order).await;
+    let proof = password_shown(http, "owner", "pw").await;
+    let body = with(with(body, order), json!({ "proof": proof }));
+    let path = "/v1/account/passkeys/finish";
+    let again = http.post_json_as(path, &a.laptop, body).await;
+    assert_eq!(again.status, 409, "{:?}", again.body);
+    let kept: i64 = a.read("SELECT count(*) FROM passkeys").await;
+    assert_eq!(kept, 1);
+}
+
+#[tokio::test]
 async fn passkeys_are_added_and_removed_by_a_device_with_a_way_in() {
     let a = Settled::new().await;
     let http = &a.http;

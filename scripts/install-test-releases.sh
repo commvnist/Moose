@@ -57,7 +57,10 @@ refused "a release signed with another key" "isn't signed with a key this server
 refused "an older release" "98.0.0, which is older than 99.0.0" "$WORK/old"
 mkdir "$WORK/bin" && printf '#!/bin/sh\necho "unknown option -- Y" >&2\nexit 1\n' > "$WORK/bin/ssh-keygen" && chmod +x "$WORK/bin/ssh-keygen"
 (PATH="$WORK/bin:$PATH"; refused "a release where ssh-keygen can't check it" "it takes OpenSSH 8.1 or later" "$WORK/r2") || exit 1
+# What a power cut leaves of an image that Docker had just taken in.
+printf 'FROM %s\nUSER 0\nRUN : > /usr/local/bin/moosed\nUSER 10001\n' "$IMAGE" | docker build --quiet -t moose-release:99.1.0 - > /dev/null
 does "$WORK/r2" update
+check "an image that is here without its programs is loaded anew" "runs_version 99.1.0"
 check "an update takes the next signed release, with its script" "runs_version 99.1.0 && cmp -s '$WORK/r2/install.sh' '$WORK/stack/install.sh' && [ \"\$(docker images --format '{{.Tag}}' moose-release)\" = 99.1.0 ]"
 does "$WORK/r2" rollback
 check "a rollback goes back a release" "runs_version 99.0.0"
@@ -82,6 +85,13 @@ check "a rollback with the data of then takes the key" "runs_version 99.0.0 && [
 cp -a "$sealed" "$WORK/held"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
 rm -rf "$WORK/stack" "$WORK/enough"
+# What a release runs from is signed, wherever the backup was meanwhile.
+cp -a "$WORK/held" "$WORK/held-other"
+echo '# another' >> "$WORK/held-other/compose.yaml"
+(cd "$WORK/held-other" && sed -i '/ compose\.yaml$/d' SHA256SUMS && sha256sum compose.yaml >> SHA256SUMS)
+if env -u MOOSE_SOURCE -u MOOSE_PULL MOOSE_RELEASE="$WORK/r3" MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/r3/install.sh" restore "$WORK/held-other" --yes --skip-dns-check --key-file "$WORK/keyfile" > "$WORK/outs" 2>&1 < /dev/null; then echo "FAIL a server was set up from files that aren't the release's"; exit 1; fi
+check "a held version's files come from its signed release, not from the backup" "grep -q ', not 99\.0\.0, so it wasn.t used' '$WORK/outs' && [ ! -e '$WORK/stack/.env' ]"
+rm -rf "$WORK/held-other"
 ( while [ -d "$WORK" ] && [ ! -e "$WORK/enough" ]; do ps -eo args 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; cat /proc/[0-9]*/environ 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; done > "$WORK/names" ) &
 watching=$!
 # The power goes as that script has just got the key. The same again goes on.
@@ -101,8 +111,24 @@ check "backups go on being encrypted with it" "cmp -s '$WORK/recipient' '$WORK/s
 (export MOOSE_IMAGE=moose:test-broken; does "$WORK/r2" start; does "$WORK/r2" set MOOSE_BOTS=yes) || exit 1
 check "an image in the environment changes nothing for the other commands" "runs_version 99.0.0 && ! grep -q test-broken '$WORK/stack/.env'"
 refused "going on to an older release than ran before the rollback" "99.0.0, which is older than 99.1.0" "$WORK/r1" --newest
-does "$WORK/r2" update --newest
-check "update --newest takes the signed release again" "runs_version 99.1.0"
+# From a page, by a network that breaks off after each 5 MB.
+docker rmi moose-release:99.1.0 > /dev/null 2>&1 || true
+docker run -d --rm --name moose-test-port -p 127.0.0.1:8099:80 -v "$WORK:/srv:ro" "$CADDY" caddy file-server --root /srv --listen :80 > /dev/null
+curl -fsS --retry 20 --retry-delay 1 --retry-connrefused --retry-all-errors http://127.0.0.1:8099/r2/RELEASE > /dev/null
+mkdir "$WORK/breaks"
+cat > "$WORK/breaks/curl" <<EOF
+#!/bin/sh
+case "\$*" in *moose-image*) ;; *) exec $(command -v curl) "\$@" ;; esac
+echo x >> "$WORK/broke-off"
+for a in "\$@"; do [ "\$last" != -o ] || to="\$a"; case "\$a" in http*) from="\$a" ;; esac; last="\$a"; done
+had="\$(stat -c %s "\$to" 2>/dev/null || echo 0)"
+$(command -v curl) -fsS -r "\$had-\$((had + 4999999))" "\$from" >> "\$to" || exit
+[ "\$(stat -c %s "\$to")" = "$(stat -c %s "$WORK/r2/moose-image-linux-amd64.tar.gz")" ] || { echo "curl: (18) transfer closed with bytes remaining to read" >&2; exit 18; }
+EOF
+chmod +x "$WORK/breaks/curl"
+(PATH="$WORK/breaks:$PATH"; does http://127.0.0.1:8099/r2 update --newest) || exit 1
+docker rm -f moose-test-port > /dev/null
+check "update --newest takes the signed release again, though the network breaks off" "runs_version 99.1.0 && [ \"\$(grep -c x '$WORK/broke-off')\" -gt 2 ]"
 as_listed() { # as_listed [<option of curl>]: whether each file is sent as a release's lists say
     while read -r sum path; do
         [ "$(curl -sSk "$@" "https://$DOMAIN/$path" | sha256sum | cut -d ' ' -f 1)" = "$sum" ] || { echo "$path is sent with other bytes"; return 1; }
@@ -148,4 +174,4 @@ if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; t
 fi
 check "an install over another server's data is refused" "grep -q \"still holds a server's data\" '$WORK/out9c'"
 
-ends_well releases 34
+ends_well releases 36

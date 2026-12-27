@@ -23,7 +23,7 @@ import { client } from "../session";
 import { orSay } from "../ui/Notice";
 import { Popover } from "../ui/Popover";
 import { CallDevices } from "../VoiceSettings";
-import { hotkeyName, useVoiceSettings } from "../voice";
+import { hotkeyName, setVoiceSettings, useVoiceSettings } from "../voice";
 import { Connection, QualityBars } from "./CallPerson";
 import { calls, useCall, useRings } from "./live";
 import "../calls.css";
@@ -77,10 +77,9 @@ function LeftForLetIn({ ended: { place, text } }: { ended: CallEnd }) {
   const channel = around?.where === place.where ? around.channels.find((c) => c.id === place.channel) : undefined;
   const opened = !!channel?.opened;
   const remedy = opened ? remedyOf(channel, around!) : undefined;
-  async function join() {
-    if (opened) await goOnAnyway(client, channel);
-    await calls.join(place);
-  }
+  // The call shows from the press on: with none to be seen, an update might
+  // reload the page before the server has answered.
+  const join = () => calls.join(place, null, opened ? () => goOnAnyway(client, channel) : undefined);
   return (
     <section className="call-bar ended" aria-label="Call">
       <div className="call-words" role="alert">
@@ -290,10 +289,29 @@ export function CallWords() {
         </small>
       )}
       {here && (call.cameraStopped || call.sharingStopped) && <Stopped camera={call.cameraStopped} sharing={call.sharingStopped} />}
+      {here && call.weak && <Weak saves={call.weak === "saves"} />}
       {call.audioBlocked && (
         <button type="button" className="primary call-sound" onClick={() => void calls.startAudio()}>
           Turn sound on
         </button>
+      )}
+    </div>
+  );
+}
+
+/// The connection carries the call badly, and what may help where it can.
+function Weak({ saves }: { saves: boolean }) {
+  return (
+    <div className="call-stopped">
+      <small role="status">
+        {`Your connection is weak, so you and the others may not hear each other well.${saves ? " Sending less data may help." : ""}`}
+      </small>
+      {saves && (
+        <div className="call-ways">
+          <button type="button" onClick={() => setVoiceSettings({ quality: "low" })}>
+            Use less data
+          </button>
+        </div>
       )}
     </div>
   );

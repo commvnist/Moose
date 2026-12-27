@@ -2,7 +2,7 @@
 
 import { Fragment, useEffect, useState } from "react";
 import { Client } from "./client";
-import { full, time } from "./dates";
+import { full, iso, time } from "./dates";
 import { RemoveDialog } from "./Moderate";
 import { P, PERMISSIONS } from "./permissions";
 import { Notice } from "./ui/Notice";
@@ -92,7 +92,7 @@ export function Audit({ client, screen, community }: { client: Client; screen: S
           Reason: <span dir="auto">{e.reason}</span>
         </p>
       )}
-      <time className="muted" dateTime={new Date(e.time * 1000).toISOString()} title={full(e.time)}>
+      <time className="muted" dateTime={iso(e.time)} title={full(e.time)}>
         {time(e.time)}
       </time>
       {removes && e.removed && !memberWith(community, e.removed.id) && cleanUp(e.removed)}

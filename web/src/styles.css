@@ -277,8 +277,7 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   padding: var(--space-12) var(--space-8) var(--space-4);
 }
 
-.sidebar ul,
-.members ul {
+.sidebar ul {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -411,6 +410,11 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 
 .place-menu fieldset small {
   display: block;
+}
+
+/* Beside a name too long for its row, it is the name that is cut. */
+.channel > :is(.count, .muted-mark, .fine) {
+  flex: none;
 }
 
 .count {
@@ -922,11 +926,30 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   background: var(--avatar-8);
 }
 
+/* Contained and clipped, thousands of members cost nothing while something
+   changes beside them: without the clip the browser asks about each, in every
+   frame, whether the pointer is over it. */
 .members {
+  contain: layout paint style;
+  clip-path: inset(0);
   background: var(--surface);
   border-left: 1px solid var(--line);
   overflow-y: auto;
   padding: var(--space-8);
+}
+
+/* Those far from the screen: a name each, and one box in which the browser
+   looks for all of them. */
+.member-run.far {
+  contain: layout paint style;
+}
+
+.member-run.far .member {
+  display: block;
+  /* Its name where it stands beside the picture. */
+  padding-left: calc(var(--space-8) + var(--space-32) + var(--space-8));
+  color: var(--muted);
+  white-space: nowrap;
 }
 
 .members .member {
@@ -2164,8 +2187,7 @@ button.link.start {
 }
 
 /* Rows reach past the title by their own padding, so pictures line up. */
-.members-dialog ul {
-  list-style: none;
+.members-dialog [role="list"] {
   margin: 0 calc(-1 * var(--space-8));
   padding: 0;
 }
@@ -2194,13 +2216,6 @@ button.link.start {
 
 .members-dialog .member.offline > :not(.badge, .marked) {
   opacity: 0.65;
-}
-
-/* The browser skips the rows that are far from the screen: there may be
-   thousands. It would clip the focus ring, so not the row that has it. */
-.member-row:not(:focus-within) {
-  content-visibility: auto;
-  contain-intrinsic-height: auto 2.5rem;
 }
 
 @container shell (max-width: 56.25rem) {
@@ -3058,12 +3073,14 @@ kbd {
 }
 
 /* Over the open keyboard there is no room for one beside the conversation's
-   bar: it is back once the typing ends (ui/writing.ts). */
-.shell:has(.composer[data-writing="low"]) {
+   bar: it is back once the typing ends (ui/writing.ts). Told by each step
+   down to the composer: without them the browser goes through all of the
+   page, thousands of members too, at every change to it. */
+.shell:has(> .app > .conversation > .composer[data-writing="low"]) {
   grid-template-rows: auto minmax(0, 1fr);
 }
 
-.shell:has(.composer[data-writing="low"]) > .banner {
+.shell:has(> .app > .conversation > .composer[data-writing="low"]) > .banner {
   display: none;
 }
 

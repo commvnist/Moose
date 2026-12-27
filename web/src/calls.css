@@ -729,7 +729,7 @@
     display: none;
   }
 
-  .conversation:has(.composer[data-writing]) :is(.call-stage, .call-people) {
+  .conversation:has(> .composer[data-writing]) :is(.call-stage, .call-people) {
     display: none;
   }
 
@@ -753,14 +753,14 @@
 /* A phone on its side: the pictures beside the conversation, in the half
    it leaves them. */
 @media (max-height: 31.25em) and (min-width: 37.5em) and (max-width: 62.5em) {
-  .conversation[data-pictures]:not(:has(.composer[data-writing])) {
+  .conversation[data-pictures]:not(:has(> .composer[data-writing])) {
     position: relative;
     width: 50%;
     justify-self: end;
     overflow: visible;
   }
 
-  .conversation[data-pictures]:not(:has(.composer[data-writing])) > .call-side {
+  .conversation[data-pictures]:not(:has(> .composer[data-writing])) > .call-side {
     position: absolute;
     inset: 0 100% 0 auto;
     width: 100%;

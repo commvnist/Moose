@@ -9,6 +9,9 @@ import android.content.Intent;
 import android.net.Uri;
 import android.service.notification.StatusBarNotification;
 import androidx.core.app.NotificationCompat;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 
 /**
  * The app's notifications of messages and of the account: those a push asks
@@ -26,6 +29,8 @@ final class Notices {
     private static final int SIGN_IN_ID = 12;
     private static final int FRIENDS_ID = 16;
     static final int STOPPED_ID = 13;
+    /** All the app's own, that of a call or the line among them, and room for two of those. */
+    static final int MOST = 48;
 
     private final Context context;
     private final NotificationManager manager;
@@ -64,6 +69,7 @@ final class Notices {
                 .setSmallIcon(R.drawable.ic_notice)
                 .setContentTitle(id == MESSAGE_ID ? context.getString(R.string.notice_message) : title)
                 .build();
+        makeRoom(tag(origin, place), id);
         manager.notify(tag(origin, place), id, new NotificationCompat.Builder(context, channel)
                 .setSmallIcon(R.drawable.ic_notice)
                 .setContentTitle(title)
@@ -76,6 +82,22 @@ final class Notices {
                 .setOnlyAlertOnce(true)
                 .setAutoCancel(true)
                 .build());
+    }
+
+    /** Android drops what an app shows beyond 50 without a word, so the oldest message makes room for a new one. */
+    private void makeRoom(String tag, int id) {
+        List<Shown> all = new ArrayList<>();
+        for (StatusBarNotification each : manager.getActiveNotifications()) all.add(new Shown(each.getTag(), each.getId(), each.getPostTime()));
+        for (Shown over : tooMany(all, tag, id)) manager.cancel(over.tag(), over.id());
+    }
+
+    record Shown(String tag, int id, long since) {}
+
+    /** Which of `all` go before one more is shown: messages only, the oldest first. */
+    static List<Shown> tooMany(List<Shown> all, String tag, int id) {
+        // It takes the place of the one before.
+        if (all.stream().anyMatch(each -> each.id() == id && tag.equals(each.tag()))) return List.of();
+        return all.stream().filter(each -> each.id() == MESSAGE_ID).sorted(Comparator.comparingLong(Shown::since)).limit(Math.max(0, all.size() - MOST + 1)).toList();
     }
 
     /** Takes away the one of `place`. */

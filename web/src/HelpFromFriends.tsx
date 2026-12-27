@@ -82,7 +82,7 @@ const TROUBLE = {
 } as const;
 
 export function HelpersSetting({ screen, home, onDistrust }: { screen: Screen; home: HomeScreen; onDistrust: () => void }) {
-  const [open, setOpen] = useState<"choose" | "all" | number | null>(null);
+  const [open, setOpen] = useState<"choose" | { of: string; slot: number | null; name: string | null } | null>(null);
   const { set } = helpersOf(home);
   const { busy, error, run } = useTry();
   const leaving = !!set && (set.dropsAt !== null || set.friends.some((f) => f.dropsAt !== null));
@@ -105,8 +105,8 @@ export function HelpersSetting({ screen, home, onDistrust }: { screen: Screen; h
         <details open={leaving || set.friends.some((f) => f.trouble && f.trouble !== "unverified") || undefined}>
           <summary>{new Intl.ListFormat("en").format(set.friends.map((f) => f.name))}</summary>
           <ul className="people" aria-label="Friends who can get you back in">
-            {set.friends.map((f, slot) => (
-              <li key={f.identity || slot}>
+            {set.friends.map((f) => (
+              <li key={f.identity || f.slot}>
                 <span className="who">
                   <strong>{f.name}</strong>
                   {f.trouble && f.trouble !== "unverified" && (
@@ -117,13 +117,13 @@ export function HelpersSetting({ screen, home, onDistrust }: { screen: Screen; h
                   )}
                   {(f.dropsAt ?? set.dropsAt) !== null && <small className="muted">Goes on {day((f.dropsAt ?? set.dropsAt)!)}</small>}
                 </span>
-                <button type="button" aria-label={`Remove ${f.name} from those who can get you back in…`} onClick={() => setOpen(slot)}>
+                <button type="button" aria-label={`Remove ${f.name} from those who can get you back in…`} onClick={() => setOpen({ of: set.of, slot: f.slot, name: f.name })}>
                   Remove…
                 </button>
               </li>
             ))}
           </ul>
-          <button type="button" onClick={() => setOpen("all")}>
+          <button type="button" onClick={() => setOpen({ of: set.of, slot: null, name: null })}>
             Remove all…
           </button>
         </details>
@@ -140,8 +140,7 @@ export function HelpersSetting({ screen, home, onDistrust }: { screen: Screen; h
       {set && open !== null && open !== "choose" && (
         <DropHelper
           screen={screen}
-          name={open === "all" ? null : (set.friends[open]?.name ?? "")}
-          slot={open === "all" ? null : open}
+          {...open}
           onDistrust={onDistrust}
           onClose={() => setOpen(null)}
         />
@@ -252,8 +251,8 @@ export function ChooseHelpers({ screen, home, recovery: given = "", onClose }: {
 }
 
 /// Asks why, as someone distrusted may have worked with whoever runs the
-/// server: only new keys end what they have.
-function DropHelper({ screen, name, slot, onDistrust, onClose }: { screen: Screen; name: string | null; slot: number | null; onDistrust: () => void; onClose: () => void }) {
+/// server: only new keys end what they have. `of`: the choice they are of.
+function DropHelper({ screen, of, name, slot, onDistrust, onClose }: { screen: Screen; of: string; name: string | null; slot: number | null; onDistrust: () => void; onClose: () => void }) {
   const [distrust, setDistrust] = useState(false);
   const [recovery, setRecovery] = useState("");
   const { busy, error, run } = useTry();
@@ -270,7 +269,7 @@ function DropHelper({ screen, name, slot, onDistrust, onClose }: { screen: Scree
             return onDistrust();
           }
           void run(async () => {
-            await tell({ do: "drop", slot, recovery: now ? recovery : null });
+            await tell({ do: "drop", set: of, slot, recovery: now ? recovery : null });
             onClose();
           });
         }}
@@ -761,7 +760,7 @@ export function HelperNotices({ screen, home }: { screen: Screen; home: HomeScre
   const remove = {
     label: "Remove them",
     dialog: (close: () => void) => (
-      <DropHelper screen={screen} name={null} slot={null} onDistrust={() => openSettings("keys")} onClose={close} />
+      <DropHelper screen={screen} of={set?.of ?? ""} name={null} slot={null} onDistrust={() => openSettings("keys")} onClose={close} />
     ),
   };
   const again = { label: "Choose again", dialog: (close: () => void) => <ChooseHelpers screen={screen} home={home} onClose={close} /> };
