@@ -4,11 +4,28 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.net.InetAddress;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Test;
 
 public class HomeNetworkTest {
     private static boolean limited(String own, int length, String address) throws Exception {
         return HomeNetwork.isLimited(InetAddress.getByName(own), length, InetAddress.getByName(address));
+    }
+
+    @Test
+    public void aPageThatOpensAfterTheWindowIsGoneIsLeftAlone() throws Exception {
+        ExecutorService finds = HomeNetwork.finder();
+        CountDownLatch looked = new CountDownLatch(1);
+        finds.execute(looked::countDown);
+        assertTrue(looked.await(5, TimeUnit.SECONDS));
+        finds.shutdownNow();
+        AtomicBoolean after = new AtomicBoolean();
+        finds.execute(() -> after.set(true));
+        assertTrue(finds.awaitTermination(5, TimeUnit.SECONDS));
+        assertFalse(after.get());
     }
 
     @Test

@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
 } from "react";
 import { flushSync } from "react-dom";
@@ -35,6 +36,7 @@ import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { WorkerError } from "./client";
 import { client, profiles } from "./session";
 import { takeBack } from "./Deleting";
+import { DialogPart, ErrorBoundary, Part, Row, type Retry } from "./ErrorBoundary";
 import { Avatar } from "./ui/Avatar";
 import { ask, withdraw } from "./ui/ask";
 import { Centered, Logo } from "./ui/Card";
@@ -42,6 +44,7 @@ import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { useHeldOrder } from "./ui/heldOrder";
+import { useToday } from "./ui/today";
 import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, orSay, quietly, say, wordsOf } from "./ui/Notice";
@@ -103,6 +106,7 @@ import { channelPlace } from "./levels";
 import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from "./PlaceMenu";
 import { FriendSetting } from "./Befriend";
 import { useRestartable } from "./restart";
+import { RepairMessages } from "./RepairMessages";
 import { ChangeKeys, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
 import { time } from "./dates";
 import { InviteDialog } from "./Invites";
@@ -120,7 +124,9 @@ import { P } from "./permissions";
 import type { MoveTry } from "./moveTries";
 import { moveUsed, sayMaking, sayUsed } from "./phoneMove";
 import { plain } from "./markdown";
-import { fold, type Shown } from "./rich";
+import type { Folding } from "./folding";
+import type { Shown } from "./rich";
+import { byId } from "./sorted";
 import { library, named } from "./emoji";
 import { answered } from "./drafts";
 import { Composer, type ComposerHandle, type Written } from "./log/Composer";
@@ -129,12 +135,15 @@ import { FileCard } from "./log/Files";
 import { Asking, failureOf, NotSent, type RowActions } from "./log/MessageRow";
 import { LoneMessage, Messages, webhookName, type Common, type Entry, type MessagesHandle } from "./log/Messages";
 import type { FileRef } from "./log/opened";
-import { foldBlocked, keepSame, pendingShown, rowKey } from "./log/rows";
+import { Listing } from "./log/listing";
+import { pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
 import { AddFirst, PasteLink } from "./HomeScreen";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
 import { arrivedWith, forgetDoor, openedAt } from "./arrive";
+import { stirred, whenQuiet } from "./quiet";
+import { isRefusedInvite } from "./refusal";
 import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseFriendLink, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./links";
 import { JoinInApp, OfferApp, doorTo } from "./InApp";
 import { SearchDialog } from "./SearchDialog";
@@ -145,8 +154,8 @@ import { forgetOldNames, useTypedName } from "./typedName";
 import { finger, NoFinger } from "./finger";
 import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
-import { known, lastActivity, pinned, refOf, repliesOf, replyCount, replyCounts, topLevel } from "./threads";
-import { nameExactly, NameInList } from "./unnamed";
+import { pinned, refOf } from "./threads";
+import { nameExactly, nameInList, NameInList } from "./unnamed";
 import type {
   Admission,
   Badge,
@@ -295,7 +304,10 @@ export function App() {
 
   useEffect(() => {
     forgetOldNames();
-    const stop = client.onScreen(setScreen);
+    const stop = client.onScreen((screen) => {
+      stirred();
+      setScreen(screen);
+    });
     const stopRemoved = client.onRemoved((keysChanged) => {
       void clearBrowser();
       setRemoved({ keysChanged });
@@ -400,6 +412,7 @@ export function App() {
       <Centered>
         <p className="muted">Loading…</p>
         {keyStoreSlow && <KeyStoreSlow />}
+        <PuttingBack />
       </Centered>
     );
   }
@@ -945,7 +958,7 @@ function LinkHere({
     setError(null);
     setBusy(true);
     try {
-      await client.request({ op: "linkUse", inviteCode });
+      await client.request({ op: "linkUse", address: account!, inviteCode });
       onDone();
     } catch (e) {
       if (onStopped(e)) return;
@@ -1324,6 +1337,15 @@ function wrongTries(tries: number, total: number, reset: string): string {
   return since + near;
 }
 
+/// Shown while the start puts back the messages of a repair that was cut
+/// short, which takes minutes for many on a slow device.
+function PuttingBack() {
+  const { subscribe, part } = client.whilePuttingBack;
+  const done = useSyncExternalStore(subscribe, part);
+  if (done === null) return null;
+  return <p className="muted">Putting your messages back after the repair: {Math.floor(done * 100)}%. Keep the app open.</p>;
+}
+
 /// Shown while the system's key store takes its time. The ways that don't
 /// need it are a press away, and it is waited for all the same.
 function KeyStoreSlow() {
@@ -1639,6 +1661,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
           </button>
         )}
         {trying && slow && <KeyStoreSlow />}
+        <PuttingBack />
         {(byAccount || !locked.account) && (
           <button type="button" className="link" onClick={() => setForgot(true)} disabled={busy}>
             {locked.account || store ? "Erase this device…" : locked.pin ? `Forgot your ${noun}?` : "Lost your passkey?"}
@@ -1815,7 +1838,9 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           ? { open: true }
           : { move: true };
   const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  /// `refused`: the server turned the invite itself down.
+  const [previewError, setPreviewError] = useState<{ says: string; refused: boolean } | null>(null);
+  const [looking, setLooking] = useState(false);
   // Whether the setup link still works; null until the server said.
   const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
   const [displayName, setDisplayName] = useTypedName(`join ${"code" in route ? route.code : "token" in route ? route.token : route.page}`);
@@ -1833,18 +1858,25 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const [usePassword, setUsePassword] = useState(true);
   const [passkeyOffered, setPasskeyOffered] = useState(false);
 
-  useEffect(() => {
-    if (route.page === "invite") {
-      client
-        .request<{ name: string; member_count: number; movedTo?: string }>({ op: "preview", inviteCode: route.code })
-        .then((p) => {
+  function lookUp(inviteCode: string) {
+    setLooking(true);
+    client
+      .request<{ name: string; member_count: number; movedTo?: string }>({ op: "preview", inviteCode })
+      .then(
+        (p) => {
+          setPreviewError(null);
           // The community moved to another server: its account is made
           // there, by the same invite.
           if (p.movedTo) location.replace(p.movedTo);
           else setPreview(p);
-        })
-        .catch((e: Error) => setPreviewError(e.message));
-    }
+        },
+        (e: Error) => setPreviewError({ says: e.message, refused: isRefusedInvite(e) }),
+      )
+      .finally(() => setLooking(false));
+  }
+
+  useEffect(() => {
+    if (route.page === "invite") lookUp(route.code);
     if (route.page === "claim") {
       client
         .request<boolean>({ op: "setupLinkWorks", token: route.token })
@@ -1966,10 +1998,17 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     return (
       <SignedOut>
         <Logo />
-        <h1>This invite doesn't work</h1>
-        <p className="muted">{previewError}</p>
+        <h1>{previewError.refused ? "This invite doesn't work" : "This invite can't be opened right now"}</h1>
+        <p className="muted" role="status">
+          {previewError.says}
+        </p>
         {/* Said once: the server's reason may already say whom to ask. */}
-        {!/\bask\b/i.test(previewError) && <p className="muted">Ask whoever sent it for a new link.</p>}
+        {previewError.refused && !/\bask\b/i.test(previewError.says) && <p className="muted">Ask whoever sent it for a new link.</p>}
+        {!previewError.refused && route.page === "invite" && (
+          <button type="button" className="primary" disabled={looking} onClick={() => lookUp(route.code)}>
+            {looking ? "Trying…" : "Try again"}
+          </button>
+        )}
         {/* As for someone who comes back to the invite they once joined with. */}
         <h2>Already have an account at {location.hostname}?</h2>
         <SignIn onDone={onDone} />
@@ -2303,10 +2342,12 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
       setAsking(true);
       const found = await isServer(domain);
       setAsking(false);
-      if (!found) {
+      if (found !== "yes") {
         setSilent(domain);
         setError(
-          `No Moose server answers at ${domain}. Your e-mail address doesn't work here. Your Moose address is your name, then your server: Settings › Account shows it. If ${domain} is your private server, go on.`,
+          found === "away"
+            ? `${domain} can't be reached right now. Check your connection, then try again.`
+            : `No Moose server answers at ${domain}. Your e-mail address doesn't work here. Your Moose address is your name, then your server: Settings › Account shows it. If ${domain} is your private server, go on.`,
         );
         return;
       }
@@ -2445,6 +2486,8 @@ function Shell({
   /// Opened with a friend link, which Friends takes.
   befriends: boolean;
 }) {
+  // The notices and what is open name days too.
+  useToday();
   const [joining, setJoining] = useState(join);
   // Join was pressed: the dialog stays until the join is answered.
   const [taken, setTaken] = useState(false);
@@ -2481,24 +2524,28 @@ function Shell({
   return (
     <div className="shell">
       <LastSight screen={screen} />
-      <NoticeBar />
-      <ListsFrom at={screen.home?.listsFrom ? screen.home.listsFrom / 1000 : null} />
-      <KeyDoubtNotices home={screen.home} />
-      <MoveNotices home={screen.home} />
-      <AccountWarning screen={screen} />
-      <MachineNotices host={screen.home?.hostState} />
-      <NeedsOwner home={screen.home} />
-      <StrictLock screen={screen} />
-      <RecoveryNotices screen={screen} />
-      {screen.home && <HelperNotices screen={screen} home={screen.home} />}
-      <NotificationOffer client={client} screen={screen} />
-      {screen.home && <NoPassword home={screen.home} />}
+      <ErrorBoundary what="the notices" fallback={noticesFailed}>
+        <NoticeBar />
+        <ListsFrom at={screen.home?.listsFrom ? screen.home.listsFrom / 1000 : null} />
+        <KeyDoubtNotices home={screen.home} />
+        <MoveNotices home={screen.home} />
+        <AccountWarning screen={screen} />
+        <MachineNotices host={screen.home?.hostState} />
+        <NeedsOwner home={screen.home} />
+        <StrictLock screen={screen} />
+        <RecoveryNotices screen={screen} />
+        {screen.home && <HelperNotices screen={screen} home={screen.home} />}
+        <NotificationOffer client={client} screen={screen} />
+        {screen.home && <NoPassword home={screen.home} />}
+      </ErrorBoundary>
       <ServerRail screen={screen} onAdd={() => setAdding(true)} />
-      {screen.atHome && screen.home ? (
-        <Home home={screen.home} screen={screen} />
-      ) : (
-        <Chat key={screen.host} screen={screen} onJoin={() => setAdding(true)} />
-      )}
+      <Part what="the place shown" reset={screen.atHome ? null : screen.host}>
+        {screen.atHome && screen.home ? (
+          <Home home={screen.home} screen={screen} />
+        ) : (
+          <Chat key={screen.host} screen={screen} onJoin={() => setAdding(true)} />
+        )}
+      </Part>
       {joining && (!invited || invited.out !== null || taken) && (
         <JoinDialog
           host={joining.host}
@@ -2510,22 +2557,34 @@ function Shell({
       )}
       {adding && <AddServer waits={screen.joinWaits} onClose={() => setAdding(false)} />}
       <OwnSettings screen={screen} />
-      <PlaceMenu screen={screen} />
       {linkingFrom && <LinkDevice link={linkingFrom} onClose={() => setLinkingFrom(null)} />}
-      {screen.home && <Ringing conversations={screen.home.conversations} />}
-      <Keyboard client={client} screen={screen} />
-      {screen.home && (
-        <>
-          <PasswordChanged home={screen.home} />
-          <PasswordWaiting home={screen.home} />
-          <PasskeysChanged home={screen.home} />
-          <NewSignIns home={screen.home} keyHere={keyHere(screen)} />
-        </>
-      )}
-      <NoticeDialogs />
+      <ErrorBoundary what="a notice" fallback={noticesFailed}>
+        <PlaceMenu screen={screen} />
+        {screen.home && <Ringing conversations={screen.home.conversations} />}
+        <Keyboard client={client} screen={screen} />
+        {screen.home && (
+          <>
+            <PasswordChanged home={screen.home} />
+            <PasswordWaiting home={screen.home} />
+            <PasskeysChanged home={screen.home} />
+            <NewSignIns home={screen.home} keyHere={keyHere(screen)} />
+          </>
+        )}
+        <NoticeDialogs />
+      </ErrorBoundary>
     </div>
   );
 }
+
+/// Stands where a notice would: it may have been one about the account.
+const noticesFailed = (retry: Retry) => (
+  <div className="banner" role="alert">
+    <p>A notice can't be shown.</p>
+    <button type="button" onClick={() => retry()}>
+      Try again
+    </button>
+  </div>
+);
 
 function initials(name: string): string {
   const words = name.split(/[\s.]+/).filter(Boolean);
@@ -2621,13 +2680,15 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
     const own = parseServerLink(typedUrl(link));
     if (own) {
       // A private server's link: for one the account is on that shut it out.
-      const { leads, known } = await client.request<{ leads: boolean; known: boolean }>({ op: "door", ...own, wait: true });
+      const { leads, known, refused } = await client.request<{ leads: boolean; known: boolean; refused: boolean }>({ op: "door", ...own, wait: true });
       if (leads && known) onClose();
       else
         setError(
           leads
             ? `That link opens ${serverName(own.host)}. To join a community there, you need an invite link. You can now add friends there by their address.`
-            : `${serverName(own.host)} didn't let this device in with that link. Ask its owner for the newest one.`,
+            : refused
+              ? `${serverName(own.host)} didn't let this device in with that link. Ask its owner for the newest one.`
+              : `${serverName(own.host)} can't be reached right now. Check your connection, then try again.`,
         );
       return;
     }
@@ -2639,7 +2700,8 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
         setAsking(true);
         const found = await isServer(server);
         setAsking(false);
-        if (found) return setBare(server);
+        if (found === "yes") return setBare(server);
+        if (found === "away") return setError(`${server} can't be reached right now. Check your connection, then try again.`);
         setError(
           `No Moose server answers at ${server}. To join a community, paste the invite link you were sent, like ${location.protocol}//chat.example/invite#…, also for a private server.${link.includes("@") ? " An e-mail address doesn't lead to one." : ""}`,
         );
@@ -2708,12 +2770,24 @@ function JoinDialog({
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
   const [again, setAgain] = useState(false);
-  useEffect(() => {
+  const [looking, setLooking] = useState(false);
+  function look() {
+    setLooking(true);
     client
       .request<{ name: string; member_count: number }>({ op: "preview", inviteCode: code, host })
-      .then(setPreview)
-      .catch((e: Error) => setError(e.message));
-  }, [host, code]);
+      .then(
+        (p) => {
+          setError(null);
+          setPreview(p);
+        },
+        (e: Error) => {
+          setAgain(!isRefusedInvite(e));
+          setError(e.message);
+        },
+      )
+      .finally(() => setLooking(false));
+  }
+  useEffect(look, [host, code]);
   async function join() {
     onJoin?.();
     setWorking(true);
@@ -2748,9 +2822,9 @@ function JoinDialog({
         {working && waits && <Notice kind="info">{waits}</Notice>}
         <FormEnd
           action={error && again ? "Try again" : preview ? `Join ${preview.name}` : "Join"}
-          busy={working && "Joining…"}
-          disabled={!preview}
-          onAction={() => void join()}
+          busy={working ? "Joining…" : looking && again && "Trying…"}
+          disabled={!preview && !again}
+          onAction={() => (preview ? void join() : look())}
           onCancel={cancel}
           stops
         />
@@ -2983,6 +3057,11 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   usePlace(channel ? { host: screen.host, channel: channel.id } : null);
   useBack(useOnePane() && pane === "main", () => setPane("list"));
   useBack(thread !== null, () => setThread(null));
+  // While it shows, the worker brings its first message wherever that is.
+  useEffect(() => {
+    if (!thread) return;
+    return () => quietly(client.request({ op: "closeThread", community: screen.host, ...thread }));
+  }, [thread?.channel, thread?.root]);
   useTitle(community ? (channel ? `#${channel.name} · ${community.name}` : community.name) : null, unreadCount(screen));
   useChannelKeys(
     useMemo(() => groups.flatMap((g) => g.channels).filter((c) => c.kind === "text").map((c) => c.id), [groups]),
@@ -3051,235 +3130,241 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   return (
     <div className="app" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
-        <header className="community">
-          <h2>{community.name}</h2>
-          <button className="icon-button" onClick={() => setOpen({ dialog: "settings" })} aria-label="Community settings" title="Community settings">
-            <SettingsIcon size={16} />
-          </button>
-        </header>
-        {(can(community.permissions, P.createInvite) || approves || community.moderates || offeredBy) && (
-          <ul className="sidebar-actions">
-            {offeredBy && (
-              <li className="channel-row">
-                <button
-                  className={offerRead === community.root ? "channel" : "channel unread"}
-                  onClick={() => {
-                    setOfferRead(community.root);
-                    void takeOver(client, community, offeredBy);
-                  }}
-                >
-                  <span className="sigil" aria-hidden="true">
-                    <ShieldCheckIcon size={16} />
-                  </span>
-                  <span className="channel-name">Become the owner…</span>
-                </button>
-              </li>
-            )}
-            {can(community.permissions, P.createInvite) && (
-              <li className="channel-row">
-                <button className="channel" onClick={() => setOpen({ dialog: "invite" })}>
-                  <span className="sigil" aria-hidden="true">
-                    <UsersIcon size={16} />
-                  </span>
-                  <span className="channel-name">Invite people</span>
-                </button>
-              </li>
-            )}
-            {approves && (
-              <li className="channel-row">
-                <button className={waiting ? "channel unread" : "channel"} onClick={() => setOpen({ dialog: "waiting" })}>
-                  <span className="sigil" aria-hidden="true">
-                    <ShieldCheckIcon size={16} />
-                  </span>
-                  <span className="channel-name">New members</span>
-                  {waiting > 0 && (
-                    <>
-                      <span className="visually-hidden">{` (${waiting} waiting)`}</span>
-                      <Count n={waiting} />
-                    </>
-                  )}
-                </button>
-              </li>
-            )}
-            {community.moderates && (
-              <li className="channel-row">
-                <button className={screen.reports?.length ? "channel unread" : "channel"} onClick={() => setOpen({ dialog: "reports" })}>
-                  <span className="sigil" aria-hidden="true">
-                    <FlagIcon size={16} />
-                  </span>
-                  <span className="channel-name">Reports</span>
-                  {!!screen.reports?.length && (
-                    <>
-                      <span className="visually-hidden">{` (${screen.reports.length})`}</span>
-                      <Count n={screen.reports.length} />
-                    </>
-                  )}
-                </button>
-              </li>
-            )}
-          </ul>
-        )}
-        <NamesUnread client={client} screen={screen} community={community} />
-        <NamedAnew community={community} />
-        <nav aria-label="Channels">
-          {(manageChannels || groups[0]?.id === null) && (
-            <h3 className="category">
-              <span>Channels</span>
-              {manageChannels && (
-                <span className="row-actions">
+        <Part what="the sidebar">
+          <header className="community">
+            <h2>{community.name}</h2>
+            <button className="icon-button" onClick={() => setOpen({ dialog: "settings" })} aria-label="Community settings" title="Community settings">
+              <SettingsIcon size={16} />
+            </button>
+          </header>
+          {(can(community.permissions, P.createInvite) || approves || community.moderates || offeredBy) && (
+            <ul className="sidebar-actions">
+              {offeredBy && (
+                <li className="channel-row">
                   <button
-                    className="icon-button small"
-                    onClick={() => setOpen({ dialog: "createChannel", category: null })}
-                    aria-label="Create channel"
-                    title="Create channel"
+                    className={offerRead === community.root ? "channel" : "channel unread"}
+                    onClick={() => {
+                      setOfferRead(community.root);
+                      void takeOver(client, community, offeredBy);
+                    }}
                   >
-                    <PlusIcon size={16} />
-                  </button>
-                  <button
-                    className="icon-button small"
-                    onClick={() => setOpen({ dialog: "createCategory" })}
-                    aria-label="Create category"
-                    title="Create category"
-                  >
-                    <FolderPlusIcon size={16} />
-                  </button>
-                </span>
-              )}
-            </h3>
-          )}
-          {groups.map((g) => (
-            <section key={g.id ?? "loose"}>
-              {g.name && g.id !== null && (
-                <h3 className="category">
-                  <span>
-                    <NameHere name={g.name} />
-                  </span>
-                  {manageChannels && (
-                    <span className="row-actions">
-                      <button
-                        className="icon-button small"
-                        onClick={() => setOpen({ dialog: "createChannel", category: g.id })}
-                        aria-label={`Create channel in ${g.name}`}
-                        title="Create channel"
-                      >
-                        <PlusIcon size={16} />
-                      </button>
-                      <button
-                        className="icon-button small"
-                        onClick={() => setOpen({ dialog: "category", id: g.id! })}
-                        aria-label={`Edit category ${g.name}`}
-                        title="Edit category"
-                      >
-                        <SettingsIcon size={16} />
-                      </button>
+                    <span className="sigil" aria-hidden="true">
+                      <ShieldCheckIcon size={16} />
                     </span>
-                  )}
-                </h3>
+                    <span className="channel-name">Become the owner…</span>
+                  </button>
+                </li>
               )}
-              <ul>
-                {g.channels.map((c) => (
-                  <li key={c.id} className="channel-row">
-                    {c.kind === "text" ? (
-                      <TextChannel
-                        id={c.id}
-                        name={c.name}
-                        forum={c.forum}
-                        host={screen.host}
-                        community={community.name}
-                        active={c.id === channel?.id}
-                        unread={c.id !== channel?.id && !!screen.badges[c.id] && !screen.badges[c.id].muted}
-                        says={c.id !== channel?.id && screen.badges[c.id] ? unreadWords(screen.badges[c.id]) : ""}
-                        mentions={c.id !== channel?.id ? (screen.badges[c.id]?.mentions ?? 0) : 0}
-                        muted={mutedChannel(c.id)}
-                        onShow={onChannel}
-                      />
-                    ) : (
-                      <VoiceChannel channel={c} host={screen.host} members={members} />
+              {can(community.permissions, P.createInvite) && (
+                <li className="channel-row">
+                  <button className="channel" onClick={() => setOpen({ dialog: "invite" })}>
+                    <span className="sigil" aria-hidden="true">
+                      <UsersIcon size={16} />
+                    </span>
+                    <span className="channel-name">Invite people</span>
+                  </button>
+                </li>
+              )}
+              {approves && (
+                <li className="channel-row">
+                  <button className={waiting ? "channel unread" : "channel"} onClick={() => setOpen({ dialog: "waiting" })}>
+                    <span className="sigil" aria-hidden="true">
+                      <ShieldCheckIcon size={16} />
+                    </span>
+                    <span className="channel-name">New members</span>
+                    {waiting > 0 && (
+                      <>
+                        <span className="visually-hidden">{` (${waiting} waiting)`}</span>
+                        <Count n={waiting} />
+                      </>
                     )}
-                    {editChannels && (
-                      <button
-                        className="icon-button small edit"
-                        onClick={() => setOpen({ dialog: "channel", id: c.id })}
-                        aria-label={`Edit ${c.kind === "text" ? "#" : ""}${c.name}`}
-                        title="Edit channel"
-                      >
-                        <SettingsIcon size={16} />
-                      </button>
+                  </button>
+                </li>
+              )}
+              {community.moderates && (
+                <li className="channel-row">
+                  <button className={screen.reports?.length ? "channel unread" : "channel"} onClick={() => setOpen({ dialog: "reports" })}>
+                    <span className="sigil" aria-hidden="true">
+                      <FlagIcon size={16} />
+                    </span>
+                    <span className="channel-name">Reports</span>
+                    {!!screen.reports?.length && (
+                      <>
+                        <span className="visually-hidden">{` (${screen.reports.length})`}</span>
+                        <Count n={screen.reports.length} />
+                      </>
                     )}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ))}
-        </nav>
-        <SetupCard screen={screen} onInvite={can(community.permissions, P.createInvite) ? () => setOpen({ dialog: "invite" }) : undefined} />
-        <CallAround value={around}>
-          <CallBar />
-        </CallAround>
-        <Me screen={screen} members={members} />
+                  </button>
+                </li>
+              )}
+            </ul>
+          )}
+          <NamesUnread client={client} screen={screen} community={community} />
+          <NamedAnew community={community} />
+          <nav aria-label="Channels">
+            {(manageChannels || groups[0]?.id === null) && (
+              <h3 className="category">
+                <span>Channels</span>
+                {manageChannels && (
+                  <span className="row-actions">
+                    <button
+                      className="icon-button small"
+                      onClick={() => setOpen({ dialog: "createChannel", category: null })}
+                      aria-label="Create channel"
+                      title="Create channel"
+                    >
+                      <PlusIcon size={16} />
+                    </button>
+                    <button
+                      className="icon-button small"
+                      onClick={() => setOpen({ dialog: "createCategory" })}
+                      aria-label="Create category"
+                      title="Create category"
+                    >
+                      <FolderPlusIcon size={16} />
+                    </button>
+                  </span>
+                )}
+              </h3>
+            )}
+            {groups.map((g) => (
+              <section key={g.id ?? "loose"}>
+                {g.name && g.id !== null && (
+                  <h3 className="category">
+                    <span>
+                      <NameHere name={g.name} />
+                    </span>
+                    {manageChannels && (
+                      <span className="row-actions">
+                        <button
+                          className="icon-button small"
+                          onClick={() => setOpen({ dialog: "createChannel", category: g.id })}
+                          aria-label={`Create channel in ${g.name}`}
+                          title="Create channel"
+                        >
+                          <PlusIcon size={16} />
+                        </button>
+                        <button
+                          className="icon-button small"
+                          onClick={() => setOpen({ dialog: "category", id: g.id! })}
+                          aria-label={`Edit category ${g.name}`}
+                          title="Edit category"
+                        >
+                          <SettingsIcon size={16} />
+                        </button>
+                      </span>
+                    )}
+                  </h3>
+                )}
+                <ul>
+                  {g.channels.map((c) => (
+                    <li key={c.id} className="channel-row">
+                      <Row what={`channel ${c.id}`} reset={c}>
+                        {c.kind === "text" ? (
+                          <TextChannel
+                            id={c.id}
+                            name={c.name}
+                            forum={c.forum}
+                            host={screen.host}
+                            community={community.name}
+                            active={c.id === channel?.id}
+                            unread={c.id !== channel?.id && !!screen.badges[c.id] && !screen.badges[c.id].muted}
+                            says={c.id !== channel?.id && screen.badges[c.id] ? unreadWords(screen.badges[c.id]) : ""}
+                            mentions={c.id !== channel?.id ? (screen.badges[c.id]?.mentions ?? 0) : 0}
+                            muted={mutedChannel(c.id)}
+                            onShow={onChannel}
+                          />
+                        ) : (
+                          <VoiceChannel channel={c} host={screen.host} members={members} />
+                        )}
+                      </Row>
+                      {editChannels && (
+                        <button
+                          className="icon-button small edit"
+                          onClick={() => setOpen({ dialog: "channel", id: c.id })}
+                          aria-label={`Edit ${c.kind === "text" ? "#" : ""}${c.name}`}
+                          title="Edit channel"
+                        >
+                          <SettingsIcon size={16} />
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ))}
+          </nav>
+          <ErrorBoundary what="the setup card" fallback={() => null}>
+            <SetupCard screen={screen} onInvite={can(community.permissions, P.createInvite) ? () => setOpen({ dialog: "invite" }) : undefined} />
+          </ErrorBoundary>
+          <CallAround value={around}>
+            <Part what="the call's bar">
+              <CallBar />
+            </Part>
+          </CallAround>
+          <Me screen={screen} members={members} />
+        </Part>
       </aside>
       <main className="conversation">
         <CallAround value={around}>
-          <CallSide where={screen.host} />
+          <Part what="the call">
+            <CallSide where={screen.host} />
+          </Part>
         </CallAround>
-        {channel ? (
-          <Conversation
-            key={`${channel.id}:${thread?.channel === channel.id ? thread.root : ""}`}
-            channel={channel}
-            screen={screen}
-            where={screen.host}
-            members={everyone}
-            roles={community.roles}
-            me={screen.view?.me}
-            reportAs={screen.view?.me}
-            communityName={community.name}
-            verification={screen.view?.community?.verification}
-            verifyWait={screen.view?.community?.verifyWait}
-            webhooks={screen.view?.community?.webhooks ?? NO_WEBHOOKS}
-            onMembers={() => setOpen({ dialog: "members" })}
-            onBack={() => setPane("list")}
-            backLabel="Channels"
-            banners={banners}
-            onSearch={onSearch}
-            onAccess={can(community.permissions, P.manageRoles) ? () => setOpen({ dialog: "channel", id: channel.id, start: "permissions" }) : undefined}
-            onRemove={remove}
-            onPerson={onPerson}
-            focus={focus?.channel === channel.id ? focus : null}
-            // The count is the channel's; a thread shows only some of it.
-            unread={thread?.channel === channel.id ? 0 : (screen.badges[channel.id]?.count ?? 0)}
-            community={{
-              pins: screen.pins[channel.id] ?? null,
-              loaded: screen.loaded[channel.id] ?? NO_MESSAGES,
-              root: thread?.channel === channel.id ? thread.root : null,
-              onThread: (root) => {
-                setThread(root === null ? null : { channel: channel.id, root });
-                if (root !== null) orSay(client.request({ op: "openThread", channel: channel.id, root }));
-              },
-            }}
-          />
-        ) : (
-          <div className="empty">
-            <BackButton label="Channels" onClick={() => setPane("list")} />
-            {banners}
-            No text channels you can see yet.
-            <Told notice={screen.notice} />
-          </div>
-        )}
+        <Part
+          what="a conversation"
+          reset={`${channel?.id}:${thread?.root}`}
+          beside={<BackButton label="Channels" onClick={() => setPane("list")} />}
+        >
+          {channel ? (
+            <Conversation
+              key={`${channel.id}:${thread?.channel === channel.id ? thread.root : ""}`}
+              channel={channel}
+              screen={screen}
+              where={screen.host}
+              members={everyone}
+              roles={community.roles}
+              me={screen.view?.me}
+              reportAs={screen.view?.me}
+              communityName={community.name}
+              verification={screen.view?.community?.verification}
+              verifyWait={screen.view?.community?.verifyWait}
+              webhooks={screen.view?.community?.webhooks ?? NO_WEBHOOKS}
+              onMembers={() => setOpen({ dialog: "members" })}
+              onBack={() => setPane("list")}
+              backLabel="Channels"
+              banners={banners}
+              onSearch={onSearch}
+              onAccess={can(community.permissions, P.manageRoles) ? () => setOpen({ dialog: "channel", id: channel.id, start: "permissions" }) : undefined}
+              onRemove={remove}
+              onPerson={onPerson}
+              focus={focus?.channel === channel.id ? focus : null}
+              // The count is the channel's; a thread shows only some of it.
+              unread={thread?.channel === channel.id ? 0 : (screen.badges[channel.id]?.count ?? 0)}
+              community={{
+                pins: screen.pins[channel.id] ?? null,
+                loaded: screen.loaded[channel.id] ?? NO_MESSAGES,
+                root: thread?.channel === channel.id ? thread.root : null,
+                gone: thread !== null && screen.goneThread === `${thread.channel}:${thread.root}`,
+                onThread: (root) => {
+                  setThread(root === null ? null : { channel: channel.id, root });
+                  if (root !== null) orSay(client.request({ op: "openThread", channel: channel.id, root }));
+                },
+              }}
+            />
+          ) : (
+            <div className="empty">
+              <BackButton label="Channels" onClick={() => setPane("list")} />
+              {banners}
+              No text channels you can see yet.
+              <Told notice={screen.notice} />
+            </div>
+          )}
+        </Part>
       </main>
       <aside ref={membersRef} className="members" aria-label="Members">
         {beside && (
-          <MemberList
-            community={community}
-            channel={channel}
-            contacts={screen.contacts}
-            me={screen.view?.me}
-            onPick={onPerson}
-          />
-        )}
-      </aside>
-      {open?.dialog === "members" && (
-        <Dialog title="Members" onClose={close}>
-          <div className="members-dialog">
+          <Part what="the members" reset={community}>
             <MemberList
               community={community}
               channel={channel}
@@ -3287,88 +3372,103 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
               me={screen.view?.me}
               onPick={onPerson}
             />
-          </div>
-        </Dialog>
-      )}
-      {open?.dialog === "search" && (
-        <SearchDialog
-          scope={community.name}
-          onPick={(hit) => {
-            close();
-            goToMessage(client, screen, hit);
-          }}
-          onClose={close}
-        />
-      )}
-      {open?.dialog === "settings" && (
-        <CommunitySettings
-          client={client}
-          screen={screen}
-          community={community}
-          onLeave={owner ? undefined : () => void leaveCommunity(community.name)}
-          onClose={close}
-        />
-      )}
-      {open?.dialog === "report" && <ReportDialog message={open.message} name={open.name} onClose={close} />}
-      {open?.dialog === "reports" && (
-        <ReportsDialog
-          screen={screen}
-          community={community}
-          onMember={(id) => setOpen({ dialog: "member", id })}
-          onClose={close}
-        />
-      )}
-      {open?.dialog === "waiting" && (
-        <WaitingDialog screen={screen} community={community} onMember={(id) => setOpen({ dialog: "member", id })} onClose={close} />
-      )}
-      {open?.dialog === "invite" && <InviteDialog client={client} screen={screen} standing={screen.inviteLink} onClose={close} />}
-      {open?.dialog === "createChannel" && (
-        <CreateChannel client={client} screen={screen} community={community} category={open.category} onClose={close} />
-      )}
-      {open?.dialog === "createCategory" && <CreateCategory client={client} screen={screen} onClose={close} />}
-      {open?.dialog === "category" &&
-        (() => {
-          const k = community.categories.find((x) => x.id === open.id);
-          return k ? <CategorySettings client={client} screen={screen} community={community} category={k} onClose={close} /> : null;
-        })()}
-      {open?.dialog === "channel" &&
-        (() => {
-          const c = community.channels.find((x) => x.id === open.id);
-          return c ? <ChannelSettings client={client} screen={screen} community={community} channel={c} start={open.start} onClose={close} /> : null;
-        })()}
-      {open?.dialog === "member" &&
-        (() => {
-          const m = members.get(open.id);
-          return m ? (
-            <MemberCard
-              client={client}
-              screen={screen}
-              community={community}
-              member={m}
-              onRemove={() => setOpen({ dialog: "remove", id: m.id, name: nameExactly(m), card: true })}
-              onClose={close}
-              profile={<MemberProfile member={m} me={screen.view?.me} />}
-              first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
-              between={
-                <>
-                  {screen.home && <HelpSetting hex={m.identity} home={screen.home} />}
-                  <BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />
-                </>
-              }
-            />
-          ) : null;
-        })()}
-      {open?.dialog === "remove" && (
-        <RemoveDialog
-          client={client}
-          screen={screen}
-          community={community}
-          member={open}
-          name={open.name}
-          onClose={close}
-          onCancel={() => setOpen(open.card && members.has(open.id) ? { dialog: "member", id: open.id } : null)}
-        />
-      )}
+          </Part>
+        )}
+      </aside>
+      <DialogPart reset={open} onClose={close}>
+        {open?.dialog === "members" && (
+          <Dialog title="Members" onClose={close}>
+            <div className="members-dialog">
+              <MemberList
+                community={community}
+                channel={channel}
+                contacts={screen.contacts}
+                me={screen.view?.me}
+                onPick={onPerson}
+              />
+            </div>
+          </Dialog>
+        )}
+        {open?.dialog === "search" && (
+          <SearchDialog
+            scope={community.name}
+            onPick={(hit) => {
+              close();
+              goToMessage(client, screen, hit);
+            }}
+            onClose={close}
+          />
+        )}
+        {open?.dialog === "settings" && (
+          <CommunitySettings
+            client={client}
+            screen={screen}
+            community={community}
+            onLeave={owner ? undefined : () => void leaveCommunity(community.name)}
+            onClose={close}
+          />
+        )}
+        {open?.dialog === "report" && <ReportDialog message={open.message} name={open.name} onClose={close} />}
+        {open?.dialog === "reports" && (
+          <ReportsDialog
+            screen={screen}
+            community={community}
+            onMember={(id) => setOpen({ dialog: "member", id })}
+            onClose={close}
+          />
+        )}
+        {open?.dialog === "waiting" && (
+          <WaitingDialog screen={screen} community={community} onMember={(id) => setOpen({ dialog: "member", id })} onClose={close} />
+        )}
+        {open?.dialog === "invite" && <InviteDialog client={client} screen={screen} standing={screen.inviteLink} onClose={close} />}
+        {open?.dialog === "createChannel" && (
+          <CreateChannel client={client} screen={screen} community={community} category={open.category} onClose={close} />
+        )}
+        {open?.dialog === "createCategory" && <CreateCategory client={client} screen={screen} onClose={close} />}
+        {open?.dialog === "category" &&
+          (() => {
+            const k = community.categories.find((x) => x.id === open.id);
+            return k ? <CategorySettings client={client} screen={screen} community={community} category={k} onClose={close} /> : null;
+          })()}
+        {open?.dialog === "channel" &&
+          (() => {
+            const c = community.channels.find((x) => x.id === open.id);
+            return c ? <ChannelSettings client={client} screen={screen} community={community} channel={c} start={open.start} onClose={close} /> : null;
+          })()}
+        {open?.dialog === "member" &&
+          (() => {
+            const m = members.get(open.id);
+            return m ? (
+              <MemberCard
+                client={client}
+                screen={screen}
+                community={community}
+                member={m}
+                onRemove={() => setOpen({ dialog: "remove", id: m.id, name: nameExactly(m), card: true })}
+                onClose={close}
+                profile={<MemberProfile member={m} me={screen.view?.me} />}
+                first={screen.home && <FriendSetting member={m} name={label(m)} home={screen.home} onClose={close} />}
+                between={
+                  <>
+                    {screen.home && <HelpSetting hex={m.identity} home={screen.home} />}
+                    <BlockSetting person={{ identity: m.id, name: label(m), address: m.address }} />
+                  </>
+                }
+              />
+            ) : null;
+          })()}
+        {open?.dialog === "remove" && (
+          <RemoveDialog
+            client={client}
+            screen={screen}
+            community={community}
+            member={open}
+            name={open.name}
+            onClose={close}
+            onCancel={() => setOpen(open.card && members.has(open.id) ? { dialog: "member", id: open.id } : null)}
+          />
+        )}
+      </DialogPart>
     </div>
   );
 }
@@ -3416,6 +3516,191 @@ function useMembersBeside(): [boolean, (aside: HTMLElement) => () => void] {
   return [beside, ref];
 }
 
+/// How many members stand together in one part of the list, about; how many
+/// are drawn in full before it is known which are near the screen; and how
+/// many of the others are made in one step.
+const RUN = 16;
+const AT_FIRST = 50;
+const IN_A_STEP = 6;
+
+/// The run each member of a list stood in last, by id, and how many runs
+/// there have been.
+interface Stood {
+  in: Map<string, string>;
+  made: number;
+}
+
+/// `members` in runs. Whoever stood in a run stays in it while others come
+/// and go, whoever leaves: a row put in another would be a new element, and
+/// take the focus with it. Someone new joins the run they come into, or begins
+/// one, as their id says, between two or in one grown long.
+function runs(members: Member[], stood: Stood): { key: string; from: number; run: Member[] }[] {
+  const out: { key: string; from: number; run: Member[] }[] = [];
+  const begun = new Set<string>();
+  const were = members.map((m) => stood.in.get(m.id));
+  // One who went on alone to where others stand, as by a new name, is as new.
+  const before = were.map((key, i) => (key !== were[i - 1] && key !== were[i + 1] && were.indexOf(key) !== were.lastIndexOf(key) ? undefined : key));
+  // For each, the run of the next who stood in one.
+  const next: (string | undefined)[] = [];
+  for (let i = members.length - 1, key: string | undefined; i >= 0; i--) next[i] = key = before[i] ?? key;
+  members.forEach((m, from) => {
+    const last = out.at(-1);
+    let key = before[from];
+    if (key === undefined) {
+      const between = next[from] !== last?.key;
+      const begins = !last || ((between || last.run.length >= 3 * RUN) && parseInt(m.id.slice(-6), 16) % RUN === 0);
+      const joins = last ? last.key : next[from];
+      key = begins && (last || joins === undefined) ? undefined : joins;
+    }
+    // Its others stand elsewhere, with other runs between.
+    if (last && key !== last.key && key !== undefined && begun.has(key)) key = last.key;
+    key ??= `run ${stood.made++}`;
+    if (key === last?.key) last.run.push(m);
+    else {
+      begun.add(key);
+      out.push({ key, from, run: [m] });
+    }
+    if (were[from] !== key) stood.in.set(m.id, key);
+  });
+  return out;
+}
+
+/// What the runs of a list know of each other: how many of them aren't made
+/// yet, how many still number their rows, and who waits for the first to be
+/// none.
+interface Tally {
+  begun: boolean;
+  unmade: number;
+  numbered: number;
+  waiting: Set<() => void>;
+}
+
+/// Tells each run when it comes near the part of the list on the screen, or
+/// leaves it: one watcher for all runs of a list.
+class Nearness {
+  private readonly told = new Map<Element, (near: boolean) => void>();
+  private watcher: IntersectionObserver | null = null;
+  watch(el: Element, tell: (near: boolean) => void): () => void {
+    this.watcher ??= new IntersectionObserver((seen) => seen.forEach((e) => this.told.get(e.target)?.(e.isIntersecting)), {
+      root: el.closest(".members, .dialog-body"),
+      rootMargin: "100% 0px",
+    });
+    this.told.set(el, tell);
+    this.watcher.observe(el);
+    return () => {
+      this.told.delete(el);
+      this.watcher?.unobserve(el);
+    };
+  }
+}
+
+interface RunProps {
+  from: number;
+  of: number;
+  run: Member[];
+  /// Whether it is made in full at once.
+  first: boolean;
+  /// Whether one of them has the focus, so that it is needed now.
+  held: boolean;
+  tally: Tally;
+  nearness: Nearness;
+  own: ReturnType<typeof ownState>;
+  me: string | undefined;
+  contacts: Contacts;
+  blocked: ReadonlySet<string>;
+  onPick: (id: string) => void;
+}
+
+/// Part of the list: rows in full near the screen, and far from it only
+/// names, for screen readers and the browser's search, as thousands in full
+/// cost time at every frame. The far ones are made once it is quiet; until
+/// all are, each row says which of how many it is.
+const Run = memo(
+  function Run({ from, of, run, first, held, tally, nearness, own, me, contacts, blocked, onPick }: RunProps) {
+    const [near, setNear] = useState(first);
+    /// How many of its rows are made; without end once all were.
+    const [upTo, setUpTo] = useState(() => (first || (tally.begun && tally.unmade === 0) ? Infinity : 0));
+    const made = upTo === Infinity;
+    if (held && !made) setUpTo(Infinity);
+    const [numbered, setNumbered] = useState(() => !(tally.begun && tally.unmade === 0 && tally.numbered === 0));
+    const ref = useRef<HTMLDivElement>(null);
+    /// As `near`, or about to be: each run is told where it stands at first,
+    /// too, and most have nothing to change then.
+    const full = useRef(first);
+    useEffect(() => {
+      let off = () => {};
+      const stop = nearness.watch(ref.current!, (is) => {
+        off();
+        if (is) {
+          full.current = true;
+          setUpTo(Infinity);
+          setNear(true);
+        } else if (full.current) {
+          off = whenQuiet(() => {
+            full.current = false;
+            setNear(false);
+          });
+        }
+      });
+      return () => (off(), stop());
+    }, [nearness]);
+    useEffect(() => {
+      if (made) return;
+      tally.unmade++;
+      return () => {
+        if (--tally.unmade === 0) for (const tell of [...tally.waiting]) tell();
+      };
+    }, [made, tally]);
+    useEffect(() => {
+      if (made) return;
+      return whenQuiet(() => setUpTo(upTo + IN_A_STEP < run.length ? upTo + IN_A_STEP : Infinity));
+    }, [made, upTo, run.length]);
+    useEffect(() => {
+      if (!made || !numbered) return;
+      tally.numbered++;
+      let off = () => {};
+      const look = () => {
+        off();
+        // Another may have come since.
+        off = whenQuiet(() => tally.unmade === 0 && setNumbered(false));
+      };
+      tally.waiting.add(look);
+      if (tally.unmade === 0) look();
+      return () => {
+        off();
+        tally.waiting.delete(look);
+        tally.numbered--;
+      };
+    }, [made, numbered, tally]);
+    return (
+      <div ref={ref} role="presentation" className={near ? "member-run" : "member-run far"} style={made ? undefined : { minHeight: `${run.length * 2.5}rem` }}>
+        {upTo > 0 &&
+          run.slice(0, upTo).map((m, i) => (
+            <div key={m.id} role="listitem" aria-posinset={numbered ? from + i + 1 : undefined} aria-setsize={numbered ? of : undefined}>
+              <ErrorBoundary what="a member" reset={m} fallback={() => <p className="fine">{String(nameInList(m))}</p>}>
+                <MemberRow member={m} far={!near} here={isHere(m, me, own)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
+              </ErrorBoundary>
+            </div>
+          ))}
+      </div>
+    );
+  },
+  (a, b) => {
+    // Rows that aren't numbered any more don't mind where they stand.
+    const numbers = b.tally.unmade > 0 || b.tally.numbered > 0;
+    return (
+      (!numbers || (a.from === b.from && a.of === b.of)) &&
+      a.own === b.own && a.me === b.me && a.contacts === b.contacts && a.blocked === b.blocked && a.onPick === b.onPick &&
+      a.tally === b.tally && a.nearness === b.nearness &&
+      a.held === b.held && a.run.length === b.run.length && a.run.every((m, i) => m === b.run[i])
+    );
+  },
+);
+
+/// Whether `m` is online. This account's own as it chose it, like its mark:
+/// the server says who is online only a while after a start.
+const isHere = (m: Member, me: string | undefined, own: RunProps["own"]) => (m.id === me ? own !== "offline" : m.online);
+
 /// Drawn again only when who is listed, or what is said of them, changed.
 const MemberList = memo(function MemberList({
   community,
@@ -3431,32 +3716,66 @@ const MemberList = memo(function MemberList({
   onPick: (id: string) => void;
 }) {
   const own = ownState(useOwnStatus());
-  // This account's own as it chose it, like its mark: the server says who is
-  // online only a while after a start.
-  const here = (m: Member) => (m.id === me ? own !== "offline" : m.online);
   const { members, roles } = community;
   const viewers = channel?.viewers;
-  const groups = useMemo(() => memberGroups(members, roles, viewers, here), [members, roles, viewers, me, own]);
-  const blocked = useBlocked();
-  const row = (m: Member) => (
-    <MemberRow key={m.id} member={m} here={here(m)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
+  // Another channel with viewers of its own is another list, begun anew.
+  const list = viewers ? channel.id : null;
+  const stood = useMemo(() => new Map<string, Stood>(), [list]);
+  const groups = useMemo(
+    () =>
+      memberGroups(members, roles, viewers, (m) => isHere(m, me, own)).map((g) => {
+        if (!stood.has(g.key)) stood.set(g.key, { in: new Map(), made: 0 });
+        return { ...g, runs: runs(g.members, stood.get(g.key)!) };
+      }),
+    [members, roles, viewers, me, own, stood],
   );
+  const blocked = useBlocked();
+  const all = useRef<HTMLDivElement>(null);
+  const held = heldIn(all.current);
+  // Whoever goes on to another part of the list, as they come online, is
+  // another element there: the focus goes with them.
+  useLayoutEffect(() => {
+    if (!held || (document.activeElement && document.activeElement !== document.body)) return;
+    [...(all.current?.querySelectorAll<HTMLElement>("[data-member]") ?? [])].find((e) => e.dataset.member === held)?.focus({ preventScroll: true });
+  });
+  const [tally, nearness] = useMemo(() => [{ begun: false, unmade: 0, numbered: 0, waiting: new Set() } as Tally, new Nearness()], [list]);
+  // After the runs' own, which count themselves first.
+  useEffect(() => {
+    tally.begun = true;
+  }, [tally]);
+  let before = 0;
   return (
-    <>
+    <div ref={all}>
       {groups.map((g) => (
-        <section key={g.key} aria-label={`${g.title}, ${g.members.length}`}>
+        <section key={`${list} ${g.key}`} aria-label={`${g.title}, ${g.members.length}`}>
           <h2>
             {g.role ? <RoleTag role={g.role} /> : g.title} — {g.members.length}
           </h2>
-          <ul>{g.members.map(row)}</ul>
+          {/* Not a ul: only li may stand in one, and no run of them. */}
+          <div role="list">
+            {g.runs.map(({ key, from, run }) => {
+              const first = before < AT_FIRST;
+              before += run.length;
+              return <Run key={key} held={!!held && run.some((m) => m.id === held)} {...{ from, of: g.members.length, run, first, tally, nearness, own, me, contacts, blocked, onPick }} />;
+            })}
+          </div>
         </section>
       ))}
-    </>
+    </div>
   );
 });
 
+/// The member in `list` who has the focus, by id.
+function heldIn(list: HTMLElement | null): string | undefined {
+  const at = document.activeElement;
+  return at instanceof HTMLElement && list?.contains(at) ? at.dataset.member : undefined;
+}
+
+/// `far`: from the screen, where its name and what else a screen reader says
+/// of them are enough.
 const MemberRow = memo(function MemberRow({
   member: m,
+  far,
   here,
   me,
   contacts,
@@ -3464,6 +3783,7 @@ const MemberRow = memo(function MemberRow({
   onPick,
 }: {
   member: Member;
+  far: boolean;
   here: boolean;
   me: string | undefined;
   contacts: Contacts;
@@ -3471,20 +3791,31 @@ const MemberRow = memo(function MemberRow({
   onPick: (id: string) => void;
 }) {
   return (
-    <li className="member-row">
-      <button className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
-        <MemberName member={m} me={me} />
-        <VerifiedBadge identity={m.identity} contacts={contacts} />
-        {blocked && <span className="badge">blocked</span>}
-        {m.owner && (
-          <span className="badge" title="Owner">
-            owner
-          </span>
-        )}
-      </button>
-    </li>
+    <button data-member={m.id} className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
+      {far ? (
+        inWords(m, contacts.verified.includes(m.identity), blocked)
+      ) : (
+        <>
+          <MemberName member={m} me={me} />
+          <VerifiedBadge identity={m.identity} contacts={contacts} />
+          {blocked && <span className="badge">blocked</span>}
+          {m.owner && (
+            <span className="badge" title="Owner">
+              owner
+            </span>
+          )}
+        </>
+      )}
+    </button>
   );
 });
+
+/// A member as a screen reader says them.
+function inWords(m: Member, verified: boolean, blocked: boolean): string {
+  const state = stateOf(m);
+  const away = (state === "away" || state === "dnd") && STATE_NAMES[state];
+  return [nameInList(m), away, m.alike && m.address, verified && "verified", blocked && "blocked", m.owner && "owner"].filter(Boolean).join(", ");
+}
 
 /// A member's picture with their state, and their name, with their status
 /// line beneath it where they have one.
@@ -3920,14 +4251,15 @@ const signInThere = async (host: string, closed: () => void, again: boolean) => 
   else location.assign(link);
 };
 
-/// Asks, then does `op`, which takes the account from this device.
-async function eraseHere(op: "followMove" | "followKeys") {
+/// Asks, then does what `request` says, which takes the account from this
+/// device.
+async function eraseHere(request: Extract<Parameters<typeof client.request>[0], { op: "followMove" | "followKeys" }>) {
   const yes = await ask({
     title: "Delete your account from this device?",
     about: "This device is signed out, and everything it kept is deleted.",
     act: "Delete",
   });
-  if (yes) await client.request({ op });
+  if (yes) await client.request(request);
 }
 
 /// Has the home the account left take word of the move, which it does only
@@ -4012,7 +4344,7 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
         </>
       ),
       actions: [
-        { label: "I moved it", run: () => client.request({ op: "followMove" }) },
+        { label: "I moved it", run: () => client.request({ op: "followMove", heard: !moved?.unsure, address: to, removed: false }) },
         { label: "I didn't move it", run: refuse },
       ],
     },
@@ -4030,7 +4362,7 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
         </>
       ),
       actions: [
-        { label: "I removed it", run: () => eraseHere("followMove") },
+        { label: "I removed it", run: () => eraseHere({ op: "followMove", heard: true, address: heard.address, removed: true }) },
         { label: "I didn't remove it", run: refuse },
       ],
     },
@@ -4056,7 +4388,7 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
       ),
       actions: [
         ...(notMyKeys ? [] : [{ label: "I didn't change them", run: () => setNotMyKeys(true) }]),
-        { label: "I changed them: delete everything on this device…", run: () => eraseHere("followKeys") },
+        { label: "I changed them: delete everything on this device…", run: () => eraseHere({ op: "followKeys" }) },
       ],
     },
   );
@@ -4145,7 +4477,7 @@ function AccountWarning({ screen }: { screen: Screen }) {
   const close = () => setOpen(null);
   const address = screen.home?.address;
   const signIn = address ? screen.signIn : null;
-  const { warning } = screen;
+  const { warning, repairable } = screen;
   const lacking = screen.home?.lacking;
   useNotice(
     !!warning && {
@@ -4156,6 +4488,7 @@ function AccountWarning({ screen }: { screen: Screen }) {
       actions: [
         ...(screen.warningEnds ? [{ label: "OK", run: () => client.request({ op: "warningDone" }) }] : []),
         ...(screen.warningEnds && lacking ? [{ label: "Use what this device has…", run: () => useListsHere(lacking) }] : []),
+        ...(repairable ? [{ label: "Repair…", dialog: (close: () => void) => <RepairMessages of={repairable} onClose={close} /> }] : []),
         ...(signIn ? [{ label: signIn === "anew" ? "Make it again…" : "Sign in again…", run: () => setOpen(signIn) }] : []),
         ...(signIn && screen.startedOver ? [{ label: "Start fresh…", run: () => setOpen("fresh") }] : []),
       ],
@@ -4333,13 +4666,15 @@ function Conversation({
   /// `known`: whether they are online can be told now.
   peer?: { identity: string; name: string; contacts: Contacts; keyChange: KeyChange | null; member: Member; known: boolean } | null;
   /// A community channel's threads and pins: `root` is the thread shown in
-  /// place of the channel, `onThread` opens one (null: back to the channel).
+  /// place of the channel, `onThread` opens one (null: back to the channel),
+  /// and `gone` says that its first message is known to be deleted.
   community?: {
     /// Null until the channel's pin lists are read, so a pin never
     /// replaces a list not yet known.
     pins: ThreadRef[] | null;
     loaded: ChatMessage[];
     root: number | null;
+    gone: boolean;
     onThread: (root: number | null) => void;
   };
   /// In a community: its name.
@@ -4358,34 +4693,31 @@ function Conversation({
   const pages = screen.messages[channel.id] ?? NO_MESSAGES;
   // Each list is kept while what it is made of is, and each message in it
   // while it shows the same.
-  const loaded = community?.loaded;
-  const all = useMemo(() => (loaded ? known(pages, loaded) : pages), [pages, loaded]);
+  const loaded = community?.loaded ?? NO_MESSAGES;
+  const [listing] = useState(() => new Listing<Entry>());
+  const { folding } = listing;
   // Reactions and edits fold into the messages they name, wherever those
   // show; they are never rows of their own.
   const online = screen.connection === "online";
   const blocked = useBlocked();
-  const folded = useRef<Shown[]>([]);
-  const shownAll = useMemo(
-    () => (folded.current = keepSame(folded.current, fold(all, me, online, blocked))),
-    [all, me, online, blocked],
-  );
+  const shownAll = useMemo(() => listing.shown(pages, loaded, me, online, blocked), [listing, pages, loaded, me, online, blocked]);
+  const { all } = listing;
   const rootId = community?.root ?? null;
-  const root = useMemo(
-    () => (rootId === null ? null : (shownAll.find((s) => s.message.id === rootId)?.message ?? null)),
+  const found = useMemo(
+    () => (rootId === null ? null : (byId(shownAll, rootId, shownId)?.message ?? null)),
     [shownAll, rootId],
   );
+  // Gone while its thread is open, for good or until it is fetched again, that
+  // stays, with what was being written in it: the channel in its place would
+  // take those words.
+  const stood = useRef<ChatMessage | null>(null);
+  if (found) stood.current = found;
+  const root = found ?? (rootId === null ? null : stood.current);
+  const threadGone = rootId !== null && !found && community!.gone;
   const forum = channel.forum && !root;
   const threaded = !!community;
   const span = root ? null : (screen.spans[channel.id] ?? null);
-  const messages = useMemo(() => {
-    const rows = root ? [root, ...repliesOf(root, all)] : threaded ? topLevel(pages) : null;
-    const ids = rows && new Set(rows.map((m) => m.id));
-    const gap = span?.gap;
-    // A thread's messages stay held wherever the list is.
-    const listed = (m: ChatMessage) =>
-      (!ids || ids.has(m.id)) && (!span || (m.id >= span.from && (!gap || m.id <= gap.after || m.id >= gap.before)));
-    return shownAll.filter((s) => listed(s.message));
-  }, [root, all, pages, threaded, shownAll, span]);
+  const messages = useMemo(() => listing.listed(shownAll, root, threaded, span), [listing, shownAll, root, threaded, span]);
 
   const bell: Target | null = conversation
     ? readOnly === "removed" || readOnly === "gone" || readOnly === "blocked"
@@ -4397,7 +4729,7 @@ function Conversation({
           where,
           channel: channel.id,
           root: root.id,
-          follows: root.sender === me || all.some((m) => m.thread?.id === root.id && m.sender === me),
+          follows: root.sender === me || folding.wroteIn(root.id),
         }
       : community
         ? { kind: "channel", where, channel: channel.id, name: channel.name, community: communityName ?? "the community" }
@@ -4430,21 +4762,24 @@ function Conversation({
   const waitsHere = !!channel.opened || !!channel.ownerAway;
   const unanswered = !!channel.awaitsServer;
   const entries = useMemo<Entry[]>(() => {
-    const quoted = (id: number | undefined) => (id === undefined ? undefined : messages.find((m) => m.message.id === id));
+    const quoted = (id: number | undefined) => (id === undefined ? undefined : byId(messages, id, shownId));
     return [
       // A thread's root stands apart from the replies, as what a gap leaves
       // out does from what is below it.
-      ...foldBlocked(
-        messages.map((shown) => ({ shown, ...(shown.message.saving ? { saving: waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const) } : {}) })),
+      ...listing.rows(
+        messages,
+        [waitsHere, online],
+        (shown) => ({ shown, ...(shown.message.saving ? { saving: waitsHere ? ("held" as const) : online ? ("sending" as const) : ("waiting" as const) } : {}) }),
         hidden,
-        (above, below, at) => (inThread && at === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before),
+        gap ?? null,
+        inThread,
       ),
       ...pending.map((p) => ({
         shown: pendingShown(p, me ?? "", quoted(p.replyTo)),
         state: p.failed ? failureOf(p) : waitsHere ? ("held" as const) : !online ? ("waiting" as const) : unanswered && p.ref ? ("asking" as const) : ("sending" as const),
       })),
     ];
-  }, [messages, pending, me, online, hidden, inThread, gap, waitsHere, unanswered]);
+  }, [listing, messages, pending, me, online, hidden, inThread, gap, waitsHere, unanswered]);
 
   const hand = (o: Own) => {
     deliver(client, o).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -4460,9 +4795,11 @@ function Conversation({
   const pins = community?.pins ?? NO_PINS;
   const pinnedIds = useMemo(() => new Set(pins.map((p) => p.id)), [pins]);
   const mayPin = threaded && community.pins !== null && channel.canManageMessages && !readOnly;
-  const counts = useMemo(() => (threaded && !root ? replyCounts(all) : undefined), [threaded, root, all]);
+  const counts = threaded && !root ? folding.counts : undefined;
   const held = peer?.keyChange?.hold === true;
-  const maySend = channel.canSend && !readOnly && !held;
+  // A thread whose first message isn't here yet, or can't be named, takes
+  // nothing: it would go to the channel.
+  const maySend = channel.canSend && !readOnly && !held && (rootId === null || !!found?.hash);
   const mayAttach = maySend && channel.canAttach;
   const ready = screen.ready.includes(channel.id);
   const awaits = screen.awaits[channel.id];
@@ -4496,7 +4833,7 @@ function Conversation({
     [members, roles, me, conversation, channel.canMentionEveryone],
   );
   const roleById = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
-  const files = screen.uploads.filter((u) => u.channel === channel.id);
+  const files = screen.uploads.filter((u) => u.channel === channel.id && (u.root ?? null) === rootId);
 
   function setPins(next: ThreadRef[]) {
     orSay(client.request({ op: "setPins", channel: channel.id, pins: next }));
@@ -4613,15 +4950,19 @@ function Conversation({
 
   useEffect(() => {
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || document.querySelector("dialog[open]")) return;
+      if (event.defaultPrevented) return;
+      const escape = event.key === "Escape" && !event.altKey && !event.ctrlKey && !event.metaKey;
+      const find = (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "f";
+      // Looked for last: that goes through the page, and not at every letter.
+      if ((!escape && !find) || document.querySelector("dialog[open]")) return;
       // Esc, as in other chat apps: done with what's new here.
-      if (event.key === "Escape" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+      if (escape) {
         setNewFrom(null);
         list.current?.toEnd();
       }
       // Most of a conversation isn't on the page for the browser to find;
       // pressed again, in the search, it is the browser's.
-      if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "f" && onSearch) {
+      if (find && onSearch) {
         event.preventDefault();
         onSearch();
       }
@@ -4962,7 +5303,7 @@ function Conversation({
             held={waitsHere}
             unanswered={unanswered}
             actions={actions}
-            all={all}
+            folding={folding}
             members={members}
             blocked={blocked}
             webhooks={webhooks}
@@ -4979,7 +5320,7 @@ function Conversation({
               entries={entries}
               common={common}
               label={`Messages in ${title ?? channel.name}`}
-              thread={root ? replyCount(root, all) : undefined}
+              thread={root ? folding.replyCount(root) : undefined}
               span={span}
               perRow={Math.max(1, pages.length / Math.max(1, messages.length))}
               newFrom={newFrom}
@@ -4987,7 +5328,7 @@ function Conversation({
               editing={editing}
               empty={
                 <div className="empty">
-                  {nothingHere(`This is the start of ${peer ? `your conversation with ${here}` : here}. Say hello!`)}
+                  {threadGone ? THREAD_GONE : rootId !== null && !found ? THREAD_OPENS : nothingHere(`This is the start of ${peer ? `your conversation with ${here}` : here}. Say hello!`)}
                 </div>
               }
               onAsk={ask}
@@ -5036,55 +5377,61 @@ function Conversation({
       )}
       <TimerLine place={screen} />
       <MentionOptions value={options}>
-        <Composer
-          ref={composer}
-          channel={channel.id}
-          where={where}
-          conversation={conversation}
-          root={rootId}
-          forum={forum}
-          files={files}
-          commands={commands}
-          maySend={maySend}
-          mayAttach={mayAttach}
-          wait={slowWait}
-          placeholder={
-            root && maySend
-              ? "Reply in thread"
-              : forum && maySend
-                ? "Write a new post"
-                : readOnly === "replaced"
-              ? "A new conversation replaced it"
-              : readOnly === "removed"
-                ? "You're no longer in this group"
-              : readOnly === "waiting" || readOnly === "refused"
-                ? "You haven't joined this group"
-              : readOnly === "blocked"
-                ? `You blocked ${title}`
-              : readOnly === "gone"
-                ? "Its server is gone"
-                : readOnly === "reading"
-                  ? "Its server can't be reached"
-                  : held
-                    ? "Paused: read the notice above"
-                    : channel.canSend
-                      ? `Message ${here}`
-                      : heldBack === "approval"
-                        ? "Waiting for a moderator"
-                        : heldBack === "wait" && verifyWait > 0
-                          ? `You can send here in ${Math.ceil(verifyWait / 60)} minute${Math.ceil(verifyWait / 60) === 1 ? "" : "s"}.`
-                          : "You can't send messages here"
-          }
-          label={root ? "Reply in thread" : forum ? "New post" : `Message ${here}`}
-          nameOf={(m) => webhookName(m, webhooks) ?? label(members.get(m.sender))}
-          onSend={send}
-          onCommand={(c, args) => {
-            list.current?.toEnd();
-            play("messageOut");
-            return client.request({ op: "command", community: where, channel: channel.id, bot: c.bot, name: c.name, args });
-          }}
-          onEditLast={editLast}
-        />
+        <Part what="the message field">
+          <Composer
+            ref={composer}
+            channel={channel.id}
+            where={where}
+            conversation={conversation}
+            root={rootId}
+            forum={forum}
+            files={files}
+            commands={commands}
+            maySend={maySend}
+            mayAttach={mayAttach}
+            wait={slowWait}
+            placeholder={
+              root && maySend
+                ? "Reply in thread"
+                : forum && maySend
+                  ? "Write a new post"
+                  : readOnly === "replaced"
+                ? "A new conversation replaced it"
+                : readOnly === "removed"
+                  ? "You're no longer in this group"
+                : readOnly === "waiting" || readOnly === "refused"
+                  ? "You haven't joined this group"
+                : readOnly === "blocked"
+                  ? `You blocked ${title}`
+                : readOnly === "gone"
+                  ? "Its server is gone"
+                  : readOnly === "reading"
+                    ? "Its server can't be reached"
+                    : held
+                      ? "Paused: read the notice above"
+                      : threadGone
+                        ? "You can't reply here any more"
+                        : rootId !== null && !found?.hash
+                          ? THREAD_OPENS
+                      : channel.canSend
+                        ? `Message ${here}`
+                        : heldBack === "approval"
+                          ? "Waiting for a moderator"
+                          : heldBack === "wait" && verifyWait > 0
+                            ? `You can send here in ${Math.ceil(verifyWait / 60)} minute${Math.ceil(verifyWait / 60) === 1 ? "" : "s"}.`
+                            : "You can't send messages here"
+            }
+            label={root ? "Reply in thread" : forum ? "New post" : `Message ${here}`}
+            nameOf={(m) => webhookName(m, webhooks) ?? label(members.get(m.sender))}
+            onSend={send}
+            onCommand={(c, args) => {
+              list.current?.toEnd();
+              play("messageOut");
+              return client.request({ op: "command", community: where, channel: channel.id, bot: c.bot, name: c.name, args });
+            }}
+            onEditLast={editLast}
+          />
+        </Part>
       </MentionOptions>
       {showPins && community && (
         <Dialog title={`Pinned in #${channel.name}`} onClose={() => setShowPins(false)}>
@@ -5113,7 +5460,9 @@ function Conversation({
                     ) : m.message.webhook == null && blocked.has(m.message.sender) ? (
                       <p className="muted">A message from someone you blocked.</p>
                     ) : (
-                      <LoneMessage shown={m} common={pinCommon} />
+                      <Row what={`pinned message ${p.id}`} reset={m}>
+                        <LoneMessage shown={m} common={pinCommon} />
+                      </Row>
                     )}
                     <div className="actions">
                       {mayPin && (
@@ -5161,7 +5510,7 @@ function Posts({
   held,
   unanswered,
   actions,
-  all,
+  folding,
   members,
   blocked,
   webhooks,
@@ -5175,7 +5524,7 @@ function Posts({
   held: boolean;
   unanswered: boolean;
   actions: RowActions;
-  all: ChatMessage[];
+  folding: Folding;
   members: Map<string, Member>;
   blocked: ReadonlySet<string>;
   webhooks: Webhook[];
@@ -5184,6 +5533,9 @@ function Posts({
   name: string;
   onOpen: (id: number) => void;
 }) {
+  const latest = useRef(onOpen);
+  latest.current = onOpen;
+  const open = useCallback((id: number) => latest.current(id), []);
   return (
     <ul className="posts" aria-label={`Posts in ${name}`}>
       {pending.map((p) => (
@@ -5206,45 +5558,25 @@ function Posts({
           )}
         </li>
       ))}
-      {[...messages]
-        .sort((a, b) => lastActivity(b.message, all) - lastActivity(a.message, all) || b.message.id - a.message.id)
-        .map(({ message: m, text, held, gone }) => {
-          const count = replyCount(m, all);
-          const by = webhookName(m, webhooks);
-          const sender = label(members.get(m.sender));
+      {messages
+        .map((shown) => ({ shown, moved: folding.lastActivity(shown.message) }))
+        .sort((a, b) => b.moved - a.moved || b.shown.message.id - a.shown.message.id)
+        .map(({ shown, moved }) => {
+          const m = shown.message;
           return (
             <li key={m.id}>
-              <button type="button" className="post" onClick={() => onOpen(m.id)}>
-                {gone || m.deleting ? (
-                  <span className="muted">{!gone ? "Waiting to delete" : m.disappeared ? "This post disappeared." : "Post deleted"}</span>
-                ) : blocked.has(m.sender) && m.webhook == null ? (
-                  <strong>Blocked post</strong>
-                ) : held && !reveal ? (
-                  <>
-                    <strong>Hidden post</strong>
-                    <span className="muted snippet">Hidden by this server's rule "{held}".</span>
-                  </>
-                ) : (
-                  <>
-                    <strong dir="auto">{m.title || plain(text).split("\n")[0] || "Untitled post"}</strong>
-                    {held && <span className="muted snippet">Hidden from members by this server's rule "{held}".</span>}
-                    {text && (
-                      <span className="muted snippet" dir="auto">
-                        {plain(text, true)}
-                      </span>
-                    )}
-                  </>
-                )}
-                <small className="muted">
-                  {!gone && (
-                    <>
-                      {by && <><bdi>{by}</bdi>, relayed by </>}
-                      <bdi>{sender}</bdi> ·{" "}
-                    </>
-                  )}
-                  <span>{count === 1 ? "1 reply" : `${count} replies`}</span> · {time(lastActivity(m, all))} {!gone && <TimerMark message={m} />}
-                </small>
-              </button>
+              <Row what={`post ${m.id}`} reset={shown}>
+                <Post
+                  shown={shown}
+                  replies={folding.counts.get(m.id) ?? 0}
+                  when={time(moved)}
+                  by={webhookName(m, webhooks)}
+                  sender={label(members.get(m.sender))}
+                  blocked={blocked.has(m.sender) && m.webhook == null}
+                  reveal={reveal}
+                  onOpen={open}
+                />
+              </Row>
             </li>
           );
         })}
@@ -5252,7 +5584,65 @@ function Posts({
   );
 }
 
+const Post = memo(function Post({
+  shown: { message: m, text, held, gone },
+  replies,
+  when,
+  by,
+  sender,
+  blocked,
+  reveal,
+  onOpen,
+}: {
+  shown: Shown;
+  replies: number;
+  /// When its thread last moved, in words: they change with the day.
+  when: string;
+  by: string | undefined;
+  sender: string;
+  blocked: boolean;
+  reveal: boolean;
+  onOpen: (id: number) => void;
+}) {
+  return (
+    <button type="button" className="post" onClick={() => onOpen(m.id)}>
+      {gone || m.deleting ? (
+        <span className="muted">{!gone ? "Waiting to delete" : m.disappeared ? "This post disappeared." : "Post deleted"}</span>
+      ) : blocked ? (
+        <strong>Blocked post</strong>
+      ) : held && !reveal ? (
+        <>
+          <strong>Hidden post</strong>
+          <span className="muted snippet">Hidden by this server's rule "{held}".</span>
+        </>
+      ) : (
+        <>
+          <strong dir="auto">{m.title || plain(text).split("\n")[0] || "Untitled post"}</strong>
+          {held && <span className="muted snippet">Hidden from members by this server's rule "{held}".</span>}
+          {text && (
+            <span className="muted snippet" dir="auto">
+              {plain(text, true)}
+            </span>
+          )}
+        </>
+      )}
+      <small className="muted">
+        {!gone && (
+          <>
+            {by && <><bdi>{by}</bdi>, relayed by </>}
+            <bdi>{sender}</bdi> ·{" "}
+          </>
+        )}
+        <span>{replies === 1 ? "1 reply" : `${replies} replies`}</span> · {when} {!gone && <TimerMark message={m} />}
+      </small>
+    </button>
+  );
+});
+
+const THREAD_GONE = "This thread's first message isn't here any more.";
+const THREAD_OPENS = "Opening the thread…";
 const NO_MESSAGES: ChatMessage[] = [];
+const shownId = (s: Shown) => s.message.id;
 const NONE_UNHIDDEN: ReadonlySet<string> = new Set();
 const NO_PINS: ThreadRef[] = [];
 /// Seconds left of a wait the view gave as `seconds`, counting down while
@@ -5322,104 +5712,116 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
   return (
     <div className="app home-view" data-pane={pane} ref={paneApp}>
       <aside className="sidebar">
-        <header className="community">
-          <h2>Home</h2>
-        </header>
-        <nav aria-label="Conversations">
-          <ul>
-            <li className="channel-row">
-              <button
-                className={open ? "channel" : "channel active"}
-                aria-current={open ? undefined : "page"}
-                onClick={() => show("")}
-              >
-                <span className="sigil" aria-hidden="true">
-                  <UsersIcon size={20} />
-                </span>
-                <span className="channel-name">Friends</span>
-                {home.requests.length > 0 && (
-                  <>
-                    <span className="visually-hidden">{`, ${plural(home.requests.length, "request")}`}</span>
-                    <Count n={home.requests.length} />
-                  </>
-                )}
-              </button>
-            </li>
-          </ul>
-          <h3 className="category">
-            <span>Conversations</span>
-            <span className="row-actions">
-              <button
-                className="icon-button small"
-                onClick={() => setGrouping(true)}
-                aria-label="Start a group"
-                title="Start a group"
-              >
-                <PlusIcon size={16} />
-              </button>
-            </span>
-          </h3>
-          <ul {...holds}>
-            {conversations.map((c) => (
-              <li key={c.key} className="channel-row">
+        <Part what="the sidebar">
+          <header className="community">
+            <h2>Home</h2>
+          </header>
+          <nav aria-label="Conversations">
+            <ul>
+              <li className="channel-row">
                 <button
-                  className={`channel${open?.key === c.key ? " active" : ""}${c.unread && !c.muted ? " unread" : ""}${c.muted ? " quiet" : ""}`}
-                  aria-current={open?.key === c.key ? "page" : undefined}
-                  onClick={() => show(c.key)}
-                  {...placeRow({ kind: c.kind, where: c.key, name: c.name })}
+                  className={open ? "channel" : "channel active"}
+                  aria-current={open ? undefined : "page"}
+                  onClick={() => show("")}
                 >
-                  <Avatar name={c.name} of={addressOf(home, c)} size="small" mark={c.other && stateOf(c.other)} />
-                  {/* Named by its content, not an aria-label, so the name
-                      is the one shown plus its state, without the avatar's
-                      letter. */}
-                  <span className="channel-name" aria-hidden="true">
-                    {c.name}
+                  <span className="sigil" aria-hidden="true">
+                    <UsersIcon size={20} />
                   </span>
-                  {c.other?.status?.ownText && c.other.status.emoji && (
-                    <span className="row-emoji" aria-hidden="true" title={c.other.status.text || undefined}>
-                      {c.other.status.emoji}
-                    </span>
+                  <span className="channel-name">Friends</span>
+                  {home.requests.length > 0 && (
+                    <>
+                      <span className="visually-hidden">{`, ${plural(home.requests.length, "request")}`}</span>
+                      <Count n={home.requests.length} />
+                    </>
                   )}
-                  {c.replaced && (
-                    <span className="fine" aria-hidden="true">
-                      replaced
-                    </span>
-                  )}
-                  <span className="visually-hidden">
-                    {`${c.name}${c.other ? `, ${STATE_NAMES[stateOf(c.other)]}` : ""}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? `, ${plural(c.count, "unread message")}` : ""}${c.muted ? ", muted" : ""}`}
-                  </span>
-                  {c.call && (
-                    <span className="in-call" aria-hidden="true" title="Call in progress">
-                      <SpeakerIcon size={16} />
-                    </span>
-                  )}
-                  {c.unread && <Count n={c.count} />}
-                  {c.muted && <MutedMark />}
                 </button>
               </li>
-            ))}
-          </ul>
-        </nav>
-        <SetupCard screen={screen} />
-        <CallBar />
-        <Foot name={home.displayName} address={home.address} />
+            </ul>
+            <h3 className="category">
+              <span>Conversations</span>
+              <span className="row-actions">
+                <button
+                  className="icon-button small"
+                  onClick={() => setGrouping(true)}
+                  aria-label="Start a group"
+                  title="Start a group"
+                >
+                  <PlusIcon size={16} />
+                </button>
+              </span>
+            </h3>
+            <ul {...holds}>
+              {conversations.map((c) => (
+                <li key={c.key} className="channel-row">
+                  <Row what="a conversation's row" reset={c}>
+                    <button
+                      className={`channel${open?.key === c.key ? " active" : ""}${c.unread && !c.muted ? " unread" : ""}${c.muted ? " quiet" : ""}`}
+                      aria-current={open?.key === c.key ? "page" : undefined}
+                      onClick={() => show(c.key)}
+                      {...placeRow({ kind: c.kind, where: c.key, name: c.name })}
+                    >
+                      <Avatar name={c.name} of={addressOf(home, c)} size="small" mark={c.other && stateOf(c.other)} />
+                      {/* Named by its content, not an aria-label, so the name
+                          is the one shown plus its state, without the avatar's
+                          letter. */}
+                      <span className="channel-name" aria-hidden="true">
+                        {c.name}
+                      </span>
+                      {c.other?.status?.ownText && c.other.status.emoji && (
+                        <span className="row-emoji" aria-hidden="true" title={c.other.status.text || undefined}>
+                          {c.other.status.emoji}
+                        </span>
+                      )}
+                      {c.replaced && (
+                        <span className="fine" aria-hidden="true">
+                          replaced
+                        </span>
+                      )}
+                      <span className="visually-hidden">
+                        {`${c.name}${c.other ? `, ${STATE_NAMES[stateOf(c.other)]}` : ""}${c.replaced ? ", replaced" : ""}${c.call && !c.call.mine ? ", call in progress" : ""}${c.unread ? `, ${plural(c.count, "unread message")}` : ""}${c.muted ? ", muted" : ""}`}
+                      </span>
+                      {c.call && (
+                        <span className="in-call" aria-hidden="true" title="Call in progress">
+                          <SpeakerIcon size={16} />
+                        </span>
+                      )}
+                      {c.unread && <Count n={c.count} />}
+                      {c.muted && <MutedMark />}
+                    </button>
+                  </Row>
+                </li>
+              ))}
+            </ul>
+          </nav>
+          <ErrorBoundary what="the setup card" fallback={() => null}>
+            <SetupCard screen={screen} />
+          </ErrorBoundary>
+          <Part what="the call's bar">
+            <CallBar />
+          </Part>
+          <Foot name={home.displayName} address={home.address} />
+        </Part>
       </aside>
       <main className="conversation">
-        <CallSide where={open?.key ?? null} />
-        {open ? (
-          <ConversationPane
-            conversation={open}
-            call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
-            unread={home.conversations.find((c) => c.key === open.key)?.count ?? 0}
-            onBack={() => setPane("list")}
-            contacts={screen.contacts}
-            friends={home.friends}
-            banners={banners}
-            moveWaits={screen.moveWaits}
-          />
-        ) : (
-          <Friends home={home} banners={banners} onBack={() => setPane("list")} contacts={screen.contacts} />
-        )}
+        <Part what="the call">
+          <CallSide where={open?.key ?? null} />
+        </Part>
+        <Part what="a conversation" reset={open?.key} beside={<BackButton label="Conversations" onClick={() => setPane("list")} />}>
+          {open ? (
+            <ConversationPane
+              conversation={open}
+              call={home.conversations.find((c) => c.key === open.key)?.call ?? null}
+              unread={home.conversations.find((c) => c.key === open.key)?.count ?? 0}
+              onBack={() => setPane("list")}
+              contacts={screen.contacts}
+              friends={home.friends}
+              banners={banners}
+              moveWaits={screen.moveWaits}
+            />
+          ) : (
+            <Friends home={home} banners={banners} onBack={() => setPane("list")} contacts={screen.contacts} />
+          )}
+        </Part>
       </main>
       {grouping && <StartGroup home={home} onClose={() => setGrouping(false)} />}
     </div>
@@ -5530,33 +5932,41 @@ function ConversationPane({
           : null
       }
     />
-    {searching && (
-      <SearchDialog
-        scope={conversation.name}
-        conversation={conversation.key}
-        onPick={(hit) => {
-          setSearching(false);
-          goToMessage(client, null, hit);
-        }}
-        onClose={() => setSearching(false)}
-      />
-    )}
-    {details && conversation.kind === "direct" && (
-      <TimerDialog key={conversation.key} client={client} conversation={conversation} onClose={() => setDetails(false)}>
-        <ConversationServer conversation={conversation} waits={moveWaits} />
-        <Away community={community} />
-      </TimerDialog>
-    )}
-    {details && conversation.kind === "group" && (
-      <GroupDetails
-        key={conversation.key}
-        group={conversation}
-        community={community}
-        friends={friends}
-        waits={moveWaits}
-        onClose={() => setDetails(false)}
-      />
-    )}
+    <DialogPart
+      reset={`${conversation.key}:${searching}:${details}`}
+      onClose={() => {
+        setSearching(false);
+        setDetails(false);
+      }}
+    >
+      {searching && (
+        <SearchDialog
+          scope={conversation.name}
+          conversation={conversation.key}
+          onPick={(hit) => {
+            setSearching(false);
+            goToMessage(client, null, hit);
+          }}
+          onClose={() => setSearching(false)}
+        />
+      )}
+      {details && conversation.kind === "direct" && (
+        <TimerDialog key={conversation.key} client={client} conversation={conversation} onClose={() => setDetails(false)}>
+          <ConversationServer conversation={conversation} waits={moveWaits} />
+          <Away community={community} />
+        </TimerDialog>
+      )}
+      {details && conversation.kind === "group" && (
+        <GroupDetails
+          key={conversation.key}
+          group={conversation}
+          community={community}
+          friends={friends}
+          waits={moveWaits}
+          onClose={() => setDetails(false)}
+        />
+      )}
+    </DialogPart>
     </>
   );
 }
@@ -5950,13 +6360,13 @@ function Friends({
                     <BlockButton person={{ identity: r.hex, name: r.name, address: r.address }} />
                     <button
                       disabled={busy}
-                      onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, accept: false }))}
+                      onClick={() => void run(() => client.request({ op: "answerRequest", id: r.id, identity: r.hex, accept: false }))}
                     >
                       Decline
                     </button>
                     <button
                       disabled={busy}
-                      onClick={() => void run(() => befriend({ op: "answerRequest", id: r.id, accept: true }))}
+                      onClick={() => void run(() => befriend({ op: "answerRequest", id: r.id, identity: r.hex, accept: true }))}
                     >
                       Accept
                     </button>

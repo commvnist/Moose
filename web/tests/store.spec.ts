@@ -216,6 +216,84 @@ for (const cut of [false, true]) {
   });
 }
 
+test("what takes the place of a record, a key or a copy is written through to the disk", async ({ tab }) => {
+  const loose = await (await tab()).evaluate(
+    async ([place, m]) => {
+      const { put } = IDBObjectStore.prototype;
+      const seen: [string, string][] = [];
+      IDBObjectStore.prototype.put = function (value, key) {
+        const name = this.name === "messages" ? "a message" : String(key);
+        if (this.name === "messages" || this.name === "kv") seen.push([name, this.transaction.durability]);
+        return key === undefined ? put.call(this, value) : put.call(this, value, key);
+      };
+      const history = await store.openHistory(() => {});
+      history.keep(place, m);
+      while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
+      await store.save({ ...(await store.load()), home: "home.example" }, []);
+      // Small, it stays with the others; large, it gets a file of its own.
+      await is.write("few words");
+      await store.changeWritten("me", { drafts: { long: { text: "long ".repeat(20_000) } } });
+      await is.lock(history);
+      const must = ["a message", "account", "account@2", "lock"];
+      return {
+        seen: must.filter((name) => seen.some(([n]) => n === name)),
+        loose: seen.filter(([name, how]) => must.includes(name) && how !== "strict"),
+        drafts: seen.filter(([name]) => name === "drafts").map(([, how]) => how === "strict"),
+      };
+    },
+    [place, message(1, "kept")] as const,
+  );
+  expect(loose).toEqual({ seen: ["a message", "account", "account@2", "lock"], loose: [], drafts: [false, true] });
+});
+
+test("many deletions go to the disk together and written through, each with its edits, in the order they came", async ({ tab }) => {
+  const found = await (await tab()).evaluate(
+    async ([place, all, again]) => {
+      const history = await store.openHistory(() => {});
+      const written = async () => {
+        while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
+      };
+      for (const m of all) history.keep(place, m);
+      await written();
+      const seen: string[] = [];
+      const { transaction } = IDBDatabase.prototype;
+      IDBDatabase.prototype.transaction = function (names, mode, options) {
+        const tx = transaction.call(this, names, mode, options);
+        if (this.name === "moose-history" && mode === "readwrite") seen.push(tx.durability);
+        return tx;
+      };
+      const told: boolean[] = [];
+      for (let id = 1; id <= 20; id++) history.dropAnswered(place, 1, id);
+      for (let id = 21; id <= 30; id++) history.empty(place, 1, id, "s", `r${id}`, false, (its: boolean) => told.push(its));
+      history.empty(place, 1, 31, "s", "of another", false, (its: boolean) => told.push(its));
+      await written();
+      const deletions = [...seen];
+      // Kept again after it was deleted, it stays.
+      history.keep(place, again[0]);
+      history.drop(place, 1, 32);
+      history.keep(place, again[1]);
+      await written();
+      IDBDatabase.prototype.transaction = transaction;
+      seen.length = 0;
+      const left = (await history.newest(place, 99)).messages.map((m: any) => (m.deleted ? `(${m.id})` : m.text));
+      return { deletions, told, left };
+    },
+    [
+      place,
+      [
+        ...Array.from({ length: 32 }, (_, i) => ({ ...message(i + 1, `m${i + 1}`), sender: "s", ref: `r${i + 1}` })),
+        { ...message(40, "newer words"), sender: "s", edit: { target: 5 }, targetRef: "r5" },
+        { ...message(41, "newer words too"), sender: "s", edit: { target: 25 }, targetRef: "r25" },
+        { ...message(42, "an edit that stays"), sender: "s", edit: { target: 31 }, targetRef: "r31" },
+      ],
+      [message(50, "first"), message(32, "again")],
+    ] as const,
+  );
+  expect(found.deletions).toEqual(["strict"]);
+  expect(found.told).toEqual([...Array(10).fill(true), false]);
+  expect(found.left).toEqual([...Array.from({ length: 10 }, (_, i) => `(${i + 21})`), "m31", "again", "an edit that stays", "first"]);
+});
+
 test("a message deleted while writing fails stays deleted", async ({ tab }) => {
   const left = await (await tab()).evaluate(
     async ([place, m]) => {
@@ -307,6 +385,22 @@ test("what was written and doesn't open is kept as it is", async ({ tab }) => {
   });
   expect(now).toEqual(["after"]);
   expect(aside).toEqual([was]);
+});
+
+test("something large that doesn't open is written through to the disk where it is set aside", async ({ tab }) => {
+  const how = await (await tab()).evaluate(async () => {
+    const { put } = IDBObjectStore.prototype;
+    const seen: string[] = [];
+    IDBObjectStore.prototype.put = function (value, key) {
+      if (String(key).startsWith("unopened/")) seen.push(this.transaction.durability);
+      return key === undefined ? put.call(this, value) : put.call(this, value, key);
+    };
+    await is.write("long ".repeat(20_000));
+    await is.spoil("drafts");
+    await is.write("after");
+    return seen;
+  });
+  expect(how).toEqual(["strict"]);
 });
 
 test("an account that doesn't open stays where it is when a lock is set", async ({ tab }) => {
@@ -1383,6 +1477,28 @@ test("a message that finds the browser's storage full is kept in place of the ol
   expect(kept).toEqual(Array.from({ length: 19 }, (_, i) => i + 13));
 });
 
+test("a message its server dates in years to come goes for room no later than the others", async ({ tab }) => {
+  const kept = await (await tab()).evaluate(
+    async ([place, first, last]) => {
+      const history = await store.openHistory(() => {});
+      const now = Math.floor(Date.now() / 1000);
+      history.keep(place, { ...first, id: 11, serverTime: now * 1000 });
+      for (let id = 12; id <= 30; id++) history.keep(place, { ...first, id, serverTime: now + 200 + id * 10 });
+      await history.newest(place, 1);
+      const { put } = IDBObjectStore.prototype;
+      let refused = 0;
+      IDBObjectStore.prototype.put = function (value, key) {
+        if (this.name === "messages" && refused++ === 0) throw new DOMException("full", "QuotaExceededError");
+        return put.call(this, value, key);
+      };
+      history.keep(place, last);
+      return (await history.newest(place, 50)).messages.map((m: any) => m.id);
+    },
+    [place, message(11, "one of many"), message(31, "one of many")] as const,
+  );
+  expect(kept).not.toContain(11);
+});
+
 for (const [what, drops] of [["a message is kept", null], ["a lock is set", true], ["a lock is set that may drop no messages", false]] as const) {
   test(`pictures go before messages where the storage is full as ${what}`, async ({ tab }) => {
     const found = await (await tab()).evaluate(
@@ -1871,4 +1987,26 @@ test("what a release without sign-ins kept opens, takes one, and still opens the
     expect(read).toEqual({ account: { an: "account" }, texts: again ? ["from before", "from after"] : ["from before"], never: false, marks: 1 });
     await next.close();
   }
+});
+
+test("a lock set while the kept messages are damaged still opens the account", async ({ tab }) => {
+  const page = await tab();
+  const damaged = () => {
+    const open = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (name: string, version?: number) => {
+      if (name !== "moose-history") return open(name, version);
+      const failed: any = { error: new DOMException("Internal error.", "UnknownError") };
+      setTimeout(() => failed.onerror?.());
+      return failed;
+    };
+  };
+  await page.evaluate(damaged);
+  await page.evaluate(async () => {
+    await store.save({ home: "here.example" }, []);
+    await is.lock(true).catch(() => {});
+  });
+  await page.close();
+  const next = await tab();
+  await next.evaluate(damaged);
+  expect(await next.evaluate(() => is.opens("pin"))).toBe("here.example");
 });

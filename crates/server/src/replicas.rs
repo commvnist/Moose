@@ -57,6 +57,10 @@ const MANY_STATUSES_EVERY: Duration = Duration::from_secs(600);
 const MANY_STATUSES: usize = 100;
 /// How often each process asks the hubs it follows how far they got.
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(1);
+/// How long one round reads copies back that it doesn't follow yet, thousands
+/// as the server starts: those followed already wait meanwhile. The rest are
+/// read by the next rounds.
+const READ_BACK_FOR: Duration = Duration::from_millis(300);
 /// Messages stored at a hub this long ago are in its list of ids for
 /// good: a write let past its checks commits within it.
 const SETTLE: Duration = Duration::from_secs(10);
@@ -419,6 +423,7 @@ impl Follower {
                 .filter(|c| !landing.contains(&(c.0 as u64)))
                 .collect()
         };
+        let began = Instant::now();
         let ids: BTreeSet<u64> = claimed.iter().map(|c| c.0 as u64).collect();
         // Another process took over one whose lease lapsed here.
         followed.retain(|id, _| ids.contains(id));
@@ -443,7 +448,7 @@ impl Follower {
                 }
                 continue;
             }
-            if pulled.contains(&id) {
+            if pulled.contains(&id) || began.elapsed() > READ_BACK_FOR {
                 continue;
             }
             let source = Source {
@@ -629,7 +634,8 @@ impl Follower {
             f.silent = matches!(heads, Err(PullError::Unreachable(_)));
             let reached = !f.silent && !matches!(heads, Err(PullError::Unreadable(_)));
             if f.reached != Some(reached) {
-                failover::note_reachable(&self.app, *id, reached).await;
+                let through = f.head.as_ref().map(|h| h.messages_through);
+                failover::note_reachable(&self.app, *id, reached, through).await;
                 f.reached = Some(reached);
                 if reached {
                     // The wait grows anew for what may fail from now on.

@@ -33,6 +33,7 @@ A server takes requests from people and servers nobody vouched for, and what it 
 | Copies being made | 1 a person, 2 a server; 2 for people who aren't members | 4 | a person with a slow server, others moving a conversation | waits its turn |
 | Landing a moved conversation | 2 a server; 1 for files | 16 answers read at once, 8 more from slow servers; 4 files, at most 30 seconds each | a slow server, everyone moving here | waits its turn |
 | Keeping copies up to date | 4 a server, 1 if it is slow; 2 a person | 16, 4 more from slow servers | a slow server, other copies | waits its turn |
+| Changes to one group's encryption (counted for all processes) | 10 a person, then 1 each 10 s, or each fifth of a second for each device in it where that is longer; none for those who may remove members | none | a member with a changed app, each making everyone fetch a new group | the app tries again |
 | Files | a quarter of what is free, for people who aren't members | 3/4 of the space for conversations outside the community, a quarter of that for members only | anyone in a conversation here, the community's | refused |
 
 ## Who counts as a member when connecting

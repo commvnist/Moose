@@ -183,14 +183,17 @@ impl Crashed {
 
 /// Runs a round every [`ROUND_INTERVAL`] until the server stops.
 pub fn spawn(app: Arc<App>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(ROUND_INTERVAL);
-        // A round that took long is never made up for by quick ones.
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            if let Err(error) = app.calls.crashed.round(&app).await {
-                tracing::warn!(%error, "looking for people a crashed LiveKit left in calls failed; retrying in 30 seconds");
+    crate::upkeep::keep_running("looking for a crashed call server", move || {
+        let app = app.clone();
+        async move {
+            let mut tick = tokio::time::interval(ROUND_INTERVAL);
+            // A round that took long is never made up for by quick ones.
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if let Err(error) = app.calls.crashed.round(&app).await {
+                    tracing::warn!(%error, "looking for people a crashed LiveKit left in calls failed; retrying in 30 seconds");
+                }
             }
         }
     })

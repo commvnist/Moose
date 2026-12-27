@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, oneshot};
 use crate::App;
 use crate::community::{CommunityService, Failure, prefix, site};
 use crate::error::{ApiError, ServerError};
+use crate::hearing::Hearing;
 use crate::identity::{self, LoginError, Session};
 use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::presence::{Connected, InUse};
@@ -28,6 +29,10 @@ use moose_core::community::{adds_bots, entry_hash, open_entry};
 use moose_core::keys::PublicKey;
 use moose_core::wait;
 
+/// What each connection keeps for reading, for as long as it is open: most
+/// frames fit, and a larger one gets room of its own. Unset it is 128 KiB,
+/// more than all else a connection holds.
+const READ_BUFFER_BYTES: usize = 8 * 1024;
 /// A frame's largest size, in both directions: the 16 MiB that WebSocket
 /// clients accept by default, which holds a commit with its welcome.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -397,13 +402,18 @@ enum Part {
     Whole(pb::SubmitCommit),
 }
 
-/// How long a whole upload in parts may take: as for a large reply, the
-/// allowance plus the largest commit on the slowest link.
-fn upload_bound(app: &App) -> Duration {
+/// How long a whole upload in parts of at most `bytes` may take: as for a
+/// large reply, the allowance plus that much on the slowest link.
+pub(crate) fn upload_bound(app: &App, bytes: usize) -> Duration {
     app.config.large_reply_timeout
-        + Duration::from_secs(
-            (MAX_PARTS_BYTES as u64) / app.config.slowest_link_bytes_per_second.max(1),
-        )
+        + Duration::from_secs((bytes as u64) / app.config.slowest_link_bytes_per_second.max(1))
+}
+
+pub(crate) fn assembling_too_many() -> ApiError {
+    ApiError::new(
+        ErrorCode::RateLimited,
+        "The server is taking in other large changes. The app will try again in a moment.",
+    )
 }
 
 /// The most an upload in parts may hold: a little over the commit limit,
@@ -429,12 +439,6 @@ fn take_part(
     id: u64,
     part: pb::SubmitCommitPart,
 ) -> Part {
-    let busy = || {
-        ApiError::new(
-            ErrorCode::RateLimited,
-            "The server is taking in other large changes. The app will try again in a moment.",
-        )
-    };
     if part.index == 0 {
         // A new start gives back any place the last one held first.
         *assembly = None;
@@ -442,7 +446,7 @@ fn take_part(
             space: to.0,
             next: 0,
             bytes: Vec::new(),
-            due: tokio::time::Instant::now() + upload_bound(app),
+            due: tokio::time::Instant::now() + upload_bound(app, MAX_PARTS_BYTES),
             slot: AssemblySlot::take(app, member),
         });
     }
@@ -461,7 +465,7 @@ fn take_part(
         if part.last {
             *assembly = None;
         }
-        return Part::Answer(to.error(id, &busy(), "assembling too many commits"));
+        return Part::Answer(to.error(id, &assembling_too_many(), "assembling too many commits"));
     }
     if a.bytes.len() + part.bytes.len() > MAX_PARTS_BYTES {
         *assembly = None;
@@ -543,7 +547,8 @@ pub async fn upgrade(
         place: signing_in,
         allowance,
     };
-    ws.max_message_size(MAX_FRAME_BYTES)
+    ws.read_buffer_size(READ_BUFFER_BYTES)
+        .max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| async move {
             if let Err(reason) = run(app, socket, ip, unsigned, way).await {
@@ -672,7 +677,7 @@ impl To {
     pub(crate) fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
         match failure {
             Failure::Refused(e) => self.error(request_id, &e, "refused"),
-            Failure::Server(e) => self.error(request_id, &ApiError::internal(), &e.to_string()),
+            Failure::Server(e) => self.error(request_id, &ApiError::failed(&e), &e.to_string()),
         }
     }
 }
@@ -748,6 +753,7 @@ pub(crate) async fn opened_ready(
     pb::Ready {
         session: id,
         member,
+        takeovers: takeovers(app, community, member).await,
         head: community.head().await,
         needs_founding: !community.is_founded().await,
         shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
@@ -761,6 +767,22 @@ pub(crate) async fn opened_ready(
         statuses: true,
         hidden: crate::status::opened(app, community, &session.identity).await,
         max_file: app.media.max_file(),
+    }
+}
+
+/// The failovers of a conversation, for a member. None that can't be read
+/// now: an app then takes its numbers for unknown and reads it anew.
+async fn takeovers(app: &App, community: &CommunityService, member: bool) -> Vec<pb::Takeover> {
+    let moved = community.inspect(|c| c.hub_moved_at.is_some()).await;
+    if !member || moved != Some(true) {
+        return Vec::new();
+    }
+    match crate::takeovers::known(&app.pool, community.space()).await {
+        Ok(known) => known,
+        Err(e) => {
+            tracing::warn!(error = %e, space = community.space(), "a conversation's failovers couldn't be read; its members' apps read it anew");
+            Vec::new()
+        }
     }
 }
 
@@ -931,7 +953,7 @@ async fn run(
         }
         Err(LoginError::Server(e)) => {
             let _ = tx
-                .send(COMMUNITY.error(request_id, &ApiError::internal(), &e.to_string()))
+                .send(COMMUNITY.error(request_id, &ApiError::failed(&e), &e.to_string()))
                 .await;
             return Err("login failed");
         }
@@ -981,45 +1003,51 @@ async fn run(
     let session_id: [u8; 16] = random_bytes();
     // Subscribed before the head is read, so no entry falls between them; an
     // entry seen both in the head and as an event is harmless.
-    let mut events = app.events.subscribe();
+    let mut events = Hearing::new(app.events.subscribe(), session.identity, session.device);
     let mut resets = app.events.resets();
     let mut returns = app.events.returns();
-    let _connected = Connected::new(&app, session.identity, said).await;
-    let mut in_use = match crate::account::at_home(&app.pool, &session.identity).await {
-        Ok(at_home) => at_home.then(|| InUse::new(&app, session.identity)),
-        Err(e) => {
-            tracing::warn!(error = %e, "whether a connection's account is at home here couldn't be read; it doesn't count as in use");
-            None
+    let greeted = async {
+        let connected = Connected::new(&app, session.identity, said).await;
+        let in_use = match crate::account::at_home(&app.pool, &session.identity).await {
+            Ok(at_home) => at_home.then(|| InUse::new(&app, session.identity)),
+            Err(e) => {
+                tracing::warn!(error = %e, "whether a connection's account is at home here couldn't be read; it doesn't count as in use");
+                None
+            }
+        };
+        let member = app.community.is_member(&session.identity).await;
+        let (last_resort_held, key_packages_held) =
+            crate::delivery::key_packages_held(&app.pool, 0, &session.device).await;
+        let ready = pb::Ready {
+            session: session_id.to_vec(),
+            member,
+            // It has a number wherever a failover brings it.
+            takeovers: Vec::new(),
+            head: app.community.head().await,
+            needs_founding: !app.community.is_founded().await,
+            shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
+            // A failover of this server's own community that won against it,
+            // told only to members, as for a conversation (`opened_ready`).
+            superseded: app.community.superseded().filter(|_| member),
+            lost_branch: None,
+            last_resort_held,
+            key_packages_held,
+            message_timer: true,
+            server_time: now_seconds(),
+            door: door_for(&app, &app.community, member, &session.identity).await,
+            statuses: true,
+            hidden: crate::status::opened(&app, &app.community, &session.identity).await,
+            max_file: app.media.max_file(),
+        };
+        if through_door
+            && member
+            && let Err(e) = crate::doors::let_in(&app, &session.identity).await
+        {
+            tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
         }
+        (connected, in_use, ready)
     };
-    let member = app.community.is_member(&session.identity).await;
-    let (last_resort_held, key_packages_held) =
-        crate::delivery::key_packages_held(&app.pool, 0, &session.device).await;
-    let ready = pb::Ready {
-        session: session_id.to_vec(),
-        member,
-        head: app.community.head().await,
-        needs_founding: !app.community.is_founded().await,
-        shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
-        // A failover of this server's own community that won against it,
-        // told only to members, as for a conversation (`opened_ready`).
-        superseded: app.community.superseded().filter(|_| member),
-        lost_branch: None,
-        last_resort_held,
-        key_packages_held,
-        message_timer: true,
-        server_time: now_seconds(),
-        door: door_for(&app, &app.community, member, &session.identity).await,
-        statuses: true,
-        hidden: crate::status::opened(&app, &app.community, &session.identity).await,
-        max_file: app.media.max_file(),
-    };
-    if through_door
-        && member
-        && let Err(e) = crate::doors::let_in(&app, &session.identity).await
-    {
-        tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
-    }
+    let (_connected, mut in_use, ready) = events.during(greeted).await;
     tx.send(COMMUNITY.reply(request_id, Reply::Ready(ready)))
         .await?;
 
@@ -1043,6 +1071,7 @@ async fn run(
     let mut held = HeldAnswers::default();
     loop {
         let due = assembly.as_ref().map(|a| a.due);
+        let relayed_due = relays.parts_due();
         tokio::select! {
             incoming = next_message(&mut rx) => {
                 let incoming = match incoming {
@@ -1060,12 +1089,12 @@ async fn run(
                 line.heard();
                 // Before each frame, a ping too, so nobody keeps a member's
                 // place long after leaving or being removed.
-                match account.vouches(&app, &session.identity).await {
+                match events.during(account.vouches(&app, &session.identity)).await {
                     Ok(vouched) if socket.recount(&app.sockets, ip, vouched).is_err() => {
                         // First what is on its way, as that it was removed.
                         let told = async {
-                            while let Ok(out) = events.recv().await {
-                                if opened.contains(&out.space) && out.reaches(&session.identity, &session.device) {
+                            while let Ok(out) = events.next().await {
+                                if opened.contains(&out.space) {
                                     tx.send(WsMessage::Binary(out.frame.clone())).await?;
                                 }
                             }
@@ -1132,7 +1161,7 @@ async fn run(
                 let space = if request.space == 0 {
                     None
                 } else if opening || opened.contains(&request.space) {
-                    match app.spaces.lookup(request.space).await {
+                    match events.during(app.spaces.lookup(request.space)).await {
                         Ok(Lookup::Served(space)) => Some(space),
                         // One being moved here is served once its move lands.
                         Ok(Lookup::Landing) => {
@@ -1152,7 +1181,7 @@ async fn run(
                             continue;
                         }
                         Err(e) => {
-                            tx.send(to.error(request.request_id, &ApiError::internal(), &e.to_string())).await?;
+                            tx.send(to.error(request.request_id, &ApiError::failed(&e), &e.to_string())).await?;
                             continue;
                         }
                     }
@@ -1203,7 +1232,7 @@ async fn run(
                             tracing::warn!(error = %e, "that a member's app came through the door couldn't be stored");
                         }
                         let ready =
-                            opened_ready(&app, community, &session, session_id.to_vec())
+                            events.during(opened_ready(&app, community, &session, session_id.to_vec()))
                                 .await;
                         to.reply(request.request_id, Reply::Ready(ready))
                     };
@@ -1221,7 +1250,7 @@ async fn run(
                     {
                         let open = matches!(&request.request, Some(Request::GetWelcome(w)) if w.open && !w.call);
                         match LargeReply::reserve(&app, session.identity) {
-                            Some(slot) => Some(slot.acquire(open).await?),
+                            Some(slot) => Some(events.during(slot.acquire(open)).await?),
                             None => {
                                 let busy = ApiError::new(
                                     ErrorCode::RateLimited,
@@ -1241,7 +1270,7 @@ async fn run(
                 );
                 let request_id = request.request_id;
                 let joins = request.space == 0 && matches!(request.request, Some(Request::SubmitEntry(_)));
-                let response = respond(&app, community, &session, ip, request).await;
+                let response = events.during(respond(&app, community, &session, ip, request)).await;
                 // A join this connection made is stored: others behind its
                 // address may be waiting for the place.
                 if joins && app.community.is_member(&session.identity).await {
@@ -1263,10 +1292,10 @@ async fn run(
                 tx.send(frame).await?;
                 drop(held);
             }
-            event = events.recv() => {
+            event = events.next() => {
                 match event {
                     Ok(out) => {
-                        if opened.contains(&out.space) && out.reaches(&session.identity, &session.device) {
+                        if opened.contains(&out.space) {
                             tx.send(WsMessage::Binary(out.frame.clone())).await?;
                         }
                     }
@@ -1338,6 +1367,14 @@ async fn run(
                 }
             } => {
                 assembly = None;
+            }
+            () = async {
+                match relayed_due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                relays.parts_lapse();
             }
             // Behind the event it is to follow.
             () = line.due(), if events.is_empty() => {
@@ -1731,7 +1768,7 @@ async fn handle(
             match preview {
                 Ok(Ok(preview)) => to.reply(id, Reply::InvitePreview(preview)),
                 Ok(Err(e)) => to.error(id, &e, "preview"),
-                Err(e) => to.error(id, &ApiError::internal(), &e.to_string()),
+                Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
             }
         }
         Request::GetEntries(g) => match community.entries(&session.identity, &g).await {
@@ -1869,7 +1906,7 @@ async fn handle(
             }
             match crate::webhooks::claim(app, &session.identity, &session.device).await {
                 Ok(posts) => to.reply(id, Reply::WebhookPosts(posts)),
-                Err(e) => to.error(id, &ApiError::internal(), &e.to_string()),
+                Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
             }
         }
         Request::SendMessage(m) => {
@@ -2079,7 +2116,7 @@ async fn handle(
             }
             match app.calls.voice(app, community, &session.device).await {
                 Ok(voice) => to.reply(id, Reply::Voice(voice)),
-                Err(e) => to.error(id, &ApiError::internal(), &e.to_string()),
+                Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
             }
         }
         Request::GetPresence(_) => {
@@ -2130,7 +2167,7 @@ async fn handle(
                 }
                 Ok(None) => to.reply(id, Reply::Ok(pb::Empty {})),
                 Err(LoginError::Api(e)) => to.error(id, &e, "document refused"),
-                Err(LoginError::Server(e)) => to.error(id, &ApiError::internal(), &e.to_string()),
+                Err(LoginError::Server(e)) => to.error(id, &ApiError::failed(&e), &e.to_string()),
             }
         }
     }

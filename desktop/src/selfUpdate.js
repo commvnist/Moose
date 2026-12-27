@@ -8,11 +8,13 @@
 
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { app, BrowserWindow, dialog, powerMonitor } from "electron";
-import { argsAgain, NoRoom, replaceAppImage, toSay, UPDATED_ARG, withoutRoom } from "./install.js";
+import { argsAgain, besideOf, NoRoom, replaceAppImage, toSay, UPDATED_ARG, WontStart, withoutRoom } from "./install.js";
 import { APP } from "./name.js";
+import { starts } from "./trial.js";
 
 const DAY_MS = 24 * 3600_000;
 const HIDDEN_MS = 10 * 60_000;
@@ -45,6 +47,13 @@ export function selfUpdate(installs, on) {
   /// The version that couldn't be installed, until the person was told.
   /** @type {string | null} */
   let failed = null;
+  /// That version was tried, and doesn't start here.
+  let wontStart = false;
+  /// The person ends the app while a version is being put in place: that is given up, and is no fault of the version's.
+  let ending = new AbortController();
+  /// Ends with the try to put one in place that is under way.
+  /** @type {Promise<unknown> | null} */
+  let applying = null;
   /// The folder without room for the update, until the person was told; `kept`: for the one that is ready, not for a download.
   /** @type {{ folder: string, kept: boolean } | null} */
   let full = null;
@@ -86,8 +95,15 @@ export function selfUpdate(installs, on) {
   /// Puts the version that is ready in place and ends the app, which opens
   /// again as the new one. False where it isn't offered as it was, or not
   /// `still` to be done; true also where the person is told why not.
-  async function apply(/** @type {() => boolean} */ hidden, within = 30_000, still = () => true, asked = false) {
-    if (leaving) return true;
+  function apply(/** @type {() => boolean} */ hidden, within = 30_000, still = () => true, asked = false) {
+    if (leaving) return Promise.resolve(true);
+    ending = new AbortController();
+    const done = applied(hidden, within, () => !ending.signal.aborted && still(), asked).finally(() => (applying = null));
+    applying = done;
+    return done;
+  }
+
+  async function applied(/** @type {() => boolean} */ hidden, /** @type {number} */ within, /** @type {() => boolean} */ still, /** @type {boolean} */ asked) {
     leaving = true;
     let release = () => {};
     /// Asked at the last moment: from its true on until the app ends no page can begin a call.
@@ -99,7 +115,7 @@ export function selfUpdate(installs, on) {
     };
     try {
       const own = process.env.APPIMAGE ?? "";
-      const folder = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own)], ROOM_GB * 1e9);
+      const folder = await withoutRoom(WINDOWS ? [tmpdir(), path.dirname(process.execPath)] : [path.dirname(own), app.getPath("userData")], ROOM_GB * 1e9);
       full = folder ? { folder, kept: true } : null;
       const file = full ? null : await installs.take(hidden, within, still, asked);
       if (!file) {
@@ -119,7 +135,10 @@ export function selfUpdate(installs, on) {
           running.unref();
         }
       } else {
-        gone = await replaceAppImage(file, own, goes);
+        const version = installs.kept.trying ?? "";
+        const args = argsAgain(process.argv).filter((one) => one !== UPDATED_ARG);
+        // One that was given up says nothing about the version; `goes` then answers false.
+        gone = await replaceAppImage(file, own, goes, async (beside) => ending.signal.aborted || (await starts(beside, { version, dir: installs.io.dir, args, ended: ending.signal })) || ending.signal.aborted);
         if (gone) app.relaunch({ execPath: own, args: argsAgain(process.argv) });
       }
       if (gone) on.quit();
@@ -133,6 +152,7 @@ export function selfUpdate(installs, on) {
       release();
       console.error(`couldn't install the update: ${error}`);
       failed = installs.kept.trying;
+      wontStart = error instanceof WontStart;
       await installs.failed().catch(() => {});
       on.changed();
       stays();
@@ -202,12 +222,14 @@ export function selfUpdate(installs, on) {
     if (what === "failed") {
       return ask(over, {
         type: "warning",
-        buttons: ["Open the Download Page", "Dismiss"],
-        message: `${APP} ${version} couldn't be installed`,
-        detail: `You still have ${app.getVersion()}, which works as before. You can get the new version from the download page.`,
+        buttons: wontStart ? ["OK"] : ["Open the Download Page", "Dismiss"],
+        message: wontStart ? `${APP} ${version} doesn't start on this computer` : `${APP} ${version} couldn't be installed`,
+        detail: wontStart
+          ? `It was tried before anything was replaced, so you still have ${app.getVersion()}, which works as before. ${APP} goes on to the next version by itself once there is one.`
+          : `You still have ${app.getVersion()}, which works as before. You can get the new version from the download page.`,
       }, (answer) => {
         failed = null;
-        if (answer === 0) on.download();
+        if (answer === 0 && !wontStart) on.download();
       });
     }
     if (what === "ready") {
@@ -325,7 +347,10 @@ export function selfUpdate(installs, on) {
     async start(/** @type {() => boolean} */ may, /** @type {() => boolean} */ hidden) {
       let before = false;
       try {
-        if (await installs.open()) failed = installs.kept.failed;
+        const cut = await installs.open();
+        if (cut) failed = installs.kept.failed;
+        // Left where the computer went off as a version was tried.
+        if (cut && !WINDOWS && process.env.APPIMAGE) await rm(besideOf(process.env.APPIMAGE), { force: true });
         before = installs.kept.hidden;
         const { auto, ready, offered } = installs.kept;
         // On Windows, the one the person left for this start.
@@ -350,10 +375,16 @@ export function selfUpdate(installs, on) {
       return { hidden: before, leaving };
     },
     async check() {
-      if (!leaving && Date.now() - askedAt >= DAY_MS) await look();
+      if (!leaving && Math.abs(Date.now() - askedAt) >= DAY_MS) await look();
       tell();
     },
     tell,
+    /** The app is to end: what gives a try up that is under way and answers once it is over, or null. */
+    ends() {
+      if (!applying || WINDOWS) return null;
+      ending.abort();
+      return applying;
+    },
     /** The person opened the app again, also while it ends for an update. */
     opened: () => void installs.opened().catch((error) => console.error(`couldn't keep that the app was opened: ${error}`)),
     /** @returns {import("electron").MenuItemConstructorOptions[]} */

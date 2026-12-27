@@ -53,6 +53,7 @@ use moose_proto::v1 as pb;
 use redis::aio::ConnectionManager;
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::upkeep::keep_running;
 use crate::{App, Audience, Outgoing};
 
 /// Every call to Valkey gets this long to answer.
@@ -1018,13 +1019,33 @@ pub fn spawn(app: Arc<App>) -> Vec<tokio::task::JoinHandle<()>> {
         .expect("presence queue lock")
         .take()
         .expect("the bus runs once");
-    vec![
-        tokio::spawn(publish(bus.clone(), outbox)),
-        tokio::spawn(receive(app.clone(), bus.clone())),
-        tokio::spawn(beat(app.clone(), bus.clone())),
-        tokio::spawn(watch_health(app.clone(), bus.clone())),
-        tokio::spawn(keep_presence(app, bus, changes)),
-    ]
+    let outbox = Arc::new(tokio::sync::Mutex::new(outbox));
+    let changes = Arc::new(tokio::sync::Mutex::new(changes));
+    let kept = |what, run: fn(Arc<App>, Arc<Bus>) -> crate::Running| {
+        let (app, bus) = (app.clone(), bus.clone());
+        keep_running(what, move || run(app.clone(), bus.clone()))
+    };
+    let mut tasks = vec![
+        kept("receiving other processes' events", |app, bus| {
+            Box::pin(receive(app, bus))
+        }),
+        kept("telling other processes this one runs", |app, bus| {
+            Box::pin(beat(app, bus))
+        }),
+        kept("watching events between processes", |app, bus| {
+            Box::pin(watch_health(app, bus))
+        }),
+    ];
+    let publishing = bus.clone();
+    tasks.push(keep_running("publishing events", move || {
+        let (bus, outbox) = (publishing.clone(), outbox.clone());
+        async move { publish(bus, &mut *outbox.lock().await).await }
+    }));
+    tasks.push(keep_running("keeping presence", move || {
+        let (app, bus, changes) = (app.clone(), bus.clone(), changes.clone());
+        async move { keep_presence(app, bus, &mut *changes.lock().await).await }
+    }));
+    tasks
 }
 
 /// Tells the other processes this one is stopping, once what it queued is
@@ -1072,7 +1093,7 @@ pub async fn leave(app: &App) {
     tokio::time::sleep(CALL_TIMEOUT.min(Duration::from_millis(100))).await;
 }
 
-async fn publish(bus: Arc<Bus>, mut outbox: mpsc::Receiver<Vec<u8>>) {
+async fn publish(bus: Arc<Bus>, outbox: &mut mpsc::Receiver<Vec<u8>>) {
     let channel = bus.channel();
     while let Some(message) = outbox.recv().await {
         // One retry rides out a reconnect; beyond that the message is
@@ -1465,7 +1486,7 @@ async fn others_live(app: &App, bus: &Bus) -> Result<bool, sqlx::Error> {
 /// Makes presence changes one at a time, in order, and refreshes this
 /// process's set every 5 seconds between them, so a refresh never undoes a
 /// later change.
-async fn keep_presence(app: Arc<App>, bus: Arc<Bus>, mut changes: mpsc::Receiver<PresenceChange>) {
+async fn keep_presence(app: Arc<App>, bus: Arc<Bus>, changes: &mut mpsc::Receiver<PresenceChange>) {
     let mut tick = tokio::time::interval(BEAT);
     loop {
         tokio::select! {

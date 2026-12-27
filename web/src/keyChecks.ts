@@ -346,8 +346,11 @@ export class KeyChecks {
     return this.hooks.doubts().find((d) => d.address === address && d.shown && !d.done);
   }
 
-  /// Answers the doubt about `address`.
-  done(address: string) {
-    this.hooks.keep(this.hooks.doubts().map((d) => (d.address === address && d.shown ? { ...d, done: true as const } : d)));
+  /// Answers the doubt about `address`, where it is still about the keys
+  /// `held` and `seen`.
+  done(address: string, held = this.open(address)?.held.key, seen = this.open(address)?.seen.key) {
+    this.hooks.keep(
+      this.hooks.doubts().map((d) => (d.address === address && d.shown && d.held.key === held && d.seen.key === seen ? { ...d, done: true as const } : d)),
+    );
   }
 }

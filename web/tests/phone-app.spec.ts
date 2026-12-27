@@ -51,8 +51,8 @@ async function open(page: Page, path: string, account: boolean, phone = true, mo
         onmessage = ({ data }) => {
           if (!("id" in data)) return;
           self.asked.push(data.request);
-          const value = values[data.request.op] ?? null;
-          postMessage({ id: data.id, reply: value?.fails ? { ok: false, message: value.fails } : { ok: true, value } });
+          const value = (data.request.op === "preview" && self.later) || (values[data.request.op] ?? null);
+          postMessage({ id: data.id, reply: value?.fails ? { ok: false, message: value.fails, code: value.code } : { ok: true, value } });
           if ((data.request.op === "init" && ${account}) || data.request.op === "passwordRegister") postMessage({ type: "screen", change: { set: ${JSON.stringify(shows)} } });
         };`,
     }),
@@ -72,7 +72,7 @@ test("every page of the app before sign-in leads back to the choice of a server,
     ["/link#id.key", "Open this on your signed-in device", {}],
     ["/join?server=b.example#abc", "Sign in to join", {}],
     ["/claim#abc", "This setup link doesn't work", { setupLinkWorks: false }],
-    ["/invite#abc", "This invite doesn't work", { preview: { fails: "This invite has expired." } }],
+    ["/invite#abc", "This invite doesn't work", { preview: { fails: "This invite has expired.", code: "ENTRY_REFUSED" } }],
     ["/invite#abc", "Book club", {}],
   ] as const) {
     const each = await context.newPage();
@@ -140,7 +140,7 @@ for (const [agent, files] of [
 }
 
 test("an invite that doesn't work still lets someone with an account sign in", async ({ page }) => {
-  await open(page, "/invite#abc", false, true, { preview: { fails: "This invite has expired." } });
+  await open(page, "/invite#abc", false, true, { preview: { fails: "This invite has expired.", code: "ENTRY_REFUSED" } });
   await expect(page.getByRole("heading", { name: "Already have an account at" })).toBeVisible();
   await page.getByLabel("Your name here").fill("ada");
   await page.getByLabel("Password", { exact: true }).fill("a long secret of hers");
@@ -297,6 +297,38 @@ test("a server's bare address under Add a server is explained, and an invite wor
   await adding.getByRole("button", { name: "Continue" }).click();
   await expect(page.getByRole("dialog", { name: "Join Book club" })).toBeVisible();
   expect(await asked(page, "preview")).toEqual([{ op: "preview", inviteCode: "abc", host: "b.example" }]);
+});
+
+test("a server too busy or out of reach says nothing against an invite or a link, which can be tried again", async ({ page, context }) => {
+  const preview = (page: Page, value: unknown) => page.workers()[0].evaluate((value) => void ((self as unknown as { later: unknown }).later = value), value);
+  await open(page, "/invite#abc", false, true, { preview: { fails: "Slow down. Try again in a moment.", code: "RATE_LIMITED" } });
+  await expect(page.getByRole("heading", { name: "This invite can't be opened right now" })).toBeVisible();
+  await expect(page.getByText("Slow down. Try again in a moment.")).toBeVisible();
+  await expect(page.getByText("Ask whoever sent it")).toHaveCount(0);
+  await preview(page, { name: "Book club", member_count: 3 });
+  await page.getByRole("button", { name: "Try again" }).click();
+  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible();
+  expect(await asked(page, "preview")).toHaveLength(2);
+
+  const inside = await context.newPage();
+  await inside.route("http://busy.example/**", (route) => route.fulfill({ status: 503, headers: { "access-control-allow-origin": "*" }, body: "" }));
+  await open(inside, "/", true, true, { preview: { fails: "b.example can't be reached right now." }, door: { leads: false, known: false, refused: false } });
+  await inside.getByRole("button", { name: "Add a server" }).click();
+  const adding = inside.getByRole("dialog", { name: "Add a server" });
+  const field = adding.getByLabel("Invite link");
+  for (const [typed, says] of [["busy.example", "busy.example can't be reached right now."], [`b.example/${"ab".repeat(16)}/`, "b.example can't be reached right now."]]) {
+    await field.fill(typed);
+    await adding.getByRole("button", { name: "Continue" }).click();
+    await expect(adding.getByRole("alert")).toContainText(says);
+    await expect(field).toHaveValue(typed);
+  }
+  await field.fill("b.example/invite#abc");
+  await adding.getByRole("button", { name: "Continue" }).click();
+  const joining = inside.getByRole("dialog", { name: "Join a server" });
+  await expect(joining.getByRole("alert")).toContainText("can't be reached right now");
+  await preview(inside, { name: "Book club", member_count: 3 });
+  await joining.getByRole("button", { name: "Try again" }).click();
+  await expect(inside.getByRole("dialog", { name: "Join Book club" }).getByRole("button", { name: "Join Book club" })).toBeEnabled();
 });
 
 const nameField = (page: Page) => page.getByLabel("What should people call you?");

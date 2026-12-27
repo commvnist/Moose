@@ -794,13 +794,19 @@ async fn a_copy_takes_no_more_statuses_at_once_than_a_hub_gives() {
     };
     let (all, asked) = answering_for_a(page).await;
     let (a, b) = (&all[0], &all[1]);
-    let chat = chat(a).await;
+    let mut chat = chat(a).await;
     let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
     let copy = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
     let row = (copy as i64, chat.alice.id().to_vec(), true, None);
     store(b, row.0, &chat.alice).await;
+    let before = asked.load(Ordering::SeqCst);
+    // Without news at its hub, a copy that was followed before the row above
+    // was there has nothing to ask for.
+    set(&mut chat.at_a_alice, Some(sealed(1)), &[], None)
+        .await
+        .unwrap();
     until("the copy's asking", || async {
-        asked.load(Ordering::SeqCst) > 0
+        asked.load(Ordering::SeqCst) > before
     })
     .await;
     tokio::time::sleep(Duration::from_secs(2)).await;

@@ -4,7 +4,9 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.Configuration;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -35,6 +37,7 @@ public class MainActivity extends BridgeActivity {
     private InCall call;
     private HomeNetwork home;
     private MoveWindow move;
+    private Runnable closeHung = () -> {};
 
     private final BroadcastReceiver pushNews = new BroadcastReceiver() {
         @Override
@@ -53,7 +56,10 @@ public class MainActivity extends BridgeActivity {
         RoomWatch.beforeStart(this, asked);
         Themes.beforeStart(this);
         super.onCreate(savedInstanceState);
-        EdgeToEdge.enable(this);
+        Themes.afterWebView(this);
+        dress();
+        bridge.getWebView().dispatchConfigurationChanged(getResources().getConfiguration());
+        Themes.buttons(getWindow());
         servers = new Servers(this);
         updates = new Updates(this);
         Questions questions = new Questions(this);
@@ -68,6 +74,11 @@ public class MainActivity extends BridgeActivity {
         bridge.getWebView().setWebChromeClient(chrome);
         room = new RoomWatch(this, bridge.getWebView(), () -> chrome.choosing() || move.open(), () -> !servers.hold());
         client.onPageEnd(room::pageEnded);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            Hung hung = new Hung(this, room::restart);
+            bridge.getWebView().setWebViewRenderProcessClient(hung);
+            closeHung = hung::close;
+        }
         // The page needs none of these: no files, no content providers, no
         // location, no windows opened by script but the one MoveWindow lets it.
         WebSettings settings = bridge.getWebView().getSettings();
@@ -93,7 +104,7 @@ public class MainActivity extends BridgeActivity {
         })), "mooseUpdates");
         view.addJavascriptInterface(new Themes(theme -> view.post(() -> {
             // The page learns from its view what the phone's own is, once it goes by that again.
-            if (Routes.isAppPage(view.getUrl()) && Themes.take(this, theme)) view.post(() -> view.dispatchConfigurationChanged(getResources().getConfiguration()));
+            if (Routes.isAppPage(view.getUrl()) && Themes.take(this, theme)) view.post(() -> getWindow().getDecorView().dispatchConfigurationChanged(getResources().getConfiguration()));
         })), "mooseTheme");
         view.addJavascriptInterface(new ServersBridge(view::getUrl, servers::remember, servers::forget, to -> client.open(view, setupPage(to)), view::post), "mooseServers");
         // Capacitor loads the bare setup page whenever the activity is made,
@@ -142,9 +153,28 @@ public class MainActivity extends BridgeActivity {
         room.stopped();
     }
 
+    /** What Android draws of this window, in the theme as it is now. */
+    private void dress() {
+        getWindow().setBackgroundDrawableResource(R.color.room_canvas);
+        EdgeToEdge.enable(this);
+    }
+
+    /** Another size of text, say: made anew for it, the activity would end a call. */
+    @Override
+    public void onConfigurationChanged(Configuration now) {
+        super.onConfigurationChanged(now);
+        dress();
+        // A WebView looks at the phone's size of text only as it is made.
+        int percent = Math.round(now.fontScale * 100);
+        WebSettings settings = bridge.getWebView().getSettings();
+        if (settings.getTextZoom() != percent) settings.setTextZoom(percent);
+        move.textSized(percent);
+    }
+
     @Override
     public void onDestroy() {
         call.end();
+        closeHung.run();
         move.destroyed();
         home.destroyed();
         super.onDestroy();

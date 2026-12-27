@@ -4,7 +4,7 @@
 
 import { ascii, type Bytes, Damaged, viewOf } from "./bytes";
 import { matroska, mp4 } from "./film";
-import { gif, HEIF_BRAND, heif, JXL, jpeg, jxl, png, tiff, webp } from "./photo";
+import { bareJxl, gif, HEIF_BRAND, heif, JXL, jpeg, jxl, png, tiff, webp } from "./photo";
 import { isRecording } from "./song";
 import { ogg, flac, tagged, wav } from "./sound";
 
@@ -55,8 +55,7 @@ function cleanerOf(start: Uint8Array, { type }: File, end: string): Cleaner | "c
   if (starts("GIF87a") || starts("GIF89a")) return of("photo", "gif", gif);
   if (starts("RIFF") && starts("WEBP", 8)) return of("photo", "webp", webp);
   if (starts(JXL)) return of("photo", "jxl", jxl);
-  // A bare one holds nothing but its picture; only its name says more.
-  if (starts("\xff\x0a")) return of("photo", "jxl", (b) => [b]);
+  if (starts("\xff\x0a")) return of("photo", "jxl", bareJxl);
   if (starts("II*\0") || starts("MM\0*")) return starts("CR", 8) || isDng(start) ? "camera" : of("photo", "tif tiff", tiff);
   if (starts("ftyp", 4)) {
     if (starts("crx ", 8)) return "camera";

@@ -35,6 +35,7 @@ public class WebViewActivity extends AppCompatActivity {
         Themes.beforeStart(this);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+        Themes.buttons(getWindow());
         setContentView(R.layout.room);
         RoomActivity.keepClearOfBars(findViewById(R.id.room_page));
         ((TextView) findViewById(R.id.room_next)).setText(R.string.webview_next);

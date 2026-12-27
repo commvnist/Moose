@@ -13,7 +13,7 @@ import { full } from "./dates";
 import { lockPasskeyPrf } from "./passkey";
 import type { Deleted, HomeScreen, LockState, OwnPasskeys, Screen } from "./protocol";
 import { client } from "./session";
-import { KEY_HERE } from "./recovery";
+import { Compared, KEY_HERE } from "./recovery";
 import { SaveRecoveryKey, showLast } from "./Setup";
 import { askPasskey, usePasskeysHere } from "./WayIn";
 import { Dialog } from "./ui/Dialog";
@@ -111,6 +111,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
   /// that the account doesn't have.
   const [recovery, setRecovery] = useState<string | null>(null);
   const [asking, setAsking] = useState(false);
+  const [compared, setCompared] = useState(false);
   const first = needs?.password === false;
   const [hasPasskey, setHasPasskey] = useState(false);
   const passkeys = usePasskeysHere() && hasPasskey;
@@ -142,7 +143,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
     try {
       const problem = !byPasskey && recovery === null && next === current ? "That's the password you have now." : await passwordProblem(next, needs?.names ?? []);
       if (problem) throw new Error(problem);
-      let shown: object = recovery === null ? {} : { recovery };
+      let shown: object = recovery === null ? {} : { recovery, compared };
       if (byPasskey) {
         const { passkey, ceremony } = await askPasskey();
         const { credential, prfOutput, credentialId } = passkey;
@@ -244,11 +245,14 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
             </p>
           </div>
         ) : (
-          <label>
-            <span>Recovery key</span>
-            <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} autoFocus />
-            {first && needs.keyHere && <small className="muted">{KEY_HERE}</small>}
-          </label>
+          <>
+            <label>
+              <span>Recovery key</span>
+              <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} autoFocus />
+              {first && needs.keyHere && <small className="muted">{KEY_HERE}</small>}
+            </label>
+            <Compared client={client} recovery={recovery} value={compared} disabled={busy} onChange={setCompared} />
+          </>
         )}
         {first && !byPasskey && (
           <p className="fine">
@@ -486,6 +490,8 @@ export function SignInRecovery({
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /// Why the server's word alone says that the account is theirs.
+  const [doubt, setDoubt] = useState<string | null>(null);
   const ready = name.trim() && recovery.trim() && password;
   async function signIn(event: FormEvent) {
     event.preventDefault();
@@ -493,12 +499,14 @@ export function SignInRecovery({
     setBusy(true);
     setError(null);
     try {
-      await client.request({ op: "signInRecovery", name, recovery, password, inviteCode });
+      await client.request({ op: "signInRecovery", name, recovery, password, inviteCode, anyway: doubt ?? undefined });
       onDone();
     } catch (e) {
       if (onStopped(e)) return;
       setBusy(false);
-      setError((e as Error).message);
+      const { message } = e as Error;
+      if (e instanceof WorkerError && e.code === "UNCONFIRMED") setDoubt(message);
+      else setError(message);
     }
   }
   return (
@@ -507,7 +515,10 @@ export function SignInRecovery({
         <span>Your name here</span>
         <input
           value={name}
-          onChange={(e) => setName(e.target.value)}
+          onChange={(e) => {
+            setName(e.target.value);
+            setDoubt(null);
+          }}
           placeholder={`you@${location.hostname}`}
           autoComplete="username"
           readOnly={fixed}
@@ -516,7 +527,16 @@ export function SignInRecovery({
       </label>
       <label>
         <span>Recovery key</span>
-        <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} />
+        <input
+          value={recovery}
+          onChange={(e) => {
+            setRecovery(e.target.value);
+            setDoubt(null);
+          }}
+          autoComplete="off"
+          spellCheck={false}
+          disabled={busy}
+        />
       </label>
       <label>
         <span>New password</span>
@@ -532,9 +552,10 @@ export function SignInRecovery({
         <PasswordHint id="recovered-password-hint" password={password} names={[name]} />
       </label>
       <SuggestPassword password={password} names={[name]} disabled={busy} onSuggest={setPassword} />
+      {doubt && <Notice kind="warning">{doubt}</Notice>}
       {error && <Notice kind="error">{error}</Notice>}
       <button className="primary" type="submit" disabled={busy || !ready}>
-        {busy ? "Signing in…" : "Sign in"}
+        {busy ? "Signing in…" : doubt ? "Sign in anyway" : "Sign in"}
       </button>
       <button type="button" className="link" onClick={onBack} disabled={busy}>
         Sign in another way

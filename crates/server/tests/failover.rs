@@ -1293,6 +1293,8 @@ async fn a_replica_reaching_its_hub_is_not_deleted_by_another_homes_notice() {
     let mut split = split_conversation(&all).await;
     let log = split.chat.at_a_alice.entries().await.unwrap();
     let entry = bobs_failover_on(&log, log.len() - 2, &split.chat.bob, 4242);
+    // Stored as complete, but not served by this process yet.
+    c.app.spaces.forget(split.at_c).await;
     let status = tell_from(
         b,
         C,
@@ -2872,4 +2874,336 @@ async fn the_side_that_won_is_told_for_a_week() {
     assert!(looked(b, C).await.is_some());
     a_week_on(b).await;
     assert_eq!(looked(b, C).await, None);
+}
+
+/// The highest message id `server` holds of `space`.
+async fn highest(server: &TestServer, space: u64) -> u64 {
+    let id: Option<i64> = sqlx::query_scalar("SELECT max(id) FROM messages WHERE space = $1")
+        .bind(space as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    id.unwrap_or(0) as u64
+}
+
+/// Waits until replica `space` at `server` holds all its hub listed up to
+/// `id`, and knows it.
+async fn until_whole(server: &TestServer, space: u64, id: u64) {
+    until("a replica to have checked what it copied", || async {
+        let checked: i64 = sqlx::query_scalar("SELECT replica_checked FROM spaces WHERE id = $1")
+            .bind(space as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        checked as u64 >= id
+    })
+    .await;
+}
+
+fn text_of(channel: u64, epoch: u64, n: u8) -> pb::SendMessage {
+    pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![n; 32],
+        send_id: vec![n; 16],
+        delete_tag: moose_core::deletion::tag(&[n; 32]).to_vec(),
+        ..Default::default()
+    }
+}
+
+async fn sent(client: &mut Client, m: pb::SendMessage) -> Result<u64, pb::Error> {
+    client
+        .request(Request::SendMessage(m))
+        .await
+        .map(|r| match r {
+            Reply::MessageAccepted(m) => m.id,
+            other => panic!("unexpected reply {other:?}"),
+        })
+}
+
+/// A hub that is gone gave ids to messages no copy has. After a failover
+/// none of them is given again, there or where the conversation goes next,
+/// whatever still names one is refused, and members hear of each failover
+/// where the copy ended and where the new ids begin.
+#[tokio::test]
+async fn an_id_the_lost_hub_gave_never_names_another_message() {
+    const GAP: u64 = 1 << 24;
+    let (mut all, cut) = servers_linking(&[A, B, C, D], &[(B, A), (C, A)]).await;
+    let Split {
+        mut chat,
+        carol,
+        mut at_b_bob,
+        at_b,
+        at_c,
+    } = split_conversation(&all).await;
+    let dave = Person::new();
+    join_by_invite(
+        &all[0],
+        &mut chat.at_a_alice,
+        &chat.alice,
+        &dave,
+        "dave@d.example",
+    )
+    .await;
+    let channel = chat.channel;
+    let epoch = start_group(&mut chat.at_a_alice, &chat.alice, channel).await;
+    let mut early = Vec::new();
+    for n in 1..=3 {
+        let m = text_of(channel, epoch, n);
+        early.push(sent(&mut chat.at_a_alice, m).await.unwrap());
+    }
+    let head = log_head(&all[0], chat.space).await;
+    for (server, id) in [(&all[1], at_b), (&all[2], at_c)] {
+        until("a replica to take all", || async {
+            log_head(server, id).await == head && highest(server, id).await == early[2]
+        })
+        .await;
+    }
+    until_whole(&all[1], at_b, early[2]).await;
+
+    // Cut off, the hub takes three more, and is never seen again.
+    cut.send_replace(true);
+    let mut lost = Vec::new();
+    for n in 4..=6 {
+        let m = text_of(channel, epoch, n);
+        lost.push(sent(&mut chat.at_a_alice, m).await.unwrap());
+    }
+    at_b_bob.open_space(at_b).await.unwrap();
+    until_out_of_reach(&all[1], at_b).await;
+    until_out_of_reach(&all[2], at_c).await;
+    // The second reached the hub's list out of order, and b never got it.
+    sqlx::query("DELETE FROM messages WHERE space = $1 AND id = $2")
+        .bind(at_b as i64)
+        .bind(early[1] as i64)
+        .execute(&all[1].pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE spaces SET replica_checked = $2 WHERE id = $1")
+        .bind(at_b as i64)
+        .bind(early[0] as i64)
+        .execute(&all[1].pool)
+        .await
+        .unwrap();
+    let moved = failover_entry(&mut at_b_bob, &chat.bob, B, at_b).await;
+    let taken = at_b_bob.submit(moved).await.unwrap().sequence;
+
+    let ready = at_b_bob.open_space(at_b).await.unwrap();
+    let [first] = ready.takeovers.as_slice() else {
+        panic!("one failover: {:?}", ready.takeovers);
+    };
+    let first = *first;
+    assert_eq!((first.entry, first.copied), (taken, early[0]));
+    assert!(first.first > early[2] + GAP, "{first:?}");
+    assert!(first.first <= early[2] + 2 * GAP, "{first:?}");
+    // Of an account that is no member's, nothing.
+    let erin = Person::new();
+    let (mut at_b_erin, _) =
+        Client::login_with(&all[1], &erin, erin.document_at("erin@b.example", 1)).await;
+    let ready = at_b_erin.open_space(at_b).await.unwrap();
+    assert!(!ready.member);
+    assert_eq!(ready.takeovers, []);
+
+    // Whatever Alice's app still has waiting for one of them is refused, and
+    // nothing of it stored.
+    let document = chat.alice.document_at("alice@a.example", 1);
+    let (mut at_b_alice, _) = Client::login_with(&all[1], &chat.alice, document).await;
+    at_b_alice.open_space(at_b).await.unwrap();
+    let held = highest(&all[1], at_b).await;
+    let not_found = |e: Option<pb::Error>, what: &str, id: u64| {
+        let e = e.unwrap_or_else(|| panic!("{what} of {id} was taken"));
+        assert_eq!(code(&e), ErrorCode::NotFound, "{what} of {id}: {e:?}");
+    };
+    for (n, id) in [(2, early[1]), (4, lost[0]), (5, lost[1]), (6, lost[2])] {
+        let deletion = pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![9; 32],
+            deletes: vec![pb::Deletion {
+                id,
+                secret: vec![n; 32],
+            }],
+            ..Default::default()
+        };
+        not_found(sent(&mut at_b_alice, deletion).await.err(), "deletion", id);
+        let removal = Change::DeleteMessage(pb::DeleteMessage {
+            channel,
+            message_id: id.to_be_bytes().to_vec(),
+        });
+        let removal = at_b_alice.entry(&chat.alice.identity, removal).await;
+        not_found(at_b_alice.submit(removal).await.err(), "removal", id);
+        let report = Request::SubmitReport(pb::SubmitReport {
+            channel,
+            message: id,
+            copies: vec![pb::ReportCopy {
+                device: chat.alice.device.public().to_vec(),
+                sealed: vec![9; 64],
+            }],
+        });
+        not_found(at_b_alice.request(report).await.err(), "report", id);
+        let claim = Request::ClaimKeyringRequest(pb::ClaimKeyringRequest {
+            channel,
+            message_id: id,
+        });
+        not_found(at_b_alice.request(claim).await.err(), "claim", id);
+    }
+    assert_eq!(highest(&all[1], at_b).await, held);
+    // One the copy has is the same message still, above `copied` too.
+    let deletion = pb::SendMessage {
+        channel,
+        epoch,
+        envelope: vec![9; 32],
+        deletes: vec![pb::Deletion {
+            id: early[2],
+            secret: vec![3; 32],
+        }],
+        ..Default::default()
+    };
+    let deletion = sent(&mut at_b_alice, deletion).await.unwrap();
+    assert!(deletion >= first.first);
+    let at_b_text = sent(&mut at_b_alice, text_of(channel, epoch, 11))
+        .await
+        .unwrap();
+    assert!(at_b_text > deletion);
+
+    // What b says of an entry that is no failover, no copy believes.
+    sqlx::query("INSERT INTO takeovers (space, entry, copied, first) VALUES ($1, 1, 0, 5)")
+        .bind(at_b as i64)
+        .execute(&all[1].pool)
+        .await
+        .unwrap();
+    until("c's replica to hold what b took", || async {
+        followed_from(&all[2], at_c).await.as_deref() == Some(B)
+            && highest(&all[2], at_c).await == at_b_text
+    })
+    .await;
+    until_whole(&all[2], at_c, at_b_text).await;
+    let known = moose_server::takeovers::known(&all[2].pool, at_c)
+        .await
+        .unwrap();
+    assert_eq!(known, [first]);
+
+    // The second hub goes as well; Carol's home takes over from it.
+    stop(&mut all[1]);
+    until("c to find b out of reach", || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT hub_unreachable_since IS NOT NULL FROM spaces WHERE id = $1",
+        )
+        .bind(at_c as i64)
+        .fetch_one(&all[2].pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    until_out_of_reach(&all[2], at_c).await;
+    a_week_on(&all[2]).await;
+    let document = carol.document_at("carol@c.example", 1);
+    let (mut at_c_carol, _) = Client::login_with(&all[2], &carol, document).await;
+    at_c_carol.open_space(at_c).await.unwrap();
+    let moved = failover_entry_naming(&mut at_c_carol, &carol, C, at_c, B).await;
+    let taken = at_c_carol.submit(moved).await.unwrap().sequence;
+    let ready = at_c_carol.open_space(at_c).await.unwrap();
+    let [before, second] = ready.takeovers.as_slice() else {
+        panic!("two failovers: {:?}", ready.takeovers);
+    };
+    let second = *second;
+    assert_eq!(*before, first);
+    assert_eq!((second.entry, second.copied), (taken, at_b_text));
+    assert!(second.first > at_b_text + GAP, "{second:?}");
+    let at_c_text = sent(&mut at_c_carol, text_of(channel, epoch, 12))
+        .await
+        .unwrap();
+    assert!(at_c_text >= second.first);
+
+    // Then the conversation moves on by hand, with all that is known of it.
+    let mut at_d_dave = at_home(&all[3], &dave, "dave@d.example").await;
+    let at_d = until_ready_to_move(&mut at_d_dave, C, at_c, &chat.root).await;
+    a_week_on(&all[2]).await;
+    move_there(&mut at_c_carol, &carol, D, at_d).await;
+    let ready = loop {
+        match at_d_dave.open_space(at_d).await {
+            Ok(ready) => break ready,
+            Err(e) => assert_eq!(code(&e), ErrorCode::SpaceMoving, "{e:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(ready.takeovers, [first, second]);
+    let at_d_text = sent(&mut at_d_dave, text_of(channel, epoch, 13))
+        .await
+        .unwrap();
+    assert!(at_d_text > at_c_text);
+    assert!(!lost.contains(&at_d_text));
+}
+
+/// The gap a failover leaves counts from the copy and from what its hub
+/// last named, not from the ids given here, so many conversations taken over
+/// at once share one; a hub's word past what is taken from another counts
+/// for nothing; and 128 failovers in a row still land anywhere.
+#[tokio::test]
+async fn the_gap_a_failover_leaves_neither_runs_out_nor_collides() {
+    use moose_server::moves::{LAST_ID_GIVEN, leave_gap};
+    const GAP: u64 = 1 << 24;
+    let (all, _cut) = three().await;
+    let b = &all[1];
+    let Split { at_b, .. } = split_conversation(&all).await;
+    let given = async |tx: &mut sqlx::PgConnection| -> u64 {
+        let given: Option<i64> = sqlx::query_scalar(LAST_ID_GIVEN)
+            .fetch_one(tx)
+            .await
+            .unwrap();
+        given.unwrap_or(0) as u64
+    };
+    let heard = async |tx: &mut sqlx::PgConnection, id: i64| {
+        sqlx::query("UPDATE spaces SET hub_through = $2 WHERE id = $1")
+            .bind(at_b as i64)
+            .bind(id)
+            .execute(tx)
+            .await
+            .unwrap();
+    };
+    let store = async |tx: &mut sqlx::PgConnection, id: u64| {
+        sqlx::query(
+            "INSERT INTO messages (id, space, channel, sender_device, epoch, envelope, server_time)
+             VALUES ($1, $2, 1, '\\x01', 1, '\\x', 0)",
+        )
+        .bind(id as i64)
+        .bind(at_b as i64)
+        .execute(tx)
+        .await
+        .unwrap();
+    };
+
+    // The test holds the transaction, so nothing here is seen by b.
+    let mut tx = b.pool.begin().await.unwrap();
+    store(&mut tx, 1000).await;
+    heard(&mut tx, 3000).await;
+    let first = leave_gap(&mut tx, at_b).await.unwrap();
+    assert!(first > 3000 + GAP && first <= 3000 + 2 * GAP, "{first}");
+    assert_eq!(given(&mut tx).await + 1, first);
+    // Another with ids as low, soon after: past its own gap at most.
+    let again = leave_gap(&mut tx, at_b).await.unwrap();
+    assert!(again >= first && again <= 3000 + 2 * GAP, "{again}");
+    // Where ids here are past the gap already, none is left.
+    let far = 3000 + 5 * GAP;
+    sqlx::query("SELECT setval('messages_id_seq', $1)")
+        .bind(far as i64)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(leave_gap(&mut tx, at_b).await.unwrap(), far + 1);
+    heard(&mut tx, i64::MAX).await;
+    assert_eq!(leave_gap(&mut tx, at_b).await.unwrap(), far + 1);
+    tx.rollback().await.unwrap();
+
+    // Each hub in the row gives one id of its own, and is lost.
+    let mut tx = b.pool.begin().await.unwrap();
+    let mut firsts = Vec::new();
+    for _ in 0..127 {
+        let first = leave_gap(&mut tx, at_b).await.unwrap();
+        assert!(firsts.last().is_none_or(|last| first > last + GAP));
+        store(&mut tx, first).await;
+        firsts.push(first);
+    }
+    assert!(*firsts.last().unwrap() < 1 << 32);
+    let gaps: std::collections::HashSet<u64> = firsts.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.len() > 100, "the gaps are alike");
 }

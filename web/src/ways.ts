@@ -9,6 +9,7 @@
 // A door is never logged, and no error's text holds one.
 
 import { behindDoor, isDoor, originOf, serverName, splitDoor } from "./links";
+import { MOST_REFUSED, QUIET_MS } from "./refusal";
 
 /// What is kept of a server: its door, and whether it is private, so that
 /// links to it need the door.
@@ -99,10 +100,19 @@ function wayTo(host: string): Way {
 // Outside the device lock, which its server may be needed to open, and apart
 // from the account: whoever signs out still has to get in to sign in again.
 const DB = "moose-door";
+/// How long the browser may take over it.
+const KEPT_MS = 5_000;
 
 function kept<T>(act: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
   return new Promise((resolve) => {
-    const open = indexedDB.open(DB, 1);
+    // Nothing is asked of this server before this is known.
+    setTimeout(() => resolve(null), KEPT_MS);
+    let open: IDBOpenDBRequest;
+    try {
+      open = indexedDB.open(DB, 1);
+    } catch {
+      return resolve(null);
+    }
     open.onupgradeneeded = () => open.result.createObjectStore("ways");
     // Without storage, as in some private windows, the browser's cookie does.
     open.onerror = () => resolve(null);
@@ -158,15 +168,18 @@ export const anyDoorOf = (host: string): string | null => {
   return w ? (w.door ?? w.offered ?? w.spares[0] ?? w.guest ?? null) : null;
 };
 
+/// Whether `host` itself turned `door` down, rather than not answering.
+export const isRefused = (host: string, door: string): boolean => ways.get(host)?.refused.has(door) ?? false;
+
 // -- Getting in ------------------------------------------------------------------
 
 /// Asks whether `door` leads to `host`, which renews a browser's cookie there
-/// too; null where the server can't be reached.
+/// too; null where the server can't be reached or is too busy to say.
 async function enters(host: string, door: string): Promise<boolean | null> {
   const signal = AbortSignal.timeout(ENTER_MS);
   try {
     const { status } = await globalThis.fetch(`${originOf(host)}/${door}/enter`, { cache: "no-store", signal });
-    return status === 204 ? true : status >= 500 ? null : false;
+    return status === 204 ? true : status === 429 || status >= 500 ? null : false;
   } catch {
     // Too slow to say.
     if (signal.aborted) return null;
@@ -355,6 +368,44 @@ export function shutOut(host: string): boolean {
 
 // -- Requests --------------------------------------------------------------------
 
+/// The slowest that what a request carries is taken to go (bytes a second):
+/// the browser doesn't tell how much of it went.
+const SLOWEST = 4_000;
+
+const bytesOf = (body: RequestInit["body"]) =>
+  typeof body === "string" ? body.length : body instanceof Blob ? body.size : body instanceof ArrayBuffer || ArrayBuffer.isView(body) ? body.byteLength : 0;
+
+/// The global `fetch`, where a request without a limit of its own fails once
+/// the server has said nothing for `QUIET_MS`, while its answer is read too.
+/// Those are the large ones: they may take as long as they need while
+/// anything of them arrives.
+async function heard(url: string, init: RequestInit = {}): Promise<Response> {
+  if (init.signal) return globalThis.fetch(url, init);
+  const over = new AbortController();
+  const within = async <T>(job: Promise<T>, ms: number): Promise<T> => {
+    const timer = setTimeout(() => over.abort(new DOMException("The server went quiet.", "TimeoutError")), ms);
+    return job.finally(() => clearTimeout(timer));
+  };
+  const response = await within(globalThis.fetch(url, { ...init, signal: over.signal }), QUIET_MS + (bytesOf(init.body) / SLOWEST) * 1000);
+  const { status, statusText, headers } = response;
+  // As in `bounded`: these have no body, whatever the browser gives.
+  if (!response.body || [204, 205, 304].includes(status)) return response;
+  const from = response.body.getReader();
+  const body = new ReadableStream<Uint8Array<ArrayBuffer>>(
+    {
+      async pull(to) {
+        const { done, value } = await within(from.read(), QUIET_MS);
+        if (done) to.close();
+        else to.enqueue(value);
+      },
+      cancel: (why) => from.cancel(why),
+    },
+    // Nothing is read, nor waited for, before somebody asks for it.
+    { highWaterMark: 0 },
+  );
+  return new Response(body, { status, statusText, headers });
+}
+
 /// The address to ask `url` at, once it is known which door leads there.
 export async function reach(url: string): Promise<string> {
   const { host } = new URL(url, location.origin);
@@ -370,13 +421,39 @@ export function socketAt(host: string): string {
   return (w?.through && w.door ? behindDoor(plain, w.door) : plain).replace(/^http/, "ws");
 }
 
+/// The most an answer may hold that isn't a file, which is read to its own
+/// size: far more than any does.
+const MOST_ANSWERED = 64 * 1024 * 1024;
+
+/// `response`, which breaks off once it runs past `most`.
+function bounded(response: Response, most: number): Response {
+  // Chromium gives one that can't have a body an empty one, which no new
+  // answer of that status takes.
+  if (!response.body || [204, 205, 304].includes(response.status)) return response;
+  let left = most;
+  const counted = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+    transform(chunk, on) {
+      left -= chunk.byteLength;
+      if (left < 0) on.error(new TypeError("the answer is too long"));
+      else on.enqueue(chunk);
+    },
+  });
+  const { status, statusText, headers } = response;
+  return new Response(response.body.pipeThrough(counted), { status, statusText, headers });
+}
+
 /// The global `fetch`, for Moose's servers: through the door where one leads
 /// in. What a private server's wall answered never counts as the server's:
 /// the request goes again through a newer door, or fails with `ShutOut`.
 export async function fetch(url: string, init?: RequestInit): Promise<Response> {
-  const { host } = new URL(url, location.origin);
+  const { host, pathname } = new URL(url, location.origin);
   const door = await enter(host);
-  const send = (by: string | null) => globalThis.fetch(by ? behindDoor(url, by) : url, init);
+  const send = async (by: string | null) => {
+    const response = await heard(by ? behindDoor(url, by) : url, init);
+    if (!response.ok) return bounded(response, MOST_REFUSED);
+    // A file is read by the size its message says.
+    return pathname.includes("/v1/media/") ? response : bounded(response, MOST_ANSWERED);
+  };
   let response: Response | null = null;
   let failure: unknown = null;
   try {

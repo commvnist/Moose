@@ -690,6 +690,116 @@ async fn the_identity_document_must_name_the_account_here() {
 }
 
 #[tokio::test]
+async fn what_opens_the_vault_for_a_password_or_passkey_changes_only_with_it() {
+    let server = server().await;
+    let http = Http::new(&server);
+    let made = password_register(&http, "owner", "pw", &Person::new(), claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap().to_string();
+    let sealed = B64.encode("sealed");
+    sqlx::query(
+        "INSERT INTO vault_items (name, item, ciphertext, version)
+         VALUES ('owner', 'wrap/password', $1, 1), ('owner', 'wrap/passkey/ab', $1, 1)",
+    )
+    .bind(b"sealed".as_slice())
+    .execute(&server.app.pool)
+    .await
+    .unwrap();
+    for (item, version) in [
+        ("wrap/password", 1),
+        ("wrap/passkey/ab", 1),
+        ("wrap/passkey/cd", 0),
+    ] {
+        let put = http
+            .put_as(
+                &format!("/v1/account/vault/{item}"),
+                &token,
+                json!({ "ciphertext": B64.encode("other"), "version": version }),
+            )
+            .await;
+        assert_eq!((put.status, put.code()), (403, "NOT_PERMITTED"), "{item}");
+    }
+    let list = http.get_as("/v1/account/vault", &token).await;
+    let wraps: Vec<_> = list.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["item"].as_str().unwrap().starts_with("wrap/"))
+        .collect();
+    assert_eq!(wraps.len(), 2);
+    assert!(wraps.iter().all(|i| i["ciphertext"] == json!(sealed)));
+    // The recovery key's is written by each device, as the key may change
+    // on another.
+    let recovery = http
+        .put_as(
+            "/v1/account/vault/wrap/recovery",
+            &token,
+            json!({ "ciphertext": sealed, "version": 0 }),
+        )
+        .await;
+    assert_eq!(recovery.status, 200);
+}
+
+#[tokio::test]
+async fn whose_the_recovery_key_is_changes_only_with_the_key() {
+    use moose_core::account::RecoveryOrder;
+    let server = server().await;
+    let http = Http::new(&server);
+    let owner = Person::new();
+    let made = password_register(&http, "owner", "pw", &owner, claim(&server)).await;
+    let token = made.body["token"].as_str().unwrap();
+    let login = password_login(&http, "owner", "pw").await;
+    let elsewhere = login.body["token"].as_str().unwrap();
+    let put = async |recovery: Option<String>, version: i64| {
+        let mut body = json!({ "ciphertext": B64.encode("said"), "version": version });
+        if let Some(order) = recovery {
+            body["recovery"] = json!(order);
+        }
+        let item = "/v1/account/vault/wrap/recovery/identity";
+        http.put_as(item, token, body).await
+    };
+    let by = |key: &RecoveryKey, said: &[u8], token: &str| {
+        Some(ordered(key, RecoveryOrder::Account(said), token))
+    };
+    let refused = [
+        ("no order", None),
+        (
+            "another key's",
+            by(&RecoveryKey::generate(), b"said", token),
+        ),
+        ("for another text", by(&owner.recovery, b"other", token)),
+        (
+            "for another session",
+            by(&owner.recovery, b"said", elsewhere),
+        ),
+        (
+            "of another kind",
+            Some(ordered(
+                &owner.recovery,
+                RecoveryOrder::Password(b"said"),
+                token,
+            )),
+        ),
+    ];
+    for (what, order) in refused {
+        let answer = put(order, 0).await;
+        assert_eq!(
+            (answer.status, answer.code()),
+            (403, "NOT_PERMITTED"),
+            "{what}"
+        );
+    }
+    assert_eq!(
+        put(by(&owner.recovery, b"said", token), 0).await.status,
+        200
+    );
+    assert_eq!(put(None, 1).await.status, 403);
+    assert_eq!(
+        put(by(&owner.recovery, b"said", token), 1).await.status,
+        200
+    );
+}
+
+#[tokio::test]
 async fn the_vault_keeps_versions_and_returns_the_current_item_on_conflict() {
     let server = server().await;
     let http = Http::new(&server);
@@ -2263,6 +2373,15 @@ async fn only_the_pinned_recovery_key_changes_keys_and_a_refusal_changes_nothing
     let mut elsewhere = right();
     elsewhere.document = document_listing(&new, "owner@elsewhere.example", 2, &[], &owner.recovery);
     cases.push(("a document naming another address", elsewhere, 400));
+    let mut leaping = right();
+    leaping.document = document_listing(
+        &new,
+        &address,
+        (now() + 3_600) * 1_000,
+        &[],
+        &owner.recovery,
+    );
+    cases.push(("a document whose version leaps", leaping, 400));
     let mut taken = right();
     taken.statement =
         moose_core::identity::sign_rotation(&owner.recovery, owner.id(), other.id(), now());

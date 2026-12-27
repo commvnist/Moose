@@ -41,6 +41,7 @@ pub enum Purpose {
     RecoveryOrder,
     MemberStatus,
     DeviceOrder,
+    RecoveryAccount,
 }
 
 impl Purpose {
@@ -78,6 +79,7 @@ impl Purpose {
             Purpose::RecoveryOrder => b"moose.v1 recovery-order",
             Purpose::MemberStatus => b"moose.v1 member-status",
             Purpose::DeviceOrder => b"moose.v1 device-order",
+            Purpose::RecoveryAccount => b"moose.v1 recovery-account",
         }
     }
 

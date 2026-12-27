@@ -575,7 +575,13 @@ pub async fn limited(underway: Arc<Underway>, request: Request, next: Next) -> R
             late: late.clone(),
         })
     };
-    let mut response = next.run(Request::from_parts(parts, body)).await;
+    let writes = !(parts.method.is_safe() || file || stream);
+    let answered = next.run(Request::from_parts(parts, body));
+    let mut response = if writes {
+        to_the_end(answered, place.clone()).await
+    } else {
+        answered.await
+    };
     if late.load(Ordering::Acquire) {
         return instead(response, &place, too_slow());
     }
@@ -589,6 +595,29 @@ pub async fn limited(underway: Arc<Underway>, request: Request, next: Next) -> R
     let body = std::mem::take(response.body_mut());
     *response.body_mut() = Leaving::body(body, place);
     response
+}
+
+/// The answer of a request that may store something, worked on to its end
+/// though its client hangs up: else a phone that loses its network could end
+/// it between storing a message and telling anyone of it, and once it sends
+/// that again it is taken for told. It keeps its place meanwhile.
+async fn to_the_end(
+    answered: impl Future<Output = Response> + Send + 'static,
+    place: Arc<Place>,
+) -> Response {
+    let worked_on = tokio::spawn(async move {
+        let response = answered.await;
+        drop(place);
+        response
+    });
+    match worked_on.await {
+        Ok(response) => response,
+        // As without a task of its own: the connection ends.
+        Err(e) => match e.try_into_panic() {
+            Ok(fault) => std::panic::resume_unwind(fault),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+    }
 }
 
 /// `refusal` in place of what the handler said of a body that didn't

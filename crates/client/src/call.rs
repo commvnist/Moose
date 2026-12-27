@@ -665,7 +665,7 @@ impl Engine {
                     call.read_again_at = Some(now + CALL_RETRY_MS);
                 }
                 self.call_idle(channel);
-                if code == ErrorCode::NotPermitted && self.calls.contains_key(&channel) {
+                if shut_out(code) && self.calls.contains_key(&channel) {
                     self.leave_with(channel, &e.message);
                 }
             }
@@ -694,7 +694,7 @@ impl Engine {
                         self.fetch_entries();
                         self.sync_call(channel);
                     }
-                    ErrorCode::NotPermitted => self.leave_with(channel, &e.message),
+                    code if shut_out(code) => self.leave_with(channel, &e.message),
                     _ => {
                         // Tried again after a pause, not at once.
                         let now = self.now_ms;
@@ -934,7 +934,7 @@ impl Engine {
     ) -> Result<(), ClientError> {
         let now = self.now_ms;
         let call = self.calls.get_mut(&channel).expect("syncing a call");
-        let from = call.rounds.begin(now, false);
+        let from = call.rounds.begin(now, false, 0);
         if now < from {
             call.read_again_at = Some(from);
             self.call_idle(channel);
@@ -1355,6 +1355,18 @@ fn drop_group(device: &Device, group: Option<Group>) {
     }
 }
 
+/// Whether a refusal says that this device has no place in the call, which
+/// asking again never changes.
+fn shut_out(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::NotPermitted
+            | ErrorCode::Banned
+            | ErrorCode::NotAMember
+            | ErrorCode::DeviceRevoked
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1525,6 +1537,42 @@ mod tests {
         assert!(e.calls[&9].group.is_none());
         let again = e.calls[&9].group_wakeup();
         assert_eq!(again, Some(late + 2 * CALL_RETRY_MS));
+    }
+
+    #[test]
+    fn a_device_shut_out_of_a_call_leaves_it_and_asks_no_more() {
+        let refusals = [
+            ErrorCode::NotPermitted,
+            ErrorCode::Banned,
+            ErrorCode::NotAMember,
+            ErrorCode::DeviceRevoked,
+        ];
+        let asked = |code| {
+            [
+                (code, Pending::CallCommits { channel: 7 }),
+                (code, Pending::CallCommit { channel: 7 }),
+            ]
+        };
+        for (code, pending) in refusals.into_iter().flat_map(asked) {
+            let mut e = engine();
+            e.signed_in = true;
+            let call = Call {
+                published: true,
+                waiting_since: Some(T0),
+                ..Call::default()
+            };
+            e.calls.insert(7, call);
+            let refusal = pb::Error {
+                code: code as i32,
+                message: "No.".into(),
+                ..Default::default()
+            };
+            e.call_failed(pending, refusal).unwrap();
+            assert!(e.calls.is_empty(), "{code:?}");
+            assert_eq!(e.calls_wakeup(), None);
+            let left = |event: &Event| matches!(event, Event::CallLeft { channel: 7, .. });
+            assert!(e.events.iter().any(left));
+        }
     }
 
     #[test]
@@ -1707,15 +1755,16 @@ mod tests {
             println!("spoiled by what cannot be read: {spoiled}");
             let (mut held, group) = Held::new();
             let (channel, now) = (held.r.channel, held.r.e.now_ms);
-            // The first round was at once; this one waits.
+            // The first two rounds are at once; this one waits.
+            held.call().rounds.over(now);
             held.call().rounds.over(now);
             if spoiled {
                 held.spoil(&group);
                 held.r.e.sync_call(channel);
                 assert!(held.read().is_empty());
             } else {
-                let from = held.call().rounds.begin(now, false);
-                assert_eq!(from, now + 5_000);
+                let from = held.call().rounds.begin(now, false, 1);
+                assert_eq!(from, now + 1_001);
             }
             assert!(held.call().rounds.waits());
             let at = group.epoch() + u64::from(spoiled);
@@ -1726,7 +1775,7 @@ mod tests {
             assert_eq!(call.group.as_ref().unwrap().start(), at);
             assert!(!call.unordered && !call.rounds.waits());
             // Spoiled once more, it waits longer.
-            assert_eq!(call.rounds.begin(now, false), now + 15_000);
+            assert_eq!(call.rounds.begin(now, false, 0), now + 2_000);
         }
     }
 

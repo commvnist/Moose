@@ -4,6 +4,7 @@
 
 import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { Part } from "../ErrorBoundary";
 import { ChevronLeftIcon, CloseIcon } from "../icons";
 import { useBack } from "./back";
 
@@ -129,7 +130,13 @@ export function Dialog({
           <CloseIcon size={20} />
         </button>
       </header>
-      {surface ? children : <div className="dialog-body">{children}</div>}
+      {surface ? (
+        children
+      ) : (
+        <div className="dialog-body">
+          <Part what="a dialog">{children}</Part>
+        </div>
+      )}
     </dialog>,
     document.body,
   );

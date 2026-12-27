@@ -573,6 +573,7 @@ pub async fn run(
             me,
             incoming: &incoming,
             forward: forward.as_ref(),
+            waiting: BTreeMap::new(),
         };
         let door = state.saved.door.as_deref().filter(|_| by_door);
         let gateway = config
@@ -757,6 +758,17 @@ struct Session<'a> {
     me: PublicKey,
     incoming: &'a mpsc::UnboundedSender<Handing>,
     forward: Option<&'a Forward>,
+    /// The channels it was said of that posts wait there, by what for.
+    waiting: BTreeMap<Id, u64>,
+}
+
+/// What a bot's owner hears where its posts wait.
+fn waits_in(channel: &str) -> String {
+    format!(
+        "What this bot posts in {channel} waits: the server let people in there against the \
+         community's rules. It goes once somebody who may manage the channel sets again who \
+         sees it."
+    )
 }
 
 fn now_ms() -> u64 {
@@ -821,6 +833,13 @@ impl Session<'_> {
             {
                 self.tell(format!("The state couldn't be saved ({e})."));
             }
+            let waiting: BTreeMap<Id, u64> = self.engine.texts_waiting().into_iter().collect();
+            for (channel, mark) in &waiting {
+                if self.waiting.get(channel) != Some(mark) {
+                    self.tell(waits_in(&format!("#{}", self.channel_name(*channel))));
+                }
+            }
+            self.waiting = waiting;
             // Saved before the server sees what the frames change, so a
             // bot stopped at any moment restarts with the groups it holds.
             if !frames.is_empty() {
@@ -952,23 +971,22 @@ impl Session<'_> {
         }
     }
 
+    fn channel_name(&self, channel: Id) -> String {
+        let community = self.engine.community();
+        let named = community.and_then(|c| c.channels.get(&channel)).map(|c| {
+            let field = names::Field::ChannelName;
+            names::show(self.engine.names_keys(), field, &c.name, &c.sealed_name)
+        });
+        named.unwrap_or_default()
+    }
+
     /// The message or command `m` is to the bot; `None` where it is a
     /// command for another bot, or one that doesn't open.
     fn opened(&self, m: Message) -> Option<Incoming> {
         let community = self.engine.community();
         // Names as members see them: sealed ones opened, and a member
         // key's holder by the identity its profile names.
-        let channel_name = community
-            .and_then(|c| c.channels.get(&m.channel))
-            .map(|c| {
-                names::show(
-                    self.engine.names_keys(),
-                    names::Field::ChannelName,
-                    &c.name,
-                    &c.sealed_name,
-                )
-            })
-            .unwrap_or_default();
+        let channel_name = self.channel_name(m.channel);
         let sender_name = match self.engine.member_profile(&m.sender) {
             Some(document) => document.display_name.clone(),
             None => community

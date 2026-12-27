@@ -44,10 +44,17 @@ test("without a keyring the page is told there is no store, and the setup page i
   expect(await call(page, "keyStore")).toEqual({ kind: "none", run: expect.stringMatching(/^[0-9a-f-]{36}$/) });
   expect(await call(page, "sealKey", secret)).toEqual({ error: "none" });
   // The room on the disk is the system's own number, and comes alone.
-  const free = await call(page, "freeSpace");
-  expect(Object.keys(free)).toEqual(["bytes"]);
-  const [, avail] = execFileSync("df", ["--output=avail", "-B1", home], { encoding: "utf8" }).split("\n");
-  expect(Math.abs(free.bytes! - Number(avail))).toBeLessThan(200e6);
+  // Others may write there meanwhile: it lies between what there was before and after.
+  const room = () => Number(execFileSync("df", ["--output=avail", "-B1", home], { encoding: "utf8" }).split("\n")[1]);
+  await expect(async () => {
+    const before = room();
+    const free = await call(page, "freeSpace");
+    const after = room();
+    expect(Object.keys(free)).toEqual(["bytes"]);
+    const slack = Math.abs(after - before) + 1e6;
+    expect(free.bytes).toBeGreaterThan(Math.min(before, after) - slack);
+    expect(free.bytes).toBeLessThan(Math.max(before, after) + slack);
+  }).toPass({ timeout: 20_000 });
   // A frame of the page has no bridge at all.
   const framed = await page.evaluate(() => {
     const frame = document.createElement("iframe");
@@ -116,4 +123,28 @@ test("a keyring keeps a secret across runs, for its own origin, and a copied pro
     login.stop();
     other.stop();
   }
+});
+
+test("a locked keyring neither keeps the app from opening nor loses what it holds", async () => {
+  test.skip(process.platform !== "linux" || !has("gnome-keyring-daemon") || !has("dbus-daemon"), "needs gnome-keyring and dbus-daemon");
+  const home = temp("home");
+  const data = temp("keys");
+  const as = async <T>(unlocked: boolean, act: (page: Page) => Promise<T>) => {
+    const login = await keyring(data, unlocked);
+    try {
+      const { app, page } = await launch(home, login.env);
+      if (page.url().startsWith("moose-app:")) await enter(page);
+      const answer = await act(page);
+      await app.close();
+      return answer;
+    } finally {
+      login.stop();
+    }
+  };
+  const blob = (await as(true, (page) => call(page, "sealKey", secret))).blob!;
+  // The system asks the person for its password, here nobody: the page waits,
+  // and says so (web/src/system.ts). An answer of "lost" would have it take the key for gone.
+  const soon = (page: Page, asked: Promise<Answer>) => Promise.race([asked.catch(() => null), page.waitForTimeout(3_000).then(() => "waits")]);
+  expect(await as(false, async (page) => [await soon(page, call(page, "openKey", blob)), await page.evaluate(() => document.readyState)])).toEqual(["waits", "complete"]);
+  expect(await as(true, (page) => call(page, "openKey", blob))).toEqual({ secret, again: false });
 });

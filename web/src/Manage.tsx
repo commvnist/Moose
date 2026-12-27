@@ -71,9 +71,26 @@ const onUnanswered = (listener: () => void) => {
   return () => void waiting.delete(listener);
 };
 
+/// The change asked for last, with what becomes of it.
+let newest: { change: string; taken: Promise<boolean>; answered: boolean } | null = null;
+
 /// Whether it was taken: if not, the screen's notice says why, or, where it
-/// never came as far, `say`. Never throws.
-export async function act(client: Client, action: Action & { anew?: true }): Promise<boolean> {
+/// never came as far, `say`. Never throws. A button pressed again while its
+/// change is on its way asks for nothing more: the server would refuse the
+/// second one, and the person read that it failed.
+export function act(client: Client, action: Action & { anew?: true }): Promise<boolean> {
+  const change = JSON.stringify([client.screen()?.host, action]);
+  if (newest?.change === change && (!newest.answered || client.screen()?.changing)) return newest.taken;
+  const asked = { change, taken: takes(client, action), answered: false };
+  newest = asked;
+  void asked.taken.then((taken) => {
+    asked.answered = true;
+    if (!taken && newest === asked) newest = null;
+  });
+  return asked.taken;
+}
+
+async function takes(client: Client, action: Action & { anew?: true }): Promise<boolean> {
   try {
     return await client.request<boolean>({ op: "act", action });
   } catch (error) {

@@ -181,7 +181,7 @@ export class Installs {
   #save() {
     const saved = this.#saving.then(async () => {
       await mkdir(this.io.dir, { recursive: true });
-      await writeFile(`${this.#state}.tmp`, JSON.stringify(this.kept));
+      await writeFile(`${this.#state}.tmp`, JSON.stringify(this.kept), { flush: true });
       await rename(`${this.#state}.tmp`, this.#state);
     });
     this.#saving = saved.catch(() => {});
@@ -381,21 +381,31 @@ export class Installs {
   }
 }
 
+/** Where the new AppImage is until it has shown that it runs. */
+export const besideOf = (/** @type {string} */ appImage) => `${appImage}.new`;
+
+/** The new version doesn't start on this computer. */
+export class WontStart extends Error {}
+
 /** Puts the AppImage at `from` in the place of the one at `to`, whole or not at
- * all: `may` says whether it still may once the copying, of some seconds, is
- * done. Where it answers true, nothing else runs between that and the end.
+ * all, and only once `starts` says of the copy beside it that it runs here
+ * (WontStart if not): until then the old one is as it was, whatever happens.
+ * `may` says whether it still may after that, which takes some seconds. Where
+ * it answers true, nothing else runs between that and the end.
  * @param {string} from
  * @param {string} to
  * @param {() => Promise<boolean>} may
+ * @param {(beside: string) => Promise<boolean>} starts
  */
-export async function replaceAppImage(from, to, may = async () => true) {
-  const beside = `${to}.new`;
+export async function replaceAppImage(from, to, may = async () => true, starts = async () => true) {
+  const beside = besideOf(to);
   try {
     const { mode } = await stat(to);
     await copyFile(from, beside);
     await chmod(beside, mode | 0o100);
     const file = await open(beside, "r+");
     await file.sync().finally(() => file.close());
+    if (!(await starts(beside))) throw new WontStart("the new version doesn't start here");
     const goes = await may();
     if (goes) renameSync(beside, to);
     else await rm(beside, { force: true });

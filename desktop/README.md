@@ -191,7 +191,9 @@ three days (one day if the release is marked urgent).
 
 - **An AppImage** replaces itself as it starts, before the window opens, or
   after ten minutes with no window open, unless there is a call, something still
-  being sent, or a PIN to type after it.
+  being sent, or a PIN to type after it. The new one is first started once,
+  unseen and without your data; one that doesn't start here never takes the old
+  one's place, and the app tells you.
 - **On Windows** the app downloads the version and asks once whether to install
   it now or at the next start. The installer shows a window of its own while it
   works.

@@ -279,9 +279,9 @@ impl Failure {
 
 impl From<ServerError> for Failure {
     fn from(e: ServerError) -> Self {
-        let (status, error) = match e {
+        let (status, error) = match &e {
             ServerError::SetAside(_) => (StatusCode::SERVICE_UNAVAILABLE, ApiError::set_aside()),
-            _ => (StatusCode::INTERNAL_SERVER_ERROR, ApiError::internal()),
+            e => (StatusCode::INTERNAL_SERVER_ERROR, ApiError::failed(e)),
         };
         Self {
             status,
@@ -569,6 +569,10 @@ pub struct VaultItems {
 pub struct VaultPut {
     pub ciphertext: String,
     pub version: i64,
+    /// For `wrap/recovery/identity`: the recovery key's order for this
+    /// ciphertext (`RecoveryOrder::Account`), unpadded base64url.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug)]
@@ -647,6 +651,13 @@ impl Quiet {
 
 /// Deletes expired sessions and ceremonies; the server runs it hourly.
 pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
+    expire_sessions(pool).await?;
+    expire_others(pool).await
+}
+
+/// Deletes the sessions nobody used for as long as they last: signing the
+/// device out for good, so only by a clock that is sure.
+pub(crate) async fn expire_sessions(pool: &PgPool) -> Result<(), ServerError> {
     // The row of a device that showed its key is its right to come back.
     sqlx::query(
         "DELETE FROM account_sessions
@@ -656,6 +667,10 @@ pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
     .bind(signin::RETURN_DAYS)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+pub(crate) async fn expire_others(pool: &PgPool) -> Result<(), ServerError> {
     sqlx::query("DELETE FROM ceremonies WHERE expires_at < now()")
         .execute(pool)
         .await?;
@@ -1842,7 +1857,15 @@ async fn insert_passkey(
         .bind(name)
         .bind(serde_json::to_value(passkey).map_err(|e| ServerError::Corrupt(e.to_string()))?)
         .execute(tx)
-        .await?;
+        .await
+        .map_err(|e| match e.as_database_error() {
+            Some(why) if why.is_unique_violation() => Failure::new(
+                StatusCode::CONFLICT,
+                ErrorCode::AlreadyDone,
+                "That passkey is in use already. Make another one.",
+            ),
+            _ => e.into(),
+        })?;
     Ok(())
 }
 
@@ -3820,6 +3843,15 @@ pub async fn vault_put(
 ) -> Result<Response, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
     let item = check_item(&item)?;
+    // Set with the password or passkey they open with, and only with proof
+    // of who does: a session alone may not change them.
+    if item == "wrap/password" || item.starts_with("wrap/passkey/") {
+        return Err(Failure::new(
+            StatusCode::FORBIDDEN,
+            ErrorCode::NotPermitted,
+            "That changes only with the password or passkey it belongs to.",
+        ));
+    }
     let ciphertext = decode_b64(&body.ciphertext)?;
     if ciphertext.len() > MAX_ITEM_BYTES {
         return Err(Failure::bad_request("A vault item holds at most 256 KiB."));
@@ -3827,6 +3859,13 @@ pub async fn vault_put(
     let mut tx = app.pool.begin().await?;
     // The account's row is locked, so concurrent creates cannot pass the cap.
     lock_account(&mut tx, &name, &headers).await?;
+    // The recovery key's own word, which nobody without the key changes.
+    if item == "wrap/recovery/identity" {
+        let order = RecoveryOrder::Account(&ciphertext);
+        let signature = body.recovery.as_deref().unwrap_or_default();
+        let session = bearer_hash(&headers)?;
+        check_order(&app, &mut tx, &name, order, signature, &session).await?;
+    }
     let others: i64 = sqlx::query_scalar(
         "SELECT coalesce(sum(length(ciphertext)), 0)::bigint FROM vault_items
          WHERE name = $1 AND item <> $2",
@@ -4391,6 +4430,9 @@ pub async fn rotate_finish(
         ));
     }
     let document = known.document().clone();
+    if identity::version_leaps(document.version, now_seconds()) {
+        return Err(Failure::bad_request(crate::community::CLOCK_MAY_BE_WRONG));
+    }
     if document.address != current.address {
         return Err(Failure::bad_request(&format!(
             "The identity document must name {}.",

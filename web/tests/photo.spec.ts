@@ -127,6 +127,15 @@ test("a WebP loses its notes, and says so in its head", async ({ page }) => {
     expect(left.readUInt32LE(4)).toBe(left.length - 8);
     expect(left[20] & 0x0c).toBe(way === 1 ? 0 : 0x08);
   }
+  // One that moves has parts of its own in each frame, 40 by 24 and shown 100 ms.
+  const moves = part("VP8X", Buffer.from([0x02, 0, 0, 0, 39, 0, 0, 23, 0, 0]));
+  const frame = (...more: Buffer[]) => part("ANMF", cat(Buffer.from([0, 0, 0, 0, 0, 0, 39, 0, 0, 23, 0, 0, 100, 0, 0, 0]), picture, ...more));
+  const whole = (...frames: Buffer[]) => {
+    const body = cat(text("WEBP"), moves, part("ANIM", Buffer.alloc(6)), ...frames);
+    return cat(text("RIFF"), le32(body.length), body);
+  };
+  const left = await cleans(page, whole(frame(part("ABCD", text(SECRET))), frame(part("EXIF", text(`${SECRET}!`)), Buffer.alloc(3))), "image/webp");
+  expect(left.equals(whole(frame(), frame()))).toBe(true);
 });
 
 test("a GIF goes on moving, without its comments", async ({ page }) => {
@@ -213,6 +222,16 @@ test("an AVIF or HEIC has its notes written over where they stand", async ({ pag
   await cleans(page, cat(dirty, box("mdat", text(SECRET))), "image/avif");
   const left = await cleans(page, cat(dirty, more, text(SECRET)), "image/avif");
   expect(left.length).toBe(dirty.length + more.length);
+  // Where it moves, its frames stay, and what neither they nor the picture name goes.
+  const frames = Buffer.alloc(40, "frame");
+  const track = (at: number, kind = "pict") =>
+    box("trak", box("mdia", full("hdlr", 0, u32(0), text(kind), Buffer.alloc(13)), box("minf", box("stbl", full("stsc", 0, u32(1), u32(1), u32(2), u32(1)), full("stsz", 0, u32(20), u32(2)), full("stco", 0, u32(1), u32(at))))));
+  const old = text(`${SECRET} by nobody`);
+  const places = text(`a place: ${SECRET}`);
+  const moov = (at: number) => box("moov", track(at + old.length), track(at + old.length + frames.length, "meta"));
+  const moving = cat(dirty, moov(dirty.length + moov(0).length + 8), box("mdat", old, frames, places));
+  const still = await cleans(page, moving, "image/avif");
+  expect([still.includes(frames), still.includes("by nobody"), still.length]).toEqual([true, false, moving.length]);
   for (const brand of ["heic", "MiHE"]) expect((await clean(await avif(page, brand), "IMG_1.HEIC", "image/heic")).includes(SECRET), brand).toBe(false);
   // Cut short in the picture, as by a download that broke off.
   const { length } = dirty;
@@ -337,12 +356,56 @@ test("a TIFF keeps its pages and nothing said of them", async () => {
   await expect(clean(tiffOf([...page("PAGE-ONE").slice(0, 3), old, ...page("PAGE-ONE").slice(3)]), "old.tif", "image/tiff")).rejects.toBeInstanceOf(Uncleanable);
 });
 
+/// Pictures of 8 by 8, written by libjxl 0.7: a grey one, one stored less
+/// exactly, one of colours told by numbers, one that moves, one with a further
+/// layer, that one and the first with the layer or the frame named "Anna", and
+/// one in colour with a profile.
+const jxls = {
+  plain: "ff0a414050dc0808020100b8004b188b150a9d80a7fa4ec388888888ce810ae45100b47be502c87ee2140c1cf5b76b5f56fff4993c64666bcaec1c",
+  lossy: "ff0a414052dc084013880600c000895f1000800a9551c60d5ecef57cf9a1c362dac67586b6dab6b084b1d95e182424941be5378718d262a82451c8804301",
+  colours: "ff0a414050b40808020100b8004b188b150a9d80a7fa4ec388888888ce810ae45100b47be502c87ee2140c1cf5b76b5f56fff4993c64666bcaec1c",
+  moves:
+    "ff0a41044d0020286e090802000000b8004b188b150a9d80a7fa4ec388888888ce810ae45100b47be502c87ee2140c1cf5b76b5f56fff4993c64666bcaec1c08020500c0004b188b150a1d82dbf4a5c3e0f311111111ed0021f23108e80e8d0b20fb13a7e0c051af4dfbb25a69993c6466d794d938",
+  layer:
+    "ff0a41c0044071230808100050014b2824c6b714144c800233c61822809cc6181b116344440c46abd9827c00506e7571070080cc65111b09516f7bf2d21b374203500381ae7ba113b7d1260000485c7db1919017b827028d71233c105511e880ad02",
+  namedLayer:
+    "ff0a41c004a22037b7301437020808100050014b2824c6b714144c800233c61822809cc6181b116344440c46abd9827c00506e7571070080cc65111b09516f7bf2d21b374203500381ae7ba113b7d1260000485c7db1919017b827028d71233c105511e880ad02",
+  namedFrame: "ff0a414050dc080802a32037b73000b8004b188b150a9d80a7fa4ec388888888ce810ae45100b47be502c87ee2140c1cf5b76b5f56fff4993c64666bcaec1c",
+  profile:
+    "ff0a4140086f0d0352681e80b7d7a1df2638e6904ef3b892367d6df3a566d96813b3b6c506a7cc2947d9f9cda2838220255c9975635e9912abbd51b25aadb6463980aca3ad33027cc5b96b965ce5854a6e0430e0ffc2d28aaf192c759dd865db59c943a140d1da5456fa36535d7ebbef2f193faa0bd9d6f12d70f415365736f514952e2bb076b62cd054b6b4943587de7b657caa92dec6582ac0a9dffcf993dff2444f02f11bc99f3f7da0fcf9e3770447bbd0e063eddb10144787a31128c903ef5b80de12826216c8960136c3723c3a5353133acf046fcde04aa3b072731455b6e5c30190282b48b9834c4c08d30dd4683e2e720802010000014b189bed4e6114148c10516c823ccd698c311631c658c41851b5ea004c811200f83679b8e9b89fba4baa94fa672e6e2f5c44f24ca408b017fa98085e1fc1d100",
+};
+const jxlOf = (kind: keyof typeof jxls) => Buffer.from(jxls[kind], "hex");
+const jxlStart = () => cat(box("JXL ", text("\r\n\x87\n")), box("ftyp", text("jxl "), u32(0), text("jxl ")));
+
 test("a JPEG XL keeps its picture alone", async () => {
-  const head = cat(box("JXL ", text("\r\n\x87\n")), box("ftyp", text("jxl "), u32(0), text("jxl ")));
-  const picture = box("jxlc", text("\xff\x0apicture"));
-  const dirty = cat(head, box("Exif", u32(0), text(SECRET)), box("xml ", text(SECRET)), picture, box("brob", text(`Exif${SECRET}`)));
-  expect(await clean(dirty, "a.jxl", "image/jxl")).toEqual(cat(head, picture));
-  expect(await clean(text("\xff\x0apicture"), "b.jxl", "image/jxl")).toEqual(text("\xff\x0apicture"));
+  for (const kind of ["plain", "lossy", "colours", "moves", "layer"] as const) {
+    const plain = jxlOf(kind);
+    const picture = box("jxlc", plain);
+    const dirty = cat(jxlStart(), box("Exif", u32(0), text(SECRET)), box("xml ", text(SECRET)), picture, box("brob", text(`Exif${SECRET}`)));
+    expect(await clean(dirty, "a.jxl", "image/jxl"), kind).toEqual(cat(jxlStart(), picture));
+    expect(await clean(plain, "b.jxl", "image/jxl"), kind).toEqual(plain);
+    // What stands behind the picture goes.
+    expect(await clean(cat(plain, text(SECRET)), "b.jxl", "image/jxl"), kind).toEqual(plain);
+  }
+});
+
+test("a JPEG XL whose picture has words in it, or isn't understood, counts as one that can't be cleaned", async () => {
+  const cases: [string, Buffer][] = [
+    ["a named layer", jxlOf("namedLayer")],
+    ["a named frame", jxlOf("namedFrame")],
+    ["a colour profile", jxlOf("profile")],
+    ["one cut off", jxlOf("moves").subarray(0, -1)],
+    ["one cut off in its head", jxlOf("moves").subarray(0, 5)],
+  ];
+  for (const [what, dirty] of cases) {
+    await expect(clean(dirty, "a.jxl", "image/jxl"), what).rejects.toBeInstanceOf(Uncleanable);
+    await expect(clean(cat(jxlStart(), box("jxlc", dirty)), "a.jxl", "image/jxl"), what).rejects.toBeInstanceOf(Uncleanable);
+    // In pieces, the first of which ends within the head.
+    const pieces = [box("jxlp", u32(0), dirty.subarray(0, 3)), box("jxlp", u32(0x80000001), dirty.subarray(3))];
+    await expect(clean(cat(jxlStart(), ...pieces), "a.jxl", "image/jxl"), what).rejects.toBeInstanceOf(Uncleanable);
+  }
+  // Words behind the picture, within its box.
+  await expect(clean(cat(jxlStart(), box("jxlc", jxlOf("plain"), text(SECRET))), "a.jxl", "image/jxl")).rejects.toBeInstanceOf(Uncleanable);
 });
 
 // -- Colour profiles ------------------------------------------------------------------

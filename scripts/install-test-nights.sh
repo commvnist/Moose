@@ -268,6 +268,110 @@ check "and is made after" "made"
 : > "$ASKED/backup"
 check "none is made that wasn't asked for" "! made"
 
+# How often a part is asked whether it is well, by a Docker that knows
+# start_interval and by one that doesn't.
+fits() { # fits <version of Docker's API> <whether Compose takes the setting>: what compose.yaml says then
+    cp deploy/compose.yaml "$WORK/compose.yaml"
+    (
+        api="$1" knows="$2"
+        docker() { case "$1" in version) echo "$api" ;; *) cat > /dev/null; [ "$knows" = yes ] ;; esac; }
+        fit_docker "$WORK/compose.yaml"
+    )
+    sed -n '/^x-check:/,/^$/p' "$WORK/compose.yaml" | sed 1d | tr -d '\n'
+}
+often='  interval: 5s  timeout: 5s  retries: 20  start_period: 5m'
+check "a Docker from before start_interval isn't given it, and asks often all the time" "[ \"\$(fits 1.43 yes)\" = '$often' ]"
+check "nor is a Compose from before it" "[ \"\$(fits 1.44 no)\" = '$often' ]"
+check "a newer one takes the file as it is" "fits 1.52 yes > /dev/null && cmp -s deploy/compose.yaml '$WORK/compose.yaml'"
+
+# What others may have written into a log does nothing to a terminal.
+check "only the text of what is logged is shown" "[ \"\$(printf 'a\\033[31mb\\033]0;title\\007\\010c\\tä\\r\\n' | last_line)\" = \"\$(printf 'ab]0;titlec\\tä')\" ]"
+# A download that never ends, from a side that doesn't say how long it is.
+mkdir "$WORK/endless"
+printf '%s\n' '#!/bin/sh' 'while [ "$1" != -o ]; do shift; done' 'exec cat /dev/zero > "$2"' > "$WORK/endless/curl"
+chmod +x "$WORK/endless/curl"
+endless() {
+    said="$( (PATH="$WORK/endless:$PATH"; FROM=https://a.example; download RELEASE "$WORK/endless/got" 1000000) 2>&1)" && return 1
+    [ "$(stat -c %s "$WORK/endless/got")" -lt 3000000 ] && echo "$said" | grep -q RELEASE
+}
+check "a download that is longer than it can be is stopped" "endless"
+# One that brings a little each time, and is never done. The clock runs fast.
+mkdir "$WORK/slow"
+cat > "$WORK/slow/curl" <<EOF
+#!/bin/sh
+echo "\$*" >> "$WORK/slow/asked"
+while [ "\$1" != -o ]; do shift; done
+echo x >> "\$2"
+exit 28
+EOF
+cat > "$WORK/slow/date" <<EOF
+#!/bin/sh
+[ "\$*" = +%s ] || exec $(command -v date) "\$@"
+n=\$(cat "$WORK/slow/now" 2>/dev/null || echo 1000000); echo \$((n + 100)) > "$WORK/slow/now"; echo "\$n"
+EOF
+printf '#!/bin/sh\n' > "$WORK/slow/sleep"
+chmod +x "$WORK/slow/curl" "$WORK/slow/date" "$WORK/slow/sleep"
+slow() {
+    said="$( (PATH="$WORK/slow:$PATH"; FROM=https://a.example; download RELEASE "$WORK/slow/got" 1000000) 2>&1)" && return 1
+    [ "$(wc -l < "$WORK/slow/asked")" -lt 10 ] && grep -q -- '--max-time' "$WORK/slow/asked" && echo "$said" | grep -q 'longer than 10 minutes'
+}
+check "a download that never ends, slowly, is given up" "slow"
+# A certificate that wasn't renewed, long before nobody can use the server.
+mkdir "$WORK/shows"
+cat > "$WORK/shows/curl" <<EOF
+#!/bin/sh
+cat "$WORK/shows/certificate" >&2
+EOF
+chmod +x "$WORK/shows/curl"
+ends() { # ends <days since it began> <days left>: what is noted for the owner
+    printf '* Server certificate:\n*  start date: %s\n*  expire date: %s\n' "$(date -u -d "-$1 days" '+%b %e %T %Y GMT')" "$(date -u -d "$2 days 1 hour" '+%b %e %T %Y GMT')" > "$WORK/shows/certificate"
+    (PATH="$WORK/shows:$PATH"; tell; told certificate-ends; TLS=""; HTTPS=yes; https_now() { :; }; look_at_https a.example 2>&1)
+}
+renewed() {
+    setting() { case "$1" in MOOSE_DOMAIN) echo a.example ;; esac; }
+    ends 65 25 | grep -q 'good for 25 more days' && ! ends 65 25 | grep -q T..: || return 1
+    ends 70 20 | grep -q "^$(date -u -d '20 days 1 hour' +%F)T" && ends 70 20 | grep -q '! .*ends in 20 days and should have renewed' || return 1
+    # One of 45 days is renewed when 15 are left.
+    ends 31 14 | grep -q 'good for 14 more days' && ends 40 5 | grep -q '✗ .*ends in 5 days and should have renewed' || return 1
+    setting() { case "$1" in MOOSE_DOMAIN) echo a.example ;; MOOSE_TLS) echo internal ;; esac; }
+    [ -z "$(PATH="$WORK/shows:$PATH"; certificate a.example)" ]
+}
+check "a certificate that should have been renewed is noted and said while there is time" "(renewed)"
+# A server whose files have another number outside its container than inside.
+remapped() {
+    files_folder() { echo "$WORK/remapped/volume"; }
+    mkdir -p "$WORK/remapped/volume" "$WORK/remapped/b/files" && chown 0:0 "$WORK/remapped" && chmod 755 "$WORK/remapped"
+    echo a > "$WORK/remapped/b/files/m" && chown 110001 "$WORK/remapped/volume" "$WORK/remapped/b/files/m"
+    (check_owned "$WORK/remapped/b/files") || return 1
+    chown 110002 "$WORK/remapped/b/files/m"
+    said="$( (check_owned "$WORK/remapped/b/files") 2>&1)" && return 1
+    echo "$said" | grep -q "sudo cp -r $WORK/remapped/b/files /root/"
+}
+[ "$(id -u)" != 0 ] || check "a server's own backup is its own where Docker gives its files another number" "(remapped)"
+
+# Backups from while the clock was wrong. They are named by the time.
+started="$(date -u '+%F %T UTC')"
+at() { date -u -d "$started $(echo "$1" | sed 's/dayago/ days ago/')" +%Y%m%dT%H%M%SZ; }
+made() { rm -rf "$DIR/backups"; for t in "$@"; do mkdir -p "$DIR/backups/$(at "$t")"; echo x > "$DIR/backups/$(at "$t")/postgres.dump"; done; }
+there() { [ "$(backups | wc -l)" = "$1" ] || { backups; return 1; }; }
+made '3 years' '1 day ago' '2 days ago'
+later="$(at '3 years')"
+check "a backup from while the clock was ahead isn't taken for the newest" "[ \"\$(backups | tail -n 1)\" = '$(at '1 day ago')' ] && [ \"\$(newest_first | tail -n 1)\" = '$later' ]"
+drop_old_backups
+check "it stays while there are few" "there 3"
+# 7 days, and of 4 weeks those that these days leave out: 2 or 3.
+# shellcheck disable=SC2046 # a time in each word
+made 3years $(for n in $(seq 40); do echo "${n}dayago"; done)
+drop_old_backups
+check "and goes when the others are enough" "[ ! -d '$DIR/backups/$later' ] && [ \"\$(backups | tail -n 1)\" = '$(at '1 day ago')' ] && [ \"\$(backups | wc -l)\" -ge 9 ]"
+made '6 years' '6 years 1 hour' '6 years 1 day' now
+drop_old_backups
+check "with the clock behind, a new one is the newest and no other goes for it" "there 4 && ! is_to_come \"\$(backups | tail -n 1)\""
+made '6 years'
+wrong() { echo "$1"; }
+check "doctor says of one that is to come that the clock is wrong" "(look_at_backups; :) 2>&1 | grep -q 'a time still to come: this machine.s clock is wrong, or was'"
+rm -rf "$DIR/backups"
+
 # When, and how long.
 for t in 00:00 23:59 03:30; do is_time "$t" || exit 1; done
 for t in 24:00 3:30 03:60 '03:30 x' '' '*:*'; do ! is_time "$t" || { echo "FAIL time '$t'"; exit 1; }; done

@@ -194,6 +194,20 @@ test.describe("under a finger", () => {
     await typing(true);
     for (let n = 0; n < 8 && (await page.evaluate(() => !!document.activeElement?.closest(".composer"))); n++) await page.keyboard.press("Shift+Tab");
     await typing(false);
+    // Forwards, past the last button: the browser's own have the focus, the
+    // page's last one keeps it in name. Said here as Firefox says it, since
+    // no page run by a test ever loses it.
+    await field.focus();
+    await typing(true);
+    const browsers = (on: boolean) =>
+      page.evaluate((on) => {
+        document.hasFocus = () => !on;
+        dispatchEvent(new FocusEvent(on ? "blur" : "focus"));
+      }, on);
+    await browsers(true);
+    await typing(false);
+    await browsers(false);
+    await typing(true);
     // The keyboard's own button: the field keeps the focus.
     await field.focus();
     await typing(true);
@@ -231,13 +245,29 @@ test.describe("under a finger", () => {
 
   test("a hint too long for the message field ends with dots", async ({ page }) => {
     await open(page, { atHome: true }, talk(3, LONG));
-    const hint = await page.locator(".composer textarea").evaluate((e) => {
-      const { overflowX, textOverflow, whiteSpace } = getComputedStyle(e, "::placeholder");
-      return { overflowX, textOverflow, whiteSpace };
-    });
+    const field = page.locator(".composer textarea");
+    if (!FIREFOX) {
+      const hint = await field.evaluate((e) => {
+        const { overflowX, textOverflow, whiteSpace } = getComputedStyle(e, "::placeholder");
+        return { overflowX, textOverflow, whiteSpace };
+      });
+      expect(hint).toEqual({ overflowX: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" });
+      return;
+    }
     // Firefox cuts the hint of a field with several lines and draws no dots,
-    // whatever it is told.
-    expect(hint).toEqual({ overflowX: FIREFOX ? "visible" : "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" });
+    // whatever a style sheet tells it: the app cuts it (ui/hint.ts).
+    const whole = `Message ${LONG}`;
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(field).toHaveAttribute("placeholder", whole);
+    await expect(field).not.toHaveAttribute("title");
+    for (const width of [320, 412]) {
+      await page.setViewportSize({ width, height: 800 });
+      await textSize(page, "largest");
+      await expect(field).toHaveAttribute("placeholder", /^Message \S.*…$/);
+      await expect(field).toHaveAttribute("title", whole);
+      const over = () => field.evaluate((e) => e.scrollWidth - e.clientWidth);
+      await expect.poll(over, `${width}`).toBeLessThanOrEqual(0);
+    }
   });
 
   test("a friend's name has the row's width, over the buttons where they don't fit beside it", async ({ page }) => {

@@ -204,6 +204,8 @@ async fn a_replica_answers_a_member_home_and_no_other_server() {
     let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
     let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
 
+    // Stored as complete, but not served by this process yet.
+    b.app.spaces.forget(id).await;
     // Alice's home is named: it gets the copy's log as stored.
     let log = pull_log(a, B, &format!("{id}/log")).await.unwrap();
     assert_eq!(log.entries, chat.at_a_alice.entries().await.unwrap());

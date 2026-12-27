@@ -8,6 +8,7 @@
 
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, type ReactNode, type Ref } from "react";
 import { flushSync } from "react-dom";
+import type { Places } from "../sorted";
 import { Layout, type Hole } from "./layout";
 
 /// How near the end, in pixels, still counts as reading the newest.
@@ -66,6 +67,7 @@ export interface Missing {
 export function Log({
   ref,
   keys,
+  places,
   row,
   missing,
   onAsk,
@@ -82,6 +84,8 @@ export function Log({
   ref?: Ref<LogHandle>;
   /// The rows, oldest first, each by a name of its own.
   keys: string[];
+  /// Where each is.
+  places: Places;
   row: (index: number) => ReactNode;
   missing: Missing;
   /// Rows that aren't held are near: those above, or those in the hole, from
@@ -103,7 +107,7 @@ export function Log({
   const space = useRef<HTMLDivElement>(null);
   const block = useRef<HTMLDivElement>(null);
   const [, draw] = useReducer((n: number) => n + 1, 0);
-  const layout = useMemo(() => new Layout(), []);
+  const layout = useMemo(() => new Layout(places), [places]);
   /// What the list is doing, between renders.
   const at = useRef({
     top: 0,
@@ -267,7 +271,9 @@ export function Log({
       // Under a press the rows stay where they are, as off the end.
       const following = at.following && !at.pressed;
       if (following || wrong) {
-        const by = layout.drift();
+        // By whole pixels at the end: with a part of one, the browser would
+        // round every row to another place.
+        const by = wrong ? layout.drift() : Math.round(layout.drift());
         layout.shift(by);
         if (!following && by !== 0) {
           at.top += by;
@@ -406,8 +412,8 @@ export function Log({
     pixels.current.each = roomEach();
     layout.set(keys, missing.above * pixels.current.each, hole && { ...hole, height: missing.hole!.count * pixels.current.each }, at.tops);
     if (at.to < at.from) return;
-    const by = layout.drift();
-    if (at.following || Math.abs(by) < 1) return;
+    const by = Math.round(layout.drift());
+    if (at.following || by === 0) return;
     layout.shift(by);
     at.top += by;
     place();

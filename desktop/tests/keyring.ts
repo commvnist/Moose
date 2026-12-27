@@ -23,8 +23,9 @@ export async function launch(home: string, env: Record<string, string> = {}, bas
   return { app, page };
 }
 
-/// A login's own message bus with a keyring on it, unlocked, its keys in `data`.
-export async function keyring(data: string) {
+/// A login's own message bus with a keyring on it, its keys in `data`: unlocked,
+/// or as after a login without a password.
+export async function keyring(data: string, unlocked = true) {
   const env = { ...process.env, XDG_DATA_HOME: data, XDG_RUNTIME_DIR: temp("run") } as Record<string, string>;
   const running: ChildProcess[] = [];
   const bus = spawn("dbus-daemon", ["--session", "--nofork", "--print-address=1"], { env, stdio: ["ignore", "pipe", "ignore"] });
@@ -34,7 +35,7 @@ export async function keyring(data: string) {
     bus.stdout!.once("data", (text) => done(String(text).trim()));
   });
   env.DBUS_SESSION_BUS_ADDRESS = address;
-  const daemon = spawn("gnome-keyring-daemon", ["--foreground", "--unlock", "--components=secrets"], { env, stdio: ["pipe", "ignore", "ignore"] });
+  const daemon = spawn("gnome-keyring-daemon", ["--foreground", ...(unlocked ? ["--unlock"] : []), "--components=secrets"], { env, stdio: ["pipe", "ignore", "ignore"] });
   running.push(daemon);
   daemon.stdin!.end("a password of this test");
   await expect

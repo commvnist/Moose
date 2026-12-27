@@ -2321,11 +2321,11 @@ async fn a_refused_send_gives_up_only_its_own_files() {
             .iter()
             .find(|(id, _, _)| id == blob)
             .map(|(_, removed, attached)| (*removed, *attached))
-            .unwrap()
     };
-    // The refused message's file is given up; the sent one's stays.
-    assert_eq!(state(&ready[0].0), (true, false));
-    assert_eq!(state(&ready[1].0), (false, true));
+    // The refused message's file is given up, or a sweep took it away
+    // since; the sent one's stays.
+    assert!(matches!(state(&ready[0].0), None | Some((true, false))));
+    assert_eq!(state(&ready[1].0), Some((false, true)));
 }
 
 #[tokio::test]
@@ -5369,39 +5369,60 @@ async fn a_text_sent_while_another_device_starts_the_group_again_is_read_there()
     assert!(!bob_peer.events.iter().any(unread), "{:?}", bob_peer.events);
 }
 
+/// The meddler claims the start of the next group each time, too: nobody
+/// waits for that.
 #[tokio::test]
-async fn a_member_replacing_the_group_by_nothing_silences_it_a_minute_at_most_each_time() {
+async fn a_member_replacing_the_group_by_nothing_silences_it_for_seconds_each_time() {
     let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob_per_channel().await;
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
-    let count = |p: &Peer| (p.double.commits, p.double.leases_asked);
-    let before = [count(&owner_peer), count(&bob_peer)];
+    let before = owner_peer.double.commits + bob_peer.double.commits;
     for round in 0..8 {
-        let so_far = [count(&owner_peer), count(&bob_peer)];
         meddler.replace_by_nothing(general).await;
+        meddler.claim_restart(general).await;
         let text = format!("round {round}");
         let now = owner_peer.clock();
         owner_peer.engine.send_text(general, &text, now);
         let mut secs = 0;
         while !bob_peer.heard(&text) {
-            assert!(secs < 75, "round {round}: silent after {secs} s");
-            if secs == 55 {
-                meddler.claim_restart(general).await;
-            }
-            pass(&mut owner_peer, &mut bob_peer, 5).await;
-            secs += 5;
+            assert!(secs < 15, "round {round}: silent after {secs} s");
+            pass(&mut owner_peer, &mut bob_peer, 3).await;
+            secs += 3;
         }
         println!("round {round}: {secs} s");
-        // Whether the meddler's claim meets an app's is up to its wait. One
-        // that started the group in the last hour asks for none to meet.
-        let now = [count(&owner_peer), count(&bob_peer)];
-        for app in 0..2 {
-            let started = so_far[app].0 > before[app].0;
-            let asked = now[app].1 - so_far[app].1;
-            assert!(!started || asked == 0, "round {round}: claimed again");
+    }
+    let starts = owner_peer.double.commits + bob_peer.double.commits - before;
+    assert!(starts >= 8, "{starts} starts");
+}
+
+#[tokio::test]
+async fn an_owners_app_ends_what_a_suspended_member_could_still_send() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let bob = bob_peer.engine.identity();
+    sqlx::query(
+        "INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ('bob', $1, 'bob')",
+    )
+    .bind(bob.to_vec())
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    let rights = |p: &Peer| p.engine.community().unwrap().rights;
+    let before = rights(&owner_peer);
+    moose_server::operator::suspend(&server.pool, "bob")
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        owner_peer.run_for(Duration::from_secs(1)).await;
+        if rights(&owner_peer) > before {
+            break;
         }
     }
-    let starts = count(&owner_peer).0 + count(&bob_peer).0 - before[0].0 - before[1].0;
-    assert!(starts >= 8, "{starts} starts");
+    assert!(rights(&owner_peer) > before, "{:?}", owner_peer.events);
+    let head = owner_peer.engine.community().unwrap().head_sequence;
+    owner_peer.run_for(Duration::from_secs(3)).await;
+    let now = owner_peer.engine.community().unwrap().head_sequence;
+    assert_eq!(now, head, "one entry and no more");
+    owner_peer.send(general, "and on").await;
 }
 
 #[tokio::test]
@@ -5516,8 +5537,9 @@ async fn absent_members(server: &TestServer, members: usize) {
     }
 }
 
+/// To the others it is in the group still: nobody would add it.
 #[tokio::test]
-async fn a_device_taken_out_of_a_large_group_does_not_start_it_again() {
+async fn a_device_taken_out_of_a_large_group_is_back_within_seconds_too() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     absent_members(&server, 4).await;
     let bob = Person::new();
@@ -5526,28 +5548,43 @@ async fn a_device_taken_out_of_a_large_group_does_not_start_it_again() {
     let mut meddler = Meddler::join(&server, &mut owner_peer, general).await;
     let device = owner_peer.engine.device_key();
     let package = meddler.claim(device).await;
-    for _ in 0..2 {
-        meddler.renew(general, device, &package, true).await;
-        pass(&mut owner_peer, &mut bob_peer, 1).await;
-    }
     let before = owner_peer.double.commits;
-    for secs in [6, 60, 600, 3600] {
-        // Only the owner's clock: Bob would claim for the others again.
-        owner_peer.clock_ahead_ms += secs * 1000;
+    for round in 0..4 {
+        meddler.renew(general, device, &package, false).await;
         pass(&mut owner_peer, &mut bob_peer, 0).await;
-        bob_peer.send(general, "going on").await;
+        let text = format!("while out, round {round}");
+        bob_peer.send(general, &text).await;
+        for _ in 0..3 {
+            pass(&mut owner_peer, &mut bob_peer, 3).await;
+        }
+        assert!(owner_peer.heard(&text), "{:?}", owner_peer.events);
+        alongside(
+            &mut bob_peer,
+            owner_peer.send(general, &format!("back {round}")),
+        )
+        .await;
     }
-    assert_eq!(owner_peer.double.commits, before);
-    assert!(!owner_peer.heard("going on"));
-    let places = told_of_place(&owner_peer, general).0;
-    assert_eq!(places, [Place::Out, Place::Waiting]);
+    assert_eq!(owner_peer.double.commits, before + 4, "one start each time");
+}
 
-    // What it held still opens what was said before, once it is in again.
-    let package = meddler.claim(device).await;
-    meddler.renew(general, device, &package, true).await;
-    pass(&mut owner_peer, &mut bob_peer, 1).await;
-    bob_peer.send(general, "in again").await;
-    alongside(&mut bob_peer, owner_peer.text(general, "in again")).await;
+/// Its app state is gone, and the group still lists it. The owner is asked
+/// to add it anew, long before it would start a group this large.
+#[tokio::test]
+async fn a_device_that_lost_its_data_is_added_to_a_large_group_again() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    absent_members(&server, 4).await;
+    let bob = Person::new();
+    let mut bob_peer = Peer::of(&server, &bob, joining()).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    drop(bob_peer);
+    let mut bob_peer = Peer::of(&server, &bob, Intent::SignIn).await;
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    pass(&mut owner_peer, &mut bob_peer, 11).await;
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    alongside(&mut owner_peer, bob_peer.ready(general)).await;
+    assert_eq!(bob_peer.double.commits, 0, "the owner added it");
+    owner_peer.send(general, "welcome back").await;
+    alongside(&mut owner_peer, bob_peer.text(general, "welcome back")).await;
 }
 
 /// The owner's device, connected all along, is put out again and again.
@@ -10730,6 +10767,41 @@ async fn a_webhook_takes_posts_only_with_its_current_token() {
     assert!(statuses.contains(&429), "{statuses:?}");
 }
 
+#[tokio::test]
+async fn no_more_posts_wait_than_may_when_many_come_at_once() {
+    let (server, _owner, mut owner_peer, general) = set_up_with_bots().await;
+    let id = made_webhook(&mut owner_peer, general, b"token").await;
+    sqlx::query(
+        "INSERT INTO webhook_posts (webhook, channel, content, received_at)
+         SELECT $1, $2, 'x', extract(epoch FROM now())::bigint FROM generate_series(1, 99)",
+    )
+    .bind(id as i64)
+    .bind(general as i64)
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    // Holds every post back until all of them are there.
+    let mut held = server.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE webhook_posts IN SHARE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let posts = futures_util::future::join_all(
+        (0..8).map(|_| post_hook(&server, id, b"token", r#"{"content":"x"}"#)),
+    );
+    let let_go = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        held.commit().await.unwrap();
+    };
+    let (statuses, ()) = tokio::join!(posts, let_go);
+    let taken = statuses.iter().filter(|s| **s == 204).count();
+    assert_eq!(
+        (taken, waiting_posts(&server).await),
+        (1, 100),
+        "{statuses:?}"
+    );
+}
+
 /// Whoever made a webhook knows its address, so it is a way in for them.
 #[tokio::test]
 async fn a_webhook_takes_nothing_while_its_makers_account_is_suspended() {
@@ -13092,7 +13164,7 @@ async fn shown_once(peer: &mut Peer, reference: [u8; 16]) -> Text {
     let Event::Message(shown) = peer.until(ours).await else {
         unreachable!()
     };
-    peer.run_for(Duration::from_millis(700)).await;
+    drained(peer).await;
     assert!(!peer.events.iter().any(ours), "shown twice");
     assert!(
         !peer
@@ -13102,7 +13174,6 @@ async fn shown_once(peer: &mut Peer, reference: [u8; 16]) -> Text {
         "said to have failed: {:?}",
         peer.events
     );
-    assert!(peer.engine.queued().is_empty());
     *shown
 }
 

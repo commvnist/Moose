@@ -10,6 +10,8 @@
 //! readable text channel in step with it, and seals and opens messages.
 //! The web app runs it in a worker; tests run it against a real server.
 
+#[cfg(test)]
+mod breaks;
 mod call;
 mod catch_up;
 mod leaving;
@@ -20,6 +22,8 @@ mod moderation;
 mod opened;
 mod place;
 mod placement;
+mod renewing;
+pub use renewing::RENEWED;
 mod restored;
 pub mod rich;
 mod sealed;
@@ -183,9 +187,18 @@ const SEGMENTS_FAILED_WAITS_MS: [u64; 3] = [1_000, 2_000, 5_000];
 /// How many of a group's newest commits are searched for a welcome that
 /// adds this device.
 const WELCOME_SEARCH: u64 = 20;
+/// How many devices a commit adds to a group at most where more are to be
+/// added ([`Engine::first_of`]), about what an app may ask for at once; or one
+/// of so many parts of a larger group's, so that it isn't many commits.
+const FIRST_DEVICES: usize = 40;
+const BATCHES: usize = 8;
+const BATCH_AGAIN_MS: u64 = 1_000;
 /// Messages kept per channel while its group can't open them yet; past
 /// this the oldest are dropped (history brings them back once it can).
 const MAX_EARLY: usize = 500;
+/// Channels the log doesn't have of which messages are kept: their entries
+/// are on their way, or never come.
+const MAX_UNKNOWN_CHANNELS: usize = 16;
 /// A keyring request found in history is answered if the server ordered it
 /// at most this long ago (seconds). A requester keeps the secret that opens
 /// the answer only for its connection and asks again on its next one, so
@@ -507,6 +520,9 @@ pub enum Event {
     /// member's, or knows no deletions. Or it may store an edit of it that
     /// this device sent and another device's deletion couldn't name.
     DeletionKept { channel: Id, id: u64 },
+    /// The server had stored this member's message, edit or reaction before,
+    /// and this device was given it then: it doesn't come again.
+    Stored { channel: Id, reference: [u8; 16] },
     /// This identity's join or founding won't happen while it is not a
     /// member: the server refused the entry (a join beaten by another
     /// entry is first signed once more on the new head), or a founding
@@ -736,6 +752,9 @@ pub struct UnsentEdit {
     pub edit: pb::Edit,
     /// As it was sent ([`Sending::lasting`]).
     pub lasting: Lasting,
+    pub send_id: [u8; 16],
+    /// As [`Unsent::queued_at`]; 0 where an older app queued it.
+    pub queued_at: u64,
 }
 
 /// A message named by its server id and the SHA-256 of its envelope: a
@@ -947,10 +966,6 @@ enum Pending {
     },
     /// Asking to be added anew to a slot's group.
     AddAnew,
-    /// Taking the slot's group to start it again.
-    RestartLease {
-        slot: Id,
-    },
     /// Where `channel` ran in every group so far, for the slot's group, which
     /// is left once this is known ([`Engine::before_switch`]); `tries` failed.
     LeftSegments {
@@ -1253,6 +1268,8 @@ impl Queued {
                 channel,
                 edit: edit.clone(),
                 lasting: self.lasting,
+                send_id: self.send_id,
+                queued_at: self.queued_at,
             }),
             _ => None,
         }
@@ -1505,6 +1522,9 @@ struct Slot {
     /// The group was created here and its first commit isn't ordered yet;
     /// losing that race drops it.
     unordered: bool,
+    /// The start of the group this device last began, to which it adds those
+    /// it began without ([`Engine::first_of`]).
+    rest_of: Option<u64>,
     /// A step (fetching commits, claiming packages, committing, sending)
     /// is in flight; another sync waits for it.
     busy: bool,
@@ -1563,9 +1583,6 @@ struct Slot {
     lease: Option<u64>,
     /// Another device holds the claim: not tried for again before then.
     lease_held_until: Option<u64>,
-    /// The server was asked for the group, to start it again, and this
-    /// device may do so from this time on.
-    restart_from: Option<u64>,
     /// A commit the server gave names this log head, past this device's;
     /// the log was fetched again this many times for it, and is fetched
     /// next (or the server taken for hiding) at this time.
@@ -1715,6 +1732,8 @@ pub struct Engine {
     /// unless another app has by then (Unix ms; [`leaving`]); and the newest
     /// key that links others, as that was drawn.
     names_key_due_at: Option<u64>,
+    /// The entry this app is to write that ends tokens ([`renewing`]).
+    renewing: Option<renewing::Renewing>,
     names_key_due_after: Option<KeyId>,
     /// Whose keys put that off already, each of them once.
     names_key_put_off_by: BTreeSet<PublicKey>,
@@ -1949,6 +1968,7 @@ impl Engine {
             names_keys_told: BTreeSet::new(),
             names_key_telling: None,
             names_key_due_at: None,
+            renewing: None,
             names_key_due_after: None,
             names_key_put_off_by: BTreeSet::new(),
             newest_missing: None,
@@ -3366,9 +3386,14 @@ impl Engine {
             .get(&self.community.as_ref()?.names_key_newest?)
     }
 
-    /// The newest names key this device holds, for a link to carry: whoever
-    /// joins reads the names it and the older ones opens, and the rest from
-    /// the first message.
+    /// The names key for a link to carry: the one that opens the most names
+    /// here. Whoever joins reads those at once, and the rest from the first
+    /// message, which carries the newest.
+    pub fn names_key_for_links(&self) -> Option<NamesKey> {
+        self.names_keys.opens_most(self.community.as_ref()?)
+    }
+
+    /// The newest names key this device holds.
     pub fn newest_names_key_held(&self) -> Option<NamesKey> {
         self.names_keys.newest(self.community.as_ref()?)
     }
@@ -3475,6 +3500,39 @@ impl Engine {
             outbox.push_back(text);
         }
         Ok(())
+    }
+
+    /// Queues a text of [`Engine::take_queued`] that another engine of this
+    /// device had still to send as it ended, unless this one has it too, and
+    /// sends it where it can. Answers whether it waits here now: not where
+    /// this one sent it already. As after a restart, it goes as it was to
+    /// go, and the server stores it once where it had been sent.
+    pub fn take_over(&mut self, text: &[u8], now_ms: u64) -> Result<bool, ClientError> {
+        self.set_time(now_ms);
+        let saved = pb::QueuedSince::decode(text).map_err(|_| ClientError::Malformed)?;
+        let text = saved.text.ok_or(ClientError::Malformed)?;
+        let send_id: [u8; 16] = text
+            .send_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| ClientError::Malformed)?;
+        if saved.done || self.sent.iter().any(|t| t.text.send_id == send_id) {
+            return Ok(false);
+        }
+        let held = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.send_id == send_id);
+        if self.channels.values().any(|ch| ch.outbox.iter().any(held)) {
+            return Ok(true);
+        }
+        let text = Queued::restored(text, send_id);
+        self.keep_queued(saved.channel, text.saved());
+        self.channels
+            .entry(saved.channel)
+            .or_default()
+            .outbox
+            .push_back(Outgoing::Text(text));
+        self.send_waiting(saved.channel);
+        self.pump();
+        Ok(true)
     }
 
     /// Drops the text of `send_id` if one still waits to be sent: it was
@@ -3768,6 +3826,7 @@ impl Engine {
         }
         self.unanswered = self.unanswered();
         self.changes_outlast_the_connection();
+        self.renewing_disconnected();
         self.requests.clear();
         self.queue.clear();
         self.before_switch = None;
@@ -4232,8 +4291,12 @@ impl Engine {
 
     /// Whether the send `pending`, to go again, carries an edit's words
     /// though its message was deleted since: it doesn't, and what is queued
-    /// goes on without it.
+    /// goes on without it. Or whether it gives back an entry the catch-up
+    /// no longer waits for.
     fn taken_back_since(&mut self, pending: &Pending) -> bool {
+        if let Pending::Relay(entry) = pending {
+            return !self.gives_back(entry);
+        }
         let Pending::Send {
             channel,
             slot,
@@ -4354,6 +4417,19 @@ impl Engine {
         }
         let text = deletion.saved();
         self.keep_queued(channel, text);
+    }
+
+    /// Every message moderators deleted, as the log held here says, by
+    /// channel and id.
+    pub fn deleted_by_log(&self) -> Vec<(Id, u64)> {
+        let deletion = |entry: &Signed| match decode_entry(entry)?.change? {
+            Change::DeleteMessage(d) => {
+                let id = <[u8; 8]>::try_from(d.message_id.as_slice()).ok()?;
+                Some((d.channel, u64::from_be_bytes(id)))
+            }
+            _ => None,
+        };
+        self.log.iter().filter_map(deletion).collect()
     }
 
     /// The messages whose deletion ([`Engine::delete_message`]) still waits
@@ -4632,6 +4708,25 @@ impl Engine {
         }
     }
 
+    /// Asks for every deletion in `channel` after message `after` once more,
+    /// now or as the server next lets this device in: messages from there on
+    /// are back on this device that may have been deleted while it had none
+    /// of them.
+    pub fn hear_deletions_again(&mut self, channel: Id, after: u64) {
+        let ch = self.channels.entry(channel).or_default();
+        ch.deletions_from = match ch.heard_deletions {
+            Some(_) => ch.deletions_from.min(after),
+            None => after,
+        };
+        ch.heard_deletions = Some(ch.heard_deletions.map_or(after, |heard| heard.min(after)));
+        ch.deletions_caught_up = false;
+        let ready = ch.ready;
+        self.keep(Keep::Soon);
+        if ready {
+            self.ask_deletions(channel);
+        }
+    }
+
     /// Asks for the deletions after message `id` of `channel`, about to be
     /// fetched, that this device never heard of: it has read the newest
     /// messages only, and the server may still hold one deleted since.
@@ -4688,6 +4783,7 @@ impl Engine {
         // gives the same page again would be asked without end.
         let full = known && page.len() >= DELETIONS_PAGE as usize && last > Some(after);
         let unopened = self.read_page(channel, page).unopened;
+        let asked_stuck = stuck;
         let stuck = match stuck {
             0 => u8::from(unopened),
             DELETIONS_STUCK_PAGES => 0,
@@ -4706,6 +4802,12 @@ impl Engine {
                 // Asked for again when an older message next is.
                 _ => {}
             }
+            return;
+        }
+        // Asked for before this device had to hear older ones again
+        // (`hear_deletions_again`), whose answers are still to come and
+        // give these too. One read past what doesn't open is ahead as well.
+        if asked_stuck == 0 && ch.heard_deletions.is_some_and(|heard| after > heard) {
             return;
         }
         if stuck == 0 {
@@ -4822,11 +4924,14 @@ impl Engine {
                 && self.opening(post.channel).is_none()
                 && !self.waits_for_owner(post.channel)
                 && community.may_relay(&me, post.webhook, self.now);
+            if !ours {
+                continue;
+            }
             let ch = self.channels.entry(post.channel).or_default();
             let queued = ch.outbox.iter().any(
                 |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
             );
-            if ours && !queued {
+            if !queued {
                 ch.outbox.push_back(Outgoing::Text(Queued {
                     lasting: Lasting::text(community.message_timer),
                     ..Queued::relaying(&post)
@@ -4898,6 +5003,8 @@ impl Engine {
                 channel,
                 edit: pb::Edit::clone(edit),
                 lasting: deletion.lasting,
+                send_id: deletion.send_id,
+                queued_at: deletion.queued_at,
             };
             self.events.push(Event::EditRefused {
                 edit: Box::new(edit),
@@ -5069,6 +5176,7 @@ impl Engine {
             .chain(self.names_retry_at)
             .chain(self.telling_wakeup())
             .chain(self.names_key_due_wakeup())
+            .chain(self.renewing_wakeup())
             .chain(self.slots.values().filter_map(|s| s.turn_at))
             .chain(self.slots.values().filter_map(|s| s.outside.look_at))
             .chain(self.verification_wakeup())
@@ -5097,6 +5205,7 @@ impl Engine {
         }
         self.telling_tick();
         self.names_key_due_tick();
+        self.renewing_tick();
         self.look_outside();
         // One that is due isn't sent again after a split that dropped it.
         let (clock, now) = (self.server_clock, self.now);
@@ -5645,12 +5754,20 @@ impl Engine {
                     previous.delete(&self.device)?;
                 }
                 s.sent_commit = None;
-                s.unordered = false;
-                s.busy = false;
+                let started = std::mem::take(&mut s.unordered);
                 self.added_anew(slot);
                 self.moved_on(slot);
                 self.keep(Keep::Now);
-                self.sync_slot(slot);
+                if started && self.sending(slot) {
+                    // What waits goes at once: a member who ends each new
+                    // group has heard of this one by now.
+                    self.slots.entry(slot).or_default().again = false;
+                    self.follow_log(slot)?;
+                    self.sync_slot(slot);
+                } else {
+                    self.slots.entry(slot).or_default().busy = false;
+                    self.sync_slot(slot);
+                }
             }
             (
                 Pending::Send {
@@ -5715,6 +5832,13 @@ impl Engine {
                     }
                     let reference = queued.deletes[0].1;
                     self.forget_sent(channel, &reference);
+                }
+                if let Some(Outgoing::Text(queued)) = &sent
+                    && queued.deletes.is_empty()
+                    && self.channels[&channel].seen.contains(&a.id)
+                {
+                    let reference = self.reference_of(queued);
+                    self.events.push(Event::Stored { channel, reference });
                 }
                 // Stored by an earlier try, whose answer didn't arrive, and
                 // deleted since: never sent again, and shown no more.
@@ -5808,9 +5932,6 @@ impl Engine {
                 s.lease = Some(head);
                 s.again = true;
                 self.idle(slot);
-            }
-            (Pending::RestartLease { slot }, Reply::CommitLease(lease)) => {
-                self.restart_claimed(slot, lease.other);
             }
             (Pending::Groups, Reply::Groups(groups)) => self.named(groups),
             (Pending::Upload { handle, .. }, Reply::UploadReady(u)) => {
@@ -6051,6 +6172,18 @@ impl Engine {
                     }
                     other => other,
                 };
+                let ends_tokens = |a: &Asked| renewing::only_renews(&a.change);
+                if submitted.as_ref().is_some_and(ends_tokens) {
+                    // Nobody asked for it, so nobody is told.
+                    self.renewing_over();
+                    self.retried = false;
+                    if code == ErrorCode::StaleHead {
+                        self.fetch_entries();
+                    } else {
+                        self.submit_next();
+                    }
+                    return Ok(());
+                }
                 let renews = |a: &Asked| self.renews_names_key(&a.change);
                 if submitted.as_ref().is_some_and(renews) {
                     if self.names_keys.roots().is_empty() {
@@ -6356,10 +6489,6 @@ impl Engine {
                     self.group_refused(slot, code, e.message);
                 }
             },
-            // A server from before such claims, or nothing to claim any
-            // more: the group is looked at again, and the server orders
-            // one start of it whoever claims.
-            Pending::RestartLease { slot } => self.restart_claimed(slot, false),
             // Entries wait meanwhile: asked again after a pause that
             // doubles with each refusal (a process behind another's head
             // refuses a sequence past its own).
@@ -6780,6 +6909,11 @@ impl Engine {
             }),
             other => other,
         };
+        let ends_tokens = renewing::only_renews(&change);
+        if ends_tokens && !self.renewal_is_due() {
+            self.renewing_over();
+            return self.submit_next();
+        }
         let renews = self.renews_names_key(&change);
         let change = if renews {
             // Another app has named a key, or the nickname is another.
@@ -6819,6 +6953,9 @@ impl Engine {
                 n.sealed_nickname = names::seal(&key, names::Field::Nickname, plain.as_bytes());
             }
             (Some(key), Some(step))
+        } else if ends_tokens {
+            // What it is for and nothing else.
+            (None, None)
         } else {
             self.names_key_for(c, &change)
         };
@@ -6935,7 +7072,7 @@ impl Engine {
 
     fn entries(&mut self, e: pb::Entries) {
         self.fetching_entries = false;
-        let got = e.entries.len();
+        let held = self.log.len();
         for entry in &e.entries {
             let _ = self.take_entry(entry);
             if self.wrong_community {
@@ -6947,8 +7084,14 @@ impl Engine {
             (None, Some(_)) => true,
             _ => false,
         };
-        if behind && got > 0 {
+        // Asked on only from further on: entries that don't bring the log on
+        // would come again just so.
+        if behind && self.log.len() > held {
             return self.fetch_entries();
+        }
+        // Fetched again once the groups have their names.
+        if behind && self.naming.is_some() {
+            return;
         }
         if let Some(side) = self.pending_side.take()
             && self.give_way(side)
@@ -6989,18 +7132,11 @@ impl Engine {
         let Some(from) = side.refused.as_ref().or(side.entries.first()) else {
             return false;
         };
-        let Some((base, previous_hash)) = decode_entry(from).and_then(|e| {
-            Some((
-                usize::try_from(e.sequence.checked_sub(1)?).ok()?,
-                e.previous_hash,
-            ))
+        let Some((base, reaches, previous_hash)) = decode_entry(from).and_then(|e| {
+            let (base, reaches) = split_at::<usize>(e.sequence, side.refused.is_some())?;
+            Some((base, reaches, e.previous_hash))
         }) else {
             return false;
-        };
-        let reaches = if side.refused.is_some() {
-            base + 1
-        } else {
-            base
         };
         if self.log.len() <= reaches {
             // Settled once the log reaches the split.
@@ -7810,7 +7946,12 @@ impl Engine {
                     self.moved_on(slot);
                 }
                 // A notice that only names a device to add ranks no one.
-                if let Some(slot) = slot.filter(|_| !b.ranked.is_empty()) {
+                let most = self.community.as_ref().map_or(0, |c| c.channels.len());
+                let room = self.slots.len() < most + MAX_UNKNOWN_CHANNELS;
+                if let Some(slot) = slot
+                    .filter(|_| !b.ranked.is_empty())
+                    .filter(|slot| room || self.slots.contains_key(slot))
+                {
                     let ranked = b
                         .ranked
                         .iter()
@@ -7864,6 +8005,7 @@ impl Engine {
             }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::WebhookPostsWaiting(_)) => self.ask_posts(),
+            Some(E::RenewRights(_)) => self.asked_to_renew_rights(),
             Some(E::IdentityUpdated(document)) => {
                 let own = moose_core::identity::verify_document(&document)
                     .is_ok_and(|d| d.identity_key == self.keys.identity.public());
@@ -8010,8 +8152,19 @@ impl Engine {
         s.retry_at = None;
         s.busy = true;
         s.again = false;
-        let from_epoch = s.group.as_ref().map_or(0, Group::epoch);
-        self.get_commits(slot, from_epoch, 0, false);
+        self.get_next_commits(slot);
+    }
+
+    /// Fetches the commits this device goes on by. In no group it looks for a
+    /// welcome, from where it came to be out: each commit that starts a group
+    /// is as large as the group.
+    fn get_next_commits(&mut self, slot: Id) {
+        let s = self.slots.entry(slot).or_default();
+        let (from_epoch, limit) = match &s.group {
+            Some(group) => (group.epoch(), 0),
+            None => (s.out_at.map_or(0, |at| at.epoch), WELCOME_SEARCH as u32),
+        };
+        self.get_commits(slot, from_epoch, limit, false);
     }
 
     fn get_commits(&mut self, slot: Id, from_epoch: u64, limit: u32, searching: bool) {
@@ -8111,14 +8264,19 @@ impl Engine {
             let s = self.slots.entry(slot).or_default();
             s.outside.group_head = Some(page.head_sequence);
             // A replica is only behind its hub.
+            let from = s.out_at.map_or(0, |at| at.epoch);
+            let was_out = s.out_at.is_some();
             s.out_at = s.out_at.filter(|at| reading || at.stands(&page));
+            let from_there = was_out && s.out_at.is_some();
+            let whole = page.commits.first().is_some_and(|c| c.epoch <= from)
+                && (page.commits.last()).is_some_and(|c| c.epoch + 1 == page.epoch);
+            let more = if from_there {
+                !whole
+            } else {
+                was_out || page.epoch > WELCOME_SEARCH
+            };
             if std::mem::take(&mut self.slots.entry(slot).or_default().orphan) {
-                match self.claim_restart(slot, page.epoch) {
-                    Turn::Now => return self.restart_group(slot, page.epoch),
-                    Turn::Later => self.idle(slot),
-                    Turn::Claiming => {}
-                }
-                return Ok(());
+                return self.restart_group(slot, page.epoch);
             }
             // A name formed again: the group the server keeps under it is
             // the one that ended before the log formed this one, which no
@@ -8130,10 +8288,11 @@ impl Engine {
             {
                 return self.restart_group(slot, page.epoch);
             }
-            if !searching && page.epoch > WELCOME_SEARCH {
+            if !searching && more {
                 // Look among the newest commits for the one that added
                 // this device.
-                self.get_commits(slot, page.epoch - WELCOME_SEARCH, 0, true);
+                let from = page.epoch.saturating_sub(WELCOME_SEARCH);
+                self.get_commits(slot, from, 0, true);
                 return Ok(());
             }
             self.try_welcomes(slot, Candidate::among(&page.commits));
@@ -8187,7 +8346,7 @@ impl Engine {
                 .expect("checked above")
                 .start();
             if replaces(slot, commit) && commit.epoch != start {
-                return self.group_replaced(slot, commit);
+                return self.group_replaced(slot, commit, &page.commits);
             }
             if commit.head_sequence > head {
                 // The commit names entries this device hasn't replayed yet:
@@ -8236,12 +8395,8 @@ impl Engine {
                 Err(e) => {
                     // A group that replaced this one later on is joined; else
                     // this device replaces it, if it may send.
-                    if let Some(later) = page
-                        .commits
-                        .iter()
-                        .rfind(|c| c.epoch > commit.epoch && replaces(slot, c))
-                    {
-                        return self.group_replaced(slot, later);
+                    if (page.commits.iter()).any(|c| c.epoch > commit.epoch && replaces(slot, c)) {
+                        return self.group_replaced(slot, commit, &page.commits);
                     }
                     if self.may_commit(slot) {
                         return self.replace_in_turn(slot, page.epoch);
@@ -8275,8 +8430,10 @@ impl Engine {
                     .head()
                     .and_then(|h| self.slot_readers_at(slot, h.sequence))
                     .filter(|r| self.holds_me(r));
-                if let Some(readers) = readers {
-                    self.taken_out(&group, &readers);
+                if readers.is_some() {
+                    // It starts a group again, however large: to the others it
+                    // is in there still, and nobody would add it.
+                    Self::keep_keys(&mut self.channels, &group);
                     self.note_taken_out(slot, by, before);
                 }
                 group.delete(&self.device)?;
@@ -8297,7 +8454,7 @@ impl Engine {
         }
         let epoch = self.slots[&slot].group.as_ref().map_or(0, Group::epoch);
         if page.epoch > epoch && moved {
-            self.get_commits(slot, epoch, 0, false);
+            self.get_next_commits(slot);
             return Ok(());
         }
         self.follow_log(slot)
@@ -8357,8 +8514,8 @@ impl Engine {
     /// no head and needs none. A group's replacement after a commit every
     /// device refuses doesn't come here ([`Engine::replace_in_turn`]): the
     /// claim is keyed by log head, which the refused commit already covers.
-    /// It and an orphaned group's start have a claim of their own
-    /// ([`Engine::claim_restart`]).
+    /// It and an orphaned group's start have turns of their own
+    /// ([`Engine::start_turn`]).
     ///
     /// The only device that reads there waits for nobody and claims nothing:
     /// a claim still held is one of a device that reads there no more, such
@@ -8527,21 +8684,28 @@ impl Engine {
         self.follow_log(slot)
     }
 
-    /// Another device replaced the slot's group by `commit`: this device
-    /// leaves its group, keeps its keys, and joins the new one by that
-    /// commit's welcome (or waits to be added).
-    fn group_replaced(&mut self, slot: Id, commit: &pb::GroupCommit) -> Result<(), ClientError> {
+    /// Another device replaced the slot's group, which ended for this device
+    /// at `commit`, one of `commits`: it leaves the group, keeps its keys, and
+    /// joins the newest one that lets it in, by its welcome (or waits to be
+    /// added). The very newest may be one that nobody can join.
+    fn group_replaced(
+        &mut self,
+        slot: Id,
+        commit: &pb::GroupCommit,
+        commits: &[pb::GroupCommit],
+    ) -> Result<(), ClientError> {
         let now = self.now_ms;
         let s = self.slots.get_mut(&slot).expect("synced slot");
         s.rounds.over(now);
         s.out_at = Some(OutAt::of(commit));
+        s.outside.replaced_at = Some(commit.epoch);
         if let Some(group) = s.group.take() {
             Self::keep_keys(&mut self.channels, &group);
             group.delete(&self.device)?;
             self.keep(Keep::Now);
         }
         self.unready(slot);
-        self.try_welcomes(slot, Candidate::of(commit).into_iter().collect());
+        self.try_welcomes(slot, Candidate::among(commits));
         Ok(())
     }
 
@@ -8697,9 +8861,19 @@ impl Engine {
         let me = self.identity();
         let own = (missing.iter()).any(|d| readers.devices.get(d) == Some(&me));
         if s.unordered || extra || behind || !missing.is_empty() {
+            let unordered = s.unordered;
+            let many = !unordered && !extra && !behind && missing.len() > FIRST_DEVICES;
+            // With many to add yet, each batch waits for what is to be sent.
+            if many && self.sending(slot) {
+                let at = self.now_ms + BATCH_AGAIN_MS;
+                self.slots.get_mut(&slot).expect("synced slot").turn_at = Some(at);
+                return self.in_step(slot);
+            }
+            let missing = self.first_of(missing, &readers, unordered);
             // A group started here commits its first epoch at once: its
-            // turn was taken before it was made.
-            if !s.unordered {
+            // turn was taken before it was made. It adds the rest too.
+            let rest = many && self.slots[&slot].rest_of == self.group_start(slot);
+            if !unordered && !rest {
                 match self.my_turn(slot, behind || extra, own) {
                     Turn::Now => {}
                     // Meanwhile a group behind on no entry reads and sends
@@ -8712,7 +8886,9 @@ impl Engine {
                     Turn::Claiming => return Ok(()),
                 }
             }
+            let start = unordered.then(|| self.group_start(slot)).flatten();
             let s = self.slots.get_mut(&slot).expect("synced slot");
+            s.rest_of = start.or(s.rest_of);
             if missing.is_empty() {
                 return self.commit(slot, &readers);
             }
@@ -8739,6 +8915,37 @@ impl Engine {
         s.lease = None;
         s.lease_held_until = None;
         self.in_step(slot)
+    }
+
+    fn group_start(&self, slot: Id) -> Option<u64> {
+        let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
+        group.map(Group::start)
+    }
+
+    /// Of many devices to add, those to add at once. Each takes a request, of
+    /// which an app may make some a second, and nobody can write meanwhile: so
+    /// a group that starts begins with those of people online, and the others
+    /// come after, some at a time.
+    fn first_of(&self, missing: Vec<PublicKey>, readers: &Readers, starts: bool) -> Vec<PublicKey> {
+        let batch = FIRST_DEVICES.max(readers.devices.len() / BATCHES);
+        if missing.len() <= batch {
+            return missing;
+        }
+        let on = |d: &PublicKey| {
+            let who = readers.devices.get(d);
+            who.is_some_and(|who| *who == self.identity() || self.online.contains(who))
+        };
+        let (mut first, others): (Vec<_>, Vec<_>) = missing.into_iter().partition(on);
+        if starts && !self.presence_known {
+            first.extend(others);
+            return first;
+        }
+        let room = batch.saturating_sub(first.len());
+        first.extend(others.into_iter().take(room));
+        if !starts {
+            first.truncate(batch);
+        }
+        first
     }
 
     /// With shared groups: the channels the slot's group ran for where it
@@ -9646,11 +9853,27 @@ impl Engine {
 
     // -- Messages -------------------------------------------------------------
 
+    /// Whether anything is kept of `channel`: of each the log has, and of a
+    /// few it may be about to bring.
+    fn has_room_for(&self, channel: Id) -> bool {
+        let known = |id: &Id| {
+            self.community
+                .as_ref()
+                .is_some_and(|c| c.channels.contains_key(id))
+        };
+        self.channels.contains_key(&channel)
+            || known(&channel)
+            || self.channels.keys().filter(|&id| !known(id)).count() < MAX_UNKNOWN_CHANNELS
+    }
+
     /// Opens a message as it arrives. One the group can't open yet waits
     /// for the group to catch up, once (`wait`), and on while another look
     /// at the group's commits is due; after that it is dropped.
     fn arrived(&mut self, m: pb::StoredMessage, wait: bool) {
         let channel = m.channel;
+        if !self.has_room_for(channel) {
+            return;
+        }
         let slot = self.slot_of(channel);
         let newest = slot.map_or(0, |s| self.slot_newest(s));
         let may_read_history = self.reads_history(channel);
@@ -9996,20 +10219,20 @@ impl Engine {
         if let (Some(newest), Some(oldest)) = (newest, oldest) {
             back.empty = match back.empty {
                 _ if shown > 0 || !empty => None,
-                None => Some((newest + 1, oldest)),
+                None => Some((newest.saturating_add(1), oldest)),
                 Some((before, _)) => Some((before, oldest)),
             };
         }
         let mut next = oldest;
         let known = self.channels.entry(channel).or_default().empty;
         if let (Some(before), Some((top, end))) = (&mut next, known)
-            && (end + 1..=top).contains(before)
+            && (end.saturating_add(1)..=top).contains(before)
         {
             back.empty = Some((back.empty.map_or(top, |(b, _)| b.max(top)), end));
             *before = end;
         }
         if let Some((before, oldest)) = back.empty
-            && known.is_none_or(|(b, o)| before - oldest > b - o)
+            && known.is_none_or(|(b, o)| before.saturating_sub(oldest) > b.saturating_sub(o))
         {
             self.channels.entry(channel).or_default().empty = back.empty;
             self.keep(Keep::Soon);
@@ -10419,6 +10642,16 @@ fn may_lack_key(group: &Group, channel: Id, m: &pb::StoredMessage) -> bool {
         && !group.holds_confirmed_key(channel, m.epoch)
 }
 
+/// Where a log splits whose other side starts with the entry `sequence`:
+/// the index of the last entry both sides have, and the one this log has to
+/// reach to be judged, which is one more where it must hold what was
+/// `refused`. None for a sequence no log on this device could reach.
+fn split_at<N: TryFrom<u64>>(sequence: u64, refused: bool) -> Option<(N, N)> {
+    let base = sequence.checked_sub(1)?;
+    let reaches = base + u64::from(refused);
+    Some((N::try_from(base).ok()?, N::try_from(reaches).ok()?))
+}
+
 fn keep_early(early: &mut Vec<pb::StoredMessage>, m: pb::StoredMessage) {
     if early.len() == MAX_EARLY {
         early.remove(0);
@@ -10682,6 +10915,149 @@ mod tests {
         // The 3 s join target needs the network's share left over; the
         // browser takes about twice the native time.
         assert!(result.joined_ms < 1100.0, "{result:?}");
+    }
+
+    /// The engine of a member of a community of a few entries, signed in,
+    /// with what it was built from.
+    fn member() -> (Engine, moose_core::community::BenchmarkLog) {
+        let built = moose_core::community::benchmark_log(3, 10).unwrap();
+        let state = pb::ClientState {
+            identity_seed: built.newcomer.to_seed().to_vec(),
+            device_seed: built.newcomer_device.to_seed().to_vec(),
+            document: Some(built.newcomer_document.clone()),
+            certificate: Some(built.newcomer_certificate.clone()),
+            log: built.log.clone(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut e = Engine::restore(&state, "chat.example").unwrap();
+        (e.member, e.signed_in, e.now_ms, e.now) = (true, true, T0, T0 / 1000);
+        e.take();
+        (e, built)
+    }
+
+    fn asked(frames: &[Vec<u8>]) -> Vec<(u64, Request)> {
+        let decode = |f: &Vec<u8>| {
+            let f = pb::ClientFrame::decode(f.as_slice()).unwrap();
+            (f.request_id, f.request.unwrap())
+        };
+        frames.iter().map(decode).collect()
+    }
+
+    fn answered(id: u64, result: Reply) -> Vec<u8> {
+        pb::ServerFrame {
+            frame: Some(Frame::Response(pb::Response {
+                request_id: id,
+                result: Some(result),
+            })),
+            space: 0,
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn a_split_is_placed_only_where_a_log_can_reach() {
+        assert_eq!(split_at::<u32>(0, false), None);
+        assert_eq!(split_at::<u32>(3, false), Some((2, 2)));
+        assert_eq!(split_at::<u32>(3, true), Some((2, 3)));
+        let most = u64::from(u32::MAX);
+        assert_eq!(split_at::<u32>(most + 1, false), Some((u32::MAX, u32::MAX)));
+        assert_eq!(split_at::<u32>(most + 1, true), None);
+        assert_eq!(split_at::<u32>(u64::MAX, true), None);
+    }
+
+    #[test]
+    fn entries_that_bring_the_log_no_further_are_not_asked_for_again() {
+        let (mut e, built) = member();
+        let head = pb::Head {
+            sequence: built.state.head_sequence + 1,
+            ..Default::default()
+        };
+        e.fetch_entries();
+        let mut at = T0;
+        let mut fetches = 0;
+        for _ in 0..5 {
+            at += 1_000;
+            e.tick(at);
+            for (id, request) in asked(&e.take().0) {
+                if !matches!(request, Request::GetEntries(_)) {
+                    continue;
+                }
+                fetches += 1;
+                let old = pb::Entries {
+                    entries: vec![built.log[0].clone()],
+                    head: Some(head.clone()),
+                };
+                e.receive(&answered(id, Reply::Entries(old)), at).unwrap();
+            }
+        }
+        assert_eq!(fetches, 1);
+    }
+
+    #[test]
+    fn an_entry_given_back_that_is_never_taken_or_refused_ends_with_its_message_marked() {
+        for slow_down in [true, false] {
+            let (mut e, built) = member();
+            let entry = sign_entry(
+                &built.owner,
+                built.state.head_sequence + 1,
+                Some(built.state.head_hash),
+                T0 / 1000,
+                Change::CreateChannel(pb::CreateChannel {
+                    name: "plans".into(),
+                    ..Default::default()
+                }),
+            );
+            let device = SigningKey::generate().public();
+            e.heard(1, 5, device, entry.clone(), T0 / 1000);
+            let mut events = Vec::new();
+            let mut given_back = 0;
+            for second in 1..=90 {
+                let at = T0 + second * 1_000;
+                e.tick(at);
+                let (frames, told) = e.take();
+                events.extend(told);
+                for (id, request) in asked(&frames) {
+                    let answer = match request {
+                        Request::GetEntries(_) => Reply::Entries(pb::Entries::default()),
+                        Request::SubmitEntry(s) if s.relay.is_some() => {
+                            given_back += 1;
+                            if !slow_down {
+                                continue;
+                            }
+                            Reply::Error(pb::Error {
+                                code: ErrorCode::RateLimited.into(),
+                                ..Default::default()
+                            })
+                        }
+                        _ => continue,
+                    };
+                    e.receive(&answered(id, answer), at).unwrap();
+                }
+                let entries = vec![entry.clone()];
+                e.entries_delivered(device, pb::EntriesDelivery { entries });
+            }
+            assert!(given_back > 0);
+            assert!(e.heads_settled(), "slow down: {slow_down}");
+            let marked = Event::Notice(Notice::InvalidState { channel: 1, id: 5 });
+            assert!(events.contains(&marked), "{events:?}");
+            assert!(!events.contains(&Event::Notice(Notice::HidingChanges)));
+        }
+    }
+
+    #[test]
+    fn messages_of_channels_the_log_never_names_are_kept_for_a_few_only() {
+        let (mut e, _) = member();
+        let before = e.channels.len();
+        for channel in 1_000_000..1_000_100 {
+            let message = pb::StoredMessage {
+                id: 1,
+                channel,
+                ..Default::default()
+            };
+            e.arrived(message, true);
+        }
+        assert_eq!(e.channels.len() - before, 16);
     }
 
     #[test]
@@ -11759,6 +12135,82 @@ mod tests {
         assert_eq!(waiting(&restored), [removed, kept]);
         restored.queue_again(&done).unwrap();
         assert_eq!(waiting(&restored), [kept]);
+    }
+
+    #[test]
+    fn what_another_engine_left_to_send_is_taken_over_once_and_kept() {
+        let mut e = engine();
+        let mut left = Queued::text("left");
+        left.tried = true;
+        // Its file was uploaded before the other ended.
+        let Some(pb::content::Kind::Text(text)) = &mut left.content.kind else {
+            panic!("no text");
+        };
+        text.attachments.push(pb::Attachment {
+            blob: vec![1; 16],
+            name: "a.txt".into(),
+            ..Default::default()
+        });
+        let content = left.content.clone();
+        let id = left.send_id;
+        let since = pb::QueuedSince {
+            channel: 1,
+            text: Some(left.saved()),
+            done: false,
+        }
+        .encode_to_vec();
+        assert!(e.take_over(&since, T0).unwrap());
+        assert!(e.take_over(&since, T0).unwrap());
+        let waiting: Vec<[u8; 16]> = e.queued().iter().map(|u| u.send_id).collect();
+        assert_eq!(waiting, [id]);
+        assert!(matches!(e.channels[&1].outbox.front(),
+            Some(Outgoing::Text(t)) if t.content == content));
+        // The app keeps it as this engine's from now on.
+        let kept = e.take_queued();
+        assert_eq!(kept.len(), 1);
+        let kept = pb::QueuedSince::decode(kept[0].as_slice()).unwrap();
+        assert!(!kept.done && kept.text.unwrap().tried);
+        let done = no_longer_queued(1, &[7; 16]).encode_to_vec();
+        assert!(!e.take_over(&done, T0).unwrap());
+        assert!(e.take_over(b"\xff", T0).is_err());
+    }
+
+    #[test]
+    fn the_log_says_after_a_restart_which_messages_moderators_deleted() {
+        let mut r = crate::names_keys::Read::owned();
+        let (channel, by) = (r.channel, r.owner_key());
+        assert_eq!(r.e.deleted_by_log(), []);
+        let gone = pb::DeleteMessage {
+            channel,
+            message_id: 7u64.to_be_bytes().to_vec(),
+        };
+        r.write(&by, Change::DeleteMessage(gone), None);
+        let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
+        assert_eq!(kept.deleted_by_log(), [(channel, 7)]);
+    }
+
+    #[test]
+    fn a_text_taken_over_that_had_arrived_before_is_said_to_be_stored() {
+        let mut r = crate::names_keys::Read::owned();
+        let (channel, now) = (r.channel, r.e.now_ms);
+        let mut left = Queued::text("left");
+        left.tried = true;
+        let reference = r.e.reference_of(&left);
+        let since = pb::QueuedSince {
+            channel,
+            text: Some(left.saved()),
+            done: false,
+        };
+        // The other engine sent it, and this one was given it.
+        r.e.channels.entry(channel).or_default().seen.insert(5);
+        assert!(r.e.take_over(&since.encode_to_vec(), now).unwrap());
+        assert!(r.send_queued(r.log().head_sequence).is_some());
+        r.accept(5, now / 1_000);
+        let events = r.e.take().1;
+        assert!(events.iter().any(|e| matches!(e,
+            Event::Stored { channel: c, reference: r } if (*c, *r) == (channel, reference))));
+        assert!(!events.iter().any(|e| matches!(e, Event::Message(_))));
+        assert!(r.e.queued().is_empty());
     }
 
     #[test]
@@ -13050,6 +13502,67 @@ mod tests {
         assert_eq!(deletions_asked(&mut e), [(0, 0)]);
         e.ask_deletions(1);
         assert_eq!(deletions_asked(&mut e), [(0, 0)]);
+    }
+
+    #[test]
+    fn deletions_already_heard_are_asked_for_again_from_a_message_that_came_back() {
+        let mut e = engine();
+        let ch = e.channels.entry(1).or_default();
+        (ch.heard_deletions, ch.deletions_from) = (Some(9_000), 8_000);
+        // Not connected: they are asked for as the channel is next read.
+        e.hear_deletions_again(1, 5_000);
+        assert_eq!(deletions_asked(&mut e), []);
+        let ch = e.channels.entry(1).or_default();
+        assert_eq!(
+            (ch.heard_deletions, ch.deletions_from),
+            (Some(5_000), 5_000)
+        );
+        ch.ready = true;
+        e.hear_deletions_again(1, 6_000);
+        assert_eq!(deletions_asked(&mut e), [(5_000 - DELETIONS_OVERLAP, 0)]);
+        // A channel that never heard of any asks from there too.
+        e.hear_deletions_again(2, 70);
+        assert_eq!(e.channels[&2].heard_deletions, Some(70));
+    }
+
+    #[test]
+    fn deletions_asked_for_before_older_ones_are_heard_again_do_not_stand_for_those() {
+        let mut r = crate::names_keys::Read::owned();
+        let channel = r.channel;
+        let head = Head {
+            sequence: 0,
+            hash: [0; 32],
+        };
+        let group = r.e.device.create_shared_group(channel, 1, head).unwrap();
+        r.e.slots.entry(channel).or_default().group = Some(group);
+        let e = &mut r.e;
+        let ch = e.channels.entry(channel).or_default();
+        (ch.heard_deletions, ch.deletions_from, ch.ready) = (Some(9_000), 8_000, true);
+        e.ask_deletions(channel);
+        e.hear_deletions_again(channel, 5_000);
+        let asked = [9_000, 5_000].map(|heard| (heard - DELETIONS_OVERLAP, 0));
+        assert_eq!(deletions_asked(e), asked);
+        // The first is answered, with one that opened before.
+        let one = |id| pb::StoredMessage {
+            id,
+            deletion: true,
+            ..Default::default()
+        };
+        let ch = e.channels.entry(channel).or_default();
+        ch.seen.extend([6_000, 9_500]);
+        e.deletions(channel, vec![one(9_500)], asked[0].0, 0, None);
+        let heard = |e: &Engine| {
+            let ch = &e.channels[&channel];
+            (ch.heard_deletions, ch.deletions_caught_up)
+        };
+        assert_eq!(heard(e), (Some(5_000), false));
+        // The connection drops before the second is: it is asked for again.
+        e.disconnected();
+        e.queue.clear();
+        e.ask_deletions(channel);
+        assert_eq!(deletions_asked(e), asked[1..]);
+        e.deletions(channel, vec![one(6_000), one(9_500)], asked[1].0, 0, None);
+        assert_eq!(heard(e), (Some(9_500), true));
     }
 
     #[test]
