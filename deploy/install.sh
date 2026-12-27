@@ -737,9 +737,24 @@ wait_https() { # wait_https <domain> <seconds>
 
 why_no_https() {
     local said
-    said="$(docker logs --tail 300 "$(container caddy)" 2>&1 | grep '"level":"error"' | grep -i 'certificate\|acme\|challenge' \
-        | sed -n 's/.*"error":"\(\([^"\\]\|\\.\)*\)".*/\1/p' | last_line)"
+    said="$(why_no_certificate)"
     printf '%s' "${said:-$(printf '%s\n' "$HTTPS_SAID" | last_line)}"
+}
+why_no_certificate() {
+    docker logs --tail 300 "$(container caddy)" 2>&1 | grep '"level":"error"' | grep -i 'certificate\|acme\|challenge' \
+        | sed -n 's/.*"error":"\(\([^"\\]\|\\.\)*\)".*/\1/p' | last_line
+}
+
+# When the certificate that this machine shows ends, in seconds, and how much
+# of its time is left, in percent. The web server renews it with a third left.
+# Nothing where it is the machine's own, or none is shown.
+certificate() { # certificate <domain>
+    local from ends now
+    [ "$(setting MOOSE_TLS)" != internal ] || return 0
+    from="$(curl -sSkvo /dev/null --max-time 5 --resolve "$1:443:127.0.0.1" "https://$1/healthz" 2>&1 | sed -n 's/^\* *\(start\|expire\) date: /\1 /p')"
+    ends="$(seconds_of "$(printf '%s\n' "$from" | sed -n 's/^expire //p')")" from="$(seconds_of "$(printf '%s\n' "$from" | sed -n 's/^start //p')")" now="$(date +%s)"
+    [ "$ends" -gt "$from" ] && [ "$from" -gt 0 ] || return 0
+    echo "$ends $(((ends - now) * 100 / (ends - from)))"
 }
 
 say_https() { # say_https <domain>: what https_now or wait_https found
@@ -1275,6 +1290,8 @@ tell_it() {
         line update-days "$(update_days)"
         say_offer
         say_behind
+        last="$(certificate "$(setting MOOSE_DOMAIN)")"
+        [ -z "$last" ] || [ "${last#* }" -ge 25 ] || line certificate-ends "$(date -u -d "@${last% *}" +%FT%TZ)"
         [ ! -f "$DIR/.held" ] || line held yes
         ! asks_on || line buttons on
         if is_nightly_on; then line nightly yes; line backup-at "$(nightly_at)"; else line nightly no; fi
@@ -4726,7 +4743,7 @@ look_at_restored() {
 }
 
 look_at_https() { # look_at_https <domain>
-    local until_then days
+    local until_then days said
     https_now "$1"
     case "$HTTPS" in
         yes) ok "https://$1 works" ;;
@@ -4739,11 +4756,14 @@ look_at_https() { # look_at_https <domain>
             return ;;
     esac
     [ "$TLS" != internal ] || return 0
-    until_then="$(curl -sSkvo /dev/null --max-time 5 --resolve "$1:443:127.0.0.1" "https://$1/healthz" 2>&1 | sed -n 's/^\* *expire date: //p')"
-    days=$((($(date -d "${until_then:-now}" +%s 2>/dev/null || date +%s) - $(date +%s)) / 86400))
-    if [ -z "$until_then" ]; then return 0
-    elif [ "$days" -ge 14 ]; then ok "Its certificate is good for $days more days, and renews itself"
-    else attention "Its certificate ends in $days days and should have renewed itself by now" "Port 80 or 443 may be closed from outside. See: sudo $MOOSE logs caddy"; fi
+    until_then="$(certificate "$1")"
+    [ -n "$until_then" ] || return 0
+    days=$(((${until_then% *} - $(date +%s)) / 86400))
+    if [ "${until_then#* }" -ge 25 ]; then ok "Its certificate is good for $days more days, and renews itself"
+    else
+        said="$(why_no_certificate)"
+        $([ "$days" -ge 7 ] && echo attention || echo wrong) "Its certificate ends in $days days and should have renewed itself by now. Then nobody can use the server${said:+. Why it wasn't renewed: $said}" "Check that $1 points at this machine, and that ports 80 and 443 are open to it from outside. More: sudo $MOOSE logs caddy"
+    fi
 }
 
 look_at_private() { # look_at_private <domain>
