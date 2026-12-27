@@ -28,7 +28,7 @@ use crate::error::ServerError;
 use crate::gateway::{client_ip, now_seconds};
 use crate::json::Json;
 use crate::limits::Limiter;
-use crate::{App, Outgoing, community};
+use crate::{App, Outgoing, community, told};
 
 /// How far an item's time may stand from the server's clock.
 const CLOCK_SKEW_SECONDS: u64 = 300;
@@ -203,17 +203,19 @@ pub async fn post(
             "That item is for someone else.",
         ));
     }
-    let repeat: bool = sqlx::query_scalar(
+    // Whether an earlier try of it was stored, and still waits.
+    let waits: Option<bool> = sqlx::query_scalar(
         // A deleted item keeps only its id: a retry of it is known by the id.
-        "SELECT EXISTS (SELECT 1 FROM inbox_items
-                        WHERE recipient = $1 AND item_id = $3 AND (sender = $2 OR deleted))",
+        "SELECT NOT deleted FROM inbox_items
+         WHERE recipient = $1 AND item_id = $3 AND (sender = $2 OR deleted)
+         ORDER BY deleted LIMIT 1",
     )
     .bind(&name)
     .bind(sender.as_bytes().as_slice())
     .bind(item.id.as_slice())
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if repeat {
+    if waits == Some(false) {
         return Ok(StatusCode::NO_CONTENT);
     }
     // Whether they are friends already, for someone this one may hear from.
@@ -229,6 +231,24 @@ pub async fn post(
     // Says something to the app, as the sender's new door, and nothing to
     // the person.
     let quiet = friend == Some(true) && matches!(item.kind, Kind::FriendAccept { .. });
+    let tell = {
+        let (app, name, recipient) = (app.clone(), name.clone(), item.recipient);
+        async move {
+            app.events.send(changed(recipient));
+            if !quiet {
+                app.push
+                    .wake_account(&app.pool, &name, crate::push::Kind::Message)
+                    .await;
+            }
+        }
+    };
+    if waits.is_some() {
+        // Whoever sends it again never heard that it was stored, so nor may
+        // the recipient have: this server may have stopped in between.
+        drop(tx);
+        tell.await;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     match item.kind {
         Kind::FriendRequest { .. } if !contact => {
             let nobody: bool = sqlx::query_scalar(
@@ -299,20 +319,15 @@ pub async fn post(
     .bind(signed.encode_to_vec())
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
+    told::commit_and_tell(&app.pool, tx, tell).await?;
     if let Some(charge) = stranger {
         charge.keep();
     }
-    app.events.send(Outgoing::to_identity(
-        item.recipient,
-        pb::event::Event::InboxChanged(pb::InboxChanged {}),
-    ));
-    if !quiet {
-        app.push
-            .wake_account(&app.pool, &name, crate::push::Kind::Message)
-            .await;
-    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn changed(of: PublicKey) -> Arc<Outgoing> {
+    Outgoing::to_identity(of, pb::event::Event::InboxChanged(pb::InboxChanged {}))
 }
 
 /// `GET /v1/inbox`: the signed-in account's waiting items, oldest first.
@@ -348,7 +363,8 @@ pub async fn delete(
     let name = signed_in(&app.pool, &headers).await?;
     // The account's identity, if an item was taken away: its other
     // devices are told, so none shows or answers it again.
-    let changed: Option<Vec<u8>> = sqlx::query_scalar(
+    let mut tx = app.pool.begin().await?;
+    let of: Option<Vec<u8>> = sqlx::query_scalar(
         // The sender is forgotten: random bytes keep the row's unique key
         // apart from any other.
         "UPDATE inbox_items i SET deleted = true, item = NULL, sender = $3
@@ -359,13 +375,16 @@ pub async fn delete(
     .bind(id)
     .bind(&name)
     .bind(moose_core::keys::random_bytes::<32>().as_slice())
-    .fetch_optional(&app.pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    if let Some(identity) = changed.and_then(|k| PublicKey::from_bytes(&k).ok()) {
-        app.events.send(Outgoing::to_identity(
-            identity,
-            pb::event::Event::InboxChanged(pb::InboxChanged {}),
-        ));
+    if let Some(of) = of {
+        let owner = app.clone();
+        told::commit_and_tell(&app.pool, tx, async move {
+            if let Ok(of) = PublicKey::from_bytes(&of) {
+                owner.events.send(changed(of));
+            }
+        })
+        .await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

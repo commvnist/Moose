@@ -1145,18 +1145,6 @@ async fn run(
                     }
                     continue;
                 }
-                // A community ban shuts its identity out of the community
-                // alone: the server's conversations depend on no community.
-                // Starting one is the account's, not the community's, and
-                // once the community moved away its hub keeps its bans.
-                if request.space == 0
-                    && !matches!(request.request, Some(Request::CreateSpace(_)))
-                    && app.community.is_banned(&session.identity).await
-                    && app.community.community_moved().await.is_none()
-                {
-                    tx.send(to.error(request.request_id, &ApiError::banned(), "banned")).await?;
-                    continue;
-                }
                 let opening = matches!(request.request, Some(Request::OpenSpace(_)));
                 let space = if request.space == 0 {
                     None
@@ -1190,6 +1178,18 @@ async fn run(
                     continue;
                 };
                 let community: &CommunityService = space.as_deref().unwrap_or(&app.community);
+                // A community ban shuts its identity out of the community
+                // alone: the server's conversations depend on no community.
+                // Starting one is the account's, not the community's, and
+                // once the community moved away its hub keeps its bans.
+                if !opening
+                    && !matches!(request.request, Some(Request::CreateSpace(_)))
+                    && community.is_banned(&session.identity).await
+                    && community.community_moved().await.is_none()
+                {
+                    tx.send(to.error(request.request_id, &ApiError::banned(), "banned")).await?;
+                    continue;
+                }
                 let request = match request.request {
                     // Only members send commits; anyone else is refused
                     // before holding any of the process's places.
@@ -1225,6 +1225,12 @@ async fn run(
                         to.error(request.request_id, &e, "account ended")
                     } else {
                         opened.open(request.space);
+                        if app.config.network_bans
+                            && !community.is_conversation()
+                            && let Err(e) = community.seen(&session.identity, ip).await
+                        {
+                            tracing::warn!(error = %e, "could not record presence");
+                        }
                         if through_door
                             && community.is_member(&session.identity).await
                             && let Err(e) = crate::doors::let_in(&app, &session.identity).await
@@ -1904,10 +1910,10 @@ async fn handle(
             Err(f) => to.failure(id, f),
         },
         Request::GetWebhookPosts(_) => {
-            if to.0 != 0 || !app.config.bots {
+            if community.is_conversation() || !app.config.bots {
                 return to.reply(id, Reply::WebhookPosts(pb::WebhookPosts::default()));
             }
-            match crate::webhooks::claim(app, &session.identity, &session.device).await {
+            match crate::webhooks::claim(app, community, &session.identity, &session.device).await {
                 Ok(posts) => to.reply(id, Reply::WebhookPosts(posts)),
                 Err(e) => to.error(id, &ApiError::failed(&e), &e.to_string()),
             }
@@ -2153,6 +2159,11 @@ async fn handle(
             let Some(known) = community.member_identity(&session.identity).await else {
                 return to.error(id, &ApiError::not_a_member(), "publish by non-member");
             };
+            let (owner, identity, newest) = (app.clone(), session.identity, document.clone());
+            let late = async move {
+                let event = pb::event::Event::IdentityUpdated(newest);
+                announce_where_member(&owner, identity, event).await;
+            };
             match identity::publish(
                 &app.pool,
                 &app.events,
@@ -2160,6 +2171,7 @@ async fn handle(
                 session,
                 &document,
                 known,
+                Box::pin(late),
             )
             .await
             {

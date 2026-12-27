@@ -56,9 +56,17 @@ impl CommunityService {
     }
 }
 
-/// Asks the apps connected here of those who may, if there is a need.
+/// Asks the apps connected here of those who may, in each community that
+/// lives here, if there is a need.
 pub(crate) async fn ask(app: &App) -> Result<(), ServerError> {
-    let community = &app.community;
+    ask_in(app, &app.community).await?;
+    for hosted in app.spaces.communities().await {
+        ask_in(app, &hosted).await?;
+    }
+    Ok(())
+}
+
+async fn ask_in(app: &App, community: &CommunityService) -> Result<(), ServerError> {
     if !community
         .tokens_outlast_someone(crate::gateway::now_seconds())
         .await?

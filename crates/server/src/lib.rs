@@ -66,6 +66,7 @@ pub mod spaces;
 pub mod status;
 pub mod takeovers;
 pub mod tickets;
+mod told;
 pub mod trouble;
 mod turns;
 pub mod upkeep;
@@ -111,6 +112,8 @@ pub struct Outgoing {
     /// The event as one encoded server frame, shared by every connection
     /// that sends it.
     pub frame: axum::body::Bytes,
+    /// Its share of what waits here in all, once it does.
+    pub(crate) weighed: hearing::Weighed,
 }
 
 /// Who receives an event: fixed when the event is ordered, so a member
@@ -119,9 +122,26 @@ pub struct Outgoing {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Audience {
     /// These members' signed-in devices.
-    Members(std::collections::BTreeSet<moose_core::keys::PublicKey>),
+    Members(Keys),
     /// These devices: a channel's readers.
-    Devices(std::collections::BTreeSet<moose_core::keys::PublicKey>),
+    Devices(Keys),
+}
+
+/// Shared by the events that go to the same ones ([`bus::Events::send_here`]).
+pub type Keys = Arc<std::collections::BTreeSet<moose_core::keys::PublicKey>>;
+
+impl Audience {
+    fn keys(&self) -> &Keys {
+        match self {
+            Audience::Members(keys) | Audience::Devices(keys) => keys,
+        }
+    }
+
+    fn keys_mut(&mut self) -> &mut Keys {
+        match self {
+            Audience::Members(keys) | Audience::Devices(keys) => keys,
+        }
+    }
 }
 
 impl Outgoing {
@@ -136,7 +156,7 @@ impl Outgoing {
             .into_iter()
             .flat_map(|c| c.members.keys().copied())
             .collect();
-        Self::new(space, event, Audience::Members(members))
+        Self::to_these(space, members, event)
     }
 
     /// To `members`' signed-in devices, about `space`.
@@ -145,7 +165,7 @@ impl Outgoing {
         members: std::collections::BTreeSet<moose_core::keys::PublicKey>,
         event: pb::event::Event,
     ) -> Arc<Self> {
-        Self::new(space, event, Audience::Members(members))
+        Self::new(space, event, Audience::Members(Arc::new(members)))
     }
 
     /// To the devices `readers` entitles.
@@ -157,7 +177,7 @@ impl Outgoing {
         Self::new(
             space,
             event,
-            Audience::Devices(readers.devices.keys().copied().collect()),
+            Audience::Devices(Arc::new(readers.devices.keys().copied().collect())),
         )
     }
 
@@ -166,7 +186,7 @@ impl Outgoing {
         identity: moose_core::keys::PublicKey,
         event: pb::event::Event,
     ) -> Arc<Self> {
-        Self::new(0, event, Audience::Members([identity].into()))
+        Self::to_these(0, [identity].into(), event)
     }
 
     fn new(space: u64, event: pb::event::Event, audience: Audience) -> Arc<Self> {
@@ -182,6 +202,7 @@ impl Outgoing {
             event,
             audience,
             frame,
+            weighed: Default::default(),
         })
     }
 
@@ -217,7 +238,7 @@ pub const LARGE_REPLIES_PER_MEMBER: usize = 2;
 pub struct App {
     pub config: Config,
     pub pool: PgPool,
-    pub community: CommunityService,
+    pub community: Arc<CommunityService>,
     /// Conversations hosted here, each a space beside the community.
     pub spaces: crate::spaces::Spaces,
     pub delivery: crate::delivery::Delivery,
@@ -299,8 +320,8 @@ pub struct App {
     pub relay_ip_limits: Limiter<String>,
     /// Relayed requests per device, once verified: as one connection's.
     pub relay_limits: Limiter<moose_core::keys::PublicKey>,
-    /// Posts to each incoming webhook.
-    pub webhook_posts: Limiter<u64>,
+    /// Posts to each incoming webhook, by its space.
+    pub webhook_posts: Limiter<(u64, u64)>,
 
     /// The documents kept of people new here.
     pub newcomers: identity::Newcomers,
@@ -916,7 +937,7 @@ pub async fn forget_unlisted(app: &App) -> Result<(), ServerError> {
     let listing: Vec<&community::CommunityService> = spaces
         .iter()
         .map(|space| &**space)
-        .chain([&app.community])
+        .chain([&*app.community])
         .collect();
     identity::expire(&app.pool, &listing).await?;
     reports::expire_keys(&app.pool, &listing).await?;
@@ -959,16 +980,19 @@ pub async fn serve(
             let mut senders = senders::Looks::default();
             loop {
                 tick.tick().await;
-                // By a clock set ahead by mistake, what these delete would
-                // all go, and nobody could bring it back.
+                // By a clock set ahead by mistake, what goes by its age would
+                // all go, and nobody could bring it back; and what stops
+                // something from being used twice would be forgotten while,
+                // by the right time, it still could.
                 let sure = expiring.delivery.clock.is_sure(gateway::now_seconds());
-                step("expiring network prefixes", expiring.community.expire()).await;
-                step("putting the new passwords that waited in place", async {
-                    let due = signin::passwords_due(&expiring, None).await;
-                    due.map_err(|e| format!("{e:?}"))
-                })
-                .await;
                 if sure {
+                    step("expiring network prefixes", expiring.community.expire()).await;
+                    // Nobody has had their time to object yet.
+                    step("putting the new passwords that waited in place", async {
+                        let due = signin::passwords_due(&expiring, None).await;
+                        due.map_err(|e| format!("{e:?}"))
+                    })
+                    .await;
                     step(
                         "expiring account sessions",
                         account::expire_sessions(&expiring.pool),
@@ -980,11 +1004,13 @@ pub async fn serve(
                     account::expire_others(&expiring.pool),
                 )
                 .await;
-                step(
-                    "expiring what friends were asked for",
-                    helpers::expire(&expiring.pool),
-                )
-                .await;
+                if sure {
+                    step(
+                        "expiring what friends were asked for",
+                        helpers::expire(&expiring.pool),
+                    )
+                    .await;
+                }
                 step(
                     "hashing anew where accounts signed in from",
                     expiring.places.seal_earlier(&expiring.pool),
@@ -999,42 +1025,45 @@ pub async fn serve(
                 if sure {
                     step("expiring inbox items", inbox::expire(&expiring.pool)).await;
                 }
-                step(
-                    "expiring call ticket nonces",
-                    tickets::expire(&expiring.pool),
-                )
-                .await;
-                step(
-                    "expiring servers' spans of contact and members' reachability reports",
-                    failover::expire(&expiring.pool),
-                )
-                .await;
                 if sure {
+                    step(
+                        "expiring call ticket nonces",
+                        tickets::expire(&expiring.pool),
+                    )
+                    .await;
+                    step(
+                        "expiring servers' spans of contact and members' reachability reports",
+                        failover::expire(&expiring.pool),
+                    )
+                    .await;
                     step("expiring unrenewed wakes", push::expire(&expiring.pool)).await;
-                }
-                step(
-                    "forgetting pushes no phone fetched",
-                    push_line::expire(&expiring.pool),
-                )
-                .await;
-                step("expiring webhook posts", webhooks::expire(&expiring)).await;
-                step(
-                    "expiring relayed requests' nonces",
-                    relay::expire(&expiring.pool),
-                )
-                .await;
-                step(
-                    "forgetting spent send tokens",
-                    sealed::expire(&expiring.pool, gateway::now_seconds()),
-                )
-                .await;
-                if sure {
+                    step(
+                        "forgetting pushes no phone fetched",
+                        push_line::expire(&expiring.pool),
+                    )
+                    .await;
+                    step("expiring webhook posts", webhooks::expire(&expiring)).await;
+                    step(
+                        "expiring relayed requests' nonces",
+                        relay::expire(&expiring.pool),
+                    )
+                    .await;
+                    step(
+                        "forgetting spent send tokens",
+                        sealed::expire(&expiring.pool, gateway::now_seconds()),
+                    )
+                    .await;
                     step(
                         "expiring old reports",
                         reports::expire(&expiring.pool, gateway::now_seconds()),
                     )
                     .await;
                 }
+                step(
+                    "deleting posts of webhooks that are gone",
+                    webhooks::forget_removed(&expiring),
+                )
+                .await;
                 step(
                     "expiring commits and messages",
                     expiring.delivery.expire(&expiring.community),
@@ -1049,11 +1078,9 @@ pub async fn serve(
                     .await;
                 }
                 // After those, so files of messages expired above go this hour.
-                step(
-                    "deleting unused files",
-                    expiring.media.sweep(gateway::now_seconds()),
-                )
-                .await;
+                // At time 0 none has waited too long for its message.
+                let now = if sure { gateway::now_seconds() } else { 0 };
+                step("deleting unused files", expiring.media.sweep(now)).await;
                 // They are kept while a conversation here can't be read.
                 step(
                     "forgetting identity documents and report keys nobody here lists",

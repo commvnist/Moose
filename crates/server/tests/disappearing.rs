@@ -204,6 +204,42 @@ async fn a_clock_that_jumps_ahead_deletes_nothing_at_first() {
     assert_eq!(stored(&server, id).await, None);
 }
 
+/// Nor does the hourly upkeep then delete what else goes by its age: posts
+/// nobody relayed yet, and what was used and must not be again.
+#[tokio::test]
+async fn a_clock_that_is_ahead_forgets_no_post_and_nothing_that_was_used() {
+    for (off_for, stays) in [(7 * 86_400, 1), (60, 0)] {
+        let pool = fresh_database().await;
+        let (then, old) = (now_seconds() - off_for, now_seconds() - 5 * 86_400);
+        let clock = format!(r#"{{"at":{then}}}"#).into_bytes();
+        moose_server::db::set_setting(&pool, expiry::CLOCK, &clock)
+            .await
+            .unwrap();
+        for stored in [
+            "INSERT INTO webhook_posts (webhook, channel, content, received_at)
+             VALUES (9, 1, 'waits', $1)",
+            "INSERT INTO spent_tokens (hash, period) SELECT sha256('spent'), 1 WHERE $1::bigint > 0",
+            "INSERT INTO relay_nonces (nonce, until)
+             SELECT substr(sha256('nonce'), 1, 16), to_timestamp($1::bigint)",
+        ] {
+            sqlx::query(stored)
+                .bind(old as i64)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let server = TestServer::start_on(pool).await;
+        for table in ["webhook_posts", "spent_tokens", "relay_nonces"] {
+            let count = format!("SELECT count(*) FROM {table}");
+            let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+            assert_eq!(left, stays, "{table}, off for {off_for} s");
+        }
+    }
+}
+
 /// Nor does one that is ahead when the server starts, whether it was off for
 /// a week or its clock is wrong: an hour after it does, also where it starts
 /// again meanwhile.

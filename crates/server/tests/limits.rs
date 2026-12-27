@@ -1674,6 +1674,21 @@ async fn many_names_of_one_machine_never_hold_up_copies_from_another() {
 async fn thousands_of_copies_to_read_back_hold_up_no_message() {
     let (all, good, copy) = with_silent(1).await;
     let (a, b) = (&all[0], &all[1]);
+    let reaches = async |id: i64| {
+        until("the message reaching its copy", || async {
+            sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)",
+            )
+            .bind(copy as i64)
+            .bind(id)
+            .fetch_one(&b.pool)
+            .await
+            .unwrap()
+        })
+        .await;
+    };
+    // Followed, and not one of those to be read back.
+    reaches(message(a, &good).await).await;
     let mut tx = b.pool.begin().await.unwrap();
     sqlx::query(
         "INSERT INTO spaces (id, creator, kind, landed, replica, moved_from, moved_space,
@@ -1698,15 +1713,7 @@ async fn thousands_of_copies_to_read_back_hold_up_no_message() {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let id = message(a, &good).await;
     let stored = Instant::now();
-    until("the message reaching its copy", || async {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)")
-            .bind(copy as i64)
-            .bind(id)
-            .fetch_one(&b.pool)
-            .await
-            .unwrap()
-    })
-    .await;
+    reaches(id).await;
     let took = stored.elapsed();
     assert!(took < Duration::from_secs(4), "a message took {took:?}");
 }

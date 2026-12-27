@@ -25,8 +25,8 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 
 use crate::App;
 use crate::account::{
-    Failure, bearer_hash, check_name, check_order, decode_b64, lock_account, network_hash,
-    signed_in, signin, tell_account,
+    Failure, bearer_hash, check_name, check_order, commit_telling, decode_b64, lock_account,
+    network_hash, signed_in, signin,
 };
 use crate::community;
 use crate::error::ServerError;
@@ -149,8 +149,7 @@ pub async fn put(
         .await?;
     }
     note(&mut tx, &name, CHANGED, &session).await?;
-    tx.commit().await?;
-    tell_account(&app, &name, Kind::Friends, &session).await;
+    commit_telling(&app, tx, &name, Kind::Friends, &session).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -305,8 +304,7 @@ pub async fn drop(
         settled(&mut tx, &name).await?;
         note(&mut tx, &name, CHANGED, &session).await?;
     }
-    tx.commit().await?;
-    tell_account(&app, &name, Kind::Friends, &session).await;
+    commit_telling(&app, tx, &name, Kind::Friends, &session).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -340,8 +338,8 @@ pub async fn stop(
     let mut tx = begin(&app.pool).await?;
     lock_account(&mut tx, &name, &headers).await?;
     end_requests(&mut tx, &name).await?;
-    tx.commit().await?;
-    tell_account(&app, &name, Kind::Friends, &bearer_hash(&headers)?).await;
+    let session = bearer_hash(&headers)?;
+    commit_telling(&app, tx, &name, Kind::Friends, &session).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -885,9 +883,10 @@ pub async fn yes(
     }
     tidy(&mut tx, &name).await?;
     let (_, ready_at) = ready(&mut tx, &name, &request).await?;
-    tx.commit().await?;
     if tells {
-        tell_account(&app, &name, Kind::Friends, &[]).await;
+        commit_telling(&app, tx, &name, Kind::Friends, &[]).await?;
+    } else {
+        tx.commit().await?;
     }
     Ok(Json(Answered { ready_at }))
 }
@@ -908,8 +907,7 @@ pub async fn no(
         .execute(&mut *tx)
         .await?;
     tidy(&mut tx, &of.name).await?;
-    tx.commit().await?;
-    tell_account(&app, &of.name, Kind::Friends, &[]).await;
+    commit_telling(&app, tx, &of.name, Kind::Friends, &[]).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1009,9 +1007,10 @@ pub async fn pass(
         .execute(&mut *tx)
         .await?;
     }
-    tx.commit().await?;
     if given {
-        tell_account(&app, &of.name, Kind::Friends, &[]).await;
+        commit_telling(&app, tx, &of.name, Kind::Friends, &[]).await?;
+    } else {
+        tx.commit().await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

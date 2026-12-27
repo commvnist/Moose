@@ -6,6 +6,7 @@
 //! webhook and the SHA-256 of its token (moose-core `community`), so the
 //! server checks a token against its own replay of the log.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -14,16 +15,19 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
+use moose_core::community::Community;
+use moose_core::keys::PublicKey;
 use moose_core::wait;
 use moose_proto::v1 as pb;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
+use crate::community::CommunityService;
 use crate::error::ServerError;
 use crate::gateway::now_seconds;
 use crate::limits::Limiter;
-use crate::{App, Outgoing};
+use crate::{App, Outgoing, told};
 
 /// The longest text a post may carry, in characters.
 pub const MAX_CONTENT_CHARS: usize = 4000;
@@ -39,7 +43,7 @@ const CLAIM_SECONDS: u64 = 60;
 const CLAIM_LIMIT: i64 = 20;
 
 /// Posts per webhook: 30 a minute, 10 at once.
-pub fn post_limits() -> Limiter<u64> {
+pub fn post_limits() -> Limiter<(u64, u64)> {
     Limiter::new(0.5, 10.0)
 }
 
@@ -101,22 +105,31 @@ pub async fn post(
     };
     let hash: [u8; 32] = Sha256::digest(&token).into();
     let now = now_seconds();
-    let found = app
-        .community
-        .inspect(|c| {
-            let w = c.webhooks.get(&webhook)?;
-            // One whose maker is banned takes nothing, like their invites.
-            (same_hash(&w.token_hash, &hash) && !c.bans.contains_key(&w.maker))
-                .then(|| (w.channel, c.relayers(webhook, now), w.maker))
-        })
-        .await
-        .flatten();
+    let named = |c: &Community| {
+        let w = c.webhooks.get(&webhook)?;
+        // One whose maker is banned takes nothing, like their invites.
+        (same_hash(&w.token_hash, &hash) && !c.bans.contains_key(&w.maker))
+            .then(|| (w.channel, c.relayers(webhook, now), w.maker))
+    };
+    let mut community = app.community.clone();
+    let mut found = community.inspect(named).await.flatten();
+    if found.is_none() {
+        // One of another community living here, which its token tells.
+        for other in app.spaces.communities().await {
+            found = other.inspect(named).await.flatten();
+            if found.is_some() {
+                community = other;
+                break;
+            }
+        }
+    }
     let Some((channel, relayers, maker)) = found else {
         return not_found();
     };
+    let space = community.space();
     // Once the community moved, its members' apps write at its new hub,
     // so a post kept here would wait unrelayed until it expired.
-    if let Some(hub) = app.community.moved_to().await {
+    if let Some(hub) = community.moved_to().await {
         return status(
             StatusCode::GONE,
             &format!(
@@ -142,12 +155,12 @@ pub async fn post(
             "A post's text is 1 to 4,000 characters.",
         );
     }
-    if let Err(wait) = app.webhook_posts.take(&webhook, Instant::now()) {
+    if let Err(wait) = app.webhook_posts.take(&(space, webhook), Instant::now()) {
         return limited(wait);
     }
     // One whose maker's account here is suspended takes nothing either, until
     // it is resumed.
-    let known = app.community.member_identity(&maker).await;
+    let known = community.member_identity(&maker).await;
     let keys = crate::operator::keys_of(&maker, known.as_ref());
     match crate::operator::shut_out(&app.pool, &keys).await {
         Ok(Some(why)) if why.code == pb::ErrorCode::NotPermitted => return not_found(),
@@ -160,7 +173,11 @@ pub async fn post(
             );
         }
     }
-    match queue(&app.pool, webhook, channel, content, now).await {
+    let tell = {
+        let events = app.events.clone();
+        async move { events.send(waiting(space, relayers)) }
+    };
+    match queue(&app.pool, (space, webhook), channel, content, now, tell).await {
         Ok(true) => {}
         Ok(false) => return limited(60),
         Err(e) => {
@@ -172,48 +189,57 @@ pub async fn post(
         }
     }
     if crate::doors::newest(&app, crate::doors::way(&headers).as_ref())
-        && let Err(e) = crate::doors::posted(&app, webhook).await
+        && let Err(e) = crate::doors::posted(&app, space, webhook).await
     {
         tracing::warn!(error = %e, webhook, "that a webhook's posts come through the door couldn't be stored");
     }
-    app.events.send(Outgoing::to_these(
-        0,
-        relayers,
-        pb::event::Event::WebhookPostsWaiting(pb::WebhookPostsWaiting {}),
-    ));
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// Tells `relayers` that posts wait.
+pub(crate) fn waiting(space: u64, relayers: BTreeSet<PublicKey>) -> Arc<Outgoing> {
+    let event = pb::event::Event::WebhookPostsWaiting(pb::WebhookPostsWaiting {});
+    Outgoing::to_these(space, relayers, event)
+}
+
 /// Stores a post unless its webhook already has [`MAX_WAITING`] waiting;
-/// returns whether it was stored.
+/// returns whether it was stored. `tell` runs once it is.
 async fn queue(
     pool: &PgPool,
-    webhook: u64,
+    (space, webhook): (u64, u64),
     channel: u64,
     content: &str,
     now: u64,
+    tell: impl Future<Output = ()> + Send + 'static,
 ) -> Result<bool, ServerError> {
     let mut tx = pool.begin().await?;
     // One at a time for each webhook, or those that come together would each
     // count without the others.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("webhook posts {webhook}"))
+        .bind(match space {
+            0 => format!("webhook posts {webhook}"),
+            _ => format!("webhook posts {space} {webhook}"),
+        })
         .execute(&mut *tx)
         .await?;
     let stored = sqlx::query(
-        "INSERT INTO webhook_posts (webhook, channel, content, received_at)
-         SELECT $1, $2, $3, $4
-         WHERE (SELECT count(*) FROM webhook_posts WHERE space = 0 AND webhook = $1) < $5",
+        "INSERT INTO webhook_posts (webhook, channel, content, received_at, space)
+         SELECT $1, $2, $3, $4, $6
+         WHERE (SELECT count(*) FROM webhook_posts WHERE space = $6 AND webhook = $1) < $5",
     )
     .bind(webhook as i64)
     .bind(channel as i64)
     .bind(content)
     .bind(now as i64)
     .bind(MAX_WAITING)
+    .bind(space as i64)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
-    Ok(stored.rows_affected() == 1)
+    if stored.rows_affected() == 0 {
+        return Ok(false);
+    }
+    told::commit_and_tell(pool, tx, tell).await?;
+    Ok(true)
 }
 
 /// Posts not given to a device again for as long as a claim lasts, since it
@@ -239,34 +265,36 @@ impl KeptBack {
     }
 }
 
-/// Ends `device`'s hold of post `id`; the post's webhook, or none where it
+/// Ends `device`'s hold of post `id` of `space`; the post's webhook, or none where it
 /// doesn't hold it.
 pub async fn give_up(
-    pool: &PgPool,
+    tx: &mut sqlx::PgConnection,
+    space: u64,
     device: &moose_core::keys::PublicKey,
     id: u64,
 ) -> Result<Option<u64>, ServerError> {
     let webhook: Option<i64> = sqlx::query_scalar(
         "UPDATE webhook_posts SET claimed_until = 0
-         WHERE space = 0 AND id = $1 AND claimed_by = $2 AND claimed_until > 0 RETURNING webhook",
+         WHERE space = $3 AND id = $1 AND claimed_by = $2 AND claimed_until > 0 RETURNING webhook",
     )
     .bind(id as i64)
     .bind(device.as_bytes().as_slice())
-    .fetch_optional(pool)
+    .bind(space as i64)
+    .fetch_optional(tx)
     .await?;
     Ok(webhook.map(|w| w as u64))
 }
 
-/// The posts `member`'s device `device` may relay now, oldest first, each
+/// The posts `member`'s device `device` may relay in `community` now, oldest first, each
 /// then held for it for a minute.
 pub async fn claim(
     app: &App,
+    community: &CommunityService,
     member: &moose_core::keys::PublicKey,
     device: &moose_core::keys::PublicKey,
 ) -> Result<pb::WebhookPosts, ServerError> {
     let now = now_seconds();
-    let webhooks: Vec<i64> = app
-        .community
+    let webhooks: Vec<i64> = community
         .inspect(|c| {
             c.webhooks
                 .keys()
@@ -283,7 +311,7 @@ pub async fn claim(
         "UPDATE webhook_posts SET claimed_by = $1, claimed_until = $2
          WHERE id IN (
              SELECT id FROM webhook_posts
-             WHERE space = 0 AND webhook = ANY($3) AND received_at > $4
+             WHERE space = $8 AND webhook = ANY($3) AND received_at > $4
                AND (claimed_until < $5 OR claimed_by = $1) AND id <> ALL($7)
              ORDER BY id LIMIT $6 FOR UPDATE SKIP LOCKED)
          RETURNING id, webhook, channel, content, received_at",
@@ -295,6 +323,7 @@ pub async fn claim(
     .bind(now as i64)
     .bind(CLAIM_LIMIT)
     .bind(app.delivery.posts_kept_back.of(device, now))
+    .bind(community.space() as i64)
     .fetch_all(&app.pool)
     .await?;
     let mut posts: Vec<pb::WebhookPost> = rows
@@ -325,16 +354,17 @@ pub enum Relay {
 /// stored in the same transaction.
 pub async fn check(
     tx: &mut sqlx::PgConnection,
-    community: &crate::community::CommunityService,
+    community: &CommunityService,
     member: &moose_core::keys::PublicKey,
     id: u64,
     channel: u64,
     now: u64,
 ) -> Result<Relay, ServerError> {
     let row = sqlx::query(
-        "SELECT webhook, channel, received_at FROM webhook_posts WHERE space = 0 AND id = $1 FOR UPDATE",
+        "SELECT webhook, channel, received_at FROM webhook_posts WHERE space = $2 AND id = $1 FOR UPDATE",
     )
     .bind(id as i64)
+    .bind(community.space() as i64)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
@@ -367,15 +397,14 @@ pub async fn check(
 
 /// Deletes post `id` in `tx`.
 pub async fn take(tx: &mut sqlx::PgConnection, id: u64) -> Result<(), ServerError> {
-    sqlx::query("DELETE FROM webhook_posts WHERE space = 0 AND id = $1")
+    sqlx::query("DELETE FROM webhook_posts WHERE id = $1")
         .bind(id as i64)
         .execute(&mut *tx)
         .await?;
     Ok(())
 }
 
-/// Deletes posts older than a day and those of webhooks no longer in the
-/// log.
+/// Deletes posts older than a day.
 pub async fn expire(app: &App) -> Result<(), ServerError> {
     let cutoff = now_seconds().saturating_sub(KEEP_SECONDS) as i64;
     let old = sqlx::query("DELETE FROM webhook_posts WHERE received_at < $1")
@@ -388,26 +417,43 @@ pub async fn expire(app: &App) -> Result<(), ServerError> {
             "webhook posts expired unrelayed"
         );
     }
+    Ok(())
+}
+
+/// Deletes posts of webhooks no longer in their community's log.
+pub async fn forget_removed(app: &App) -> Result<(), ServerError> {
     // Webhooks are numbered by the entry that created them, so one created
     // while this runs has an id above `head`, and its posts stay.
-    let (live, head): (Vec<i64>, i64) = app
-        .community
-        .inspect(|c| {
-            let live = c.webhooks.keys().map(|w| *w as i64).collect();
-            (live, c.head_sequence as i64)
-        })
-        .await
-        .unwrap_or_default();
-    sqlx::query(
-        "DELETE FROM webhook_posts WHERE space = 0 AND NOT (webhook = ANY($1)) AND webhook <= $2",
-    )
-    .bind(&live)
-    .bind(head)
-    .execute(&app.pool)
-    .await?;
-    sqlx::query("DELETE FROM webhook_doors WHERE NOT (webhook = ANY($1)) AND webhook <= $2")
+    let mut known = Vec::new();
+    let mut own_head = 0;
+    let communities = app.spaces.communities().await;
+    for community in std::iter::once(&app.community).chain(&communities) {
+        let space = community.space();
+        let (live, head, keys): (Vec<i64>, i64, Vec<i64>) = community
+            .inspect(|c| {
+                let live = c.webhooks.keys().map(|w| *w as i64).collect();
+                let keys = crate::doors::webhook_keys(space, c).collect();
+                (live, c.head_sequence as i64, keys)
+            })
+            .await
+            .unwrap_or_default();
+        sqlx::query(
+            "DELETE FROM webhook_posts
+             WHERE space = $3 AND NOT (webhook = ANY($1)) AND webhook <= $2",
+        )
         .bind(&live)
         .bind(head)
+        .bind(space as i64)
+        .execute(&app.pool)
+        .await?;
+        known.extend(keys);
+        if space == 0 {
+            own_head = head;
+        }
+    }
+    sqlx::query("DELETE FROM webhook_doors WHERE NOT (webhook = ANY($1)) AND webhook <= $2")
+        .bind(&known)
+        .bind(own_head)
         .execute(&app.pool)
         .await?;
     Ok(())

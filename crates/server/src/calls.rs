@@ -37,7 +37,7 @@ use crate::config::LiveKitConfig;
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::upkeep::keep_running;
-use crate::{App, Outgoing};
+use crate::{App, Outgoing, told};
 
 /// How long a call token admits its holder to the room.
 pub const TOKEN_SECONDS: u64 = 600;
@@ -608,10 +608,9 @@ impl Calls {
         let changed = settle_elsewhere(&mut tx, community, channel, &held)
             .await
             .map_err(internal)?;
-        tx.commit().await.map_err(internal)?;
-        if let Some(kept) = changed {
-            tell(app, community, channel, &kept);
-        }
+        commit(app, tx, community, channel, changed.as_deref())
+            .await
+            .map_err(internal)?;
         Ok(())
     }
 
@@ -795,10 +794,9 @@ impl Calls {
             let changed = settle_elsewhere(&mut tx, community, channel, &held)
                 .await
                 .map_err(db)?;
-            tx.commit().await.map_err(db)?;
-            if let Some(kept) = changed {
-                tell(app, community, channel, &kept);
-            }
+            commit(app, tx, community, channel, changed.as_deref())
+                .await
+                .map_err(db)?;
             return Ok(());
         }
         let read_at = clock(&mut *tx).await.map_err(db)?;
@@ -868,10 +866,9 @@ impl Calls {
         let changed = store(&mut tx, community.space(), channel, &kept, read_at, None)
             .await
             .map_err(db)?;
-        tx.commit().await.map_err(db)?;
-        if changed {
-            tell(app, community, channel, &kept);
-        }
+        commit(app, tx, community, channel, changed.then_some(&*kept))
+            .await
+            .map_err(db)?;
         Ok(())
     }
 
@@ -1013,15 +1010,11 @@ impl Calls {
                 lock_room(&mut tx, &room).await?;
                 let changed =
                     store(&mut tx, space as u64, channel as u64, &[], read_at, None).await?;
-                tx.commit().await?;
-                Ok::<_, sqlx::Error>(changed)
+                let told = changed.then_some(&[][..]);
+                commit(app, tx, community, channel as u64, told).await
             };
-            match forgotten.await {
-                Ok(true) => tell(app, community, channel as u64, &[]),
-                Ok(false) => {}
-                Err(e) => {
-                    done = done.and(Err(CallError(format!("forgetting a call: {e}"))));
-                }
+            if let Err(e) = forgotten.await {
+                done = done.and(Err(CallError(format!("forgetting a call: {e}"))));
             }
         }
         done
@@ -1303,22 +1296,76 @@ async fn settle_elsewhere(
 }
 
 /// Sends who is in `channel`'s call to the devices that may view it.
-fn tell(app: &App, community: &CommunityService, channel: Id, participants: &[Participant]) {
+/// Commits `tx`, and tells the readers of `channel` who is in its call, where
+/// that changed. The next look at the call finds nothing changed: where the
+/// database's answer is lost, they are told of what is kept by then.
+async fn commit(
+    app: &App,
+    tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    community: &CommunityService,
+    channel: Id,
+    changed: Option<&[Participant]>,
+) -> Result<(), sqlx::Error> {
+    let Some(kept) = changed else {
+        return tx.commit().await;
+    };
+    let late = {
+        let (pool, events, service) = (app.pool.clone(), app.events.clone(), community.handle());
+        async move {
+            let Some(service) = service else { return };
+            while let Err(e) = tell_kept(&pool, &events, &service, channel).await {
+                tracing::warn!(error = %e, "reading who is in a call failed; trying again");
+                tokio::time::sleep(told::ASKED_EVERY).await;
+            }
+        }
+    };
+    told::commit(&app.pool, tx, late).await?;
+    let participants = kept
+        .iter()
+        .map(|p| pb::VoiceParticipant {
+            identity: p.identity.as_bytes().to_vec(),
+            device: p.device.as_bytes().to_vec(),
+        })
+        .collect();
+    tell(&app.events, community, channel, participants);
+    Ok(())
+}
+
+async fn tell_kept(
+    pool: &sqlx::PgPool,
+    events: &crate::bus::Events,
+    community: &CommunityService,
+    channel: Id,
+) -> Result<(), sqlx::Error> {
+    let room = room_name(community.space(), channel);
+    let mut tx = pool.begin().await?;
+    // Nobody stores, and tells, another reading meanwhile.
+    lock_room(&mut tx, &room).await?;
+    let kept: Option<Value> =
+        sqlx::query_scalar("SELECT participants FROM call_rooms WHERE room = $1")
+            .bind(&room)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let kept = kept.map(|kept| stored_participants(&kept));
+    tell(events, community, channel, kept.unwrap_or_default());
+    tx.commit().await
+}
+
+fn tell(
+    events: &crate::bus::Events,
+    community: &CommunityService,
+    channel: Id,
+    participants: Vec<pb::VoiceParticipant>,
+) {
     let Some(readers) = community.readers(channel) else {
         return;
     };
-    app.events.send(Outgoing::to_readers(
+    events.send(Outgoing::to_readers(
         community.space(),
         &readers,
         pb::event::Event::VoiceChanged(pb::VoiceChanged {
             channel,
-            participants: participants
-                .iter()
-                .map(|p| pb::VoiceParticipant {
-                    identity: p.identity.as_bytes().to_vec(),
-                    device: p.device.as_bytes().to_vec(),
-                })
-                .collect(),
+            participants,
         }),
     ));
 }

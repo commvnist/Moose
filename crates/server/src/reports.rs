@@ -22,6 +22,7 @@ use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use crate::identity::Session;
 use crate::limits::Limiter;
+use crate::told;
 
 /// Reports a member may file in one space an hour, all at once.
 const REPORTS_PER_HOUR: f64 = 10.0;
@@ -251,9 +252,11 @@ impl Reports {
             .await
             .map_err(ServerError::from)?;
         }
-        tx.commit().await.map_err(ServerError::from)?;
         let told = moderators.into_keys().filter(|m| !holders.contains(m));
-        self.changed(community, told.collect());
+        let tell = self.changed(community, told.collect());
+        told::commit_and_tell(&self.pool, tx, tell)
+            .await
+            .map_err(ServerError::from)?;
         Ok(())
     }
 
@@ -360,6 +363,7 @@ impl Reports {
         if wrote || !given || !moderators.contains_key(&session.identity) {
             return Err(ApiError::not_permitted().into());
         }
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         let done = sqlx::query(
             "UPDATE reports SET closed_at = $3, closed_by = $4
              WHERE space = $1 AND id = $2 AND closed_at IS NULL",
@@ -368,28 +372,35 @@ impl Reports {
         .bind(i(c.id))
         .bind(i(now))
         .bind(session.identity.as_bytes().as_slice())
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?;
         if done.rows_affected() == 0 {
             return Err(closed().into());
         }
-        // What was kept for it of a message its sender deleted goes now.
+        let tell = self.changed(community, moderators.into_keys().collect());
+        told::commit_and_tell(&self.pool, tx, tell)
+            .await
+            .map_err(ServerError::from)?;
+        // What was kept for it of a message its sender deleted goes now, or
+        // with the hourly upkeep.
         let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
         crate::delivery::clear_deleted(&mut conn, i(community.space()), 0)
             .await
             .map_err(ServerError::from)?;
-        self.changed(community, moderators.into_keys().collect());
         Ok(())
     }
 
     /// Tells `moderators` that the open reports changed.
-    fn changed(&self, community: &CommunityService, moderators: BTreeSet<PublicKey>) {
-        self.events.send(Outgoing::to_these(
-            community.space(),
-            moderators,
-            pb::event::Event::ReportsChanged(pb::ReportsChanged {}),
-        ));
+    fn changed(
+        &self,
+        community: &CommunityService,
+        moderators: BTreeSet<PublicKey>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let event = pb::event::Event::ReportsChanged(pb::ReportsChanged {});
+        let told = Outgoing::to_these(community.space(), moderators, event);
+        let events = self.events.clone();
+        async move { events.send(told) }
     }
 }
 

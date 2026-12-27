@@ -33,6 +33,7 @@ use crate::delivery::{check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::now_seconds;
 use crate::log_allowance::{LogAllowance, Over, Whose};
+use crate::told::{self, Stamp};
 
 /// How far an entry's own time may be from the server's clock.
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
@@ -243,6 +244,8 @@ pub struct GroupView {
 }
 
 pub struct CommunityService {
+    /// This service, for what goes on after a request.
+    me: std::sync::Weak<Self>,
     pub(crate) pool: PgPool,
     /// The log this service keeps: 0 is the server's community, any other
     /// a conversation hosted beside it.
@@ -484,7 +487,11 @@ impl CommunityService {
     /// Replays the community's stored log (space 0) of this server,
     /// `here`: once a move names another hub, it is read here, never
     /// written.
-    pub async fn load(pool: PgPool, events: Arc<Events>, here: Host) -> Result<Self, ServerError> {
+    pub async fn load(
+        pool: PgPool,
+        events: Arc<Events>,
+        here: Host,
+    ) -> Result<Arc<Self>, ServerError> {
         Self::load_space(pool, events, 0, None, Some(here), None).await
     }
 
@@ -499,7 +506,7 @@ impl CommunityService {
         creator: Option<(PublicKey, pb::SpaceKind)>,
         here: Option<Host>,
         founded_at: Option<Hub>,
-    ) -> Result<Self, ServerError> {
+    ) -> Result<Arc<Self>, ServerError> {
         let (state, views, allowance) = replay(&pool, space, events.group_mode()).await?;
         type Stored = (Option<Vec<u8>>, Option<Vec<u8>>, bool);
         let (superseded, lost_side, landed): Stored = match space {
@@ -529,7 +536,8 @@ impl CommunityService {
             Some(c) if landed => Collecting::load(&pool, space as i64, c.hub_moved_at).await?,
             _ => None,
         };
-        Ok(Self {
+        Ok(Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             pool,
             space,
             creator,
@@ -552,7 +560,41 @@ impl CommunityService {
             refused_lately: Default::default(),
             collecting,
             held: std::sync::RwLock::new(held),
-        })
+        }))
+    }
+
+    /// This service, unless it is about to go.
+    pub(crate) fn handle(&self) -> Option<Arc<Self>> {
+        self.me.upgrade()
+    }
+
+    /// Takes in what `stamp`'s transaction stored, once the database says
+    /// that it did: the log's next entry, whose commit it gave no answer to.
+    /// Until then, this process may let somebody in whom that entry put out.
+    /// `joined` are a member the entry let in and the devices that then lost
+    /// their packages.
+    fn sync_once_stored(&self, stamp: Stamp, joined: Option<(PublicKey, Vec<PublicKey>)>) {
+        let Some(service) = self.handle() else {
+            return;
+        };
+        tokio::spawn(async move {
+            if !stamp.settled(&service.pool).await {
+                return;
+            }
+            while let Err(e) = service.sync().await {
+                if !matches!(e, ServerError::Database(_)) {
+                    tracing::error!(error = %e, space = service.space, "an entry stored just now couldn't be read back");
+                    return;
+                }
+                tokio::time::sleep(told::ASKED_EVERY).await;
+            }
+            service.events.log_advanced(service.space);
+            if let Some((member, devices)) = joined {
+                service
+                    .events
+                    .devices_rejoined(service.space, member, devices);
+            }
+        });
     }
 
     pub fn space(&self) -> u64 {
@@ -2677,13 +2719,7 @@ impl CommunityService {
                 .await;
                 match stored {
                     Ok(Some(h)) if h == applied.hash => {
-                        self.events.log_advanced(self.space);
-                        // Which packages it dropped is lost with the answer.
-                        if let (true, Effect::MemberJoined(member)) = (own, &applied.effect) {
-                            let mut devices = own_devices(&next, member);
-                            devices.retain(|d| d != device);
-                            self.events.devices_rejoined(self.space, *member, devices);
-                        }
+                        // The rest follows ([`Self::sync_once_stored`]).
                         Ok(accepted)
                     }
                     Ok(Some(_)) => Err(refused(&EntryError::WrongPrevious).into()),
@@ -2975,14 +3011,15 @@ impl CommunityService {
             )
             .into());
         };
-        sqlx::query(
-            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)",
+        let stamp: String = sqlx::query_scalar(
+            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)
+             RETURNING pg_current_xact_id()::text",
         )
         .bind(applied.sequence as i64)
         .bind(applied.hash.as_slice())
         .bind(signed.encode_to_vec())
         .bind(self.sql_space())
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(ServerError::from)?;
         store_replica_servers(&mut tx, self.space, &next.replica_servers).await?;
@@ -3020,7 +3057,10 @@ impl CommunityService {
             .await
             .map_err(ServerError::from)?;
         }
-        tx.commit().await.map_err(ServerError::from)?;
+        if let Err(lost) = tx.commit().await {
+            self.sync_once_stored(Stamp::given(stamp), None);
+            return Err(ServerError::from(lost).into());
+        }
         self.landed
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.count(c, signed, None, &applied.effect, now_seconds());
@@ -3198,14 +3238,15 @@ impl CommunityService {
     ) -> Result<Vec<PublicKey>, Failure> {
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         self.hold_space(&mut tx).await?;
-        sqlx::query(
-            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)",
+        let stamp: String = sqlx::query_scalar(
+            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)
+             RETURNING pg_current_xact_id()::text",
         )
         .bind(applied.sequence as i64)
         .bind(applied.hash.as_slice())
         .bind(signed.encode_to_vec())
         .bind(self.sql_space())
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
         match &applied.effect {
             Effect::MemberRemoved { member, banned } => {
@@ -3370,8 +3411,16 @@ impl CommunityService {
             )
             .await?;
         }
-        tx.commit().await?;
-        Ok(dropped.into_iter().collect())
+        let dropped: Vec<PublicKey> = dropped.into_iter().collect();
+        if let Err(lost) = tx.commit().await {
+            let joined = match &applied.effect {
+                Effect::MemberJoined(member) => Some((*member, dropped)),
+                _ => None,
+            };
+            self.sync_once_stored(Stamp::given(stamp), joined);
+            return Err(lost.into());
+        }
+        Ok(dropped)
     }
 
     /// Stores key packages sent with a repeat of an entry already stored,
@@ -3403,8 +3452,17 @@ impl CommunityService {
         )
         .await
         .map_err(ServerError::from)?;
-        tx.commit().await.map_err(ServerError::from)?;
-        if !had && !p.last_resort.is_empty() {
+        let first = !had && !p.last_resort.is_empty();
+        let (service, announced) = (self.handle().filter(|_| first), *device);
+        let late = async move {
+            if let Some(service) = service {
+                service.announce_device(&announced).await;
+            }
+        };
+        told::commit(&self.pool, tx, late)
+            .await
+            .map_err(ServerError::from)?;
+        if first {
             self.announce_in(state, device);
         }
         Ok(())
@@ -3451,13 +3509,14 @@ impl CommunityService {
         }
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         self.hold_space(&mut tx).await?;
-        sqlx::query(
-            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($3, 0, $1, $2)",
+        let stamp: String = sqlx::query_scalar(
+            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($3, 0, $1, $2)
+             RETURNING pg_current_xact_id()::text",
         )
         .bind(applied.hash.as_slice())
         .bind(signed.encode_to_vec())
         .bind(self.sql_space())
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(ServerError::from)?;
         if self.space == 0 {
@@ -3484,7 +3543,10 @@ impl CommunityService {
             .await
             .map_err(ServerError::from)?;
         }
-        tx.commit().await.map_err(ServerError::from)?;
+        if let Err(lost) = tx.commit().await {
+            self.sync_once_stored(Stamp::given(stamp), None);
+            return Err(ServerError::from(lost).into());
+        }
         self.track(&community, &Effect::AccessChanged, &[]);
         let event = Outgoing::to_members(
             self.space,
@@ -3641,6 +3703,7 @@ impl CommunityService {
             )
             .into());
         }
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
         sqlx::query(
             "INSERT INTO attestations (space, signer, head_sequence, created_at, attestation) VALUES ($5, $1, $2, $3, $4)
              ON CONFLICT (space, signer) DO UPDATE SET head_sequence = EXCLUDED.head_sequence,
@@ -3653,18 +3716,19 @@ impl CommunityService {
         .bind(signed.encode_to_vec())
         .bind(self.sql_space())
         .bind(latest.min(i64::MAX as u64) as i64)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?;
         let event = pb::AttestationEvent {
             signer: signer.to_vec(),
             attestation: Some(signed.clone()),
         };
-        self.events.send(Outgoing::to_members(
-            self.space,
-            guard.iter(),
-            pb::event::Event::Attestation(event),
-        ));
+        let event = pb::event::Event::Attestation(event);
+        let told = Outgoing::to_members(self.space, guard.iter(), event);
+        let events = self.events.clone();
+        told::commit_and_tell(&self.pool, tx, async move { events.send(told) })
+            .await
+            .map_err(ServerError::from)?;
         drop(guard);
         Ok(())
     }
