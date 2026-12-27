@@ -512,9 +512,11 @@ fn a_commit_adding_a_device_the_receivers_replay_does_not_entitle_is_refused() {
         .reconcile(&mut owner_group, &forged, &|_| Some(package.clone()), false)
         .unwrap()
         .unwrap();
-    let refused =
-        bob_device.process_commit(&mut bob_group, &commit.commit, |_| Ok(readers.clone()));
+    let mut wrong_by = None;
+    let judged = |_| Ok(readers.clone());
+    let refused = bob_device.judge_commit(&mut bob_group, &commit.commit, judged, &mut wrong_by);
     assert_eq!(refused, Err(EncryptionError::NotEntitled));
+    assert_eq!(wrong_by, Some(owner.id()));
     assert_eq!(bob_group.epoch(), epoch);
 }
 

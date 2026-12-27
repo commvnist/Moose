@@ -1279,6 +1279,20 @@ impl Device {
         commit: &[u8],
         readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
     ) -> Result<PublicKey, EncryptionError> {
+        self.judge_commit(group, commit, readers, &mut None)
+    }
+
+    /// As [`Self::process_commit`]. `wrong_by` becomes the identity whose
+    /// device made a commit refused for the group it leads to, which is wrong
+    /// for everybody; it stays `None` where this device may be behind, and
+    /// where the commit doesn't show who made it.
+    pub fn judge_commit(
+        &self,
+        group: &mut Group,
+        commit: &[u8],
+        readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
+        wrong_by: &mut Option<PublicKey>,
+    ) -> Result<PublicKey, EncryptionError> {
         let message =
             MlsMessageIn::tls_deserialize_exact(commit).map_err(|_| EncryptionError::Malformed)?;
         let protocol = message
@@ -1332,13 +1346,19 @@ impl Device {
                 &self.verified,
                 staged_members(&group.mls, &staged)?.into_iter(),
                 &readers,
-            )?;
+            )
+            .inspect_err(|e| {
+                if *e == EncryptionError::NotEntitled {
+                    *wrong_by = Some(by);
+                }
+            })?;
             // None for a commit removing this device, which then never
             // encapsulates in this group again.
             let tree = staged
                 .export_ratchet_tree(self.provider.crypto(), group.mls.export_ratchet_tree())
                 .map_err(mls)?;
             if tree.is_some_and(|tree| !tree_keys_fit(tree.nodes())) {
+                *wrong_by = Some(by);
                 return Err(EncryptionError::Malformed);
             }
             Ok(head)
