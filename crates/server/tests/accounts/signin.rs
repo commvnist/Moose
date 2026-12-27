@@ -924,15 +924,32 @@ async fn only_the_time_the_server_did_not_run_is_added_to_a_wait() {
     assert_eq!(a.asks().await.status, 200);
     let left =
         "SELECT extract(epoch FROM due_at - asked_at)::float8 - 3 * 86400 FROM password_requests";
-    let every = Duration::from_millis(400);
-    runs_for(&a.server, every, every).await;
+    // Asked two hours ago, and noted as running since, as far as said.
+    let every = Duration::from_secs(60);
+    let noted = async |ago: &str| {
+        let sql = format!("UPDATE server_alive SET at = now() - interval '{ago}'");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&a.server.pool)
+            .await
+            .unwrap();
+        runs_for(&a.server, every, Duration::from_secs(2)).await;
+    };
+    runs_for(&a.server, every, Duration::from_secs(2)).await;
+    a.sql(
+        "UPDATE password_requests SET asked_at = asked_at - interval '2 hours',
+                                      due_at = due_at - interval '2 hours'",
+    )
+    .await;
     let before = a.read::<f64>(left).await;
-    runs_for(&a.server, every, every * 10).await;
+    noted("2 minutes").await;
     assert_eq!(a.read::<f64>(left).await, before, "it ran all the time");
-    tokio::time::sleep(every * 8).await;
-    runs_for(&a.server, every, every).await;
+    noted("1 hour").await;
     let added = a.read::<f64>(left).await - before;
-    assert!((3.0..8.0).contains(&added), "{added} seconds of about 3.5");
+    assert!((3600.0..3700.0).contains(&added), "{added} seconds of 3600");
+    // Before it was asked for, it kept nobody waiting.
+    noted("5 hours").await;
+    let added = a.read::<f64>(left).await - before - added;
+    assert!((7200.0..7300.0).contains(&added), "{added} seconds of 7200");
 }
 
 /// The hourly upkeep, which runs at start too.
