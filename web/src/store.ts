@@ -61,7 +61,9 @@ export interface SavedServer {
   inheritNames?: string;
   /// While joining again a community this account left or was removed
   /// from: what was kept of it before, put back if the join is refused.
-  before?: { snapshot: string | null; intent: string | null };
+  /// `at` is there where the join went on at another server (null: it was
+  /// at its own).
+  before?: { snapshot: string | null; intent: string | null; at?: { host: string; space: string } | null };
   /// The server refused this account as banned from the community, and it
   /// hasn't been in it since.
   banned?: boolean;
@@ -79,6 +81,10 @@ export interface SavedServer {
   /// connection that only signs in, as a conversation hosted elsewhere is.
   at?: { host: string; space: string };
 }
+
+/// The time (Unix seconds) a message is filed under, by which the oldest go
+/// where room is short: its server's, but never one that is yet to come.
+const filedAt = (serverTime: number) => Math.min(serverTime, Math.floor(Date.now() / 1000) + 300);
 
 /// An entry of the server list every device of the account shares (the
 /// vault item `servers`): a server is listed while `addedAt` is later than
@@ -3547,7 +3553,7 @@ export class History {
 
   private async keepNow(all: Keeping[]): Promise<() => Promise<void>> {
     const batch = all.map(({ place, keep: message }) => ({
-      row: { k: [place.where, place.root, message.channel, message.id] as Key, t: message.serverTime },
+      row: { k: [place.where, place.root, message.channel, message.id] as Key, t: filedAt(message.serverTime) },
       message,
     }));
     // One kept again has its time from when this device first had it.
@@ -3570,7 +3576,7 @@ export class History {
       if (!target || !edits(message, target)) continue;
       const shown = { text: message.text, by: message.id };
       if (same) same.message = { ...same.message, shown };
-      else batch.push({ row: { k, t: target.serverTime }, message: { ...target, shown } });
+      else batch.push({ row: { k, t: filedAt(target.serverTime) }, message: { ...target, shown } });
     }
     const rows: Writing[] = await Promise.all(
       batch.map(async ({ row, message }) => {
@@ -3651,7 +3657,7 @@ export class History {
     }
     const message = emptied(kept, hidden);
     const sealed = await seal(this.key, message, at(id));
-    const { dropped } = await this.put([{ k: at(id), t: kept.serverTime, ...sealed, n: sealed.data.byteLength + 64, ...noted(message), bare: true }]);
+    const { dropped } = await this.put([{ k: at(id), t: filedAt(kept.serverTime), ...sealed, n: sealed.data.byteLength + 64, ...noted(message), bare: true }]);
     return async () => {
       await told();
       await this.index.added([{ k: at(id), message, replaced: true }]);
@@ -3745,7 +3751,7 @@ export class History {
           const counted = m.replies ? { ...m, replies: Math.max(0, m.replies - (fewer.get(id) ?? 0)) } : m;
           const message = places.has(id) ? disappeared(counted) : counted;
           const sealed = await seal(this.key, message, at(id));
-          return { id, message, row: { k: at(id), t: m.serverTime, ...sealed, n: sealed.data.byteLength + 64, ...noted(message) } as Row };
+          return { id, message, row: { k: at(id), t: filedAt(m.serverTime), ...sealed, n: sealed.data.byteLength + 64, ...noted(message) } as Row };
         }),
     );
     const expired: Expired = { ...place, channel, gone: [], left: [] };
