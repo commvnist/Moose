@@ -1812,9 +1812,7 @@ impl Session {
     /// as `queued`, unless this one has it, and answers whether it waits here
     /// now ([`Engine::take_over`]).
     pub fn take_over(&mut self, text: &[u8], now_ms: f64) -> Result<bool, JsError> {
-        self.changing()
-            .take_over(text, now_ms as u64)
-            .map_err(err)
+        self.changing().take_over(text, now_ms as u64).map_err(err)
     }
 
     /// Drops the text of `send_id` (16 bytes) if one still waits to be
@@ -3494,6 +3492,9 @@ fn event_json(event: &Event) -> Value {
         }
         Event::DeletionKept { channel, id } => {
             json!({"type": "deletionKept", "channel": channel, "id": id})
+        }
+        Event::Stored { channel, reference } => {
+            json!({"type": "stored", "channel": channel, "ref": b64(reference)})
         }
         Event::MessageDeleted { channel, id } => {
             json!({"type": "deleted", "channel": channel, "id": id})

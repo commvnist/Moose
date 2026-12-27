@@ -510,6 +510,9 @@ pub enum Event {
     /// member's, or knows no deletions. Or it may store an edit of it that
     /// this device sent and another device's deletion couldn't name.
     DeletionKept { channel: Id, id: u64 },
+    /// The server had stored this member's message, edit or reaction before,
+    /// and this device was given it then: it doesn't come again.
+    Stored { channel: Id, reference: [u8; 16] },
     /// This identity's join or founding won't happen while it is not a
     /// member: the server refused the entry (a join beaten by another
     /// entry is first signed once more on the new head), or a founding
@@ -3498,11 +3501,7 @@ impl Engine {
             return Ok(false);
         }
         let held = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.send_id == send_id);
-        if self
-            .channels
-            .values()
-            .any(|ch| ch.outbox.iter().any(held))
-        {
+        if self.channels.values().any(|ch| ch.outbox.iter().any(held)) {
             return Ok(true);
         }
         let text = Queued::restored(text, send_id);
@@ -5762,6 +5761,13 @@ impl Engine {
                     }
                     let reference = queued.deletes[0].1;
                     self.forget_sent(channel, &reference);
+                }
+                if let Some(Outgoing::Text(queued)) = &sent
+                    && queued.deletes.is_empty()
+                    && self.channels[&channel].seen.contains(&a.id)
+                {
+                    let reference = self.reference_of(queued);
+                    self.events.push(Event::Stored { channel, reference });
                 }
                 // Stored by an earlier try, whose answer didn't arrive, and
                 // deleted since: never sent again, and shown no more.
@@ -12017,6 +12023,30 @@ mod tests {
         let done = no_longer_queued(1, &[7; 16]).encode_to_vec();
         assert!(!e.take_over(&done, T0).unwrap());
         assert!(e.take_over(b"\xff", T0).is_err());
+    }
+
+    #[test]
+    fn a_text_taken_over_that_had_arrived_before_is_said_to_be_stored() {
+        let mut r = crate::names_keys::Read::owned();
+        let (channel, now) = (r.channel, r.e.now_ms);
+        let mut left = Queued::text("left");
+        left.tried = true;
+        let reference = r.e.reference_of(&left);
+        let since = pb::QueuedSince {
+            channel,
+            text: Some(left.saved()),
+            done: false,
+        };
+        // The other engine sent it, and this one was given it.
+        r.e.channels.entry(channel).or_default().seen.insert(5);
+        assert!(r.e.take_over(&since.encode_to_vec(), now).unwrap());
+        assert!(r.send_queued(r.log().head_sequence).is_some());
+        r.accept(5, now / 1_000);
+        let events = r.e.take().1;
+        assert!(events.iter().any(|e| matches!(e,
+            Event::Stored { channel: c, reference: r } if (*c, *r) == (channel, reference))));
+        assert!(!events.iter().any(|e| matches!(e, Event::Message(_))));
+        assert!(r.e.queued().is_empty());
     }
 
     #[test]

@@ -1378,6 +1378,25 @@ test("what a tab was still sending as it closed is sent and shown by one of thos
   expect((await sends(last)).sort()).toEqual(["", "note"]);
 });
 
+test("a text taken over that this device had seen arrive, though not on the screen, doesn't stay on its way", async ({ context }) => {
+  await device(context);
+  const [one, two] = [await tab(context), await tab(context)];
+  await write(one, "note");
+  const ref = await one.worker.evaluate((room) => (globalThis as any).inside.sessionOf(room).session.texts[0].ref, ROOM);
+  await says(two, HOME, { space: "7", events: [message(1, "note", { sender: "me", ref })] });
+  // So many came after it that it left the list.
+  await two.worker.evaluate((room) => ((globalThis as any).inside.sessionOf(room).screen.messages[1] = []), ROOM);
+  await one.page.close();
+  await expect.poll(() => sends(two), { timeout: 20_000 }).toEqual(["note"]);
+  expect(await rows(two)).toEqual([["note", "on its way"]]);
+  // The server knows it again; the engine doesn't give it a second time.
+  await says(two, HOME, { space: "7", takes: "note", events: [{ type: "stored", channel: 1, ref }] });
+  expect(await rows(two)).toEqual([]);
+  await two.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await two.page.close();
+  expect(await rows(await tab(context))).toEqual([]);
+});
+
 test("what a tab sent before it closed isn't sent again by another that has it, and what it can't tell apart is shown as not sent", async ({ context }) => {
   await device(context);
   const [one, two] = [await tab(context), await tab(context)];

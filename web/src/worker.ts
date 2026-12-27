@@ -3225,6 +3225,9 @@ type EngineEvent =
   | { type: "deletionRefused"; channel: number; id: number; message: string; ask: boolean }
   | { type: "editRefused"; edit: UnsentEdit; message: string }
   | { type: "deletionKept"; channel: number; id: number }
+  /// The server had the message, edit or reaction with this `ref` before,
+  /// and this device was given it then.
+  | { type: "stored"; channel: number; ref: string }
   /// A channel's pins changed: `pins` as the list `id` (sent by `by`)
   /// gives them.
   /// `by` null, `id` 0 and no pins: the channel pins nothing yet.
@@ -3415,6 +3418,7 @@ const COMMUNITY_EVENTS = new Set([
   "deletionRefused",
   "editRefused",
   "deletionKept",
+  "stored",
   "ready",
   "changed",
   "notice",
@@ -3655,6 +3659,10 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "deletionRefused":
       case "deletionKept":
         deletionEvent(c.host, c, event);
+        changed = true;
+        break;
+      case "stored":
+        storedBefore(c.host, c, event.ref);
         changed = true;
         break;
       case "pins":
@@ -6958,6 +6966,17 @@ function settled(key: string, how: Gone) {
   keepSoon();
 }
 
+/// What waits at `where` with `ref` had arrived, though not on the screen,
+/// where its row or edit would otherwise wait for it for good.
+function storedBefore(where: string, { screen }: Keeper, ref: string) {
+  const row = screen.pending.find((p) => p.ref === ref);
+  if (row) {
+    screen.pending = screen.pending.filter((p) => p !== row);
+    settled(row.key, "arrived");
+  }
+  for (const [key, edit] of keptEdits) if (edit.sent === ref && placeOfKey(key) === where) keepEdit(key, null);
+}
+
 /// Takes the row of message `key` away here: another tab has it.
 function drop(key: string) {
   const screen = sessionOf(unsent.get(key)?.where ?? outgoing.get(key)?.where ?? "")?.screen;
@@ -8166,6 +8185,10 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
       case "deletionRefused":
       case "deletionKept":
         deletionEvent(s.key, s, event);
+        changed = true;
+        break;
+      case "stored":
+        storedBefore(s.key, s, event.ref);
         changed = true;
         break;
       case "moved":
