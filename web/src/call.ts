@@ -104,6 +104,12 @@ function microphoneOptions(deviceId?: AudioCaptureOptions["deviceId"]): AudioCap
 /// measuring interval) shows a participant as speaking.
 const SPEAKING_LEVEL = 0.01;
 const MEASURE_MS = 200;
+/// How often what came over the call's connection is counted, and after how
+/// long without a single packet it counts as gone. One that works brings some
+/// every second even with everyone muted, since the browser and the server
+/// ask each other whether they are there.
+const COUNT_MS = 500;
+const NOTHING_MS = 2_500;
 /// A participant shows as speaking this long after the last loud sample,
 /// so the sign doesn't flicker between words.
 export const SPEAKING_HOLD_MS = 800;
@@ -336,6 +342,9 @@ interface Live {
   startsCamera: LocalTrack | null;
   /// Nothing comes through, though LiveKit hasn't said so yet.
   quiet: boolean;
+  /// How many packets had come over its connection when that was last seen,
+  /// and since when none has; null where the browser doesn't count them.
+  came: { packets: number; since: number; seen: number } | null;
   /// Joined again by itself, and not yet said to be back.
   returning: boolean;
   /// Set while this call is an automatic rejoin not yet connected.
@@ -723,6 +732,7 @@ export class Calls {
       asksCamera: null,
       startsCamera: null,
       quiet: false,
+      came: null,
       returning: rejoin !== null,
       rejoin,
       tries: new RejoinTries(rejoin?.attempt ?? 0),
@@ -1587,6 +1597,7 @@ export class Calls {
       // connection; someone muted is silent without asking.
       await Promise.all([...live.meters.values()].map((m) => (count || !m.publication.isMuted) && this.read(m, count)));
       if (count) await this.readSent(live);
+      await this.countCome(live, now);
     } finally {
       live.measuring = false;
     }
@@ -1595,7 +1606,7 @@ export class Calls {
     // hears, so who may be played is checked again on every reading.
     let changed = this.gate(live);
     if (changed) this.resize(live);
-    this.listenForQuiet(live);
+    this.listenForQuiet(live, now);
     changed = this.weigh(live, now) || changed;
     changed = this.measureOwn(live, now) || changed;
     for (const p of live.state.participants) {
@@ -1620,15 +1631,36 @@ export class Calls {
     if (changed) this.changed();
   }
 
-  /// The browser misses the other side after some seconds; LiveKit says so
-  /// only when its own connection to the server gives up, which may be ten
-  /// seconds later. Until then it would look as if nobody spoke.
-  private listenForQuiet(live: Live) {
-    const { room } = live;
+  /// What this device sends over, and what it hears over: a connection each.
+  private media(live: Live) {
     const heard = [...live.meters.values()].find((m) => m.publication.track);
-    const media = live.captured?.sender ?? heard?.publication.track?.receiver;
-    const ice = media?.transport?.iceTransport?.state;
-    const gone = ice === "disconnected" || ice === "failed";
+    return [live.captured?.sender, heard?.publication.track?.receiver].filter((m) => !!m);
+  }
+
+  private async countCome(live: Live, now: number) {
+    const was = live.came;
+    if (was && now - was.seen < COUNT_MS) return;
+    let packets: number | null = null;
+    for (const media of this.media(live)) {
+      const report = await media.getStats?.().catch(() => undefined);
+      report?.forEach((entry: { type: string; packetsReceived?: number }) => {
+        if (entry.type === "transport" && entry.packetsReceived !== undefined) packets = (packets ?? 0) + entry.packetsReceived;
+      });
+    }
+    // A page that slept counted nothing meanwhile.
+    const goesOn = was !== null && packets === was.packets && now - was.seen < NOTHING_MS;
+    live.came = packets === null ? null : { packets, since: goesOn ? was.since : now, seen: now };
+  }
+
+  /// The browser misses the other side after some seconds, six or seven where
+  /// everything hangs; LiveKit says so only when its own connection to the
+  /// server gives up, which may be ten seconds later. Until then it would look
+  /// as if nobody spoke.
+  private listenForQuiet(live: Live, now: number) {
+    const { room } = live;
+    const ice = this.media(live)[0]?.transport?.iceTransport?.state;
+    const nothing = live.came !== null && now - live.came.since >= NOTHING_MS;
+    const gone = nothing || ice === "disconnected" || ice === "failed";
     if (gone && live.state.status === "connected") {
       live.quiet = true;
       this.reconnecting(live);

@@ -506,6 +506,27 @@ test("a call through which nothing comes says so before LiveKit does, and that i
   await expect.poll(() => heard(app)).toBe(true);
 });
 
+test("a call says within seconds that not a single packet comes any more, and that they do again", async ({ page }) => {
+  const app = await open(page);
+  await talking(app);
+  const come = (packets: string) =>
+    app.lk(`(lk) => { lk.packets = ${packets}; lk.microphone.sender = { transport: { iceTransport: { state: "connected" } }, getStats: async () => new Map([["t", { type: "transport", packetsReceived: lk.packets }]]) }; lk.room.state = "connected"; }` as never);
+  // A browser that doesn't count them says nothing by that.
+  await come("undefined");
+  await page.clock.runFor(6_000);
+  await expect(app.state).toHaveText("Connected");
+  await come("100");
+  await page.clock.runFor(1_800);
+  await come("101");
+  await page.clock.runFor(1_800);
+  await expect(app.state).toHaveText("Connected");
+  await page.clock.runFor(1_600);
+  await expect(app.state).toHaveText("Reconnecting…");
+  await come("102");
+  await page.clock.runFor(1_000);
+  await expect(app.state).toHaveText("Connected");
+});
+
 test("a connection too weak for the call is said to be, with less data as a way on where it can be had", async ({ page }) => {
   const app = await open(page);
   await talking(app);
