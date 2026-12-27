@@ -3205,7 +3205,9 @@ export interface Place {
 type Keeping = { place: Place; keep: KeptMessage };
 type Dropping = { place: Place; channel: number; drop: number; answers: boolean };
 type Emptying = { place: Place; channel: number; empty: number; sender: string; ref: string; hidden: boolean };
-export type Unwritten = Keeping | Dropping | Emptying;
+type Removing = Dropping | Emptying;
+export type Unwritten = Keeping | Removing;
+const removes = (each: Removing) => ("drop" in each ? each.drop : each.empty);
 /// About how many characters of those go with a save of the account: past
 /// it a save waits for the history to write some, as while a device reads
 /// many pages at once. A history that can't be written isn't waited for;
@@ -3461,8 +3463,10 @@ const OWN_FILE = 32_768;
 /// server reachable. Calls run one after another, in the order made.
 export class History {
   private work: Promise<unknown> = Promise.resolve();
-  /// Messages the next write takes.
-  private waiting: Keeping[] = [];
+  /// The messages the next write takes, and what the next removes: null
+  /// once it began, or where something handed since must come between.
+  private keeping: Keeping[] | null = null;
+  private removing: Removing[] | null = null;
   /// All that is handed over and not written, in order.
   private unkept = new Map<Unwritten, number>();
   /// What was handed and isn't in the search index yet, in order: written
@@ -3961,10 +3965,29 @@ export class History {
 
   private queue(each: Unwritten) {
     if (this.failed.length > 0) this.failed.push(each);
-    else if ("drop" in each) this.write("drop a message", () => [each], () => this.dropNow(each));
-    else if ("empty" in each) this.write("empty a deleted message", () => [each], () => this.emptyNow(each));
-    else if (this.waiting.push(each) === 1) {
-      this.write("keep messages", () => this.waiting.splice(0), (all) => this.keepNow(all));
+    else if ("keep" in each) {
+      // One removed before it is kept again must go first.
+      const again = this.removing?.some((r) => removes(r) === each.keep.id && r.channel === each.keep.channel && r.place.where === each.place.where);
+      if (this.keeping && !again) {
+        this.keeping.push(each);
+        return;
+      }
+      const all = [each];
+      [this.keeping, this.removing] = [all, null];
+      const take = () => {
+        if (this.keeping === all) this.keeping = null;
+        return all;
+      };
+      this.write("keep messages", take, (all) => this.keepNow(all));
+    } else if (this.removing) this.removing.push(each);
+    else {
+      const all = [each];
+      this.removing = all;
+      const take = () => {
+        if (this.removing === all) this.removing = null;
+        return all;
+      };
+      this.write("remove deleted messages", take, (all) => this.removeNow(all));
     }
   }
 
@@ -4085,37 +4108,6 @@ export class History {
     this.hand([{ place, channel, drop: id, answers: true }]);
   }
 
-  private async dropNow({ place, channel, drop: id, answers }: Dropping): Promise<() => Promise<void>> {
-    await this.follow();
-    if (!answers) {
-      const k: Key = [place.where, place.root, channel, id];
-      await this.remove(IDBKeyRange.only(k));
-      return () => this.index.removed([k]);
-    }
-    // Edits and reactions come after the message they name.
-    const range = IDBKeyRange.bound([place.where, place.root, channel, id], [place.where, place.root, channel, Infinity]);
-    const rows: Row[] = [];
-    await transaction(this.db, "readonly", async (tx) => {
-      let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range));
-      while (cursor) {
-        rows.push(cursor.value as Row);
-        cursor.continue();
-        cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
-      }
-    });
-    const kept = await this.open(rows);
-    const ref = kept.find((m) => m.id === id)?.ref;
-    const naming = kept.filter(
-      // Where the message itself has aged out, anything naming its id
-      // goes: a row whose ref matches no kept message is never shown.
-      (m) => (m.edit?.target === id || m.reaction?.target === id) && (ref === undefined || m.targetRef === ref),
-    );
-    for (const each of [id, ...naming.map((m) => m.id)]) {
-      await this.remove(IDBKeyRange.only([place.where, place.root, channel, each]));
-    }
-    return () => Promise.resolve();
-  }
-
   /// Leaves of the kept message `id` only its place (`emptied`), and drops
   /// the kept edits and reactions naming it, when `sender` sent it and
   /// `ref` is its own; `done` hears whether it was so kept.
@@ -4125,26 +4117,85 @@ export class History {
     this.hand([each]);
   }
 
-  private async emptyNow(each: Emptying): Promise<() => Promise<void>> {
-    const { place, channel, empty: id, sender, ref, hidden } = each;
+  /// Does what `all` say, in their order and in one write: after a long time
+  /// away there may be thousands, and each write waits for the disk.
+  private async removeNow(all: Removing[]): Promise<() => Promise<void>> {
     await this.follow();
-    const at = (message: number): Key => [place.where, place.root, channel, message];
-    const [kept] = await this.open(await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(at(id))));
-    const its = kept?.sender === sender && kept.ref === ref;
-    const told = async () => this.emptying.get(each)?.(its);
-    if (!its || (kept.deleted && (kept.hidden ?? false) === hidden)) return told;
-    const later = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(at(id), at(Infinity), true));
-    for (const m of await this.open(later)) {
-      if ((m.edit?.target ?? m.reaction?.target) === id && m.targetRef === ref) await this.remove(IDBKeyRange.only(at(m.id)));
+    const channels = new Map<string, Removing[]>();
+    for (const each of all) {
+      const name = channelName(each.place, each.channel);
+      const its = channels.get(name);
+      if (its) its.push(each);
+      else channels.set(name, [each]);
     }
-    const message = emptied(kept, hidden);
-    const sealed = await seal(this.key, message, at(id));
-    const { dropped } = await this.put([{ k: at(id), t: filedAt(kept.serverTime), ...sealed, n: sealed.data.byteLength + 64, ...noted(message), bare: true }]);
+    const gone: Key[] = [];
+    const left: { k: Key; message: KeptMessage }[] = [];
+    const told: (() => void)[] = [];
+    for (const its of channels.values()) {
+      const [{ place, channel }] = its;
+      const at = (id: number): Key => [place.where, place.root, channel, id];
+      const kept = await this.found(place, channel, [...new Set(its.map(removes))]);
+      const going = new Set<number>();
+      const emptying = new Set<number>();
+      /// The ref of each whose edits and reactions go too. Where the message
+      /// itself has aged out, anything naming its id goes: a row whose ref
+      /// matches no kept message is never shown.
+      const naming = new Map<number, string | undefined>();
+      for (const each of its) {
+        const id = removes(each);
+        const m = kept.get(id);
+        if ("drop" in each) {
+          if (each.answers) naming.set(id, m?.ref ?? naming.get(id));
+          going.add(id);
+          kept.delete(id);
+          continue;
+        }
+        const is = m?.sender === each.sender && m.ref === each.ref;
+        told.push(() => this.emptying.get(each)?.(is));
+        if (!is || (m.deleted && (m.hidden ?? false) === each.hidden)) continue;
+        naming.set(id, each.ref);
+        emptying.add(id);
+        kept.set(id, emptied(m, each.hidden));
+      }
+      // Edits and reactions come after the message they name.
+      let after: Key | null = naming.size > 0 ? at([...naming.keys()].reduce((least, id) => Math.min(least, id))) : null;
+      while (after) {
+        const rows: Row[] = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(after, at(Infinity), true), REKEY_BATCH);
+        for (const m of await this.open(rows)) {
+          const target = m.edit?.target ?? m.reaction?.target;
+          if (target === undefined || !naming.has(target)) continue;
+          const ref = naming.get(target);
+          if (ref === undefined || m.targetRef === ref) going.add(m.id);
+        }
+        after = rows.length < REKEY_BATCH ? null : rows[rows.length - 1].k;
+      }
+      for (const id of going) gone.push(at(id));
+      for (const id of emptying) if (!going.has(id)) left.push({ k: at(id), message: kept.get(id)! });
+    }
+    const rows = await Promise.all(
+      left.map(async ({ k, message }): Promise<Writing> => {
+        const sealed = await seal(this.key, message, k);
+        return { k, t: filedAt(message.serverTime), ...sealed, n: sealed.data.byteLength + 64, ...noted(message), bare: true };
+      }),
+    );
+    const { dropped } = rows.length + gone.length > 0 ? await this.put(rows, gone) : { dropped: [] };
     return async () => {
-      await told();
-      await this.index.added([{ k: at(id), message, replaced: true }]);
-      await this.index.removed(dropped);
+      for (const tell of told) tell();
+      await this.index.added(left.map((each) => ({ ...each, replaced: true })));
+      await this.index.removed([...gone, ...dropped]);
     };
+  }
+
+  /// The messages `ids` of `channel` kept at `place`, by id.
+  private async found(place: Place, channel: number, ids: number[]): Promise<Map<number, KeptMessage>> {
+    const found = new Map<number, KeptMessage>();
+    for (let i = 0; i < ids.length; i += REKEY_BATCH) {
+      const rows = await transaction(this.db, "readonly", (tx) =>
+        Promise.all(ids.slice(i, i + REKEY_BATCH).map((id) => request<Row | undefined>(tx.objectStore(MESSAGES).get([place.where, place.root, channel, id])))),
+      );
+      for (const m of await this.open(rows.filter((row) => row !== undefined))) found.set(m.id, m);
+    }
+    return found;
   }
 
   /// Deletes the messages of `places` that disappear and are due by the time
@@ -4461,6 +4512,8 @@ export class History {
 
   /// Drops every message kept for `where`, under any root.
   forget(where: string) {
+    // What comes of it later isn't forgotten.
+    [this.keeping, this.removing] = [null, null];
     for (const each of this.unkept.keys()) if (each.place.where === where) this.unkept.delete(each);
     for (const all of [this.unindexed, ...this.searching]) for (const each of all) if (each.place.where === where) all.delete(each);
     this.failed = this.failed.filter((each) => this.unkept.has(each));
@@ -4481,6 +4534,7 @@ export class History {
   /// Drops every message: another account's, before one made here, which
   /// goes on under `signIn`.
   clear(signIn: string | undefined): Promise<void> {
+    [this.keeping, this.removing] = [null, null];
     this.unkept.clear();
     for (const all of [this.unindexed, ...this.searching]) all.clear();
     this.failed = [];
@@ -4662,11 +4716,11 @@ export class History {
     return (await openRows(this.key, rows, this.older)).sort((a, b) => a.id - b.id);
   }
 
-  /// Puts `rows`, then drops the oldest while more than the limit is kept.
+  /// Deletes `gone` and puts `rows`, then drops the oldest while more than the limit is kept.
   /// Where the browser's own quota is reached first, the oldest tenth goes
   /// and the write is tried once more. Answers the rows that replaced one
   /// kept under their key (as JSON) and the keys of those dropped.
-  private async put(rows: Writing[], retried = false): Promise<{ replaced: Set<string>; dropped: Key[] }> {
+  private async put(rows: Writing[], gone: Key[] = [], retried = false): Promise<{ replaced: Set<string>; dropped: Key[] }> {
     const replaced = new Set<string>();
     const dropped: Key[] = [];
     try {
@@ -4675,6 +4729,13 @@ export class History {
         const store = tx.objectStore(MESSAGES);
         const meta = tx.objectStore(META);
         let bytes = await bytesIn(meta);
+        for (const k of gone) {
+          for (const kind of [FILE, FILES]) meta.delete(linkRange(kind, k));
+          const old = await request<Row | undefined>(store.get(k));
+          if (!old) continue;
+          bytes -= old.n;
+          store.delete(k);
+        }
         for (const { links = [], bare, ...row } of rows) {
           const old = await request<Row | undefined>(store.get(row.k));
           if (old && bare) for (const kind of [FILE, FILES]) meta.delete(linkRange(kind, row.k));
@@ -4691,7 +4752,8 @@ export class History {
         }
         bytes = await this.dropOldest(store, bytes, this.limit, dropped);
         countBytes(meta, bytes);
-        // The copy beside the account goes once they are here.
+        // The copy beside the account goes once they are here, and what was
+        // deleted is counted there as gone.
       }, "strict");
       return { replaced, dropped };
     } catch (error) {
@@ -4699,10 +4761,10 @@ export class History {
       // the disk, each time would cost another tenth.
       if (retried || !isFull(error)) throw error;
       // Pictures can be fetched again, messages can't.
-      if (await this.dropFiles()) return this.put(rows);
+      if (await this.dropFiles()) return this.put(rows, gone);
       if (this.failures > 0) throw error;
       const freed = await this.dropOldestTenth();
-      const again = await this.put(rows, true);
+      const again = await this.put(rows, gone, true);
       return { replaced: again.replaced, dropped: [...freed, ...again.dropped] };
     }
   }
@@ -4736,7 +4798,14 @@ export class History {
     return bytes;
   }
 
+  /// Written through to the disk, as the account counts it as done; nothing
+  /// is written where nothing is there, as it is asked for again and again.
   private async remove(range: IDBKeyRange): Promise<void> {
+    const files = (kind: string) => IDBKeyRange.bound([kind, ...range.lower], [kind, ...range.upper, []]);
+    const some = await transaction(this.db, "readonly", (tx) =>
+      Promise.all([tx.objectStore(MESSAGES).getKey(range), tx.objectStore(META).getKey(files(FILES)), tx.objectStore(META).getKey(files(FILE))].map((r) => request<unknown>(r))),
+    );
+    if (some.every((key) => key === undefined)) return;
     await transaction(this.db, "readwrite", async (tx) => {
       await this.checkGeneration(tx);
       const meta = tx.objectStore(META);
@@ -4749,8 +4818,8 @@ export class History {
         cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
       }
       countBytes(meta, bytes);
-      for (const kind of [FILE, FILES]) meta.delete(IDBKeyRange.bound([kind, ...range.lower], [kind, ...range.upper, []]));
-    });
+      for (const kind of [FILE, FILES]) meta.delete(files(kind));
+    }, "strict");
   }
 
   /// Whether messages of `place` are kept that disappear.
