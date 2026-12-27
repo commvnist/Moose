@@ -313,10 +313,10 @@ export default async () => {
   }
 };
 /// The document after a key change, which isn't empty, is another identity's:
-/// the one a test names (`published`).
+/// the one a test names (`published`), with what else it says.
 export const identity_of = (document?: Uint8Array) => {
-  const identity = document?.length ? ((globalThis as { published?: string }).published ?? "me, new keys") : "me";
-  return JSON.stringify({ identity, hex: identity });
+  const identity = document?.length ? "me, new keys" : "me";
+  return JSON.stringify({ identity, hex: identity, ...(document?.length ? (globalThis as { published?: object }).published : {}) });
 };
 /// Says what a test has the document say (`documents`, by its text), and
 /// counts itself (`documentsRead`), both where the worker's code can reach.
@@ -371,4 +371,29 @@ export const merge_entries = (one: string, other: string, key: string) => {
   const at = (e?: Record<string, any>) => (e ? Math.max(e.addedAt ?? 0, e.removedAt ?? 0) : -1);
   for (const e of [...JSON.parse(one), ...JSON.parse(other)]) if (at(e) > at(all.get(e[key]))) all.set(e[key], e);
   return JSON.stringify([...all.values()]);
+};
+
+export const names_meant = (typed: string) => JSON.stringify([typed]);
+export const new_device = () => JSON.stringify({ deviceSeed: "seed", deviceKey: "device" });
+export class PasswordRegistration {
+  request = "a request";
+  finish() {
+    return JSON.stringify({ upload: "an upload", exportKey: "an export key" });
+  }
+  free() {}
+}
+/// A recovery key's public half names it.
+export const recovery_public = (key: string) => {
+  if (!key.startsWith("key ")) throw new Error("not a recovery key");
+  return `public ${key}`;
+};
+export const recovery_order = () => "an order";
+export const wrap_for_recovery = () => "AAAA";
+export const unwrap_for_recovery = () => "a vault key";
+export const recovery_account = (key: string, home: string, name: string, identity: string, number: number) =>
+  readable({ by: key, home, name, identity, number });
+export const recovery_account_read = (key: string, said: string) => {
+  const { by, forged, ...account } = readAgain(said);
+  if (forged) throw new Error("nobody said so");
+  return JSON.stringify(by === key ? account : null);
 };

@@ -486,6 +486,8 @@ export function SignInRecovery({
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /// Why the server's word alone says that the account is theirs.
+  const [doubt, setDoubt] = useState<string | null>(null);
   const ready = name.trim() && recovery.trim() && password;
   async function signIn(event: FormEvent) {
     event.preventDefault();
@@ -493,12 +495,14 @@ export function SignInRecovery({
     setBusy(true);
     setError(null);
     try {
-      await client.request({ op: "signInRecovery", name, recovery, password, inviteCode });
+      await client.request({ op: "signInRecovery", name, recovery, password, inviteCode, anyway: doubt !== null });
       onDone();
     } catch (e) {
       if (onStopped(e)) return;
       setBusy(false);
-      setError((e as Error).message);
+      const { message } = e as Error;
+      if (e instanceof WorkerError && e.code === "UNCONFIRMED") setDoubt(message);
+      else setError(message);
     }
   }
   return (
@@ -507,7 +511,10 @@ export function SignInRecovery({
         <span>Your name here</span>
         <input
           value={name}
-          onChange={(e) => setName(e.target.value)}
+          onChange={(e) => {
+            setName(e.target.value);
+            setDoubt(null);
+          }}
           placeholder={`you@${location.hostname}`}
           autoComplete="username"
           readOnly={fixed}
@@ -516,7 +523,16 @@ export function SignInRecovery({
       </label>
       <label>
         <span>Recovery key</span>
-        <input value={recovery} onChange={(e) => setRecovery(e.target.value)} autoComplete="off" spellCheck={false} disabled={busy} />
+        <input
+          value={recovery}
+          onChange={(e) => {
+            setRecovery(e.target.value);
+            setDoubt(null);
+          }}
+          autoComplete="off"
+          spellCheck={false}
+          disabled={busy}
+        />
       </label>
       <label>
         <span>New password</span>
@@ -532,9 +548,10 @@ export function SignInRecovery({
         <PasswordHint id="recovered-password-hint" password={password} names={[name]} />
       </label>
       <SuggestPassword password={password} names={[name]} disabled={busy} onSuggest={setPassword} />
+      {doubt && <Notice kind="warning">{doubt}</Notice>}
       {error && <Notice kind="error">{error}</Notice>}
       <button className="primary" type="submit" disabled={busy || !ready}>
-        {busy ? "Signing in…" : "Sign in"}
+        {busy ? "Signing in…" : doubt ? "Sign in anyway" : "Sign in"}
       </button>
       <button type="button" className="link" onClick={onBack} disabled={busy}>
         Sign in another way

@@ -3225,6 +3225,72 @@ test("what was written to rid the files of an old key goes though there is no ro
   await expect.poll(() => filler(false)).toBe(0);
 });
 
+for (const [what, said, more, goes] of [
+  ["the account it was made for", {}, {}, "on"],
+  ["another account than the one it was made for", { identity: "another" }, {}, "isn't the account"],
+  ["one that nobody with the key named", { forged: true }, {}, "isn't the account"],
+  ["one nothing names", null, {}, "UNCONFIRMED"],
+  ["one nothing names, which the person takes", null, { anyway: true }, "on"],
+  ["one an earlier recovery key named", { by: "key before" }, {}, "UNCONFIRMED"],
+  ["one named for another server", { home: "b.example" }, {}, "UNCONFIRMED"],
+  ["one of another name", { name: "bob" }, {}, "UNCONFIRMED"],
+] as const) {
+  test(`a recovery key given ${what} ${goes === "on" ? "sets a password" : "sets nothing"}`, async ({ context }) => {
+    const app = await tab(context);
+    const after = await app.worker.evaluate(
+      async ([said, more]) => {
+        const g = globalThis as any;
+        const sealed = (of: unknown) => btoa(JSON.stringify(of)).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+        const items = [
+          { item: "wrap/recovery", ciphertext: "AAAA", version: 1 },
+          { item: "identity", ciphertext: sealed(JSON.stringify({ identitySeed: "seed", document: "" })), version: 1 },
+          ...(said ? [{ item: "wrap/recovery/identity", ciphertext: sealed({ by: "key one", home: location.hostname, name: "ada", identity: "device", number: 1, ...said }), version: 1 }] : []),
+        ];
+        const asked: string[] = [];
+        g.fetch = async (url: string, init: RequestInit = {}) => {
+          const { pathname } = new URL(url, "http://home.example");
+          asked.push(pathname);
+          if (pathname.endsWith("/recovery/login/start")) return Response.json({ ceremony: "c", challenge: "AA" });
+          if (pathname.endsWith("/recovery/login/finish")) return Response.json({ token: "t", name: "ada" });
+          if (pathname === "/v1/account/vault" && init.method === "GET") return Response.json({ items });
+          return Response.json({ message: "closed" }, { status: 503 });
+        };
+        const why = await g.inside.serve({ op: "signInRecovery", name: "ada", recovery: "key one", password: "correct horse battery staple", ...more }).then(
+          () => "signed in",
+          (e: any) => `${e.code ?? ""} ${e.message}`,
+        );
+        return { why, sets: asked.includes("/v1/account/password/change/start") };
+      },
+      [said, more] as const,
+    );
+    expect(after.sets).toBe(goes === "on");
+    if (goes !== "on") expect(after.why).toContain(goes);
+  });
+}
+
+test("a recovery key just typed says which account it is for, once", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [] }, {});
+  const said = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    g.documents = { AQ: { recovery: "public key one" } };
+    g.inside.saved().identity = JSON.stringify({ document: "AQ" });
+    const { fetch } = g;
+    const said: any[] = [];
+    g.fetch = async (url: string, init: RequestInit = {}) => {
+      if (String(url).includes("/id/")) return new Response(new Uint8Array([1]));
+      if (String(url).endsWith("/v1/account/vault/wrap/recovery/identity"))
+        said.push(JSON.parse(atob(JSON.parse(init.body as string).ciphertext.replaceAll("-", "+").replaceAll("_", "/"))));
+      return fetch(url, init);
+    };
+    await g.inside.lockToRecovery("key other");
+    await g.inside.lockToRecovery();
+    const before = said.length;
+    for (let i = 0; i < 2; i++) await g.inside.lockToRecovery("key one");
+    return { before, said: said.map(({ number, ...rest }) => ({ ...rest, dated: number > 1 })), here: location.hostname };
+  });
+  expect(said).toEqual({ before: 0, said: [{ by: "key one", home: said.here, name: "ada", identity: "me", dated: true }], here: said.here });
+});
+
 test("a profile just saved isn't replaced by an answer from before", async ({ context }) => {
   await device(context);
   const app = await tab(context);

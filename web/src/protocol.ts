@@ -53,6 +53,9 @@ export interface Handover {
   /// Member keys (the vault's `members`), so a community the account took
   /// part in under one admits the move.
   members?: MemberEntry[];
+  /// What the recovery key's holder says of the account, for its new home
+  /// (the vault's `wrap/recovery/identity`), where the key was at hand.
+  recoverySays?: string;
   /// Its device asks for a PIN or a passkey, which stays with that page.
   locked?: true;
   /// Notifications are on in the Android app, which shows them for the new
@@ -370,7 +373,9 @@ export type Request =
     }
   | { op: "signInPassword"; name: string; password: string; inviteCode?: string }
   /// Signs in with the recovery key, as typed, and sets `password`.
-  | { op: "signInRecovery"; name: string; recovery: string; password: string; inviteCode?: string }
+  /// `anyway`: though the server doesn't show that it is the key's account
+  /// (`UNCONFIRMED`).
+  | { op: "signInRecovery"; name: string; recovery: string; password: string; inviteCode?: string; anyway?: boolean }
   /// Makes this device's account again, with the same keys, at a home that
   /// went back to before it was made. Answers its new address where its
   /// name was taken.
