@@ -43,7 +43,10 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, requests: () => requests, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
+globalThis.inside = { goneThread, homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
+/// Requests that wait, that the home was asked of a move, and an account a
+/// link sent.
+Object.assign(inside, { waits: (r) => (requests = r), requests: () => requests, moveAsked: () => (moveAsked = true), sent: (a) => (sentAgain = a) });
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -2413,6 +2416,32 @@ test("a connection whose server no longer answers is closed and made again", asy
   expect(await asks(false)).toEqual({ waited: 1, closed: true });
 });
 
+test("a call that is back asks at once whether its server still answers, on what may be another network", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const tells = (back: boolean) =>
+    app.worker.evaluate(
+      async ([home, back]) => {
+        const g = globalThis as any;
+        const socket = g.sockets.findLast((s: any) => s.host === home);
+        socket.readyState = 1;
+        const { setTimeout: wait } = g;
+        const waits: (() => void)[] = [];
+        g.setTimeout = (act: () => void, ms: number) => (ms === 10_000 ? waits.push(act) : wait(act, ms));
+        g.inside.conns.get(home).session.call_room = () => {};
+        await g.inside.serve({ op: "callRoom", where: home, channel: 1, devices: [], back });
+        await new Promise((done) => wait(done, 100));
+        for (const over of waits) over();
+        g.setTimeout = wait;
+        return { waited: waits.length, closed: socket.closed === true };
+      },
+      [HOME, back] as const,
+    );
+  expect(await tells(false)).toEqual({ waited: 0, closed: false });
+  expect(await tells(true)).toEqual({ waited: 1, closed: true });
+});
+
 test("a connection that still sends what waits isn't taken for a dead one", async ({ context }) => {
   await device(context);
   const app = await tab(context);
@@ -2589,6 +2618,108 @@ test("what a community followed at another server says is kept, and its threads,
   await expect.poll(() => connections(next, HUB)).toBe(1);
   await says(next, HUB, { space: "9", events: [{ type: "changed" }] });
   await expect.poll(() => seen(next)).toEqual(["first", "second"]);
+});
+
+test("a file added in a thread stays that thread's, and goes with no message elsewhere", async ({ context }) => {
+  await device(context, true);
+  const app = await tab(context);
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  await says(app, HUB, { space: "9", events: [message(5, "first")] });
+  const went = await app.worker.evaluate(async (home) => {
+    const { serve, uploadsFor } = (globalThis as any).inside;
+    const file = new File([new Uint8Array([0xff, 0xd8, 0xff, 0xfe, 0, 4, 71, 80, 0xff, 0xda, 0, 3, 1, 9, 9, 9, 0xff, 0xd9])], "p.jpg", { type: "image/jpeg" });
+    const id = await serve({ op: "attach", community: home, channel: 1, root: 5, file });
+    const roots = () => uploadsFor(home).map((u: any) => u.root);
+    const added = roots();
+    const send = (key: string, thread?: object) =>
+      serve({ op: "send", community: home, key, channel: 1, text: "with it", files: [id], ...(thread ? { thread } : {}) }).then(() => "sent", (e: Error) => e.message);
+    const elsewhere = [await send("k1"), await send("k2", { id: 6, hash: "h6" })];
+    // Made anew with its hidden data, it is the thread's still.
+    await serve({ op: "cleanUploads", ids: [id], clean: false });
+    return { added, elsewhere, anew: roots(), there: await send("k3", { id: 5, hash: "h5" }) };
+  }, HOME);
+  expect(went).toMatchObject({ added: [5], elsewhere: Array(2).fill("Those files belong to another conversation."), anew: [5] });
+  // It may be on its way to the server still.
+  expect(went.there).not.toContain("another conversation");
+});
+
+/// The first message of the open thread in the community at home, where it is
+/// here; what the page hears of its being gone; and what the engine there was
+/// asked: threads, and messages by id.
+const openThread = ({ worker }: Tab, root: number) =>
+  worker.evaluate(
+    ([home, root]) => {
+      const { conns, goneThread } = (globalThis as any).inside;
+      const c = conns.get(home);
+      const { messages, loaded } = c.screen;
+      const m = [...(messages[1] ?? []), ...(loaded[1] ?? [])].find((m: any) => m.id === root);
+      const { threads, asked } = c.community.session;
+      return { text: m?.text ?? null, gone: goneThread(c), threads, asked };
+    },
+    [HOME, root] as const,
+  );
+
+test("a thread open as its engine breaks and starts again is fetched again, though it began long ago", async ({ context }) => {
+  await device(context, true);
+  const app = await tab(context);
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  const many = Array.from({ length: 60 }, (_, i) => message(i + 1, `message ${i + 1}`));
+  await says(app, HUB, { space: "9", events: [...many, { type: "ready", channel: 1 }] });
+  await ask(app, { op: "switch", host: HOME });
+  await expect
+    .poll(() => app.worker.evaluate(async (where) => (await (globalThis as any).inside.kept().newest({ where, root: "root 9" }, 100)).messages.length, HOME))
+    .toBe(60);
+  await ask(app, { op: "openThread", channel: 1, root: 1 });
+  expect(await openThread(app, 1)).toMatchObject({ text: "message 1", gone: null, threads: [1] });
+  const before = await connections(app, HUB);
+  await says(app, HUB, { space: "9", breaks: "taking" });
+  await expect.poll(() => connections(app, HUB)).toBe(before + 1);
+  // What this device kept of it shows before the server answers.
+  await expect.poll(() => openThread(app, 1)).toMatchObject({ text: "message 1", gone: null });
+  await says(app, HUB, { space: "9", events: [{ type: "ready", channel: 1 }] });
+  await expect.poll(() => openThread(app, 1)).toMatchObject({ text: "message 1", gone: null, threads: [1] });
+  await says(app, HUB, { space: "9", events: [{ type: "deleted", channel: 1, id: 1, sender: "bea", ref: "r1" }] });
+  await expect.poll(() => openThread(app, 1)).toMatchObject({ gone: "1:1" });
+  // Left, it is looked after no more; another's end doesn't end it.
+  await ask(app, { op: "openThread", channel: 1, root: 60 });
+  await ask(app, { op: "closeThread", community: HOME, channel: 1, root: 1 });
+  const root = () => app.worker.evaluate((home) => (globalThis as any).inside.conns.get(home).thread?.root ?? null, HOME);
+  expect(await root()).toBe(60);
+  await ask(app, { op: "closeThread", community: HOME, channel: 1, root: 60 });
+  expect(await root()).toBeNull();
+});
+
+test("a thread whose first message isn't here is asked for, and is gone only once the server twice has none", async ({ context }) => {
+  await device(context, true);
+  const app = await tab(context);
+  await expect.poll(() => connections(app, HUB)).toBe(1);
+  await says(app, HUB, { space: "9", events: [message(9, "newest"), { type: "ready", channel: 1 }] });
+  await ask(app, { op: "switch", host: HOME });
+  const answer = (newest: number | null, ...more: unknown[]) => says(app, HUB, { space: "9", events: [...more, { type: "historyRead", channel: 1, newest }] });
+  await ask(app, { op: "openThread", channel: 1, root: 3 });
+  await expect.poll(() => openThread(app, 3)).toEqual({ text: null, gone: null, threads: [3], asked: [[3]] });
+  // There, though this device can't open it.
+  await answer(3);
+  await ask(app, { op: "openThread", channel: 1, root: 4 });
+  await expect.poll(() => openThread(app, 4)).toEqual({ text: null, gone: null, threads: [3, 4], asked: [[3], [4]] });
+  await answer(4, message(4, "from long ago"));
+  await expect.poll(() => openThread(app, 4)).toMatchObject({ text: "from long ago", gone: null });
+  await ask(app, { op: "openThread", channel: 1, root: 5 });
+  await expect.poll(() => openThread(app, 5)).toMatchObject({ asked: [[3], [4], [5]] });
+  await answer(null);
+  await expect.poll(() => openThread(app, 5)).toMatchObject({ gone: null, asked: [[3], [4], [5], [5]] });
+  await answer(null);
+  await expect.poll(() => openThread(app, 5)).toMatchObject({ gone: "1:5" });
+  // A file that waits in it goes as it is left, and one in another stays.
+  const waiting = await app.worker.evaluate(async (home) => {
+    const { serve, uploadsFor } = (globalThis as any).inside;
+    for (const root of [4, 5]) await serve({ op: "attach", community: home, channel: 1, root, file: new File(["x"], "a.txt", { type: "text/plain" }) });
+    const roots = () => uploadsFor(home).map((u: any) => u.root);
+    const before = roots();
+    await serve({ op: "closeThread", community: home, channel: 1, root: 5 });
+    return [before, roots()];
+  }, HOME);
+  expect(waiting).toEqual([[4, 5], [4]]);
 });
 
 test("a community read from a copy goes back to its server, however often that couldn't be reached", async ({ context }) => {
@@ -3272,7 +3403,7 @@ test("a recovery key just typed says which account it is for, once", async ({ co
   const app = await amongFriends(context, { friends: [] }, {});
   const said = await app.worker.evaluate(async () => {
     const g = globalThis as any;
-    g.documents = { AQ: { recovery: "public key one" } };
+    g.documents = { AQ: { recovery: "public of key one" } };
     g.inside.saved().identity = JSON.stringify({ document: "AQ" });
     const { fetch } = g;
     const said: any[] = [];
@@ -3987,4 +4118,128 @@ test("one job that fails as the app starts isn't taken for the app not starting"
   await worker.evaluate(() => new Promise<void>((done) => setTimeout(() => (setTimeout(done, 50), (globalThis as any).nothing.here))));
   await holder.evaluate(() => (globalThis as any).free());
   expect(await answer).toBe("opened");
+});
+
+test("what a person confirms is what they were shown, or nothing is done", async ({ context }) => {
+  const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
+  const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
+  const doubt = { address: "bea@there.example", name: "Bea", held: { key: key(1), recovery: "" }, seen: { key: key(2), recovery: "" }, from: { kind: "home" }, at: 1, shown: true };
+  await device(context, false, { recovery: "K1", recoveryMadeAt: Date.now(), keyDoubts: [doubt] });
+  const app = await tab(context);
+  const look = <T>(of: string): Promise<T> => app.worker.evaluate((of) => (0, eval)(`(${of})`)((globalThis as any).inside), of);
+
+  // Two keys, of which another has come meanwhile.
+  await expect(ask(app, { op: "keyDoubtDone", address: doubt.address, held: hex(1), seen: hex(3) })).rejects.toThrow("has just changed");
+  expect(await look("(i) => !!i.saved().keyDoubts[0].done")).toBe(false);
+  await ask(app, { op: "keyDoubtDone", address: doubt.address, held: hex(1), seen: hex(2) });
+  expect(await look("(i) => !!i.saved().keyDoubts[0].done")).toBe(true);
+
+  // A friend request whose place another took.
+  await look(`(i) => void i.waits([{ id: 5, identity: "${key(4)}", hex: "${hex(4)}", address: "eve@there.example", name: "Eve", sentAt: 1 }])`);
+  await expect(ask(app, { op: "answerRequest", id: 5, identity: hex(1), accept: true })).rejects.toThrow("another request by now");
+  expect(await look("(i) => i.requests().length")).toBe(1);
+
+  // An account that another link sent.
+  await look(`(i) => void i.sent({ token: "t", name: "mallory", vaultKey: "v" })`);
+  await expect(ask(app, { op: "linkUse", address: "ada@here.example" })).rejects.toThrow("Start linking again.");
+
+  // The recovery key, changed since it was shown.
+  await app.worker.evaluate(() => void ((globalThis as any).documents = { "": { recovery: "public of K2" }, moved: { version: 2, address: "ada@new.example", devices: [{ device: "device" }] } }));
+  await expect(ask(app, { op: "recoverySaved", key: "K1" })).rejects.toThrow("isn't your recovery key any more");
+  expect(await look("(i) => i.saved().recovery")).toBe("K1");
+
+  // A move to another place than the one asked about.
+  await look(`(i) => { i.saved().heardMove = "moved"; i.moveAsked(); }`);
+  await expect(ask(app, { op: "followMove", heard: true, address: "ada@old.example", removed: false })).rejects.toThrow("has just changed");
+  await expect(ask(app, { op: "followMove", heard: true, address: "ada@new.example", removed: true })).rejects.toThrow("has just changed");
+  expect(await look("(i) => [i.saved().heardMove, i.saved().moveMine ?? false]")).toEqual(["moved", false]);
+});
+
+test("what a person confirms as they were shown it is done", async ({ context }) => {
+  const key = (n: number) => Buffer.alloc(32, n).toString("base64url");
+  const hex = (n: number) => Buffer.alloc(32, n).toString("hex");
+  await device(context, false, {
+    ...{ identity: JSON.stringify({ document: "", identitySeed: "seed" }), recovery: "K1", recoveryMadeAt: Date.now() },
+    // A friend before, whose conversation goes on.
+    friends: [{ identity: key(4), address: "eve@here.example", name: "Eve", dm: ROOM, addedAt: 1, removedAt: 2 }],
+  });
+  const app = await tab(context);
+  const look = <T>(of: string): Promise<T> => app.worker.evaluate((of) => (0, eval)(`(${of})`)((globalThis as any).inside), of);
+  await app.worker.evaluate(
+    ([key, hex]) => {
+      const g = globalThis as any;
+      const own = { recovery: "public of K1", devices: [{ device: "device", label: "", issuedAt: 1 }] };
+      g.documents = { "": own, moved: { ...own, version: 2, address: "ada@new.example" } };
+      g.people = { eve: { identity: key, hex, name: "Eve", address: "eve@here.example", version: 1, held: { key, recovery: "" } } };
+      g.marks = true;
+      g.asked = [];
+      g.fetch = async (path: string, how: RequestInit = {}) => {
+        const asked = `${how.method ?? "GET"} ${path}`;
+        g.asked.push(asked);
+        if (asked === "GET /.well-known/moose/id/eve") return new Response("eve");
+        if (asked === "GET /v1/account/vault") return Response.json({ items: g.items });
+        if (asked === `PUT /v1/inbox/contacts/${key}` || /^DELETE \/v1\/inbox\/\d+$/.test(asked) || asked === "PUT /v1/account/session") return new Response(null, { status: 204 });
+        throw new TypeError("offline");
+      };
+      g.inside.saved().token = "a session";
+    },
+    [key(4), hex(4)] as const,
+  );
+  const asked = () => app.worker.evaluate(() => (globalThis as any).asked as string[]);
+
+  // Two friend requests: one refused, one taken.
+  const eve = `identity: "${key(4)}", hex: "${hex(4)}", address: "eve@here.example", name: "Eve", sentAt: 1`;
+  await look(`(i) => void i.waits([{ id: 5, identity: "${key(3)}", hex: "${hex(3)}", address: "dan@here.example", name: "Dan", sentAt: 1 }, { id: 6, ${eve} }])`);
+  await ask(app, { op: "answerRequest", id: 5, identity: hex(3), accept: false });
+  expect(await look("(i) => i.requests().map((r) => r.id)")).toEqual([6]);
+  await ask(app, { op: "answerRequest", id: 6, identity: hex(4), accept: true });
+  expect(await look("(i) => i.requests().length")).toBe(0);
+  expect(await look("(i) => i.saved().friends.map((f) => [f.identity, f.removedAt ?? null])")).toEqual([[key(4), null]]);
+  expect(await asked()).toEqual(expect.arrayContaining(["DELETE /v1/inbox/5", `PUT /v1/inbox/contacts/${key(4)}`, "DELETE /v1/inbox/6"]));
+
+  // The recovery key as it is, with the space a paste leaves around it.
+  await ask(app, { op: "recoverySaved", key: " K1 " });
+  expect(await look("(i) => i.saved().recovery")).toBe(null);
+
+  // The account a link sent, to a device that is signed out of it.
+  await look(`(i) => {
+    globalThis.items = i.sealedLists("v", { identitySeed: "seed", document: "", list: [], friends: [], conversations: [] }, "a seed");
+    i.sent({ token: "another session", name: "ada", vaultKey: "v" });
+  }`);
+  await ask(app, { op: "linkUse", address: await look<string>("() => `ada@${location.host}`") });
+  expect(await look("(i) => [i.saved().token, i.saved().vaultKey]")).toEqual(["another session", "v"]);
+
+  // The move they were asked about; then the same, asked of what this device
+  // already followed and nobody vouched for.
+  await look(`(i) => { i.saved().heardMove = "moved"; i.moveAsked(); }`);
+  await ask(app, { op: "followMove", heard: true, address: "ada@new.example", removed: false });
+  const moved = "(i) => [i.saved().heardMove ?? null, i.saved().moveMine ?? false, JSON.parse(i.saved().identity).document]";
+  expect(await look(moved)).toEqual([null, true, "moved"]);
+  await look("(i) => void delete i.saved().moveMine");
+  await ask(app, { op: "followMove", heard: false, address: "ada@new.example", removed: false });
+  expect(await look(moved)).toEqual([null, true, "moved"]);
+});
+
+test("a new device signs in to the account a link sent it, as shown", async ({ context }) => {
+  const app = await loaded(context);
+  const used = await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    await g.inside.serve({ op: "init" });
+    const own = { address: `ada@${location.hostname}`, devices: [{ device: "device", label: "", issuedAt: 1 }] };
+    g.documents = { "": own, AQID: own };
+    const items = g.inside.sealedLists("a vault key", { identitySeed: "seed", document: "", list: [], friends: [], conversations: [] }, "a seed").map((i: object) => ({ version: 1, ...i }));
+    g.fetch = async (path: string) => {
+      if (path === "/v1/account/vault") return Response.json({ items });
+      if (path === "/.well-known/moose/id/ada") return new Response(Uint8Array.of(1, 2, 3));
+      throw new TypeError("offline");
+    };
+    const linked = { token: "t", name: "ada", vaultKey: "a vault key" };
+    await g.inside.store().saveSigningIn({ deviceSeed: "s", deviceKey: "device", certificate: "c", certified: "ada", linked });
+    const shown = `ada@${location.host}`;
+    const other = await g.inside.serve({ op: "linkUse", address: "mallory@here.example" }).then(() => "used", (e: Error) => e.message);
+    const before = !!g.inside.saved();
+    await g.inside.serve({ op: "linkUse", address: shown });
+    return { other, before, token: g.inside.saved().token, waits: await g.inside.store().loadSigningIn() };
+  });
+  expect(used).toEqual({ other: "Start linking again.", before: false, token: "t", waits: null });
 });

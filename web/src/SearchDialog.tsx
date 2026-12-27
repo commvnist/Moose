@@ -2,7 +2,7 @@
 // looked, and where else to look.
 
 import { Fragment, useEffect, useRef, useState } from "react";
-import { time } from "./dates";
+import { iso, time } from "./dates";
 import { fileName } from "./clean";
 import type { FoundMessage, SearchReply } from "./protocol";
 import { segments, terms } from "./search";
@@ -109,7 +109,7 @@ export function SearchDialog({
                     <strong>{hit.relayed ?? hit.name}</strong>
                     {hit.relayed && <small className="muted">relayed by {hit.name}</small>}
                     {from && <span className="muted">{from}</span>}
-                    <time className="muted" dateTime={new Date(hit.serverTime * 1000).toISOString()}>
+                    <time className="muted" dateTime={iso(hit.serverTime)}>
                       {time(hit.serverTime)}
                     </time>
                     {hit.pending && <small className="muted">{hit.pending.failed ? "Not sent" : "Sending…"}</small>}

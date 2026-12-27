@@ -114,6 +114,9 @@ export interface CallState {
   talking: boolean;
   /// This device's microphone hears speech while it isn't sending.
   mutedSpeech: boolean;
+  /// The connection has been too poor for the call for a while; it "saves" if
+  /// this device can send less data than it does.
+  weak: "saves" | "plain" | null;
   /// The browser refused to play the call's sound until the person clicks.
   audioBlocked: boolean;
   /// Every track in the room, this device's own included, is published

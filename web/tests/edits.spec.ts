@@ -171,4 +171,17 @@ test("an edit made offline shows as on its way and goes later, and one then refu
   await editing(ben).press("Enter");
   await expect(editing(ben)).toHaveCount(0);
   await expect(row(ada, "the squashes are in").getByText("(edited)")).toBeVisible({ timeout: 30_000 });
+
+  // Pressed twice before the first is through, a change is made once, and
+  // nothing says that it wasn't.
+  const card = ada.getByRole("dialog", { name: "Ben" });
+  await ada.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /Ben/ }).click();
+  await card.getByRole("button", { name: "Time out…" }).click();
+  await ada.getByRole("dialog", { name: /Time out/ }).getByRole("button", { name: /^Time out/ }).click();
+  const end = card.getByRole("button", { name: "End timeout" });
+  await expect(end).toBeVisible({ timeout: 30_000 });
+  await end.evaluate((button: HTMLButtonElement) => (button.click(), button.click()));
+  await expect(card.getByRole("button", { name: "Time out…" })).toBeVisible({ timeout: 30_000 });
+  await ada.waitForTimeout(1_000);
+  expect(await card.locator(".notice").allTextContents()).toEqual([]);
 });

@@ -2,7 +2,7 @@
 // messages of their own, and are folded into the messages they name.
 
 import type { ChatMessage, CustomEmoji, LinkPreview } from "./protocol";
-import { replyCount } from "./threads";
+import { replyCounts } from "./threads";
 
 /// One reaction under a message: the emoji and who chose it.
 export interface Reacted {
@@ -68,7 +68,7 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
   for (const m of list) if (!m.reaction && !m.edit) byId.set(m.id, m);
   const gone = (m: ChatMessage) => !!m.deleted || (!!m.deleting && online);
   const edits = new Map<number, ChatMessage>();
-  const reactions = new Map<number, Map<string, { emoji: string; custom?: CustomEmoji; who: string[] }>>();
+  const reactions = new Map<number, Map<string, { emoji: string; custom?: CustomEmoji; who: Set<string> }>>();
   // A reaction, edit or reply names its message by id and by ref, so a
   // server that answers the id with another message moves none of them.
   const named = (id: number, ref: string | undefined) => {
@@ -83,18 +83,20 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
       if (blocked.has(m.sender)) continue;
       const { target, emoji, custom, remove } = m.reaction;
       if (!named(target, m.targetRef)) continue;
-      const on = reactions.get(target) ?? new Map<string, { emoji: string; custom?: CustomEmoji; who: string[] }>();
+      const on = reactions.get(target) ?? new Map<string, { emoji: string; custom?: CustomEmoji; who: Set<string> }>();
       reactions.set(target, on);
       const key = custom ? `${emoji}|${custom.image}` : emoji;
-      const entry = on.get(key) ?? { emoji, custom, who: [] };
-      entry.who = entry.who.filter((w) => w !== m.sender);
-      if (!remove) entry.who.push(m.sender);
-      if (entry.who.length > 0) on.set(key, entry);
+      const entry = on.get(key) ?? { emoji, custom, who: new Set<string>() };
+      // Whoever reacts again comes last.
+      entry.who.delete(m.sender);
+      if (!remove) entry.who.add(m.sender);
+      if (entry.who.size > 0) on.set(key, entry);
       else on.delete(key);
     }
   }
   const current = (m: ChatMessage) => edits.get(m.id) ?? m;
-  const rows = [...byId.values()].filter((m) => !gone(m) || (!m.hidden && !m.thread && replyCount(m, list) > 0));
+  let counts: Map<number, number> | undefined;
+  const rows = [...byId.values()].filter((m) => !gone(m) || (!m.hidden && !m.thread && (counts ??= replyCounts(list)).has(m.id)));
   return rows.map((m) => {
     if (gone(m)) {
       return { message: m, current: m, text: "", emoji: [], previews: [], edited: false, held: null, reactions: [], gone: true };
@@ -115,8 +117,8 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
         key,
         emoji: r.emoji,
         ...(r.custom ? { custom: r.custom } : {}),
-        who: r.who,
-        mine: me !== undefined && r.who.includes(me),
+        who: [...r.who],
+        mine: me !== undefined && r.who.has(me),
       })),
       gone: false,
     };

@@ -16,6 +16,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { Part } from "../ErrorBoundary";
 import { ChevronRightIcon } from "../icons";
 import { ask } from "./ask";
 import { useBack } from "./back";
@@ -153,7 +154,11 @@ function SectionPane({
         {section.name}
       </h3>
       <Frame value={{ shown, foot, changed }}>
-        <div className="stack">{section.body}</div>
+        <div className="stack">
+          <Part what={`the page ${section.name}`} reset={section.id}>
+            {section.body}
+          </Part>
+        </div>
       </Frame>
     </section>
   );

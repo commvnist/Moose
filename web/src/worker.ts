@@ -250,7 +250,7 @@ import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./mo
 import { P } from "./permissions";
 import { noAnswer, refusalOf } from "./refusal";
 import { SignIns, type Ordered } from "./signins";
-import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
+import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -1873,6 +1873,7 @@ function emptyScreen(host: string): Screen {
     former: {},
     badges: {},
     loaded: {},
+    goneThread: null,
     pins: {},
     pending: [],
     uploads: [],
@@ -2023,8 +2024,19 @@ interface Conn extends Wakeful {
   /// Moves to this server under way: it stays open for them, also between
   /// two questions.
   movesHere: number;
+  /// The thread the page shows, by its first message.
+  thread: OpenThread | null;
   /// A move of this community signed and not yet landed or refused.
   moveSigned: ((refused: { message: string; again: boolean } | null) => void) | null;
+}
+
+interface OpenThread {
+  channel: number;
+  root: number;
+  /// Its first message as last seen: a session made anew begins without it.
+  seen?: Pick<ChatMessage, "sender" | "ref" | "sentAt" | "serverTime" | "disappearsAfter" | "received">;
+  /// Its server, asked for it, had it no more.
+  missing?: boolean;
 }
 
 type ReplicaAnswer = Extract<EngineEvent, { type: "replicaProgress" } | { type: "replicaRefused" }>;
@@ -2618,6 +2630,7 @@ function pushNow() {
     host: active,
     servers,
     uploads: uploadsFor(active),
+    goneThread: c ? goneThread(c) : null,
     inviteLink: standing ? linkFor(withNames(standing, screen.view)) : null,
     ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active, ownsIt(screen.view)).message } : {}),
     callCheck: saved?.servers[active]?.callCheck === true,
@@ -3552,6 +3565,11 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
       case "ready":
         if (!screen.ready.includes(event.channel)) screen.ready.push(event.channel);
         void fetchPinned(c, event.channel);
+        // What came in it meanwhile, too.
+        if (c.thread?.channel === event.channel) {
+          engineOf(c)?.load_thread(event.channel, c.thread.root);
+          void fetchThread(c);
+        }
         changed = true;
         break;
       case "uploadReady":
@@ -3914,6 +3932,81 @@ async function fetchPinned(c: Conn, channel: number) {
   if (rest.length === 0 || !c.screen.ready.includes(channel)) return;
   for (const id of rest) wanted.add(`${c.host}#${channel}:${id}`);
   session.load_messages(channel, JSON.stringify(rest));
+  flush(c);
+}
+
+/// Whether the server has no message `id` of `channel` any more, asked for it
+/// as `session` stands. Only an empty page says so: one that this device can't
+/// open is there all the same. Asked twice, as an empty page may be the answer
+/// to something else asked before.
+async function goneAtServer(c: Conn, session: Session, channel: number, id: number): Promise<boolean> {
+  for (let time = 0; time < 2; time++) {
+    const empty = await new Promise<boolean>((resolve) => {
+      const done = (is: boolean) => {
+        clearTimeout(timer);
+        readers.delete(heard);
+        resolve(is);
+      };
+      const heard = (at: string, of: number, newest: number | null) => {
+        if (at === c.host && of === channel && (newest === null || newest === id)) done(newest === null);
+      };
+      const timer = setTimeout(() => done(false), ASKED_WAIT_MS);
+      readers.add(heard);
+      wanted.add(`${c.host}#${channel}:${id}`);
+      session.load_messages(channel, JSON.stringify([id]));
+      flush(c);
+    });
+    if (!empty || engineOf(c) !== session) return false;
+  }
+  return true;
+}
+
+const threadRoot = (c: Conn, { channel, root }: OpenThread) =>
+  [...(c.screen.messages[channel] ?? []), ...(c.screen.loaded[channel] ?? [])].find((m) => m.id === root);
+
+/// Brings the first message of the open thread where it isn't here: what this
+/// device kept, with no connection too, or else from the server once the
+/// channel can be read. A session made anew begins with the newest messages.
+async function fetchThread(c: Conn) {
+  const { thread } = c;
+  const session = engineOf(c);
+  if (!thread || !session) return;
+  const { channel, root } = thread;
+  await c.keptShown;
+  const still = () => c.thread === thread && engineOf(c) === session && !threadRoot(c, thread) && !c.dropped.has(`${channel}:${root}`);
+  const place = placeOf(c.host, c);
+  if (still() && place && history) {
+    const [m] = await history.some(place, channel, [root]).catch(() => []);
+    if (m && !m.disappeared && still()) {
+      const held = session.held(m.sender, channel, m.title ?? "", m.text) ?? null;
+      if (showBeside(c.host, c.screen, { ...m, held })) push();
+    }
+  }
+  if (c.thread === thread && engineOf(c) === session) readingOf(c.host, c, channel)?.open(root);
+  if (!still() || !c.screen.ready.includes(channel)) return;
+  if ((await goneAtServer(c, session, channel, root)) && still()) {
+    thread.missing = true;
+    push();
+  }
+}
+
+/// The open thread where its first message is known to be deleted or over.
+function goneThread(c: Conn): string | null {
+  const { thread } = c;
+  if (!thread) return null;
+  const { channel, root } = thread;
+  const m = threadRoot(c, thread);
+  if (m) {
+    thread.missing = false;
+    thread.seen = { sender: m.sender || thread.seen?.sender || "", ref: m.ref ?? thread.seen?.ref, sentAt: m.sentAt, serverTime: m.serverTime, disappearsAfter: m.disappearsAfter, received: m.received };
+  }
+  const { seen } = thread;
+  const gone = m
+    ? !!(m.deleted || m.disappeared || m.deleting)
+    : !!thread.missing ||
+      c.dropped.has(`${channel}:${root}`) ||
+      (!!seen && ((!!seen.ref && (isDeleted(seen.sender, seen.ref) || memory().hidden.has(deletionKey(seen.sender, seen.ref)))) || !!isOver(c, seen)));
+  return gone ? `${channel}:${root}` : null;
 }
 
 /// Messages asked for by id as this device may keep them without their time,
@@ -5123,6 +5216,7 @@ function newConn(host: string, into = conns, key = host): Conn {
     community: null,
     keeping: [],
     movesHere: 0,
+    thread: null,
     moveSigned: null,
   };
   into.set(key, c);
@@ -5198,6 +5292,7 @@ function start(c: Conn, session: Session, fromSnapshot = false) {
     showEdits(c.host, c.screen, session);
   }
   showKept(c.host, c);
+  void fetchThread(c);
   if (c.socket) {
     const old = c.socket;
     c.socket = null;
@@ -7007,7 +7102,7 @@ async function retrySend(key: string) {
   try {
     // By the name it was to go by: the file of one that can't be cleaned has
     // its own.
-    const files = sent.files.map((u) => ({ ...newUpload(u.where, u.channel, u.file, u.pixels), name: u.name }));
+    const files = sent.files.map((u) => ({ ...newUpload(u.where, u.channel, u.root, u.file, u.pixels), name: u.name }));
     await Promise.all(files.map((u) => putUpload(u)));
     // It arrived meanwhile, or was removed.
     if (outgoing.get(key) !== sent) return;
@@ -7027,6 +7122,8 @@ interface Upload {
   id: string;
   where: string;
   channel: number;
+  /// The thread it was added in.
+  root?: number;
   name: string;
   type: string;
   size: number;
@@ -7087,6 +7184,7 @@ function uploadsFor(where: string): UploadChip[] {
     .map((u) => ({
       id: u.id,
       channel: u.channel,
+      ...(u.root !== undefined ? { root: u.root } : {}),
       ...unplaced(u),
       sent: u.sent,
       total: u.total,
@@ -7140,14 +7238,19 @@ function uploadAnswered(
   answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token } : { message: event.message, lost: !reaches(where) });
 }
 
+/// The names of the files that wait in the same field as `u`.
+const besides = (u: Upload) =>
+  [...uploads.values()].filter((o) => o !== u && o.where === u.where && o.channel === u.channel && o.root === u.root).map((o) => o.name);
+
 let uploadsBegun = 0;
 
-function newUpload(where: string, channel: number, file: File, pixels?: Upload["pixels"], clean = false, batch: string = crypto.randomUUID()): Upload {
+function newUpload(where: string, channel: number, root: number | undefined, file: File, pixels?: Upload["pixels"], clean = false, batch: string = crypto.randomUUID()): Upload {
   const keys = JSON.parse(attachment_keys()) as { key: string; secret: string; readHash: string };
   return {
     id: crypto.randomUUID(),
     where,
     channel,
+    ...(root !== undefined ? { root } : {}),
     name: file.name || "file",
     type: file.type,
     size: file.size,
@@ -7196,9 +7299,9 @@ function refused(u: Upload): TooLarge {
 
 /// Starts sealing and uploading `file`, without its hidden data where `clean`;
 /// answers its id at once.
-async function attach(where: string, channel: number, file: File, pixels: Upload["pixels"], clean: boolean, batch?: string): Promise<string> {
+async function attach(where: string, channel: number, root: number | undefined, file: File, pixels: Upload["pixels"], clean: boolean, batch?: string): Promise<string> {
   if (!sessionOf(where)) throw new Problem("Not connected yet.");
-  const u = newUpload(where, channel, file, pixels, clean, batch);
+  const u = newUpload(where, channel, root, file, pixels, clean, batch);
   // Said at once, before minutes go into reading all of it: not of one that
   // may be small enough once its hidden data is out.
   if (tooLarge(u) && (!clean || !(await mayShrink(file)))) throw refused(u);
@@ -7217,13 +7320,12 @@ function cleanUpload(id: string, clean: boolean, batch?: string) {
   if (was.known && was.hidden !== "goes" && was.hidden !== "stuck") {
     was.clean = clean;
     if (was.hidden === "stays-camera") {
-      const taken = [...uploads.values()].filter((o) => o !== was && o.where === was.where && o.channel === was.channel).map((o) => o.name);
-      was.name = clean ? plainName(was.chosen, cameraKind(was.chosen), taken) : was.chosen.name;
+      was.name = clean ? plainName(was.chosen, cameraKind(was.chosen), besides(was)) : was.chosen.name;
     }
     return push();
   }
   // Its place in the message stays.
-  const u = { ...newUpload(was.where, was.channel, was.chosen, was.pixels, clean, batch), id, ...(was.hidden ? { hidden: "goes" as const } : {}) };
+  const u = { ...newUpload(was.where, was.channel, was.root, was.chosen, was.pixels, clean, batch), id, ...(was.hidden ? { hidden: "goes" as const } : {}) };
   uploads.set(id, u);
   abandon(was);
   push();
@@ -7247,16 +7349,15 @@ async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
   if (gone()) return true;
   u.known = true;
   if (found === null) return true;
-  const taken = () => [...uploads.values()].filter((o) => o !== u && o.where === u.where && o.channel === u.channel).map((o) => o.name);
   if (typeof found === "string") {
     u.hidden = found === "author" ? "stays-author" : "stays-camera";
     // Its name goes at least: it often is the time.
-    if (found === "camera" && u.clean) u.name = plainName(u.chosen, cameraKind(u.chosen), taken());
+    if (found === "camera" && u.clean) u.name = plainName(u.chosen, cameraKind(u.chosen), besides(u));
     return true;
   }
   u.hidden = "goes";
   if (!u.clean) return true;
-  u.name = plainName(u.chosen, found, taken());
+  u.name = plainName(u.chosen, found, besides(u));
   push();
   let file: File;
   try {
@@ -14297,11 +14398,13 @@ async function linkKept(): Promise<{ address: string } | null> {
 
 /// As the new device: signs in to the account a link sent, once the
 /// person confirmed it. A failure keeps it, so trying again finishes.
-async function linkUse(inviteCode?: string) {
-  if (saved) return linkAgain();
+/// `address`: the account they confirmed. An older link may have been
+/// answered since, by whoever saw it.
+async function linkUse(address: string, inviteCode?: string) {
+  if (saved) return linkAgain(address);
   const device = await pendingDevice();
   const account = device.linked;
-  if (!account) throw new Problem("Start linking again.");
+  if (!account || linkedAddress(account).address !== address) throw new Problem("Start linking again.", account ? "LINK_ENDED" : undefined);
   const listed = await authed(account.token, "GET", "/v1/account/vault");
   if (listed.status === 401) {
     if (device.certificate) {
@@ -14322,9 +14425,9 @@ async function linkUse(inviteCode?: string) {
 
 /// As a device that kept its account and is signed out of it: signs in to it
 /// again with what a link sent, keeping everything it has.
-async function linkAgain() {
+async function linkAgain(address: string) {
   const account = sentAgain;
-  if (!saved || !account) throw new Problem("Start linking again.");
+  if (!saved || !account || linkedAddress(account).address !== address) throw new Problem("Start linking again.");
   const listed = await authed(account.token, "GET", "/v1/account/vault");
   if (listed.status === 401) {
     sentAgain = null;
@@ -15687,8 +15790,18 @@ function saidHeld() {
 }
 
 /// The person says that they saved the recovery key: nothing of it stays.
-async function recoverySaved() {
+async function recoverySaved(key: string) {
   if (!saved) return;
+  // Changed since it was shown: the one they saved opens nothing any more.
+  let is: string | null = null;
+  try {
+    is = recovery_public(key.trim());
+  } catch {
+    // Not a key at all.
+  }
+  if (is !== info(keysOf(saved).document).recovery) {
+    throw new Problem("This isn't your recovery key any more: it was changed since. Close this and save the new one.");
+  }
   dropRecovery();
   recoveryChannel.postMessage(info(keysOf(saved).document).recovery);
   try {
@@ -16638,6 +16751,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       else if (request.op === "callRoom") at.session.call_room(request.channel, JSON.stringify(request.devices), Date.now());
       else at.session.leave_call(request.channel, Date.now());
       at.flush();
+      // The call's own connection broke and is back, so the network may be
+      // another: the browser doesn't always say so, and without the server
+      // the call gets no new keys.
+      if (request.op === "callRoom" && request.back) sayWhere(() => true, ANSWER_BACK_MS);
       return null;
     }
     case "callNote": {
@@ -16773,7 +16890,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "preview": {
       const host = request.host ? parseHost(request.host) : location.host;
-      if (!host) throw new Problem("That isn't an invite link.");
+      if (!host) throw new Problem("That isn't an invite link.", "MALFORMED");
       const { code, names } = splitInvite(request.inviteCode);
       const ask = async (at: string) => {
         const preview = await api<{ name: string; member_count: number; sealed_name?: string }>(
@@ -17011,7 +17128,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         // A file chosen for it that is gone (failed, or removed in another
         // tab) never lets the rest go without it.
         if (files.length < asked.length) throw new Problem("A file chosen for this message is gone. Attach it again, or send without it.");
-        if (files.some((u) => u.where !== where || u.channel !== request.channel)) {
+        if (files.some((u) => u.where !== where || u.channel !== request.channel || u.root !== request.thread?.id)) {
           throw new Problem("Those files belong to another conversation.");
         }
         if (files.some((u) => !u.blob || u.sent < u.total || u.put)) {
@@ -17142,6 +17259,19 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       readingOf(active, c, request.channel)?.open(request.root);
       session.load_thread(request.channel, request.root);
       flush(c);
+      c.thread = { channel: request.channel, root: request.root };
+      push();
+      void fetchThread(c);
+      return null;
+    }
+    case "closeThread": {
+      const c = conns.get(request.community);
+      // Another may have been opened since.
+      if (c?.thread?.channel !== request.channel || c.thread.root !== request.root) return null;
+      // Nobody gets back to one that is gone: what waits there would for ever.
+      if (goneThread(c)) for (const u of [...uploads.values()]) if (u.where === c.host && u.channel === request.channel && u.root === request.root) dropUpload(u);
+      c.thread = null;
+      push();
       return null;
     }
     case "setPins": {
@@ -17185,7 +17315,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await keepDrafts(request.drafts);
       return null;
     case "attach":
-      return attach(writtenAt(request), request.channel, request.file, request.size, request.clean ?? true, request.batch);
+      return attach(writtenAt(request), request.channel, request.root, request.file, request.size, request.clean ?? true, request.batch);
     case "cleanUploads": {
       const batch = crypto.randomUUID();
       for (const id of request.ids) cleanUpload(id, request.clean, batch);
@@ -17214,20 +17344,22 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return linkFor(friendLink(saved!.home, address.slice(0, address.lastIndexOf("@")), me.identity));
     }
     case "keyDoubtNumbers": {
-      const doubt = keyChecks.open(request.address);
+      const doubt = doubtShown(request);
       if (!doubt || !me) return null;
       const number = (held: HeldKey) => (JSON.parse(contact_check(me!.identity, held.key)) as { number: string }).number;
       return { held: number(doubt.held), seen: number(doubt.seen) };
     }
     case "keyDoubtHome": {
       // Which of the two their home gives now.
-      const doubt = keyChecks.open(request.address);
+      const doubt = doubtShown(request);
       const now = doubt && (await answerOf(request.address, true).catch(() => null));
       return !now ? "away" : now.identity === doubt.seen.key ? "seen" : now.identity === doubt.held.key ? "held" : "other";
     }
-    case "keyDoubtDone":
-      keyChecks.done(request.address);
+    case "keyDoubtDone": {
+      const doubt = doubtShown(request);
+      if (doubt) keyChecks.done(request.address, doubt.held.key, doubt.seen.key);
       return null;
+    }
     case "keyChangeSeen": {
       const identity = b64OfHex(request.identity);
       if (identity) keyChangeSeen(identity);
@@ -17431,7 +17563,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         throw new Problem(`${who.name} is already your friend.`);
       }
       const theirs = requests.find((r) => r.identity === who.identity);
-      if (theirs) return serve({ op: "answerRequest", id: theirs.id, accept: true, anyway: request.anyway });
+      if (theirs) return serve({ op: "answerRequest", id: theirs.id, identity: theirs.hex, accept: true, anyway: request.anyway });
       await nobodyElse(who, request.anyway === true);
       await allow(who.identity, false);
       saved.asked[who.identity] = { address: who.address, name: who.name, at: Date.now() };
@@ -17443,6 +17575,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (!saved || !me) throw new Problem("Make an account first.");
       const request_ = requests.find((r) => r.id === request.id);
       if (!request_) throw new Problem("That request was already answered.");
+      if (request_.hex !== request.identity) throw new Problem("That is another request by now. Look at your requests again.");
       // Read now: a pass during the lookups below may swap the map.
       const theyHost = requestHosts.get(request_.id) ?? false;
       if (request.accept) {
@@ -17962,7 +18095,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "linkKept":
       return await linkKept();
     case "linkUse":
-      await linkUse(request.inviteCode);
+      await linkUse(request.address, request.inviteCode);
       return null;
     case "linkDecline":
       await linkDecline();
@@ -18134,12 +18267,17 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return await fromBefore(request.claim);
     case "followMove": {
       if (!saved) return null;
-      const heard = saved.heardMove;
-      if (heard && heardScreen()?.removed) {
+      const asked = request.heard ? heardScreen() : { address: movedTo()?.address, removed: false };
+      if (asked?.address !== request.address || asked.removed !== request.removed) {
+        throw new Problem("What this device heard of your account has just changed. Look at the question again.");
+      }
+      // The other one, if both were heard, is still to be asked about.
+      const heard = request.heard && saved.heardMove;
+      if (heard && asked.removed) {
         await removed();
         return null;
       }
-      delete saved.heardMove;
+      if (heard) delete saved.heardMove;
       saved.moveMine = true;
       if (heard) await adopt(heard, "own");
       else void tellHome();
@@ -18160,7 +18298,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         connect(c);
       }
       if (!request.wait) return null;
-      return { leads: (await enter(request.host)) === request.door, known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
+      const leads = (await enter(request.host)) === request.door;
+      return { leads, refused: isRefused(request.host, request.door), known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
     }
     case "linkTo": {
       const hidden = await isHidden(request.host);
@@ -18186,11 +18325,21 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     case "recoveryOpen":
       return await openRecovery(request.by);
     case "recoverySaved": {
-      await recoverySaved();
+      await recoverySaved(request.key);
       push();
       return null;
     }
   }
+}
+
+/// The open doubt a page shows, if it is still the one it shows: what a
+/// person answers about two keys counts for no others.
+function doubtShown({ address, held, seen }: { address: string; held: string; seen: string }) {
+  const doubt = keyChecks.open(address);
+  if (doubt && (hexOf(doubt.held.key) !== held || hexOf(doubt.seen.key) !== seen)) {
+    throw new Problem(`What is known of ${doubt.name}'s keys has just changed. Close this and look again.`);
+  }
+  return doubt;
 }
 
 /// What people are told of a failure that has no sentence of the app's.

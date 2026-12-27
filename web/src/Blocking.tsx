@@ -2,7 +2,7 @@
 // in the place of what they send. The worker keeps who is blocked
 // (worker.ts, "Blocking people").
 
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect } from "react";
 import { calls } from "./calls/live";
 import { silence } from "./callVolume";
 import { date } from "./dates";
@@ -10,6 +10,7 @@ import { BanIcon } from "./icons";
 import { Setting } from "./Manage";
 import type { Screen } from "./protocol";
 import { client } from "./session";
+import { sliceOf } from "./slice";
 import { Avatar } from "./ui/Avatar";
 import { ask } from "./ui/ask";
 import { say } from "./ui/Notice";
@@ -31,7 +32,7 @@ function blockedKeys(): ReadonlySet<string> {
 client.onScreen(() => silence(blockedKeys()));
 
 /// Every key this account blocked, hex, as members are named.
-export const useBlocked = () => useSyncExternalStore(client.subscribeScreen, blockedKeys);
+export const useBlocked = sliceOf(blockedKeys);
 
 const failed = (e: unknown) => say(e instanceof Error ? e.message : String(e));
 

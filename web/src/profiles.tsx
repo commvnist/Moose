@@ -78,8 +78,9 @@ export class Profiles {
 }
 
 export function useProfile(profiles: Profiles, address: string | undefined): Shown | null {
-  const all = useSyncExternalStore(profiles.subscribe, profiles.snapshot);
-  return address ? (all[address] ?? null) : null;
+  // Its own alone: a page may show thousands of people, and theirs come one
+  // after another.
+  return useSyncExternalStore(profiles.subscribe, () => (address && profiles.snapshot()[address]) || null);
 }
 
 /// Someone's status line, as `line` shows it, and their profile's description,

@@ -141,6 +141,19 @@ const store = localSettings<VoiceSettings>("moose.voice", (saved) => {
   };
 });
 
+/// Captures by `ask` on the device chosen, or on the system's default while
+/// that isn't connected. It is asked for as the only one that will do: one
+/// merely preferred Chromium passes over for the default.
+export async function onDevice<T>(chosen: string | null, ask: (deviceId?: { exact: string }) => Promise<T>): Promise<T> {
+  if (!chosen) return ask();
+  try {
+    return await ask({ exact: chosen });
+  } catch (e) {
+    if (!["OverconstrainedError", "NotFoundError"].includes((e as Error).name)) throw e;
+    return ask();
+  }
+}
+
 export const voiceSettings = store.get;
 export const setVoiceSettings = store.set;
 export const useVoiceSettings = store.use;

@@ -16,7 +16,7 @@ let ways: typeof import("../src/ways");
 /// request.
 interface Server {
   doors: string[];
-  before?(path: string, init: RequestInit): Promise<void> | void;
+  before?(path: string, init: RequestInit): Promise<Response | void> | Response | void;
   asked: string[];
 }
 const servers = new Map<string, Server>();
@@ -41,7 +41,8 @@ test.beforeAll(async () => {
     const there = servers.get(host);
     if (!there) throw new TypeError("away");
     there.asked.push(`${init.method ?? "GET"} ${pathname}`);
-    await there.before?.(pathname, init);
+    const first = await there.before?.(pathname, init);
+    if (first) return first;
     const door = pathname.match(/^\/([0-9a-f]{32})\//)?.[1];
     if (door && there.doors.includes(door)) return new Response(pathname.endsWith("/enter") ? null : "ok", { status: pathname.endsWith("/enter") ? 204 : 200 });
     if (init.mode === "no-cors") return new Response("");
@@ -111,6 +112,23 @@ test("an answer without end breaks off, and a file is read by its own size", asy
   } finally {
     global.fetch = fetch;
   }
+});
+
+test("a door isn't turned down by a server that is asked too often to say", async () => {
+  const host = "often.example";
+  let busy = true;
+  server(host, [FIRST], () => (busy ? new Response("", { status: 429 }) : undefined));
+  await ways.offer(host, FIRST);
+  expect(await ways.enter(host)).toBeNull();
+  expect(ways.isRefused(host, FIRST)).toBe(false);
+  server("firm.example", []);
+  await ways.offer("firm.example", FIRST);
+  expect(await ways.enter("firm.example")).toBeNull();
+  expect(ways.isRefused("firm.example", FIRST)).toBe(true);
+  busy = false;
+  const later = Date.now() + 10 * 60_000;
+  Date.now = () => later;
+  expect(await ways.enter(host)).toBe(FIRST);
 });
 
 test("what a wall turned away is sent through the new door", async () => {

@@ -6759,6 +6759,45 @@ async fn two_members_in_a_call_share_its_frame_keys() {
     both_in_call(&mut owner_peer, &mut bob_peer, voice).await;
 }
 
+/// Bob's app joined anew, or only LiveKit lost him for a moment: his place in
+/// the group stands, and an app joined anew has nothing of it.
+#[tokio::test]
+async fn who_comes_back_to_a_call_at_once_is_in_its_group_without_a_wait() {
+    let (_server, _owner, mut a, _bob, mut b, voice) = call_with_bob().await;
+    let mut shared = both_in_call(&mut a, &mut b, voice).await;
+    let room = [a.device_key(), b.device_key()];
+    for anew in [true, false, true] {
+        println!("the app joined anew: {anew}");
+        a.room(voice, &room[..1]);
+        a.run_for(Duration::from_millis(200)).await;
+        if anew {
+            let now = b.clock();
+            b.engine.leave_call(voice, now);
+            alongside(&mut a, b.join_call(voice)).await;
+        }
+        (a.events.clear(), b.events.clear());
+        a.room(voice, &room);
+        b.room(voice, &room);
+        let began = std::time::Instant::now();
+        let (epoch, keys) = alongside(&mut a, b.keys_for(voice, &room)).await;
+        let same = alongside(&mut b, a.keys_for(voice, &room)).await;
+        assert_eq!(same, (epoch, keys));
+        assert!(epoch > shared);
+        // Where it still has the keys, the app goes on with them meanwhile.
+        let without = |e: &Event| matches!(e, Event::CallKeys { keys, .. } if keys.is_empty());
+        assert!(anew || !b.events.iter().any(without));
+        assert!(began.elapsed() < Duration::from_millis(moose_client::ADD_WAIT_MS / 2));
+        shared = epoch;
+        // And that is all: nobody is added again and again.
+        alongside(&mut a, b.run_for(Duration::from_secs(4))).await;
+        let after = |p: &Peer| {
+            let keys = |e: &Event| matches!(e, Event::CallKeys { epoch, .. } if *epoch > shared);
+            p.events.iter().any(keys)
+        };
+        assert!(!after(&a) && !after(&b));
+    }
+}
+
 #[tokio::test]
 async fn a_device_the_room_does_not_list_is_never_added() {
     let (server, _owner, mut owner_peer, _bob, mut bob_peer, voice) = call_with_bob().await;

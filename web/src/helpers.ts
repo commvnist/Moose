@@ -108,7 +108,9 @@ export type HelperTrouble = "unverified" | "changed" | "runs" | "gone";
 export interface HelpersScreen {
   /// Those who can give the account back; null where none can.
   set: {
-    friends: { identity: string; name: string; address: string; trouble: HelperTrouble | null; dropsAt: number | null }[];
+    /// Which choice of them this is.
+    of: string;
+    friends: { slot: number; identity: string; name: string; address: string; trouble: HelperTrouble | null; dropsAt: number | null }[];
     needed: number;
     /// When a device had all of it dropped (Unix ms).
     dropsAt: number | null;
@@ -166,7 +168,8 @@ export type HelpersRequest =
   /// `recovery` empty: the one this device still has.
   | { do: "choose"; friends: string[]; recovery: string; alone: boolean }
   /// `slot` null: all of them. Without a recovery key it takes 7 days.
-  | { do: "drop"; slot: number | null; recovery: string | null }
+  /// `set`: the choice (`HelpersScreen.set.of`) the page shows them of.
+  | { do: "drop"; set: string; slot: number | null; recovery: string | null }
   | { do: "undo" }
   | { do: "stop" }
   /// Somebody is about to help that friend.
@@ -404,11 +407,12 @@ export class Helpers {
     return {
       set: live
         ? {
+            of: held.set!,
             friends: slots.map(([slot, dropsAt]) => {
               const f = chosen?.friends[slot] ?? { identity: "", name: "A friend", address: "" };
               const now = friends.find((x) => x.identity === f.identity);
               const trouble = !chosen ? null : now ? host.trouble(now) : "gone";
-              return { ...f, name: now?.name ?? f.name, trouble, dropsAt: ms(dropsAt) };
+              return { ...f, slot, name: now?.name ?? f.name, trouble, dropsAt: ms(dropsAt) };
             }),
             needed: held.needed,
             dropsAt: ms(held.drops_at),
@@ -461,7 +465,7 @@ export class Helpers {
       case "choose":
         return this.choose(request.friends, request.recovery, request.alone);
       case "drop":
-        return this.drop(request.slot, request.recovery);
+        return this.drop(request.set, request.slot, request.recovery);
       case "undo":
       case "stop":
         await this.host.refusal(await this.host.account("POST", `/v1/account/helpers/${request.do}`));
@@ -552,9 +556,11 @@ export class Helpers {
     await this.read();
   }
 
-  private async drop(slot: number | null, recovery: string | null) {
+  private async drop(set: string, slot: number | null, recovery: string | null) {
     const { host, held } = this;
     if (!held?.set) return this.read();
+    // Another device chose anew: that place is somebody else's now.
+    if (held.set !== set) throw host.problem("The friends who can help were just chosen anew. Close this and look again.");
     let order: string | undefined;
     if (recovery !== null) {
       const key = recovery.trim() || host.unsaved();

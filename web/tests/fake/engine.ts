@@ -153,6 +153,10 @@ class Engine {
     return JSON.stringify({ served: true, hidden: null });
   }
   sign_in_only() {}
+  /// Nobody here shows an address asked about.
+  claims() {
+    return "[]";
+  }
   disconnected() {}
   open_space() {}
   tick() {}
@@ -166,6 +170,11 @@ class Engine {
   }
   inherit_names_keys() {}
   relay_through() {}
+  /// The threads asked for, by their first message, each time.
+  threads: number[] = [];
+  load_thread(_channel: number, root: number) {
+    this.threads.push(root);
+  }
   /// The messages asked for by id, each time.
   asked: number[][] = [];
   load_messages(_channel: number, ids: string) {
@@ -274,7 +283,7 @@ function session(space: string): Session {
   const engine = new Engine(space);
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "idles" || name === "asked" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
+      if (name === "texts" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");
@@ -313,8 +322,11 @@ export default async () => {
   }
 };
 /// The document after a key change, which isn't empty, is another identity's:
-/// the one a test names (`published`), with what else it says.
+/// the one a test names (`published`), with what else it says; or it is of
+/// whom a test says (`people`, by its text).
 export const identity_of = (document?: Uint8Array) => {
+  const person = (globalThis as { people?: Record<string, object> }).people?.[new TextDecoder().decode(document)];
+  if (person) return JSON.stringify(person);
   const identity = document?.length ? "me, new keys" : "me";
   return JSON.stringify({ identity, hex: identity, ...(document?.length ? (globalThis as { published?: object }).published : {}) });
 };
@@ -343,6 +355,7 @@ export const attachment_sealed_len = (size: number) => size + 16 * Math.max(1, M
 export const attachment_fetch_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
 export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });
 export const public_key_of = () => "device";
+export const recovery_public = (key: string) => `public of ${key}`;
 /// What is sealed can be read by a test, and by the worker again.
 const readable = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringify(of)))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
 const readAgain = (text: string) => JSON.parse(decodeURIComponent(escape(atob(text.replaceAll("-", "+").replaceAll("_", "/")))));
@@ -382,11 +395,6 @@ export class PasswordRegistration {
   }
   free() {}
 }
-/// A recovery key's public half names it.
-export const recovery_public = (key: string) => {
-  if (!key.startsWith("key ")) throw new Error("not a recovery key");
-  return `public ${key}`;
-};
 export const recovery_order = () => "an order";
 export const wrap_for_recovery = () => "AAAA";
 export const unwrap_for_recovery = () => "a vault key";

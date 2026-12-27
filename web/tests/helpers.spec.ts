@@ -120,6 +120,23 @@ test("a set that ended is told of only once the home says so, and who left it is
   expect(newer.helpers.screen()).toMatchObject({ ended: false, set: { needed: 3 } });
 });
 
+test("the friend removed is the one shown, also after another left and once friends were chosen anew", async () => {
+  const asked: unknown[] = [];
+  const held = { set: "S", needed: 3, slots: [[0, null], [2, null], [3, null]] };
+  const { helpers } = account([set(NAMES)], held, {}, {
+    account: async (method, _path, body) => (method === "POST" && asked.push(body), Response.json({ drops_at: null, gives_at: null, given: [], ...held })),
+  });
+  await helpers.read();
+  const shown = helpers.screen().set!;
+  expect(shown.friends.map((f) => [f.slot, f.name])).toEqual([[0, "Ann"], [2, "Cho"], [3, "Dan"]]);
+  await helpers.handle({ do: "drop", set: shown.of, slot: shown.friends[1].slot, recovery: null });
+  expect(asked).toMatchObject([{ set: "S", slot: 2 }]);
+  held.set = "T";
+  await helpers.read();
+  await expect(helpers.handle({ do: "drop", set: shown.of, slot: 3, recovery: null })).rejects.toThrow("chosen anew");
+  expect(asked).toHaveLength(1);
+});
+
 test("a server that a majority of those chosen use is named, and no other", () => {
   const at = (...homes: string[]) => sharedHome(homes.map((home, n) => `f${n}@${home}`));
   expect(at("a.example", "b.example", "a.example", "a.example")).toBe("a.example");
