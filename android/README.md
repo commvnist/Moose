@@ -113,7 +113,10 @@ night mode by it (`Themes.java`). So the strips behind the system's bars, their
 icons and the app's own windows look as the page does.
 Android 15's own launcher colours the three navigation buttons by the phone's
 setting whatever an app asks for; later versions don't. There the app gives the
-buttons a ground they can be seen on (`Buttons.java`).
+buttons a ground they can be seen on (`Buttons.java`). Where such a phone goes
+dark by the hour, Android isn't told the app's own theme, as the app would then
+never hear how the phone looks: the picture at its start looks as the phone
+does.
 
 Android may end the process that draws the page to take its memory back. The
 app then starts again where it was, or, out of sight, waits to be opened

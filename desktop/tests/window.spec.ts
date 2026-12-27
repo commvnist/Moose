@@ -3,8 +3,9 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
@@ -132,28 +133,27 @@ test("a window whose screen is gone comes back to one that is there", async () =
   await app.close();
 });
 
-test("a file that couldn't be saved whole is told of and leaves nothing that passes for it", async () => {
+test("a file that couldn't be saved whole is told of, and nothing is deleted for it", async () => {
   const dir = home();
   const { app } = await launch(dir);
   await expect.poll(() => seen(app)).toBe(true);
-  const [part, older] = [path.join(dir, "part.pdf"), path.join(dir, "older.pdf")];
-  for (const file of [part, older]) writeFileSync(file, "half");
-  utimesSync(older, new Date(0), new Date(0));
-  const told = await app.evaluate(async ({ dialog, session }, files) => {
+  // What is there may be the part, or a file the person saved meanwhile.
+  const there = path.join(dir, "part.pdf");
+  writeFileSync(there, "half");
+  const told = await app.evaluate(async ({ dialog, session }, file) => {
     const told: string[] = [];
-    dialog.showMessageBox = (async ({ message }: { message: string }) => (told.push(message), { response: 0, checkboxChecked: false })) as unknown as typeof dialog.showMessageBox;
+    dialog.showMessageBox = (async ({ message, detail }: { message: string; detail: string }) => (told.push(message, detail), { response: 0, checkboxChecked: false })) as unknown as typeof dialog.showMessageBox;
     const { EventEmitter } = process.getBuiltinModule("node:events");
-    for (const [file, state] of [...files.map((file) => [file, "interrupted"]), [files[1], "completed"], ["", "cancelled"]]) {
-      const item = Object.assign(new EventEmitter(), { setSaveDialogOptions() {}, getFilename: () => "file.pdf", getSavePath: () => file, getStartTime: () => Date.now() / 1000 });
+    for (const [saved, state] of [[file, "interrupted"], [file, "completed"], ["", "cancelled"]]) {
+      const item = Object.assign(new EventEmitter(), { setSaveDialogOptions() {}, getFilename: () => "file.pdf", getSavePath: () => saved });
       (session.defaultSession as unknown as NodeJS.EventEmitter).emit("will-download", {}, item);
       item.emit("done", {}, state);
     }
     await new Promise((later) => setTimeout(later, 500));
     return told;
-  }, [part, older]);
-  expect(told.sort()).toEqual(["older.pdf wasn't saved", "part.pdf wasn't saved"]);
-  // The one from before was never written to.
-  expect([existsSync(part), existsSync(older)]).toEqual([false, true]);
+  }, there);
+  expect(told).toEqual(["part.pdf wasn't saved", expect.stringContaining(`may be left in ${dir}.`)]);
+  expect(readFileSync(there, "utf8")).toBe("half");
   await app.close();
 });
 
@@ -246,20 +246,22 @@ test("the number of unread messages goes with the page that counted them", async
   await app.close();
 });
 
-test("a call that begins while an update is copied into place goes on, and none can begin once it goes ahead", async () => {
+/// The app as the AppImage `own`, with `newOne` checked and ready to take its
+/// place, and what it did since: `restart` is the person's word for it.
+async function updating(newOne: string) {
   const dir = home();
   const signing = keys();
   const [own, release, updates] = [path.join(dir, "Moose.AppImage"), path.join(dir, "release"), path.join(dir, "Moose", "updates")];
   for (const folder of [release, updates]) mkdirSync(folder);
   const hash = (text: string) => createHash("sha256").update(text).digest("hex");
   const about = `Moose v9.9.9\ncommit ${"a".repeat(40)}\ndate 2027-01-20\n`;
-  const sums = `${hash(about)}  RELEASE\n${hash("the new one")}  moose-linux-x64.AppImage\n`;
+  const sums = `${hash(about)}  RELEASE\n${hash(newOne)}  moose-linux-x64.AppImage\n`;
   for (const [name, text] of Object.entries({ RELEASE: about, SHA256SUMS: sums, "SHA256SUMS.sig": signing.sign(sums), "release-signers": signing.signers })) writeFileSync(path.join(release, name), text);
   signing.remove();
   writeFileSync(own, "the old one", { mode: 0o755 });
-  writeFileSync(path.join(updates, "new.AppImage"), "the new one");
+  writeFileSync(path.join(updates, "new.AppImage"), newOne);
   const one = { version: "9.9.9", sums: hash(sums) };
-  writeFileSync(path.join(updates, "updates.json"), JSON.stringify({ auto: false, asked: "9.9.9", offered: "9.9.9", waiting: [{ ...one, urgent: false, waited: 0, at: Date.now() }], ready: { ...one, file: "new.AppImage", hash: hash("the new one") } }));
+  writeFileSync(path.join(updates, "updates.json"), JSON.stringify({ auto: false, asked: "9.9.9", offered: "9.9.9", waiting: [{ ...one, urgent: false, waited: 0, at: Date.now() }], ready: { ...one, file: "new.AppImage", hash: hash(newOne) } }));
   Object.assign(process.env, { MOOSE_TEST_APPIMAGE: own, MOOSE_TEST_RELEASE: release });
   const { app, page } = await launch(dir, ["-r", "./tests/update-start.cjs"]);
   await expect.poll(() => seen(app)).toBe(true);
@@ -279,6 +281,27 @@ test("a call that begins while an update is copied into place goes on, and none 
       copied!();
     });
   };
+  const restart = () =>
+    app.evaluate(({ Menu }) => {
+      const file = Menu.getApplicationMenu()!.items.find((i) => i.label === "File")!;
+      file.submenu!.items.find((i) => i.label === "Restart to Update to 9.9.9")!.click();
+    });
+  return { app, page, own, did, copied, restart };
+}
+/// A version that starts once, before it takes the old one's place.
+const RUNS = `#!/bin/sh\nfor one; do case "$one" in --try=*) printf 9.9.9 > "\${one#--try=}/ran";; esac; done\n`;
+
+test("a new version that doesn't start here takes nothing's place, and the person is told", async () => {
+  const { app, own, did, copied, restart } = await updating("#!/bin/sh\nexit 1\n");
+  await restart();
+  await copied();
+  await expect.poll(did, { timeout: 10_000 }).toEqual(["Moose 9.9.9 doesn't start on this computer"]);
+  expect([readFileSync(own, "utf8"), existsSync(`${own}.new`)]).toEqual(["the old one", false]);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("a call that begins while an update is copied into place goes on, and none can begin once it goes ahead", async () => {
+  const { app, page, own, did, copied, restart } = await updating(RUNS);
   // Stands for the button that begins a call.
   await page.evaluate(() => {
     const { mooseDesktop } = window as unknown as { mooseDesktop: { restartable(can: boolean, busy: boolean): void } };
@@ -290,10 +313,7 @@ test("a call that begins while an update is copied into place goes on, and none 
     call.addEventListener("click", () => (window as unknown as { calls: number }).calls++);
   });
   const calls = () => page.evaluate(() => (window as unknown as { calls: number }).calls);
-  await app.evaluate(({ Menu }) => {
-    const file = Menu.getApplicationMenu()!.items.find((i) => i.label === "File")!;
-    file.submenu!.items.find((i) => i.label === "Restart to Update to 9.9.9")!.click();
-  });
+  await restart();
   await expect.poll(() => app.evaluate(() => "copied" in globalThis)).toBe(true);
   await page.mouse.click(200, 200);
   await copied();
@@ -306,7 +326,7 @@ test("a call that begins while an update is copied into place goes on, and none 
   await page.evaluate(() => (window as unknown as { hangUp(): void }).hangUp());
   await copied();
   await expect.poll(did, { timeout: 10_000 }).toEqual(["Moose 9.9.9 is ready", "opens again", "ends"]);
-  expect(readFileSync(own, "utf8")).toBe("the new one");
+  expect(readFileSync(own, "utf8")).toBe(RUNS);
   await page.mouse.click(200, 200);
   expect(await calls()).toBe(2);
   await app.evaluate(({ app }) => app.exit());
@@ -332,3 +352,65 @@ for (const [when, more, arg] of [
     await app.close();
   });
 }
+
+// The start of a new version before it is put in place, and what keeps the
+// app from being the only one: both end, or begin, without this test's hands.
+const program = createRequire(import.meta.url)("electron") as unknown as string;
+const root = path.resolve(import.meta.dirname, "..");
+const run = (dir: string, args: string[]) =>
+  spawnSync(program, ["--no-sandbox", ...args], { cwd: root, encoding: "utf8", timeout: 60_000, env: { ...process.env, XDG_CONFIG_HOME: dir } });
+
+test("a start to try a version shows nothing, changes nothing and ends", async () => {
+  const dir = home({ width: 700 });
+  const state = path.join(dir, "Moose", "state.json");
+  const [was, files] = [readFileSync(state, "utf8"), readdirSync(path.join(dir, "Moose"))];
+  // Beside the app that runs, as when it updates itself.
+  const { app } = await launch(dir);
+  await expect.poll(() => seen(app)).toBe(true);
+  const tried = mkdtempSync(path.join(tmpdir(), "moose-try-"));
+  expect(run(dir, [".", `--try=${tried}`]).status).toBe(0);
+  expect(readFileSync(path.join(tried, "ran"), "utf8")).toBe(JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")).version);
+  expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1);
+  await app.evaluate(({ app }) => app.exit());
+  // With no other running it still touches nothing of the person's.
+  const alone = home({ width: 700 });
+  expect(run(alone, [".", `--try=${tried}`]).status).toBe(0);
+  expect([readFileSync(path.join(alone, "Moose", "state.json"), "utf8"), readdirSync(path.join(alone, "Moose"))]).toEqual([was, files]);
+});
+
+test("a version whose page can't be shown doesn't say that it runs", () => {
+  const tried = mkdtempSync(path.join(tmpdir(), "moose-try-"));
+  for (const what of ["no-page.cjs", "page-ends.cjs"]) {
+    expect(run(home(), ["-r", `./tests/${what}`, ".", `--try=${tried}`]).status, what).toBe(1);
+    expect(existsSync(path.join(tried, "ran")), what).toBe(false);
+  }
+});
+
+test("an empty folder in the place of the app's mark doesn't keep it from opening", async () => {
+  test.skip(process.platform !== "linux", "other systems keep that otherwise");
+  const dir = home();
+  mkdirSync(path.join(dir, "Moose", "SingletonLock"));
+  const { app } = await launch(dir);
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("the mark of an app that was open under another name of this computer doesn't either", async () => {
+  test.skip(process.platform !== "linux", "other systems keep that otherwise");
+  const dir = home();
+  symlinkSync("another-computer-123", path.join(dir, "Moose", "SingletonLock"));
+  const { app } = await launch(dir);
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("a file of someone's there is named, and stays", () => {
+  test.skip(process.platform !== "linux", "other systems keep that otherwise");
+  const dir = home();
+  const lock = path.join(dir, "Moose", "SingletonLock");
+  writeFileSync(lock, "mine");
+  process.env.MOOSE_TEST_SAID = path.join(dir, "said");
+  expect(run(dir, ["-r", "./tests/lock-start.cjs", "."]).status).toBe(0);
+  expect(readFileSync(process.env.MOOSE_TEST_SAID, "utf8")).toContain(lock);
+  expect(readFileSync(lock, "utf8")).toBe("mine");
+});

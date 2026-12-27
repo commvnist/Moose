@@ -27,8 +27,8 @@ import {
   webContents,
 } from "electron";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { existsSync, writeFileSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,6 +36,7 @@ import { APP } from "./name.js";
 import { idleClock } from "./idle.js";
 import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
+import { inLocksPlace, mayWrite } from "./lock.js";
 import { isAppOrigin, isAppPage, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf } from "./setup/routes.js";
 import { freeSpace } from "./space.js";
 import { inSight, LEAST, sizeOn } from "./size.js";
@@ -44,6 +45,7 @@ import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from 
 import { makePreview, pinnedFetch } from "./preview.js";
 import { FILE_MS, Installs, ownFile, UPDATED_ARG } from "./install.js";
 import { selfUpdate } from "./selfUpdate.js";
+import { RAN, triedIn } from "./trial.js";
 import { isNewer, newerVersion, releaseFile, RELEASES, versionAt } from "./update.js";
 import { visit } from "./visitor.js";
 import { checkServer, LATE_MS, serverAt, WAY, WHOLE_MS, withinLimit } from "./webcheck.js";
@@ -782,23 +784,16 @@ ipcMain.handle("moose:forget-server", (event, /** @type {unknown} */ origin) => 
   if (from && from.protocol === "moose-app:" && from.host === "setup" && typeof origin === "string") forgetServer(origin);
 });
 
-/// How exactly a disk keeps a file's time, at worst (FAT).
-const FILE_TIME_MS = 2_000;
-
-/// A file couldn't be written to its end, as on a full disk. What is there of
-/// it goes, as by its name it would pass for the whole.
-async function notSaved(/** @type {string} */ file, /** @type {number} */ since) {
-  try {
-    // Not one from before, which it couldn't even begin to replace.
-    if (file && (await stat(file)).mtimeMs >= since) await rm(file);
-  } catch (error) {
-    if (/** @type {NodeJS.ErrnoException} */ (error).code !== "ENOENT") console.error(`couldn't remove a file that was saved only in part: ${error}`);
-  }
+/// A file couldn't be written to its end, as on a full disk. Chromium then
+/// leaves the part it has: under the name the person chose, or beside a file
+/// that had that name already. Nothing tells which of them is the part for
+/// certain, so none is deleted here.
+async function notSaved(/** @type {string} */ file) {
   await dialog.showMessageBox({
     type: "warning",
     buttons: ["OK"],
     message: file ? `${path.basename(file)} wasn't saved` : "The file wasn't saved",
-    detail: "The disk may be full, or the folder may not be there any more. Make room or choose another folder, and save it again.",
+    detail: `The disk may be full, or the folder may not be there any more. Make room or choose another folder, and save it again.${file ? ` A part of it that doesn't open may be left in ${path.dirname(file)}.` : ""}`,
   });
 }
 
@@ -991,23 +986,58 @@ if (process.platform === "win32" && app.isPackaged) app.setAppUserModelId(WINDOW
 // each line would then be an error, told in a dialog.
 for (const out of [process.stdout, process.stderr]) out.on("error", () => {});
 
-if (!app.requestSingleInstanceLock()) {
-  // Not only where the app runs already: also where it can't write its own folder.
+/// This start is only to show that the version runs here (trial.js): with the
+/// app's own pages and window, but unseen, apart from what the person has, and
+/// asking no address for anything.
+async function tryOut(/** @type {string} */ folder) {
+  await app.whenReady();
+  app.setName(APP);
+  session.defaultSession.setSpellCheckerEnabled(false);
+  await serveApp(session.defaultSession);
+  const window = new BrowserWindow({ ...LEAST, show: false, webPreferences: PAGE });
+  let ran = false;
+  window.once("ready-to-show", () => {
+    writeFileSync(path.join(folder, RAN), app.getVersion());
+    ran = true;
+    app.exit();
+  });
+  // As the app ends its page does too, which is no fault then.
+  window.webContents.on("render-process-gone", () => !ran && app.exit(1));
+  await window.loadURL(SETUP_URL).catch((error) => {
+    if (!ran) throw error;
+  });
+}
+
+/// Another start has the app, or something keeps it from starting: a word
+/// then, as it would only seem to do nothing. True once it may start after all.
+function mayStart() {
+  if (app.requestSingleInstanceLock()) return true;
   const folder = app.getPath("userData");
-  let mine = true;
-  try {
-    accessSync(folder, constants.W_OK);
-  } catch {
-    mine = false;
+  let why = "";
+  if (!mayWrite(folder)) why = `It can't write to its own folder, ${folder}. Give yourself the right to write there`;
+  else if (process.platform !== "win32") {
+    const other = inLocksPlace(folder);
+    if (other?.gone && app.requestSingleInstanceLock()) return true;
+    if (other) why = `It can't tell whether it is open already, as something else is in the place of its mark, ${other.thing}. Move that away`;
   }
-  if (mine) app.quit();
+  if (!why) app.quit();
   else {
     void app.whenReady().then(() => {
-      dialog.showErrorBox(`${APP} couldn't start`, `It can't write to its own folder, ${folder}. Give yourself the right to write there, then open ${APP} again.`);
+      dialog.showErrorBox(`${APP} couldn't start`, `${why}, then open ${APP} again.`);
       app.quit();
     });
   }
-} else {
+  return false;
+}
+
+const trial = triedIn(process.argv);
+if (trial) {
+  app.setPath("userData", trial);
+  tryOut(trial).catch((error) => {
+    console.error(`doesn't run: ${error}`);
+    app.exit(1);
+  });
+} else if (mayStart()) {
   /** @type {BrowserWindow | null} */
   let win = null;
   let quitting = false;
@@ -1241,7 +1271,7 @@ if (!app.requestSingleInstanceLock()) {
       // Asked by Electron, as a dialog of ours that waits here would hold up
       // every request of the page until it is answered.
       item.setSaveDialogOptions({ title: "Save File", defaultPath: path.join(app.getPath("downloads"), item.getFilename()) });
-      item.once("done", (_event, state) => state === "interrupted" && !quitting && void notSaved(item.getSavePath(), item.getStartTime() * 1000 - FILE_TIME_MS));
+      item.once("done", (_event, state) => state === "interrupted" && !quitting && void notSaved(item.getSavePath()));
     });
   });
   app.on("second-instance", (_event, argv) => {
@@ -1257,6 +1287,13 @@ if (!app.requestSingleInstanceLock()) {
     take(linkFromAppLink(url));
   });
   app.on("before-quit", () => (quitting = true));
+  // A version that is just being tried is given up first, and stays ready.
+  app.on("will-quit", (event) => {
+    const over = updates?.ends();
+    if (!over) return;
+    event.preventDefault();
+    void over.finally(() => app.quit());
+  });
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin") app.quit();
   });
@@ -1309,7 +1346,7 @@ if (!app.requestSingleInstanceLock()) {
           },
         });
         const { hidden: wasHidden, leaving } = await updates.start(() => !pending, () => hidden && !opened);
-        if (leaving) return;
+        if (leaving || quitting) return;
         if (process.argv.includes(UPDATED_ARG)) hidden = TRAY && wasHidden;
       }
       // Windows takes the scheme at run time; macOS and Linux from the

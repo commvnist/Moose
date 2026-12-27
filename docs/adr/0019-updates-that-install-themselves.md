@@ -33,6 +33,7 @@ Chosen option: 1, off until the person says yes.
 - **Trust, Android.** The file is this app, of that version, newer, and signed by the certificate in `android/release-certificate` alone. Android checks that again, so whoever had the release key alone would still get no app of theirs onto a phone. `SHA256SUMS.sig` is checked as on the desktop, by the app's own code (`Ed25519.java`): Android 13 to 15 know Ed25519 only for keys made in the phone's own key store, and older ones not at all.
 - **When.** AppImage: as the app starts, before its window; after ten minutes with no window open, where no call, no message on its way and no lock would notice; or from the menu. Windows: the app downloads by itself and asks once for each version, "Install Now" or "At the Next Start"; the installer then runs in sight, with the person there. Android: on Wi-Fi, while the app is out of sight and in no call. Just before, the desktop app asks once more whether the version is still offered.
 - **Who decides.** The question and the buttons are the app's own windows and menus. A server's page can only open Android's window about it.
+- **An AppImage is started once before it takes the old one's place** (since 0.17.2; `desktop/src/trial.js`). The checked file is copied beside the one that runs and started from there with `--try=` and an empty folder: unseen, apart from the account, the settings and the system's key store, and asking no address for anything. It writes its version into that folder once its first page is ready to show, and ends. Only then is it renamed over the old one, in one step. If it ends without that, or says nothing for a minute, it is removed, the person is told that it doesn't start on this computer, and it isn't tried again by itself; the next version is. So nothing ever has to be put back: until the rename the old file is where it was, also after a power cut or for somebody who opens the app meanwhile, and no saved data has met the new version. Every later version must know `--try=`.
 - A version that failed isn't tried again by itself. Nothing that goes wrong with updates keeps the app from opening.
 - **Unseen on Windows only once it was seen to work.** The installer has a mode without a window, and the app could start it as it replaces an AppImage. It was never watched on a real Windows, with its virus scanner and a full disk, and an install that ends half-way there leaves no app. The code is behind one constant, `SILENT_ON_WINDOWS` in `desktop/src/selfUpdate.js`, which is off.
 
@@ -42,16 +43,18 @@ Chosen option: 1, off until the person says yes.
 - Good: a release taken back within three days reaches only those who pressed **Install now**.
 - Bad: whoever holds the release key and the page can reach every desktop app that said yes after three days, unless somebody notices. On Android they need the app's own key too.
 - Bad: a release taken back stays rightly signed. Whoever holds the page can offer it again, and it is installed after a fresh wait by apps that are older than it. A newer release ends that for everybody who took it.
+- Bad: the trial has none of the person's data. A version that starts with an empty folder and fails with theirs is put in place all the same. Going back by itself would then be no help, as an older version may not read what the newer one changed.
 - Bad: on Windows a person still has to answer once for each version.
 - Bad: GitHub sees each app's address once a day, also while the Android app is closed.
 - Bad: Android asks each person once to allow it, and before Android 12 for each update. Google plans to let phones with its services install only apps whose developer it knows; where that holds, the app says that the phone didn't allow it.
 
 ### Confirmation
 
-One table of releases and clocks run against both apps; every file changed in turn; an update from one signed build to the next on emulators, and of a packaged AppImage. The Windows installer started by the app wasn't tried on Windows.
+One table of releases and clocks run against both apps; every file changed in turn; an update from one signed build to the next on emulators, and of a packaged AppImage. For the trial: packaged AppImages that run, end at once, hang and start slowly, a cut in the middle, and a start by hand meanwhile. The Windows installer started by the app wasn't tried on Windows.
 
 ## Pros and Cons of the Options
 
+- Instead of the trial, keeping the old AppImage and putting it back if the new one says nothing: the one who waits and puts back would itself have to survive a power cut and a logout, both files must be told apart afterwards, and the new version may have changed saved data by then.
 - Option 2: the updater trusts whoever holds the page unless each file has a bought certificate, and a store decides what people may install.
 - Option 3: a server could then put its own program on its members' devices.
 - Option 4: driver 2 holds, but devices stay behind.
