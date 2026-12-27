@@ -1135,6 +1135,32 @@ mod tests {
         r.e.set_time((hour * tokens::PERIOD_SECONDS + seconds) * 1000);
     }
 
+    /// Of 5,000 apps that hear of one entry at the same moment, none asks for
+    /// more than its share of the server at once.
+    #[test]
+    fn after_an_entry_that_ends_tokens_apps_ask_for_new_ones_over_five_minutes() {
+        let key = TokenKey::generate();
+        let (mut r, hour) = sender(1800);
+        let (ch, rights) = (r.channel, r.log().rights);
+        assert_eq!(r.e.sealed_plan(ch), None);
+        answer(&mut r, &key, hour, rights);
+        let by = r.owner_key();
+        let empty = pb::SetCommunity::default();
+        r.write(&by, Change::SetCommunity(empty), None);
+        let (wallet, asks) = (r.e.sealing.wallet.clone(), r.e.sealing.fetch_at);
+        let mut a_minute = [0; 5];
+        for _ in 0..5_000 {
+            r.e.sealing.hourly = Some(hour);
+            r.e.sealing.wallet = wallet.clone();
+            (r.e.sealing.fetch_at, r.e.sealing.rights_fetch_ms) = (None, None);
+            r.e.sealing_tick();
+            let after = r.e.sealing.fetch_at.unwrap() - r.e.now_ms;
+            a_minute[usize::try_from(after / 60_000).unwrap()] += 1;
+        }
+        let even = |n: &i32| (850..1150).contains(n);
+        assert!(a_minute.iter().all(even), "{a_minute:?} {asks:?}");
+    }
+
     #[test]
     fn only_tokens_of_this_devices_hour_are_taken() {
         let key = TokenKey::generate();

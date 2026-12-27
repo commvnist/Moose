@@ -5932,7 +5932,8 @@ async fn only_true_refusals_of_the_last_change_by_who_was_there_are_taken() {
     let mut room = Room::of(3).await;
     room.change(0).await.unwrap();
     let refused = room.refusal().await;
-    let wrong: [(&str, fn(&mut pb::CommitRefused)); 5] = [
+    type Alter = fn(&mut pb::CommitRefused);
+    let wrong: [(&str, Alter); 5] = [
         ("another change before it", |r| r.before[0] ^= 1),
         ("another log", |r| r.head_hash[0] ^= 1),
         ("a head past the log", |r| r.head_sequence += 1),
@@ -5979,4 +5980,79 @@ async fn only_true_refusals_of_the_last_change_by_who_was_there_are_taken() {
         answers.push(code(&room.others[2].1.request(ask).await.unwrap_err()));
     }
     assert_eq!(answers.last(), Some(&ErrorCode::RateLimited), "{answers:?}");
+}
+
+// -- Tokens of an account that ended ----------------------------------------
+
+#[tokio::test]
+async fn who_manages_the_community_is_asked_to_end_the_tokens_of_a_suspended_member() {
+    let mut room = Room::of(1).await;
+    let (channel, epoch) = (room.channel, 1);
+    make_strangers_account(&room.server, &room.others[0].0, "eve").await;
+    let (answer, tokens) = fetch_tokens(&mut room.others[0].1, &[(Class::Send, channel, 2)]).await;
+    let asked = async |client: &mut Client, within| {
+        let ask =
+            client.event_where(|e| matches!(e, pb::event::Event::RenewRights(_)).then_some(()));
+        let within = std::time::Duration::from_millis(within);
+        tokio::time::timeout(within, ask).await.is_ok()
+    };
+    // Somebody who isn't here has no tokens to end.
+    make_strangers_account(&room.server, &Person::new(), "mallory").await;
+    moose_server::operator::suspend(&room.server.pool, "mallory")
+        .await
+        .unwrap();
+    assert!(!asked(&mut room.client, 1_500).await);
+    moose_server::operator::suspend(&room.server.pool, "eve")
+        .await
+        .unwrap();
+    assert!(asked(&mut room.client, 20_000).await);
+    let pays = async |n: usize| {
+        let token = (&answer, &tokens[0][n]);
+        pays_next_hour(&room.server, channel, epoch, token, 10).await
+    };
+    assert!(pays(0).await, "theirs count until the entry");
+    room.client
+        .submit_change(
+            &room.owner.identity,
+            Change::SetCommunity(pb::SetCommunity::default()),
+        )
+        .await;
+    assert!(!pays(1).await);
+    // That ended them, so nobody is asked again.
+    make_strangers_account(&room.server, &Person::new(), "trent").await;
+    moose_server::operator::suspend(&room.server.pool, "trent")
+        .await
+        .unwrap();
+    assert!(!asked(&mut room.client, 1_500).await);
+    // Nor are members who manage nothing, ever.
+    let mut more = Room::of(2).await;
+    make_strangers_account(&more.server, &more.others[0].0, "eve").await;
+    moose_server::operator::suspend(&more.server.pool, "eve")
+        .await
+        .unwrap();
+    assert!(asked(&mut more.client, 20_000).await);
+    assert!(!asked(&mut more.others[1].1, 1_000).await);
+}
+
+/// What the server does once 5,000 members' apps fetch tokens anew.
+#[tokio::test]
+#[ignore = "a measurement: run it by hand, in release"]
+async fn how_long_five_thousand_fetches_of_tokens_take() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, ..) = channel_with_group(&owner, &mut client).await;
+    let _ = &server;
+    let started = std::time::Instant::now();
+    let fetches = 500;
+    for _ in 0..fetches {
+        fetch_tokens(
+            &mut client,
+            &[(Class::Send, channel, 8), (Class::Control, channel, 8)],
+        )
+        .await;
+    }
+    let each = started.elapsed() / fetches;
+    println!(
+        "{each:?} a fetch, the asking app's work included: {:?} for 5,000, spread over 300 s",
+        each * 5_000
+    );
 }

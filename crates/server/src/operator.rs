@@ -512,6 +512,25 @@ pub(crate) async fn shut_out_since(
     Ok(Some((why, u64::try_from(since).unwrap_or(0))))
 }
 
+/// The accounts suspended or deleted here after `since`, in Unix seconds, by
+/// the hashes of their keys: a deleted one leaves no more.
+pub(crate) async fn ended_since(
+    db: impl sqlx::PgExecutor<'_>,
+    since: f64,
+) -> Result<std::collections::HashSet<Vec<u8>>, sqlx::Error> {
+    let hashes: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT key_hash FROM closed_identities WHERE closed_at > to_timestamp($1)
+         UNION SELECT sha256(identity_key) FROM home_accounts
+             WHERE suspended_at > to_timestamp($1)
+         UNION SELECT sha256(member_key) FROM account_member_keys JOIN home_accounts USING (name)
+             WHERE suspended_at > to_timestamp($1)",
+    )
+    .bind(since)
+    .fetch_all(db)
+    .await?;
+    Ok(hashes.into_iter().collect())
+}
+
 /// Every key that `identity` is known by in a space here: a log may hold a
 /// key change that this server, as the account's home, doesn't.
 pub(crate) async fn keys_anywhere(app: &App, identity: &PublicKey) -> Vec<PublicKey> {
@@ -596,6 +615,9 @@ pub(crate) async fn watch(app: &App) {
                 }
                 // Its connection to a call isn't to this server.
                 app.calls.recheck_all();
+                if let Err(e) = crate::renewal::ask(app).await {
+                    tracing::warn!(error = %e, "looking for tokens of an ended account failed");
+                }
             }
         }
     }

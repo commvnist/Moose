@@ -1028,11 +1028,15 @@ on every device, within seconds, and keeps it from signing in here until
 the account keeps its place in communities, on this server and others, and
 what its devices hold. It is also taken out of calls this server holds,
 sends no friend requests to people here, and webhooks it made take nothing
-meanwhile. A bot it added goes on, as an account of its own. For up to an
-hour and five minutes a changed app could still send a few messages or files
-without a name, which it prepared before; removing the person from the
-community ends that at once. The same goes for a device removed from an
-account that has had more than 100 devices removed.
+meanwhile. A bot it added goes on, as an account of its own.
+
+A changed app could still send a few messages or files without a name, which
+it prepared before. The app of an owner or anyone else who may manage the
+community ends that within seconds, by itself, if it is open; the list of
+changes says so. If none is, it ends once one opens, after an hour and five
+minutes at the latest, or as soon as someone removes the person from the
+community. The same goes for a device removed from an account that has had more
+than 100 devices removed.
 
 What the person's friends were asked for, to get the account back, ends, and
 nothing new is taken while the account is suspended. The friends stay chosen.

@@ -20,6 +20,8 @@ mod moderation;
 mod opened;
 mod place;
 mod placement;
+mod renewing;
+pub use renewing::RENEWED;
 mod restored;
 pub mod rich;
 mod sealed;
@@ -1722,6 +1724,8 @@ pub struct Engine {
     /// unless another app has by then (Unix ms; [`leaving`]); and the newest
     /// key that links others, as that was drawn.
     names_key_due_at: Option<u64>,
+    /// The entry this app is to write that ends tokens ([`renewing`]).
+    renewing: Option<renewing::Renewing>,
     names_key_due_after: Option<KeyId>,
     /// Whose keys put that off already, each of them once.
     names_key_put_off_by: BTreeSet<PublicKey>,
@@ -1956,6 +1960,7 @@ impl Engine {
             names_keys_told: BTreeSet::new(),
             names_key_telling: None,
             names_key_due_at: None,
+            renewing: None,
             names_key_due_after: None,
             names_key_put_off_by: BTreeSet::new(),
             newest_missing: None,
@@ -5081,6 +5086,7 @@ impl Engine {
             .chain(self.names_retry_at)
             .chain(self.telling_wakeup())
             .chain(self.names_key_due_wakeup())
+            .chain(self.renewing_wakeup())
             .chain(self.slots.values().filter_map(|s| s.turn_at))
             .chain(self.slots.values().filter_map(|s| s.outside.look_at))
             .chain(self.verification_wakeup())
@@ -5109,6 +5115,7 @@ impl Engine {
         }
         self.telling_tick();
         self.names_key_due_tick();
+        self.renewing_tick();
         self.look_outside();
         // One that is due isn't sent again after a split that dropped it.
         let (clock, now) = (self.server_clock, self.now);
@@ -6065,6 +6072,18 @@ impl Engine {
                     }
                     other => other,
                 };
+                let ends_tokens = |a: &Asked| renewing::only_renews(&a.change);
+                if self.renewing.is_some() && submitted.as_ref().is_some_and(ends_tokens) {
+                    // Nobody asked for it, so nobody is told.
+                    self.renewing_over();
+                    self.retried = false;
+                    if code == ErrorCode::StaleHead {
+                        self.fetch_entries();
+                    } else {
+                        self.submit_next();
+                    }
+                    return Ok(());
+                }
                 let renews = |a: &Asked| self.renews_names_key(&a.change);
                 if submitted.as_ref().is_some_and(renews) {
                     if self.names_keys.roots().is_empty() {
@@ -6794,6 +6813,11 @@ impl Engine {
             }),
             other => other,
         };
+        let ends_tokens = self.renewing.is_some() && renewing::only_renews(&change);
+        if ends_tokens && !self.renewal_is_due() {
+            self.renewing_over();
+            return self.submit_next();
+        }
         let renews = self.renews_names_key(&change);
         let change = if renews {
             // Another app has named a key, or the nickname is another.
@@ -6833,6 +6857,9 @@ impl Engine {
                 n.sealed_nickname = names::seal(&key, names::Field::Nickname, plain.as_bytes());
             }
             (Some(key), Some(step))
+        } else if ends_tokens {
+            // What it is for and nothing else.
+            (None, None)
         } else {
             self.names_key_for(c, &change)
         };
@@ -7878,6 +7905,7 @@ impl Engine {
             }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::WebhookPostsWaiting(_)) => self.ask_posts(),
+            Some(E::RenewRights(_)) => self.asked_to_renew_rights(),
             Some(E::IdentityUpdated(document)) => {
                 let own = moose_core::identity::verify_document(&document)
                     .is_ok_and(|d| d.identity_key == self.keys.identity.public());

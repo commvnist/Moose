@@ -54,7 +54,7 @@ const MENTIONS_PER_HOUR: f64 = 30.0;
 /// they fetch new ones (seconds). Later ones are taken too, for apps whose
 /// clocks are slow, unless somebody lost the right to send meanwhile and may
 /// hold some: which are whose can't be told.
-const HOUR_BEFORE_SECONDS: u64 = 5 * 60;
+pub(crate) const HOUR_BEFORE_SECONDS: u64 = 5 * 60;
 
 /// A member, channel and class whose free tokens are counted.
 type FreeKey = (PublicKey, u64, Class);

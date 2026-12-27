@@ -112,6 +112,10 @@ class Server {
     return execFileSync("psql", [urlOf(this.db), "-tAc", query]).toString().trim();
   }
 
+  accounts(program: Version, ...args: string[]) {
+    execFileSync(PROGRAM()[program], ["accounts", ...args], { env: this.env(program) });
+  }
+
   setupLink(program: Version): string {
     const link = execFileSync(PROGRAM()[program], ["claim-link"], { env: this.env(program) }).toString();
     return `${this.origin}/claim#${/claim#(\S+)/.exec(link)![1]}`;
@@ -527,6 +531,15 @@ test("a server goes from 0.15.2 to this version and back, twice, and nobody on i
         await atHome();
         await expect.poll(lists).toMatch(/helpers .*\nstrict /);
         listed = lists();
+        // Someone's account is suspended: Ada's app ends what they could
+        // still send, by an entry the other version has to read as well.
+        const vera = await person(browser, "Vera", contexts);
+        await joins(vera, await inviteOf(ada), "Vera");
+        const entries = () => Number(a.sql("SELECT count(*) FROM governance_log WHERE space = 0"));
+        const before = entries();
+        a.accounts("new", "suspend", "vera");
+        await expect.poll(entries, { timeout: 90_000 }).toBeGreaterThan(before);
+        await vera.context().close();
       },
       async "rolled back"() {
         // Ada's status was chosen with the other version.

@@ -5405,6 +5405,37 @@ async fn a_member_replacing_the_group_by_nothing_silences_it_a_minute_at_most_ea
     assert!(starts >= 8, "{starts} starts");
 }
 
+#[tokio::test]
+async fn an_owners_app_ends_what_a_suspended_member_could_still_send() {
+    let (server, _owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
+    let bob = bob_peer.engine.identity();
+    sqlx::query(
+        "INSERT INTO home_accounts (name, identity_key, user_handle) VALUES ('bob', $1, 'bob')",
+    )
+    .bind(bob.to_vec())
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    pass(&mut owner_peer, &mut bob_peer, 0).await;
+    let rights = |p: &Peer| p.engine.community().unwrap().rights;
+    let before = rights(&owner_peer);
+    moose_server::operator::suspend(&server.pool, "bob")
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        owner_peer.run_for(Duration::from_secs(1)).await;
+        if rights(&owner_peer) > before {
+            break;
+        }
+    }
+    assert!(rights(&owner_peer) > before, "{:?}", owner_peer.events);
+    let head = owner_peer.engine.community().unwrap().head_sequence;
+    owner_peer.run_for(Duration::from_secs(3)).await;
+    let now = owner_peer.engine.community().unwrap().head_sequence;
+    assert_eq!(now, head, "one entry and no more");
+    owner_peer.send(general, "and on").await;
+}
+
 /// The apps themselves say so: the server can't read what they refuse.
 #[tokio::test]
 async fn a_member_who_keeps_breaking_a_channels_encryption_changes_it_no_more() {

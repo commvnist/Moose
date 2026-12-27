@@ -242,7 +242,7 @@ pub struct GroupView {
 }
 
 pub struct CommunityService {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
     /// The log this service keeps: 0 is the server's community, any other
     /// a conversation hosted beside it.
     space: u64,
@@ -957,8 +957,11 @@ impl CommunityService {
         // A group whose channels no one read before (a new channel's) may
         // be started by any of its readers.
         let before = before.unwrap_or(readers);
+        /// Whether they go last, whether no commit put them in the group
+        /// yet, and their place among the rest.
+        type Order = (bool, bool, [u8; 32]);
         let of = (self.space, group);
-        let mut candidates: Vec<((bool, bool, [u8; 32]), PublicKey, PublicKey)> = readers
+        let mut candidates: Vec<(Order, PublicKey, PublicKey)> = readers
             .devices
             .iter()
             .filter(|(device, owner)| before.devices.get(device) == Some(owner))
@@ -1481,6 +1484,21 @@ impl CommunityService {
         permissions
     }
 
+    /// When the entry that last moved [`Self::rights`] was stored, but no
+    /// earlier than `least`, in Unix seconds and parts of them.
+    pub(crate) async fn rights_moved_at(&self, least: u64) -> Result<f64, ServerError> {
+        let at: f64 = sqlx::query_scalar(
+            "SELECT greatest($3::float8, (SELECT extract(epoch FROM appended_at)::float8
+                 FROM governance_log WHERE space = $1 AND sequence = $2))",
+        )
+        .bind(self.sql_space())
+        .bind(i64::try_from(self.rights().await).unwrap_or(i64::MAX))
+        .bind(least as f64)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(at)
+    }
+
     /// When this server stored the log entry at `sequence`, in seconds
     /// since the epoch, or `None` where it can't be read.
     async fn stored_at(&self, sequence: u64) -> Option<u64> {
@@ -1532,9 +1550,11 @@ impl CommunityService {
         .bind(since)
         .fetch_one(&self.pool)
         .await?;
-        if ended {
-            return Ok(true);
-        }
+        Ok(ended || self.removed_unsaid_since(since).await?)
+    }
+
+    /// The part of [`Self::lost_unsaid_since`] about members' devices.
+    pub(crate) async fn removed_unsaid_since(&self, since: i64) -> Result<bool, ServerError> {
         // No shorter entry holds that many keys. Read back from the newest one
         // to the first from before: no index goes by time.
         let least = i32::try_from(REVOKED_KEPT * 32).expect("a few thousand");

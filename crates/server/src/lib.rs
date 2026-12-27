@@ -51,6 +51,7 @@ pub mod profile;
 pub mod push;
 pub mod push_line;
 pub mod relay;
+pub mod renewal;
 pub mod replicas;
 pub mod reports;
 pub mod requests;
@@ -927,7 +928,10 @@ pub async fn serve(
     let bus = bus::spawn(app.clone());
     let calls = calls::Calls::spawn(app.clone());
     let watching = app.clone();
-    let ended = tokio::spawn(async move { operator::watch(&watching).await });
+    let ended =
+        tokio::spawn(
+            async move { tokio::join!(operator::watch(&watching), renewal::watch(&watching)) },
+        );
     let app_for_leave = app.clone();
     let expiring = app.clone();
     let expiry = tokio::spawn(async move {
