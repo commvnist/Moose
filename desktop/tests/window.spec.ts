@@ -3,7 +3,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -132,28 +132,27 @@ test("a window whose screen is gone comes back to one that is there", async () =
   await app.close();
 });
 
-test("a file that couldn't be saved whole is told of and leaves nothing that passes for it", async () => {
+test("a file that couldn't be saved whole is told of, and nothing is deleted for it", async () => {
   const dir = home();
   const { app } = await launch(dir);
   await expect.poll(() => seen(app)).toBe(true);
-  const [part, older] = [path.join(dir, "part.pdf"), path.join(dir, "older.pdf")];
-  for (const file of [part, older]) writeFileSync(file, "half");
-  utimesSync(older, new Date(0), new Date(0));
-  const told = await app.evaluate(async ({ dialog, session }, files) => {
+  // What is there may be the part, or a file the person saved meanwhile.
+  const there = path.join(dir, "part.pdf");
+  writeFileSync(there, "half");
+  const told = await app.evaluate(async ({ dialog, session }, file) => {
     const told: string[] = [];
-    dialog.showMessageBox = (async ({ message }: { message: string }) => (told.push(message), { response: 0, checkboxChecked: false })) as unknown as typeof dialog.showMessageBox;
+    dialog.showMessageBox = (async ({ message, detail }: { message: string; detail: string }) => (told.push(message, detail), { response: 0, checkboxChecked: false })) as unknown as typeof dialog.showMessageBox;
     const { EventEmitter } = process.getBuiltinModule("node:events");
-    for (const [file, state] of [...files.map((file) => [file, "interrupted"]), [files[1], "completed"], ["", "cancelled"]]) {
-      const item = Object.assign(new EventEmitter(), { setSaveDialogOptions() {}, getFilename: () => "file.pdf", getSavePath: () => file, getStartTime: () => Date.now() / 1000 });
+    for (const [saved, state] of [[file, "interrupted"], [file, "completed"], ["", "cancelled"]]) {
+      const item = Object.assign(new EventEmitter(), { setSaveDialogOptions() {}, getFilename: () => "file.pdf", getSavePath: () => saved });
       (session.defaultSession as unknown as NodeJS.EventEmitter).emit("will-download", {}, item);
       item.emit("done", {}, state);
     }
     await new Promise((later) => setTimeout(later, 500));
     return told;
-  }, [part, older]);
-  expect(told.sort()).toEqual(["older.pdf wasn't saved", "part.pdf wasn't saved"]);
-  // The one from before was never written to.
-  expect([existsSync(part), existsSync(older)]).toEqual([false, true]);
+  }, there);
+  expect(told).toEqual(["part.pdf wasn't saved", expect.stringContaining(`may be left in ${dir}.`)]);
+  expect(readFileSync(there, "utf8")).toBe("half");
   await app.close();
 });
 
