@@ -1165,6 +1165,40 @@ test("where this device's clock is behind, what is over isn't shown nor deleted,
   expect(await wait(null)).toEqual([null, null]);
 });
 
+test("a message that is over isn't shown again by a read begun before, where this device's clock is behind", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  const behind = 3 * 86_400;
+  await one.worker.evaluate((ms) => {
+    const { now } = Date;
+    Date.now = () => now() - ms;
+  }, behind * 1000);
+  await says(one, HOME, { space: "7", clock: { serverAhead: behind, newestSent: 0 }, events: [day(1, "over", 90_000), message(2, "stays")] });
+  await expect.poll(() => keeps(one)).toEqual(["over", "stays"]);
+  // Read while nothing said that it is over, and slow to come.
+  await one.worker.evaluate((room) => {
+    const g = globalThis as any;
+    const history = g.inside.kept();
+    const { later } = history;
+    history.later = async (...args: unknown[]) => {
+      history.later = later;
+      const page = await later.apply(history, args);
+      await new Promise((done) => (g.goOn = done));
+      g.read = page.messages.length;
+      return page;
+    };
+    history.linked({ where: room, root: "root 7" }, 1);
+  }, ROOM);
+  await expect.poll(() => one.worker.evaluate(() => !!(globalThis as any).goOn)).toBe(true);
+  await says(one, HOME, { space: "7", clock: { newestSent: ago(30) } });
+  await one.worker.evaluate(() => void (globalThis as any).inside.sweepDue());
+  await expect.poll(() => shows(one)).toEqual(["stays"]);
+  await one.worker.evaluate(() => (globalThis as any).goOn());
+  await expect.poll(() => one.worker.evaluate(() => (globalThis as any).read)).toBe(2);
+  await one.page.waitForTimeout(500);
+  expect(await shows(one)).toEqual(["stays"]);
+});
+
 test("messages kept from view by a clock that was ahead come back whole once the server says its time", async ({ context }) => {
   await device(context);
   const one = await tab(context);

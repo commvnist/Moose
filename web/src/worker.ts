@@ -5019,6 +5019,8 @@ function isLeft(where: string): boolean {
 /// can't be shown doesn't keep the others from it: it is read at each start.
 function addKept(where: string, k: Keeper, m: KeptMessage) {
   if (k.dropped.has(`${m.channel}:${m.id}`)) return;
+  // Over since it was read: its place alone may stay.
+  if (!m.disappeared && isOver(k, m)) return;
   try {
     addMessage(k.screen, m, where);
   } catch (error) {
