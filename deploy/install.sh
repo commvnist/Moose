@@ -359,8 +359,7 @@ begin() { # begin [<seconds to wait for another run>]
     # cron makes them readable by all where they are missing.
     for f in "$CRON=backup.log" "$RECOVERS_CRON=start.log"; do [ ! -s "${f%=*}" ] || for_root "$DIR/${f#*=}"; done
     recover
-    # What a full disk kept from it, once there is room.
-    [ ! -f "$GOOD/late" ] || save_good || :
+    renew_good
     forget_loaded
 }
 
@@ -375,7 +374,7 @@ tidy_up() {
     restore_terminal
     forget_loaded
     # The database runs for a backup of a server that is stopped, and no longer.
-    ! is_stopped || stop_parts
+    ! is_stopped || stop_parts || :
     rm -rf "${NEXT:?}" "${AGE_DIR:?}.part" "${DIR:?}/backups/"*.part
     docker rm -f moose-dns-check moose-port-check >/dev/null 2>&1 || :
     # Nothing is installed: leave no trace.
@@ -1180,8 +1179,8 @@ first_database() {
 # disk the database has no table of anyone's. What PostgreSQL makes for itself
 # has numbers below 16384.
 never_used() {
-    local at files
-    [ ! -d "$GOOD" ] && [ ! -d "$GOOD.old" ] && [ -z "$(containers moosed)" ] && { is_half_restored || [ -z "$(backups)" ]; } || return 1
+    local at files theirs
+    [ ! -d "$GOOD" ] && [ ! -d "$GOOD.old" ] && theirs="$(containers moosed)" && [ -z "$theirs" ] && { is_half_restored || [ -z "$(backups)" ]; } || return 1
     at="$(docker volume inspect -f '{{.Mountpoint}}' moose_postgres 2>> "$LOG")" && [ -d "$at" ] || return 1
     files="$(find "$at" -type f -path '*/base/*' -name '[1-9]*' 2>> "$LOG")" || return 1
     [ -z "$(printf '%s\n' "$files" | sed 's|.*/||; s/[^0-9].*//' | awk '$1 >= 16384')" ]
@@ -1254,7 +1253,7 @@ is_ill() { # is_ill <container> <checks that failed in a row> <seconds it runs a
 # What the machine does each minute.
 each_minute() {
     if [ -e "$DIR/.stopped" ] && ! is_locked "$DIR/.lock"; then
-        ! is_stopped || return 0
+        any_runs || return 0
         # With the lock, as `moose stop` may be about to stop it.
         (exec 9> "$DIR/.lock" && flock -n 9 && started_by_hand) || :
     fi
@@ -1330,7 +1329,7 @@ restart_stuck() {
     ! was_cut_off && ! is_locked "$DIR/.lock" || return 0
     MAKES_WAY=1
     lock
-    was_cut_off || restart_ill 6 600
+    was_cut_off || [ -e "$DIR/.stopped" ] || restart_ill 6 600
     exec 6>&- 9>&-
     MAKES_WAY=""
     [ -z "$RESTARTED" ] || { tell restarted "$(date -u +%FT%TZ)$RESTARTED"; ok "Started again, as it no longer answered:$RESTARTED"; }
@@ -1581,7 +1580,8 @@ why_not() {
 save_good() {
     local c id f version
     c="$(container moosed)"
-    [ -n "$c" ] || return 0
+    # Without one there is nothing to keep, unless Docker only didn't answer.
+    [ -n "$c" ] || { docker_is_up; return; }
     id="$(image_of moosed)" version="$(version_of "$(image_of moosed)")"
     if is_healthy "$c"; then
         put_text "$DIR/.newest-ran" "$({ versions_in "$DIR/.newest-ran"; echo "$version"; } | newest_of)" || return 1
@@ -1594,6 +1594,8 @@ save_good() {
     { put_text "$GOOD.part/image" "$id" && put_text "$GOOD.part/version" "$version" \
         && { ! is_healthy "$c" || put_text "$GOOD.part/ran" "$(date -u +%FT%TZ)"; }; } || { rm -rf "${GOOD:?}.part"; return 1; }
     write_names "$GOOD.part"
+    # Where Docker went away meanwhile, that says less than what is there.
+    docker_is_up && [ -n "$id" ] || { rm -rf "${GOOD:?}.part"; return 1; }
     # A name of its own, so cleaning up old images doesn't take it.
     docker tag "$id" moose-good:latest 2>> "$LOG" || :
     rm -rf "${GOOD:?}.old"
@@ -1603,6 +1605,11 @@ save_good() {
     rm -rf "${GOOD:?}.old"
     tell
 }
+
+# What a full disk kept from it, or a cut, once there is room and the server is
+# seen running. Before that it would be noted as one that never ran well, and
+# `rollback` would pass it over for good.
+renew_good() { [ ! -f "$GOOD/late" ] || ! is_healthy "$(container moosed)" || save_good || :; }
 
 # After a change that is in place. Where good/ can't be made anew, `late` says
 # in the one there that it holds what ran before. Renaming takes no room.
@@ -1654,10 +1661,16 @@ $OWN_EDITS}" || WHY="$(no_room)"
     if [ -z "$WHY" ]; then
         # From here on it stays, and whoever goes on after a cut only starts it.
         # Until good/ is made anew, `late` says there that it is of before.
-        [ ! -d "$GOOD" ] || (: > "$GOOD/late") 2>> "$LOG" || :
+        # Renaming takes no room.
+        [ ! -d "$GOOD" ] || (: > "$GOOD/late") 2>> "$LOG" || mv "$GOOD/ran" "$GOOD/late" 2>> "$LOG" || :
         put_text "$DIR/.changing" "$(date -u +%FT%TZ)
 start
-0" || :
+0" || {
+            # On a full disk it can't say that. The mark of a restore goes last
+            # then: with it all goes back, the database too. Alone, this one would
+            # bring back the files and leave the restored database.
+            if [ -f "$DIR/.restoring" ]; then rm -f "${DIR:?}/.changing"; write_names "$DIR"; fi
+        }
         if [ -f "$DIR/.restoring" ]; then
             # The way back ends before what it leads to goes: a power cut between
             # the two leaves a database too many (forget_loaded), not one too few.
@@ -1686,7 +1699,7 @@ go_back() { # go_back <domain>
     # Not one that says that the files are as they are to be.
     { [ -f "$DIR/.changing" ] && [ "$(sed -n 2p "$DIR/.changing")" != start ]; } || put_text "$DIR/.changing" "$(date -u +%FT%TZ)" || go_back_later
     docker_is_up 300 || without_docker
-    swap_back || fail "The restore was stopped, and the database from before it couldn't be put back yet, so the server is stopped. That database is still here, whole. To try again: sudo $MOOSE start. Why: $(last_line < "$LOG")"
+    swap_back || fail "The restore was stopped, and the database from before it couldn't be put back yet$(! surely_down || printf ', so the server is stopped'). That database is still here, whole. To try again: sudo $MOOSE start. Why: $(last_line < "$LOG")"
     keep_door
     good_files || go_back_later
     # Its image's name may mean the new version by now.
@@ -1727,10 +1740,23 @@ keep_door() {
     esac
 }
 
-any_runs() { docker ps -q --filter label=com.docker.compose.project=moose --filter label=com.docker.compose.service=moosed --filter label=com.docker.compose.oneoff=False | grep -q .; }
+# Whether the server runs. 1: it doesn't. 2: Docker didn't say.
+any_runs() {
+    local seen
+    seen="$(docker ps -q --filter label=com.docker.compose.project=moose --filter label=com.docker.compose.service=moosed --filter label=com.docker.compose.oneoff=False 2>> "$LOG")" || return 2
+    [ -n "$seen" ]
+}
+# That it doesn't, only where Docker says so.
+surely_down() { # surely_down [<seconds to wait for Docker>]
+    local code
+    code=0
+    docker_is_up "${1:-0}" || return 1
+    any_runs || code=$?
+    [ "$code" = 1 ]
+}
 
 # What says that a change isn't over stays, so `start` goes on with it.
-go_back_later() { fail "The server has to go back to what ran before, and can't yet. $(no_room) Nothing is lost.$(any_runs || printf ' The server is stopped until then.') Make room, then: sudo $MOOSE start.${WHY:+ Why it has to go back: $WHY}"; }
+go_back_later() { fail "The server has to go back to what ran before, and can't yet. $(no_room) Nothing is lost.$(! surely_down || printf ' The server is stopped until then.') Make room, then: sudo $MOOSE start.${WHY:+ Why it has to go back: $WHY}"; }
 
 # Puts the files good/ holds back in place: all of them, or returns 1.
 good_files() {
@@ -1770,11 +1796,12 @@ docker_is_up() { # docker_is_up [<seconds to wait for it>]
 }
 
 # .stopped is there where its owner stopped the server with `moose stop`, from
-# when it says on. Nothing starts it by itself then.
+# when it says on. Nothing starts it by itself then, nor while Docker doesn't
+# say whether it runs.
 is_stopped() { [ -e "$DIR/.stopped" ] && ! any_runs; }
 # One that runs all the same was started by hand since, or a `moose stop` was cut
 # off before it stopped it. Either way the rest of it is to run too.
-started_by_hand() { [ ! -e "$DIR/.stopped" ] || is_stopped || to_be_started; }
+started_by_hand() { [ ! -e "$DIR/.stopped" ] || ! any_runs || to_be_started; }
 stopped_on() { day_of "$(date -u -r "$DIR/.stopped" +%FT%TZ)"; }
 # For a command that has the server run.
 no_longer_stopped() {
@@ -1789,10 +1816,15 @@ to_be_started() {
     write_names "$DIR"
 }
 # The server first: a stop that is cut off before that didn't stop it, and one
-# that is cut off after did.
+# that is cut off after did. Where Docker doesn't stop that, the rest runs on
+# for it.
 stop_parts() {
     local s
-    for s in moosed caddy front livekit valkey postgres; do containers "$s" | xargs -r docker stop -t 60 >> "$LOG" 2>&1 || :; done
+    for s in moosed caddy front livekit valkey postgres; do
+        containers "$s" | xargs -r docker stop -t 60 >> "$LOG" 2>&1 || :
+        [ "$s" != moosed ] || ! any_runs || return 1
+    done
+    return 0
 }
 
 # Every mark there is, in this folder. Whatever stops the script, power or a
@@ -1801,7 +1833,8 @@ stop_parts() {
 #
 #   mark              written by                      taken away by
 #   .stopped          stop, before it stops anything  start, and what changes what runs: by its new name,
-#                                                     .changing. Also where the server runs all the same
+#                                                     .changing. Also where the server runs all the same,
+#                                                     and by stop, where Docker doesn't stop it or say so
 #   .changing         switch, before the first file   switch, once it is seen to run; go_back likewise
 #     "edits" in      likewise, where .env was
 #     its 2nd line    changed by hand
@@ -1809,10 +1842,11 @@ stop_parts() {
 #                     Any that stops the server or restarts a part of it, and switch and
 #                     restore once what they did is to stay. By seen_running, or `stop` once all is stopped
 #   .restoring        restore_here, before it swaps   swap_back, once the database from before is back;
-#                     the databases                   switch, once the new one is to stay
+#                     the databases                   switch, once the new one is to stay: after .changing
+#                                                     where a full disk keeps "start" from that
 #     "new" in it     restore on a new machine        only_start, once all is in place
-#   good/late         switch, before what it did is   save_good, which makes good/ anew: what is in it
-#                     to stay; keep_good              ran before what runs now
+#   good/late         switch, before what it did is   save_good, which makes good/ anew once the server is
+#                     to stay; keep_good              seen running: what is in it ran before what runs now
 #   good.old          save_good, for a moment         save_good; recover, which gives it its name back
 #   .shown            recover: private mode was       private, or say_shown once the server is hidden
 #                     undone and strangers see it
@@ -1825,6 +1859,7 @@ stop_parts() {
 #                     was cut off waits for that too. One that only had to be
 #                     started is over, so that mark goes
 #   .stopped, and it runs: that is .changing with "start"
+#   .stopped, and Docker doesn't say: it stays, and nothing is started
 #   .restoring, or .changing without "start": all goes back to good/
 #   .changing with "start": what is there is started. No command waits for that
 #                     where the server runs or where it was tried before
@@ -1856,13 +1891,16 @@ start
 }
 
 # The only ones to stop the server and to start it by itself: not without a
-# mark, and that stays until it runs.
+# mark, and that stays until it runs. Returns 1 where it may run on, and nobody
+# may touch its database then.
 stop_server() {
     was_cut_off || only_start || return 1
     no_longer_stopped
     # shellcheck disable=SC2086 # setsid and its option, or nothing
     containers moosed | xargs -r $HELD docker stop -t 30 >> "$LOG" 2>&1 || :
+    surely_down 20
 }
+why_not_stopped() { if was_cut_off; then printf "Docker didn't stop the server. %s" "$(last_line < "$LOG")"; else no_room; fi; }
 start_marked() {
     no_longer_stopped
     only_start || :
@@ -1872,7 +1910,7 @@ start_marked() {
     return 1
 }
 NOTED=""
-seen_running() { rm -f "${DIR:?}/.changing"; write_names "$DIR"; }
+seen_running() { rm -f "${DIR:?}/.changing"; write_names "$DIR"; renew_good; }
 
 # A change cut off half way (a power cut, a killed script) left files of
 # two versions, so what ran before is put back before anything else.
@@ -1883,12 +1921,16 @@ recover() {
     if [ -d "$GOOD" ] && ! is_whole_good && [ -n "$(setting MOOSE_DOMAIN)" ]; then rm -rf "${GOOD:?}"; fi
     # A restore on a new machine has nothing to go back to: it's run again.
     ! is_half_restored && was_cut_off && [ "$DOES" != stop ] || return 0
-    if [ "$DOES" = start ]; then no_longer_stopped
+    # Not for the job at a start: its owner may have stopped the server while that
+    # waited for the lock.
+    if [ "$DOES" = start ] && [ -z "$MAKES_WAY" ]; then no_longer_stopped
     elif is_stopped && is_only_start; then
         # A stop that was cut off before it took that away.
         rm -f "${DIR:?}/.changing"
         return 0
-    elif is_stopped; then fail "A change of this server was cut off half way, and then the server was stopped on purpose. To put back what ran before that change, and start it: sudo $MOOSE start. Nothing was changed."; fi
+    elif is_stopped; then
+        [ -z "$MAKES_WAY" ] || return 0
+        fail "A change of this server was cut off half way, and then the server was stopped on purpose. To put back what ran before that change, and start it: sudo $MOOSE start. Nothing was changed."; fi
     # Where the server runs, a part of it at most is still to be started. That
     # keeps no command waiting: the job each minute sees to it.
     if is_only_start && [ -z "$TRY_AGAIN" ] && any_runs; then
@@ -2147,6 +2189,7 @@ set_key() { # set_key [new]
     doing "Noting the key's public half"
     lock 3600
     trap tidy_up EXIT
+    need_server
     [ "${1:-}" = new ] || ! has_key || fail "Another key was set meanwhile, so this one isn't used. $SAFE"
     write_recipient "$half" "$made"
     ok "From now on backups are encrypted, with the key $(say_key "$RECIPIENT")"
@@ -2519,7 +2562,7 @@ rename_databases() { # rename_databases <from> <to> [<from> <to>]
 swap_back() {
     local waits
     [ -f "$DIR/.restoring" ] || return 0
-    stop_server
+    stop_server || return 1
     ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || return 1
     # One that was being deleted when the power went is there by name only. It
     # goes once the restored one runs, so that one stays.
@@ -2677,7 +2720,7 @@ refuse_second_server() {
         name="$(running_domain)"
         fail "This machine already has a server${name:+, for $name}, in $theirs. Two servers on one machine aren't supported: use another machine for the second. $SAFE"
     fi
-    docker volume inspect moose_postgres >/dev/null 2>&1 || return 0
+    has_volume || return 0
     fail "This machine still holds a server's data (the Docker volume moose_postgres), but its settings aren't in $DIR. If its folder is elsewhere, run this with MOOSE_DIR set to it. If you have a backup, copy its .env to $DIR/.env and run this again. To delete that data for good instead: sudo docker volume rm moose_postgres moose_media. $SAFE"
 }
 
@@ -4163,7 +4206,7 @@ get_after_restore() {
 # The server here runs on while the backup is loaded beside it.
 IF_DAMAGED="https://github.com/commvnist/Moose/blob/main/docs/self-hosting.md#if-the-database-itself-is-damaged"
 restore_here() { # restore_here <folder>, with next/ holding what to run then
-    local before answer waits
+    local before answer waits said
     https_now "$domain"
     before="$HTTPS" BACKUP=""
     ensure_postgres || compose up -d --wait postgres >> "$LOG" 2>&1 || fail "The database doesn't start. $(why_not) $SAFE If it is damaged: $IF_DAMAGED"
@@ -4182,7 +4225,11 @@ restore_here() { # restore_here <folder>, with next/ holding what to run then
     fi
     no_interrupt
     put_text "$DIR/.restoring" "$(date -u +%FT%TZ)" || fail "$(no_room) $SAFE"
-    stop_server
+    stop_server || {
+        said="$(why_not_stopped)"
+        start_marked || :
+        fail "$said So the backup wasn't put back. Messages and files are untouched."
+    }
     doing "Backing up what there is now"
     # In a process of its own, so a failure starts the server again.
     if ! (take_backup && printf '%s' "$BACKUP" > "$NEXT/.backup"); then
@@ -4560,7 +4607,7 @@ Nothing was changed." ;;
     get_after_restore
     no_interrupt
     doing "Telling the server that its database went back"
-    stop_server || fail "$(no_room) $SAFE"
+    stop_server || { said="$(why_not_stopped)"; ! was_cut_off || start_marked || :; fail "$said $SAFE"; }
     noted postgres psql -U moose -d moose -v ON_ERROR_STOP=1 -q -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" \
         || { said="$(last_line < "$LOG")"; said="${said:-the database refused it}"; }
     SAFE="Messages and files are untouched. Run the same command again to finish."
@@ -4610,11 +4657,14 @@ start() { # start [--at-boot]
 # server that can't be started, or a change that can't be undone, is no reason
 # to refuse that.
 stop() {
+    local said
     need_tools
     need_server
-    ! is_half_restored || fail "A restore on this machine didn't finish, so there's no server to stop yet. Nothing was changed."
     DOES=stop
     begin
+    # Another run may have gone first.
+    need_server
+    ! is_half_restored || fail "A restore on this machine didn't finish, so there's no server to stop yet. Nothing was changed."
     SAFE="Messages and files are untouched."
     no_interrupt
     # Before anything stops, so that nothing starts it again meanwhile. An empty
@@ -4624,8 +4674,14 @@ start
 0" || (umask 077; : > "$DIR/.stopped") 2>> "$LOG" \
         || fail "It couldn't be noted that the server is to stay stopped, so it wasn't stopped. $(no_room)"
     doing "Stopping the server"
-    stop_parts
-    is_stopped || { rm -f "${DIR:?}/.stopped"; fail "Docker didn't stop the server. $(last_line < "$LOG") $SAFE"; }
+    stop_parts || :
+    surely_down 20 || {
+        # Part of it may be stopped by now, or was before.
+        said="Docker didn't stop the server"
+        docker_is_up || said="Docker doesn't answer, so whether the server stopped can't be told"
+        to_be_started || :
+        fail "$said. $(last_line < "$LOG") It isn't kept stopped: whatever of it is down is started again by itself, or at once with: sudo $MOOSE start. To stop it, run this again. $SAFE"
+    }
     # It only had to be started. One that says more is for `start` to undo.
     ! is_only_start || rm -f "${DIR:?}/.changing"
     write_names "$DIR"
@@ -4834,6 +4890,7 @@ change_private() { # change_private <what to call it> <name> <value>...
     # nightly backup, say.
     begin ${half:+3600}
     [ -n "$half" ] || untouched
+    knows_door "$DIR" || fail "The server went back to a version without private mode meanwhile, so this stops here."
     [ "$(private_settings)" = "$were" ] || fail "Private mode or its links were changed meanwhile, so this stops here. Run it again to go on from there.${half:+ To see the link: sudo $MOOSE private link}"
     keep_domain "$domain"
     need_database
@@ -5399,7 +5456,7 @@ uninstall() { # uninstall [--delete-data]
     ok "The server is stopped and no longer starts by itself"
     if [ "${1:-}" = --delete-data ]; then
         for v in moose_postgres moose_media moose_caddy_data moose_caddy_config; do
-            docker volume inspect "$v" >/dev/null 2>&1 || continue
+            docker volume inspect "$v" >/dev/null 2>&1 || { docker_is_up 20 || fail "Docker doesn't answer, so the data isn't deleted yet. $SAFE"; continue; }
             docker volume rm "$v" >> "$LOG" 2>&1 || fail "Docker didn't delete the volume $v. $(last_line < "$LOG") $SAFE"
         done
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \

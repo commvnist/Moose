@@ -565,8 +565,24 @@ offer "$WORK/r7" 99.7.0
 night; passes 864000; night
 check "after a rollback it stays where it is at night too" "runs 99.4.0 && [ \"\$(told newer)\" = yes ]"
 
+# The power goes as a new version runs, before that is what to go back to. It is
+# a version that ran well all the same, so the next rollback goes to it.
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$*" in 'tag '*' moose-good:latest') kill -KILL -- "-\$(ps -o pgid= -p \$\$ | tr -d ' ')" ;; esac
+exec "$docker" "\$@"
+EOF
+PATH="$WORK/stand-in:$PATH" MOOSE_RELEASE="$WORK/r7" MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/stack/install.sh" update --newest > "$WORK/out" 2>&1 < /dev/null || true
+[ -e "$WORK/stack/good/late" ] && [ "$(sed -n 2p "$WORK/stack/.changing")" = start ] || { cat "$WORK/out"; echo "FAIL the update wasn't cut off there"; exit 1; }
+docker stop moose-moosed-1 >/dev/null
+does_here start
+release "$WORK/r8" 99.8.0 "$WORK/key" "$WORK/key"
+MOOSE_RELEASE="$WORK/r8" does_here update
+MOOSE_RELEASE="$WORK/r8" does_here rollback
+check "a rollback goes to the version before also where the power went as that one first ran" "runs 99.7.0"
+
 # What the server says of its clock.
-says_clock() { printf '#!/bin/sh\ncase "$*" in *" moosed status") echo "version: 99.4.0"; echo "database: ok"; echo "clock: %s"; exit ;; esac\nexec "%s" "$@"\n' "$1" "$docker" > "$WORK/stand-in/docker"; }
+says_clock() { printf '#!/bin/sh\ncase "$*" in *" moosed status") echo "version: 99.7.0"; echo "database: ok"; echo "clock: %s"; exit ;; esac\nexec "%s" "$@"\n' "$1" "$docker" > "$WORK/stand-in/docker"; }
 says_clock 'jumped by 8 days on 19 Dec 2026 at 05:00 UTC, or the server was off for so long'
 check "doctor tells of a clock that jumped, and what to do" "(PATH='$WORK/stand-in:$PATH'; doctor_says ' ! .*clock jumped by 8 days') && grep -q 'timedatectl set-ntp true' '$WORK/out'"
 says_clock ok
@@ -587,4 +603,4 @@ check "a power cut brings back no readable backup that was encrypted" none_reada
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 106 107
+ends_well care 107 108

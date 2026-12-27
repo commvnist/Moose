@@ -3,13 +3,15 @@
 # or restores a server, and sees that what it left leads back to a server that
 # runs, or that stays stopped where its owner stopped it: the table of marks at
 # `was_cut_off` there. Docker is one of this test's own, which only remembers
-# what runs, so it needs neither Docker nor root and takes a few minutes.
+# what runs, so it needs no Docker and takes a few minutes. A disk that is full
+# is a real one of 1 MB, so without root it asks the kernel for a room of its own.
 #
 #   scripts/install-test-marks.sh [<case>]...
 set -eu
 cd "$(dirname "$0")/.."
+[ "$(id -u)" = 0 ] || exec unshare -rm sh "scripts/$(basename "$0")" "$@"
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+trap 'for m in "$WORK"/*/moose; do umount "$m" 2>/dev/null || :; done; rm -rf "$WORK"' EXIT
 sed '$d' "${INSTALLER:-deploy/install.sh}" > "$WORK/install.sh"
 mkdir "$WORK/bin"
 
@@ -30,12 +32,14 @@ all="postgres valkey livekit moosed caddy"
 is() { cat "$M/c/$1" 2>/dev/null; }
 made_from() { echo "$(sed -n 's/^MOOSE_X=//p' "$MOOSE_DIR/.env") $(cat "$MOOSE_DIR/compose.yaml")"; }
 up() { # up <service>
+    if [ "$1" = moosed ] && [ -e "$M/fills" ]; then cat /dev/zero > "$MOOSE_DIR/filler" 2>/dev/null; fi
     if [ "$1" = moosed ] && ! ls "$M/db/moose" >/dev/null 2>&1; then echo exited > "$M/c/$1"; return 1; fi
     if [ "$1" = moosed ] && [ -e "$M/broken" ] && grep -q new "$M/runs"; then echo exited > "$M/c/$1"; return 1; fi
     echo running > "$M/c/$1"
 }
 step() { . "$WORK/step"; }
 did="$*"
+[ ! -e "$M/silent" ] || exit 1
 case "$1" in
     info) echo "$M" ;;
     ps)
@@ -48,7 +52,7 @@ case "$1" in
         done ;;
     inspect)
         how="$(is "$4")"
-        case "$how" in hung) status=running health=unhealthy ;; running) status=running health=healthy ;; *) status=exited health=unhealthy ;; esac
+        case "$how" in hung) status=running health=unhealthy ;; starting) status=running health=starting ;; running) status=running health=healthy ;; *) status=exited health=unhealthy ;; esac
         case "$3" in
             *StartedAt*FailingStreak* | *FailingStreak*StartedAt*) echo "$status $health 9 2020-01-01T00:00:00Z" ;;
             '{{.State.Status}}/'*) echo "$status/$health" ;;
@@ -64,7 +68,9 @@ case "$1" in
         for s in "$@"; do
             case " $all " in *" $s "*) ;; *) continue ;; esac
             (step "$1" "$s") || exit 137
-            if [ "$1" = stop ]; then echo exited > "$M/c/$s"; else up "$s" || did=1; fi
+            if [ "$1/$s" = stop/moosed ] && [ -e "$M/refuses" ]; then did=1
+            elif [ "$1/$s" = stop/moosed ] && [ -e "$M/goes-away" ]; then : > "$M/silent"; exit 1
+            elif [ "$1" = stop ]; then echo exited > "$M/c/$s"; else up "$s" || did=1; fi
         done
         exit $did ;;
     exec)
@@ -121,9 +127,15 @@ change() { begin; mkdir -p "$NEXT"; as "$NEXT" new; switch a.example yes; }
 bring_back() { begin; mkdir -p "$NEXT"; as "$NEXT" new; domain=a.example yes=1; restore_here "$DIR/backups/b"; }
 
 before() { # before <case>
+    case "$1" in *-full-disk) mkdir -p "$MOOSE_DIR"; mount -t tmpfs -o size=1m tmpfs "$MOOSE_DIR"; : > "$M/fills" ;; esac
     whole
     case "$1" in
-        stop | change | change-fails | restore | restore-fails) ;;
+        stop | change | change-fails | restore | restore-fails | *-full-disk) ;;
+        stop-refused | restore-refused) : > "$M/refuses" ;;
+        stop-refused-with-a-part-down) down caddy; : > "$M/refuses" ;;
+        stop-as-docker-goes-away) : > "$M/goes-away" ;;
+        boot-of-one-cut-off-*) down moosed; half ;;
+        boot-of-one-to-start-*) down moosed; to_start .changing ;;
         stop-of-one-to-start) down moosed; to_start .changing ;;
         stop-of-one-cut-off) down moosed; half ;;
         start-*stopped | change-of-one-stopped | restore-of-one-stopped) down; to_start .stopped ;;
@@ -147,7 +159,7 @@ does() { # does <case>
         change*) change ;;
         restore*) bring_back ;;
         minute*) each_minute ;;
-        boot) start --at-boot ;;
+        boot*) start --at-boot ;;
         another*) begin ;;
     esac
 }
@@ -175,6 +187,20 @@ say_https() { :; }
 check_settings() { :; }
 check_door() { :; }
 keep_door() { KEPT=""; }
+# How long it is waited for has no part in this.
+docker_is_up() { docker info > /dev/null 2>&1; }
+# Its owner stops the server while this waits for the lock.
+case "$1" in *-stopped-meanwhile) stops_first=1 ;; *) stops_first="" ;; esac
+eval "$(sed -n '/^lock() {/,/^}/p' "$WORK/install.sh" | sed '1s/^lock/lock_it/')"
+lock() {
+    if [ -n "$stops_first" ]; then
+        local n
+        stops_first="" n="$(cat "$M/steps")"
+        KILL=0 sh "$WORK/run.sh" stop || exit 1
+        echo "$n" > "$M/steps"; echo $$ > "$M/group"
+    fi
+    lock_it "$@"
+}
 version_of() { echo 1.0.0; }
 take_backup() { BACKUP=b; }
 say_what_goes() { :; }
@@ -187,8 +213,10 @@ run() { KILL="$1" MOOSE_DIR="$M/moose" setsid -w sh "$WORK/run.sh" "$2" > "$M/ou
 is_well() { # nothing is left to be done, and what runs belongs together
     runs_all || return 1
     for f in .changing .restoring .stopped .loading good/late; do [ ! -e "$M/moose/$f" ] || { echo "$f is left"; return 1; }; done
+    [ -e "$M/moose/good/ran" ] || { echo "what runs is noted as never seen running, so no rollback goes to it"; return 1; }
     with="$(cat "$M/runs") $(cat "$M/moose/compose.yaml") $(cat "$M/moose/good/compose.yaml") $(cat "$M/db/moose") $(ls "$M/db" | tr '\n' ' ')"
     case "$1/$with" in
+        restore-on-*/'old old old old old moose ') [ -n "$n_cut" ] || { echo "it went back"; return 1; } ;;
         */'old old old old old moose ') ;;
         change*/'new new new new old moose ') ;;
         restore*/'new new new new restored moose ' | *to-stay/'new new new new restored moose ') ;;
@@ -198,7 +226,15 @@ is_well() { # nothing is left to be done, and what runs belongs together
 goes_on() { # goes_on <case>: after what stopped it
     # Before anything goes on: it runs, or a mark says that it doesn't.
     runs_all > /dev/null || [ "$(cat "$M/c/moosed")" = hung ] || [ -e "$M/moose/.changing" ] || [ -e "$M/moose/.stopped" ] || [ -e "$M/moose/.restoring" ] || { echo "it is down, and no mark says so"; runs_all; return 1; }
-    [ "$then" != boot ] || run 0 boot || :
+    case "$1" in *-stopped-meanwhile) [ -e "$M/moose/.stopped" ] && [ "$(cat "$M/c/moosed")" = exited ] || { echo "its owner stopped it, and it isn't"; return 1; } ;; esac
+    rm -f "$M/silent" "$M/goes-away" "$M/refuses" "$M/fills"
+    if [ "$then" = boot ]; then
+        # Docker starts what ran, which takes a moment. A full disk is still full.
+        for s in livekit moosed caddy; do [ "$(cat "$M/c/$s")" != running ] || echo starting > "$M/c/$s"; done
+        run 0 boot || :
+        for s in livekit moosed caddy; do [ "$(cat "$M/c/$s")" != starting ] || echo running > "$M/c/$s"; done
+    fi
+    rm -f "$M/moose/filler"
     for i in 1 2 3; do
         [ ! -e "$M/moose/.changing" ] || touch -d '-1 day' "$M/moose/.changing"
         run 0 minute || { echo "the job each minute failed"; return 1; }
@@ -211,16 +247,17 @@ goes_on() { # goes_on <case>: after what stopped it
     run 0 another || { echo "no other command can be given"; return 1; }
     is_well "$1"
 }
-new_case() { rm -rf "$M"; mkdir -p "$M"; echo 0 > "$M/steps"; (. "$WORK/cases.sh"; MOOSE_DIR="$M/moose"; before "$1"); }
+new_case() { umount "$M/moose" 2>/dev/null || :; rm -rf "$M"; mkdir -p "$M"; echo 0 > "$M/steps"; (. "$WORK/cases.sh"; MOOSE_DIR="$M/moose"; before "$1"); }
 cut_at_each() { # cut_at_each <case>
     export M="$WORK/$1" WORK
-    then="" n=0
+    then="" n=0 n_cut=""
     new_case "$1"
     ran=0
     PATH="$WORK/bin:$PATH" run 0 "$1" || ran=$?
     steps="$(cat "$M/steps")"
-    case "$1" in *-fails) [ "$ran" != 0 ] ;; *) [ "$ran" = 0 ] ;; esac && [ "$steps" -gt 2 ] || { cat "$M/out"; echo "FAIL $1 ended with $ran after $steps steps"; return 1; }
-    case "$1" in stop*) [ -e "$M/moose/.stopped" ] || { echo "FAIL $1 left no mark"; return 1; } ;; *hangs) ;; *) is_well "$1" > "$M/why" || { cat "$M/out" "$M/why"; echo "FAIL $1 without a cut"; return 1; } ;; esac
+    case "$1" in *-fails | *-refused* | *-goes-away) [ "$ran" != 0 ] ;; *) [ "$ran" = 0 ] ;; esac && case "$1" in *-meanwhile) ;; *) [ "$steps" -gt 2 ] ;; esac || { cat "$M/out"; echo "FAIL $1 ended with $ran after $steps steps"; return 1; }
+    case "$1" in *-refused* | *-goes-away | *-full-disk | *-meanwhile) then=minute; (PATH="$WORK/bin:$PATH"; goes_on "$1") > "$M/why" 2>&1 || { cat "$M/out" "$M/why"; echo "FAIL $1 without a cut"; return 1; } ;; stop*) [ -e "$M/moose/.stopped" ] || { echo "FAIL $1 left no mark"; return 1; } ;; *hangs) ;; *) is_well "$1" > "$M/why" || { cat "$M/out" "$M/why"; echo "FAIL $1 without a cut"; return 1; } ;; esac
+    n_cut=1
     while [ "$n" -lt "$steps" ]; do
         n=$((n + 1))
         for then in minute boot; do
@@ -242,7 +279,9 @@ cut_at_each() { # cut_at_each <case>
 
 [ "$#" -gt 0 ] || set -- stop stop-of-one-to-start stop-of-one-cut-off start-of-one-stopped start-of-one-stopped-without-room start-of-one-to-start \
     start-of-one-cut-off start-of-one-cut-off-and-stopped change change-fails change-of-one-stopped restore restore-fails restore-of-one-stopped \
-    minute-of-one-to-start minute-of-one-cut-off minute-of-one-that-hangs minute-of-one-started-by-hand another-of-one-started-by-hand minute-of-a-restore minute-of-a-restore-that-was-to-stay
+    minute-of-one-to-start minute-of-one-cut-off minute-of-one-that-hangs minute-of-one-started-by-hand another-of-one-started-by-hand minute-of-a-restore minute-of-a-restore-that-was-to-stay \
+    boot-of-one-cut-off-and-stopped-meanwhile boot-of-one-to-start-and-stopped-meanwhile stop-refused stop-refused-with-a-part-down stop-as-docker-goes-away \
+    restore-refused restore-on-a-full-disk change-on-a-full-disk
 # Four at a time.
 cases="$*" bad=""
 while [ "$#" -gt 0 ]; do
