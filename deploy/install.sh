@@ -1470,7 +1470,8 @@ backups() {
     local b
     for b in "$DIR/backups/"*Z; do
         [ ! -s "$b/postgres.dump" ] && [ ! -s "$b/postgres.dump.age" ] || basename "$b"
-    done | grep -x '[0-9]\{8\}T[0-9]\{6\}Z' | sort
+    done | grep -x '[0-9]\{8\}T[0-9]\{6\}Z' | sort \
+        | awk -v now="$(date -u +%Y%m%dT%H%M%SZ)" '($0 "") > now { print; next } { past[++n] = $0 } END { for (i = 1; i <= n; i++) print past[i] }'
 }
 
 # Where a backup has both kinds, as when encrypting it was cut off, what its
@@ -1517,6 +1518,8 @@ check_recipient() {
 # Gets ready to encrypt. PROBE is a key of this run alone, which opens what
 # it encrypts too: with that it reads it back, as the owner's isn't here.
 start_encrypting() {
+newest_first() { backups | sed '1!G;h;$!d'; }
+is_to_come() { [ "$1" != "$(printf '%s\n' "$1" "$(date -u +%Y%m%dT%H%M%SZ)" | sort | head -n 1)" ]; } # is_to_come <backup>
     check_recipient
     ensure_age
     PROBE="$("$AGE_KEYGEN" 2>> "$LOG" | keys_in)"
@@ -1788,7 +1791,7 @@ keep_image() { # keep_image <the backup's folder>
 last_other_version() {
     local now b image
     now="$(cat "$GOOD/image" 2>/dev/null || :)"
-    for b in $(backups | sort -r); do
+    for b in $(newest_first); do
         image="$(backup_image "$b")"
         [ -n "$image" ] && [ "$(image_id "$image")" != "$now" ] || continue
         printf '%s' "$b"
@@ -1805,14 +1808,17 @@ drop_old_backups() {
     most="$(backup_weeks)"
     other="$(last_other_version)"
     days=0 weeks=0 last_day="" last_week="" a_day_ago="$(date -u -d '24 hours ago' +%Y%m%d%H%M%S)"
-    for b in $(backups | sort -r); do
+    for b in $(newest_first); do
         day="${b%%T*}"
         week="$(date -u -d "$day" +%G%V)"
         wanted=""
         if [ "$day" != "$last_day" ] && [ "$days" -lt 7 ]; then days=$((days + 1)) last_day="$day" wanted=1; fi
         if [ "$week" != "$last_week" ] && [ "$weeks" -lt "$most" ]; then weeks=$((weeks + 1)) last_week="$week" wanted=1; fi
         [ "$b" != "$other" ] || wanted=1
-        [ "$(printf '%s' "$b" | tr -d TZ)" -lt "$a_day_ago" ] || wanted=1
+        # The clock is wrong, or was. While it is, no backup goes that would stay
+        # otherwise; once it's right, one from then goes when the others fill up.
+        if is_to_come "$b"; then [ "$days" -ge 7 ] && [ "$weeks" -ge "$most" ] || wanted=1
+        else [ "$(printf '%s' "$b" | tr -d TZ)" -lt "$a_day_ago" ] || wanted=1; fi
         [ -z "$wanted" ] || continue
         rm -rf "${DIR:?}/backups/${b:?}"
         # After a rollback to it, that is the name the server runs under.
@@ -2574,7 +2580,7 @@ backup_key() { # backup_key [check [--key-file <file>] | new]
     need_server
     case "$what" in
         check)
-            for b in $(backups | sort -r) ''; do [ -n "$b" ] && ! is_encrypted "$DIR/backups/$b" || break; done
+            for b in $(newest_first) ''; do [ -n "$b" ] && ! is_encrypted "$DIR/backups/$b" || break; done
             [ -n "$b" ] || fail "There's no encrypted backup here to try a key on. $SAFE"
             ensure_age
             unlock
@@ -4417,7 +4423,8 @@ look_at_backups() {
         return
     fi
     age=$((($(date +%s) - $(made_at "$DIR/backups/$last")) / 3600))
-    if [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo $MOOSE backup. It says why if it can't."
+    if is_to_come "$last"; then wrong "The last backup says it is from $(backup_time "$DIR/backups/$last"), a time still to come: this machine's clock is wrong, or was" "Once the clock is right (sudo timedatectl set-ntp true), make one: sudo $MOOSE backup"
+    elif [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo $MOOSE backup. It says why if it can't."
     else ok "The last backup is from $(backup_time "$DIR/backups/$last"). Kept on this machine: $(backups | wc -l)"; fi
     old="$(old_files 0 0 | sed -n 1p)"
     [ "$old" = 0 ] || ok "Backups hold $((old / 1024)) MB of files that members deleted since"

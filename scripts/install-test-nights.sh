@@ -268,6 +268,27 @@ check "and is made after" "made"
 : > "$ASKED/backup"
 check "none is made that wasn't asked for" "! made"
 
+# Backups from while the clock was wrong. They are named by the time.
+at() { date -u -d "$1" +%Y%m%dT%H%M%SZ; }
+made() { rm -rf "$DIR/backups"; for t in "$@"; do mkdir -p "$DIR/backups/$(at "$t")"; echo x > "$DIR/backups/$(at "$t")/postgres.dump"; done; }
+there() { [ "$(backups | wc -l)" = "$1" ] || { backups; return 1; }; }
+made '3 years' '1 day ago' '2 days ago'
+later="$(at '3 years')"
+check "a backup from while the clock was ahead isn't taken for the newest" "[ \"\$(backups | tail -n 1)\" = '$(at '1 day ago')' ] && [ \"\$(newest_first | tail -n 1)\" = '$later' ]"
+drop_old_backups
+check "it stays while there are few" "there 3"
+# shellcheck disable=SC2046 # a time in each word
+made 3years $(for n in $(seq 40); do echo "${n}dayago"; done)
+drop_old_backups
+check "and goes when the others are enough" "[ ! -d '$DIR/backups/$later' ] && [ \"\$(backups | tail -n 1)\" = '$(at '1 day ago')' ] && [ \"\$(backups | wc -l)\" -ge 10 ]"
+made '6 years' '6 years 1 hour' '6 years 1 day' now
+drop_old_backups
+check "with the clock behind, a new one is the newest and no other goes for it" "there 4 && ! is_to_come \"\$(backups | tail -n 1)\""
+made '6 years'
+wrong() { echo "$1"; }
+check "doctor says of one that is to come that the clock is wrong" "(look_at_backups; :) 2>&1 | grep -q 'a time still to come: this machine.s clock is wrong, or was'"
+rm -rf "$DIR/backups"
+
 # When, and how long.
 for t in 00:00 23:59 03:30; do is_time "$t" || exit 1; done
 for t in 24:00 3:30 03:60 '03:30 x' '' '*:*'; do ! is_time "$t" || { echo "FAIL time '$t'"; exit 1; }; done
