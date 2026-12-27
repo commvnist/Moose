@@ -28,7 +28,7 @@ import {
 } from "electron";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
+import { mkdir, open as openFile, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -198,14 +198,21 @@ async function loadState() {
   for (const origin of servers) appOrigins.add(origin);
 }
 
-/// Saves run one after another, each written whole beside the file and
-/// then renamed over it, so a crash mid-write keeps the previous list.
+/// Saves run one after another, each written whole beside the file, to the
+/// disk itself, and then renamed over it, so that a crash mid-write or a
+/// computer that loses its power keeps the previous list.
 let saving = Promise.resolve();
 
 function saveState() {
   const text = JSON.stringify({ servers, closeToTray, toldVersion, theme });
   saving = saving
-    .then(() => writeFile(`${statePath()}.tmp`, text))
+    .then(async () => {
+      const file = await openFile(`${statePath()}.tmp`, "w");
+      await file
+        .writeFile(text)
+        .then(() => file.sync())
+        .finally(() => file.close());
+    })
     .then(() => rename(`${statePath()}.tmp`, statePath()))
     .catch((error) => console.error(`couldn't save the servers and settings (${statePath()}): ${error}`));
 }
