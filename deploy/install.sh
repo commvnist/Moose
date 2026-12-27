@@ -276,10 +276,17 @@ need_tools() {
     setsid -w true 2>/dev/null || fail "setsid isn't installed, or is one that can't wait (-w). Install the package util-linux, then run this again."
 }
 
+# Whoever can open a lock can take it, and these logs name what goes wrong here.
+for_root() { # for_root <file>...: makes it where it's missing, and nobody else can read it
+    local f
+    for f in "$@"; do { [ -e "$f" ] || (umask 077; : >> "$f"); chmod 600 "$f"; } 2>/dev/null || :; done
+}
+
 # One change at a time: another run is told so. The lock ends with this
 # script, however it ends.
 lock() { # lock [<seconds to wait>]
     mkdir -p "$DIR" 2>/dev/null || fail "Couldn't make the folder $DIR."
+    for_root "$DIR/.lock"
     exec 9>"$DIR/.lock" || fail "Couldn't write in $DIR."
     flock -w "${1:-0}" 9 || { WHY_WORD=busy; fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. $SAFE"; }
 }
@@ -297,6 +304,7 @@ unlock() {
 }
 
 begin() { # begin [<seconds to wait for another run>]
+    local f
     need_tools
     UNLOCKED=""
     # A script this one handed over to holds its lock already.
@@ -306,6 +314,8 @@ begin() { # begin [<seconds to wait for another run>]
     fi
     trap tidy_up EXIT
     let_interrupt
+    # cron makes them readable by all where they are missing.
+    for f in "$CRON=backup.log" "$RECOVERS_CRON=start.log"; do [ ! -s "${f%=*}" ] || for_root "$DIR/${f#*=}"; done
     recover
     # What a full disk kept from it, once there is room.
     [ ! -f "$GOOD/late" ] || save_good || :
@@ -326,7 +336,7 @@ tidy_up() {
     docker rm -f moose-dns-check moose-port-check >/dev/null 2>&1 || :
     # Nothing is installed: leave no trace.
     if [ ! -e "$DIR/.env" ] && [ ! -e "$DIR/backups" ]; then
-        for f in $MADE .auto-update last.log .lock; do rm -f "${DIR:?}/${f:?}"; done
+        for f in $MADE .auto-update last.log .lock .tell-lock backup.log start.log; do rm -f "${DIR:?}/${f:?}"; done
         rm -rf "${AGE_DIR:?}"
         rmdir "$DIR" 2>/dev/null || :
     fi
@@ -1153,7 +1163,8 @@ day_of() { date -u -d "$1" '+%-d %b %Y' 2>/dev/null; } # day_of <time>
 tell() { # tell [<name> <value>]...
     (umask 022; mkdir -p "$DIR/state") 2>> "$LOG" || return 0
     # A copy to another machine may end while a command is at work.
-    { flock -w 10 7 || :; tell_it "$@"; } 7< "$DIR/state"
+    for_root "$DIR/.tell-lock"
+    { flock -w 10 7 || :; tell_it "$@"; } 7> "$DIR/.tell-lock"
 }
 tell_it() {
     local given text name value
@@ -2829,6 +2840,7 @@ WantedBy=timers.target" \
         if is_our_nightly "$CRON"; then move_nightly; return 0; fi
         if [ ! -e "$CRON" ] && put_nightly "$CRON" "# Backs up the server each night. Empty this file to turn that off.
 $(cron_time "$(wanted_time)") * * * root MOOSE_DIR=$DIR sh $DIR/install.sh backup --nightly > $DIR/backup.log 2>&1"; then
+            for_root "$DIR/backup.log"
             ok "It is backed up each night, to $DIR/backups"
             return
         fi
@@ -2883,6 +2895,7 @@ COPIES_BUSY="A copy to another machine is under way, or being set up. Run this a
 # that a slow copy holds up nothing else. Who has it may wait for the other lock
 # (`begin`), so it is never waited for with that one in hand.
 alone_with_copies() { # alone_with_copies [<seconds to wait>]
+    for_root "$DIR/.copy-lock"
     exec 8> "$DIR/.copy-lock" && flock -w "${1:-0}" 8
 }
 copy_part() { sed -n "s/^$1 //p" "$COPIES/to" 2>/dev/null || :; } # copy_part <who | folder | port>
@@ -3558,7 +3571,7 @@ WantedBy=multi-user.target" \
             && systemctl daemon-reload >> "$LOG" 2>&1 && systemctl enable moose-recover.service >> "$LOG" 2>&1; then return 0; fi
     elif [ -d /etc/cron.d ] && [ ! -s "$RECOVERS_CRON" ]; then
         ! put_nightly "$RECOVERS_CRON" "# Undoes a change of the server that a power cut stopped, once the machine is back.
-@reboot root MOOSE_DIR=$DIR sh $DIR/install.sh start --at-boot > $DIR/start.log 2>&1" || return 0
+@reboot root MOOSE_DIR=$DIR sh $DIR/install.sh start --at-boot > $DIR/start.log 2>&1" || { for_root "$DIR/start.log"; return 0; }
     fi
     warn "If the power goes in the middle of a change, the server won't go back by itself here. Have 'sudo $MOOSE start' run when the machine starts."
 }
@@ -4807,7 +4820,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good copies copies.new .copy-lock .auto-update .seen asked .asked-backup .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .auto-update .seen asked .asked-backup .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
