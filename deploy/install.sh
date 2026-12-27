@@ -982,9 +982,13 @@ flush_images() {
 
 # Has Docker hold the server image of the release next/ is about.
 get_image() {
-    local size mb free folder
+    local size mb free folder state
     if image_id "moose-release:$VERSION" >/dev/null; then
         [ "$(version_of "moose-release:$VERSION")" = "an unknown version" ] || return 0
+        # A power cut left it without its programs. As long as a container of it
+        # is there, one that never ran too, Docker takes the same broken files again.
+        for state in created exited dead restarting; do docker ps -aq --filter "ancestor=moose-release:$VERSION" --filter "status=$state"; done \
+            | sort -u | xargs -r docker rm -f >> "$LOG" 2>&1 || :
         docker rmi -f "moose-release:$VERSION" >> "$LOG" 2>&1 || :
     fi
     runs_here

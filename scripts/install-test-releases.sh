@@ -59,8 +59,10 @@ mkdir "$WORK/bin" && printf '#!/bin/sh\necho "unknown option -- Y" >&2\nexit 1\n
 (PATH="$WORK/bin:$PATH"; refused "a release where ssh-keygen can't check it" "it takes OpenSSH 8.1 or later" "$WORK/r2") || exit 1
 # What a power cut leaves of an image that Docker had just taken in.
 printf 'FROM %s\nUSER 0\nRUN : > /usr/local/bin/moosed\nUSER 10001\n' "$IMAGE" | docker build --quiet -t moose-release:99.1.0 - > /dev/null
+left="$(docker create moose-release:99.1.0 version)"
 does "$WORK/r2" update
 check "an image that is here without its programs is loaded anew" "runs_version 99.1.0"
+check "with what was left of it, or Docker would take the broken files again" "! docker inspect '$left' > /dev/null 2>&1"
 check "an update takes the next signed release, with its script" "runs_version 99.1.0 && cmp -s '$WORK/r2/install.sh' '$WORK/stack/install.sh' && [ \"\$(docker images --format '{{.Tag}}' moose-release)\" = 99.1.0 ]"
 does "$WORK/r2" backup
 cp -a "$(newest)" "$WORK/not-held"
@@ -187,4 +189,4 @@ if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; t
 fi
 check "an install over another server's data is refused" "grep -q \"still holds a server's data\" '$WORK/out9c'"
 
-ends_well releases 38
+ends_well releases 39
