@@ -39,6 +39,8 @@ export class FileSecrets {
 }
 
 export class WrongLength extends Error {}
+/// This device has no room in memory for a file of that size.
+export class FileTooLarge extends Error {}
 /// The answer ended before all of the file was there.
 class CutShort extends WrongLength {}
 
@@ -50,6 +52,11 @@ interface Part {
   at: number;
 }
 
+/// Ends an answer nobody reads on: it would hold its connection.
+function letGo(response: Response) {
+  void response.body?.cancel().catch(() => undefined);
+}
+
 /// Reads a sealed file's answer, which must be exactly `expected` bytes:
 /// refused by its stated length before any of it is read, or as soon as it
 /// runs past `expected`, so a server or a sender can't make a reader take
@@ -58,16 +65,22 @@ interface Part {
 export async function readSealed(response: Response, expected: number, part: Part = { sealed: null, at: 0 }): Promise<Uint8Array> {
   const length = response.headers.get("content-length");
   if (!response.body || (length !== null && Number(length) !== expected - part.at)) {
-    void response.body?.cancel();
+    letGo(response);
     throw new WrongLength();
   }
-  const sealed = (part.sealed ??= new Uint8Array(expected));
+  let sealed: Uint8Array;
+  try {
+    sealed = part.sealed ??= new Uint8Array(expected);
+  } catch {
+    letGo(response);
+    throw new FileTooLarge();
+  }
   const reader = response.body.getReader();
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     if (part.at + value.length > expected) {
-      void reader.cancel();
+      void reader.cancel().catch(() => undefined);
       throw new WrongLength();
     }
     sealed.set(value, part.at);
@@ -109,13 +122,13 @@ export async function fetchSealed(
       began = true;
       if (response.status !== 206) part.at = 0;
       else if (response.headers.get("content-range") !== `bytes ${part.at}-${expected - 1}/${expected}`) {
-        void response.body?.cancel();
+        letGo(response);
         throw new WrongLength();
       }
       return await readSealed(response, expected, part);
     } catch (error) {
       // A server that starts again is waited for, once some of it came.
-      const passes = error instanceof Refused ? error.response.status >= 502 && error.response.status <= 504 : error instanceof CutShort || !(error instanceof WrongLength);
+      const passes = error instanceof Refused ? error.response.status >= 502 && error.response.status <= 504 : error instanceof CutShort || !(error instanceof WrongLength || error instanceof FileTooLarge);
       if (!began || !passes) throw error;
       if (part.at > most) {
         most = part.at;
@@ -123,6 +136,7 @@ export async function fetchSealed(
       }
       const ms = GO_ON_MS[tries++];
       if (ms === undefined) throw error;
+      if (error instanceof Refused) letGo(error.response);
       await wait(ms);
     }
   }

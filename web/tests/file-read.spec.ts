@@ -2,7 +2,7 @@
 // file's answer it reads.
 
 import { test, expect } from "@playwright/test";
-import { FileSecrets, WrongLength, fetchSealed, readSealed, type FileSecret } from "../src/fileRead";
+import { FileSecrets, FileTooLarge, WrongLength, fetchSealed, readSealed, type FileSecret } from "../src/fileRead";
 import { watchConsole } from "./console";
 
 watchConsole();
@@ -132,6 +132,23 @@ test("no room is made for a file larger than the one its server has", async () =
   const { ask } = breaking(whole, whole.length);
   await expect(fetchSealed(ask, 2 ** 50, noWait)).rejects.toBeInstanceOf(WrongLength);
   await expect(fetchSealed(async () => new Response("gone", { status: 404 }), 2 ** 50, noWait)).rejects.toMatchObject({ message: "answered 404" });
+});
+
+test("a file this device has no room for is said at once, and no answer is left open", async () => {
+  const ended: string[] = [];
+  const answer = (name: string, status: number, headers: Record<string, string>) =>
+    new Response(new ReadableStream({ cancel: () => void ended.push(name) }), { status, headers });
+  let asked = 0;
+  const huge = async () => (asked++, answer("huge", 200, { "content-length": String(2 ** 50) }));
+  await expect(fetchSealed(huge, 2 ** 50, noWait)).rejects.toBeInstanceOf(FileTooLarge);
+  expect([asked, ended]).toEqual([1, ["huge"]]);
+
+  // Its server starts again meanwhile.
+  const { ask } = breaking(whole, 300_000);
+  let down = 2;
+  const back = async (from: number) => (from > 0 && down-- > 0 ? answer(`down ${down}`, 503, {}) : ask(from));
+  expect(await fetchSealed(back, whole.length, noWait)).toEqual(whole);
+  expect(ended).toEqual(["huge", "down 1", "down 0"]);
 });
 
 test("a part that isn't the one asked for is refused", async () => {

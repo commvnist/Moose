@@ -86,7 +86,7 @@ import init, {
 } from "./wasm/moose_wasm.js";
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
-import { FileSecrets, Refused, WrongLength, fetchSealed } from "./fileRead";
+import { FileSecrets, FileTooLarge, Refused, WrongLength, fetchSealed } from "./fileRead";
 import { cleaned, personName, thingName, visible } from "./clean";
 import { Cleanings } from "./cleaning";
 import { plain } from "./markdown";
@@ -7814,6 +7814,7 @@ async function fetchFile(where: string, channel: number, message: number, index:
   } catch (e) {
     if (e instanceof Refused) throw new Problem(e.response.status === 404 ? "This file is no longer available." : await refusalOf(e.response, "The server"));
     if (e instanceof WrongLength) throw new Problem(UNOPENABLE);
+    if (e instanceof FileTooLarge) throw new Problem("This file is too large for the memory this device has free. Close other apps and try again, or open it on a computer.");
     throw new Problem(began ? "The download was cut off. Try again." : "Can't reach the server. Check your connection and try again.");
   }
   try {
