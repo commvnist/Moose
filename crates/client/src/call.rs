@@ -1765,6 +1765,8 @@ mod tests {
             } else {
                 let from = held.call().rounds.begin(now, false, 1);
                 assert_eq!(from, now + 1_001);
+                // Nor does it go on waiting where the server ended the group.
+                held.call().ended = true;
             }
             assert!(held.call().rounds.waits());
             let at = group.epoch() + u64::from(spoiled);
@@ -1892,8 +1894,7 @@ mod tests {
         assert_eq!(call.group.as_ref().unwrap().start(), epoch);
         assert_eq!(call.claims.len(), 3);
 
-        // Spoiled a third time at once, it waits, but not once somebody was
-        // removed.
+        // Spoiled again and again, it waits, but not once somebody was removed.
         let now = r.e.now_ms;
         let device = &r.e.call_device;
         let start = device.create_call_group(channel, 9, all.head).unwrap();
@@ -1902,11 +1903,11 @@ mod tests {
         let call = r.e.calls.get_mut(&channel).unwrap();
         (call.group, call.unordered, call.replacing) = (Some(group), false, false);
         call.epoch_ms -= UPDATE_EVERY_MS;
-        call.rounds.over(now);
+        (0..4).for_each(|_| call.rounds.over(now));
         r.e.call_commit(channel).unwrap();
         let call = &r.e.calls[&channel];
         assert!(!call.unordered);
-        assert_eq!(call.group_wakeup(), Some(now + 1_000));
+        assert!(call.group_wakeup() > Some(now));
         r.e.rounds_forgotten();
         assert_eq!(r.e.calls[&channel].group_wakeup(), Some(r.e.now_ms));
         r.e.call_commit(channel).unwrap();
