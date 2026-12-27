@@ -135,6 +135,52 @@ rm -f "$WORK/gone"
 if PATH="$WORK/stand-in:$PATH" moose_here set MOOSE_BOTS=no > "$WORK/out" 2>&1; then echo "FAIL a change went through without Docker"; exit 1; fi
 wait
 check "where Docker went away in a change, the server goes back once it is there again" "runs_with yes && [ ! -e '$WORK/stack/.changing' ] && ! grep -q DOWN '$WORK/out'"
+
+# The server is stopped by a command that is killed before it runs again.
+# With $WORK/no-dump there, no backup can be made while the server is stopped.
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$*" in
+    *pg_dump*) [ ! -e "$WORK/no-dump" ] || [ -n "\$("$docker" ps -q --filter name=moose-moosed-1)" ] || exit 1 ;;
+    *' up '*) [ ! -e "$WORK/fails" ] || { echo 'no such luck' >&2; exit 1; }; [ -n "\$("$docker" ps -q --filter name=moose-moosed-1)" ] || { echo \$\$ > "$WORK/asked"; exec sleep 1000; } ;;
+esac
+exec "$docker" "\$@"
+EOF
+comes_back_from() { # comes_back_from <command of moose>...
+    rm -f "$WORK/asked"
+    PATH="$WORK/stand-in:$PATH" MOOSE_DIR="$WORK/stack" setsid sh "$WORK/stack/install.sh" "$@" > "$WORK/out" 2>&1 < /dev/null &
+    cutting=$!
+    until [ -s "$WORK/asked" ]; do kill -0 "$cutting" 2>/dev/null || { cat "$WORK/out"; echo "the server was never stopped"; return 1; }; sleep 0.05; done
+    kill -KILL "-$cutting" "$(cat "$WORK/asked")" 2>/dev/null || :
+    wait "$cutting" 2>/dev/null || :
+    ! curl -fsSk "https://$DOMAIN/healthz" >/dev/null 2>&1 || { echo "the server was up"; return 1; }
+    minute
+    runs_with yes && [ ! -e "$WORK/stack/.changing" ] && [ ! -e "$WORK/stack/.restoring" ]
+}
+does_here backup
+: > "$WORK/no-dump"
+check "a restore that couldn't back up what there was, and is stopped then, leaves a server that comes back" "comes_back_from restore '$(newest)' --yes"
+rm "$WORK/no-dump"
+check "so does the word that the database went back in time" "comes_back_from restored yes"
+does_here restored no
+
+# Neither the new nor the old starts. That is tried again, less and less often.
+: > "$WORK/fails"
+if PATH="$WORK/stand-in:$PATH" moose_here set MOOSE_BOTS=no > "$WORK/out" 2>&1; then echo "FAIL a change went through though nothing starts"; exit 1; fi
+rm "$WORK/fails"
+docker stop moose-moosed-1 >/dev/null
+tried() { sed -n 3p "$WORK/stack/.changing"; }
+check "a server that doesn't start is noted, and doctor says so" "grep -q DOWN '$WORK/out' && [ \"\$(tried)\" = 1 ] && doctor_says \"wasn't seen running since\""
+does_here backup
+minute
+check "it isn't tried again at once, and other commands work meanwhile" "[ \"\$(tried)\" = 1 ]"
+touch -d '-2 minutes' "$WORK/stack/.changing"
+minute
+check "but after a while, and then it runs" "runs_with yes && [ ! -e '$WORK/stack/.changing' ]"
+# Cut off as what is to go back to was being renewed.
+mv "$WORK/stack/good" "$WORK/stack/good.old"; date > "$WORK/stack/.changing"
+minute
+check "a change is undone also where what to go back to was just being replaced" "[ ! -e '$WORK/stack/.changing' ] && [ -s '$WORK/stack/good/.env' ] && runs_with yes"
 cat > "$WORK/stand-in/docker" <<EOF
 #!/bin/sh
 case "\$*" in *' up '*) [ ! -e "$WORK/stack/.changing" ] || { echo \$\$ > "$WORK/asked"; exec sleep 1000; } ;; esac
@@ -210,6 +256,11 @@ stops_answering
 check "doctor says how to start one that doesn't answer" "doctor_says 'The server runs but doesn.t answer (moosed)' && doctor_says 'To start it again: sudo moose start'"
 does_here start
 check "and that works" "curl -fsSk https://$DOMAIN/healthz >/dev/null"
+docker kill -s STOP moose-valkey-1 > /dev/null
+stops_answering postgres
+stops_answering valkey
+does_here start
+check "so does it where the database and what links the processes hang" "curl -fsSk https://$DOMAIN/healthz >/dev/null && docker exec moose-moosed-1 moosed status | grep -q 'database: ok'"
 docker ps -q --filter label=com.docker.compose.project=moose | xargs docker restart > /dev/null
 check "just after a start, doctor waits for the parts to be up" "moose_here doctor > '$WORK/out' 2>&1 && ! grep -q 'doesn.t answer' '$WORK/out'"
 
@@ -382,4 +433,4 @@ check "no other account of the machine can hold up the server's commands or read
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 74 75
+ends_well care 81 82
