@@ -1806,6 +1806,8 @@ copy_files() { # copy_files <the backup's folder>
     # Uploads still under way, and the key over where accounts signed in from
     # (.places-key.part), so that no backup tells that (places.rs).
     find "$1/files" -name '*.part' -type f -delete
+    # Nor what is no file: the server makes none, and `check_plain` refuses it.
+    find "$1/files" ! -type f ! -type d -delete
 }
 
 # The size and name of each of a backup's files: enough to notice a copy
@@ -2123,15 +2125,16 @@ swap_back() {
 # in there.
 gather_files() { # gather_files <the backup's folder>
     local pool size f to
-    pool="$(dirname "$1")/files"
+    pool="$(cd "$(dirname "$1")" && pwd -P)/files"
     [ -f "$1/files.list" ] && [ -d "$pool" ] && [ ! -L "$pool" ] && [ ! -L "$1/files" ] || return 0
+    check_owned "$pool"
     mkdir -p "$1/files" 2>> "$LOG" || fail "$(no_room) $SAFE"
     while read -r size f; do
         case "/$f/" in *[!A-Za-z0-9/._-]* | */../* | */./* | *//*) continue ;; esac
         to="$1/files/$f"
         # What an earlier try took over stays.
         [ "$(stat -c %s "$to" 2>/dev/null)" != "$size" ] || continue
-        [ -f "$pool/$f" ] && [ ! -L "$pool/$f" ] && [ "$(stat -c %s "$pool/$f")" = "$size" ] || continue
+        [ -f "$pool/$f" ] && [ "$(realpath -e "$pool/$f" 2>/dev/null)" = "$pool/$f" ] && [ "$(stat -c %s "$pool/$f")" = "$size" ] || continue
         { mkdir -p "$(dirname "$to")" && rm -f "$to" && { ln "$pool/$f" "$to" 2>/dev/null || cp "$pool/$f" "$to"; }; } 2>> "$LOG" || fail "$(no_room) $SAFE"
     done < "$1/files.list"
 }
@@ -2160,6 +2163,21 @@ put_files_back() { # put_files_back <the backup's folder>
 # Checks that a backup is whole, before anything is done with it. Sets
 # NO_FILES if members' files were taken out of it to save room. A copy made
 # elsewhere before that still has them, whatever its mark says.
+# A backup holds files and folders, and nobody else can change it meanwhile. One
+# that was elsewhere may be otherwise.
+check_plain() { # check_plain <the backup's folder>
+    local odd
+    [ -d "$1" ] && [ ! -L "$1" ] || fail "$1 isn't a folder. $SAFE"
+    check_owned "$1"
+    odd="$(find "$1" ! -type f ! -type d -print -quit 2>> "$LOG")" || fail "Couldn't look through $1. $(last_line < "$LOG") $SAFE"
+    [ -z "$odd" ] || fail "There is something in the backup that is neither a file nor a folder, which none made by a server has, so it isn't put back: $odd. $SAFE"
+}
+check_owned() { # check_owned <folder>: with all folders in it, of root, of who uses sudo or of the server
+    local odd
+    odd="$(find "$1" -type d ! -uid 0 ! -uid "${SUDO_UID:-0}" ! -uid 10001 -print -quit 2>> "$LOG")" || fail "Couldn't look through $1. $(last_line < "$LOG") $SAFE"
+    [ -z "$odd" ] || fail "$odd belongs to another account, which could change what is in it while it is put back. If you know what it holds, make it root's first: sudo chown -R 0:0 $1. $SAFE"
+}
+
 check_backup() { # check_backup <its folder>
     if is_encrypted "$1"; then
         [ -s "$1/postgres.dump.age" ] && [ -s "$1/env.age" ] || fail "$1 isn't a whole backup of a server: it has neither postgres.dump and .env nor, encrypted, postgres.dump.age and env.age. $SAFE"
@@ -2631,6 +2649,7 @@ rollback() { # rollback [<backup>] [--with-data] [--yes] [--visible] [--key-file
     fi
     if [ -n "$with_data" ]; then
         # The settings stay those of now: only its key and database are used.
+        check_plain "$DIR/backups/$from"
         check_backup "$DIR/backups/$from"
         open_backup "$DIR/backups/$from"
         get_after_restore
@@ -3559,7 +3578,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--sk
         esac
         shift
     done
-    case "$which" in */*) which="$(cd "$which" 2>/dev/null && pwd)" || fail "There's no folder $which. Nothing was changed." ;; esac
+    case "$which" in */*) which="$(cd "$which" 2>/dev/null && pwd -P)" || fail "There's no folder $which. Nothing was changed." ;; esac
     begin
     if [ "$which" = latest ]; then
         which="$(backups | tail -n 1)"
@@ -3570,6 +3589,7 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--sk
         *) folder="$DIR/backups/$which"; backups | grep -qxF "$which" || no_such_backup "$which" ;;
     esac
     doing "Checking the backup"
+    check_plain "$folder"
     gather_files "$folder"
     check_backup "$folder"
     ok "The $([ -z "$NO_FILES" ] || echo "database of the ")backup is whole: $(backup_time "$folder")"

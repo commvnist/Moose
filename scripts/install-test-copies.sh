@@ -87,6 +87,26 @@ date > "$back/files-not-kept"
 does_here restore "$back" --yes
 check "a backup is put back from there, with members' files" "grep -q 'The backup is whole' '$WORK/out' && docker exec moose-moosed-1 cat /var/lib/moose/media/m2 | grep -qx two"
 
+# What no server puts into a backup isn't followed.
+mkdir "$WORK/beside" && echo kept > "$WORK/beside/m2" && chown -R 0:0 "$WORK/beside" && chmod 700 "$WORK/beside"
+beside_is() { stat -c '%a %u %h' "$WORK/beside" "$WORK/beside/m2"; cat "$WORK/beside/m2"; }
+beside="$(beside_is)"
+refuses() { # refuses <why>
+    fails_here restore "$odd" --yes
+    grep -q "$1" "$WORK/out" && grep -q 'Nothing was changed' "$WORK/out" && [ "$(beside_is)" = "$beside" ] || { cat "$WORK/out"; return 1; }
+}
+odd_copy() { rm -rf "$WORK/odd" && cp -a "$WORK/back" "$WORK/odd" && odd="$WORK/odd/$(basename "$back")" && rm -f "$odd/files-not-kept"; }
+odd_copy; rm -rf "$odd/files"; ln -s "$WORK/beside" "$odd/files"
+check "a backup whose files aren't in it is refused" "refuses 'neither a file nor a folder'"
+odd_copy; mkdir -p "$odd/files"; ln -s "$WORK/beside" "$odd/files/x"; echo '5 x/m2' >> "$odd/files.list"
+check "so is one with a folder that isn't in it" "refuses 'neither a file nor a folder'"
+odd_copy; ln -s "$WORK/beside" "$WORK/odd/files/x"; echo '5 x/m2' >> "$odd/files.list"
+(cd "$odd" && sed -i '/ files\.list$/d' SHA256SUMS && sha256sum files.list >> SHA256SUMS)
+check "and one whose files lie elsewhere than beside it" "refuses 'some of members. files are missing'"
+odd_copy; chown "$OTHER" "$odd"
+check "one that another account can change meanwhile is refused" "refuses 'belongs to another account'"
+rm -rf "$WORK/odd" "$WORK/beside"
+
 # The lines of the guide that clear out old ones.
 clear_old() {
     sed -n '/^($/,/^)$/p' docs/self-hosting.md > "$WORK/clear"
@@ -168,4 +188,4 @@ check "turned off, nothing of it stays here" "[ ! -e '$WORK/stack/backups/.out' 
 does_here backup-copy off
 check "also when it is off already" "grep -q 'copied to another machine' '$WORK/out'"
 
-ends_well copies 22
+ends_well copies 26
