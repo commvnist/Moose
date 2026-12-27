@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use moose_core::address::Host;
 use moose_core::community::{self, Community, Effect, EntryError, Hash, Hub, Id, Invite};
 use moose_core::encryption::{Assignment, GroupMode, ReaderTracker, Readers};
-use moose_core::identity::{KnownIdentity, verify_document};
+use moose_core::identity::KnownIdentity;
 use moose_core::keys::PublicKey;
 use moose_core::wait;
 use moose_proto::Message;
@@ -848,6 +848,7 @@ impl CommunityService {
             "DELETE FROM groups WHERE space = $1",
             "DELETE FROM group_segments WHERE space = $1",
             "DELETE FROM commit_leases WHERE space = $1",
+            "DELETE FROM commit_pace WHERE space = $1",
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
@@ -1148,6 +1149,7 @@ impl CommunityService {
             "DELETE FROM groups WHERE space = $1",
             "DELETE FROM group_segments WHERE space = $1",
             "DELETE FROM commit_leases WHERE space = $1",
+            "DELETE FROM commit_pace WHERE space = $1",
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
@@ -1200,6 +1202,7 @@ impl CommunityService {
             "DELETE FROM groups WHERE space = $1",
             "DELETE FROM group_segments WHERE space = $1",
             "DELETE FROM commit_leases WHERE space = $1",
+            "DELETE FROM commit_pace WHERE space = $1",
             "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
             "DELETE FROM member_statuses WHERE space = $1",

@@ -5683,7 +5683,7 @@ async fn a_claim_is_forgotten_within_seconds_of_its_end() {
     }
 }
 
-// -- Tokens of an account that ended ----------------------------------------
+// -- Changes that break a group ---------------------------------------------
 
 /// A channel whose group stands at epoch 1, with the owner and others in it,
 /// all connected.
@@ -5722,6 +5722,69 @@ impl Room {
         self.others.push((who, client));
     }
 }
+
+/// A change to `channel`'s group at `epoch` that nobody can read.
+async fn unreadable_change(client: &mut Client, channel: u64, epoch: u64) -> Result<(), pb::Error> {
+    let mut commit = vec![0, 1, 0, 2, 16];
+    commit.extend(moose_core::encryption::group_id(channel, 0));
+    commit.extend(epoch.to_be_bytes());
+    commit.extend([3, 0, 0, 0]);
+    let head_sequence = client.head().await.sequence;
+    let submit = pb::SubmitCommit {
+        channel,
+        epoch,
+        commit,
+        head_sequence,
+        ..Default::default()
+    };
+    let answer = client.request(Request::SubmitCommit(submit)).await;
+    answer.map(|_| ())
+}
+
+#[tokio::test]
+async fn one_members_changes_to_a_group_are_paced_and_nobody_elses_are() {
+    let mut room = Room::of(2).await;
+    let (channel, mut epoch) = (room.channel, 1);
+    let at_once = moose_server::delivery::COMMITS_AT_ONCE as u64;
+    let [(_, bob), (_, carol)] = &mut room.others[..] else {
+        panic!("two others");
+    };
+    for _ in 0..at_once {
+        unreadable_change(bob, channel, epoch).await.unwrap();
+        epoch += 1;
+    }
+    let refused = unreadable_change(bob, channel, epoch).await.unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::RateLimited);
+    // One that isn't ordered counts for nothing.
+    unreadable_change(carol, channel, epoch).await.unwrap();
+    let late = unreadable_change(carol, channel, epoch).await.unwrap_err();
+    assert_eq!(late.code(), ErrorCode::StaleEpoch);
+    epoch += 1;
+    // Whoever may remove members isn't counted.
+    for _ in 0..at_once + 3 {
+        let owner = &mut room.client;
+        unreadable_change(owner, channel, epoch).await.unwrap();
+        epoch += 1;
+    }
+    let counted: i64 = sqlx::query_scalar("SELECT count(*) FROM commit_pace")
+        .fetch_one(&room.server.pool)
+        .await
+        .unwrap();
+    assert_eq!(counted, 2);
+    // Ten seconds on there is one more.
+    sqlx::query("UPDATE commit_pace SET full_at = full_at - interval '10 seconds'")
+        .execute(&room.server.pool)
+        .await
+        .unwrap();
+    let bob = &mut room.others[0].1;
+    unreadable_change(bob, channel, epoch).await.unwrap();
+    let refused = unreadable_change(bob, channel, epoch + 1)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::RateLimited);
+}
+
+// -- Tokens of an account that ended ----------------------------------------
 
 #[tokio::test]
 async fn who_manages_the_community_is_asked_to_end_the_tokens_of_a_suspended_member() {
@@ -5850,27 +5913,4 @@ async fn devices_a_member_goes_on_removing_leave_room_to_end_a_suspended_members
         .event_where(|e| matches!(e, pb::event::Event::RenewRights(_)).then_some(()));
     let within = std::time::Duration::from_secs(20);
     tokio::time::timeout(within, ask).await.unwrap();
-}
-
-/// What the server does once 5,000 members' apps fetch tokens anew.
-#[tokio::test]
-#[ignore = "a measurement: run it by hand, in release"]
-async fn how_long_five_thousand_fetches_of_tokens_take() {
-    let (server, owner, mut client) = founded().await;
-    let (channel, ..) = channel_with_group(&owner, &mut client).await;
-    let _ = &server;
-    let started = std::time::Instant::now();
-    let fetches = 500;
-    for _ in 0..fetches {
-        fetch_tokens(
-            &mut client,
-            &[(Class::Send, channel, 8), (Class::Control, channel, 8)],
-        )
-        .await;
-    }
-    let each = started.elapsed() / fetches;
-    println!(
-        "{each:?} a fetch, the asking app's work included: {:?} for 5,000, spread over 300 s",
-        each * 5_000
-    );
 }
