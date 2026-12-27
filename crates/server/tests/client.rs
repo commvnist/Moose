@@ -13724,6 +13724,62 @@ async fn an_app_whose_log_differs_from_a_restored_servers_starts_no_group() {
     assert!(!community.is_member(&cleo.id()), "the kick stands here");
 }
 
+/// A channel made after the backup, and closed to Cleo, has a group of which
+/// the backup holds nothing. Bob is away until it has begun again.
+#[tokio::test]
+async fn a_group_begun_since_the_backup_begins_again_past_its_lost_steps() {
+    for shared in [true, false] {
+        println!("shared: {shared}");
+        let (server, owner, mut a, mut b, _) = match shared {
+            true => with_bob().await,
+            false => with_bob_per_channel().await,
+        };
+        let cleo = Person::new();
+        let mut c = Peer::of(&server, &cleo, joining()).await;
+        together(&mut [&mut a, &mut b, &mut c], 2).await;
+        back_up(&server).await;
+        let mut admin = Client::login(&server, &owner).await.0;
+        submitted(&mut admin, &owner, create_channel("second")).await;
+        let second = a.channel_after("second").await;
+        let close = Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(second)),
+            subject: Some(pb::set_overwrite::Subject::Member(cleo.id().to_vec())),
+            allow: 0,
+            deny: moose_core::permissions::Permissions::VIEW_CHANNEL.0,
+        });
+        submitted(&mut admin, &owner, close).await;
+        together(&mut [&mut a, &mut b, &mut c], 3).await;
+        a.send(second, "lost").await;
+        together(&mut [&mut a, &mut b], 1).await;
+        assert!(b.heard("lost"));
+        let step = async |server: &TestServer| -> Option<i64> {
+            sqlx::query_scalar("SELECT epoch FROM groups WHERE space = 0 AND channel = $1")
+                .bind(second as i64)
+                .fetch_optional(&server.pool)
+                .await
+                .unwrap()
+        };
+        let lost = step(&server).await.expect("a group of its own");
+        b.engine.disconnected();
+
+        let server = put_back(server, true).await;
+        assert_eq!(step(&server).await, None);
+        let mut a = back(&server, a).await;
+        together(&mut [&mut a], 10).await;
+        assert!(step(&server).await.expect("begun again") > lost);
+        let mut b = back(&server, b).await;
+        together(&mut [&mut a, &mut b], 10).await;
+        a.engine.send_text(second, "from a", a.clock());
+        b.engine.send_text(second, "from b", b.clock());
+        together(&mut [&mut a, &mut b], 5).await;
+        for (name, peer) in [("a", &a), ("b", &b)] {
+            for text in ["from a", "from b"] {
+                assert!(peer.heard(text), "{name}, {text}: {:?}", peer.events);
+            }
+        }
+    }
+}
+
 /// As [`history_read_from_a_replica_is_checked_and_nothing_is_sent_to_it`],
 /// from a replica a step behind its hub's group.
 #[tokio::test]

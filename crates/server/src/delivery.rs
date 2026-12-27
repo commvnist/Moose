@@ -797,12 +797,12 @@ async fn group_state(
         {
             return Ok(Some((epoch + EPOCHS_APART, 0, start)));
         }
-        return Ok(held);
+        return begun_since(community, conn, held).await;
     }
     let Some((channel_start, of, group_start)) =
         current_segment(conn, sp(community), group).await?
     else {
-        return Ok(held);
+        return begun_since(community, conn, held).await;
     };
     let (epoch, _, start) = held.unwrap_or_default();
     let apart = held.map_or(0, |(epoch, ..)| epoch + EPOCHS_APART);
@@ -823,6 +823,21 @@ async fn group_state(
         return Ok(held);
     };
     Ok(Some((last.max(apart), 0, start)))
+}
+
+/// The state of a group: the one `held`, or where one begins that has none.
+/// After a backup was put back it may be one that began since the backup: it
+/// begins again past the steps it had then, which devices still hold.
+async fn begun_since(
+    community: &CommunityService,
+    conn: &mut sqlx::PgConnection,
+    held: Option<(u64, u64, u64)>,
+) -> Result<Option<(u64, u64, u64)>, ServerError> {
+    if held.is_some() {
+        return Ok(held);
+    }
+    let further = crate::db::steps_lost(conn, sp(community)).await?;
+    Ok(further.map(|further| (further, 0, 0)))
 }
 
 /// Whether a channel that `group`, committed at `head`, must have carried by
