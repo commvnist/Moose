@@ -524,6 +524,8 @@ impl Hub {
             head_sequence: held.head,
             newest_change: self.assignment.group(group).map_or(0, |g| g.newest),
             start: held.start,
+            // As a server says of a small group, which this one's are.
+            paced: !call,
         })
     }
 
@@ -559,6 +561,7 @@ impl Hub {
             has_welcome,
             call: c.call,
             group,
+            ..Default::default()
         };
         let welcome = pb::Welcome {
             welcome: c.welcome,
