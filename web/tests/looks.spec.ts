@@ -263,10 +263,25 @@ test.describe("under a finger", () => {
     for (const width of [320, 412]) {
       await page.setViewportSize({ width, height: 800 });
       await textSize(page, "largest");
-      await expect(field).toHaveAttribute("placeholder", /^Message \S.*…$/);
-      await expect(field).toHaveAttribute("title", whole);
+      // As cut for this size, not as it was the moment before.
       const over = () => field.evaluate((e) => e.scrollWidth - e.clientWidth);
       await expect.poll(over, `${width}`).toBeLessThanOrEqual(0);
+      await page.evaluate(() => new Promise((drawn) => requestAnimationFrame(() => requestAnimationFrame(drawn))));
+      await expect(field).toHaveAttribute("placeholder", /^Message \S.*…$/);
+      await expect(field).toHaveAttribute("title", whole);
+      await expect.poll(over, `${width}`).toBeLessThanOrEqual(0);
+    }
+  });
+
+  test("the message field keeps room for words beside its buttons at every text size", async ({ page }) => {
+    await open(page, { atHome: true }, talk(3, LONG));
+    for (const width of [320, 360, 412]) {
+      await page.setViewportSize({ width, height: 800 });
+      for (const size of SIZES) {
+        await textSize(page, size);
+        const letters = () => page.locator(".composer textarea").evaluate((e) => e.clientWidth / parseFloat(getComputedStyle(e).fontSize));
+        await expect.poll(letters, `${size} at ${width}`).toBeGreaterThan(5);
+      }
     }
   });
 
