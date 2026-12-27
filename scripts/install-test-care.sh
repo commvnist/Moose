@@ -288,6 +288,7 @@ cat > "$WORK/stand-in/docker" <<EOF
 case "\$1" in stop) [ -n "\$("$docker" ps -q --filter name=moose-moosed-1)" ] || { kill -KILL "-\$(cat "$WORK/stopping")"; exit 1; } ;; esac
 exec "$docker" "\$@"
 EOF
+chmod +x "$WORK/stand-in/docker"
 PATH="$WORK/stand-in:$PATH" MOOSE_DIR="$WORK/stack" setsid -w sh -c 'echo $$ > "$1/stopping"; exec sh "$1/stack/install.sh" stop' sh "$WORK" > "$WORK/out" 2>&1 < /dev/null || true
 [ -n "$(docker ps -q --filter name=moose-caddy-1)" ] && [ -z "$(docker ps -q --filter name=moose-moosed-1)" ] || { cat "$WORK/out"; echo "FAIL the stop wasn't cut off there"; exit 1; }
 minute
