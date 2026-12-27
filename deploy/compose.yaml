@@ -36,8 +36,9 @@ services:
     mem_limit: ${MOOSE_MEMORY_MB:-1024}m
     networks: [database]
     logging: *logging
-    # Of a row it refuses it logs which rule, not what is in the row.
-    command: ["postgres", "-c", "log_error_verbosity=terse"]
+    # Of a row it refuses it logs which rule, not what is in the row. Each server
+    # process takes up to 20 connections, so its own 100 are for four of them.
+    command: ["postgres", "-c", "log_error_verbosity=terse", "-c", "max_connections=300"]
     environment:
       POSTGRES_USER: moose
       POSTGRES_DB: moose
