@@ -77,10 +77,9 @@ function LeftForLetIn({ ended: { place, text } }: { ended: CallEnd }) {
   const channel = around?.where === place.where ? around.channels.find((c) => c.id === place.channel) : undefined;
   const opened = !!channel?.opened;
   const remedy = opened ? remedyOf(channel, around!) : undefined;
-  async function join() {
-    if (opened) await goOnAnyway(client, channel);
-    await calls.join(place);
-  }
+  // The call shows from the press on: with none to be seen, an update might
+  // reload the page before the server has answered.
+  const join = () => calls.join(place, null, opened ? () => goOnAnyway(client, channel) : undefined);
   return (
     <section className="call-bar ended" aria-label="Call">
       <div className="call-words" role="alert">

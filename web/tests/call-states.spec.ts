@@ -55,12 +55,21 @@ const screen: Screen = {
 };
 
 /// Answers every request, and passes on what the test has the engine say.
+/// `{ hold: op }` keeps the answers to `op` back until `{ free: reply }`.
 const worker = (screen: Screen, names: object) => `
   const test = new BroadcastChannel("worker");
-  test.onmessage = ({ data }) => postMessage(data);
+  let held = null;
+  test.onmessage = ({ data }) => {
+    if (data.hold) held = { op: data.hold, ids: [] };
+    else if (data.free) {
+      for (const id of held.ids) postMessage({ id, reply: data.free });
+      held = null;
+    } else postMessage(data);
+  };
   const answers = { init: { account: true }, lockState: { pin: null, passkey: null, idle: 0, remote: false }, callNames: ${JSON.stringify(names)}, invites: [], recentOf: { hour: 0, day: 0, week: 0 } };
   onmessage = ({ data: { id, request } }) => {
     test.postMessage(request);
+    if (held?.op === request.op) return held.ids.push(id);
     postMessage({ id, reply: { ok: true, value: answers[request.op] ?? null } });
     if (request.op === "init") postMessage({ type: "screen", change: { set: ${JSON.stringify(screen)} } });
   };`;
@@ -568,6 +577,57 @@ test("a tab whose release is gone loads anew as a call is joined, and not as a p
   await expect(page).toHaveTitle("the next release");
 });
 
+test("a connection LiveKit makes anew is nobody leaving", async ({ page }) => {
+  const app = await open(page);
+  await talking(app);
+  const rooms = async () => (await app.asked("callRoom")).map((r: any) => r.devices);
+  await expect.poll(async () => (await rooms()).at(-1)).toEqual(["mine", "ana"]);
+  const before = (await rooms()).length;
+  // As LiveKit does: everyone out first, and only then does it say so.
+  await app.lk((lk) => {
+    lk.room.leave("ana");
+    lk.room.handlers.Reconnecting();
+  });
+  await expect(app.state).toHaveText("Reconnecting…");
+  await app.lk((lk) => lk.room.enter("ana"));
+  await page.clock.runFor(1_000);
+  expect((await rooms()).length).toBe(before);
+  await app.lk((lk) => lk.room.handlers.Reconnected());
+  await expect.poll(async () => (await rooms()).slice(before)).toEqual([["mine", "ana"]]);
+  // Who does leave is told.
+  await app.lk((lk) => lk.room.leave("ana"));
+  await expect.poll(async () => (await rooms()).at(-1)).toEqual(["mine"]);
+});
+
+test("whoever speaks into a microphone that is gone is told, and speaks again once it is back", async ({ page }) => {
+  const app = await open(page);
+  await talking(app);
+  // Unplugged, with no other: LiveKit mutes it.
+  await app.lk((lk) => {
+    const me = lk.room.localParticipant;
+    lk.microphone.stop();
+    lk.microphone.mute();
+    lk.room.handlers.TrackMuted({ source: "microphone", track: lk.microphone }, me);
+  });
+  await expect(app.mute).toHaveAttribute("aria-pressed", "true");
+  await expect(app.bar).toContainText("Your microphone isn't available.");
+  await app.lk((lk) => {
+    // Turned on again, LiveKit captures it anew.
+    const { microphone } = lk;
+    const { unmute } = microphone;
+    microphone.unmute = async () => {
+      microphone.mediaStreamTrack = new AudioContext().createMediaStreamDestination().stream.getAudioTracks()[0];
+      await unmute.call(microphone);
+    };
+  });
+  await app.mute.click();
+  await expect.poll(() => heard(app)).toBe(true);
+  // Muted by hand is no fault.
+  await app.mute.click();
+  await app.lk((lk) => lk.room.handlers.TrackMuted({ source: "microphone", track: lk.microphone }, lk.room.localParticipant));
+  await expect(app.bar).not.toContainText("isn't available");
+});
+
 test("whoever left a call for someone let into its channel sees who it was, and joins anyway", async ({ page }) => {
   const SAM = "03".repeat(32);
   const opened = { by: SAM, entry: 42, seen: [ANA], count: 1, everyone: false };
@@ -616,8 +676,20 @@ test("whoever left a call for someone let into its channel sees who it was, and 
   await expect(bar.getByRole("button", { name: "Who can see it…" })).toHaveCount(0);
 
   expect(await app.asked("sendAnyway")).toEqual([]);
-  await bar.getByRole("button", { name: "Join anyway" }).click();
-  await expect.poll(() => app.asked("sendAnyway")).toEqual([{ op: "sendAnyway", channel: CHANNEL, entry: 42 }]);
+  // The call shows before the server has answered, so that no update reloads
+  // the page meanwhile; refused, what stood there is back.
+  const say = (message: object) => page.evaluate((m) => (window as any).say(m), message);
+  const joins = (await app.asked("joinCall")).length;
+  for (const refused of [true, false]) {
+    await say({ hold: "sendAnyway" });
+    await bar.getByRole("button", { name: "Join anyway" }).click();
+    await expect(app.state).toHaveText("Connecting…");
+    await expect.poll(async () => (await app.asked("sendAnyway")).length).toBe(refused ? 1 : 2);
+    expect(await app.asked("joinCall")).toHaveLength(joins);
+    await say({ free: refused ? { ok: false, message: "No." } : { ok: true, value: null } });
+    if (refused) await expect(bar).toContainText("You left the call");
+  }
+  expect((await app.asked("sendAnyway")).at(-1)).toEqual({ op: "sendAnyway", channel: CHANNEL, entry: 42 });
   await app.show(shown(null));
   await token(app);
   await keys(app, ["mine", ME], ["ana", ANA]);
@@ -639,7 +711,7 @@ test("whoever left a call for someone let into its channel sees who it was, and 
   await token(app);
   await keys(app, ["mine", ME]);
   await expect(app.state).toHaveText("Connected");
-  expect(await app.asked("sendAnyway")).toHaveLength(1);
+  expect(await app.asked("sendAnyway")).toHaveLength(2);
 });
 
 test("a call that reaches the server but can't get through names the network, by hand and once every try is used up", async ({ page }) => {
