@@ -28,7 +28,7 @@ import {
 } from "electron";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync } from "node:fs";
-import { mkdir, open as openFile, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -207,13 +207,7 @@ let saving = Promise.resolve();
 function saveState() {
   const text = JSON.stringify({ servers, closeToTray, toldVersion, theme });
   saving = saving
-    .then(async () => {
-      const file = await openFile(`${statePath()}.tmp`, "w");
-      await file
-        .writeFile(text)
-        .then(() => file.sync())
-        .finally(() => file.close());
-    })
+    .then(() => writeFile(`${statePath()}.tmp`, text, { flush: true }))
     .then(() => rename(`${statePath()}.tmp`, statePath()))
     .catch((error) => console.error(`couldn't save the servers and settings (${statePath()}): ${error}`));
 }
