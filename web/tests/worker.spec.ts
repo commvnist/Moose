@@ -43,7 +43,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 `;
 /// Put after it: what a test asks of it and looks at.
 const INSIDE = `
-globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed };
+globalThis.inside = { homeScreen, askTimes, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets, signInWith, sealedLists, wipeTraces, spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor, openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, requests: () => requests, profileKeys: () => saved.profileKeys ?? {} };
 /// Signed out where the device can sign in again, and storing failing, as
 /// \`warn\` says; put back as they were with nothing.
 const was = { vaultKey: null };
@@ -3486,6 +3486,151 @@ test("a friend's invites never mark a group, or a conversation with somebody els
     expect(after.dms.Bob).toBe(`${HOME}/8`);
     await app.page.close();
   }
+});
+
+test("a friend's invite takes no other log to the place of one known here, nor another friend's conversation", async ({ context }) => {
+  const app = await amongFriends(context, {
+    friends: [friendOf(1, "Ann"), friendOf(2, "Bob", { dm: `${HOME}/8` })],
+    conversations: [
+      { conversation: `${HOME}/7`, host: HOME, space: "7", kind: "group", name: "one", root: "root 7", addedAt: 1 },
+      { conversation: `${HOME}/8`, host: HOME, space: "8", kind: "direct", name: "", root: "root 8", addedAt: 1 },
+    ],
+  });
+  const after = await app.worker.evaluate(
+    ([ann, home]) => {
+      const { joinConversation, saved } = (globalThis as any).inside;
+      const invite = (space: string, kind: string, root: string) => {
+        const from = saved().friends.find((f: any) => f.identity === ann);
+        joinConversation(from, { host: home, space, root, inviteCode: "AA", kind, name: "" }, 2000);
+        return saved().spaces[`${home}/${space}`].intent;
+      };
+      const other = [invite("7", "group", "AA"), invite("8", "group", "AA"), invite("8", "direct", "AA"), invite("8", "direct", "root 8")];
+      const dm = saved().friends.find((f: any) => f.identity === ann).dm ?? null;
+      // Added again to the group this device knows.
+      return { other, dm, again: JSON.parse(invite("7", "group", "root 7")).root };
+    },
+    [key(1), HOME] as const,
+  );
+  expect(after).toEqual({ other: [null, null, null, null], dm: null, again: "root 7" });
+});
+
+test("a new conversation given the number of one there is leaves that one as it is and invites nobody", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [friendOf(1, "Ann")] });
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const start = (given: string) =>
+    app.worker.evaluate(
+      async ([ann, home, given]) => {
+        const g = globalThis as any;
+        const { startConversation, saved, saver } = g.inside;
+        g.spaceGiven = given;
+        const friend = saved().friends.find((f: any) => f.identity === ann);
+        const said = await startConversation("direct", [friend], "chat").catch((e: Error) => e.message);
+        await saver.settled();
+        const { snapshot, intent, invites } = saved().spaces[`${home}/${given}`];
+        return { said, kept: !!snapshot, intent: !!intent, invites: invites.length, dm: saved().friends.find((f: any) => f.identity === ann).dm ?? null };
+      },
+      [key(1), HOME, given] as const,
+    );
+  expect(await start("7")).toEqual({ said: expect.stringContaining("the place of one you have already"), kept: true, intent: false, invites: 0, dm: null });
+  expect(await start("50")).toMatchObject({ said: `${HOME}/50`, intent: true, dm: `${HOME}/50` });
+});
+
+test("a community this device was in stays with its messages where it is joined again at another server", async ({ context }) => {
+  const kept = { snapshot: null, intent: JSON.stringify({ rotate: { statement: "s" } }), inviteLink: null, inherit: "{}" };
+  await device(context, false, { servers: { [HOME]: kept }, list: [{ server: HOME, root: "its root", addedAt: 1 }] });
+  const app = await tab(context);
+  const after = await app.worker.evaluate((home) => {
+    const { joinAt, conns, saved } = (globalThis as any).inside;
+    joinAt(conns.get(home), "b.example", "5");
+    return { places: Object.keys(saved().servers), at: saved().servers[home]?.at, root: JSON.parse(saved().servers[home]?.intent ?? "{}").root };
+  }, HOME);
+  expect(after).toEqual({ places: [HOME], at: { host: "b.example", space: "5" }, root: "its root" });
+});
+
+test("a file of a community that moved is asked of the server it is at", async ({ context }) => {
+  await device(context, true);
+  const app = await tab(context);
+  const asked = await app.worker.evaluate(async (home) => {
+    const { inside } = globalThis as any;
+    const asked: string[] = [];
+    globalThis.fetch = (url) => (asked.push(String(url)), Promise.resolve(new Response(null, { status: 404 })));
+    inside.fileSecrets.set(home, 1, 2, 0, { blob: "AAAA", readSecret: "s", key: "k", type: "text/plain", size: 3 });
+    await inside.serve({ op: "file", where: home, channel: 1, message: 2, index: 0 }).catch(() => {});
+    return asked.filter((url) => url.includes("/v1/media/")).map((url) => url.replace(/^\w+:/, ""));
+  }, HOME);
+  expect(asked).toEqual([`//${HUB}/v1/media/000000?space=9`]);
+});
+
+test("a network's list that isn't one, or names what is no server, is passed over", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const lists = await app.worker.evaluate(async () => {
+    const { inside } = globalThis as any;
+    const lists = [];
+    for (const [i, servers] of [5, null, ["b.example", 7, { a: 1 }, "no server/", "c.example"]].entries()) {
+      globalThis.fetch = () => Promise.resolve(Response.json({ servers }));
+      const host = `n${i}.example`;
+      inside.networkOf(host);
+      await new Promise((r) => setTimeout(r, 100));
+      lists.push(inside.networkOf(host));
+    }
+    return lists;
+  });
+  expect(lists).toEqual([[], [], ["b.example", "c.example"]]);
+});
+
+test("a profile key is kept only from whom the address's home names", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [] });
+  const keys = await app.worker.evaluate(
+    async ([ann, bob, annKey]) => {
+      const g = globalThis as any;
+      g.published = annKey;
+      g.fetch = async () => new Response(new Uint8Array([1]));
+      const learn = async (identity: string, key: string) => {
+        await g.inside.learnProfileKey("ann@here.example", identity, key);
+        return g.inside.profileKeys()["ann@here.example"] ?? null;
+      };
+      return [await learn(bob, "KB"), await learn(ann, "KA"), await learn(bob, "KB")];
+    },
+    [hex(1), hex(2), key(1)] as const,
+  );
+  expect(keys).toEqual([null, "KA", "KA"]);
+});
+
+test("whoever asks to be a friend is shown by a name that can be read", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [] });
+  const names = await app.worker.evaluate(
+    async ([one, identity]) => {
+      const g = globalThis as any;
+      const sealed = (of: unknown) => btoa(unescape(encodeURIComponent(JSON.stringify(of)))).replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+      const asks = (name: string) => sealed({ sender: identity, senderHex: one, address: "eve@here.example", name, sentAt: 1, recipient: "me", kind: { type: "friendRequest" }, door: null });
+      g.published = identity;
+      const { fetch } = g;
+      g.fetch = (url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/v1/inbox")) return Promise.resolve(Response.json({ items: [{ id: 1, item: asks("\u202Eecila") }, { id: 2, item: asks(" ") }] }));
+        if (String(url).includes("/id/")) return Promise.resolve(new Response(new Uint8Array([1])));
+        return fetch(url, init);
+      };
+      await g.inside.syncInbox();
+      await new Promise((r) => setTimeout(r, 300));
+      return g.inside.requests().map((r: any) => r.name);
+    },
+    [hex(3), key(3)] as const,
+  );
+  expect(names).toEqual(["ecila", "No name"]);
+});
+
+test("an invite link without its community's root joins nothing away from home", async ({ context }) => {
+  const app = await amongFriends(context, { friends: [] });
+  const after = await app.worker.evaluate(async () => {
+    const { serve, saved } = (globalThis as any).inside;
+    const said = await serve({ op: "join", host: "b.example", inviteCode: "code" }).then(
+      () => "joined",
+      (e: Error) => e.message,
+    );
+    return { said, servers: Object.keys(saved().servers) };
+  });
+  expect(after).toEqual({ said: "That invite link is incomplete or very old. Ask for a new one.", servers: [] });
 });
 
 test("what is on its way to the home a friend left as their new address is learnt goes to the new one too", async ({ context }) => {

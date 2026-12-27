@@ -14172,6 +14172,7 @@ async function relayGet(link: Linking, slot: number): Promise<string> {
     linkEnded(link);
     let response: Response;
     let body: string;
+    const asked = Date.now();
     try {
       response = await fetch(`/v1/link/${link.id}/${slot}`, { cache: "no-store", signal: AbortSignal.timeout(RELAY_TIMEOUT_MS) });
       body = await response.text();
@@ -14179,7 +14180,11 @@ async function relayGet(link: Linking, slot: number): Promise<string> {
       throw new Problem(NOT_REACHED);
     }
     linkEnded(link);
-    if (response.status === 204) continue;
+    if (response.status === 204) {
+      // One that doesn't wait isn't asked without a pause.
+      await new Promise((resolve) => setTimeout(resolve, asked + 1000 - Date.now()));
+      continue;
+    }
     if (response.status === 404) throw new Problem(LINK_GONE);
     if (!response.ok) throw new Problem(noAnswer("Your server", response.status, "Start again on the new device."));
     return (JSON.parse(body) as { data: string }).data;
@@ -16715,6 +16720,10 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const hosted = hostedJoin(host, request.inviteCode);
       const key = hosted?.[0] ?? host;
       const intent = joinIntent(request.inviteCode);
+      // Without the root there is no member key to join with, and the
+      // community would learn which account this is; nor could it be told
+      // from another.
+      if (host !== saved.home && !intent.root) throw new Problem("That invite link is incomplete or very old. Ask for a new one.");
       const kept = saved.servers[key];
       if (kept) {
         const c = conns.get(key);
