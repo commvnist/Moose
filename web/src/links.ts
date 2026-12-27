@@ -183,17 +183,20 @@ const ANSWERS_WITHIN_MS = 10_000;
 
 /// Whether a Moose server answers at `domain`, as the apps' first page asks
 /// too (desktop/src/setup/setup.js). One in private mode doesn't say that it
-/// is one.
-export async function isServer(domain: string): Promise<boolean> {
+/// is one. "away": something there is busy or at fault, or this device has no
+/// network, so nothing is known of it.
+export async function isServer(domain: string): Promise<"yes" | "no" | "away"> {
+  if (!navigator.onLine) return "away";
   try {
     const card = await fetch(`${originOf(domain)}/.well-known/moose/server`, {
       credentials: "omit",
       cache: "no-store",
       signal: AbortSignal.timeout(ANSWERS_WITHIN_MS),
     });
-    return card.ok && card.headers.get("content-type") === "application/x-protobuf";
+    if (card.status === 429 || card.status >= 500) return "away";
+    return card.ok && card.headers.get("content-type") === "application/x-protobuf" ? "yes" : "no";
   } catch {
-    return false;
+    return "no";
   }
 }
 

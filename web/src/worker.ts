@@ -248,7 +248,7 @@ import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./mo
 import { P } from "./permissions";
 import { noAnswer, refusalOf } from "./refusal";
 import { SignIns, type Ordered } from "./signins";
-import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
+import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
@@ -16622,7 +16622,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
     }
     case "preview": {
       const host = request.host ? parseHost(request.host) : location.host;
-      if (!host) throw new Problem("That isn't an invite link.");
+      if (!host) throw new Problem("That isn't an invite link.", "MALFORMED");
       const { code, names } = splitInvite(request.inviteCode);
       const ask = async (at: string) => {
         const preview = await api<{ name: string; member_count: number; sealed_name?: string }>(
@@ -18008,7 +18008,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         connect(c);
       }
       if (!request.wait) return null;
-      return { leads: (await enter(request.host)) === request.door, known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
+      const leads = (await enter(request.host)) === request.door;
+      return { leads, refused: isRefused(request.host, request.door), known: !!saved && hostNaming(Object.keys(saved.servers), serverName(request.host)) !== undefined };
     }
     case "linkTo": {
       const hidden = await isHidden(request.host);

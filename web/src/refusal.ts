@@ -23,6 +23,12 @@ export function refusalIn(body: string, who: string, status: number, next?: stri
   return sentence(body) ?? noAnswer(who, status, next);
 }
 
+/// The codes with which a server refuses an invite itself. Any other failure
+/// (no answer, too many asked at once, a server at fault) says nothing of the
+/// invite: it may work in a moment.
+const OF_THE_INVITE = new Set(["MALFORMED", "NOT_FOUND", "ENTRY_REFUSED", "NOT_PERMITTED", "BANNED", "SPACE_MOVED"]);
+export const isRefusedInvite = (error: unknown) => OF_THE_INVITE.has((error as { code?: string } | null)?.code ?? "");
+
 export async function refusalOf(response: Response, who: string, next?: string): Promise<string> {
   return refusalIn(await response.text().catch(() => ""), who, response.status, next);
 }

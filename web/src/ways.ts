@@ -158,15 +158,18 @@ export const anyDoorOf = (host: string): string | null => {
   return w ? (w.door ?? w.offered ?? w.spares[0] ?? w.guest ?? null) : null;
 };
 
+/// Whether `host` itself turned `door` down, rather than not answering.
+export const isRefused = (host: string, door: string): boolean => ways.get(host)?.refused.has(door) ?? false;
+
 // -- Getting in ------------------------------------------------------------------
 
 /// Asks whether `door` leads to `host`, which renews a browser's cookie there
-/// too; null where the server can't be reached.
+/// too; null where the server can't be reached or is too busy to say.
 async function enters(host: string, door: string): Promise<boolean | null> {
   const signal = AbortSignal.timeout(ENTER_MS);
   try {
     const { status } = await globalThis.fetch(`${originOf(host)}/${door}/enter`, { cache: "no-store", signal });
-    return status === 204 ? true : status >= 500 ? null : false;
+    return status === 204 ? true : status === 429 || status >= 500 ? null : false;
   } catch {
     // Too slow to say.
     if (signal.aborted) return null;

@@ -317,7 +317,8 @@ export type Request =
   /// another that was on the account before it.
   | { op: "mayMove" }
   /// Takes a server's door from a link; with `wait`, answers whether it lets
-  /// this device in, and whether the account is in a community there.
+  /// this device in, whether the account is in a community there, and whether
+  /// the server itself turned the link down.
   | { op: "door"; host: string; door: string; wait?: boolean }
   /// The link to `path` at `host`, with its door while it is private;
   /// `needsDoor` where it is and this device doesn't know it.

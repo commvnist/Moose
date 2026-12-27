@@ -137,6 +137,7 @@ import { MentionOptions } from "./log/writing";
 import { AddFirst, PasteLink } from "./HomeScreen";
 import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
 import { arrivedWith, forgetDoor, openedAt } from "./arrive";
+import { isRefusedInvite } from "./refusal";
 import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseFriendLink, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./links";
 import { JoinInApp, OfferApp, doorTo } from "./InApp";
 import { SearchDialog } from "./SearchDialog";
@@ -1817,7 +1818,9 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
           ? { open: true }
           : { move: true };
   const [preview, setPreview] = useState<{ name: string; member_count: number } | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  /// `refused`: the server turned the invite itself down.
+  const [previewError, setPreviewError] = useState<{ says: string; refused: boolean } | null>(null);
+  const [looking, setLooking] = useState(false);
   // Whether the setup link still works; null until the server said.
   const [linkWorks, setLinkWorks] = useState<boolean | null>(founding ? null : true);
   const [displayName, setDisplayName] = useTypedName(`join ${"code" in route ? route.code : "token" in route ? route.token : route.page}`);
@@ -1835,18 +1838,25 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
   const [usePassword, setUsePassword] = useState(true);
   const [passkeyOffered, setPasskeyOffered] = useState(false);
 
-  useEffect(() => {
-    if (route.page === "invite") {
-      client
-        .request<{ name: string; member_count: number; movedTo?: string }>({ op: "preview", inviteCode: route.code })
-        .then((p) => {
+  function lookUp(inviteCode: string) {
+    setLooking(true);
+    client
+      .request<{ name: string; member_count: number; movedTo?: string }>({ op: "preview", inviteCode })
+      .then(
+        (p) => {
+          setPreviewError(null);
           // The community moved to another server: its account is made
           // there, by the same invite.
           if (p.movedTo) location.replace(p.movedTo);
           else setPreview(p);
-        })
-        .catch((e: Error) => setPreviewError(e.message));
-    }
+        },
+        (e: Error) => setPreviewError({ says: e.message, refused: isRefusedInvite(e) }),
+      )
+      .finally(() => setLooking(false));
+  }
+
+  useEffect(() => {
+    if (route.page === "invite") lookUp(route.code);
     if (route.page === "claim") {
       client
         .request<boolean>({ op: "setupLinkWorks", token: route.token })
@@ -1968,10 +1978,17 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     return (
       <SignedOut>
         <Logo />
-        <h1>This invite doesn't work</h1>
-        <p className="muted">{previewError}</p>
+        <h1>{previewError.refused ? "This invite doesn't work" : "This invite can't be opened right now"}</h1>
+        <p className="muted" role="status">
+          {previewError.says}
+        </p>
         {/* Said once: the server's reason may already say whom to ask. */}
-        {!/\bask\b/i.test(previewError) && <p className="muted">Ask whoever sent it for a new link.</p>}
+        {previewError.refused && !/\bask\b/i.test(previewError.says) && <p className="muted">Ask whoever sent it for a new link.</p>}
+        {!previewError.refused && route.page === "invite" && (
+          <button type="button" className="primary" disabled={looking} onClick={() => lookUp(route.code)}>
+            {looking ? "Trying…" : "Try again"}
+          </button>
+        )}
         {/* As for someone who comes back to the invite they once joined with. */}
         <h2>Already have an account at {location.hostname}?</h2>
         <SignIn onDone={onDone} />
@@ -2305,10 +2322,12 @@ function ElsewhereAccount({ code, onSignedIn }: { code: string; onSignedIn: () =
       setAsking(true);
       const found = await isServer(domain);
       setAsking(false);
-      if (!found) {
+      if (found !== "yes") {
         setSilent(domain);
         setError(
-          `No Moose server answers at ${domain}. Your e-mail address doesn't work here. Your Moose address is your name, then your server: Settings › Account shows it. If ${domain} is your private server, go on.`,
+          found === "away"
+            ? `${domain} can't be reached right now. Check your connection, then try again.`
+            : `No Moose server answers at ${domain}. Your e-mail address doesn't work here. Your Moose address is your name, then your server: Settings › Account shows it. If ${domain} is your private server, go on.`,
         );
         return;
       }
@@ -2641,13 +2660,15 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
     const own = parseServerLink(typedUrl(link));
     if (own) {
       // A private server's link: for one the account is on that shut it out.
-      const { leads, known } = await client.request<{ leads: boolean; known: boolean }>({ op: "door", ...own, wait: true });
+      const { leads, known, refused } = await client.request<{ leads: boolean; known: boolean; refused: boolean }>({ op: "door", ...own, wait: true });
       if (leads && known) onClose();
       else
         setError(
           leads
             ? `That link opens ${serverName(own.host)}. To join a community there, you need an invite link. You can now add friends there by their address.`
-            : `${serverName(own.host)} didn't let this device in with that link. Ask its owner for the newest one.`,
+            : refused
+              ? `${serverName(own.host)} didn't let this device in with that link. Ask its owner for the newest one.`
+              : `${serverName(own.host)} can't be reached right now. Check your connection, then try again.`,
         );
       return;
     }
@@ -2659,7 +2680,8 @@ function AddServer({ waits, onClose }: { waits: string | null; onClose: () => vo
         setAsking(true);
         const found = await isServer(server);
         setAsking(false);
-        if (found) return setBare(server);
+        if (found === "yes") return setBare(server);
+        if (found === "away") return setError(`${server} can't be reached right now. Check your connection, then try again.`);
         setError(
           `No Moose server answers at ${server}. To join a community, paste the invite link you were sent, like ${location.protocol}//chat.example/invite#…, also for a private server.${link.includes("@") ? " An e-mail address doesn't lead to one." : ""}`,
         );
@@ -2728,12 +2750,24 @@ function JoinDialog({
   const [error, setError] = useState<string | null>(null);
   const [working, setWorking] = useState(false);
   const [again, setAgain] = useState(false);
-  useEffect(() => {
+  const [looking, setLooking] = useState(false);
+  function look() {
+    setLooking(true);
     client
       .request<{ name: string; member_count: number }>({ op: "preview", inviteCode: code, host })
-      .then(setPreview)
-      .catch((e: Error) => setError(e.message));
-  }, [host, code]);
+      .then(
+        (p) => {
+          setError(null);
+          setPreview(p);
+        },
+        (e: Error) => {
+          setAgain(!isRefusedInvite(e));
+          setError(e.message);
+        },
+      )
+      .finally(() => setLooking(false));
+  }
+  useEffect(look, [host, code]);
   async function join() {
     onJoin?.();
     setWorking(true);
@@ -2768,9 +2802,9 @@ function JoinDialog({
         {working && waits && <Notice kind="info">{waits}</Notice>}
         <FormEnd
           action={error && again ? "Try again" : preview ? `Join ${preview.name}` : "Join"}
-          busy={working && "Joining…"}
-          disabled={!preview}
-          onAction={() => void join()}
+          busy={working ? "Joining…" : looking && again && "Trying…"}
+          disabled={!preview && !again}
+          onAction={() => (preview ? void join() : look())}
           onCancel={cancel}
           stops
         />
