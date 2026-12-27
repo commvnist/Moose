@@ -7,7 +7,12 @@ version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# For tests of other crates: apps changed to spoil a group.
+spoiling = []
+
 [dependencies]
+serde.workspace = true
 moose-proto.workspace = true
 ed25519-dalek.workspace = true
 x25519-dalek.workspace = true

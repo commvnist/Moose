@@ -1,15 +1,10 @@
+use super::spoiling::Spoiling;
 use super::*;
 use crate::address::Address;
 use crate::community::{Applied, sign_entry};
 use crate::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
 use moose_proto::v1::community_entry::Change;
-use openmls::prelude::tls_codec::SecretVLBytes;
 use openmls_traits::OpenMlsProvider;
-use openmls_traits::crypto::OpenMlsCrypto;
-use openmls_traits::types::{
-    AeadType, CryptoError, ExporterSecret, HashType, HpkeCiphertext, HpkeConfig, HpkeKeyPair,
-    KemOutput,
-};
 
 /// A person with one device.
 struct Person {
@@ -5235,137 +5230,6 @@ fn a_tree_holding_a_key_not_of_the_suites_length_is_refused_by_joiners_and_membe
     assert_eq!(refused.err(), Some(EncryptionError::Malformed));
 }
 
-/// The crypto of a changed app: of the key pairs it makes, those counted by
-/// `spoils` get the public key `with`.
-struct Spoiling<'a> {
-    honest: &'a <Provider as OpenMlsProvider>::CryptoProvider,
-    made: std::sync::atomic::AtomicUsize,
-    spoils: std::ops::Range<usize>,
-    with: Vec<u8>,
-}
-
-impl OpenMlsCrypto for Spoiling<'_> {
-    fn supports(&self, c: Ciphersuite) -> Result<(), CryptoError> {
-        self.honest.supports(c)
-    }
-    fn supported_ciphersuites(&self) -> Vec<Ciphersuite> {
-        self.honest.supported_ciphersuites()
-    }
-    fn hkdf_extract(
-        &self,
-        h: HashType,
-        salt: &[u8],
-        ikm: &[u8],
-    ) -> Result<SecretVLBytes, CryptoError> {
-        self.honest.hkdf_extract(h, salt, ikm)
-    }
-    fn hmac(&self, h: HashType, key: &[u8], m: &[u8]) -> Result<SecretVLBytes, CryptoError> {
-        self.honest.hmac(h, key, m)
-    }
-    fn hkdf_expand(
-        &self,
-        h: HashType,
-        prk: &[u8],
-        info: &[u8],
-        len: usize,
-    ) -> Result<SecretVLBytes, CryptoError> {
-        self.honest.hkdf_expand(h, prk, info, len)
-    }
-    fn hash(&self, h: HashType, data: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        self.honest.hash(h, data)
-    }
-    fn aead_encrypt(
-        &self,
-        alg: AeadType,
-        key: &[u8],
-        data: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
-        self.honest.aead_encrypt(alg, key, data, nonce, aad)
-    }
-    fn aead_decrypt(
-        &self,
-        alg: AeadType,
-        key: &[u8],
-        data: &[u8],
-        nonce: &[u8],
-        aad: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
-        self.honest.aead_decrypt(alg, key, data, nonce, aad)
-    }
-    fn signature_key_gen(&self, alg: SignatureScheme) -> Result<(Vec<u8>, Vec<u8>), CryptoError> {
-        self.honest.signature_key_gen(alg)
-    }
-    fn verify_signature(
-        &self,
-        alg: SignatureScheme,
-        data: &[u8],
-        pk: &[u8],
-        signature: &[u8],
-    ) -> Result<(), CryptoError> {
-        self.honest.verify_signature(alg, data, pk, signature)
-    }
-    fn sign(&self, alg: SignatureScheme, data: &[u8], key: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        self.honest.sign(alg, data, key)
-    }
-    fn hpke_seal(
-        &self,
-        config: HpkeConfig,
-        to: &[u8],
-        info: &[u8],
-        aad: &[u8],
-        text: &[u8],
-    ) -> Result<HpkeCiphertext, CryptoError> {
-        self.honest.hpke_seal(config, to, info, aad, text)
-    }
-    fn hpke_open(
-        &self,
-        config: HpkeConfig,
-        input: &HpkeCiphertext,
-        sk: &[u8],
-        info: &[u8],
-        aad: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
-        self.honest.hpke_open(config, input, sk, info, aad)
-    }
-    fn hpke_setup_sender_and_export(
-        &self,
-        config: HpkeConfig,
-        to: &[u8],
-        info: &[u8],
-        context: &[u8],
-        len: usize,
-    ) -> Result<(KemOutput, ExporterSecret), CryptoError> {
-        self.honest
-            .hpke_setup_sender_and_export(config, to, info, context, len)
-    }
-    fn hpke_setup_receiver_and_export(
-        &self,
-        config: HpkeConfig,
-        enc: &[u8],
-        sk: &[u8],
-        info: &[u8],
-        context: &[u8],
-        len: usize,
-    ) -> Result<ExporterSecret, CryptoError> {
-        self.honest
-            .hpke_setup_receiver_and_export(config, enc, sk, info, context, len)
-    }
-    fn derive_hpke_keypair(
-        &self,
-        config: HpkeConfig,
-        ikm: &[u8],
-    ) -> Result<HpkeKeyPair, CryptoError> {
-        let mut pair = self.honest.derive_hpke_keypair(config, ikm)?;
-        let n = self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.spoils.contains(&n) {
-            pair.public = self.with.clone();
-        }
-        Ok(pair)
-    }
-}
-
 /// A commit of `device`'s with an update path and nothing else, for which its
 /// app made the key pairs `spoils` counts (the path's nodes from below, then
 /// its leaf) with the public key `with`. Merged into its own group.
@@ -5377,10 +5241,9 @@ fn spoiled_commit(
     with: &[u8],
 ) -> Vec<u8> {
     let crypto = Spoiling {
-        honest: device.provider.crypto(),
-        made: Default::default(),
         spoils,
         with: with.to_vec(),
+        ..Spoiling::of(device)
     };
     let bundle = group
         .mls
@@ -5403,6 +5266,198 @@ fn spoiled_commit(
     let commit = bundle.into_messages().0.to_bytes().unwrap();
     group.merge_own_commit(device).unwrap();
     commit
+}
+
+/// `owner`'s new group of everybody in `packages`: its first commit, and what
+/// each of `joiners` makes of the welcome.
+fn started_with(
+    owner: &Device,
+    readers: &Readers,
+    packages: &BTreeMap<PublicKey, Vec<u8>>,
+    joiners: &[&Device],
+    changes: impl FnOnce(&mut Commit),
+) -> (Group, Vec<Result<Group, EncryptionError>>) {
+    let mut group = owner.create_group(1, 0, readers.head).unwrap();
+    let commit = owner.reconcile(&mut group, readers, &|d| packages.get(d).cloned(), true);
+    let mut commit = commit.unwrap().unwrap();
+    group.merge_own_commit(owner).unwrap();
+    changes(&mut commit);
+    let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+    let hint = commit_head_hint(&commit.commit);
+    let joins = |d: &&Device| d.join_at(&welcome, &tree, hint, |_| Ok(readers.clone()));
+    (group, joiners.iter().map(joins).collect())
+}
+
+/// Else a later commit can't be read there, and whoever made it looks guilty.
+#[test]
+fn a_welcome_without_the_keys_above_a_device_lets_it_in_nowhere() {
+    for size in 2..=9 {
+        let people: Vec<Person> = (0..size).map(|_| Person::new()).collect();
+        let mut log = Log::found(&people[0]);
+        for person in &people[1..] {
+            log.admit(&people[0], person);
+        }
+        let channel = log.channel(&people[0]);
+        let readers = log.readers(channel);
+        let mut owner = people[0].device();
+        owner.renews = true;
+        let others: Vec<Device> = people[1..].iter().map(Person::device).collect();
+        let others: Vec<&Device> = others.iter().collect();
+        for withholds in [true, false] {
+            owner.withholds = withholds;
+            let packages = (others.iter())
+                .map(|d| (d.device_key(), d.key_package().unwrap()))
+                .collect();
+            let (group, joined) = started_with(&owner, &readers, &packages, &others, |_| {});
+            assert!(owner.holds_its_keys(&group));
+            for (device, joined) in others.iter().zip(joined) {
+                match joined {
+                    Err(e) => assert!(withholds && e == EncryptionError::KeysWithheld, "{e}"),
+                    Ok(group) => {
+                        assert!(!withholds && device.holds_its_keys(&group));
+                        group.delete(device).unwrap();
+                    }
+                }
+            }
+            group.delete(&owner).unwrap();
+        }
+    }
+}
+
+/// Its leaf is one it made, and signed, with a key that this welcome gives it
+/// no hold of.
+#[test]
+fn a_welcome_to_another_leaf_of_a_device_than_its_own_lets_it_in_nowhere() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (mut starter, bob) = (owner.device(), bob.device());
+    let [older, newer] = [(); 2].map(|()| bob.key_package().unwrap());
+    let [older_key, newer_key] =
+        [&older, &newer].map(|p| verify_key_package(&bob.provider, p).unwrap());
+    let of = |p: &KeyPackage| p.hpke_init_key().as_slice().to_vec();
+    starter.misdirects = Some((of(&older_key), of(&newer_key)));
+    let packages = [(bob.device_key(), older)].into();
+    let (_, joined) = started_with(&starter, &readers, &packages, &[&bob], |commit| {
+        let [from, to] =
+            [&older_key, &newer_key].map(|p| p.hash_ref(bob.provider.crypto()).unwrap());
+        let welcome = commit.welcome.as_mut().unwrap();
+        let at = welcome
+            .windows(from.as_slice().len())
+            .position(|w| w == from.as_slice())
+            .unwrap();
+        welcome[at..][..to.as_slice().len()].copy_from_slice(to.as_slice());
+    });
+    assert_eq!(
+        joined[0].as_ref().err(),
+        Some(&EncryptionError::KeysWithheld)
+    );
+}
+
+/// Whoever comes and goes, and whoever changes the group.
+#[test]
+fn every_member_of_a_changing_group_holds_the_keys_the_tree_gives_it() {
+    let people: Vec<Person> = (0..9).map(|_| Person::new()).collect();
+    let mut log = Log::found(&people[0]);
+    for person in &people[1..] {
+        log.admit(&people[0], person);
+    }
+    let channel = log.channel(&people[0]);
+    let all = log.readers(channel);
+    let mut readers = all.clone();
+    for person in &people[5..] {
+        readers.devices.remove(&person.device_key());
+    }
+    let others: Vec<_> = people[1..5].iter().collect();
+    let (device, group, joined) = group_of(&people[0], &others, &readers);
+    let mut devices: Vec<(Device, Option<Group>)> = std::iter::once((device, group))
+        .chain(joined)
+        .map(|(d, g)| (d, Some(g)))
+        .collect();
+    devices.extend(people[5..].iter().map(|p| (p.device(), None)));
+    let (mut added, mut with_path) = (0, 0);
+    for step in 0..60 {
+        let at = OsRng.next_u32() as usize % 9;
+        let inside = |(_, (_, g)): &(usize, &(Device, Option<Group>))| g.is_some();
+        let by: Vec<usize> = (devices.iter().enumerate())
+            .filter(inside)
+            .map(|(n, _)| n)
+            .filter(|n| *n != at)
+            .collect();
+        let by = by[OsRng.next_u32() as usize % by.len()];
+        let key = devices[at].0.device_key();
+        match readers.devices.remove(&key) {
+            Some(_) if readers.devices.len() > 1 => {}
+            _ => drop(readers.devices.insert(key, all.devices[&key])),
+        }
+        let package = devices[at].0.key_package().unwrap();
+        let (device, group) = &mut devices[by];
+        let commit = device
+            .reconcile(
+                group.as_mut().unwrap(),
+                &readers,
+                &|d| (*d == key).then(|| package.clone()),
+                step % 3 == 0,
+            )
+            .unwrap();
+        let Some(commit) = commit else { continue };
+        group.as_mut().unwrap().merge_own_commit(device).unwrap();
+        let hint = commit_head_hint(&commit.commit);
+        with_path += usize::from(hint.is_none());
+        for (n, (device, held)) in devices.iter_mut().enumerate() {
+            if let (Some(group), true) = (held.as_mut(), n != by) {
+                device
+                    .process_commit(group, &commit.commit, |_| Ok(readers.clone()))
+                    .unwrap();
+            }
+            if let Some(group) = held.take_if(|g| !g.is_active()) {
+                group.delete(device).unwrap();
+            }
+            if let (None, Some(welcome), true) = (&held, &commit.welcome, n == at) {
+                let tree = commit.tree.as_ref().unwrap();
+                let joined = device.join_at(welcome, tree, hint, |_| Ok(readers.clone()));
+                *held = Some(joined.unwrap());
+                added += 1;
+            }
+            if let Some(group) = held {
+                assert!(device.holds_its_keys(group), "device {n}, step {step}");
+            }
+        }
+    }
+    assert!(added > 5 && with_path > 5, "{added}, {with_path}");
+}
+
+/// A member whose clock is a little behind refuses the commit that adds one,
+/// and would blame whoever made it.
+#[test]
+fn a_package_valid_only_from_now_on_is_left_for_later() {
+    let (owner, bob) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &bob);
+    let channel = log.channel(&owner);
+    let readers = log.readers(channel);
+    let (owner, bob) = (owner.device(), bob.device());
+    let now = Lifetime::new(0).not_after();
+    for (since, fits) in [(now, false), (now - 5 * 60, false), (now - 11 * 60, true)] {
+        let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(capabilities())
+            .key_package_lifetime(Lifetime::init(since, now + 90 * 24 * 60 * 60))
+            .build(
+                CIPHERSUITE,
+                &bob.provider,
+                &DeviceSigner(&bob.key),
+                bob.credential(),
+            )
+            .unwrap();
+        let package = MlsMessageOut::from(bundle.key_package().clone());
+        let package = package.to_bytes().unwrap();
+        let mut group = owner.create_group(1, 0, readers.head).unwrap();
+        let commit = owner.reconcile(&mut group, &readers, &|_| Some(package.clone()), true);
+        assert_eq!(commit.unwrap().unwrap().welcome.is_some(), fits);
+        group.delete(&owner).unwrap();
+    }
 }
 
 /// As long as a key, and none.
