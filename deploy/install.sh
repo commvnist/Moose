@@ -2607,8 +2607,15 @@ prepare_version() { # prepare_version <backup>
     forget_environment
     if ! image_id "$image" >/dev/null; then
         doing "Downloading the earlier version"
-        if ! is_ours "$image"; then pull compose_next
-        elif [ "$(sed -n 2p "$DIR/backups/$1/image")" = release ]; then bring_back "$image" "$(cat "$DIR/backups/$1/version")"
+        if ! is_ours "$image"; then
+            case "${followed#MOOSE_IMAGE=}" in
+                "${image%@*}" | "${image%@*}"[:@]*) ;;
+                *) is_release_image "$image" || { warn "The backup names an image that this server didn't follow, and which would be downloaded now: $image"; agree "Go on with it?"; } ;;
+            esac
+            pull compose_next
+        elif [ "$(sed -n 2p "$DIR/backups/$1/image")" = release ]; then
+            bring_back "$image" "$(cat "$DIR/backups/$1/version")"
+            for f in $STACK; do fetch "$f"; done
         else fail "The image of $(cat "$DIR/backups/$1/version") that ran then was built or loaded here, and it's no longer on this machine, so there's nothing to go back to. To go back to another version, name its backup. $SAFE"; fi
     fi
     TO="$(version_of "$image")"
@@ -3742,6 +3749,29 @@ say_restored() { # say_restored <folder>
 # Sets the server up from a backup on a machine that has no database of it:
 # a new one, or this one after its disk was lost. It runs the newest version
 # unless the server kept to one.
+# Puts into next/ what a server that was held at a version runs from. A backup's
+# own copy is as good as whoever kept it, so a release's is the signed one.
+take_held() { # take_held <the backup's folder> <release, or nothing for an own build>
+    local f version same
+    version="$(cat "$1/version" 2>/dev/null)" same=1
+    if [ "$2" != release ]; then
+        for f in $STACK; do cp "$1/$f" "$NEXT/$f" 2>> "$LOG" || fail "The backup has no $f. $SAFE"; done
+        fit_docker "$NEXT/compose.yaml"
+        warn "The version it was held at isn't a signed release. What Docker is to run comes from the backup, and nothing shows who wrote that"
+        agree "Do you know where the backup was all the time?"
+        return 0
+    fi
+    case "$version" in '' | *[!0-9.]*) fail "The backup doesn't say which version it was held at. To set up the newest one: the same command with --releases. $SAFE" ;; esac
+    for f in $STACK; do cmp -s "$1/$f" "$NEXT/$f" || same=""; done
+    if [ -z "$same" ]; then
+        get_release "$version"
+        for f in $STACK; do fetch "$f"; done
+    fi
+    say "The backup says that the server was held at $version, so it gets that version and"
+    say "not the newest one. An old version lacks what was mended since."
+    agree "Is that right?"
+}
+
 restore_new() { # restore_new <folder>
     local f was now image follows held keeps ran older
     held="$1/.held" older=1
@@ -3761,7 +3791,13 @@ restore_new() { # restore_new <folder>
     elif [ -f "$held" ]; then
         follows="$(sed -n '2s/^MOOSE_IMAGE=//p' "$held")"
         # What it kept to is here, or it's a release, whose page has it.
-        if [ -n "$IMAGE" ]; then :
+        case "$image" in
+            moose-backup:* | *@sha256:*) ;;
+            # The settings, which only the server's own key opens where they are
+            # encrypted, name what it followed: so it wasn't held.
+            *) held="" follows="$image" ;;
+        esac
+        if [ -n "$IMAGE" ] || [ -z "$held" ]; then :
         elif image_id "$image" >/dev/null || { [ -z "$SOURCE" ] && [ -f "$1/version" ] && [ "$(sed -n 3p "$held")" = release ]; }; then keeps=1
         else warn "The version it was held at was built or loaded on the old machine and isn't here, so it gets the newest one"; fi
     fi
@@ -3778,8 +3814,7 @@ restore_new() { # restore_new <folder>
     clear_line
     [ -n "$ran$SOURCE" ] || warn "The backup doesn't say which version ran, so whether $VERSION, which it gets now, is older couldn't be told. If $RELEASES shows a newer one, stop this now with Ctrl-C"
     if [ -n "$keeps" ]; then
-        for f in $STACK; do cp "$1/$f" "$NEXT/$f" || fail "The backup has no $f. $SAFE"; done
-        fit_docker "$NEXT/compose.yaml"
+        take_held "$1" "$(sed -n 3p "$held")"
     fi
     if ! knows_door "$NEXT" || [ "$(backup_setting MOOSE_PRIVATE)" != true ]; then
         say "The server won't be private, so strangers will see it. You can hide it once"
@@ -3802,7 +3837,7 @@ restore_new() { # restore_new <folder>
     # shellcheck disable=SC2086 # a list of names
     put_in_place $STACK $TOOLS
     if [ -z "$keeps" ]; then rm -f "${DIR:?}/.held"
-    elif [ "$held" != "$DIR/.held" ]; then put_text "$DIR/.held" "$(cat "$held")" || fail "$(no_room) $SAFE"; fi
+    elif [ -n "$held" ] && [ "$held" != "$DIR/.held" ]; then put_text "$DIR/.held" "$(cat "$held")" || fail "$(no_room) $SAFE"; fi
     # What its owner chose goes along, but not onto a server that has a choice.
     case "$(cat "$1/.auto-update" 2>/dev/null)" in on) f=on ;; off) f=off ;; *) f="" ;; esac
     [ -z "$f" ] || [ -e "$NIGHTLY_UPDATES" ] || put_text "$NIGHTLY_UPDATES" "$f" || fail "$(no_room) $SAFE"

@@ -85,6 +85,13 @@ check "a rollback with the data of then takes the key" "runs_version 99.0.0 && [
 cp -a "$sealed" "$WORK/held"
 (cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
 rm -rf "$WORK/stack" "$WORK/enough"
+# What a release runs from is signed, wherever the backup was meanwhile.
+cp -a "$WORK/held" "$WORK/held-other"
+echo '# another' >> "$WORK/held-other/compose.yaml"
+(cd "$WORK/held-other" && sed -i '/ compose\.yaml$/d' SHA256SUMS && sha256sum compose.yaml >> SHA256SUMS)
+if env -u MOOSE_SOURCE -u MOOSE_PULL MOOSE_RELEASE="$WORK/r3" MOOSE_DIR="$WORK/stack" setsid -w sh "$WORK/r3/install.sh" restore "$WORK/held-other" --yes --skip-dns-check --key-file "$WORK/keyfile" > "$WORK/outs" 2>&1 < /dev/null; then echo "FAIL a server was set up from files that aren't the release's"; exit 1; fi
+check "a held version's files come from its signed release, not from the backup" "grep -q ', not 99\.0\.0, so it wasn.t used' '$WORK/outs' && [ ! -e '$WORK/stack/.env' ]"
+rm -rf "$WORK/held-other"
 ( while [ -d "$WORK" ] && [ ! -e "$WORK/enough" ]; do ps -eo args 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; cat /proc/[0-9]*/environ 2>/dev/null | grep -a '[A]GE-SECRET-KEY-PQ-1[0-9A-Z]' || :; done > "$WORK/names" ) &
 watching=$!
 # The power goes as that script has just got the key. The same again goes on.
@@ -167,4 +174,4 @@ if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; t
 fi
 check "an install over another server's data is refused" "grep -q \"still holds a server's data\" '$WORK/out9c'"
 
-ends_well releases 35
+ends_well releases 36
