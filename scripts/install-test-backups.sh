@@ -280,11 +280,25 @@ rm -rf "$WORK/stack"
 cp -a "$WORK/copy" "$WORK/copy-wrong"
 echo 'MOOSE_DOOR_BEFORE=.*' >> "$WORK/copy-wrong/.env"
 (cd "$WORK/copy-wrong" && sed -i '/ .env$/d' SHA256SUMS && sha256sum .env >> SHA256SUMS)
-if (export MOOSE_IMAGE="$IMAGE"; new_here deploy/install.sh restore "$WORK/copy-wrong"); then echo "FAIL a restore took any MOOSE_DOOR_BEFORE"; exit 1; fi
+if (export MOOSE_IMAGE="$IMAGE"; new_here deploy/install.sh restore "$WORK/copy-wrong" --yes); then echo "FAIL a restore took any MOOSE_DOOR_BEFORE"; exit 1; fi
 check "a restore refuses a MOOSE_DOOR_BEFORE that can't be one" "grep -q 'MOOSE_DOOR_BEFORE in .env' '$WORK/outv' && [ -z \"\$(docker ps -q --filter name=moose)\" ]"
 gone
+# Settings for Docker itself stay behind, however they are written.
+cp -a "$WORK/copy" "$WORK/copy-docker"
+printf '%s\n' 'MOOSE_X="1" COMPOSE_FILE=compose.yaml:other.yaml' ' export COMPOSE_PROFILES=x' >> "$WORK/copy-docker/.env"
+(cd "$WORK/copy-docker" && sed -i '/ .env$/d' SHA256SUMS && sha256sum .env >> SHA256SUMS)
+if new_here deploy/install.sh restore "$WORK/copy-docker"; then echo "FAIL a readable backup from elsewhere was put back without a word"; exit 1; fi
+check "a readable backup from elsewhere is asked about first" "grep -q 'nothing shows who wrote it' '$WORK/outv' && [ ! -e '$WORK/new/.env' ]"
+(export MOOSE_IMAGE="$IMAGE"; new_here deploy/install.sh restore "$WORK/copy-docker" --yes) || { hide "$WORK/outv"; exit 1; }
+check "settings for Docker itself aren't taken from a backup" "! grep -q COMPOSE_ '$WORK/new/.env' && grep -q 'settings for Docker itself' '$WORK/outv'"
+gone
+cp -a "$WORK/copy" "$WORK/copy-named"
+sed -i 's/^MOOSE_DOMAIN=.*/MOOSE_DOMAIN=not_a_name/' "$WORK/copy-named/.env"
+(cd "$WORK/copy-named" && sed -i '/ .env$/d' SHA256SUMS && sha256sum .env >> SHA256SUMS)
+if new_here deploy/install.sh restore "$WORK/copy-named" --yes; then echo "FAIL a backup with no name for a server was put back"; exit 1; fi
+check "a backup that names no domain is refused" "grep -q 'MOOSE_DOMAIN isn.t a domain name' '$WORK/outv'"
 # A restored server that doesn't start leaves the backup's data in place.
-if MOOSE_IMAGE=moose:test-broken MOOSE_DIR="$WORK/new" setsid -w sh deploy/install.sh restore "$WORK/copy" > "$WORK/outb5a" 2>&1 < /dev/null; then
+if MOOSE_IMAGE=moose:test-broken MOOSE_DIR="$WORK/new" setsid -w sh deploy/install.sh restore "$WORK/copy" --yes > "$WORK/outb5a" 2>&1 < /dev/null; then
     echo "FAIL a restored server that doesn't start reported success"; exit 1
 fi
 check "a restored server that doesn't start says how to go on" "grep -q 'To go on from here' '$WORK/outb5a' && [ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = before ]"
@@ -292,4 +306,4 @@ MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" >
 check "a restore asks nothing about private mode, but says that strangers will see the server" "grep -q 'strangers will see it' '$WORK/outb5a' && grep -q 'sudo .* private on' '$WORK/outb5a'"
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
-ends_well backups 60
+ends_well backups 63

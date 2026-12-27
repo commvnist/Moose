@@ -2035,6 +2035,10 @@ backup_setting() { printf '%s\n' "$SETTINGS" | setting "$1" -; }
 
 # Reads a backup's settings into SETTINGS. An encrypted one's key is asked
 # for, once, and kept in BACKUP_KEY for its database.
+is_domain() { # is_domain <name>
+    case "$1" in *[!a-z0-9.-]* | .* | *. | *..* | -* | "") return 1 ;; *.*) return 0 ;; esac
+    return 1
+}
 open_backup() { # open_backup <the backup's folder>
     local which asked
     if is_encrypted "$1"; then
@@ -2059,15 +2063,21 @@ open_backup() { # open_backup <the backup's folder>
         done
     else
         [ -z "$KEY_FILE" ] || fail "You named a key, but $1 isn't encrypted, so it isn't a backup that this key was made for. If it is the one you mean, give the command without --key-file. $SAFE"
-        if has_key; then
-            warn "This backup isn't encrypted, though this server's have been since $(day_of "$(head -n 1 "$RECIPIENT" | grep -o '20[0-9]*-[0-9]*-[0-9]*' || echo now)")"
-            say "It is one from before, or somebody else's: nothing shows who wrote it. So put it"
-            say "back only if you know where it was all the time."
-            agree "Go on with it?"
-        fi
         SETTINGS="$(cat "$1/.env")"
     fi
     [ -n "$(backup_setting MOOSE_DOMAIN)" ] || fail "The backup $1 is from 0.7.0 or earlier, or its .env was changed: it doesn't name its server as MOOSE_DOMAIN. This version can't read such a backup. $SAFE"
+    is_domain "$(backup_setting MOOSE_DOMAIN)" || fail "What the backup $1 has as MOOSE_DOMAIN isn't a domain name. $SAFE"
+    ! is_encrypted "$1" || return 0
+    if has_key; then
+        warn "This backup isn't encrypted, though this server's have been since $(day_of "$(head -n 1 "$RECIPIENT" | grep -o '20[0-9]*-[0-9]*-[0-9]*' || echo now)")"
+        say "It is one from before, or somebody else's: nothing shows who wrote it. So put it"
+    else
+        case "$1" in "$DIR/backups/"*) return 0 ;; esac
+        warn "This backup isn't encrypted, so nothing shows who wrote it"
+        say "What is in it can do anything on this server once it is put back. So put it"
+    fi
+    say "back only if you know where it was all the time."
+    agree "Go on with it?"
 }
 
 load_database() { # load_database <the backup's folder>
@@ -3780,6 +3790,10 @@ restore_new() { # restore_new <folder>
     if [ -f "$DIR/.env" ]; then
         SETTINGS="$(cat "$DIR/.env")" held="$DIR/.held"
         is_half_restored || older=""
+    elif printf '%s\n' "$SETTINGS" | grep -q 'COMPOSE_\|DOCKER_'; then
+        # They can have Docker run anything, and the server needs none.
+        SETTINGS="$(printf '%s\n' "$SETTINGS" | sed '/COMPOSE_/d; /DOCKER_/d')"
+        warn "The backup's .env has settings for Docker itself (COMPOSE_... or DOCKER_...), which weren't taken over. If they are yours, add them to $DIR/.env afterwards"
     fi
     TLS="${MOOSE_TLS:-$(backup_setting MOOSE_TLS)}"
     TLS="${TLS:-public}"

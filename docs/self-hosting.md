@@ -631,9 +631,10 @@ start with the backup, it goes back by itself to how it was.
 Restore only when the data itself is lost or broken. For a new version that
 misbehaves, `sudo moose rollback` keeps everything.
 
-A backup that isn't encrypted shows nobody who wrote it. So where this server's
-backups are encrypted, `restore` asks before it takes one that isn't, and with
-`--key-file` it takes only one that the key opens.
+A backup that isn't encrypted shows nobody who wrote it. So `restore` asks
+before it takes one that was elsewhere, or that isn't encrypted where this
+server's backups are, and with `--key-file` it takes only one that the key
+opens. `--yes` answers all it asks.
 
 **What is gone afterwards:** every message, account, group and setting made
 since the backup is gone from the server. Messages that people's apps had
