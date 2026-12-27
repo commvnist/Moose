@@ -27,7 +27,7 @@ import {
   webContents,
 } from "electron";
 import { randomUUID } from "node:crypto";
-import { accessSync, constants, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, statfs, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -36,6 +36,7 @@ import { APP } from "./name.js";
 import { idleClock } from "./idle.js";
 import { keyStore } from "./keys.js";
 import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
+import { inLocksPlace, mayWrite } from "./lock.js";
 import { isAppOrigin, isAppPage, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf } from "./setup/routes.js";
 import { freeSpace } from "./space.js";
 import { inSight, LEAST, sizeOn } from "./size.js";
@@ -984,23 +985,29 @@ if (process.platform === "win32" && app.isPackaged) app.setAppUserModelId(WINDOW
 // each line would then be an error, told in a dialog.
 for (const out of [process.stdout, process.stderr]) out.on("error", () => {});
 
-if (!app.requestSingleInstanceLock()) {
-  // Not only where the app runs already: also where it can't write its own folder.
+/// Another start has the app, or something keeps it from starting: a word
+/// then, as it would only seem to do nothing. True once it may start after all.
+function mayStart() {
+  if (app.requestSingleInstanceLock()) return true;
   const folder = app.getPath("userData");
-  let mine = true;
-  try {
-    accessSync(folder, constants.W_OK);
-  } catch {
-    mine = false;
+  let why = "";
+  if (!mayWrite(folder)) why = `It can't write to its own folder, ${folder}. Give yourself the right to write there`;
+  else if (process.platform !== "win32") {
+    const other = inLocksPlace(folder);
+    if (other?.gone && app.requestSingleInstanceLock()) return true;
+    if (other) why = `It can't tell whether it is open already, as something else is in the place of its mark, ${other.thing}. Move that away`;
   }
-  if (mine) app.quit();
+  if (!why) app.quit();
   else {
     void app.whenReady().then(() => {
-      dialog.showErrorBox(`${APP} couldn't start`, `It can't write to its own folder, ${folder}. Give yourself the right to write there, then open ${APP} again.`);
+      dialog.showErrorBox(`${APP} couldn't start`, `${why}, then open ${APP} again.`);
       app.quit();
     });
   }
-} else {
+  return false;
+}
+
+if (mayStart()) {
   /** @type {BrowserWindow | null} */
   let win = null;
   let quitting = false;

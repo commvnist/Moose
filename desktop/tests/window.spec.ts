@@ -3,8 +3,9 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from "@playwright/test";
@@ -331,3 +332,37 @@ for (const [when, more, arg] of [
     await app.close();
   });
 }
+
+const program = createRequire(import.meta.url)("electron") as unknown as string;
+const root = path.resolve(import.meta.dirname, "..");
+const run = (dir: string, args: string[]) =>
+  spawnSync(program, ["--no-sandbox", ...args], { cwd: root, encoding: "utf8", timeout: 60_000, env: { ...process.env, XDG_CONFIG_HOME: dir } });
+
+test("an empty folder in the place of the app's mark doesn't keep it from opening", async () => {
+  test.skip(process.platform !== "linux", "other systems keep that otherwise");
+  const dir = home();
+  mkdirSync(path.join(dir, "Moose", "SingletonLock"));
+  const { app } = await launch(dir);
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("the mark of an app that was open under another name of this computer doesn't either", async () => {
+  test.skip(process.platform !== "linux", "other systems keep that otherwise");
+  const dir = home();
+  symlinkSync("another-computer-123", path.join(dir, "Moose", "SingletonLock"));
+  const { app } = await launch(dir);
+  await expect.poll(() => seen(app)).toBe(true);
+  await app.evaluate(({ app }) => app.exit());
+});
+
+test("a file of someone's there is named, and stays", () => {
+  test.skip(process.platform !== "linux", "other systems keep that otherwise");
+  const dir = home();
+  const lock = path.join(dir, "Moose", "SingletonLock");
+  writeFileSync(lock, "mine");
+  process.env.MOOSE_TEST_SAID = path.join(dir, "said");
+  expect(run(dir, ["-r", "./tests/lock-start.cjs", "."]).status).toBe(0);
+  expect(readFileSync(process.env.MOOSE_TEST_SAID, "utf8")).toContain(lock);
+  expect(readFileSync(lock, "utf8")).toBe("mine");
+});
