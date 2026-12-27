@@ -4500,8 +4500,9 @@ stop() {
     sync -f "$(docker info -f '{{.DockerRootDir}}')" 2>> "$LOG" || :
     ok "The server is stopped. Messages and files are untouched"
     say "It stays so, also when the machine starts anew, until: sudo $MOOSE start"
-    say "One more backup is made tonight, and none after that until it runs again."
-    say "Nor is a new version installed. Other commands that need it running start it."
+    ! is_nightly_on || say "One more backup is made tonight, and none after that until it runs again."
+    say "No new version is installed meanwhile. A command that changes what it runs, as"
+    say "update and restore do, starts it and says so."
 }
 
 # ---- Private mode ----
