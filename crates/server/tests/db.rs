@@ -6,6 +6,7 @@
 mod common;
 
 use common::*;
+use moose_server::db::line::{Database, Watch};
 
 #[tokio::test]
 async fn a_database_holding_a_newer_release_s_migration_still_starts_this_one() {
@@ -375,15 +376,140 @@ async fn what_waits_for_a_database_that_is_gone_fails_and_goes_on_once_it_is_bac
     }
 }
 
+/// A pool straight to the database, whose connections end once `asked`
+/// doesn't answer: a server that stands still as a whole can't be had here.
+async fn watched(asked: std::net::SocketAddr) -> PgPool {
+    let options: sqlx::postgres::PgConnectOptions = empty_database().await.parse().unwrap();
+    let database = Database {
+        host: asked.ip().to_string(),
+        port: asked.port(),
+    };
+    let watch = Watch::start(database, options.get_port(), SHORT);
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(3)
+        .after_connect(move |connection, _| {
+            let watch = watch.clone();
+            Box::pin(async move { watch.hold(connection).await })
+        })
+        .connect_with(options)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-async fn a_database_that_is_only_slow_is_waited_for() {
-    let (url, _still) = between(&empty_database().await).await;
-    let pool = moose_server::db::pool(&url, SHORT).await.unwrap();
-    // Many times as long as one that is gone is waited for.
-    sqlx::query("SELECT pg_sleep(6)")
-        .execute(&pool)
+async fn connections_straight_to_a_database_that_is_gone_end_too() {
+    // It takes connections, and nobody ever answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pool = watched(silent.local_addr().unwrap()).await;
+    let asked = sqlx::query("SELECT pg_sleep(60)").execute(&pool);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(30), asked).await;
+    let answer = answer.expect("it fails, and doesn't wait for good");
+    assert!(matches!(answer, Err(sqlx::Error::Io(_))), "{answer:?}");
+    // And whoever asks next gets a new one.
+    sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+}
+
+/// The hold on a connection that ends it must not keep it: the database would
+/// go on holding its locks.
+#[tokio::test]
+async fn a_connection_the_server_lets_go_of_closes() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = silent.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt as _;
+        while let Ok((mut asker, _)) = silent.accept().await {
+            let _ = asker.write_all(b"N").await;
+        }
+    });
+    let pool = watched(at).await;
+    let mut lost = pool.acquire().await.unwrap().detach();
+    let me: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut lost)
         .await
         .unwrap();
+    drop(lost);
+    let started = std::time::Instant::now();
+    let there = || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pg_stat_activity WHERE pid = $1")
+            .bind(me)
+            .fetch_one(&pool)
+    };
+    while there().await.unwrap() > 0 {
+        assert!(started.elapsed().as_secs() < 10, "still open");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Through a line, the database library can't tell one that starts again,
+/// which it waits for, from one that closed the connection.
+#[tokio::test]
+async fn a_line_waits_for_a_database_that_starts_again() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = free.local_addr().unwrap();
+    drop(free);
+    let database = Database {
+        host: at.ip().to_string(),
+        port: at.port(),
+    };
+    let line = moose_server::db::line::start(database, SHORT)
+        .await
+        .unwrap();
+    // One waits, and one doesn't.
+    let mut asks = TcpStream::connect(("127.0.0.1", line)).await.unwrap();
+    asks.write_all(b"?").await.unwrap();
+    let mut leaves = TcpStream::connect(("127.0.0.1", line)).await.unwrap();
+    leaves.write_all(b"?").await.unwrap();
+    drop(leaves);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let back = TcpListener::bind(at).await.unwrap();
+    // Answers each, and tells who asked: the line also asks whether it is there.
+    let (tell, mut asked) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut open = Vec::new();
+        loop {
+            let (mut far, _) = back.accept().await.unwrap();
+            let first = far.read_u8().await;
+            let _ = far.write_all(b"!").await;
+            open.push(far);
+            if first.is_ok_and(|first| first == b'?') {
+                tell.send(()).unwrap();
+            }
+        }
+    });
+    assert_eq!(asks.read_u8().await.unwrap(), b'!');
+    asked.recv().await.unwrap();
+    let other = tokio::time::timeout(std::time::Duration::from_secs(1), asked.recv()).await;
+    assert!(other.is_err(), "nobody waits for a second one");
+}
+
+/// An address given beside the host's name is where the database is.
+#[tokio::test]
+async fn an_address_given_beside_the_name_is_used() {
+    let url = empty_database().await;
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let host = (options.get_host(), options.get_port());
+    let at = tokio::net::lookup_host(host).await.unwrap().next().unwrap();
+    let there = url.replacen(options.get_host(), "nowhere.invalid", 1);
+    let there = format!("{there}?hostaddr={}", at.ip());
+    let asked = moose_server::db::pool(&there, SHORT);
+    let pool = tokio::time::timeout(std::time::Duration::from_secs(20), asked).await;
+    let pool = pool.expect("reached at its address").unwrap();
+    sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_database_that_is_only_slow_is_waited_for() {
+    let straight = empty_database().await;
+    let own = moose_server::db::pool(&straight, SHORT).await.unwrap();
+    let (url, _still) = between(&straight).await;
+    let pool = moose_server::db::pool(&url, SHORT).await.unwrap();
+    // Many times as long as one that is gone is waited for.
+    let slow = || sqlx::query("SELECT pg_sleep(6)");
+    let (straight, through) = tokio::join!(slow().execute(&own), slow().execute(&pool));
+    straight.unwrap();
+    through.unwrap();
     // And it, for its part, gives up a server that is gone.
     let waits: String = sqlx::query_scalar("SHOW tcp_keepalives_idle")
         .fetch_one(&pool)

@@ -31,33 +31,40 @@ pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
 /// As [`connect`], with the schema as it is and `patience` with a database
 /// that doesn't answer.
 pub async fn pool(url: &str, patience: line::Patience) -> Result<PgPool, sqlx::Error> {
-    let mut options: PgConnectOptions = url.parse()?;
-    options = options.options(WHERE_THE_SERVER_IS_GONE);
-    // One reached through a file is on this machine, and gone with it.
-    let mut database = None;
-    if options.get_socket().is_none() && !options.get_host().starts_with('/') {
-        let at = line::Database {
-            host: options.get_host().trim_matches(['[', ']']).to_owned(),
-            port: options.get_port(),
-        };
-        let port = line::start(at.clone(), patience).await?;
-        // The host stays named for TLS, which checks it.
-        options = options.hostaddr(std::net::Ipv4Addr::LOCALHOST).port(port);
-        database = Some(at);
-    }
+    let options = url.parse::<PgConnectOptions>()?;
+    let options = options.options(WHERE_THE_SERVER_IS_GONE);
     let mut attempt = 0;
     loop {
         let connecting = async {
-            // By itself first: through the line, all it would tell is that
-            // the connection closed.
-            if let Some(database) = &database {
-                database.is_there(Duration::from_secs(5)).await?;
+            // One reached through a file is on this machine, and gone with it.
+            if options.get_socket().is_some() || options.get_host().starts_with('/') {
+                return pooled().connect_with(options.clone()).await;
             }
-            PgPoolOptions::new()
-                .max_connections(20)
-                .acquire_timeout(Duration::from_secs(5))
-                .connect_with(options.clone())
-                .await
+            let database = line::Database {
+                host: address_in(url)
+                    .unwrap_or_else(|| options.get_host().trim_matches(['[', ']']).to_owned()),
+                port: options.get_port(),
+            };
+            database.is_there(Duration::from_secs(5)).await?;
+            let mut first = PgConnection::connect_with(&options).await?;
+            let own = line::socket_of(&mut first, database.port).await?.is_some();
+            first.close().await?;
+            if own {
+                let watch = line::Watch::start(database, options.get_port(), patience);
+                pooled()
+                    .after_connect(move |connection, _| {
+                        let watch = watch.clone();
+                        Box::pin(async move { watch.hold(connection).await })
+                    })
+                    .connect_with(options.clone())
+                    .await
+            } else {
+                let port = line::start(database, patience).await?;
+                // The host stays named for TLS, which checks it.
+                let options = options.clone();
+                let options = options.hostaddr(std::net::Ipv4Addr::LOCALHOST).port(port);
+                pooled().connect_with(options).await
+            }
         };
         match connecting.await {
             Ok(pool) => return Ok(pool),
@@ -69,6 +76,23 @@ pub async fn pool(url: &str, patience: line::Patience) -> Result<PgPool, sqlx::E
             Err(e) => return Err(e),
         }
     }
+}
+
+fn pooled() -> PgPoolOptions {
+    PgPoolOptions::new()
+        .max_connections(20)
+        .acquire_timeout(Duration::from_secs(5))
+}
+
+/// The address `url` or the environment gives beside the host's name, which
+/// the library connects to in its place and doesn't tell.
+fn address_in(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let given = url.query_pairs().filter(|(name, _)| name == "hostaddr");
+    let given = given.last().map(|(_, address)| address.into_owned());
+    let set = || std::env::var("PGHOSTADDR").ok();
+    let is_one = |address: &String| address.parse::<std::net::IpAddr>().is_ok();
+    given.or_else(|| set().filter(is_one))
 }
 
 /// How long a process waits while another changes the schema: an index on
