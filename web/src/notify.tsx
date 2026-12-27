@@ -658,7 +658,7 @@ export function NotificationSettings({ client }: { client: Client }) {
         <span>
           <strong>Show message text</strong>
           <small className="muted">
-            Off, a notification says only who wrote and where.
+            Off, a notification says only who wrote and where, as it always does for a message that disappears.
             {hidden && " “Hide text and sender in notifications” sets this: not even that shows."}
           </small>
         </span>
