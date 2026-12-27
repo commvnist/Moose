@@ -334,7 +334,11 @@ const CHAPTERS = 0x1043a770;
 /// What stands in a segment: the above, where to find what, places to jump to.
 const IN_SEGMENT = [CLUSTER, INFO, TRACKS, TAGS, ATTACHED, CHAPTERS, 0x114d9b74, 0x1c53bb6b];
 /// What a cluster is played from.
-const IN_CLUSTER = [0xe7, 0xa7, 0xab, 0xa3, 0xa0, 0xaf, 0x5854, SUM];
+const IN_CLUSTER = [0xe7, 0xa7, 0xab, 0xa3, 0xa0, 0xaf, 0x5854];
+/// A frame with more said of it: the frame, how long it stays, what it is
+/// drawn from, what goes with it (what shows through), what is cut off it.
+const GROUP = 0xa0;
+const IN_GROUP = [0xa1, 0x9b, 0xfa, 0xfb, 0x75a1, 0xa4, 0x75a2, 0x8e];
 /// A title, a time, names of files, numbers that tell this film from others.
 const INFO_NOTES = [0x7ba9, 0x4461, 0x7384, 0x3c83ab, 0x3e83bb, 0x73a4, 0x3cb923, 0x3eb923, 0x4444, 0x6924];
 /// The apps that wrote it, which must be there.
@@ -429,10 +433,21 @@ function cleanCluster(b: Uint8Array, from: number, end: number, open: boolean): 
     if (open && IN_SEGMENT.includes(e.id)) return at;
     need(e.end !== null && e.id !== HEAD);
     if (!IN_CLUSTER.includes(e.id)) toVoid(b, at, Math.min(e.end, end));
+    else if (e.id === GROUP) cleanGroup(b, e.from, Math.min(e.end, end), e.end > end);
     // The last one may be cut short, as the recording ended.
     at = e.end;
   }
   return end;
+}
+
+/// `cut`: the recording ended within it.
+function cleanGroup(b: Uint8Array, from: number, end: number, cut: boolean) {
+  for (let at = from; at < end; ) {
+    const e = elementAt(b, at);
+    need(e.end !== null && (cut || e.end <= end));
+    if (!IN_GROUP.includes(e.id)) toVoid(b, at, Math.min(e.end, end));
+    at = e.end;
+  }
 }
 
 /// What stands from `at` to `end` becomes empty room.

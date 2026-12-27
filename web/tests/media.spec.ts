@@ -330,6 +330,16 @@ test("a WebM loses its title, time, tags, attachments and what isn't known", asy
   const left = await clean(dirty, "video/webm");
   expect([left.includes(SECRET), left.includes("TTTTTTTT"), left.length]).toEqual([false, false, dirty.length]);
   expect(await seen(page, left, "video/webm")).toBe(await seen(page, plain, "video/webm"));
+  // Beside a frame, in the group that says more of it; and no sum is left that no longer holds.
+  const block = Buffer.from([0x81, 0, 0, 0x80, 1, 2, 3, 4]);
+  const group = (...more: Buffer[]) => element("a0", element("a1", block), element("9b", Buffer.from([40])), ...more);
+  const cluster = (...more: Buffer[]) => element("1f43b675", element("bf", text("SUM!")), element("e7", Buffer.from([0x7f, 0xff])), ...more);
+  const beside = cat(plain, cluster(group(element("ec", text(SECRET)), element("4321", long), element("75a1", element("a6", element("a5", text("shows through")))))));
+  // Only a segment that says no length takes one more.
+  expect(plain.subarray(plain.indexOf(Buffer.from("18538067", "hex")) + 4)[0]).toBe(1);
+  const freed = await clean(beside, "video/webm");
+  expect([freed.includes(SECRET), freed.includes("SUM!"), freed.length]).toEqual([false, false, beside.length]);
+  expect([freed.includes(element("a1", block)), freed.includes("shows through")]).toEqual([true, true]);
   // Two joined are refused: the second would be lost.
   await expect(clean(cat(plain, plain), "video/webm")).rejects.toBeInstanceOf(Uncleanable);
   // What its coder starts with can hold an Ogg's notes, or a FLAC's.
