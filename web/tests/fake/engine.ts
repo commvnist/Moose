@@ -175,7 +175,11 @@ class Engine {
     this.events.push({ type: "uploadReady", handle, blob: b64(new Uint8Array(16).fill(7)), token: "t" });
     return handle;
   }
-  remove_upload() {}
+  /// Counted where the worker can read it.
+  remove_upload() {
+    const g = globalThis as { givenUp?: number };
+    g.givenUp = (g.givenUp ?? 0) + 1;
+  }
   join_call() {
     this.out.push(bytes({ joins: this.space }));
   }

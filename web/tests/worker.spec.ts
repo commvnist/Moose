@@ -4017,3 +4017,37 @@ for (const [what, silentOne] of [["refuses its storage", false], ["never answers
     );
     expect(answer).toBe("ok");
   });
+
+test("a message tried again gives back the room of its files where one of them fails", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const { inside } = g;
+    g.answers = [204, 204, 204, 400];
+    g.XMLHttpRequest = class {
+      upload = {};
+      status = 0;
+      responseText = "";
+      open() {}
+      setRequestHeader() {}
+      abort() {}
+      send(this: any) {
+        this.status = g.answers.shift();
+        setTimeout(() => (this.onload(), this.onloadend()));
+      }
+    };
+    const attach = (name: string) => inside.serve({ op: "attach", conversation: room, channel: 1, file: new File(["words"], name, { type: "text/plain" }) });
+    const files = [await attach("a.txt"), await attach("b.txt")];
+    await new Promise((done) => setTimeout(done, 300));
+    await inside.serve({ op: "send", conversation: room, key: "k1", channel: 1, text: "both", files });
+    g.givenUp = 0;
+  }, ROOM);
+  await says(one, HOME, { space: "7", refuse: "both" });
+  await expect.poll(() => rows(one)).toEqual([["both", "not sent"]]);
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  await ask(one, { op: "sendAgain", key: "k1" });
+  expect(await rows(one)).toEqual([["both", "not sent"]]);
+  expect(await one.worker.evaluate(() => (globalThis as any).givenUp)).toBe(2);
+});

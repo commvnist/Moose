@@ -7006,11 +7006,22 @@ async function retrySend(key: string) {
     // By the name it was to go by: the file of one that can't be cleaned has
     // its own.
     const files = sent.files.map((u) => ({ ...newUpload(u.where, u.channel, u.file, u.pixels), name: u.name }));
-    await Promise.all(files.map((u) => putUpload(u)));
-    // It arrived meanwhile, or was removed.
-    if (outgoing.get(key) !== sent) return;
-    sent.files = files;
-    deliverMessage(pending, sent.request, sent.where, files);
+    let over = false;
+    try {
+      await Promise.all(files.map((u) => putUpload(u, () => over)));
+      // It arrived meanwhile, or was removed.
+      if (outgoing.get(key) !== sent) {
+        files.forEach(abandon);
+        return;
+      }
+      deliverMessage(pending, sent.request, sent.where, files);
+      sent.files = files;
+    } catch (e) {
+      // None of them goes with it, and each is uploaded anew the next time.
+      over = true;
+      files.forEach(abandon);
+      throw e;
+    }
   } catch (e) {
     pending.failed = true;
     keepUnsent(sent.where, pending, sent.request);
