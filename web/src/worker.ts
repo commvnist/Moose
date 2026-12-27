@@ -6296,6 +6296,7 @@ function forgetKept(place: string) {
   for (const [key, x] of Object.entries(along.unsent)) if (x?.where === place) along.unsent[key] = null;
   for (const [id, x] of Object.entries(along.waits)) if (x?.place === place) along.waits[id] = null;
   for (const [key, x] of unsent) if (x.where === place) unsent.delete(key);
+  for (const [id, x] of owed) if (x.place === place) owed.delete(id);
   for (const written of [typed, keptEdits, lost]) for (const key of written.keys()) if (here(key)) written.delete(key);
   (history ?? held)?.forget(place);
   if (saved?.read) delete saved.read[place];
