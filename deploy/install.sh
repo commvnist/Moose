@@ -1078,17 +1078,38 @@ put_in_place() { # put_in_place <file>...
 
 # PostgreSQL sets its database up as it starts for the first time, and takes one
 # for finished that a power cut left half done. So it does that by itself, and
-# until it is done and on the disk .first is there: then nothing has used the
-# database yet, and it is made anew.
+# until it is done and on the disk .first is there. One that is found so is
+# made anew, if nothing at all says that a server used it.
 first_database() {
-    if [ -e "$DIR/.first" ] && has_volume; then
-        { compose down && docker volume rm moose_postgres; } >> "$LOG" 2>&1 || return 1
+    local there
+    there="$(docker volume ls -q 2>> "$LOG")" || return 1
+    there="$(printf '%s\n' "$there" | grep -x moose_postgres)" || there=""
+    if [ -e "$DIR/.first" ] && [ -n "$there" ]; then
+        if never_used; then
+            { compose down && docker volume rm moose_postgres; } >> "$LOG" 2>&1 || return 1
+            there=""
+        else
+            rm -f "${DIR:?}/.first" 2>> "$LOG" || return 1
+            write_names "$DIR"
+        fi
     fi
-    if ! has_volume; then put_text "$DIR/.first" "$(date -u +%FT%TZ)" || return 1; fi
+    if [ -z "$there" ]; then put_text "$DIR/.first" "$(date -u +%FT%TZ)" || return 1; fi
     [ -e "$DIR/.first" ] || return 0
     compose up -d --wait postgres >> "$LOG" 2>&1 && sync -f "$(docker volume inspect -f '{{.Mountpoint}}' moose_postgres)" 2>> "$LOG" || return 1
-    rm -f "${DIR:?}/.first"
+    # Nothing uses the database while that says it may be thrown away.
+    rm -f "${DIR:?}/.first" 2>> "$LOG" || return 1
     write_names "$DIR"
+}
+
+# Whether no server ever used the database: nothing here is of one, and on the
+# disk the database has no table of anyone's. What PostgreSQL makes for itself
+# has numbers below 16384.
+never_used() {
+    local at files
+    [ ! -d "$GOOD" ] && [ ! -d "$GOOD.old" ] && [ -z "$(containers moosed)" ] && { is_half_restored || [ -z "$(backups)" ]; } || return 1
+    at="$(docker volume inspect -f '{{.Mountpoint}}' moose_postgres 2>> "$LOG")" && [ -d "$at" ] || return 1
+    files="$(find "$at" -type f -path '*/base/*' -name '[1-9]*' 2>> "$LOG")" || return 1
+    [ -z "$(printf '%s\n' "$files" | sed 's|.*/||; s/[^0-9].*//' | awk '$1 >= 16384')" ]
 }
 
 start_stack() {
