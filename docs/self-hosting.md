@@ -6,6 +6,7 @@
 - [Updating](#updating), going back a version, and [new versions at night](#new-versions-at-night)
 - [Backups](#backups), [copies elsewhere](#copies-on-another-machine), [putting one back](#putting-a-backup-back), [a new machine](#moving-to-a-new-machine)
 - [When something is wrong](#when-something-is-wrong), and [what members may ask you](#what-members-may-ask-you)
+- [Stopping the server for a while](#stopping-the-server-for-a-while)
 - [Taking the server down](#taking-the-server-down)
 - [Every setting](#every-setting)
 - [More](#more): checking what you run, building it yourself, calls on strict networks, privacy, bots
@@ -99,6 +100,7 @@ machine has another public address, or its address changes, set it:
 | `sudo moose notice` | send a test to the address that [hears of trouble](#word-to-an-address-of-yours) |
 | `sudo moose set` | see the settings, and `set NAME=value` to change one |
 | `sudo moose start` | start the server, after it or a part of it stopped |
+| `sudo moose stop` | stop it [until you start it again](#stopping-the-server-for-a-while) |
 | `sudo moose logs` | read what the server wrote in the last 2 days |
 | `sudo moose private` | [hide the server](#private-mode) from anyone without its link |
 | `sudo moose accounts` | see the accounts here, and [suspend or delete one](#suspending-or-deleting-an-account) |
@@ -190,6 +192,7 @@ needed, not why.
 |---|---|
 | The last backup failed, or none was made for two days | `sudo moose doctor` says why and what helps |
 | The disk is 90, 95 or 99% full | Free some space or add a disk: once it's full, nobody can send |
+| The certificate wasn't renewed, with the day it ends | `sudo moose doctor` says why. Once it ends, nobody can use the server. The line goes a minute after it was renewed |
 | The last backup wasn't copied to your other machine | `sudo moose doctor` |
 | The server noted nothing for some days | If it was only switched off: `sudo moose restored no`. If its disk was put back to an earlier state: `sudo moose restored yes` |
 | A change was cut off, so it was undone | `sudo moose doctor` shows how the server is now |
@@ -218,7 +221,8 @@ The first line asks for the address, such as
 `https://ntfy.example.org/a-long-random-name`. The second sends a test. From then on the address gets a sentence of
 plain text, by `POST`, once a backup, the disk, an update, looking for new
 versions or calls have been in trouble for 10 minutes, and again each week
-while that lasts. It says nothing of your server's name, its members or what
+while that lasts. Of a certificate that wasn't renewed it is told once, about
+three weeks before it ends. It says nothing of your server's name, its members or what
 they write, since whoever runs the service at that address can read it. Whoever knows
 the address can too, so make it hard to guess. It has to be `https://` with a
 name, and is only reached on the public internet, never in your own network.
@@ -743,9 +747,11 @@ sudo sh /root/install.sh restore /root/moose-before/backups/20261219T101500Z
 
 The first line keeps all backups and settings, so look that it worked before
 you go on. If backups were
-[copied to another machine](#copies-on-another-machine), that goes on too, as
-long as the backup you name is in the folder that line made. Where the disk is
-failing, move to a new machine instead.
+[copied to another machine](#copies-on-another-machine), the last command shows
+which one at its end and asks whether that is to go on, as long as the backup
+you name is in the folder that the first line made. Say yes only if the machine
+it names is yours: whoever has it gets every backup from then on. Where the disk
+is failing, move to a new machine instead.
 
 ## Moving to a new machine
 
@@ -854,6 +860,33 @@ When somebody leaves a community, its names and statuses get a new key with the
 next change, or by the app of someone online who may change their own nickname,
 usually within ten minutes. Statuses set before that could still be read by the
 person who left, if the server helped them.
+
+## Stopping the server for a while
+
+```sh
+sudo moose stop
+```
+
+The server then stays stopped, also when the machine starts anew, until
+`sudo moose start`. Nothing starts it by itself: not the job that starts a
+server again that stopped answering, and no new version at night. One more
+backup is made that night, for which the database runs a few minutes, and none
+after that until the server runs again, as nothing new is written. `doctor`
+says that you stopped it, and when. It also works on a server that is broken
+and doesn't start. `update`, `restore`, `rollback` and `set` start it where they
+change what it runs, and say so.
+
+To people it is a server that is gone for a while: they read what is on their
+devices and can't send. If it stays away, other servers can
+[take over conversations](other-servers.md#when-a-server-is-gone) that people
+there take part in.
+
+Don't stop it with `docker compose stop` or `docker stop`. Docker leaves it
+stopped then, but nothing here knows that you meant it. The backup at night
+starts the database, and a new version that is due that night starts the whole
+server. If a change was being undone, or the server was being started again just
+then, it is started within a minute. If you stopped it that way, run
+`sudo moose stop` as well: that is all it takes.
 
 ## Taking the server down
 

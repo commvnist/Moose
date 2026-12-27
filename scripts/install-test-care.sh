@@ -12,6 +12,10 @@ cd "$(dirname "$0")/.."
 # 10 minutes but what a program insists on. So a copy of that disk is what a
 # power cut leaves. `flushes` does what a database beside it does all the time:
 # it has the disk note all new names, but not what other files hold.
+# A container has only the loop devices there were as it started, which others
+# on this machine may take meanwhile.
+i=0
+while [ "$i" -lt 64 ]; do [ -e "/dev/loop$i" ] || mknod "/dev/loop$i" b 7 "$i" 2>/dev/null || true; i=$((i + 1)); done
 truncate -s 3G "$WORK/disk"
 mkfs.ext4 -q -F "$WORK/disk"
 in_use() { mkdir -p "$WORK/stack" && mount -o loop,commit=600,noauto_da_alloc "$1" "$WORK/stack"; } # in_use <disk>
@@ -122,6 +126,19 @@ power_cut_in set MOOSE_BOTS=no
 umount "$WORK/after"
 minute
 check "a change whose command was killed is undone within a minute" "runs_with yes && [ ! -e '$WORK/stack/.changing' ]"
+# What its owner wrote into .env is kept where that change took it back, and one
+# kept from an earlier change isn't spoken of.
+echo old > "$WORK/stack/.env.failed"
+power_cut_in set MOOSE_BOTS=no
+umount "$WORK/after"
+does_here start
+check "one that had nothing changed by hand doesn't speak of what an earlier one kept" "grep -q 'a change was cut off half way' '$WORK/out' && ! grep -q env.failed '$WORK/out' && runs_with yes"
+echo '# by hand' >> "$WORK/stack/.env"
+power_cut_in set MOOSE_BOTS=no
+umount "$WORK/after"
+does_here start
+check "one that had says where that is" "grep -q 'by hand is in .*env.failed' '$WORK/out' && grep -q '# by hand' '$WORK/stack/.env.failed' && runs_with yes"
+rm "$WORK/stack/.env.failed"
 # Docker goes away in the middle of a change and is back later, as when the
 # machine updates it.
 cat > "$WORK/stand-in/docker" <<EOF
@@ -177,6 +194,87 @@ check "it isn't tried again at once, and other commands work meanwhile" "[ \"\$(
 touch -d '-2 minutes' "$WORK/stack/.changing"
 minute
 check "but after a while, and then it runs" "runs_with yes && [ ! -e '$WORK/stack/.changing' ]"
+# What the machine does by itself makes way. Nothing starts while $WORK/fails is
+# there, and each try is noted in $WORK/tries.
+cat > "$WORK/stand-in/docker" <<EOF
+#!/bin/sh
+case "\$1" in start) [ ! -e "$WORK/fails" ] || { echo x >> "$WORK/tries"; exit 0; } ;; esac
+exec "$docker" "\$@"
+EOF
+only_stopped() { docker stop moose-moosed-1 >/dev/null; printf '%s\nstart\n0\n' "$(date -u +%FT%TZ)" > "$WORK/stack/.changing"; }
+: > "$WORK/fails"; : > "$WORK/tries"
+only_stopped
+(PATH="$WORK/stand-in:$PATH"; minute > "$WORK/minute" 2>&1) & trying=$!
+until [ -s "$WORK/tries" ]; do sleep 0.1; done
+began="$(date +%s)"
+does_here backup
+check "a command goes first while the machine starts the server again by itself" "[ \$((\$(date +%s) - began)) -lt 40 ] && ! grep -q 'Another update' '$WORK/out'"
+wait "$trying" || true
+rm -f "$WORK/fails"
+touch -d '-2 minutes' "$WORK/stack/.changing"
+minute
+check "and it is started again after that" "runs_with yes && [ ! -e '$WORK/stack/.changing' ]"
+# The tries can't be counted, as on a full disk.
+: > "$WORK/fails"; : > "$WORK/tries"
+only_stopped
+mkdir "$WORK/stack/.changing.new"
+(PATH="$WORK/stand-in:$PATH"; minute; minute; minute) > "$WORK/minute" 2>&1 || true
+rmdir "$WORK/stack/.changing.new"; rm "$WORK/fails"
+check "where they can't be counted, it doesn't try each minute either" "[ \"\$(grep -c x '$WORK/tries')\" = 1 ] && [ \"\$(sed -n 3p '$WORK/stack/.changing')\" = 0 ]"
+does_here start
+
+# Stopped on purpose, which nothing but `start` undoes.
+stays_stopped() { [ -e "$WORK/stack/.stopped" ] && [ -z "$(docker ps -q --filter label=com.docker.compose.project=moose)" ]; }
+backs_up_once() { # one backup of what was written until then, and no other
+    before="$(newest)"
+    sleep 1
+    does_here backup --nightly
+    last="$(newest)"
+    [ "$last" != "$before" ] || { echo "none was made"; return 1; }
+    sleep 1
+    does_here backup --nightly
+    [ "$last" = "$(newest)" ]
+}
+does_here stop
+check "stop stops all of it, and says how to start it" "stays_stopped && grep -q 'sudo moose start' '$WORK/out'"
+minute
+moose_here start --at-boot
+check "neither the job each minute nor a start of the machine starts it" stays_stopped
+check "it is backed up once more, and not each night" "backs_up_once && stays_stopped"
+check "doctor says that it was stopped on purpose, and finds nothing wrong" "moose_here doctor > '$WORK/out' 2>&1 && grep -q 'It was stopped on purpose' '$WORK/out' && ! grep -q '✗' '$WORK/out'"
+does_here start
+check "start starts it" "runs_with yes && [ ! -e '$WORK/stack/.stopped' ]"
+printf '%s\nstart\n3\n' "$(date -u +%FT%TZ)" > "$WORK/stack/.changing"
+does_here stop
+touch -d '-1 day' "$WORK/stack/.stopped"
+minute
+check "one that didn't start can be stopped too, and isn't tried again" "stays_stopped && [ ! -e '$WORK/stack/.changing' ]"
+does_here set MOOSE_MAX_FILE_MB=60
+check "a command that needs it running starts it, and says so" "grep -q 'stopped on purpose. This starts it' '$WORK/out' && runs_with yes && [ ! -e '$WORK/stack/.stopped' ]"
+date > "$WORK/stack/.changing"
+does_here stop
+minute
+check "a change that was cut off waits for start" "stays_stopped && [ -e '$WORK/stack/.changing' ]"
+fails_here backup
+check "and other commands say so" "grep -q 'stopped on purpose. To put back' '$WORK/out' && stays_stopped"
+does_here start
+check "which undoes it" "runs_with yes && [ ! -e '$WORK/stack/.changing' ] && [ ! -e '$WORK/stack/.stopped' ]"
+does_here stop
+docker ps -aq --filter label=com.docker.compose.project=moose | xargs docker start >/dev/null
+minute
+check "one that was started by hand is looked after again" "[ ! -e '$WORK/stack/.stopped' ]"
+does_here start
+
+# Calls don't work, so there is always something to start. It can be hidden.
+cp "$WORK/stack/livekit.yaml" "$WORK/livekit.yaml"
+echo 'port: [' > "$WORK/stack/livekit.yaml"
+docker restart moose-livekit-1 >/dev/null 2>&1 || true
+printf '%s\nstart\n1\n' "$(date -u +%FT%TZ)" > "$WORK/stack/.changing"
+does_here private on --yes
+check "a server whose calls don't work can be hidden, and is tried again" "[ \"\$(of_env PRIVATE)\" = true ] && [ -z \"\$(curl -sSk https://$DOMAIN/)\" ] && [ -e '$WORK/stack/.changing' ]"
+cat "$WORK/livekit.yaml" > "$WORK/stack/livekit.yaml"
+does_here start
+does_here private off
 # Cut off as what is to go back to was being renewed.
 mv "$WORK/stack/good" "$WORK/stack/good.old"; date > "$WORK/stack/.changing"
 minute
@@ -187,6 +285,9 @@ printf '%s\nstart\n0\n' "$(date -u +%FT%TZ)" > "$WORK/stack/.changing"
 minute
 check "a server that was only stopped comes back without that too" "[ ! -e '$WORK/stack/.changing' ] && runs_with yes"
 [ -d "$WORK/stack/good" ] || mv "$WORK/good" "$WORK/stack/good"
+# As the script would have it: on the disk before the power goes.
+sync -f "$WORK/stack"
+does_here set MOOSE_MAX_FILE_MB=70
 cat > "$WORK/stand-in/docker" <<EOF
 #!/bin/sh
 case "\$*" in *' up '*) [ ! -e "$WORK/stack/.changing" ] || { echo \$\$ > "$WORK/asked"; exec sleep 1000; } ;; esac
@@ -250,9 +351,14 @@ started="$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)"
 stops_answering
 minute
 check "a server that didn't answer for a moment is left alone" "[ \"\$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)\" = '$started' ]"
-# As if that had gone on for minutes.
+# As if that had gone on for minutes. It restarts it, and lets go of the lock.
 sed 's/restart_ill 6 600/restart_ill 3 1/' "$WORK/stack/install.sh" > "$WORK/sooner.sh"
+looks_again() { # the minutes after it, until all is well
+    i=0
+    until [ ! -e "$WORK/stack/.changing" ]; do i=$((i + 1)); [ "$i" -lt 12 ] || { echo "it isn't seen to run"; return 1; }; sleep 5; touch -d '-65 minutes' "$WORK/stack/.changing"; minute; done
+}
 MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
+check "one that goes on not answering is restarted, and looked at again" "[ -e '$WORK/stack/.changing' ] && flock -n '$WORK/stack/.lock' true && looks_again"
 check "one that goes on not answering is started again, and doctor says so" "docker exec moose-moosed-1 moosed status | grep -q 'database: ok' && told restarted | grep -q 'Z moosed\$' && doctor_says 'a part no longer answered and was started again: moosed'"
 # The one door to everything, which needs neither the server nor the database to be well.
 hangs valkey
@@ -260,6 +366,7 @@ stops_answering caddy
 stops_answering valkey
 check "doctor says that the web server doesn't answer" "doctor_says 'The web server (HTTPS) runs but doesn.t answer (caddy)'"
 MOOSE_DIR="$WORK/stack" sh "$WORK/sooner.sh" asked > "$WORK/out" 2>&1
+i=0; until curl -sSk -o /dev/null --max-time 5 "https://$DOMAIN/healthz" 2>/dev/null || [ "$i" -ge 30 ]; do i=$((i + 1)); sleep 1; done
 check "a web server that hangs is started again, whatever else is wrong" "told restarted | grep -q 'Z.* caddy' && [ \"\$(docker inspect -f '{{.State.Health.Status}}' moose-caddy-1)\" != unhealthy ] && curl -sSk -o /dev/null --max-time 10 https://$DOMAIN/healthz"
 does_here start
 stops_answering
@@ -450,4 +557,4 @@ check "a power cut brings back no readable backup that was encrypted" none_reada
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 83 84
+ends_well care 101 102

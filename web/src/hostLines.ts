@@ -3,11 +3,11 @@
 // said, and nothing is said to work that nobody saw working.
 
 import { dayOf, when } from "./dates";
-import { BACKUP, because, COPY } from "./host";
+import { BACKUP, because, certificate, COPY } from "./host";
 import type { HostState } from "./protocol";
 
 export interface HostLine {
-  id: "backup" | "nightly" | "kept" | "copies" | "locked" | "calls" | "disk" | "version" | "updates" | "notice";
+  id: "backup" | "nightly" | "kept" | "copies" | "locked" | "calls" | "disk" | "certificate" | "version" | "updates" | "notice";
   name: string;
   text: string;
   /// It needs its owner.
@@ -47,6 +47,7 @@ export function hostLines(h: HostState): HostLine[] {
   if (h.calls === "down") line("calls", "Calls", "Calls don't work. Messages do.", "doctor", "Says what is wrong", true);
   if (h.calls === "off") line("calls", "Calls", "They aren't set up.", "update", "Adds them", true);
   if (h.diskUsed) line("disk", "Disk", `${h.diskUsed}% full.${h.diskUsed >= 90 ? " Once it's full, nobody can send messages." : ""}`, "doctor", h.diskUsed >= 90 ? "Says what helps" : "Looks closer", h.diskUsed >= 90);
+  if (h.certificateEnds) line("certificate", "Certificate", certificate(h), "doctor", "Says why", true);
   if (h.runs) {
     const runs = `It runs ${h.runs}.`;
     if (h.held) line("version", "Version", `${runs} It stays there since it was taken back.`, "update --newest", "Goes on to the newest");

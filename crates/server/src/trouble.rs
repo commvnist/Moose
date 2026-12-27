@@ -32,8 +32,11 @@ const BLIND_SECONDS: u64 = 3 * 86_400;
 const DISK_FULL: u32 = 90;
 const DISK_WELL: u32 = 85;
 
+/// Told once for each certificate: it lasts for weeks, and the one after it is
+/// trouble of its own.
+const CERTIFICATE: &str = "certificate";
 /// Each kind, and the sentence the address gets.
-const KINDS: [(&str, &str); 6] = [
+const KINDS: [(&str, &str); 7] = [
     (
         "backup",
         "Your Moose server has no fresh backup. To see why, type on the server: sudo moose doctor",
@@ -53,6 +56,10 @@ const KINDS: [(&str, &str); 6] = [
     (
         "late",
         "A new version has been out for more than a week and hasn't installed itself on your Moose server. To install it, type on the server: sudo moose update",
+    ),
+    (
+        CERTIFICATE,
+        "Your Moose server's certificate should have been renewed by now and wasn't. Once it ends, in some days or weeks, nobody can use the server. To see why, type on the server: sudo moose doctor",
     ),
     (
         "calls",
@@ -78,6 +85,7 @@ fn kinds(state: &pb::HostState, before: &[String]) -> Vec<&'static str> {
         "blind" => state.blind_since != 0 && state.blind_since + BLIND_SECONDS <= state.now,
         // Where versions install themselves, a newer one is named only then.
         "late" => state.updates_at_night && !state.newer.is_empty(),
+        CERTIFICATE => state.certificate_ends != 0,
         _ => state.calls == "down",
     };
     let all = KINDS.iter().map(|(kind, _)| *kind);
@@ -133,7 +141,8 @@ pub async fn look(app: &App) -> Result<(), ServerError> {
     let to_tell: Vec<String> = sqlx::query_scalar(
         "UPDATE host_troubles SET told_at = now()
          WHERE since <= now() - make_interval(secs => $1)
-           AND (told_at IS NULL OR told_at <= now() - make_interval(secs => $2))
+           AND (told_at IS NULL
+                OR (told_at <= now() - make_interval(secs => $2) AND told_at > '-infinity'))
          RETURNING kind",
     )
     .bind(f64::from(CONFIRM_SECONDS))
@@ -149,6 +158,13 @@ pub async fn look(app: &App) -> Result<(), ServerError> {
         .filter(|(kind, _)| to_tell.iter().any(|t| t == kind))
     {
         let Err(why) = send(&sender, address, text).await else {
+            if *kind == CERTIFICATE {
+                // Told for good: this is before any time at which it is due.
+                sqlx::query("UPDATE host_troubles SET told_at = '-infinity' WHERE kind = $1")
+                    .bind(kind)
+                    .execute(&app.pool)
+                    .await?;
+            }
             continue;
         };
         tracing::warn!(

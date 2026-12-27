@@ -18,7 +18,7 @@ const well: HostState = {
   ...{ now: at("2026-12-23T12:00:00Z"), written: at("2026-12-23T03:41:07Z"), backup: at("2026-12-23T03:40:55Z"), stale: false },
   ...{ backupFailed: null, copyFailed: null, runs: "0.11.0", newer: "", updatesAtNight: false, updateFailed: null, updateStuck: 0, undone: 0, goesOnAt: [], gap: null, diskUsed: 40 },
   ...{ copied: 0, away: false, nightly: true, encrypted: false, backupAt: "03:30", backupWeeks: 4, calls: "ok", held: false, notice: false, blindSince: 0 },
-  ...{ offer: "", offerDue: 0, updateDays: 3, callNights: 0, hears: true, backupAsked: false, updateAsked: false, askedNothing: 0 },
+  ...{ offer: "", offerDue: 0, updateDays: 3, callNights: 0, hears: true, backupAsked: false, updateAsked: false, askedNothing: 0, certificateEnds: 0 },
 };
 const failed = { at: at("2026-12-23T03:40:58Z"), reason: "disk-full" };
 const all: HostState = {
@@ -77,7 +77,7 @@ test("a server can't put words or a command of its own into what its owner is to
     expect(heardState({ ...none, runs: v, newer: v, offer: v, updateFailed: { at: 1, version: v } }), JSON.stringify(v)).toEqual(none);
   }
   for (const v of [253_402_300_800, 1.8e19, -1, 1.5, NaN, said, "9", null]) {
-    const times = { now: v, written: v, backup: v, undone: v, updateStuck: v, copied: v, blindSince: v, offerDue: v, askedNothing: v, gap: { from: v, until: 9 }, backupFailed: { at: v, reason: "busy" } };
+    const times = { now: v, written: v, backup: v, undone: v, updateStuck: v, copied: v, blindSince: v, offerDue: v, askedNothing: v, certificateEnds: v, gap: { from: v, until: 9 }, backupFailed: { at: v, reason: "busy" } };
     expect(heardState({ ...none, ...times, updateFailed: { at: v, version: "0.11.1" } }), String(v)).toEqual(none);
     expect(heardState({ ...none, gap: { from: 9, until: v } }), String(v)).toEqual(none);
   }
@@ -146,6 +146,16 @@ test("the page of a server says how each thing stands, with its command, and not
   expect(kinds({ ...well, blindSince: well.now - 3 * 86_400 })).toEqual(["blind"]);
   expect(said({ askedNothing: well.now - 60 }).version).toContain("was no longer offered, so nothing was installed.");
   expect(said({ held: true })).not.toHaveProperty("updates");
+  const unrenewed = { certificateEnds: at("2027-01-12T12:00:00Z") };
+  expect(wrong(unrenewed)).toEqual(["certificate"]);
+  expect(said(unrenewed).certificate).toMatch(/^Your server's certificate wasn't renewed and ends on .*12.*\. After that, nobody can use the server\.$/);
+  expect(said({ certificateEnds: well.now - 60 }).certificate).toContain("and ended on");
+  // Told once for each, and not again each day.
+  const once = { ...well, ...unrenewed };
+  const away = putAway(once, [], toTell(once, [])!);
+  expect(kinds(once)).toEqual(["certificate"]);
+  expect(toTell({ ...once, now: well.now + 86_400 }, away)).toBeNull();
+  expect(toTell({ ...once, certificateEnds: at("2027-04-12T12:00:00Z") }, away)?.id).toMatch(/^certificate:/);
   for (const h of [well, all, { ...well, held: true }]) for (const { command } of hostLines(h)) expect(command).toMatch(/^sudo moose [\w :@./=…-]+$/);
   // The address is a secret, which others on the machine could read in a command.
   expect(hostLines({ ...well, notice: false }).find((l) => l.id === "notice")!.command).toBe("sudo moose set MOOSE_NOTICE_URL");

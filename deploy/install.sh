@@ -41,6 +41,7 @@
 # so it can be taken back the same way until it runs. The server is never
 # stopped without such a mark, and none goes before it was seen running:
 # whatever stops the script meanwhile, the job each minute goes on from there.
+# But .stopped says that its owner stopped it, and then none of them starts it.
 #
 # Not in POSIX, but in each sh there is here: `local`.
 # shellcheck disable=SC3043
@@ -145,6 +146,17 @@ fail() {
 only_text() { LC_ALL=C sed -u 's/\x1b\[[0-9;]*m//g; s/[\x01-\x08\x0b-\x1f\x7f]//g'; }
 # The last line of what a command said.
 last_line() { only_text | grep -v -e '^[[:space:]]*$' -e '^age: report unexpected' | tail -n 1 | cut -c 1-300; }
+
+# What a program in a container says goes to the log if there's room for it. One
+# whose words can't be written counts as failed, though it did what it was told,
+# so it never writes to a full disk itself.
+noted() { # noted <command> [<its arguments>]
+    local said code
+    code=0
+    said="$("$@" 2>&1 > /dev/null)" || code=$?
+    { [ -z "$said" ] || printf '%s\n' "$said" >> "$LOG"; } 2> /dev/null || :
+    return "$code"
+}
 
 ask() { # ask <question>: the answer typed at the terminal, or fails without one
     local answer
@@ -291,10 +303,33 @@ for_root() { # for_root <file>...: makes it where it's missing, and nobody else 
 # script, however it ends.
 lock() { # lock [<seconds to wait>]
     mkdir -p "$DIR" 2>/dev/null || fail "Couldn't make the folder $DIR."
-    for_root "$DIR/.lock"
+    local wait
+    # Who only looks whether it is free has it for a moment too.
+    wait="${1:-0}"
+    [ -n "$MAKES_WAY" ] || [ "$wait" -ge 2 ] || wait=2
+    for_root "$DIR/.lock" "$DIR/.wanted" "$DIR/.minding"
     exec 9>"$DIR/.lock" || fail "Couldn't write in $DIR."
-    flock -w "${1:-0}" 9 || { WHY_WORD=busy; fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. $SAFE"; }
+    if ! flock -n 9; then
+        # What the machine does by itself makes way for this one: see `makes_way`.
+        if [ -z "$MAKES_WAY" ] && [ -r "$DIR/.wanted" ]; then exec 6< "$DIR/.wanted"; flock -w 2 -s 6 || :; fi
+        if [ "$wait" -lt 120 ] && is_minding; then wait=120; doing "Waiting for the machine, which is just starting a part of the server again"; fi
+        flock -w "$wait" 9 || {
+            WHY_WORD=busy
+            ! is_minding || fail "The machine is just starting the server again by itself. Run this again in some minutes. $SAFE"
+            fail "Another update, backup or change of this server is running. Wait until it's done, then run this again. $SAFE"
+        }
+        exec 6>&-
+        clear_line
+    fi
+    if [ -n "$MAKES_WAY" ] && [ -r "$DIR/.minding" ]; then exec 6< "$DIR/.minding"; flock -w 2 -s 6 || :; fi
 }
+# Set for what the machine does by itself with a server that doesn't run, each
+# minute or as it starts. Who has the lock for that holds .minding too, and lets
+# go of it as soon as another command waits, which holds .wanted meanwhile.
+MAKES_WAY=""
+is_locked() { local code; code=0; flock -n -E 9 "$1" true 2>/dev/null || code=$?; [ "$code" = 9 ]; } # is_locked <file>
+is_minding() { is_locked "$DIR/.minding"; }
+makes_way() { [ -n "$MAKES_WAY" ] && is_locked "$DIR/.wanted"; }
 
 # Lets other runs go ahead while someone is asked, who may not be there. From
 # here on this one leaves the server's folder alone, until it calls `lock`.
@@ -337,11 +372,13 @@ tidy_up() {
     job_failed
     restore_terminal
     forget_loaded
+    # The database runs for a backup of a server that is stopped, and no longer.
+    ! is_stopped || stop_parts
     rm -rf "${NEXT:?}" "${AGE_DIR:?}.part" "${DIR:?}/backups/"*.part
     docker rm -f moose-dns-check moose-port-check >/dev/null 2>&1 || :
     # Nothing is installed: leave no trace.
     if [ ! -e "$DIR/.env" ] && [ ! -e "$DIR/backups" ]; then
-        for f in $MADE .auto-update last.log .lock .tell-lock backup.log start.log; do rm -f "${DIR:?}/${f:?}"; done
+        for f in $MADE .auto-update last.log .lock .wanted .minding .tell-lock backup.log start.log; do rm -f "${DIR:?}/${f:?}"; done
         rm -rf "${AGE_DIR:?}"
         rmdir "$DIR" 2>/dev/null || :
     fi
@@ -1143,13 +1180,14 @@ start_stack() {
     make_page \
         && restart_ill \
         && wait_for_data \
+        && ! makes_way \
         && caddy_first \
         && first_database \
         && compose up -d >> "$LOG" 2>&1 \
         && restart_ill \
         && wait_healthy \
         && use_caddyfile \
-        && use_file livekit livekit.yaml /etc/livekit.yaml
+        && { use_file livekit livekit.yaml /etc/livekit.yaml || case " $BROKEN " in *' livekit '*) ;; *) false ;; esac; }
 }
 
 # The database and the link between processes, where they run but aren't well
@@ -1158,7 +1196,7 @@ wait_for_data() {
     local s c until_then
     for s in postgres:600 valkey:60; do
         until_then=$(($(date +%s) + ${s#*:})) c="$(container "${s%:*}")"
-        while [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)" = running ] && ! is_healthy "$c" && [ "$(date +%s)" -lt "$until_then" ]; do sleep 1; done
+        while [ -n "$c" ] && [ "$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)" = running ] && ! is_healthy "$c" && [ "$(date +%s)" -lt "$until_then" ] && ! makes_way; do sleep 1; done
     done
     return 0
 }
@@ -1174,6 +1212,7 @@ restart_ill() { # restart_ill [<checks that failed in a row> <seconds it runs al
     for s in postgres valkey livekit moosed caddy front; do
         for c in $(containers "$s"); do
             ! is_healthy "$c" || continue
+            ! makes_way || return 0
             if is_ill "$c" "${1:-1}" "${2:-0}" && { [ -n "$well" ] || case "$s" in valkey | caddy | front) ;; *) false ;; esac; }; then
                 code=2
                 [ "$s" != postgres ] || { code=0; timeout 10 docker exec "$c" pg_isready -q -U moose -d moose 2>> "$LOG" || code=$?; }
@@ -1197,37 +1236,98 @@ is_ill() { # is_ill <container> <checks that failed in a row> <seconds it runs a
     [ "${3:-}/${4:-}" = running/unhealthy ] && [ "$5" -ge "$1" ] && [ $(($(date +%s) - $(seconds_of "$6"))) -ge "$2" ]
 }
 
+# What the machine does each minute.
+each_minute() {
+    if [ -e "$DIR/.stopped" ] && ! is_locked "$DIR/.lock"; then
+        ! is_stopped || return 0
+        # Started by hand since, so it is looked after again.
+        rm -f "${DIR:?}/.stopped"
+    fi
+    end_cut_off
+    restart_stuck
+    look_if_renewed
+    asked_for
+}
+
 # Each minute: a change that was cut off is undone, also where only the command
 # that made it was stopped, or Docker, and the machine ran on. One that doesn't
-# start is tried again and again, after 1 minute, 2, 4 and so on up to 64.
+# start is tried again and again, after 1 minute, 2, 4 and so on up to 64, and
+# each minute is looked whether it runs by now.
 end_cut_off() {
-    was_cut_off && ! is_half_restored && { is_only_start || [ -d "$GOOD" ] || [ -d "$GOOD.old" ]; } && is_time_again && docker_is_up || return 0
-    (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
+    was_cut_off && ! is_half_restored && { is_only_start || [ -d "$GOOD" ] || [ -d "$GOOD.old" ]; } && { is_time_again || { is_only_start && all_run; }; } && docker_is_up || return 0
+    ! is_locked "$DIR/.lock" || return 0
     # In a process of its own, which gives the lock back.
-    (TRY_AGAIN=1; begin) || :
+    (TRY_AGAIN=1 MAKES_WAY=1; begin) || :
 }
 TRY_AGAIN=""
+# "stop", "start" or "private" for these commands: what a cut-off change needs differs.
+DOES=""
 is_time_again() {
     local tries since
+    since=$(($(date +%s) - $(stat -c %Y "$DIR/.changing" 2>/dev/null || echo 0)))
+    # A time to come is of a try that couldn't be counted (`note_try`), or, where
+    # it is further off, of a clock that was wrong.
+    [ "$since" -ge 0 ] || { [ "$since" -lt -480 ]; return; }
     tries="$(tries)"
     [ "$tries" -gt 0 ] || return 0
     [ "$tries" -le 7 ] || tries=7
-    since=$(($(date +%s) - $(stat -c %Y "$DIR/.changing" 2>/dev/null || echo 0)))
-    # A time to come is of a clock that was wrong.
-    [ "$since" -lt 0 ] || [ "$since" -ge $((60 << (tries - 1))) ]
+    [ "$since" -ge $((60 << (tries - 1))) ]
+}
+
+# One such try. It has the lock for some minutes at most, and lets go of it where
+# a command waits: whether the server runs by then is seen the next minute. A
+# part that hangs is started again only after 10 minutes, as one may have much
+# to do in a big database.
+try_to_start() {
+    local i
+    all_run || { note_try; restart_ill 6 600; }
+    # Starts nothing twice, and waits for none, as `up -d` would.
+    { mkdir -p "$DIR/state" && chmod 755 "$DIR/state"; } 2>> "$LOG" || :
+    make_asked || :
+    ! makes_way && make_page && first_database && compose up --no-start >> "$LOG" 2>&1 || return 1
+    compose ps -aq 2>> "$LOG" | xargs -r docker start >> "$LOG" 2>&1 || return 1
+    i=0
+    until all_run; do
+        [ "$i" -lt 60 ] && ! makes_way || return 1
+        i=$((i + 1))
+        sleep 1
+    done
+    # A Caddyfile that Caddy refuses is no reason to start all again.
+    { use_caddyfile && use_file livekit livekit.yaml /etc/livekit.yaml; } || :
+    seen_running
+}
+# Counts a try in the mark, up to 9, so that it never grows. Without room for
+# that, 8 minutes pass before the next all the same.
+note_try() {
+    local n
+    n=$(($(tries) + 1))
+    [ "$n" -le 9 ] || n=9
+    if is_only_start && put_text "$DIR/.changing" "$(sed -n '1,2p' "$DIR/.changing")
+$n"; then return 0; fi
+    touch -d '+8 minutes' "$DIR/.changing" 2>> "$LOG" || :
 }
 
 # Each minute: one that hasn't answered for some minutes. At most once in ten
-# minutes, as it may be the machine that is too slow.
+# minutes, as it may be the machine that is too slow. Whether it is well then is
+# seen the next minute, by the mark that stays until it is.
 restart_stuck() {
     [ -n "$(docker ps -q --filter health=unhealthy --filter label=com.docker.compose.project=moose 2>/dev/null)" ] || return 0
-    (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
-    ! was_cut_off || return 0
+    ! was_cut_off && ! is_locked "$DIR/.lock" || return 0
+    MAKES_WAY=1
     lock
-    restart_ill 6 600
-    [ -z "$RESTARTED" ] || ! wait_healthy || seen_running
-    unlock
+    was_cut_off || restart_ill 6 600
+    exec 6>&- 9>&-
+    MAKES_WAY=""
     [ -z "$RESTARTED" ] || { tell restarted "$(date -u +%FT%TZ)$RESTARTED"; ok "Started again, as it no longer answered:$RESTARTED"; }
+}
+
+# Each minute while it is said that the certificate wasn't renewed: once it was,
+# that is no longer said.
+look_if_renewed() {
+    local seen
+    [ -n "$(told certificate-ends)" ] || return 0
+    seen="$(certificate "$(setting MOOSE_DOMAIN)")"
+    if [ -n "$seen" ] && [ "${seen#* }" -ge 25 ]; then tell; fi
 }
 
 # The page strangers get in private mode, an empty file that Caddy serves as it
@@ -1296,7 +1396,9 @@ tell_it() {
         say_offer
         say_behind
         last="$(certificate "$(setting MOOSE_DOMAIN)")"
-        [ -z "$last" ] || [ "${last#* }" -ge 25 ] || line certificate-ends "$(date -u -d "@${last% *}" +%FT%TZ)"
+        # One that can't be seen now, as the web server is down, say, isn't renewed for that.
+        if [ -z "$last" ]; then [ "$(setting MOOSE_TLS)" = internal ] || line certificate-ends "$(still certificate-ends)"
+        elif [ "${last#* }" -lt 25 ]; then line certificate-ends "$(date -u -d "@${last% *}" +%FT%TZ)"; fi
         [ ! -f "$DIR/.held" ] || line held yes
         ! asks_on || line buttons on
         if is_nightly_on; then line nightly yes; line backup-at "$(nightly_at)"; else line nightly no; fi
@@ -1371,14 +1473,25 @@ released_on() { sed -n 's/^date \([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\)$/\1/p' "$NE
 # Waits for each of the server's containers to be well: up to 10 minutes, for a version
 # that has much to change in a big database, but not for one that keeps
 # stopping.
+#
+# BROKEN names parts that didn't run before either, and that a change of who
+# sees the server doesn't wait for.
+BROKEN=""
+needed() {
+    local c
+    for c in $(compose ps -aq 2>/dev/null); do
+        [ -z "$BROKEN" ] || case " $BROKEN " in *" $(docker inspect -f '{{index .Config.Labels "com.docker.compose.service"}}' "$c" 2>/dev/null) "*) continue ;; esac
+        echo "$c"
+    done
+}
 wait_healthy() {
     local until_then restarts ill c
     until_then=$(($(date +%s) + 600)) restarts="$(count_restarts)"
     while :; do
         ill=""
-        for c in $(compose ps -aq); do is_healthy "$c" || ill=1; done
+        for c in $(needed); do is_healthy "$c" || ill=1; done
         [ -n "$ill" ] || return 0
-        [ "$(count_restarts)" -lt $((restarts + 4)) ] && [ "$(date +%s)" -lt "$until_then" ] || return 1
+        [ "$(count_restarts)" -lt $((restarts + 4)) ] && [ "$(date +%s)" -lt "$until_then" ] && ! makes_way || return 1
         sleep 2
     done
 }
@@ -1386,7 +1499,7 @@ wait_healthy() {
 # How often Docker started the containers again because they stopped.
 count_restarts() {
     # shellcheck disable=SC2086 # setsid and its option, or nothing
-    compose ps -aq 2>/dev/null | xargs -r $HELD docker inspect -f '{{.RestartCount}}' 2>/dev/null \
+    needed | xargs -r $HELD docker inspect -f '{{.RestartCount}}' 2>/dev/null \
         | awk '{ n += $1 } END { print n + 0 }'
 }
 
@@ -1409,13 +1522,13 @@ caddy_first() {
 # container goes on holding the one it started with, so that one doesn't
 # say what Caddy runs from; telling Caddy again what it has changes nothing.
 use_caddyfile() {
-    compose exec -T caddy caddy reload --config - --adapter caddyfile < "$DIR/Caddyfile" >> "$LOG" 2>&1 && return 0
+    noted compose exec -T caddy caddy reload --config - --adapter caddyfile < "$DIR/Caddyfile" && return 0
     # One that answers goes on as it was: it refused the file, or couldn't run
     # by it, as with a port that's taken. It listens on 127.0.0.1 alone.
     ! compose exec -T caddy wget -q -O /dev/null http://127.0.0.1:2019/config/ 2>/dev/null || return 1
     # One told not to answer (`admin off`) has to start again.
     if compose exec -T caddy true 2>/dev/null; then
-        compose exec -T caddy caddy adapt --config - --adapter caddyfile < "$DIR/Caddyfile" 2>> "$LOG" >/dev/null || return 1
+        noted compose exec -T caddy caddy adapt --config - --adapter caddyfile < "$DIR/Caddyfile" || return 1
     fi
     use_file caddy Caddyfile /etc/caddy/Caddyfile
 }
@@ -1495,12 +1608,15 @@ need_good() {
 switch() { # switch <domain> <whether HTTPS worked before: yes, here or no>
     local f
     no_interrupt
+    no_longer_stopped
     OWN_EDITS="" WHY=""
     if ! cmp -s "$DIR/.env" "$GOOD/.env"; then
-        OWN_EDITS=1
+        # The second line of .changing, for the run that undoes this one.
+        OWN_EDITS=edits
         copy_whole "$DIR/.env" "$DIR/.env.failed" || WHY="$(no_room)"
     fi
-    [ -n "$WHY" ] || put_text "$DIR/.changing" "$(date -u +%FT%TZ)" || WHY="$(no_room)"
+    [ -n "$WHY" ] || put_text "$DIR/.changing" "$(date -u +%FT%TZ)${OWN_EDITS:+
+$OWN_EDITS}" || WHY="$(no_room)"
     if [ -n "$WHY" ]; then
         # A restore has swapped the databases by now.
         [ -f "$DIR/.restoring" ] || fail "$WHY $SAFE"
@@ -1587,7 +1703,7 @@ keep_door() {
     esac
 }
 
-any_runs() { docker ps -q --filter label=com.docker.compose.project=moose --filter label=com.docker.compose.service=moosed | grep -q .; }
+any_runs() { docker ps -q --filter label=com.docker.compose.project=moose --filter label=com.docker.compose.service=moosed --filter label=com.docker.compose.oneoff=False | grep -q .; }
 
 # What says that a change isn't over stays, so `start` goes on with it.
 go_back_later() { fail "The server has to go back to what ran before, and can't yet. $(no_room) Nothing is lost.$(any_runs || printf ' The server is stopped until then.') Make room, then: sudo $MOOSE start.${WHY:+ Why it has to go back: $WHY}"; }
@@ -1629,6 +1745,23 @@ docker_is_up() { # docker_is_up [<seconds to wait for it>]
     done
 }
 
+# .stopped is there where its owner stopped the server with `moose stop`, from
+# when it says on. Nothing starts it by itself then. One that runs all the
+# same was started by hand since.
+is_stopped() { [ -e "$DIR/.stopped" ] && ! any_runs; }
+stopped_on() { day_of "$(date -u -r "$DIR/.stopped" +%FT%TZ)"; }
+# For a command that has the server run.
+no_longer_stopped() {
+    [ -e "$DIR/.stopped" ] || return 0
+    [ "$DOES" = start ] || ! is_stopped || { clear_line; say "The server was stopped on purpose. This starts it."; }
+    rm -f "${DIR:?}/.stopped"
+    write_names "$DIR"
+}
+stop_parts() {
+    local s
+    for s in caddy front moosed livekit valkey postgres; do containers "$s" | xargs -r docker stop -t 60 >> "$LOG" 2>&1 || :; done
+}
+
 was_cut_off() { [ -f "$DIR/.changing" ] || [ -f "$DIR/.restoring" ]; }
 
 # With "start" in its second line, .changing says that the files and the database
@@ -1656,13 +1789,16 @@ start
 # mark, and that stays until it runs.
 stop_server() {
     was_cut_off || only_start || return 1
+    no_longer_stopped
+    # shellcheck disable=SC2086 # setsid and its option, or nothing
     containers moosed | xargs -r $HELD docker stop -t 30 >> "$LOG" 2>&1 || :
 }
 start_marked() {
+    no_longer_stopped
     only_start || :
+    if [ -n "$TRY_AGAIN" ]; then try_to_start; return; fi
     if start_stack || { ! docker_is_up && docker_is_up 300 && start_stack; }; then seen_running; return 0; fi
-    ! is_only_start || ! docker_is_up || put_text "$DIR/.changing" "$(sed -n '1,2p' "$DIR/.changing")
-$(($(tries) + 1))" || :
+    ! is_only_start || ! docker_is_up || note_try
     return 1
 }
 seen_running() { rm -f "${DIR:?}/.changing"; write_names "$DIR"; }
@@ -1670,12 +1806,14 @@ seen_running() { rm -f "${DIR:?}/.changing"; write_names "$DIR"; }
 # A change cut off half way (a power cut, a killed script) left files of
 # two versions, so what ran before is put back before anything else.
 recover() {
-    local cut good
+    local cut good edits
     if [ ! -d "$GOOD" ] && [ -d "$GOOD.old" ]; then mv "$GOOD.old" "$GOOD"; fi
     # What there is now is all there is then.
     if [ -d "$GOOD" ] && ! is_whole_good && [ -n "$(setting MOOSE_DOMAIN)" ]; then rm -rf "${GOOD:?}"; fi
     # A restore on a new machine has nothing to go back to: it's run again.
-    ! is_half_restored && was_cut_off || return 0
+    ! is_half_restored && was_cut_off && [ "$DOES" != stop ] || return 0
+    if [ "$DOES" = start ]; then no_longer_stopped
+    elif is_stopped; then fail "A change of this server was cut off half way, and then the server was stopped on purpose. To put back what ran before that change, and start it: sudo $MOOSE start. Nothing was changed."; fi
     [ -d "$GOOD" ] || { is_only_start && [ -n "$TRY_AGAIN" ]; } || return 0
     # One that was tried in vain keeps no other command from being given.
     if is_only_start && [ "$(tries)" != 0 ] && [ -z "$TRY_AGAIN" ]; then return 0; fi
@@ -1687,6 +1825,7 @@ recover() {
     fi
     cut="$(cut_at)"
     if is_only_start; then
+        [ "$DOES" != private ] || return 0
         doing "Starting the server, which was stopped on $cut"
         no_interrupt
         read_tls
@@ -1697,17 +1836,19 @@ recover() {
     fi
     good="$(cat "$GOOD/version")"
     # A restore changes none of the files, so what its owner wrote is still there.
-    if [ ! -f "$DIR/.changing" ] && ! cmp -s "$DIR/.env" "$GOOD/.env"; then copy_whole "$DIR/.env" "$DIR/.env.failed" || go_back_later; fi
+    edits="$(sed -n '2{/^edits$/p;}' "$DIR/.changing" 2>/dev/null)" || edits=""
+    if [ ! -f "$DIR/.changing" ] && ! cmp -s "$DIR/.env" "$GOOD/.env"; then edits=1; copy_whole "$DIR/.env" "$DIR/.env.failed" || go_back_later; fi
     doing "Putting back $good, as a change was cut off half way"
     no_interrupt
     read_tls
     if hides "$DIR" && ! hides "$GOOD"; then put_text "$DIR/.shown" "$cut" || go_back_later; fi
     go_back "$(setting MOOSE_DOMAIN "$GOOD/.env")"
     let_interrupt
-    [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. To start it: sudo $MOOSE start.${KEPT:+ $KEPT} Why: $(why_not)"
     tell undone "$(date -u +%FT%TZ)"
+    [ "$BACK" = yes ] || fail "A change was cut off half way ($cut), and $good doesn't start either. Messages and files are untouched. To start it: sudo $MOOSE start.${KEPT:+ $KEPT} Why: $(why_not)"
     ok "Back on $good, as a change was cut off half way ($cut)"
-    [ ! -f "$DIR/.env.failed" ] || warn "What you had changed in .env by hand is in $DIR/.env.failed; .env is as it last worked"
+    # One from before that change is of an earlier one, and was told of then.
+    [ -z "$edits" ] || [ ! -f "$DIR/.env.failed" ] || warn "What you had changed in .env by hand is in $DIR/.env.failed; .env is as it last worked"
     [ -z "$KEPT" ] || warn "$KEPT"
     say_shown
 }
@@ -2319,7 +2460,6 @@ gather_files() { # gather_files <the backup's folder>
     done < "$1/files.list"
 }
 
-# shellcheck disable=SC2086 # setsid and its option, or nothing
 # Puts a backup's files back beside those there now. None are deleted:
 # what the database doesn't name, the server leaves alone.
 put_files_back() { # put_files_back <the backup's folder>
@@ -2672,6 +2812,8 @@ update() { # update [--newest] [--releases]
         case "$a" in --newest) to_newest=1 ;; --releases) to_releases=1 ;; --nightly) nightly=1 ;; esac
     done
     begin ${nightly:+3600}
+    # Its owner may have stopped it while this waited.
+    [ -z "$nightly" ] || ! is_stopped || exit 0
     untouched
     need_server
     read_tls
@@ -2878,10 +3020,23 @@ no_such_backup() {
 }
 
 # backup: takes one now. The nightly one waits for a change under way.
+# Whether the newest backup was begun after the server was stopped.
+is_backed_up() {
+    local last
+    last="$(backups | tail -n 1)"
+    [ -n "$last" ] && ! is_to_come "$last" && [ "$(made_at "$DIR/backups/$last")" -ge "$(stat -c %Y "$DIR/.stopped")" ]
+}
 back_up() { # back_up [--nightly]
     if [ "${1:-}" = --nightly ]; then cut_asked; JOB=backup; begin 3600; else begin; fi
     untouched
     need_server
+    if [ "${1:-}" = --nightly ] && is_stopped && is_backed_up; then
+        JOB=""
+        # That this machine was there is noted all the same (`gap`).
+        tell
+        say "The server is stopped, on purpose, and the last backup has all that is in it."
+        return
+    fi
     need_database
     doing "Backing up the database and members' files"
     take_backup
@@ -2891,12 +3046,14 @@ back_up() { # back_up [--nightly]
     ! has_key || encrypt_old_backups
     [ -e "$DIR/backups/.copied" ] || look_at_copies
     if [ "${1:-}" = --nightly ]; then
-        look_for_new
-        update_at_night
+        if ! is_stopped; then
+            look_for_new
+            update_at_night
+        fi
         if copies_on; then
             unlock
             alone_with_copies 3600 || { tell copy-failed "$(date -u +%FT%TZ) busy"; fail "No backup was copied to another machine, as an earlier copy or a set-up was under way for an hour. The backup is here."; }
-            copy_now || fail "The copy to $(copy_part who) didn't work: $WHY The backup is here."
+            copy_now || fail "The copy to $(copy_place) didn't work: $WHY The backup is here."
         fi
     fi
 }
@@ -3064,7 +3221,29 @@ alone_with_copies() { # alone_with_copies [<seconds to wait>]
     for_root "$DIR/.copy-lock"
     exec 8> "$DIR/.copy-lock" && flock -w "${1:-0}" 8
 }
-copy_part() { sed -n "s/^$1 //p" "$COPIES/to" 2>/dev/null || :; } # copy_part <who | folder | port>
+# Whether these can go into the commands that copy. Nothing else is taken for
+# a machine, wherever it comes from: typed here, or read from copies/to, which
+# may have come with a folder that somebody else had.
+can_copy_to() { # can_copy_to <user@machine> <folder there> <port>
+    case "$1" in ?*@?*) ;; *) return 1 ;; esac
+    case "$1" in -* | *[!A-Za-z0-9@._-]* | *@-* | *@*@*) return 1 ;; esac
+    case "/$2/" in // | */.* | */-* | *[!A-Za-z0-9/._-]*) return 1 ;; esac
+    case "$3" in '' | *[!0-9]* | ??????*) return 1 ;; esac
+    [ "$3" -ge 1 ] && [ "$3" -le 65535 ]
+}
+# The only one to read copies/to. It says nothing unless all three are right.
+copy_part() { # copy_part <who | folder | port> [<the folder copies>]
+    local to who folder port
+    to="${2:-$COPIES}/to"
+    who="$(sed -n 's/^who //p' "$to" 2>/dev/null)" || return 0
+    folder="$(sed -n 's/^folder //p' "$to")" port="$(sed -n 's/^port //p' "$to")"
+    can_copy_to "$who" "$folder" "$port" || return 0
+    case "$1" in who) printf '%s' "$who" ;; folder) printf '%s' "$folder" ;; port) printf '%s' "$port" ;; esac
+}
+copy_place() { # copy_place [<the folder copies>]: <who>:<folder>, for people
+    if [ -n "$(copy_part who "$@")" ]; then printf '%s:%s' "$(copy_part who "$@")" "$(copy_part folder "$@")"
+    else printf 'another machine, whose name %s no longer has as it should be' "${1:-$COPIES}/to"; fi
+}
 # Read there as it stands, whatever this machine asks for.
 copies_there() { printf 'umask 077; exec rsync --server -tOre.LsfxC --ignore-existing . %s/' "$1"; } # copies_there <folder>
 copy_ssh() {
@@ -3073,17 +3252,48 @@ copy_ssh() {
 }
 
 # A server set up anew from a folder that was kept whole, as the guide has it
-# where a database is damaged, goes on copying its backups to where it did.
+# where a database is damaged, can go on copying its backups to where it did.
+# Whoever had that folder may have written another machine there, which would
+# then get every backup from here on. So its owner is asked.
 bring_copies() { # bring_copies <the backup's folder>
-    local from
+    local from who folder port again answer
     from="$(cd "$1/../.." 2>/dev/null && pwd -P)/copies"
     [ "$(basename "$(dirname "$1")")" = backups ] && [ -s "$from/to" ] && [ -f "$from/on" ] && [ ! -e "$COPIES" ] || return 0
-    if (check_owned "$from") >> "$LOG" 2>&1 && rm -rf "${COPIES:?}.new" && cp -a "$from" "$COPIES.new" 2>> "$LOG" \
-        && chown -R 0:0 "$COPIES.new" && chmod -R go-rwx "$COPIES.new" && mv "$COPIES.new" "$COPIES"; then
-        ok "Backups are copied each night to $(copy_part who):$(copy_part folder), as before"
+    who="$(copy_part who "$from")" folder="$(copy_part folder "$from")" port="$(copy_part port "$from")"
+    if [ -z "$who" ]; then
+        warn "Backups were copied to another machine each night. Which one can't be told from $from/to, so they aren't now. To set it up again: sudo $MOOSE backup-copy"
+        return
+    fi
+    again="sudo $MOOSE backup-copy $who:$folder$([ "$port" = 22 ] || printf ' --port %s' "$port")"
+    unlock
+    say ""
+    say "The folder this backup was in says that backups were copied each night to"
+    say "    $who:$folder (port $port)"
+    say "Whoever has that machine gets every backup made from now on."
+    if ! has_terminal; then
+        say "They aren't copied there now. If that is yours: $again"
+        return
+    fi
+    let_interrupt
+    SAFE="The server runs, and its backups aren't copied. To have that: $again"
+    printf '%s ' "Is it yours, and are they to go there again? Type yes, or press Enter to leave it:" > /dev/tty
+    answer="$(typed)" || { answer=""; say ""; }
+    if [ "$answer" != yes ]; then say "To do it later: $again"; return; fi
+    # Nothing but these three comes along, each as a file of its own.
+    if (check_owned "$from") >> "$LOG" 2>&1 && alone_with_copies 60 && rm -rf "${COPIES:?}.new" \
+        && (
+            umask 077
+            for answer in key known; do [ -f "$from/$answer" ] && [ ! -L "$from/$answer" ] || exit 1; done
+            mkdir "$COPIES.new" && cat "$from/key" > "$COPIES.new/key" && cat "$from/known" > "$COPIES.new/known" \
+                && ssh-keygen -y -P '' -f "$COPIES.new/key" > "$COPIES.new/key.pub" \
+                && put_text "$COPIES.new/to" "who $who
+port $port
+folder $folder" && : > "$COPIES.new/on"
+        ) 2>> "$LOG" && [ ! -e "$COPIES" ] && mv "$COPIES.new" "$COPIES"; then
+        ok "Backups are copied each night to $(copy_place), as before"
     else
         rm -rf "${COPIES:?}.new"
-        warn "Backups were copied to another machine each night. That couldn't be taken over, so set it up again: sudo $MOOSE backup-copy. Why: $(last_line < "$LOG")"
+        warn "That couldn't be taken over, so set it up again: $again. Why: $(last_line < "$LOG")"
     fi
 }
 
@@ -3106,7 +3316,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     case "$to" in
         '')
             if ! copies_on; then say_how_to_copy; return; fi
-            say "Each night new backups are copied to $(copy_part who):$(copy_part folder)."
+            say "Each night new backups are copied to $(copy_place)."
             say "To copy now: sudo $MOOSE backup-copy now. To stop it: sudo $MOOSE backup-copy off"
             look_at_copies
             return
@@ -3133,11 +3343,8 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     who="${to%%:*}" folder="${to#*:}"
     folder="${folder%/}"
     case "$to" in *:*) ;; *) who="" ;; esac
-    case "$who" in ?*@?*) ;; *) who="" ;; esac
-    case "$who" in -* | *[!A-Za-z0-9@._-]* | *@-* | *@*@*) who="" ;; esac
-    case "/$folder/" in // | */.* | */-* | *[!A-Za-z0-9/._-]*) who="" ;; esac
-    [ -n "$who" ] || fail "'$to' doesn't name a machine and a folder there, such as backup@nas.example.net:moose-backups. Letters, digits and . _ - / can be in it, and no part of it starts with a dot. $SAFE"
-    case "$port" in '' | *[!0-9]*) fail "--port takes a number, such as 22. $SAFE" ;; esac
+    can_copy_to "$who" "$folder" 22 || fail "'$to' doesn't name a machine and a folder there, such as backup@nas.example.net:moose-backups. Letters, digits and . _ - / can be in it, and no part of it starts with a dot. $SAFE"
+    can_copy_to "$who" "$folder" "$port" || fail "--port takes a number from 1 to 65535, such as 22. $SAFE"
     for said in rsync ssh ssh-keygen ssh-keyscan; do command -v "$said" >/dev/null 2>&1 || fail "$said isn't installed. Install the packages rsync and openssh-client, then run this again. $SAFE"; done
     # Before anything leaves this machine.
     if ! has_key && [ -z "$readable" ]; then
@@ -3168,7 +3375,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
     # goes on naming the old folder. The same one keeps it.
     if [ "$(copy_part who):$(copy_part folder)" != "$who:$folder" ]; then
         rm -f "$COPIES/key" "$COPIES/key.pub"
-        if [ "$COPIES" != "$now" ] && [ "$(sed -n 's/^who //p' "$now/to"):$(sed -n 's/^folder //p' "$now/to")" = "$who:$folder" ]; then
+        if [ "$COPIES" != "$now" ] && [ "$(copy_part who "$now"):$(copy_part folder "$now")" = "$who:$folder" ]; then
             cp -p "$now/key" "$now/key.pub" "$COPIES/" 2>> "$LOG" || fail "$(no_room) $SAFE"
         fi
     fi
@@ -3176,7 +3383,7 @@ backup_copy() { # backup_copy [<user@machine:folder> [--port <n>] [--readable] |
         && put_text "$COPIES/known" "$said" && put_text "$COPIES/to" "who $who
 port $port
 folder $folder" || fail "$(no_room) $SAFE"
-    if [ "$COPIES" != "$now" ] && [ "$(sed -n 's/^who .*@//p; s/^port //p' "$now/to")" = "$(sed -n 's/^who .*@//p; s/^port //p' "$COPIES/to")" ] \
+    if [ "$COPIES" != "$now" ] && [ "$(copy_part who "$now" | sed 's/.*@//'):$(copy_part port "$now")" = "${who#*@}:$port" ] \
         && [ "$(cut -d ' ' -f 2,3 "$now/known")" != "$(cut -d ' ' -f 2,3 "$COPIES/known")" ]; then
         warn "${who#*@} doesn't show the fingerprint it had before. Unless you set it up anew or changed its SSH, something else may answer under its name"
     fi
@@ -3193,7 +3400,7 @@ folder $folder" || fail "$(no_room) $SAFE"
     say "   $(ssh-keygen -lf "$COPIES/known" 2>/dev/null | cut -d ' ' -f 2)"
     say ""
     SAFE="Paste that line there, then run: sudo $MOOSE backup-copy now. It copies each night once that has worked."
-    [ "$COPIES" = "$now" ] || SAFE="Until this has worked, all stays as it was: copies go on to $(sed -n 's/^who //p' "$now/to"):$(sed -n 's/^folder //p' "$now/to"). To go on, give this same command again at a terminal."
+    [ "$COPIES" = "$now" ] || SAFE="Until this has worked, all stays as it was: copies go on to $(copy_place "$now"). To go on, give this same command again at a terminal."
     # Not for ever: while this waits, no copy is made at night.
     { printf '%s ' "Once both are done, press Enter within 30 minutes (Ctrl-C to stop):" > /dev/tty; } 2>/dev/null \
         && typed 1800 | grep -q '' || { say ""; say "$SAFE"; return; }
@@ -3214,7 +3421,7 @@ say_line_there() { # say_line_there <folder> <kind of its host key>
 }
 
 say_copied() {
-    ok "The backups are at $(copy_part who):$(copy_part folder), and new ones are added each night"
+    ok "The backups are at $(copy_place), and new ones are added each night"
     say "Nothing is deleted there, neither by this server nor by itself. The guide says"
     say "how to clear out old ones: \"Copies on another machine\" in docs/self-hosting.md."
     if crontab -l 2>/dev/null | grep -v '^ *#' | grep -q "rsync.*$DIR/backups"; then
@@ -3238,6 +3445,7 @@ copy_now() {
 }
 copy_them() {
     local out b f code said names
+    [ -n "$(copy_part who)" ] || { WHY="$COPIES/to doesn't name a machine, a folder there and a port as it should. To set it up again: sudo $MOOSE backup-copy."; return 1; }
     out="$DIR/backups/.out"
     rm -rf "${out:?}"
     names=""
@@ -3657,7 +3865,9 @@ asked_for() {
     last=$(($(date +%s) - last))
     # A time to come is of a clock that was wrong.
     [ "$last" -lt 0 ] || [ "$last" -ge "$ASKED_BACKUPS" ] || return 0
-    (exec 9>"$DIR/.lock" && flock -n 9) 2>/dev/null || return 0
+    ! is_locked "$DIR/.lock" || return 0
+    # A server that was stopped and is still to start comes first.
+    ! was_cut_off || { is_only_start && [ "$(tries)" != 0 ]; } || return 0
     begin
     untouched
     need_server
@@ -3928,8 +4138,11 @@ restore_mark() {
 say_apps_give_back() {
     say "Their apps now give back who joined, left and was removed since, and the"
     say "channels and roles. So, in this order:"
-    say "  1. Before you change members, channels or roles: open the app yourself and"
-    say "     wait a minute. A change made too early can keep the others from coming back."
+    say "  1. Open the app yourself, and ask people to open theirs. Changes to members,"
+    say "     channels and roles are refused until the apps gave back what they know:"
+    say "     mostly for a few minutes, for a day where nobody comes who knew it. Then"
+    say "     make them again. To keep somebody with an account here out at once:"
+    say "     sudo $MOOSE accounts suspend <name>"
     say "  2. People and devices you removed after the backup may be back until an app"
     say "     that saw it connects. Look, and remove again whoever is still there."
     say "Someone who joined after the backup is in again once another member's app that"
@@ -4086,7 +4299,6 @@ restore_new() { # restore_new <folder>
     # The server is this one now. Restoring again would drop what people
     # write from here on.
     keep_key "$1"
-    bring_copies "$1"
     rm -f "${DIR:?}/.restoring"
     write_names "$DIR"
     ok "Messages, accounts and files are in place"
@@ -4095,6 +4307,7 @@ restore_new() { # restore_new <folder>
     say_restored "$1"
     say ""
     say_seen "$domain" "$older"
+    bring_copies "$1"
     offer_key
     offer_updates
 }
@@ -4231,8 +4444,8 @@ Nothing was changed." ;;
     no_interrupt
     doing "Telling the server that its database went back"
     stop_server || fail "$(no_room) $SAFE"
-    postgres psql -U moose -d moose -v ON_ERROR_STOP=1 -q -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" >> "$LOG" 2>&1 \
-        || said="$(last_line < "$LOG")"
+    noted postgres psql -U moose -d moose -v ON_ERROR_STOP=1 -q -c "SET moose.went_back = 'yes'" -f - < "$AFTER_RESTORE" \
+        || { said="$(last_line < "$LOG")"; said="${said:-the database refused it}"; }
     SAFE="Messages and files are untouched. Run the same command again to finish."
     start_marked || fail "The server didn't start. $(why_not) It is tried again by itself. $SAFE"
     [ -z "${said:-}" ] || fail "That didn't work: $said. Your server runs as before."
@@ -4251,11 +4464,13 @@ all_run() {
 # to be up then, and the nightly backup may go first and see to it.
 start() { # start [--at-boot]
     local domain
+    DOES=start
     if [ "${1:-}" = --at-boot ]; then
         docker_is_up 300 || :
-        was_cut_off || return 0
+        ! is_stopped && was_cut_off || return 0
+        MAKES_WAY=1
         begin 3600
-        was_cut_off || return 0
+        ! is_stopped && was_cut_off || return 0
     else begin; fi
     need_server
     read_tls
@@ -4272,6 +4487,36 @@ start() { # start [--at-boot]
     ok "The server runs"
     wait_https "$domain" 30 || :
     say_https "$domain"
+}
+
+# stop: stops the server until `start`, also over a start of the machine. A
+# server that can't be started, or a change that can't be undone, is no reason
+# to refuse that.
+stop() {
+    need_tools
+    need_server
+    ! is_half_restored || fail "A restore on this machine didn't finish, so there's no server to stop yet. Nothing was changed."
+    DOES=stop
+    begin
+    SAFE="Messages and files are untouched."
+    no_interrupt
+    # Before anything stops, so that nothing starts it again meanwhile. An empty
+    # file needs no room.
+    is_stopped || put_text "$DIR/.stopped" "$(date -u +%FT%TZ)" || (umask 077; : > "$DIR/.stopped") 2>> "$LOG" \
+        || fail "It couldn't be noted that the server is to stay stopped, so it wasn't stopped. $(no_room)"
+    doing "Stopping the server"
+    stop_parts
+    is_stopped || { rm -f "${DIR:?}/.stopped"; fail "Docker didn't stop the server. $(last_line < "$LOG") $SAFE"; }
+    # It only had to be started. One that says more is for `start` to undo.
+    ! is_only_start || rm -f "${DIR:?}/.changing"
+    write_names "$DIR"
+    # Docker's own note that these stay stopped has to be on the disk too.
+    sync -f "$(docker info -f '{{.DockerRootDir}}')" 2>> "$LOG" || :
+    ok "The server is stopped. Messages and files are untouched"
+    say "It stays so, also when the machine starts anew, until: sudo $MOOSE start"
+    ! is_nightly_on || say "One more backup is made tonight, and none after that until it runs again."
+    say "No new version is installed meanwhile. A command that changes what it runs, as"
+    say "update and restore do, starts it and says so."
 }
 
 # ---- Private mode ----
@@ -4294,10 +4539,12 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
     case "$what" in '' | on | off | link | new-link | forget-old) ;; *) fail "sudo $MOOSE private takes on, off, link, new-link or forget-old. Nothing was changed." ;; esac
     need_tools
     need_server
-    # After a change that was cut off, .env may not say what runs.
-    if was_cut_off; then
+    DOES=private
+    # After a change that was cut off, .env may not say what runs. A server that
+    # only has a part to be started yet can be hidden: people may reach it.
+    if was_cut_off && ! is_only_start; then
         begin
-        ! was_cut_off || fail "A change of this server was cut off half way. First: sudo $MOOSE start. Nothing was changed."
+        ! was_cut_off || is_only_start || fail "A change of this server was cut off half way. First: sudo $MOOSE start. Nothing was changed."
         unlock
     fi
     read_tls
@@ -4461,8 +4708,8 @@ back_up_change() {
 # Has the server run with other settings of private mode, or none for one
 # whose value is empty.
 change_private() { # change_private <what to call it> <name> <value>...
-    local what
-    what="$1"
+    local called what
+    called="$1"
     shift
     # Between the halves of `new-link --now` another run may go first: the
     # nightly backup, say.
@@ -4479,7 +4726,12 @@ change_private() { # change_private <what to call it> <name> <value>...
     done
     ensure_env "$domain" "$NEXT/.env"
     forget_environment
-    apply_next "$domain" "$what"
+    # Those that decide who sees the server aren't among them.
+    for what in livekit front; do [ -z "$(container "$what")" ] || is_healthy "$(container "$what")" || BROKEN="$BROKEN $what"; done
+    apply_next "$domain" "$called"
+    # That part is still to be started.
+    [ -z "$BROKEN" ] || all_run || only_start || :
+    BROKEN=""
 }
 
 agree() { # agree <question>
@@ -4585,6 +4837,19 @@ doctor() {
     if is_half_restored; then
         wrong "A restore on this machine didn't finish, so there's no server to run yet" "Run the same restore command again."
         exit 1
+    fi
+    if is_stopped; then
+        say " - It was stopped on purpose, with sudo $MOOSE stop, on $(stopped_on)"
+        say "     Nothing starts it by itself. To start it: sudo $MOOSE start"
+        ! was_cut_off || wrong "A change was cut off half way before that" "It is undone as the server starts: sudo $MOOSE start"
+        look_at_disk
+        look_at_backups
+        look_at_nightly
+        look_at_settings
+        say ""
+        say "The rest can be told only while it runs."
+        [ "$WRONG" = 0 ] || exit 1
+        return
     fi
     look_at_change
     look_at_parts
@@ -4839,7 +5104,7 @@ look_at_backups() {
     fi
     age=$((($(date +%s) - $(made_at "$DIR/backups/$last")) / 3600))
     if is_to_come "$last"; then wrong "The last backup says it is from $(backup_time "$DIR/backups/$last"), a time still to come: this machine's clock is wrong, or was" "Once the clock is right (sudo timedatectl set-ntp true), make one: sudo $MOOSE backup"
-    elif [ "$age" -gt 48 ]; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo $MOOSE backup. It says why if it can't."
+    elif [ "$age" -gt 48 ] && ! { is_stopped && is_backed_up; }; then wrong "The last backup is $((age / 24)) days old, from $(backup_time "$DIR/backups/$last")" "Make one: sudo $MOOSE backup. It says why if it can't."
     else ok "The last backup is from $(backup_time "$DIR/backups/$last"). Kept on this machine: $(backups | wc -l)"; fi
     old="$(old_files 0 0 | sed -n 1p)"
     [ "$old" = 0 ] || ok "Backups hold $((old / 1024)) MB of files that members deleted since"
@@ -5000,7 +5265,7 @@ uninstall() { # uninstall [--delete-data]
     if [ "${1:-}" = --delete-data ]; then
         say "This deletes the server $domain for good: every account, message and file, its"
         say "settings, and the backups in $DIR/backups. It can't be undone."
-        ! copies_on || say "Backups are no longer copied to $(copy_part who):$(copy_part folder) either. Those that are there stay."
+        ! copies_on || say "Backups are no longer copied to $(copy_place) either. Those that are there stay."
         typed="$(ask "To go on, type $domain:")" || fail "This needs an answer typed at a terminal. Nothing was deleted."
         [ "$typed" = "$domain" ] || fail "That isn't $domain. Nothing was deleted."
     fi
@@ -5019,7 +5284,7 @@ uninstall() { # uninstall [--delete-data]
         docker images --format '{{.Repository}}:{{.Tag}}' | grep -e '^moose-backup:' -e '^moose-good:' -e '^moose-release:' \
             | xargs -r docker rmi >/dev/null 2>&1 || :
         # Only what this script made: the folder may hold other things.
-        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .auto-update .seen asked .asked-backup .first .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
+        for f in backups backup.log start.log state good copies copies.new .copy-lock .tell-lock .wanted .minding .auto-update .seen asked .asked-backup .first .stopped .changing .restoring .held .newest-ran .loading .env.failed .env .age backup-recipient .shown page; do rm -rf "${DIR:?}/${f:?}"; done
         ok "Everything of $domain is deleted from this machine"
         return
     fi
@@ -5056,6 +5321,7 @@ usage() {
     use "private link" "show that link (new-link: another one;"
     use "" "forget-old: end the one before)"
     use start "start it, after it or a part of it stopped"
+    use stop "stop it until you start it again"
     use "logs [-f] [server | calls | database | https]"
     use "" "what it wrote in the last 2 days (-f: and go on)"
     use accounts "list the accounts on this server"
@@ -5085,7 +5351,7 @@ main() {
     name_command
     command="${1:-help}"
     # Each minute, so before anything else is looked at.
-    [ "${command#--}" != asked ] || { end_cut_off; restart_stuck; asked_for; exit 0; }
+    [ "${command#--}" != asked ] || { each_minute; exit 0; }
     is_handed_over || { say_shown; [ "$command" = doctor ] || ! is_undone || warn "$(undone_link)"; }
     [ "$#" = 0 ] || shift
     case "${command#--}" in
@@ -5102,6 +5368,7 @@ main() {
         backup-copy) backup_copy "$@" ;;
         private) private "$@" ;;
         start) start "$@" ;;
+        stop) stop ;;
         doctor) doctor ;;
         logs) logs "$@" ;;
         accounts) accounts "$@" ;;

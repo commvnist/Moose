@@ -35,6 +35,14 @@ chmod +x "$WORK/bin/curl" "$WORK/bin/docker"
 ssh-keygen -q -t ed25519 -N '' -C test -f "$WORK/key"
 ssh-keygen -q -t ed25519 -N '' -C test -f "$WORK/other"
 
+# Somebody types `sudo bash install.sh`, and bash reads quotes otherwise than dash.
+for with in dash bash; do
+    for script in deploy/*.sh scripts/install-test*.sh; do
+        "$with" -n "$script" || { echo "FAIL $with can't read $script"; exit 1; }
+    done
+    echo "ok   $with can read the installer"
+done
+
 # All of the script but its last line, which starts it.
 sed '$d' deploy/install.sh > "$WORK/install.sh"
 [ "$(tail -n 1 deploy/install.sh)" = 'main "$@"' ] || { echo "FAIL deploy/install.sh no longer ends as this test expects"; exit 1; }
@@ -333,7 +341,15 @@ renewed() {
     ends 70 20 | grep -q "^$(date -u -d '20 days 1 hour' +%F)T" && ends 70 20 | grep -q '! .*ends in 20 days and should have renewed' || return 1
     # One of 45 days is renewed when 15 are left.
     ends 31 14 | grep -q 'good for 14 more days' && ends 40 5 | grep -q '✗ .*ends in 5 days and should have renewed' || return 1
+    # Not seen for a while, it wasn't renewed for that. Once it was, it isn't said any more.
+    (PATH="$WORK/shows:$PATH"; : > "$WORK/shows/certificate"; tell; look_if_renewed; [ -n "$(told certificate-ends)" ]) || return 1
+    ends 65 25 > /dev/null; ends 70 20 > /dev/null
+    (PATH="$WORK/shows:$PATH"; look_if_renewed; [ -n "$(told certificate-ends)" ]) || return 1
+    printf '*  start date: %s\n*  expire date: %s\n' "$(date -u -d '-1 day' '+%b %e %T %Y GMT')" "$(date -u -d '89 days' '+%b %e %T %Y GMT')" > "$WORK/shows/certificate"
+    (PATH="$WORK/shows:$PATH"; look_if_renewed; [ -z "$(told certificate-ends)" ]) || return 1
+    ends 70 20 > /dev/null
     setting() { case "$1" in MOOSE_DOMAIN) echo a.example ;; MOOSE_TLS) echo internal ;; esac; }
+    (PATH="$WORK/shows:$PATH"; tell; [ -z "$(told certificate-ends)" ]) || return 1
     [ -z "$(PATH="$WORK/shows:$PATH"; certificate a.example)" ]
 }
 check "a certificate that should have been renewed is noted and said while there is time" "(renewed)"
