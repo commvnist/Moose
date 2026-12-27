@@ -3,7 +3,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -155,6 +155,25 @@ test("a file that couldn't be saved whole is told of and leaves nothing that pas
   // The one from before was never written to.
   expect([existsSync(part), existsSync(older)]).toEqual([false, true]);
   await app.close();
+});
+
+test("what the app says to a terminal that was closed is no error of its own", async () => {
+  const { app } = await launch(home());
+  await expect.poll(() => seen(app)).toBe(true);
+  // As Node tells of a write to a pipe nobody reads any more.
+  await app.evaluate(() => void [process.stdout, process.stderr].map((out) => out.emit("error", new Error("write EPIPE"))));
+  await app.close();
+});
+
+test("an app that can't write its own folder says so instead of ending without a word", async () => {
+  test.skip(process.platform === "win32" || process.getuid?.() === 0, "needs a folder that can't be written");
+  const dir = home();
+  chmodSync(path.join(dir, "Moose"), 0o555);
+  const heard = path.join(dir, "heard.cjs");
+  writeFileSync(heard, 'const { dialog } = require("electron"); dialog.showErrorBox = (title, text) => console.log(`${title}: ${text}`);');
+  const cwd = path.resolve(import.meta.dirname, "..");
+  const { stdout } = spawnSync(path.join(cwd, "node_modules/electron/dist/electron"), ["--no-sandbox", "-r", heard, "."], { cwd, env: { ...process.env, XDG_CONFIG_HOME: dir }, encoding: "utf8", timeout: 20_000 });
+  expect(stdout).toContain(`Moose couldn't start: It can't write to its own folder, ${path.join(dir, "Moose")}.`);
 });
 
 test("a page that ended twice in the tray is there again once the window is opened", async () => {

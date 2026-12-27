@@ -27,7 +27,7 @@ import {
   webContents,
 } from "electron";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { accessSync, constants, existsSync } from "node:fs";
 import { mkdir, open as openFile, readdir, readFile, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -989,8 +989,26 @@ protocol.registerSchemesAsPrivileged([{ scheme: "moose-app", privileges: { stand
 app.enableSandbox();
 if (process.platform === "win32" && app.isPackaged) app.setAppUserModelId(WINDOWS_ID);
 
+// Whoever read what the app says may be gone, as a terminal that was closed:
+// each line would then be an error, told in a dialog.
+for (const out of [process.stdout, process.stderr]) out.on("error", () => {});
+
 if (!app.requestSingleInstanceLock()) {
-  app.quit();
+  // Not only where the app runs already: also where it can't write its own folder.
+  const folder = app.getPath("userData");
+  let mine = true;
+  try {
+    accessSync(folder, constants.W_OK);
+  } catch {
+    mine = false;
+  }
+  if (mine) app.quit();
+  else {
+    void app.whenReady().then(() => {
+      dialog.showErrorBox(`${APP} couldn't start`, `It can't write to its own folder, ${folder}. Give yourself the right to write there, then open ${APP} again.`);
+      app.quit();
+    });
+  }
 } else {
   /** @type {BrowserWindow | null} */
   let win = null;
