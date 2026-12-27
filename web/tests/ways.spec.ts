@@ -105,6 +105,9 @@ test("an answer without end breaks off, and a file is read by its own size", asy
     const file = (await ways.fetch("https://own.example/v1/media/00")).body!.getReader();
     for (let i = 0; i < 80; i++) expect((await file.read()).done).toBe(false);
     await file.cancel();
+    // As Chromium gives one without a body.
+    global.fetch = async () => Object.defineProperty(new Response(null, { status: 204 }), "body", { value: new ReadableStream({ start: (on) => on.close() }) });
+    expect((await ways.fetch("https://own.example/v1/account/session")).status).toBe(204);
   } finally {
     global.fetch = fetch;
   }

@@ -376,7 +376,9 @@ const MOST_ANSWERED = 64 * 1024 * 1024;
 
 /// `response`, which breaks off once it runs past `MOST_ANSWERED`.
 function bounded(response: Response): Response {
-  if (!response.body) return response;
+  // Chromium gives one that can't have a body an empty one, which no new
+  // answer of that status takes.
+  if (!response.body || [204, 205, 304].includes(response.status)) return response;
   let left = MOST_ANSWERED;
   const counted = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
     transform(chunk, on) {
