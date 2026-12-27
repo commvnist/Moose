@@ -699,6 +699,45 @@ test("a file lost on its way to the server stays in the message and is sent agai
   });
 });
 
+test("a file waits for a server that starts again, and is sent again where its connection died without a word", async ({ context }) => {
+  await device(context);
+  const one = await tab(context);
+  await says(one, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await one.worker.evaluate(async (room) => {
+    const g = globalThis as any;
+    const later = g.setTimeout;
+    // Five seconds pass in a moment, and two minutes soon after.
+    g.setTimeout = (run: any, ms: number, ...rest: unknown[]) => later(run, ms === 5_000 ? 50 : ms === 120_000 ? 200 : ms, ...rest);
+    g.puts = 0;
+    g.XMLHttpRequest = class {
+      upload = {};
+      status = 204;
+      responseText = "";
+      open() {}
+      setRequestHeader() {}
+      abort(this: any) {
+        this.onabort();
+        this.onloadend();
+      }
+      send(this: any) {
+        g.puts++;
+        if (g.puts === 2) return;
+        if (g.puts === 1) this.status = 502;
+        later(() => (this.onload(), this.onloadend()));
+      }
+    };
+    await g.inside.serve({ op: "attach", conversation: room, channel: 1, file: new File(["words"], "a.txt", { type: "text/plain" }) });
+  }, ROOM);
+  await expect
+    .poll(() =>
+      one.worker.evaluate((room) => {
+        const g = globalThis as any;
+        return { puts: g.puts, files: g.inside.uploadsFor(room).map((u: any) => u.ready), notice: g.inside.sessionOf(room).screen.notice };
+      }, ROOM),
+    )
+    .toEqual({ puts: 3, files: [true], notice: null });
+});
+
 test("the recovery key used to get back in isn't kept once the account has new keys", async ({ context }) => {
   await device(context, false, { cameBack: { recovery: "the old key", identity: "" } });
   const app = await tab(context);
@@ -3043,8 +3082,16 @@ test("what can be large is read from the home however long it takes, and the res
   const app = await loaded(context);
   await app.worker.evaluate(() => {
     const limited: Record<string, boolean> = ((globalThis as any).limited = {});
+    // Those that end at a time whatever arrives, not once nothing does.
+    const timed = new WeakSet<AbortSignal>();
+    const { timeout } = AbortSignal;
+    AbortSignal.timeout = (ms) => {
+      const signal = timeout.call(AbortSignal, ms);
+      timed.add(signal);
+      return signal;
+    };
     globalThis.fetch = async (path, options) => {
-      limited[String(path)] = !!options?.signal;
+      limited[String(path)] = !!options?.signal && timed.has(options.signal);
       throw new TypeError("offline");
     };
     return (globalThis as any).inside.serve({ op: "init" });
@@ -3052,6 +3099,85 @@ test("what can be large is read from the home however long it takes, and the res
   const limited = (path: string) => app.worker.evaluate((p) => (globalThis as any).limited[p], path);
   await expect.poll(() => limited("/v1/account/session")).toBe(true);
   await expect.poll(() => limited("/v1/account/vault")).toBe(false);
+});
+
+test("a connection on which nothing is said before it is signed in is closed and made again", async ({ context }) => {
+  await device(context);
+  const app = await loaded(context);
+  await app.worker.evaluate(async () => {
+    const g = globalThis as any;
+    const { setTimeout: wait, clearTimeout: stop } = g;
+    const waits = new Map<number, () => void>();
+    let next = -1;
+    g.setTimeout = (act: () => void, ms: number, ...rest: unknown[]) => (ms === 45_000 ? (waits.set(next, act), next--) : wait(act, ms, ...rest));
+    g.clearTimeout = (id: number) => waits.delete(id) || stop(id);
+    /// Three quarters of a minute in which nothing came.
+    g.quiet = () => {
+      const all = [...waits.values()];
+      waits.clear();
+      for (const over of all) over();
+    };
+    await g.inside.serve({ op: "init" });
+  });
+  await expect.poll(() => connections(app, HOME)).toBe(1);
+  await app.worker.evaluate(() => (globalThis as any).quiet());
+  expect(await closed(app)).toBe(1);
+  await app.worker.evaluate((home) => (globalThis as any).sockets.findLast((s: any) => s.host === home).onclose({ code: 1006, reason: "" }), HOME);
+  await expect.poll(() => connections(app, HOME)).toBe(2);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  await app.worker.evaluate(() => (globalThis as any).quiet());
+  expect(await closed(app)).toBe(1);
+});
+
+test("a connection that died is noticed though its person goes on writing, and by a clock that was put back too", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  await says(app, HOME, { space: "", events: [{ type: "signedIn", member: true }] });
+  const asked = (later: number, sent: number) =>
+    app.worker.evaluate(
+      ([home, later, sent]) => {
+        const g = globalThis as any;
+        const c = g.inside.conns.get(home);
+        g.from ??= c.signedInAt;
+        Date.now = () => g.from + later;
+        c.sentAt = g.from + sent;
+        g.sockets.findLast((s: any) => s.host === home).readyState = 1;
+        g.inside.keepOpen();
+        return (g.keptOpen ?? []).length;
+      },
+      [HOME, later, sent] as const,
+    );
+  expect(await asked(59_000, 58_000)).toBe(0);
+  expect(await asked(61_000, 60_500)).toBe(1);
+  // Once, while the answer may still come.
+  expect(await asked(70_000, 69_000)).toBe(1);
+  // Sent by a clock an hour ahead of what it is now.
+  expect(await asked(140_000, 3_600_000)).toBe(2);
+});
+
+test("a message posted without a session goes again where no answer comes", async ({ context }) => {
+  await device(context);
+  const app = await tab(context);
+  const limited = await app.worker.evaluate(async (home) => {
+    const g = globalThis as any;
+    let limit: AbortSignal | undefined;
+    g.fetch = (url: string, init: RequestInit) =>
+      String(url).endsWith("/v1/sealed")
+        ? new Promise((_, lost) => {
+            limit = init.signal!;
+            // Its time is over at once.
+            if (limit) lost(new DOMException("over", "TimeoutError"));
+          })
+        : Promise.reject(new TypeError("offline"));
+    const socket = g.sockets.findLast((s: any) => s.host === home);
+    socket.readyState = 1;
+    const say = (part: unknown) => socket.onmessage({ data: new TextEncoder().encode(JSON.stringify([part])).buffer });
+    say({ space: "", events: [{ type: "signedIn", member: true }] });
+    say({ space: "", posts: 1 });
+    await new Promise((done) => setTimeout(done, 300));
+    return [!!limit, g.unposted ?? 0];
+  }, HOME);
+  expect(limited).toEqual([true, 1]);
 });
 
 test("a save that fails and that nobody waits for is no error that nothing catches", async ({ context }) => {

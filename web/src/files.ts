@@ -2,7 +2,7 @@
 // chunk, uploading the sealed bytes with progress, and opening a fetched
 // file. The sealing itself is the shared core's (attachment_* in wasm).
 
-import { refusalIn } from "./refusal";
+import { QUIET_MS, refusalIn } from "./refusal";
 import { attachment_chunk, attachment_open_chunk, attachment_padme, attachment_seal_chunk } from "./wasm/moose_wasm.js";
 
 export const UNOPENABLE = "This file couldn't be opened.";
@@ -76,12 +76,28 @@ export interface Put {
 export function putSealed(url: string, token: string, body: Blob, progress: (sent: number) => void): Put {
   const xhr = new XMLHttpRequest();
   const done = new Promise<void>((resolve, reject) => {
+    const lost = () => reject(new PutLost("Can't reach the server. Check your connection and attach the file again."));
+    // Over a connection that died without a word it would never end.
+    const quiet = () => {
+      lost();
+      xhr.abort();
+    };
+    let timer = setTimeout(quiet, QUIET_MS);
     xhr.open("PUT", url);
     xhr.setRequestHeader("authorization", `Bearer ${token}`);
-    xhr.upload.onprogress = (e) => progress(e.loaded);
-    xhr.onload = () =>
-      xhr.status === 204 ? resolve() : reject(new Error(uploadFailure(xhr.status, xhr.responseText)));
-    xhr.onerror = () => reject(new PutLost("Can't reach the server. Check your connection and attach the file again."));
+    xhr.upload.onprogress = (e) => {
+      clearTimeout(timer);
+      timer = setTimeout(quiet, QUIET_MS);
+      progress(e.loaded);
+    };
+    xhr.onloadend = () => clearTimeout(timer);
+    xhr.onload = () => {
+      if (xhr.status === 204) return resolve();
+      const why = uploadFailure(xhr.status, xhr.responseText);
+      // The server's proxy, while the server itself starts again.
+      reject(xhr.status >= 502 && xhr.status <= 504 ? new PutLost(why) : new Error(why));
+    };
+    xhr.onerror = lost;
     xhr.onabort = () => reject(new Error("removed"));
   });
   xhr.send(body);

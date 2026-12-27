@@ -32,6 +32,8 @@ export interface Part {
   /// The largest file its server takes, and that it deletes by the timer.
   maxFile?: number;
   hubClears?: boolean;
+  /// What it has posted sealed, with no session.
+  posts?: number;
   /// What its community is besides.
   community?: Record<string, unknown>;
 }
@@ -236,6 +238,7 @@ class Engine {
     const { maxFile = this.server.maxFile, hubClears = this.server.hubClears } = part;
     this.server = { maxFile, hubClears };
     Object.assign(this.community, part.community);
+    if (part.posts) this.sealed.push({ id: part.posts, frame: bytes("sealed") });
     if (part.maxFile || part.community) this.events.push({ type: "changed" });
     this.events.push(...(part.events ?? []));
     this.texts = this.texts.filter((t) => t.text !== part.takes);
@@ -246,8 +249,14 @@ class Engine {
     }
     this.keep = "soon";
   }
+  sealed: { id: number; frame: Uint8Array }[] = [];
+  /// Counted where the worker can read it.
+  sealed_unposted() {
+    const g = globalThis as { unposted?: number };
+    g.unposted = (g.unposted ?? 0) + 1;
+  }
   take() {
-    const taken = { frames: this.out.splice(0), sealed: [], events: JSON.stringify(this.events), keep: this.keep, queued: this.fresh, logMoved: false };
+    const taken = { frames: this.out.splice(0), sealed: this.sealed.splice(0), events: JSON.stringify(this.events), keep: this.keep, queued: this.fresh, logMoved: false };
     [this.events, this.fresh, this.keep] = [[], [], "nothing"];
     return taken;
   }

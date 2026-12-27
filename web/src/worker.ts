@@ -1976,10 +1976,12 @@ interface Conn extends Wakeful {
   /// message last came in.
   sentAt: number;
   gotAt: number;
-  /// When any frame last came in; and, where the next one out is a question
-  /// that shows whether its server is still there, how long that may take to
-  /// answer (`sayWhere`).
+  /// How many frames came in, and when the last one did.
+  heard: number;
   heardAt: number;
+  /// When its server was last asked whether it is still there; and, where the
+  /// next frame out asks that, how long the answer may take (`sayWhere`).
+  askedAt: number;
   asks: number | null;
   /// Until when its server asked this device to stay away.
   awayUntil: number;
@@ -2686,6 +2688,9 @@ function afterKept(act: () => void) {
   else act();
 }
 
+/// How long a server may say nothing while a connection is made and signed in.
+const SIGN_IN_MS = 45_000;
+
 function connect(c: Conn) {
   if (!c.session || c.closed) return;
   c.retryTimer = null;
@@ -2728,11 +2733,19 @@ function connect(c: Conn) {
     // and a save due now would count it as handled.
     after(c);
   };
+  // One that says nothing before this device is signed in is closed: the
+  // browser may never notice that it is dead, and nothing is asked of it yet.
+  const quiet = () => c.socket === ws && !c.signedIn && ws.close();
+  let signingIn = setTimeout(quiet, SIGN_IN_MS);
   ws.onmessage = (event) => {
+    c.heard += 1;
     c.heardAt = Date.now();
+    clearTimeout(signingIn);
+    if (!c.signedIn) signingIn = setTimeout(quiet, SIGN_IN_MS);
     afterKept(() => take(event.data as ArrayBuffer));
   };
   const ended = (closed: CloseEvent) => {
+    clearTimeout(signingIn);
     if (c.socket !== ws) return;
     const wasSignedIn = c.signedIn;
     if (wasSignedIn && c.via === null && c.host === saved?.home) noticesDue = true;
@@ -3036,6 +3049,8 @@ async function postSealed(c: Conn, session: Session, request: Sealed) {
       credentials: "omit",
       referrerPolicy: "no-referrer",
       cache: "no-store",
+      // It goes again with the same send id, so the server keeps it once.
+      signal: AbortSignal.timeout(ACCOUNT_TIMEOUT_MS),
     });
     if (response.ok) answer = new Uint8Array(await response.arrayBuffer());
     notServed = response.status === 404;
@@ -5107,7 +5122,9 @@ function newConn(host: string, into = conns, key = host): Conn {
     failedAt: 0,
     sentAt: 0,
     gotAt: -1,
+    heard: 0,
     heardAt: 0,
+    askedAt: 0,
     asks: null,
     awayUntil: 0,
     signedInAt: 0,
@@ -10290,17 +10307,20 @@ const KEEP_OPEN_MS = 60_000;
 
 /// Keeps open each signed-in connection that has sent nothing for
 /// `KEEP_OPEN_MS`, while the page is hidden too: its server closes a silent
-/// one all the same.
+/// one all the same. One that heard nothing for as long is asked as well, or
+/// somebody who goes on writing would never learn that it is dead.
 function keepOpen() {
   const now = Date.now();
-  sayWhere((c) => now - Math.max(c.sentAt, c.signedInAt) >= KEEP_OPEN_MS);
+  // One in the future is from before this device's clock was put back.
+  const ago = (...times: number[]) => now - Math.max(...times.filter((at) => at <= now));
+  sayWhere((c) => ago(0, c.sentAt, c.signedInAt) >= KEEP_OPEN_MS || ago(0, c.heardAt, c.askedAt, c.signedInAt) >= KEEP_OPEN_MS);
 }
 
 function sayWhere(due: (c: Conn) => boolean, within = ANSWER_MS) {
   const now = Date.now();
   for (const c of allConns()) {
     if (!c.signedIn || !c.session || c.socket?.readyState !== WebSocket.OPEN || !due(c)) continue;
-    c.sentAt = now;
+    c.sentAt = c.askedAt = now;
     c.asks = within;
     apart(c.host, c.session, (session) => session.keep_open(now));
     after(c);
@@ -10322,11 +10342,10 @@ const DRAIN_MS = 5_000;
 /// noticing for many minutes, in which nothing arrives.
 function expectAnswer(c: Conn, ws: WebSocket) {
   if (c.asks === null) return;
-  const asked = Date.now();
-  const within = c.asks;
+  const { heard, asks: within } = c;
   c.asks = null;
   const look = (before: number) => {
-    if (c.socket !== ws || c.heardAt >= asked) return;
+    if (c.socket !== ws || c.heard !== heard) return;
     const left = ws.bufferedAmount;
     if (left >= before || (left === 0 && before === Infinity)) return ws.close();
     // All of it sent, the answer may take its time from here.
