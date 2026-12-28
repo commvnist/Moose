@@ -16,7 +16,7 @@ import { PAGES } from "./visitor.js";
 /** @typedef {(path: string, packed: Packed, take: Take) => Promise<Head>} Get one request to the server (visitor.js), no redirect followed; rejects where no whole answer came */
 /** @typedef {Head & { size: number, hash: string, failed?: boolean }} Answer what is kept of one: a server could send more than memory holds. `failed`: no whole answer came */
 /** @typedef {(version: string, file: string) => Promise<Uint8Array>} Fetch a file of a release; rejects where there is none */
-/** @typedef {{ version: string, date: string, previous: string | null, files: Map<string, string> | null, headers: Map<string, Map<string, string>> }} Release `files` is null before 0.10.0 */
+/** @typedef {{ version: string, date: string, previous: string | null, files: Map<string, string>, headers: Map<string, Map<string, string>> }} Release */
 /**
  * @typedef {{ kind: "match", version: string, date: string, newest: string }
  *   | { kind: "changed", version: string, date: string, newest: string, what: string[] }
@@ -114,7 +114,7 @@ export async function checkServer({ get, newest, fetch, signers, current }) {
     /** @type {Release[]} */
     const known = [];
     let its;
-    for (let n = 0; release.files; n++) {
+    for (let n = 0; ; n++) {
       known.push(release);
       if (release.files.get("index.html") === page) {
         its = release;
@@ -197,7 +197,7 @@ function asker(/** @type {Get} */ get) {
 /// whatever its page says; null where it gave no answer to that. A build of
 /// someone's own has another.
 async function sendsAppOf(/** @type {Release} */ release, /** @type {Ask} */ ask) {
-  for (const [file, hash] of release.files ?? []) {
+  for (const [file, hash] of release.files) {
     if (!/^assets\/index-[\w-]+\.js$/.test(file)) continue;
     const answer = await ask(`/${file}`, true);
     if (answer.failed || BUSY.includes(answer.status)) return null;
@@ -209,7 +209,7 @@ async function sendsAppOf(/** @type {Release} */ release, /** @type {Ask} */ ask
 /// The paths at which the server sends something else than `release` does,
 /// the pages it answered with an error, and whether another answer is missing.
 async function compare(/** @type {Release} */ release, /** @type {Ask} */ ask) {
-  const files = release.files ?? new Map();
+  const { files } = release;
   const others = [...files.keys()].filter((f) => f !== "index.html" && !isCopy(f)).map((f) => `/${f}`);
   // In the order of a visit: the page and what it loads, then the rest.
   const paths = ["/", ...others.filter((p) => p.startsWith("/assets/")), ...others.filter((p) => !p.startsWith("/assets/")), ...PAGES.slice(1)];
@@ -278,12 +278,10 @@ async function readRelease(/** @type {string} */ version, /** @type {Fetch} */ f
   const line = (/** @type {string} */ word) => about.split("\n").find((l) => l.startsWith(`${word} `))?.slice(word.length + 1);
   // An older release is signed too, and mustn't pass for the one asked for.
   if (about.split("\n")[0] !== `Moose v${version}`) throw new Unchecked("signature", `RELEASE of ${version} is another's`);
-  const release = { version, date: line("date") ?? "", previous: line("previous") ?? null };
-  if (!listed?.has("moose-web.files")) return { ...release, files: null, headers: new Map() };
   const files = listOf(await signed("moose-web.files"));
   const headers = headersOf(await signed("moose-web.headers"));
   if (!files || !headers || !isWhole(files, headers)) throw new Unchecked("signature", `the web files of ${version} can't be read`);
-  return { ...release, files, headers };
+  return { version, date: line("date") ?? "", previous: line("previous") ?? null, files, headers };
 }
 
 /// The lines "<sha256>  <name>" of `list`, by name, or null where one isn't

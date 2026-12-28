@@ -9,6 +9,7 @@ import type { Action, Channel, HostState, Member, Role, Screen } from "../src/pr
 import { watchConsole } from "./console";
 import { NAMED } from "./engine";
 import { baseScreen } from "./fake/screen";
+import { inDesktopApp } from "./desktopApp";
 
 watchConsole();
 test.use(NAMED);
@@ -169,7 +170,7 @@ const ada: Member = {
 const general: Channel = {
   ...{ id: 1, name: "general", topic: "", kind: "text", forum: false, category: null, position: 1, canView: true, canSend: true },
   ...{ canMentionEveryone: true, canAttach: true, canManageMessages: true, canConnect: true, canSpeak: true, canVideo: true, canShareScreen: true },
-  ...{ slowmode: 0, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
+  ...{ slowmode: 0, slowmodeExempt: true, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
 };
 const screen = (hostState?: HostState, more: Partial<Screen> = {}): Screen => ({
   ...baseScreen(),
@@ -296,9 +297,11 @@ test("another administrator is told that the owner is needed, and nothing else",
 test("the desktop app says that its disk is nearly full, once until there is much less", async ({ page }) => {
   await page.clock.install();
   await page.addInitScript(() => {
-    const at = globalThis as unknown as { room: number; mooseDesktop: unknown };
-    at.room = Number(localStorage.getItem("test-room") ?? 5e9);
-    at.mooseDesktop = { onMuteKey: () => () => {}, setMuteKey: async () => true, freeSpace: async () => (at.room < 0 ? { error: "later" } : { bytes: at.room }) };
+    (globalThis as unknown as { room: number }).room = Number(localStorage.getItem("test-room") ?? 5e9);
+  });
+  await inDesktopApp(page, () => {
+    const at = globalThis as unknown as { room: number };
+    return { freeSpace: async () => (at.room < 0 ? { error: "later" } : { bytes: at.room }) };
   });
   const line = page.getByRole("region", { name: "This computer's disk" });
   const room = async (bytes: number) => {
@@ -324,10 +327,10 @@ test("the desktop app says that its disk is nearly full, once until there is muc
 });
 
 test("the desktop app is told that a file waits here, and that this is no call", async ({ page }) => {
-  await page.addInitScript(() => {
-    const at = globalThis as unknown as { said: unknown[]; mooseDesktop: unknown };
+  await inDesktopApp(page, () => {
+    const at = globalThis as unknown as { said: unknown[] };
     at.said = [];
-    at.mooseDesktop = { onMuteKey: () => () => {}, setMuteKey: async () => true, freeSpace: async () => ({ bytes: 1e12 }), restartable: (...all: unknown[]) => at.said.push(all.slice(1)) };
+    return { freeSpace: async () => ({ bytes: 1e12 }), restartable: (...all) => void at.said.push(all.slice(1)) };
   });
   const last = () => page.evaluate(() => (globalThis as unknown as { said: unknown[] }).said.at(-1));
   const first = screen();
@@ -339,10 +342,7 @@ test("the desktop app is told that a file waits here, and that this is no call",
 });
 
 test("a sign-in that may not be the person's is asked about before a disk nearly full and other notices, and what is put off hides no other", async ({ page }) => {
-  await page.addInitScript(() => {
-    const freeSpace = async () => ({ bytes: 8e8 });
-    (globalThis as unknown as { mooseDesktop: unknown }).mooseDesktop = { onMuteKey: () => () => {}, setMuteKey: async () => true, freeSpace };
-  });
+  await inDesktopApp(page, () => ({ freeSpace: async () => ({ bytes: 8e8 }) }));
   const at = Math.floor(Date.now() / 1000);
   const first = screen({ ...well, backupFailed: failed });
   const home = { ...first.home!, listsFrom: Date.now() };

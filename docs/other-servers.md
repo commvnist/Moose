@@ -108,7 +108,11 @@ it over to a new owner; the side that loses stops
 taking writes, its members' apps move to the side that won, and copies that
 took the losing side are deleted and copied again. Until a member's app
 carries over what the losing side removed (members kicked or banned,
-permissions taken), the side that won holds members to it. An old server
+permissions taken), the side that won holds members to it. What counts is how
+things stood there in the end: somebody banned and let in again is in. What
+its author has no right to do at the new server any more, or what would remove
+somebody who was removed and let in again there since, isn't done: the apps of
+those who may do it list it, for one press. An old server
 that can still be reached refuses a takeover within a week of the
 conversation's last move, unless most members signed or no other member
 reached it meanwhile (by sending it something, or by their home server
@@ -120,6 +124,34 @@ the old server, as when the old server's side wins: it stops taking writes
 there, its members' apps move back to the old server and send their texts
 again, the newest 200 of each device and without files, and copies that took
 the takeover are deleted and copied again.
+
+**What the owner looks over once the two are one again.** The apps carry over
+who was removed, not everything that changed at the side that lost:
+
+- **Roles.** If roles were made on both sides meanwhile, the two can be taken
+  for one another: a new role here may lack a permission that was taken from
+  the other one there, and what a moderator did there may not count here. Look
+  at the permissions of the roles made in that time, and at who has them.
+- **New keys.** Somebody who changed their keys at the side that lost is still
+  in the community with the old ones here, though what was decided there about
+  the new ones holds for them. If they changed them because somebody else had
+  got hold of them, remove that member and invite them again. Who joined here
+  with the new keys as well is in the community twice, and each of the two is
+  banned by itself: ban both to keep the person out, also where one of them was
+  banned before the other came to light. Lifting the ban of one lifts that of
+  the other too. Don't ban the old keys before the person is in by the new
+  ones: that would keep them out as well. If you did, revoke open invites, lift
+  the ban, let them in by an invite made for them, then ban the old keys again.
+- **Invites for one use.** One by which somebody new came in only at the side
+  that lost counts as unused here, and lets one more person in. Revoke those
+  still open, and make new ones.
+- **A second takeover soon after the first.** Somebody banned, removed or
+  without a role may have been forgiven before the first of the two. If they
+  are out or without it now all the same, the app lists them for everybody who
+  may change that: one press lifts the ban or gives the role back. Who was only
+  removed needs a new invite. The app doesn't list a time-out that was ended
+  early or a permission given back to a role or in a channel: look at those
+  yourself if two servers failed one after the other.
 
 **After a week both go on.** Your server then keeps what it has, whatever
 happens at the old one, and tells it nothing any more. If the old one comes
@@ -177,7 +209,9 @@ The same happens in these cases, sometimes without a line in the app:
   long](self-hosting.md#putting-a-backup-back)): so after restoring it, open
   the app soon and ask members to. More than a week after the takeover,
   restore it only if you need something from it, and tell people not to write
-  there.
+  there. A conversation that began after that backup is unknown to the old
+  server: whoever's app hadn't followed it to your server yet is told so, and
+  needs a new invite.
 - **The community moved on from your server** before the old one was back, by
   hand or by another takeover. Nobody tells the old server then, nor its
   owner.
@@ -185,8 +219,42 @@ The same happens in these cases, sometimes without a line in the app:
   name by then. Your server doesn't take it for the old one.
 
 If the server that took over is itself restored from a backup made before the
-takeover, it only has a copy again, and has to take over anew. People whose
-apps had followed the first takeover may have to be invited again.
+takeover, it only has a copy again. If the old server is back by then and has
+given way, it hands the takeover back within a minute or so, and people write
+at the server that took over as before. Until then, each of the two says that
+the community or conversation is at the other. A week after it gave way, the
+old server has deleted its copy of the messages; the takeover it can still hand
+back, and the messages are then those of the backup. If the old server is still gone,
+the restored one has to take over anew, and people whose apps had followed the
+first takeover may have to be invited again.
+
+A conversation or community that was moved by hand to a server is not on a
+backup made before that move. Put back to such a backup, the server doesn't
+know it, and the server it came from only says that it moved. So before you put
+a server back, look whether anything was moved to it since the backup was made.
+If it's too late for that, somebody who was in it starts a new one and invites
+the others. What their apps hold of the old one stays there.
+
+The server it was moved from may be put back to a backup from before the move
+too. For a week after the move, the server it moved to tells the old one of it
+every few minutes, so that it lets the conversation go again. It takes that
+only once it has [collected what changed since the
+backup](self-hosting.md#putting-a-backup-back), as whoever signed the move may
+have been removed meanwhile: minutes after the first app of a member who knows
+of the changes connects, and a day after the restore at the latest. It is the
+same with a takeover. That doesn't cover every way yet ([known
+limits](../SECURITY.md#known-limits)). What somebody
+writes at the old one before that, because their app hadn't followed the move
+yet, doesn't reach the others. The old one keeps the conversation in these
+cases:
+
+- Its channels, members or roles were changed there first.
+- More than that move is missing from its backup, until members' apps give the
+  rest back.
+- It keeps no copies (`MOOSE_REPLICAS=false`).
+- The conversation moved to a server that is no member's home.
+
+Then have those who still see it there invited again at the new server.
 
 After restoring that server from a later backup, have the members who manage
 the community open their apps within a week, so that they give back what the
@@ -311,7 +379,8 @@ Once the server has been out of reach for 15 minutes, the app of a member with
 members must have had the app open for 15 minutes. What counts is what that app and the server
 with the copy can reach: if only those two are cut off, the community can
 move although others still reach its server. What was written there meanwhile
-is sent again by its writers' apps, as text; files, reactions and edits of
+is sent again by its writers' apps, as text, and shows when it was first
+written; files, reactions and edits of
 that time are lost. While the old server is down, invite links that name it
 lead nowhere: make new ones after the move.
 
@@ -321,13 +390,6 @@ community's webhooks and bots don't follow a move,** and don't work again
 after it moved back; a community that rests on them is better off without
 copies. Before more than 15 minutes of maintenance, stop the copies until it
 is done.
-
-Copies, moves and moving by itself need version 0.11 of the app. If you go
-back to 0.10, the community goes on working where it is, but in the app your
-server gives out nobody can stop its copies or move it until the server runs
-0.11 again. Desktop and Android apps of 0.11 still can, and still move it by
-themselves. To end the copies meanwhile, take your server out of the network
-(above).
 
 A member with "Manage community" can also move the community by hand to a
 server keeping its copy, which then hosts it; members' apps follow it there. Your

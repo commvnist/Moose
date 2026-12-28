@@ -416,6 +416,11 @@ impl Shares {
         }
     }
 
+    /// The bytes of what `who` is sending that no sum counts yet.
+    pub fn on_the_way(&self, who: &PublicKey) -> u64 {
+        self.way().get(who).copied().unwrap_or_default()
+    }
+
     fn way(&self) -> std::sync::MutexGuard<'_, HashMap<PublicKey, u64>> {
         self.on_the_way.lock().expect("on the way lock")
     }

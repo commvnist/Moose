@@ -102,7 +102,9 @@ impl Answer {
 pub(crate) struct AwayAnswers {
     by_channel: BTreeMap<Id, Answer>,
     /// Nothing is sent meanwhile, whoever reads there.
-    never: bool,
+    pub(crate) never: bool,
+    /// What the clock last said in this run (Unix seconds).
+    clock: Option<u64>,
 }
 
 impl AwayAnswers {
@@ -115,6 +117,23 @@ impl AwayAnswers {
         Self {
             by_channel: answers.collect(),
             never: false,
+            clock: None,
+        }
+    }
+
+    /// Built anew, it is as strict as `before` was.
+    pub(crate) fn goes_on_as(&mut self, before: &Self) {
+        self.never = before.never;
+    }
+
+    /// The clock says `now`: what was answered before it was set back stands,
+    /// for a week from now at most. One an earlier run left dated ahead has
+    /// the person asked anew ([`Answer::sends`]).
+    pub(crate) fn not_after(&mut self, now: u64) {
+        if self.clock.replace(now).is_some_and(|before| now < before) {
+            for answer in self.by_channel.values_mut() {
+                answer.at = answer.at.min(now);
+            }
         }
     }
 
@@ -580,6 +599,7 @@ impl Engine {
         // As it was asked: time alone may have it looked into anew.
         let asked = self.owner_away(channel);
         self.set_time(now_ms);
+        self.news();
         if asked.is_none_or(|a| a.since != since || !a.asks) {
             return;
         }
@@ -632,7 +652,7 @@ impl Engine {
         let since = self.in_charge_seen()?;
         let change = [WARN_AFTER_SECONDS, PAUSE_AFTER_SECONDS]
             .into_iter()
-            .map(|after| (since + after + 1) * 1000)
+            .map(|after| self.waits_until((since + after + 1) * 1000))
             .find(|&at| at > self.now_ms);
         let attest = match self.attestations.attested_ms {
             Some(at) => Some(at + ATTEST_EVERY_MS),
@@ -656,7 +676,7 @@ impl Engine {
             .filter(|_| !self.attestations.answered && !self.attestations.told_slow);
         let counts = |a: &Attested| {
             let from = a.created_at.saturating_sub(ATTESTED_AHEAD_SECONDS);
-            from.saturating_mul(1000)
+            self.waits_until(from.saturating_mul(1000))
         };
         let early = self.attestations.early.values().map(counts).min();
         change

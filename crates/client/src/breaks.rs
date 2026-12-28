@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use moose_core::community::invite_code_hash;
 use moose_core::encryption::{commit_frame, committer_order, group_id, parse_group_id};
 use moose_core::keys::{PublicKey, SigningKey};
+use moose_core::permissions::Permissions;
 use moose_proto::Message as _;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::event::Event as E;
@@ -37,9 +38,56 @@ enum Break {
     TakeOut,
     /// A new group with everybody in it, and then something for the others to
     /// change it for, by turns. Its welcomes lack keys if it `withholds` them;
-    /// else it does nothing wrong.
-    Start { withholds: bool },
+    /// else it does nothing wrong. It `spares` the owner, who alone may remove
+    /// members.
+    Start { withholds: bool, spares: bool },
+    /// A new group with one other member in it, again and again.
+    LeaveOut,
+    /// A good group in the place of each that somebody else changed or
+    /// started, naming that change as one it can't read.
+    Falsely,
+    /// By turns one does as in [`Break::Each`], one as in [`Break::Falsely`],
+    /// and one starts groups for no change.
+    Mixed,
+    /// Each breaker what [`Trick`] says, by turns against another member.
+    Tricks,
 }
+
+/// In a larger group, how many changes that others can't read count against a
+/// member at once, and how many complaints; one of each is over in an hour.
+const COMPLAINTS: f64 = 3.0;
+/// How many more for a change that follows an entry, and how long nobody may
+/// have followed one for one past that.
+const FOLLOWING: f64 = 1.0;
+const LEFT_UNFOLLOWED_MS: u64 = 60_000;
+/// The same of one that takes a device away.
+const LEFT_UNREMOVED_MS: u64 = 40_000;
+/// What a start of a group takes an app for each device, and to send.
+const MAKES_MS: u64 = 2;
+const UPLOADS_PER_MS: u64 = 2_500;
+
+/// What a breaker does so that somebody else seems to have broken the group.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trick {
+    /// Starts a group without somebody, and lets them in by the welcome of
+    /// another change than the one it has ordered.
+    Mislead,
+    /// A change nobody can read, after which another breaker starts a group.
+    Unreadable,
+    /// A group without somebody, after such a change or not.
+    LeaveOut,
+    /// A change nobody can read, and another identity key after each.
+    Rename,
+}
+
+const TRICKS: [Trick; 4] = [
+    Trick::Mislead,
+    Trick::Unreadable,
+    Trick::LeaveOut,
+    Trick::Rename,
+];
+/// How long a breaker waits between two.
+const TRICK_MS: u64 = 25_000;
 
 /// The most changes the server orders of one member in a group of up to
 /// [`PACED_DEVICES`]: so many at once, and one more after each so many ms;
@@ -49,6 +97,10 @@ const PACE_MANAGING: (u64, u64) = (30, 5_000);
 /// The same for changes that follow somebody else's entry.
 const PACE_FOLLOWING: (u64, u64) = (20, 5_000);
 const PACED_DEVICES: usize = 40;
+/// The most entries and bytes the server's log takes of a member who manages
+/// nothing, and in how long as much again.
+const WRITTEN: (f64, f64) = (200.0, 128.0 * 1024.0);
+const WRITTEN_MS: f64 = 12.0 * 3_600_000.0;
 /// How long a new group stands against whoever used more of theirs.
 const STANDS_MS: u64 = 3_000;
 /// What a page of commits holds.
@@ -88,19 +140,25 @@ struct Setting {
     how: Break,
     /// The breakers may remove members.
     managing: bool,
-    /// The server bounds each member's changes, as those after 0.17.1 do.
-    paced: bool,
     /// So many more members open their app only now and then.
     returning: usize,
     /// One of the breakers makes entries for the others' changes to follow.
     fed: bool,
     /// Each breaker lists devices that nobody has.
     listing: bool,
+    /// The breakers claim the start of each group that would take the place of
+    /// one they broke.
+    holding: bool,
+    /// Somebody else makes an entry each so often (ms) that changes the
+    /// readers; 0 for never.
+    entries: u64,
     /// What a page of commits holds.
     page: usize,
     minutes: u64,
     /// For so long after that nothing breaks it.
     calm: u64,
+    /// Everybody may read what was there before them.
+    history: bool,
 }
 
 impl Setting {
@@ -112,13 +170,15 @@ impl Setting {
             breakers,
             how,
             managing: false,
-            paced: true,
             returning: 0,
             fed: false,
             listing: false,
+            holding: false,
+            entries: 0,
             page: PAGE_BYTES,
             minutes,
             calm: 0,
+            history: true,
         }
     }
 }
@@ -130,6 +190,7 @@ enum What {
     Breaks(usize),
     Writes,
     Returns(usize),
+    Enters,
 }
 
 struct Text {
@@ -152,7 +213,19 @@ struct Server {
     messages: Vec<pb::StoredMessage>,
     /// Of each device, those claimed once and the last resort.
     packages: BTreeMap<Vec<u8>, (Packages, Vec<u8>)>,
-    lease: Option<(usize, u64)>,
+    /// Who holds the group, until when, and whether that counted.
+    lease: Option<(usize, u64, bool)>,
+    /// Taking it was a complaint.
+    lease_complains: bool,
+    /// Of a larger group, what counts against each: how many changes others
+    /// couldn't read, and complaints; and when that was.
+    faults: BTreeMap<usize, (f64, u64)>,
+    complaints: BTreeMap<usize, (f64, u64)>,
+    /// The changes somebody complained of, and who sent each.
+    complained: BTreeSet<u64>,
+    /// Who asked to be added anew for one, and hasn't started a group for it.
+    start_by: BTreeMap<u64, usize>,
+    sent: BTreeMap<u64, usize>,
     /// The requests for keys that somebody answers, until when.
     answered: BTreeMap<u64, u64>,
     /// When each member's allowance of changes is full again.
@@ -161,15 +234,30 @@ struct Server {
     following_full_at: BTreeMap<usize, u64>,
     /// The newest entry that changed the readers, and whose.
     entry: (u64, usize),
+    /// The log.
+    log: Vec<pb::Signed>,
+    /// What each member wrote to it, entries and bytes, and when that was.
+    written: BTreeMap<usize, ([f64; 2], u64)>,
+    /// When each entry that no change follows yet was made, and whether it
+    /// takes a device away.
+    unfollowed: Vec<(u64, u64, bool)>,
+    /// How many devices more than at first each member listed last, and the
+    /// entries that list what the one before did: no change need follow them.
+    listed: BTreeMap<usize, usize>,
+    idle: BTreeSet<u64>,
     refused: usize,
     /// Who started the group, and when.
     started: Option<(usize, u64)>,
     stored: BTreeMap<usize, Left>,
+    /// What came so far of a change that is too large for one frame.
+    parts: BTreeMap<usize, Vec<u8>>,
     over_store: usize,
     anew: BTreeMap<usize, Left>,
     one_time: BTreeMap<(usize, Vec<u8>), Left>,
     /// Who made the last change.
     by_breaker: bool,
+    /// Until when it takes no key packages: it takes the conversation over.
+    moving: u64,
 }
 
 struct World {
@@ -203,10 +291,35 @@ struct World {
     armed: bool,
     /// And have stopped.
     over: bool,
-    /// The server bounds the changes to a group as large as it counts.
-    paced: bool,
-    /// Whom each app names as whose changes broke the group.
-    named: BTreeSet<(usize, PublicKey)>,
+    /// The server bounds the changes that others can't read, as in a larger
+    /// group than one of [`PACED_DEVICES`], and not each member's.
+    counts: bool,
+    /// How long entries waited to be followed, and how often somebody who
+    /// broke nothing was refused a change.
+    followed: Vec<u64>,
+    honest_refused: usize,
+    /// The apps that told their person that the group keeps breaking.
+    told: BTreeSet<usize>,
+    /// The recovery keys of those breakers that change theirs.
+    recovery: BTreeMap<usize, moose_core::identity::RecoveryKey>,
+    /// Each key that a group gave some app, and the entry it was under.
+    made: BTreeMap<(u64, [u8; 32]), u64>,
+    /// Under which entry the group was as each control message was sent.
+    said_at: BTreeMap<u64, u64>,
+}
+
+/// The document of whoever has `keys`, which `recovery` recovers.
+fn document_of(keys: &crate::Keys, recovery: &moose_core::identity::RecoveryKey) -> pb::Signed {
+    use moose_core::identity::{DocumentContent, sign_document};
+    let content = DocumentContent {
+        recovery: recovery.public(),
+        address: moose_core::address::Address::parse("someone@home.example").unwrap(),
+        display_name: "Someone".into(),
+        devices: vec![keys.certificate.clone()],
+        revoked: vec![],
+        version: 1,
+    };
+    sign_document(&keys.identity, &content)
 }
 
 /// `e`'s person lists `more` devices that nobody has beside its own.
@@ -235,7 +348,25 @@ impl World {
             ..Default::default()
         };
         r.write(&by, Change::CreateInvite(invite), None);
+        if !s.history {
+            let from_now_on = Change::SetOverwrite(pb::SetOverwrite {
+                target: Some(pb::set_overwrite::Target::Channel(r.channel)),
+                subject: Some(pb::set_overwrite::Subject::Role(0)),
+                allow: 0,
+                deny: Permissions::READ_MESSAGE_HISTORY.0,
+            });
+            r.write(&by, from_now_on, None);
+        }
         let mut others: Vec<Engine> = (1..s.members).map(|_| engine()).collect();
+        let mut recovery = BTreeMap::new();
+        if s.how == Break::Tricks {
+            for n in s.online - s.breakers..s.online {
+                let key = moose_core::identity::RecoveryKey::generate();
+                let e = &mut others[n - 1];
+                e.keys.document = document_of(&e.keys, &key);
+                recovery.insert(n, key);
+            }
+        }
         for other in &others {
             let who = SigningKey::from_seed(&other.keys.identity.to_seed());
             let join = pb::Join {
@@ -253,7 +384,10 @@ impl World {
         }
         let counted = r.e.current_readers(r.channel).unwrap().counted();
         let (channel, now) = (r.channel, r.e.now_ms);
-        let mut server = Server::default();
+        let mut server = Server {
+            log: r.e.log.clone(),
+            ..Server::default()
+        };
         for e in others.iter().chain([&r.e]) {
             let device = &e.device;
             let some = (0..10).map(|_| device.key_package().unwrap()).collect();
@@ -278,7 +412,8 @@ impl World {
         let online: BTreeSet<PublicKey> = apps.iter().map(Engine::identity).collect();
         for e in &mut apps {
             (e.online, e.presence_known) = (online.clone().into_iter().collect(), true);
-            e.published = true;
+            (e.published, e.packages_dated) = (true, Some((0, u64::MAX)));
+            e.server_clock.heard(e.now, e.now);
         }
         let many = apps.len();
         Self {
@@ -304,8 +439,13 @@ impl World {
             starts_back: 0,
             armed: false,
             over: false,
-            paced: s.paced && counted <= PACED_DEVICES,
-            named: BTreeSet::new(),
+            counts: counted > PACED_DEVICES,
+            followed: vec![],
+            honest_refused: 0,
+            told: BTreeSet::new(),
+            recovery,
+            made: BTreeMap::new(),
+            said_at: BTreeMap::new(),
             trace: std::env::var("TRACE").is_ok(),
         }
     }
@@ -322,10 +462,17 @@ impl World {
 
     /// Takes what an app has to say, and when it wants to be woken.
     fn after(&mut self, n: usize) {
+        self.notes_key(n);
         let (frames, events) = self.apps[n].take();
         for frame in frames {
+            let bytes = frame.len() as u64;
             let frame = pb::ClientFrame::decode(frame.as_slice()).unwrap();
-            let at = (self.now + Self::way()).max(self.arrives[n].0);
+            let mut at = (self.now + Self::way()).max(self.arrives[n].0);
+            if let Some(Request::SubmitCommit(c)) = &frame.request
+                && !c.welcome.is_empty()
+            {
+                at += MAKES_MS * self.s.members as u64 + bytes / UPLOADS_PER_MS;
+            }
             self.arrives[n].0 = at;
             self.put(at, What::ToServer(n, Box::new(frame)));
         }
@@ -335,11 +482,10 @@ impl World {
             {
                 t.heard.entry(n).or_insert(self.now);
             }
-            if let Event::TakenOut {
-                by, signed: false, ..
-            } = &event
+            if let Event::Broken { .. } = &event
+                && !(self.armed && self.breakers().contains(&n))
             {
-                self.named.insert((n, *by));
+                self.told.insert(n);
             }
             if let (true, Event::Failed { message, .. }) = (self.trace, &event) {
                 println!("{:8} {n}: {message}", self.now - self.began());
@@ -421,7 +567,7 @@ impl World {
 
     /// How long one more change of `by`'s waits, if there were too many.
     fn too_many(&mut self, by: usize, starts: bool) -> Option<u64> {
-        if !self.paced {
+        if self.counts {
             return None;
         }
         let (entry, whose) = self.server.entry;
@@ -465,6 +611,111 @@ impl World {
         Some(wait)
     }
 
+    /// How many still count.
+    fn standing(of: &BTreeMap<usize, (f64, u64)>, who: usize, now: u64) -> f64 {
+        let (count, at) = of.get(&who).copied().unwrap_or_default();
+        (count - (now - at) as f64 / HOUR_MS).max(0.0)
+    }
+
+    fn faulty(&mut self, who: usize) {
+        let faults = Self::standing(&self.server.faults, who, self.now) + 1.0;
+        let faults = faults.min(COMPLAINTS + FOLLOWING);
+        self.server.faults.insert(who, (faults, self.now));
+    }
+
+    fn start_paid(&mut self, by: usize, uses: bool) -> bool {
+        let from = self.server.start;
+        let mut found = self.server.start_by.range(from..);
+        let Some((&epoch, _)) = found.find(|(_, who)| **who == by) else {
+            return false;
+        };
+        if uses {
+            self.server.start_by.remove(&epoch);
+        }
+        true
+    }
+
+    /// `claimed`: `by` holds the claim to start one, which counted or not.
+    fn complain(
+        &mut self,
+        by: usize,
+        claimed: Option<bool>,
+        asks: bool,
+        of: Option<u64>,
+    ) -> Option<u64> {
+        let stands = Self::standing(&self.server.complaints, by, self.now);
+        let s = &self.server;
+        let named = of.filter(|epoch| !s.complained.contains(epoch));
+        let named = named.and_then(|epoch| Some((epoch, *s.sent.get(&epoch)?)));
+        let named = named.filter(|(_, sender)| *sender != by);
+        let costs = match asks {
+            true => named.is_some(),
+            false => claimed.is_none() && !self.start_paid(by, true),
+        };
+        if costs {
+            let over = stands - (COMPLAINTS - 1.0);
+            if over > 0.0 {
+                return Some((over * HOUR_MS).ceil() as u64);
+            }
+            self.server.complaints.insert(by, (stands + 1.0, self.now));
+        }
+        if let Some((epoch, sender)) = named
+            && (costs || claimed == Some(true))
+        {
+            self.server.complained.insert(epoch);
+            if asks {
+                self.server.start_by.insert(epoch, by);
+            }
+            self.faulty(sender);
+        }
+        None
+    }
+
+    /// The same in a larger group, for one that others can't read.
+    fn weigh(&mut self, by: usize, starts: bool, c: &pb::SubmitCommit) -> Option<u64> {
+        if !self.counts || self.server.head == 0 {
+            return None;
+        }
+        let claim = self.server.lease.filter(|(.., counted)| *counted);
+        let another = claim.filter(|(who, until, _)| *who != by && self.now < *until);
+        if starts {
+            let claimed = claim.filter(|(who, ..)| *who == by);
+            let claimed = claimed.map(|_| self.server.lease_complains);
+            let wait = self.complain(by, claimed, false, c.unreadable_at);
+            if let (None, Some((who, ..))) = (wait, another) {
+                let stands = Self::standing(&self.server.complaints, who, self.now);
+                let less = ((stands - 1.0).max(0.0), self.now);
+                self.server.complaints.insert(who, less);
+            }
+            return wait;
+        }
+        let faults = Self::standing(&self.server.faults, by, self.now);
+        let since = &self.server.unfollowed;
+        let since = since.iter().filter(|(e, ..)| *e <= c.head_sequence);
+        let until = |(_, at, takes): &(u64, u64, bool)| {
+            let left = match takes {
+                true => LEFT_UNREMOVED_MS,
+                false => LEFT_UNFOLLOWED_MS,
+            };
+            at + left
+        };
+        let removes = since.clone().any(|(.., takes)| *takes);
+        let first = since.map(until).min();
+        if let Some((_, until, _)) = another {
+            if removes && faults <= COMPLAINTS - 1.0 + FOLLOWING {
+                self.faulty(by);
+                return None;
+            }
+            return Some(until - self.now);
+        }
+        let wait = |most: f64| ((faults - most).max(0.0) * HOUR_MS).ceil() as u64;
+        let wait = match first {
+            None => wait(COMPLAINTS - 1.0),
+            Some(at) => wait(COMPLAINTS - 1.0 + FOLLOWING).min(at.saturating_sub(self.now)),
+        };
+        (wait > 0).then_some(wait)
+    }
+
     fn stores(&mut self, by: usize, bytes: usize) -> bool {
         let left = self.server.stored.entry(by);
         let left = left.or_insert(Left(STORE_BYTES, self.now));
@@ -487,6 +738,11 @@ impl World {
         if let Some(wait) = self.too_many(by, start != self.server.start) {
             return Err((ErrorCode::RateLimited, wait));
         }
+        if let Some(wait) = self.weigh(by, start != self.server.start, c) {
+            self.server.refused += 1;
+            self.honest_refused += usize::from(!self.breakers().contains(&by));
+            return Err((ErrorCode::RateLimited, wait));
+        }
         let bytes = c.commit.len() + c.welcome.len() + c.tree.len();
         if !self.stores(by, bytes) {
             return Err((ErrorCode::RateLimited, 60_000));
@@ -500,13 +756,20 @@ impl World {
             s.started = Some((by, self.now));
         }
         (s.start, s.head) = (start, c.head_sequence);
+        s.sent.insert(s.epoch, by);
+        s.unfollowed.retain(|(entry, at, _)| {
+            let waits = *entry > c.head_sequence;
+            if !waits && !s.idle.contains(entry) {
+                self.followed.push(self.now - at);
+            }
+            waits
+        });
         s.commits.push(pb::GroupCommit {
             channel: self.channel,
             epoch: s.epoch,
             commit: c.commit.clone(),
             head_sequence: c.head_sequence,
             has_welcome: !c.welcome.is_empty(),
-            call: false,
             group: 0,
             sent_by: self.apps[by].identity().to_vec(),
         });
@@ -531,13 +794,50 @@ impl World {
         }));
         let breaker = self.breakers().contains(&by);
         self.server.by_breaker = breaker;
-        if self.armed && !breaker && self.s.how == Break::Each {
+        if self.armed && breaker && self.s.holding {
             for n in self.breakers() {
+                self.claims(n);
+            }
+        }
+        if self.armed && !breaker {
+            let each = |n: &usize| self.how(*n) == Break::Each;
+            let each: Vec<usize> = self.breakers().filter(each).collect();
+            for n in each {
                 // It hears of it, and answers.
                 self.put(self.now + Self::way() * 2, What::Breaks(n));
             }
         }
         Ok(epoch + 1)
+    }
+
+    /// What the breaker `n` does.
+    fn how(&self, n: usize) -> Break {
+        match self.s.how {
+            Break::Mixed => [Break::Each, Break::Falsely, Break::Mixed][n % 3],
+            how => how,
+        }
+    }
+
+    /// The breaker `n` claims the start of the next group, and says nothing.
+    fn claims(&mut self, n: usize) {
+        let claim = Request::ClaimCommit(pb::ClaimCommit {
+            restart_at: self.server.epoch,
+            ..Default::default()
+        });
+        self.answer(n, claim);
+    }
+
+    fn package(&mut self, n: usize, device: &[u8]) -> Option<Vec<u8>> {
+        let left = self.server.one_time.entry((n, device.to_vec()));
+        let left = left.or_insert(Left(ONE_TIME, self.now));
+        let one = left.take(ONE_TIME, 1.0, self.now);
+        let (some, last) = self.server.packages.get_mut(device)?;
+        Some((one.then(|| some.pop()).flatten()).unwrap_or_else(|| last.clone()))
+    }
+
+    fn is_in(&self, n: usize, tree: &[u8]) -> bool {
+        let device = self.apps[n].device.device_key();
+        tree.windows(32).any(|w| w == device.as_bytes())
     }
 
     fn answer(&mut self, n: usize, request: Request) -> Reply {
@@ -558,75 +858,124 @@ impl World {
                     bytes += c.commit.len();
                     first || bytes <= self.s.page
                 };
-                // The owner is told who sent each; or all, as if they too
-                // might remove members.
-                let is_told = n == 0 || matches!(self.s.how, Break::Start { .. });
-                let told = |c: &pb::GroupCommit| pb::GroupCommit {
-                    sent_by: if is_told { c.sent_by.clone() } else { vec![] },
-                    ..c.clone()
-                };
                 Reply::Commits(pb::Commits {
-                    commits: from.take(most).take_while(fits).map(told).collect(),
+                    commits: from.take(most).take_while(fits).cloned().collect(),
                     epoch: s.epoch,
                     head_sequence: s.head,
                     start: s.start,
-                    paced: self.paced,
                     ..Default::default()
                 })
             }
             Request::GetWelcome(g) => match self.server.welcomes.get(&g.epoch) {
-                Some(w) => {
+                // It has a part for those the group holds.
+                Some(w) if self.is_in(n, &w.tree) => {
                     // Its own part of the welcome is all a device is sent.
                     self.bytes -= (w.welcome.len() - w.welcome.len().min(600)) as u64;
                     Reply::Welcome(w.clone())
                 }
+                _ => refuse(ErrorCode::NotFound),
+            },
+            Request::ClaimKeyPackage(c) => match self.package(n, &c.device_key) {
+                Some(package) => Reply::KeyPackage(pb::KeyPackage { package }),
                 None => refuse(ErrorCode::NotFound),
             },
-            Request::ClaimKeyPackage(c) => {
-                let left = self.server.one_time.entry((n, c.device_key.clone()));
-                let left = left.or_insert(Left(ONE_TIME, self.now));
-                let one = left.take(ONE_TIME, 1.0, self.now);
-                match self.server.packages.get_mut(&c.device_key) {
-                    Some((some, last)) => Reply::KeyPackage(pb::KeyPackage {
-                        package: (one.then(|| some.pop()).flatten())
-                            .unwrap_or_else(|| last.clone()),
-                    }),
-                    None => refuse(ErrorCode::NotFound),
-                }
+            Request::ClaimKeyPackages(c) => {
+                let all = c.device_keys.iter();
+                let all = all.map(|d| self.package(n, d).unwrap_or_default());
+                Reply::KeyPackages(pb::KeyPackages {
+                    packages: all.collect(),
+                })
+            }
+            Request::PublishKeyPackages(_) if self.now < self.server.moving => {
+                refuse(ErrorCode::SpaceMoving)
             }
             Request::PublishKeyPackages(p) => {
                 let key = self.apps[n].device.device_key().to_vec();
+                let adds = moose_core::encryption::key_package_adds;
+                let had = self.server.packages.get(&key);
+                let first = had.is_none_or(|(_, last)| !adds(last)) && adds(&p.last_resort);
                 self.server
                     .packages
                     .insert(key, (p.packages, p.last_resort));
+                if first {
+                    let head_sequence = self.server.head.max(self.server.entry.0);
+                    self.tell_all(E::GroupBehind(pb::GroupBehind {
+                        channel: self.channel,
+                        head_sequence,
+                        group: self.channel,
+                        ranked: self.ranked(head_sequence, n),
+                    }));
+                }
                 Reply::Ok(pb::Empty {})
             }
             Request::ClaimCommit(c) => {
                 if c.restart_at != 0 && c.restart_at != self.server.epoch {
                     return refuse(ErrorCode::StaleEpoch);
                 }
-                let held = self.server.lease.filter(|(_, until)| self.now < *until);
+                let counts = self.counts && c.restart_at != 0;
+                let stands = Self::standing(&self.server.complaints, n, self.now);
+                let held = self.server.lease;
+                let held = held.filter(|(_, until, _)| self.now < *until);
+                let held = held.filter(|(.., counted)| *counted || !counts);
+                let mine = held.is_some_and(|(by, ..)| by == n);
+                if counts && !mine && stands > COMPLAINTS - 1.0 && !self.start_paid(n, false) {
+                    return Reply::CommitLease(pb::CommitLease {
+                        expires_at: self.now / 1000 + 60,
+                        other: true,
+                    });
+                }
                 match held {
-                    Some((by, until)) if by != n && c.restart_at != 0 => {
+                    Some((by, until, _)) if by != n && c.restart_at != 0 => {
                         Reply::CommitLease(pb::CommitLease {
                             expires_at: until / 1000,
                             other: true,
                         })
                     }
-                    Some((by, _)) if by != n => refuse(ErrorCode::AlreadyDone),
-                    _ => {
-                        self.server.lease = Some((n, self.now + 60_000));
+                    Some((by, ..)) if by != n => refuse(ErrorCode::AlreadyDone),
+                    Some(_) => Reply::CommitLease(pb::CommitLease::default()),
+                    None => {
+                        let lasts = match counts {
+                            true => 15_000 + 10 * self.s.members as u64,
+                            false => 60_000,
+                        };
+                        self.server.lease = Some((n, self.now + lasts.min(60_000), counts));
+                        let complains = counts && !self.start_paid(n, true);
+                        self.server.lease_complains = complains;
+                        if complains {
+                            self.server.complaints.insert(n, (stands + 1.0, self.now));
+                        }
                         Reply::CommitLease(pb::CommitLease::default())
                     }
                 }
             }
+            Request::SubmitCommitPart(part) => {
+                if part.index == 0 {
+                    self.server.parts.remove(&n);
+                }
+                let whole = self.server.parts.entry(n).or_default();
+                whole.extend(part.bytes);
+                if !part.last {
+                    return Reply::Ok(pb::Empty {});
+                }
+                let whole = self.server.parts.remove(&n).unwrap();
+                let whole = pb::SubmitCommit::decode(whole.as_slice()).unwrap();
+                self.answer(n, Request::SubmitCommit(whole))
+            }
             Request::SubmitCommit(c) => match self.order(n, &c) {
                 Ok(epoch) => Reply::CommitAccepted(pb::CommitAccepted { epoch }),
-                Err((code, wait)) => Reply::Error(pb::Error {
-                    code: code.into(),
-                    wait_ms: u32::try_from(wait).unwrap(),
-                    ..Default::default()
-                }),
+                Err((code, wait)) => {
+                    // As the server ends it.
+                    if let Some((by, until, _)) = &mut self.server.lease
+                        && *by == n
+                    {
+                        *until = self.now.min(*until);
+                    }
+                    Reply::Error(pb::Error {
+                        code: code.into(),
+                        wait_ms: u32::try_from(wait).unwrap(),
+                        ..Default::default()
+                    })
+                }
             },
             Request::SendMessage(m) => {
                 if m.epoch != self.server.epoch {
@@ -647,6 +996,9 @@ impl World {
                     ..Default::default()
                 };
                 self.server.messages.push(stored.clone());
+                if m.control {
+                    self.said_at.insert(id, self.server.head);
+                }
                 // Texts go one after the other, so this is its oldest.
                 if !m.control
                     && let Some(t) = self
@@ -669,10 +1021,18 @@ impl World {
                 let rows = self.server.messages.iter().rev();
                 let most = (h.limit as usize).max(h.ids.len()).max(1);
                 let named = |m: &pb::StoredMessage| h.ids.is_empty() || h.ids.contains(&m.id);
-                let rows = rows.filter(|m| !none && m.id < before && named(m));
+                let which = h.control();
+                let counts = |m: &pb::StoredMessage| match which {
+                    pb::ControlRows::Without => !m.control,
+                    pb::ControlRows::Only => m.control,
+                    pb::ControlRows::With => true,
+                };
+                let counts = |m: &pb::StoredMessage| !h.ids.is_empty() || counts(m);
+                let rows = rows.filter(|m| !none && m.id < before && named(m) && counts(m));
                 Reply::Messages(pb::Messages {
                     messages: rows.take(most).cloned().collect(),
-                    ..Default::default()
+                    control_apart: h.ids.is_empty() && which != pb::ControlRows::With,
+                    next: 0,
                 })
             }
             // Whoever is first answers a request for keys, for a while.
@@ -690,6 +1050,9 @@ impl World {
                 if !left.take(ANEW_ASKS, 1.0, self.now) {
                     return refuse(ErrorCode::RateLimited);
                 }
+                if self.counts && a.unreadable_at.is_some() {
+                    self.complain(n, None, true, a.unreadable_at);
+                }
                 let head_sequence = self.server.head;
                 self.tell_all(E::ToAddAnew(pb::ToAddAnew {
                     group: a.group,
@@ -698,6 +1061,30 @@ impl World {
                     ranked: self.ranked(head_sequence, n),
                 }));
                 Reply::Ok(pb::Empty {})
+            }
+            // As who changed their keys has the names sealed anew.
+            Request::SubmitEntry(s) => {
+                let log = self.apps[0].community.as_ref().unwrap().head_sequence;
+                let next = log.max(self.server.entry.0) + 1;
+                let entry = s.entry.unwrap();
+                if crate::decode_entry(&entry).is_none_or(|e| e.sequence != next) {
+                    return refuse(ErrorCode::StaleHead);
+                }
+                self.server.entry = (next, n);
+                self.appended(entry);
+                Reply::EntryAccepted(pb::EntryAccepted::default())
+            }
+            Request::GetEntries(g) => {
+                let after = if g.from_start {
+                    0
+                } else {
+                    g.after as usize + 1
+                };
+                let log = &self.server.log;
+                Reply::Entries(pb::Entries {
+                    entries: log[after.min(log.len())..].to_vec(),
+                    head: None,
+                })
             }
             Request::Attest(_) => Reply::Ok(pb::Empty {}),
             Request::GetAttestations(_) => Reply::Attestations(pb::Attestations::default()),
@@ -710,6 +1097,26 @@ impl World {
         }
     }
 
+    fn appended(&mut self, entry: pb::Signed) {
+        self.server.log.push(entry.clone());
+        self.tell_all(E::EntryAppended(entry));
+    }
+
+    /// Whether the log takes an entry of `n`, of so many bytes.
+    fn may_write(&mut self, n: usize, bytes: usize) -> bool {
+        let now = self.now;
+        let written = self.server.written.entry(n).or_default();
+        let next = [1.0, bytes as f64];
+        let full = [WRITTEN.0, WRITTEN.1];
+        let back = (now - written.1) as f64 / WRITTEN_MS;
+        let spent = [0, 1].map(|i| (written.0[i] - back * full[i]).max(0.0) + next[i]);
+        let fits = spent[0] <= full[0] && spent[1] <= full[1];
+        if fits {
+            *written = (spent, now);
+        }
+        fits
+    }
+
     /// `n` lists one more device, or one less.
     fn feed(&mut self, n: usize) {
         let log = self.apps[0].community.as_ref().unwrap();
@@ -718,11 +1125,40 @@ impl World {
             // The apps haven't heard of the last one yet.
             return;
         }
-        let (who, change) = listing(&self.apps[n], sequence, sequence as usize % 2);
+        let more = sequence as usize % 2;
+        let (who, change) = listing(&self.apps[n], sequence, more);
         let at = self.now / 1000;
         let entry = moose_core::community::sign_entry(&who, sequence, Some(head), at, change);
+        if !self.may_write(n, entry.encoded_len()) {
+            return;
+        }
+        (self.server.unfollowed).push((sequence, self.now, more == 0));
+        if self.server.listed.insert(n, more).unwrap_or(0) == more {
+            self.server.idle.insert(sequence);
+        }
         self.server.entry = (sequence, n);
-        self.tell_all(E::EntryAppended(entry));
+        self.appended(entry);
+    }
+
+    /// Somebody new comes in, unless the apps haven't heard of the last entry yet.
+    fn somebody_joins(&mut self) {
+        let log = self.apps[0].community.as_ref().unwrap();
+        let (sequence, head) = (log.head_sequence + 1, log.head_hash);
+        if self.server.entry.0 >= sequence {
+            return;
+        }
+        let new = engine();
+        let join = pb::Join {
+            invite_code: b"welcome".to_vec(),
+            identity_document: Some(new.keys.document.clone()),
+            ..Default::default()
+        };
+        let who = SigningKey::from_seed(&new.keys.identity.to_seed());
+        let (at, change) = (self.now / 1000, Change::Join(join));
+        let entry = moose_core::community::sign_entry(&who, sequence, Some(head), at, change);
+        (self.server.unfollowed).push((sequence, self.now, false));
+        self.server.entry = (sequence, 0);
+        self.appended(entry);
     }
 
     /// One change by the breaker `n`, from what the server told it.
@@ -733,10 +1169,14 @@ impl World {
         if self.s.how == Break::TakeOut {
             return self.take_out(n);
         }
-        if let Break::Start { withholds } = self.s.how {
-            return self.starts_with_all(n, withholds);
+        if self.s.how == Break::Tricks {
+            return self.trick(n);
         }
-        if self.s.how == Break::Each && self.server.by_breaker {
+        let how = self.how(n);
+        if let Break::Start { .. } | Break::LeaveOut | Break::Falsely | Break::Mixed = how {
+            return self.starts(n);
+        }
+        if how == Break::Each && self.server.by_breaker {
             return;
         }
         if self.s.fed {
@@ -745,29 +1185,22 @@ impl World {
             }
             self.feed(self.s.online - 1);
         }
-        let (epoch, start) = (self.server.epoch, self.server.start);
-        let nothing = self.breaks % 2 == 1;
-        let from = if nothing { epoch } else { start };
-        let mut commit = vec![0, 1, 0, 2, 16];
-        commit.extend(group_id(self.channel, from));
-        commit.extend((epoch - from).to_be_bytes());
-        commit.extend([3, 0, 0, 0]);
-        let submit = pb::SubmitCommit {
-            channel: self.channel,
-            epoch,
-            commit,
-            head_sequence: self.server.head.max(self.server.entry.0),
-            ..Default::default()
+        let from = match self.breaks % 2 == 1 {
+            true => self.server.epoch,
+            false => self.server.start,
         };
+        let submit = self.unreadable(from);
         match self.order(n, &submit) {
             Ok(_) => self.breaks += 1,
-            Err((ErrorCode::RateLimited, wait)) => {
-                if !matches!(self.s.how, Break::Blind(_)) {
-                    self.put(self.now + wait, What::Breaks(n));
+            Err((_, wait)) if wait > 0 => {
+                // One that follows an entry may be ordered all the same.
+                let again = if self.s.fed { wait.min(1_000) } else { wait };
+                if !matches!(how, Break::Blind(_)) {
+                    self.put(self.now + again, What::Breaks(n));
                 }
             }
             // Somebody was faster: again, if that was an honest app.
-            Err(_) if self.s.how == Break::Each && !self.server.by_breaker => {
+            Err(_) if how == Break::Each && !self.server.by_breaker => {
                 self.put(self.now + 50, What::Breaks(n));
             }
             Err(_) => {}
@@ -777,20 +1210,174 @@ impl World {
         }
     }
 
-    fn starts_with_all(&mut self, n: usize, withholds: bool) {
-        if !self.breaks.is_multiple_of(2) {
+    /// A change nobody can read to the group that starts at `from`.
+    fn unreadable(&self, from: u64) -> pb::SubmitCommit {
+        let epoch = self.server.epoch;
+        let mut commit = vec![0, 1, 0, 2, 16];
+        commit.extend(group_id(self.channel, from));
+        commit.extend((epoch - from).to_be_bytes());
+        commit.extend([3, 0, 0, 0]);
+        pb::SubmitCommit {
+            channel: self.channel,
+            epoch,
+            commit,
+            head_sequence: self.server.head.max(self.server.entry.0),
+            ..Default::default()
+        }
+    }
+
+    fn trick(&mut self, n: usize) {
+        let first = self.breakers().start;
+        let trick = |n: usize| TRICKS[(n - first) % TRICKS.len()];
+        // Not all against the same one.
+        let whom = (self.breaks + n) % self.honest();
+        let whom = self.apps[whom].device.device_key();
+        let (epoch, start) = (self.server.epoch, self.server.start);
+        let ordered = match trick(n) {
+            Trick::Unreadable | Trick::Rename => {
+                let submit = self.unreadable(start);
+                self.order(n, &submit).map(|_| ())
+            }
+            Trick::Mislead | Trick::LeaveOut => {
+                self.starts_without(n, whom, trick(n) == Trick::Mislead)
+            }
+        };
+        let wait = match ordered {
+            Ok(()) => TRICK_MS + random_below(TRICK_MS),
+            Err((_, wait)) => wait.max(500),
+        };
+        self.put(self.now + wait, What::Breaks(n));
+        if ordered.is_err() {
+            return;
+        }
+        self.breaks += 1;
+        if self.trace {
+            println!("{:8} {n} tricks at {epoch}", self.now - self.began());
+        }
+        match trick(n) {
+            Trick::Unreadable => {
+                let mut next = self.breakers().filter(|n| trick(*n) == Trick::LeaveOut);
+                if let Some(next) = next.next() {
+                    self.put(self.now + 1, What::Breaks(next));
+                }
+            }
+            Trick::Rename => self.rename(n),
+            // The others change the group next, which whoever was misled
+            // can't read.
+            Trick::Mislead => self.feed(n),
+            Trick::LeaveOut => {}
+        }
+    }
+
+    /// Starts a group without `whom`, and `misleads` them into it.
+    fn starts_without(
+        &mut self,
+        n: usize,
+        whom: PublicKey,
+        misleads: bool,
+    ) -> Result<(), (ErrorCode, u64)> {
+        let readers = self.apps[0].current_readers(self.channel).unwrap();
+        let (epoch, channel) = (self.server.epoch, self.channel);
+        let submit =
+            |epoch: u64, commit: Vec<u8>, of: &moose_core::encryption::Commit| pb::SubmitCommit {
+                channel,
+                epoch,
+                commit,
+                welcome: of.welcome.clone().unwrap(),
+                tree: of.tree.clone().unwrap(),
+                head_sequence: readers.head.sequence,
+                ..Default::default()
+            };
+        let last = |d: &PublicKey| {
+            let (_, last) = self.server.packages.get(d.as_bytes().as_slice())?;
+            Some(last.clone())
+        };
+        let device = &mut self.apps[n].device;
+        // With no new keys in them, both changes would be the same.
+        device.renews = true;
+        let device = &*device;
+        let mut group = device.create_group(channel, epoch, readers.head).unwrap();
+        let others = |d: &PublicKey| (*d != whom).then(|| last(d)).flatten();
+        let started = device.reconcile(&mut group, &readers, &others, true);
+        let started = started.unwrap().unwrap();
+        group.merge_own_commit(device).unwrap();
+        let mut both = vec![];
+        for _ in 0..2 {
+            let adds = device.reconcile(&mut group, &readers, &last, false);
+            both.push(adds.unwrap().unwrap());
+            group.discard_own_commit(device).unwrap();
+        }
+        group.delete(device).unwrap();
+        let start = submit(epoch, started.commit.clone(), &started);
+        let misled = submit(epoch + 1, both[0].commit.clone(), &both[1]);
+        self.order(n, &start)?;
+        if misleads {
+            self.order(n, &misled)?;
+        }
+        Ok(())
+    }
+
+    /// The breaker `n` goes by another identity key from now on.
+    fn rename(&mut self, n: usize) {
+        use moose_core::identity::{issue_device_certificate, rotate_identity};
+        let log = self.apps[0].community.as_ref().unwrap();
+        let (sequence, head) = (log.head_sequence + 1, log.head_hash);
+        if self.server.entry.0 >= sequence {
+            // The apps haven't heard of the last one yet.
+            return;
+        }
+        let (at, new) = (self.now / 1000, SigningKey::generate());
+        let keys = &mut self.apps[n].keys;
+        let certificate = issue_device_certificate(&new, keys.device.public(), "Laptop", at);
+        let rotated = rotate_identity(&self.recovery[&n], &keys.document, &new, &certificate, at);
+        let (statement, document) = rotated.unwrap();
+        let change = Change::RotateIdentity(pb::RotateIdentity {
+            statement: Some(statement),
+            new_document: Some(document.clone()),
+        });
+        let entry = moose_core::community::sign_entry(&new, sequence, Some(head), at, change);
+        let (old, renamed) = (keys.identity.public(), new.public());
+        (keys.identity, keys.document, keys.certificate) = (new, document, certificate);
+        for commit in &mut self.server.commits {
+            if commit.sent_by == old.to_vec() {
+                commit.sent_by = renamed.to_vec();
+            }
+        }
+        self.server.entry = (sequence, n);
+        self.appended(entry);
+    }
+
+    fn starts(&mut self, n: usize) {
+        let (withholds, spares) = match self.s.how {
+            Break::Start { withholds, spares } => (withholds, spares),
+            _ => (false, false),
+        };
+        let how = self.how(n);
+        let leaves_out = how == Break::LeaveOut;
+        let own = matches!(how, Break::Falsely | Break::Mixed);
+        let last = self.server.epoch - 1;
+        let unreadable_at = (how == Break::Falsely).then_some(last);
+        if unreadable_at.is_some_and(|at| {
+            self.server.complained.contains(&at) || self.breakers().contains(&self.server.sent[&at])
+        }) {
+            return self.put(self.now + 200, What::Breaks(n));
+        }
+        if !leaves_out && !own && !self.breaks.is_multiple_of(2) {
             self.breaks += 1;
             self.put(self.now + 20_000, What::Breaks(n));
             return self.feed(n);
         }
         let readers = self.apps[0].current_readers(self.channel).unwrap();
         let epoch = self.server.epoch;
+        let one = self.apps[1].device.device_key();
         let packages = |d: &PublicKey| {
             let (_, last) = self.server.packages.get(d.as_bytes().as_slice())?;
-            Some(last.clone())
+            (!leaves_out || *d == one).then(|| last.clone())
         };
+        let owner = packages(&self.apps[0].device.device_key());
         let device = &mut self.apps[n].device;
         (device.renews, device.withholds) = (true, withholds);
+        device.spares = owner.filter(|_| spares).into_iter().collect();
         let group = device.create_group(self.channel, epoch, readers.head);
         let mut group = group.unwrap();
         let commit = device.reconcile(&mut group, &readers, &packages, true);
@@ -803,12 +1390,13 @@ impl World {
             welcome: commit.welcome.unwrap(),
             tree: commit.tree.unwrap(),
             head_sequence: readers.head.sequence,
+            unreadable_at,
             ..Default::default()
         };
         let wait = match self.order(n, &submit) {
             Ok(_) => 20_000,
             // Of a group that somebody just started.
-            Err((_, wait)) => wait,
+            Err((_, wait)) => wait.max(50),
         };
         self.breaks += usize::from(wait == 20_000);
         self.put(self.now + wait, What::Breaks(n));
@@ -911,6 +1499,10 @@ impl World {
                 }
             }
             What::Returns(n) => self.returns(n),
+            What::Enters => {
+                self.feed(1);
+                self.put(at + self.s.entries, What::Enters);
+            }
             What::Writes => {
                 let honest = self.honest();
                 let by = random_below(honest as u64) as usize;
@@ -963,6 +1555,7 @@ impl World {
             e.set_time(self.now);
             (e.signed_in, e.names_key_looked) = (true, true);
             (e.presence_known, e.published) = (true, true);
+            e.packages_dated = Some((0, u64::MAX));
             e.sync_slot(self.channel);
             e.pump();
             self.back.insert(n, self.now);
@@ -1013,12 +1606,10 @@ struct Told {
     breaks: usize,
     /// New groups, the breakers' own too.
     starts: usize,
-    /// Every breaker was named to the owner, and nobody to anybody else.
-    named: bool,
-    /// To how many somebody was named.
-    named_by: usize,
-    /// Somebody who broke nothing was named to anybody.
-    wronged: bool,
+    /// Whether the owner was told that the group keeps breaking, and how many
+    /// apps told their person.
+    told_owner: bool,
+    told: usize,
     /// How often the first app was back, and the longest it was out.
     outs: usize,
     out_ms: u64,
@@ -1034,6 +1625,9 @@ fn broken(s: Setting) -> Told {
     w.put(w.now, What::Writes);
     for n in w.breakers() {
         w.put(w.now + 5_000 + random_below(3_000), What::Breaks(n));
+    }
+    if s.entries > 0 {
+        w.put(w.now + s.entries, What::Enters);
     }
     for n in s.online..w.apps.len() {
         w.put(w.now, What::Returns(n));
@@ -1055,6 +1649,22 @@ fn broken(s: Setting) -> Told {
     let mut sent: Vec<u64> = texts.iter().map(|t| until(t.stored, t)).collect();
     sent.sort_unstable();
     let late = texts.iter().filter(|t| read(t).is_none()).count();
+    if w.trace {
+        for t in texts.iter().filter(|t| until(t.stored, t) > 60_000) {
+            let (at, waited) = (t.at - w.began(), until(t.stored, t));
+            println!("{at:8} {} wrote, stored after {waited} ms", t.by);
+        }
+        for t in texts.iter().filter(|t| read(t).is_none()) {
+            let lacks = (0..honest).filter(|n| *n != t.by && !t.heard.contains_key(n));
+            let lacks: Vec<_> = lacks.collect();
+            println!(
+                "{:8} {} wrote, stored {:?}: unread by {lacks:?}",
+                t.at - w.began(),
+                t.by,
+                t.stored.map(|at| at - w.began())
+            );
+        }
+    }
     let told = Told {
         sent_ms: *sent.last().unwrap(),
         middle_ms: sent[sent.len() / 2],
@@ -1068,27 +1678,49 @@ fn broken(s: Setting) -> Told {
         starts_back: w.starts_back,
         breaks: w.breaks,
         starts: w.starts.len(),
-        named: {
-            let breaking = w.breakers().take(s.breakers - usize::from(s.fed));
-            let who = breaking.map(|n| (0, w.apps[n].identity()));
-            who.collect::<BTreeSet<_>>() == w.named
-        },
-        named_by: {
-            let to: BTreeSet<_> = w.named.iter().map(|(n, _)| n).collect();
-            to.len()
-        },
-        wronged: {
-            let who: BTreeSet<_> = w.breakers().map(|n| w.apps[n].identity()).collect();
-            w.named.iter().any(|(_, by)| !who.contains(by))
-        },
+        told_owner: w.told.contains(&0),
+        told: w.told.len(),
         outs: w.outs.len(),
         out_ms: (w.outs.iter().copied())
             .chain(w.out_since.map(|since| end - since))
             .max()
             .unwrap_or(0),
     };
+    if s.entries > 0 || w.counts {
+        let mut waited = w.followed.clone();
+        waited.extend(w.server.unfollowed.iter().map(|(_, at, _)| end - at));
+        waited.sort_unstable();
+        let (all, now) = (waited.len(), w.now);
+        let left = |of| {
+            (0..honest)
+                .filter(|n| World::standing(of, *n, now) <= 2.0)
+                .count()
+        };
+        println!(
+            "  {all} entries, followed after {:.1} s in the middle and {:.1} s at most; {} changes refused of those who broke nothing; at the end {} of {honest} may make changes, {} start groups; new groups after {:?} s",
+            waited.get(all / 2).map_or(0.0, |ms| *ms as f64 / 1e3),
+            waited.last().map_or(0.0, |ms| *ms as f64 / 1e3),
+            w.honest_refused,
+            left(&w.server.faults),
+            left(&w.server.complaints),
+            w.starts
+                .iter()
+                .map(|at| at.saturating_sub(end - s.minutes * 60_000) / 1000)
+                .collect::<Vec<_>>(),
+        );
+    }
+    let of_keys = |(id, kind): (u64, pb::content::Kind)| {
+        let told = matches!(kind, pb::content::Kind::KeysTold(_));
+        told.then(|| w.server.messages[id as usize - 1].envelope.len())
+    };
+    let of_keys: Vec<usize> = w.controls(0).into_iter().filter_map(of_keys).collect();
     println!(
-        "{s:?}\n  {} breaks, {} new groups, {} MB sent and fetched; {} texts: {} changes refused as too many, {} for their size; waited {:.1} s in the middle, {:.1} s at most, {:.1} s to be read by all; not sent {}, not read by all {late}; the first out {} times, {:.1} s at most; {} came back, in {:.1} s at most, and started {} groups; {:?}",
+        "  keys told {} times, {} bytes to all",
+        of_keys.len(),
+        of_keys.iter().sum::<usize>() * w.apps.len()
+    );
+    println!(
+        "{s:?}\n  {} breaks, {} new groups, {} MB sent and fetched; {} texts: {} changes refused as too many, {} for their size; waited {:.1} s in the middle, {:.1} s at most, {:.1} s to be read by all; not sent {}, not read by all {late}; the first out {} times, {:.1} s at most; {} came back, in {:.1} s at most, and started {} groups; {} apps told; {:?}",
         w.breaks,
         w.starts.len(),
         w.bytes / 1_000_000,
@@ -1104,6 +1736,7 @@ fn broken(s: Setting) -> Told {
         w.returns.len(),
         told.back_ms as f64 / 1e3,
         told.starts_back,
+        told.told,
         started.elapsed()
     );
     told
@@ -1112,6 +1745,112 @@ fn broken(s: Setting) -> Told {
 fn number(name: &str, or: u64) -> u64 {
     let set = std::env::var(name).ok().and_then(|v| v.parse().ok());
     set.unwrap_or(or)
+}
+
+/// Two people open the app while the server takes the conversation over and
+/// has no key packages of theirs. Neither can add the other, so each starts the
+/// group anew; that ends once the server takes their packages.
+#[test]
+fn two_whose_key_packages_came_late_end_in_one_group() {
+    for _ in 0..5 {
+        two_come_late();
+    }
+}
+
+fn two_come_late() {
+    let mut w = World::new(Setting::of(3, 0, Break::Each, 0));
+    let channel = w.channel;
+    w.server.packages.clear();
+    // Somebody else's group, who is gone by then.
+    w.away.extend([0, 1]);
+    w.apps[2].send_text(channel, "hello", w.now);
+    w.apps[2].sync_slot(channel);
+    w.apps[2].pump();
+    w.after(2);
+    w.run(60_000);
+    assert_eq!(w.starts.len(), 1);
+    w.returns(2);
+    // And never comes back.
+    w.what.insert(w.count, What::Tick(2));
+    // Each leaves the others the first minute to add it.
+    let moves_ms = 180_000;
+    w.server.moving = w.now + moves_ms;
+    for n in 0..2 {
+        w.away.remove(&n);
+        w.apps[n].set_time(w.now);
+        w.apps[n].published = false;
+        w.apps[n].publish_once_listed();
+        w.apps[n].sync_slot(channel);
+        w.apps[n].pump();
+        w.after(n);
+    }
+    w.run(moves_ms);
+    let apart = w.starts.len();
+    assert!(apart > 2, "each took the other's place");
+    let waited = w.now;
+    while w.server.packages.len() < 2 {
+        assert!(w.now < waited + 100_000, "no packages came");
+        w.run(100);
+    }
+    let there = w.starts.len();
+    w.run(120_000);
+    println!("{apart} starts, {} after", w.starts.len() - there);
+    assert!(w.starts.len() <= there + 1);
+    for by in 0..2 {
+        let (at, body) = (w.now, format!("from {by}"));
+        w.apps[by].send_text(channel, &body, at);
+        let (stored, heard) = (None, BTreeMap::new());
+        w.texts.push(Text {
+            body,
+            at,
+            by,
+            stored,
+            heard,
+        });
+        w.after(by);
+        w.run(10_000);
+        assert!(w.texts[by].heard.contains_key(&(1 - by)), "from {by}");
+    }
+}
+
+/// The packages of somebody away for weeks ran out, and the others found so
+/// again and again. They let that person in as they come back, who starts no
+/// group: many may only read.
+#[test]
+fn who_is_back_after_weeks_is_let_in_within_seconds() {
+    for members in [3, 70] {
+        let mut w = World::new(Setting {
+            online: 3,
+            ..Setting::of(members, 0, Break::Each, 0)
+        });
+        let channel = w.channel;
+        let back = w.apps[2].device.device_key();
+        let ran_out = (vec![], b"ran out".to_vec());
+        w.server.packages.insert(back.to_vec(), ran_out);
+        w.returns(2);
+        // Only as this test says.
+        w.what.insert(w.count, What::Tick(2));
+        w.apps[0].send_text(channel, "hello", w.now);
+        for n in 0..2 {
+            w.apps[n].sync_slot(channel);
+            w.apps[n].pump();
+            w.after(n);
+            w.run(70_000);
+        }
+        for n in 0..2 {
+            let entry = w.apps[n].unclaimable.entry(back).or_default();
+            (entry.at, entry.times) = (w.now, 8);
+        }
+        let (starts, epoch) = (w.starts.len(), w.server.epoch);
+        w.returns(2);
+        w.apps[2].published = false;
+        w.apps[2].publish_once_listed();
+        w.apps[2].pump();
+        w.after(2);
+        w.run(5_000);
+        assert!(!w.back.contains_key(&2), "{members}: still out");
+        assert_eq!((w.starts.len(), w.server.epoch), (starts, epoch + 1));
+    }
 }
 
 /// `MEMBERS=30 ONLINE=30 BREAKERS=2 HOW=each RETURNING=5 cargo test … -- --ignored`
@@ -1123,17 +1862,23 @@ fn how_long_texts_wait_while_a_group_is_broken_all_the_time() {
         Ok("out") => Break::TakeOut,
         Ok("start") => Break::Start {
             withholds: number("WITHHOLDS", 1) == 1,
+            spares: number("SPARES", 0) == 1,
         },
+        Ok("leave") => Break::LeaveOut,
+        Ok("falsely") => Break::Falsely,
+        Ok("mixed") => Break::Mixed,
+        Ok("tricks") => Break::Tricks,
         Ok("blind") => Break::Blind(number("EVERY_MS", 300)),
         _ => Break::Each,
     };
     broken(Setting {
         online: number("ONLINE", members as u64) as usize,
         managing: number("MANAGING", 0) == 1,
-        paced: number("PACED", 1) == 1,
         returning: number("RETURNING", 0) as usize,
         fed: number("FED", 0) == 1,
         listing: number("LISTING", 0) == 1,
+        holding: number("HOLDING", 0) == 1,
+        entries: number("ENTRIES_MS", 0),
         page: number("PAGE", PAGE_BYTES as u64) as usize,
         calm: number("CALM", 0),
         ..Setting::of(
@@ -1166,40 +1911,87 @@ fn a_member_who_breaks_a_group_has_no_way_round_the_bound() {
             ..Setting::of(12, 1 + usize::from(fed), Break::Each, 10)
         });
         assert!(told.sent_ms <= 90_000, "a text waited {} ms", told.sent_ms);
-        assert!(told.named);
+        assert!(told.told_owner);
     }
 }
 
 /// As a new group's first commit is where the group is large.
 #[test]
 fn a_group_whose_commits_are_a_page_each_is_started_once_for_each_break() {
-    for paced in [true, false] {
-        let told = broken(Setting {
-            page: 1,
-            paced,
-            ..Setting::of(12, 1, Break::Each, 10)
-        });
-        // Every second break is a new group itself.
-        let most = told.breaks + told.breaks.div_ceil(2) + 1;
-        assert!(told.breaks > 1 && told.starts <= most, "{}", told.starts);
-        assert!(!paced || told.sent_ms <= 45_000, "{} ms", told.sent_ms);
-        assert!(told.named);
-    }
+    let told = broken(Setting {
+        page: 1,
+        ..Setting::of(12, 1, Break::Each, 10)
+    });
+    // Every second break is a new group itself.
+    let most = told.breaks + told.breaks.div_ceil(2) + 1;
+    assert!(told.breaks > 1 && told.starts <= most, "{}", told.starts);
+    assert!(told.sent_ms <= 45_000, "{} ms", told.sent_ms);
+    assert!(told.told_owner);
 }
 
 /// What breaks a group may show only at a later change of somebody else.
 #[test]
-fn who_starts_groups_that_break_later_is_named_and_nobody_else() {
-    for (members, withholds) in [(5, true), (12, true), (12, false)] {
+fn groups_that_break_later_are_told_by_every_app_that_meets_it() {
+    for (members, withholds, spares) in [
+        (5, true, false),
+        (12, true, false),
+        (12, true, true),
+        (12, false, false),
+    ] {
+        let how = Break::Start { withholds, spares };
         let told = broken(Setting {
             calm: 5,
-            ..Setting::of(members, 1, Break::Start { withholds }, 6)
+            ..Setting::of(members, 1, how, 6)
         });
         assert!(told.breaks > 10, "{} breaks", told.breaks);
-        assert_eq!((told.never, told.unread, told.wronged), (0, 0, false));
+        assert_eq!((told.never, told.unread), (0, 0));
         assert!(told.sent_ms <= 45_000, "a text waited {} ms", told.sent_ms);
-        // Every app is told who sent what, and sees it by itself.
-        assert_eq!(told.named_by, if withholds { members - 1 } else { 0 });
+        let met = members - 1 - usize::from(spares);
+        assert_eq!(told.told, if withholds { met } else { 0 });
+    }
+}
+
+/// The one who isn't left out sees nothing wrong.
+#[test]
+fn groups_without_most_members_are_told_by_each_of_those() {
+    for members in [5, 12] {
+        let told = broken(Setting {
+            calm: 5,
+            ..Setting::of(members, 1, Break::LeaveOut, 6)
+        });
+        assert!(told.breaks > 10, "{} breaks", told.breaks);
+        assert_eq!((told.never, told.unread), (0, 0));
+        assert!(told.sent_ms <= 45_000, "a text waited {} ms", told.sent_ms);
+        assert_eq!(told.told, members - 2);
+    }
+}
+
+/// Whatever they do so that it shows only later, or elsewhere.
+#[test]
+fn tricks_delay_texts_and_stop_none() {
+    let told = broken(Setting {
+        calm: 5,
+        ..Setting::of(12, 4, Break::Tricks, 6)
+    });
+    assert!(told.breaks > 20, "{} breaks", told.breaks);
+    assert!(told.told_owner);
+    assert_eq!(told.never, 0);
+    assert!(told.sent_ms <= 45_000, "a text waited {} ms", told.sent_ms);
+}
+
+/// In a group too large to bound every change, those others can't read are,
+/// and complaints with them.
+#[test]
+fn a_member_who_breaks_a_larger_group_soon_can_no_more() {
+    for how in [Break::Each, Break::Falsely] {
+        let told = broken(Setting {
+            online: 8,
+            entries: 60_000,
+            ..Setting::of(42, 1, how, 10)
+        });
+        assert!(told.breaks > 0 && told.starts <= 11, "{}", told.starts);
+        assert_eq!(told.never, 0);
+        assert!(told.sent_ms <= 60_000, "a text waited {} ms", told.sent_ms);
     }
 }
 
@@ -1209,4 +2001,792 @@ fn someone_taken_out_again_and_again_is_back_within_seconds_each_time() {
     assert!(told.outs > 5, "back {} times", told.outs);
     assert!(told.out_ms <= 45_000, "out for {} ms", told.out_ms);
     assert!(told.sent_ms <= 90_000, "a text waited {} ms", told.sent_ms);
+}
+
+impl World {
+    fn quiet(members: usize) -> Setting {
+        Setting::of(members, 0, Break::Each, 0)
+    }
+
+    /// The app `n` is let into a group that all seem to be in and nobody else
+    /// is, at the step where the others are.
+    fn stands_apart(&mut self, n: usize) {
+        let (channel, epoch) = (self.channel, self.server.epoch);
+        let e = &mut self.apps[n];
+        let readers = e.current_readers(channel).unwrap();
+        let slot = e.slots.get_mut(&channel).unwrap();
+        let old = slot.group.take().unwrap();
+        assert_eq!(old.epoch(), epoch);
+        let mut keys = old.channel_keys(channel);
+        keys.retain(|k| k.epoch < epoch);
+        old.delete(&e.device).unwrap();
+        let last = |d: &PublicKey| {
+            let (_, last) = self.server.packages.get(d.as_bytes().as_slice())?;
+            Some(last.clone())
+        };
+        let device = &e.device;
+        let mut group = device
+            .create_group(channel, epoch - 1, readers.head)
+            .unwrap();
+        let adds = device.reconcile(&mut group, &readers, &last, true);
+        adds.unwrap().unwrap();
+        group.merge_own_commit(device).unwrap();
+        group.adopt_channel_keys(channel, keys);
+        assert_eq!(group.epoch(), epoch);
+        slot.alone_with = Some(crate::place::AloneWith::nobody(group.start()));
+        slot.group = Some(group);
+        e.stands_in_another(channel, channel);
+        self.notes_key(n);
+    }
+
+    /// Keeps under which entry the key was made that the app `n` seals with.
+    fn notes_key(&mut self, n: usize) {
+        let slot = self.apps[n].slots.get(&self.channel);
+        let group = slot.and_then(|s| s.group.as_ref());
+        let key = group.and_then(|g| Some((g.key_now(self.channel)?, g.head()?.sequence)));
+        if let Some((key, head)) = key {
+            self.made.entry(key).or_insert(head);
+        }
+    }
+
+    /// The server is put back to where the group had made so many steps less, but
+    /// for what was written.
+    fn put_back(&mut self, steps: u64) {
+        let s = &mut self.server;
+        s.epoch = s.start.max(s.epoch.saturating_sub(steps));
+        let epoch = s.epoch;
+        s.commits.retain(|c| c.epoch < epoch);
+        s.welcomes.retain(|of, _| *of < epoch);
+        s.head = s.commits.last().map_or(0, |c| c.head_sequence);
+        (s.lease, s.started) = (None, None);
+    }
+
+    fn writes(&mut self, by: usize, body: &str) {
+        self.apps[by].send_text(self.channel, body, self.now);
+        self.texts.push(Text {
+            body: body.into(),
+            at: self.now,
+            by,
+            stored: None,
+            heard: BTreeMap::new(),
+        });
+        self.after(by);
+    }
+
+    /// The app `n` is opened again, and has the log's entries since.
+    fn is_back(&mut self, n: usize) {
+        let log = self.apps[0].log.clone();
+        let known = self.apps[n].log.len();
+        for entry in &log[known..] {
+            self.apps[n].take_entry(entry);
+        }
+        self.returns(n);
+    }
+
+    /// The app `n` is closed from now on.
+    fn closes(&mut self, n: usize) {
+        let next = self.count + 1;
+        self.returns(n);
+        // Only as a test says.
+        self.what.insert(next, What::Tick(n));
+    }
+
+    /// It was closed, and is opened for good; or only its line was gone.
+    fn opens(&mut self, n: usize, closed: bool) {
+        if closed {
+            let e = &mut self.apps[n];
+            let state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+            for ch in e.channels.values_mut() {
+                (ch.stays, ch.telling) = Default::default();
+            }
+            e.told = Default::default();
+            e.restore_stays(&state.channel_stays);
+        }
+        let next = self.count + 1;
+        self.is_back(n);
+        self.what.insert(next, What::Tick(n));
+    }
+
+    /// The others take the place of a group that one stands apart from.
+    fn come_together(&mut self) {
+        let epoch = self.server.epoch;
+        while self.server.epoch == epoch {
+            // Nothing may follow an entry that adds no device.
+            self.feed(0);
+            let until = self.now + 180_000;
+            while self.server.epoch == epoch && self.now < until {
+                self.run(100);
+            }
+        }
+    }
+
+    /// The member of the app `n` says these things of keys at once, if it is in
+    /// the group.
+    fn says(&mut self, n: usize, kinds: impl IntoIterator<Item = pb::content::Kind>) -> bool {
+        let (channel, epoch) = (self.channel, self.server.epoch);
+        for kind in kinds {
+            let e = &self.apps[n];
+            let group = e.slots[&channel].group.as_ref();
+            let Some(group) = group.filter(|g| g.epoch() == epoch) else {
+                return false;
+            };
+            let content = pb::Content { kind: Some(kind) };
+            // Not while its group forms anew.
+            let Ok(envelope) = e.device.seal(group, content, None, e.now) else {
+                return false;
+            };
+            let said = pb::SendMessage {
+                channel,
+                epoch,
+                envelope,
+                control: true,
+                ..Default::default()
+            };
+            self.answer(n, Request::SendMessage(said));
+        }
+        true
+    }
+
+    /// The keys the app `n` had where it stood, up to now.
+    fn keys_of(&self, n: usize) -> Vec<pb::EpochKey> {
+        let group = self.apps[n].slots[&self.channel].group.as_ref().unwrap();
+        let own = |epoch| group.own_keys(self.channel, epoch).into_iter();
+        let key = |epoch| {
+            own(epoch).map(move |key| pb::EpochKey {
+                epoch,
+                key: key.to_vec(),
+            })
+        };
+        (0..=self.server.epoch).flat_map(key).collect()
+    }
+
+    /// Something else is said that isn't shown, so many times.
+    fn much_is_said(&mut self, times: usize) {
+        (0..times).for_each(|_| self.stores_unread(true));
+    }
+
+    /// Something is stored that no key opens, marked as if one did.
+    fn stores_made_up(&mut self) {
+        self.stores_unread(false);
+    }
+
+    fn stores_unread(&mut self, control: bool) {
+        let id = self.server.messages.len() as u64 + 1;
+        let epoch = self.server.epoch;
+        let envelope = pb::Envelope {
+            group_id: self.channel.to_be_bytes().to_vec(),
+            epoch,
+            nonce: moose_core::keys::random_bytes::<24>().to_vec(),
+            ciphertext: vec![1; 600],
+            key_mark: moose_core::keys::random_bytes::<32>().to_vec(),
+        };
+        let stored = pb::StoredMessage {
+            id,
+            channel: self.channel,
+            epoch,
+            envelope: envelope.encode_to_vec(),
+            server_time: self.now / 1000,
+            control,
+            ..Default::default()
+        };
+        self.server.messages.push(stored.clone());
+        self.tell_all(E::Message(stored));
+    }
+
+    /// What the control messages say that `reader` can open.
+    fn controls(&self, reader: usize) -> Vec<(u64, pb::content::Kind)> {
+        let group = self.apps[reader].slots[&self.channel].group.as_ref();
+        let opened = |m: &pb::StoredMessage| {
+            let opened = group?.open(&m.envelope).ok()?;
+            Some((m.id, opened.content.kind?))
+        };
+        let control = self.server.messages.iter().filter(|m| m.control);
+        control.filter_map(opened).collect()
+    }
+
+    /// How many messages told keys, and asked for some.
+    fn told_and_asked(&self, reader: usize) -> (usize, usize) {
+        let kinds = self.controls(reader);
+        let told = |(_, k): &&(u64, _)| matches!(k, pb::content::Kind::KeysTold(_));
+        let asked = |(_, k): &&(u64, _)| matches!(k, pb::content::Kind::KeysWanted(_));
+        let count = |of: &dyn Fn(&&(u64, pb::content::Kind)) -> bool| {
+            kinds.iter().filter(|k| of(k)).count()
+        };
+        (count(&told), count(&asked))
+    }
+
+    fn unread(&self) -> Vec<(String, Vec<usize>)> {
+        let lacks = |t: &Text| {
+            let all = (0..self.apps.len()).filter(|n| *n != t.by && !t.heard.contains_key(n));
+            (t.body.clone(), all.collect::<Vec<_>>())
+        };
+        let all = self.texts.iter().map(lacks);
+        all.filter(|(_, n)| !n.is_empty()).collect()
+    }
+}
+
+/// One app writes in a group of its own, and so do the others in theirs. One of
+/// them is away meanwhile, and one comes back only once all is told.
+#[test]
+fn what_was_written_apart_is_read_by_all_once_they_are_together() {
+    for members in [3, 6, 12] {
+        let mut w = World::new(World::quiet(members));
+        w.settle();
+        let away = members - 1;
+        w.returns(away);
+        // Only as this test says.
+        w.what.insert(w.count, What::Tick(away));
+        w.stands_apart(1);
+        w.writes(1, "apart");
+        w.run(2_000);
+        w.writes(0, "together");
+        w.run(2_000);
+        assert!(w.unread().len() == 2);
+        // Nothing shows it before the group changes, as for a device that
+        // somebody lists.
+        let epoch = w.server.epoch;
+        while w.server.epoch == epoch {
+            w.feed(0);
+            w.run(180_000);
+        }
+        w.unread().iter().for_each(|(_, n)| assert_eq!(n, &[away]));
+        w.is_back(away);
+        w.run(90_000);
+        assert_eq!(w.unread(), []);
+        let (told, asked) = w.told_and_asked(0);
+        // A few for each text: each believes half of the others.
+        assert!(
+            (1..=6).contains(&told) && asked <= 16,
+            "{told} told, {asked} asked"
+        );
+    }
+}
+
+/// Whoever was apart closes the app before the key is told, or as it is; or only
+/// the line is gone.
+#[test]
+fn a_key_is_told_however_long_after() {
+    const DAY_MS: u64 = 86_400_000;
+    for (away_ms, closed, telling) in [
+        (7_200_000, true, false),
+        (7_200_000, false, true),
+        (3 * DAY_MS, true, true),
+        (3 * DAY_MS, false, false),
+    ] {
+        let mut w = World::new(World::quiet(3));
+        w.settle();
+        w.stands_apart(1);
+        w.writes(1, "apart");
+        w.run(2_000);
+        w.come_together();
+        let telling_now = |w: &World| {
+            let said = |o: &crate::Outgoing| matches!(o, crate::Outgoing::Control(_));
+            w.apps[1].channels[&w.channel].outbox.iter().any(said)
+        };
+        let until = w.now + 60_000;
+        let mut due = false;
+        while !(due && (!telling || telling_now(&w))) {
+            assert!(w.now < until, "nothing to tell");
+            w.run(1);
+            due |= w.apps[1].told_keys_wakeup().is_some();
+        }
+        w.closes(1);
+        w.run(away_ms);
+        assert_eq!(w.unread(), [("apart".into(), vec![0, 2])]);
+        w.opens(1, closed);
+        w.run(120_000);
+        assert_eq!(w.unread(), [], "{away_ms} {closed} {telling}");
+    }
+}
+
+/// And whoever is back, when nobody else is there who could tell it.
+#[test]
+fn who_was_away_as_a_key_was_told_reads_the_text_once_somebody_has_it() {
+    for closed in [false, true] {
+        let mut w = World::new(World::quiet(4));
+        w.settle();
+        w.stands_apart(1);
+        w.writes(1, "apart");
+        w.run(2_000);
+        assert_eq!(w.unread(), [("apart".into(), vec![0, 2, 3])]);
+        w.closes(3);
+        w.come_together();
+        w.run(120_000);
+        assert_eq!(w.unread(), [("apart".into(), vec![3])]);
+        w.much_is_said(120);
+        (0..3).for_each(|n| w.closes(n));
+        w.opens(3, closed);
+        w.run(65 * 60_000);
+        assert_eq!(w.unread(), [("apart".into(), vec![3])]);
+        (0..3).for_each(|n| w.opens(n, closed));
+        w.run(120_000);
+        assert_eq!(w.unread(), [], "{closed}");
+    }
+}
+
+/// By telling its key among many others, so that those who have it are silent
+/// and those who lack it can't keep it; before they can try it, and whenever
+/// somebody asks, from more than one device. Where not all may read it, by
+/// telling it only those who have it.
+#[test]
+fn nobody_hides_what_was_written_apart() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        AmongOthers,
+        ToWhoHasIt,
+        PastTheMost,
+        AfterBrokenBoxes,
+    }
+    use Way::*;
+    for way in [AmongOthers, ToWhoHasIt, PastTheMost, AfterBrokenBoxes] {
+        let history = way == AmongOthers;
+        let mut w = World::new(Setting {
+            history,
+            ..World::quiet(7)
+        });
+        w.settle();
+        w.stands_apart(1);
+        w.writes(1, "apart");
+        w.run(2_000);
+        let mut right = w.keys_of(1);
+        let (right, before) = (right.pop().unwrap(), right.pop().unwrap());
+        let made_up = |_| pb::EpochKey {
+            epoch: right.epoch,
+            key: moose_core::keys::random_bytes::<32>().to_vec(),
+        };
+        let hide = |w: &mut World, by: usize| {
+            let readers = w.apps[by].current_readers(w.channel).unwrap();
+            let mut holders: Vec<PublicKey> = readers.devices.into_keys().collect();
+            if way == ToWhoHasIt {
+                holders = [1, 5, 6].map(|n| w.apps[n].device.device_key()).to_vec();
+            }
+            let mut keys: Vec<_> = (1..64).map(made_up).collect();
+            let mut first = pb::KeysTold::default();
+            let step = |k: &pb::EpochKey| (k.epoch, k.key.as_slice().try_into().unwrap());
+            let to: Vec<_> = holders.iter().map(|holder| (*holder, 0)).collect();
+            let mut sealed = moose_core::told::seal(&[step(&before), step(&right)], &to).0;
+            if way == AmongOthers {
+                keys.push(right.clone());
+            } else {
+                first.sealed = vec![sealed.clone()];
+            }
+            if way == AfterBrokenBoxes {
+                for holder in &holders {
+                    let mut broken = [7; 38];
+                    broken[..6].copy_from_slice(&holder.as_bytes()[..6]);
+                    let to = &mut sealed.steps[0].to;
+                    (0..4).for_each(|_| drop(to.splice(..0, broken)));
+                }
+                first.sealed = vec![sealed];
+            }
+            if matches!(way, AmongOthers | PastTheMost) {
+                first.keys = keys;
+            }
+            let more = (0..2).map(|_| pb::KeysTold {
+                keys: (0..64).map(made_up).collect(),
+                ..Default::default()
+            });
+            let kinds = [first].into_iter().chain(more);
+            w.says(by, kinds.map(pb::content::Kind::KeysTold))
+        };
+        assert!([5, 6].map(|by| hide(&mut w, by)) == [true; 2]);
+        w.come_together();
+        let mut hidden = [0; 2];
+        let end = w.now + 120_000;
+        while w.now < end {
+            let (_, asked) = w.told_and_asked(5);
+            for (n, hidden) in hidden.iter_mut().enumerate() {
+                if *hidden <= asked && hide(&mut w, 5 + n) {
+                    *hidden = asked + 1;
+                }
+            }
+            w.run(50);
+        }
+        assert!(hidden.iter().all(|n| *n > 0));
+        let honest = |(_, n): &(String, Vec<usize>)| n.iter().any(|n| *n < 5);
+        assert!(!w.unread().iter().any(honest), "{way:?}: {:?}", w.unread());
+    }
+}
+
+/// Each time for the key of another step, which those who have it tell.
+#[test]
+fn who_asks_for_many_keys_keeps_nobody_from_theirs() {
+    let mut w = World::new(World::quiet(4));
+    w.settle();
+    for _ in 0..12 {
+        w.come_together();
+        w.run(20_000);
+    }
+    w.stands_apart(1);
+    w.writes(1, "apart");
+    w.run(2_000);
+    let apart = w.keys_of(1).pop().unwrap().epoch;
+    w.closes(2);
+    w.come_together();
+    w.run(400_000);
+    w.much_is_said(120);
+    let mut keys = w.keys_of(3);
+    keys.retain(|k| k.epoch != apart);
+    assert!(keys.len() > 12, "{} keys", keys.len());
+    for key in keys.iter().cycle().take(24) {
+        let nonce = moose_core::keys::random_bytes::<24>();
+        let of = key.key.as_slice().try_into().unwrap();
+        let texts = vec![pb::MarkedText {
+            epoch: key.epoch,
+            nonce: nonce.to_vec(),
+            key_mark: moose_core::encryption::key_mark(of, &nonce)[..moose_core::told::MARK]
+                .to_vec(),
+        }];
+        let wanted = pb::KeysWanted { texts };
+        assert!(w.says(3, [pb::content::Kind::KeysWanted(wanted)]));
+        w.run(22_000);
+    }
+    assert_eq!(w.unread(), [("apart".into(), vec![2])]);
+    w.closes(3);
+    w.opens(2, true);
+    w.run(120_000);
+    assert_eq!(w.unread(), []);
+}
+
+/// As one who wrote would, so nobody sees who did.
+#[test]
+fn who_stood_apart_and_wrote_nothing_tells_the_keys_too() {
+    let mut w = World::new(World::quiet(3));
+    w.settle();
+    w.stands_apart(1);
+    w.run(2_000);
+    let key = w.keys_of(1).pop().unwrap();
+    w.come_together();
+    w.run(60_000);
+    let of = |(_, kind)| match kind {
+        pb::content::Kind::KeysTold(told) => told.keys,
+        _ => vec![],
+    };
+    assert!(w.controls(0).into_iter().flat_map(of).any(|k| k == key));
+}
+
+/// Where nobody may read what was there before them, those who were there when
+/// it was written read it all the same, and who came later gets no key of it.
+#[test]
+fn who_was_there_reads_what_was_written_apart_and_who_came_later_does_not() {
+    for newcomer in [false, true] {
+        let mut w = World::new(Setting {
+            history: false,
+            ..World::quiet(4)
+        });
+        w.settle();
+        // The next change of who reads adds a device, or takes one away.
+        while (w.apps[0].log_head() % 2 == 1) == newcomer {
+            w.feed(2);
+            w.run(30_000);
+        }
+        w.stands_apart(1);
+        w.writes(1, "apart");
+        w.run(2_000);
+        w.writes(0, "together");
+        w.run(2_000);
+        let epoch = w.server.epoch;
+        w.feed(2);
+        // What is on its way as they hear of it was told before.
+        w.run(200);
+        let before = w.server.messages.len() as u64;
+        // Also where the one who stands apart claims the change first.
+        w.run(60_000);
+        assert_eq!(w.unread(), []);
+        let told: Vec<pb::KeysTold> = (w.controls(0).into_iter())
+            .filter_map(|(id, k)| match k {
+                pb::content::Kind::KeysTold(told) if id > before => Some(told),
+                _ => None,
+            })
+            .collect();
+        // Of the steps before; those since are the newcomer's too.
+        let to_all = |t: &pb::KeysTold| t.keys.iter().any(|k| k.epoch <= epoch);
+        assert_eq!(told.iter().any(to_all), !newcomer);
+        assert_eq!(told.iter().any(|t| !t.sealed.is_empty()), newcomer);
+        let there: Vec<PublicKey> = w.apps.iter().map(|e| e.device.device_key()).collect();
+        let there = |of: &[u8]| there.iter().any(|d| d.as_bytes().starts_with(&of[..6]));
+        for told in told {
+            let steps = told.sealed.iter().flat_map(|s| &s.steps);
+            assert!(steps.flat_map(|s| s.to.chunks_exact(38)).all(there));
+        }
+    }
+}
+
+/// However many steps the group took since.
+#[test]
+fn who_was_away_reads_what_was_written_apart_after_hundreds_of_steps() {
+    let mut w = World::new(Setting {
+        history: false,
+        ..World::quiet(4)
+    });
+    w.settle();
+    w.stands_apart(1);
+    w.writes(1, "apart");
+    w.run(2_000);
+    w.closes(3);
+    let from = w.server.epoch;
+    while w.server.epoch < from + 260 {
+        w.come_together();
+    }
+    w.run(60_000);
+    assert_eq!(w.unread(), [("apart".into(), vec![3])]);
+    w.opens(3, true);
+    w.run(180_000);
+    assert_eq!(w.unread(), []);
+    nobody_was_told_too_much(&w, 2);
+}
+
+/// It may be one that somebody tells the key of, so it is asked for all the
+/// time, ever less often.
+#[test]
+fn a_text_nobody_can_open_costs_no_more_than_twice_what_is_sent_without() {
+    for members in [20, 40] {
+        let sent = |bad: usize, hours: u64| {
+            let mut w = World::new(World::quiet(members));
+            w.settle();
+            w.bytes = 0;
+            (0..bad).for_each(|_| w.stores_made_up());
+            for n in 1..8 {
+                w.writes(n, &format!("text {n}"));
+                w.feed(n);
+                w.run(60_000);
+            }
+            // Whoever was away reads it back.
+            for n in 8..12 {
+                w.closes(n);
+                w.run(10_000);
+                w.opens(n, false);
+                w.run(60_000);
+            }
+            w.run(hours * 3_600_000);
+            assert_eq!(w.unread(), []);
+            let (told, asked) = w.told_and_asked(0);
+            // What says who the sender is takes 1,128 bytes of each.
+            let of_4_kib = |m: &pb::StoredMessage| m.envelope.len() < 4_300;
+            let controls = |m: &&pb::StoredMessage| m.control;
+            assert!(w.server.messages.iter().filter(controls).all(of_4_kib));
+            println!(
+                "{members}, {bad} bad, {hours} h: {} bytes, {told} told, {asked} asked",
+                w.bytes
+            );
+            // A few each time, as each believes half of the others.
+            assert!(bad > 1 || asked <= 30, "{asked} asked");
+            w.bytes
+        };
+        let hours = number("HOURS", 6);
+        let (without, with) = (sent(0, hours), sent(1, hours));
+        assert!(with <= 2 * without, "{with} bytes, and {without} without");
+        if members == 20 {
+            // To each device for each such text, of which it is 1 KiB itself.
+            let many = sent(200, hours).saturating_sub(without) / (200 * members as u64);
+            assert!(many <= 5 * 1024, "{many} bytes");
+        }
+    }
+}
+
+/// What a member's changed app may do about keys, at random.
+fn attack(w: &mut World, by: usize) {
+    use moose_core::told::{self, MARK, Step};
+    let channel = w.channel;
+    let below = |n: usize| random_below(n as u64) as usize;
+    let made_up = |epoch: u64| (epoch, moose_core::keys::random_bytes::<32>());
+    let epoch = w.server.epoch;
+    let some_epoch = || epoch.saturating_sub(random_below(6));
+    // It has every key there is, and tells nobody by whom.
+    let all: Vec<Step> = w.made.keys().copied().collect();
+    let one = || match below(3) {
+        0 => made_up(some_epoch()),
+        _ => all[all.len().saturating_sub(1 + below(12))],
+    };
+    let texts: Vec<pb::MarkedText> = (w.server.messages.iter().rev())
+        .filter(|m| !m.control)
+        .take(40)
+        .map(|m| {
+            let e = pb::Envelope::decode(m.envelope.as_slice()).unwrap();
+            pb::MarkedText {
+                epoch: m.epoch,
+                nonce: e.nonce,
+                key_mark: e.key_mark[..MARK].to_vec(),
+            }
+        })
+        .collect();
+    let devices: Vec<PublicKey> = {
+        let readers = w.apps[by].current_readers(channel).unwrap();
+        readers.devices.keys().copied().collect()
+    };
+    let told = |told| pb::content::Kind::KeysTold(told);
+    let kind = match below(6) {
+        // The right key among many others, before or after them.
+        0 => {
+            let mut keys: Vec<Step> = (0..63).map(|_| made_up(some_epoch())).collect();
+            keys.insert(below(64), one());
+            let key = |(epoch, key): Step| pb::EpochKey {
+                epoch,
+                key: key.to_vec(),
+            };
+            told(pb::KeysTold {
+                keys: keys.into_iter().map(key).collect(),
+                ..Default::default()
+            })
+        }
+        // Sealed to some, with boxes that are of no use before the right ones.
+        1 | 2 => {
+            let sealed = (0..1 + below(3)).map(|_| {
+                let steps: Vec<Step> = (0..1 + below(4)).map(|_| one()).collect();
+                let to = (0..below(devices.len() + 1))
+                    .map(|_| (devices[below(devices.len())], below(steps.len())));
+                let to: Vec<_> = to.collect();
+                let (mut sealed, _) = told::seal(&steps, &to);
+                let i = below(sealed.steps.len());
+                let step = &mut sealed.steps[i];
+                match below(4) {
+                    0 => {
+                        let mut broken = devices[below(devices.len())].as_bytes()[..6].to_vec();
+                        broken.extend(moose_core::keys::random_bytes::<32>());
+                        step.to.splice(..0, broken);
+                    }
+                    1 if !step.to.is_empty() => {
+                        let at = below(step.to.len());
+                        step.to[at] ^= 1;
+                    }
+                    2 => {
+                        let at = below(step.key.len());
+                        step.key[at] ^= 1;
+                    }
+                    _ => {}
+                }
+                sealed
+            });
+            told(pb::KeysTold {
+                sealed: sealed.collect(),
+                ..Default::default()
+            })
+        }
+        // For what waits, or what looks much like it.
+        n => {
+            let mut wanted: Vec<_> = texts.into_iter().take(1 + below(40)).collect();
+            if n == 3 {
+                let nonce = |t: &mut pb::MarkedText| t.nonce[0] ^= 1;
+                wanted.iter_mut().for_each(nonce);
+            }
+            if n == 5 {
+                w.stores_made_up();
+            }
+            pb::content::Kind::KeysWanted(pb::KeysWanted { texts: wanted })
+        }
+    };
+    w.says(by, [kind]);
+}
+
+/// No app but `but` told a key to a device that may not have it.
+fn nobody_was_told_too_much(w: &World, but: usize) {
+    let (e, channel) = (&w.apps[0], w.channel);
+    let group = e.slots[&channel].group.as_ref().unwrap();
+    let but = w.apps[but].device.device_key();
+    let mut told_keys = 0;
+    for m in w.server.messages.iter().filter(|m| m.control) {
+        let (Ok(o), Some(&head)) = (group.open(&m.envelope), w.said_at.get(&m.id)) else {
+            continue;
+        };
+        let Some(pb::content::Kind::KeysTold(told)) = o.content.kind.filter(|_| o.device != but)
+        else {
+            continue;
+        };
+        let there = e.readers_at(channel, head).unwrap();
+        let may = |device: &PublicKey, step: (u64, [u8; 32])| {
+            let who = there.devices[device];
+            let then = e.readers_at(channel, w.made[&step]).unwrap();
+            there.history.contains(&who) || then.devices.get(device) == Some(&who)
+        };
+        for k in told.keys {
+            let step = (k.epoch, k.key.try_into().unwrap());
+            let all = there.devices.keys().filter(|d| **d != o.device);
+            all.for_each(|d| assert!(may(d, step), "{} to all", k.epoch));
+            told_keys += 1;
+        }
+        for sealed in told.sealed {
+            let held = |s: &pb::SealedStep| {
+                let of = |(epoch, key): &&(u64, [u8; 32])| {
+                    *epoch == s.epoch && moose_core::told::is_mark_of(&s.mark, key, &sealed.nonce)
+                };
+                *w.made.keys().find(of).expect("a key that some group had")
+            };
+            let steps: Vec<_> = sealed.steps.iter().map(held).collect();
+            for (i, step) in sealed.steps.iter().enumerate() {
+                for to in step.to.chunks_exact(38) {
+                    let named = |d: &&PublicKey| d.as_bytes().starts_with(&to[..6]);
+                    let device = there.devices.keys().find(named).expect("a reader");
+                    let from = steps[i..].iter();
+                    from.for_each(|step| assert!(may(device, *step), "{} to some", step.0));
+                    told_keys += 1;
+                }
+            }
+        }
+    }
+    assert!(told_keys > 0);
+}
+
+/// Whatever one member says and stores, also where the server is put back to
+/// before: what the others wrote is read by all of them who may, and no key goes
+/// to anybody who may not.
+#[test]
+fn no_attack_keeps_a_key_from_who_may_have_it_or_gives_it_to_others() {
+    let runs = number("RUNS", 6);
+    for run in 0..runs {
+        let (history, put_back) = (run % 4 == 3, run % 2 == 1);
+        let mut w = World::new(Setting {
+            history,
+            ..World::quiet(7)
+        });
+        let (away, by) = (5, 6);
+        w.settle();
+        let attacked = |w: &mut World, ms: u64| {
+            let end = w.now + ms;
+            while w.now < end {
+                attack(w, by);
+                w.run(1_000 + random_below(12_000));
+            }
+        };
+        for round in 0..3 {
+            for _ in 0..random_below(3) {
+                w.come_together();
+                attacked(&mut w, 10_000);
+            }
+            let apart = 1 + random_below(3) as usize;
+            w.stands_apart(apart);
+            w.writes(apart, &format!("apart {round}"));
+            w.run(2_000);
+            w.writes(0, &format!("together {round}"));
+            attacked(&mut w, 5_000);
+            w.closes(away);
+            let step = w.server.epoch;
+            if put_back {
+                w.put_back(1 + random_below(2));
+            }
+            if random_below(2) == 0 {
+                w.somebody_joins();
+                w.run(1_000);
+            }
+            // Nobody reads what is of a step that the group hasn't come to.
+            while w.server.epoch <= step {
+                w.come_together();
+            }
+            attacked(&mut w, 240_000);
+            w.opens(away, random_below(2) == 0);
+            attacked(&mut w, 240_000);
+            let honest = |(_, n): &(String, Vec<usize>)| n.iter().any(|n| *n != by);
+            let left: Vec<_> = w.unread().into_iter().filter(honest).collect();
+            assert_eq!(left, [], "run {run}, round {round}, {history} {put_back}");
+        }
+        nobody_was_told_too_much(&w, by);
+        let late = |t: &Text| {
+            let read = t.heard.iter().filter(|(n, _)| **n != by && **n != away);
+            read.map(|(_, at)| at - t.at).max()
+        };
+        let late = w.texts.iter().filter_map(late).max();
+        println!(
+            "run {run}: read after {} s at most",
+            late.unwrap_or(0) / 1_000
+        );
+    }
 }

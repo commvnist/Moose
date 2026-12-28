@@ -10,6 +10,7 @@ import { CLOSED, isUnread, namesClosed } from "./names";
 import { P } from "./permissions";
 import type { Action, ConversationScreen, Screen } from "./protocol";
 import { full, sentence, when } from "./dates";
+import { nameOf } from "./unnamed";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
@@ -155,14 +156,15 @@ export function GroupNameUnread({ client, group, community }: { client: Client; 
 /// For a week, that somebody started the names here anew, and who.
 const TOLD_SECONDS = 7 * 86_400;
 
-export function NamedAnew({ community }: { community: Community }) {
+/// `former`: those who aren't members any more.
+export function NamedAnew({ community, former }: { community: Community; former?: Screen["former"] }) {
   const { namedAnew } = community;
   if (!namedAnew || Date.now() / 1000 - namedAnew.at > TOLD_SECONDS) return null;
-  const by = community.members.find((m) => m.id === namedAnew.by);
+  const by = community.members.find((m) => m.id === namedAnew.by) ?? former?.[namedAnew.by];
   return (
     <p className="names-closed muted" title={full(namedAnew.at)}>
       <span>
-        {by ? <bdi>{by.nickname || by.name}</bdi> : "Someone who left"} {sentence(`started the names here anew ${when(namedAnew.at)}`)}
+        {by ? <bdi>{nameOf(by)}</bdi> : "Someone who left"} {sentence(`started the names here anew ${when(namedAnew.at)}`)}
       </span>
     </p>
   );

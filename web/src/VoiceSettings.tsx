@@ -225,7 +225,7 @@ export function VoiceSettingsSection() {
       )}
       <Choice
         label="Sound quality"
-        about="How your microphone is sent. Each hour takes a listener about 19 MB with Less data, 60 MB with Standard, 75 MB with High. Less data starts once everyone in the call has an up-to-date app."
+        about="How your microphone is sent. Each hour takes a listener about 19 MB with Less data, 60 MB with Standard, 75 MB with High."
         name="audio-quality"
         value={voice.quality}
         options={QUALITIES}

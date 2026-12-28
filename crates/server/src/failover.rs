@@ -42,8 +42,17 @@
 //! All that is for a week. From then on what this server holds stands: it
 //! tells nobody any more, gives way to no failover from before its own
 //! ([`stands`]), and takes nothing members' apps carry over from the old
-//! hub (`CommunityService::takes_lost`). It only looks whether the old hub
+//! hub (`CommunityService::refuses_lost`). It only looks whether the old hub
 //! is back ([`look`]): both go on then, and the owner is told.
+//!
+//! A move by hand has no split to settle: the old hub took it. But put back
+//! to a backup from before, that hub knows nothing of it, and whoever's app
+//! hadn't followed yet would go on there alone. So the hub it moved to tells
+//! it too, every few minutes for that week, and it takes the move where its
+//! log ends just before it ([`take_move`]).
+//!
+//! Neither is taken while the old hub, put back to a backup, still collects
+//! what changed since: whoever signed it may have been removed.
 //!
 //! A community fails over the same way, to a copy a server keeps for its
 //! hub's network, by a member with "Manage server": where a conversation
@@ -69,7 +78,7 @@ use moose_core::community::{self, Community, Side};
 use moose_core::keys::{PublicKey, Purpose};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 
 use crate::App;
 use crate::community::{CommunityService, Failure};
@@ -117,24 +126,26 @@ impl peer::Page for pb::PeerReach {
     /// Each report has a signature of 64 bytes.
     const ROWS: usize = REACH_REPORTS_BYTES / 64;
 }
-/// The most entries of a log read to settle a split; past it a copy is
-/// left as it is (a conversation's log is far smaller).
-const MAX_LOG: i64 = 200_000;
 
 fn refused(code: ErrorCode, message: &str) -> Failure {
     ApiError::new(code, message).into()
 }
 
-/// The failover move `entry` is, if it is one.
-pub fn failover_move(entry: &Signed) -> Option<(pb::CommunityEntry, pb::HubMove)> {
+/// The move `entry` is, if it is one, by a failover or by hand.
+fn hub_move(entry: &Signed) -> Option<(pb::CommunityEntry, pb::HubMove)> {
     let (decoded, _) = community::open_entry(entry).ok()?;
     match &decoded.change {
-        Some(Change::HubMove(m)) if m.reason == pb::MoveReason::Failover as i32 => {
+        Some(Change::HubMove(m)) => {
             let m = m.clone();
             Some((decoded, m))
         }
         _ => None,
     }
+}
+
+/// The failover move `entry` is, if it is one.
+pub fn failover_move(entry: &Signed) -> Option<(pb::CommunityEntry, pb::HubMove)> {
+    hub_move(entry).filter(|(_, m)| m.reason == pb::MoveReason::Failover as i32)
 }
 
 /// Answers a member's failover move submitted to `conversation`, a
@@ -706,27 +717,47 @@ pub async fn expire(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Records whether a replica's hub answered its follower: the first
-/// failure since it last answered starts the time a failover waits for,
-/// and an answer ends it. `through` is the highest message id it named when
-/// it last answered.
-pub async fn note_reachable(app: &App, id: u64, reached: bool, through: Option<u64>) {
+/// Records whether the `hub` of these replicas answered their follower, whose
+/// `token` they must still have: the
+/// first failure since it last answered starts the time a failover waits for,
+/// and an answer ends it. Each comes with the highest message id the hub named
+/// when it last answered.
+pub async fn note_reachable(
+    app: &App,
+    token: [u8; 16],
+    hub: &Host,
+    replicas: &[(u64, Option<u64>)],
+    reached: bool,
+) {
+    let ids: Vec<i64> = replicas.iter().map(|(id, _)| *id as i64).collect();
     let noted = if reached {
-        sqlx::query("UPDATE spaces SET hub_unreachable_since = NULL WHERE id = $1 AND replica")
-            .bind(id as i64)
+        sqlx::query(
+            "UPDATE spaces SET hub_unreachable_since = NULL
+             WHERE id = ANY($1) AND replica AND moved_from = $2 AND copier = $3",
+        )
+        .bind(ids)
+        .bind(hub.as_str())
+        .bind(token.as_slice())
     } else {
+        let through = replicas.iter().map(|(_, through)| *through);
+        let through: Vec<Option<i64>> = through
+            .map(|id| id.and_then(|id| i64::try_from(id).ok()))
+            .collect();
         sqlx::query(
             "UPDATE spaces SET hub_unreachable_since = coalesce(hub_unreachable_since, now()),
-                    hub_through = coalesce($2, hub_through)
-             WHERE id = $1 AND replica",
+                    hub_through = coalesce(n.through, hub_through)
+             FROM unnest($1::bigint[], $4::bigint[]) n (space, through)
+             WHERE id = n.space AND replica AND moved_from = $2 AND copier = $3",
         )
-        .bind(id as i64)
-        .bind(through.and_then(|id| i64::try_from(id).ok()))
+        .bind(ids)
+        .bind(hub.as_str())
+        .bind(token.as_slice())
+        .bind(through)
     }
     .execute(&app.pool)
     .await;
     if let Err(e) = noted {
-        tracing::warn!(error = %e, space = id, reached, "whether a replica's hub answered couldn't be noted; noted at its next answer");
+        tracing::warn!(error = %e, reached, "whether a hub of copies here answered couldn't be noted; noted at its next answer");
     }
 }
 
@@ -736,18 +767,27 @@ pub async fn note_reachable(app: &App, id: u64, reached: bool, through: Option<u
 struct Split {
     at_fork: Community,
     ours: Vec<Signed>,
+    _place: SemaphorePermit<'static>,
 }
+
+/// Splits looked at at once: each may hold a whole log, and any server a log
+/// names can have it looked at.
+static SPLITS: Semaphore = Semaphore::const_new(2);
 
 /// Where `entry`, a failover move, meets this server's copy `service`:
 /// `Ok(None)` when the copy doesn't reach the entry it built on yet.
-async fn split_of(service: &CommunityService, entry: &Signed) -> Result<Option<Split>, Failure> {
+async fn split_of(
+    app: &App,
+    service: &CommunityService,
+    entry: &Signed,
+) -> Result<Option<Split>, Failure> {
     let (decoded, _) = community::open_entry(entry).map_err(|_| ApiError::malformed())?;
     let base = decoded
         .sequence
         .checked_sub(1)
         .ok_or_else(ApiError::malformed)?;
-    let (entries, _) = service.stored_entries(0, MAX_LOG).await?;
-    let Some(at) = entries.get(base as usize) else {
+    let (at, _) = service.stored_entries(base, 1).await?;
+    let Some(at) = at.first() else {
         return Ok(None);
     };
     if community::entry_hash(at).as_slice() != decoded.previous_hash.as_slice() {
@@ -757,19 +797,28 @@ async fn split_of(service: &CommunityService, entry: &Signed) -> Result<Option<S
         )
         .into());
     }
-    let space = service.space();
-    let mut entries = entries;
-    let ours = entries.split_off(base as usize + 1);
-    // A long log takes seconds: on a thread of its own, not one that serves.
-    let at_fork = tokio::task::spawn_blocking(move || Community::replay(&entries))
-        .await
-        .map_err(|e| ServerError::Corrupt(format!("replaying space {space} stopped: {e}")))?
-        .map_err(|(i, e)| {
-            ServerError::Corrupt(format!(
-                "space {space}: stored entry {i} doesn't replay: {e}"
-            ))
-        })?;
-    Ok(Some(Split { at_fork, ours }))
+    let place = SPLITS.acquire().await.expect("never closed");
+    let through = i64::try_from(base).map_err(|_| ApiError::malformed())?;
+    let Some(at_fork) = crate::moves::replay(app, service.space(), through).await? else {
+        return Ok(None);
+    };
+    let mut ours = Vec::new();
+    loop {
+        let next = base + 1 + ours.len() as u64;
+        let (page, _) = service
+            .stored_entries(next, crate::moves::REPLAY_PAGE)
+            .await?;
+        let last = (page.len() as i64) < crate::moves::REPLAY_PAGE;
+        ours.extend(page);
+        if last {
+            break;
+        }
+    }
+    Ok(Some(Split {
+        at_fork,
+        ours,
+        _place: place,
+    }))
 }
 
 /// Stores `side` as superseding the copy `service`, and tells its members
@@ -839,13 +888,11 @@ pub(crate) async fn week_old(
     .await?)
 }
 
-/// Whether this hub's side of `split` stands whatever the rule picks: the
-/// failover that landed conversation `id` here is on it, and a week old.
+/// Whether this copy's side of `split` stands whatever the rule picks: a
+/// failover is on it, to here or away, and a week old. The server it went to
+/// may have removed since who tells of another, which this one can't know.
 async fn stands(app: &App, id: u64, split: &Split) -> Result<bool, ServerError> {
-    let landed = split.ours.iter().filter_map(failover_move).find(|(_, m)| {
-        m.space == id && Host::parse(&m.to_domain).ok().as_ref() == Some(&app.config.domain)
-    });
-    match landed {
+    match split.ours.iter().find_map(failover_move) {
         Some((entry, _)) => week_old(&app.pool, id, entry.sequence).await,
         None => Ok(false),
     }
@@ -876,7 +923,7 @@ pub(crate) fn read_told(
     let told = pb::PeerFailover::decode(body)
         .map_err(|_| crate::account::Failure::bad_request("A failover notice couldn't be read."))?;
     let entry = told.entry.clone().unwrap_or_default();
-    let named_peer = failover_move(&entry).is_some_and(|(_, m)| {
+    let named_peer = hub_move(&entry).is_some_and(|(_, m)| {
         Host::parse(&m.to_domain).ok().as_ref() == Some(peer) && m.space == told.space
     });
     let from = Host::parse(&told.from_domain).ok();
@@ -889,7 +936,7 @@ pub(crate) fn read_told(
 }
 
 /// `POST /v1/peer/failover`: a failover that landed at the sending server,
-/// settled against this server's copy.
+/// settled against this server's copy, or a move by hand it may have lost.
 pub async fn told(
     State(app): State<Arc<App>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -947,6 +994,33 @@ async fn settle_told(
     told: pb::PeerFailover,
     entry: Signed,
 ) -> Result<Response, crate::account::Failure> {
+    let answered = |f| match f {
+        Failure::Refused(e) if e.code == ErrorCode::PeerNotNamed => peer::not_named(&e.message),
+        Failure::Refused(e) => {
+            crate::account::Failure::new(StatusCode::CONFLICT, e.code, &e.message)
+        }
+        Failure::Server(e) => e.into(),
+    };
+    // Before anything else is answered: which servers keep a copy is no
+    // other's business.
+    if !service.ever_named(peer) {
+        return Err(answered(not_named_in_log()));
+    }
+    if failover_move(&entry).is_none() {
+        // Only the hub it left lets it go; a copy follows that hub's log.
+        if !replica {
+            take_move(app, service, peer, &entry)
+                .await
+                .map_err(answered)?;
+        } else if !service
+            .inspect(|state| names(state, peer))
+            .await
+            .unwrap_or(false)
+        {
+            return Err(answered(not_named_in_log()));
+        }
+        return Ok(peer::answer(pb::PeerFailoverAnswer::default()));
+    }
     if told
         .superseded
         .as_ref()
@@ -975,14 +1049,68 @@ async fn settle_told(
         told.superseded.is_none(),
     )
     .await
-    .map_err(|f| match f {
-        Failure::Refused(e) if e.code == ErrorCode::PeerNotNamed => peer::not_named(&e.message),
-        Failure::Refused(e) => {
-            crate::account::Failure::new(StatusCode::CONFLICT, e.code, &e.message)
-        }
-        Failure::Server(e) => e.into(),
-    })?;
+    .map_err(answered)?;
     Ok(peer::answer(answer))
+}
+
+/// Takes `entry`, by which a member moved this hub's `service` to `peer`,
+/// where a restore lost it here. It has to be what this hub would take from
+/// that member itself: the next entry of its own log, by somebody who may
+/// move it as that log stands, no sooner than a week after the last move, to
+/// a server the log names, and not while this hub still collects what changed
+/// since its backup (`CommunityService::take_moved_away`). Whether that server
+/// has all of it isn't asked again: this hub, or the one it was before the
+/// restore, saw to that, and keeps what it has for a week.
+async fn take_move(
+    app: &App,
+    service: &CommunityService,
+    peer: &Host,
+    entry: &Signed,
+) -> Result<(), Failure> {
+    let Some((decoded, _)) = hub_move(entry) else {
+        return Err(ApiError::malformed().into());
+    };
+    let Some(state) = service.state().await else {
+        return Err(not_named_in_log());
+    };
+    if !names(&state, peer) {
+        return Err(not_named_in_log());
+    }
+    if decoded.sequence <= state.head_sequence {
+        let (held, _) = service.stored_entries(decoded.sequence, 1).await?;
+        if held.first().map(community::entry_hash) == Some(community::entry_hash(entry)) {
+            return Ok(());
+        }
+        return Err(refused(
+            ErrorCode::EntryRefused,
+            "This server's log went on another way.",
+        ));
+    }
+    state.clone().apply(entry).map_err(|e| {
+        refused(
+            ErrorCode::EntryRefused,
+            &format!("The server refused this change: {e}."),
+        )
+    })?;
+    let latest = crate::gateway::now_seconds() + crate::community::MAX_CLOCK_SKEW_SECONDS;
+    if decoded.created_at > latest {
+        return Err(refused(
+            ErrorCode::Clock,
+            "The move was signed later than this server's time allows.",
+        ));
+    }
+    crate::moves::once_a_week(app, service, decoded.created_at).await?;
+    if !service.take_moved_away(entry).await? {
+        return Err(refused(
+            ErrorCode::StaleHead,
+            "This server's copy moved on meanwhile. Tell it again.",
+        ));
+    }
+    tracing::info!(
+        space = service.space(),
+        "a conversation had moved from here before this server was put back to a backup; it is let go again"
+    );
+    Ok(())
 }
 
 /// Settles `side`, the failover `failover` that landed at `peer` (`answers`
@@ -1036,7 +1164,7 @@ async fn settle(
     {
         return Err(not_named_in_log());
     }
-    let split = split_of(service, first).await?;
+    let split = split_of(app, service, first).await?;
     // Only a server the log names as a member's home or among those
     // keeping copies, where the failover split from this copy (its side
     // may have removed the member since), tells of a failover.
@@ -1150,6 +1278,10 @@ async fn settle(
                 .is_some()
             {
                 return Ok(refused_by_hub(app, service, id, split.ours).await);
+            }
+            let (_, author) = community::open_entry(first).map_err(|_| ApiError::malformed())?;
+            if let Some(wait) = service.stays_for_now(&author).await? {
+                return Err(wait.into());
             }
             if wins_against_held(service, &split.at_fork, &side.entries) {
                 supersede(app, service, side, &[]).await?;
@@ -1475,7 +1607,7 @@ async fn others_reached(
         .collect();
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM messages
-                        WHERE space = $1 AND sender_device <> ALL($2)
+                        WHERE space = $1 AND id > 0 AND sender_device <> ALL($2)
                           AND server_time > $3 AND server_time <= $4)
              OR EXISTS (SELECT 1 FROM deleted_sends
                         WHERE space = $1 AND server_time > $3 AND server_time <= $4)
@@ -1561,7 +1693,7 @@ async fn wrote_after(
         .unwrap_or_default();
     Ok(sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM messages
-         WHERE space = $1 AND server_time > $3
+         WHERE space = $1 AND id > 0 AND server_time > $3
            AND (sender_device = ANY($2) OR (sender_device = '' AND server_time <= $4)))
          OR EXISTS (SELECT 1 FROM deleted_sends
                     WHERE space = $1 AND server_time > $3 AND server_time <= $4)",
@@ -1769,7 +1901,7 @@ async fn tell_due(app: &App) -> Result<(), ServerError> {
          WHERE (space, domain) IN (
              SELECT space, domain FROM failover_notices
              WHERE next_at <= now() AND created_at >= {WEEK_AGO}
-             ORDER BY next_at LIMIT $2 FOR UPDATE SKIP LOCKED)
+             ORDER BY by_move, next_at LIMIT $2 FOR UPDATE SKIP LOCKED)
          RETURNING space, domain, tries"
     )))
     .bind(CLAIM_SECONDS)
@@ -1821,7 +1953,9 @@ async fn tell_noted(app: &App, space: i64, domain: &str, tries: i32) -> Result<(
 }
 
 /// Tells `to` of the failover that landed conversation `id` here: true
-/// once nothing is left to tell it.
+/// once nothing is left to tell it. Of a move by hand that is only once the
+/// conversation moved on: the server it left may be put back to a backup
+/// after it answered.
 async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
     let Some(service) = app.spaces.get(id).await.map_err(|e| e.to_string())? else {
         return Ok(true);
@@ -1861,13 +1995,13 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
         .stored_entries(sequence, 1)
         .await
         .map_err(|e| e.to_string())?;
-    let Some(entry) = entries
-        .into_iter()
-        .next()
-        .filter(|e| failover_move(e).is_some())
-    else {
+    let Some(entry) = entries.into_iter().next().filter(|e| hub_move(e).is_some()) else {
         return Ok(true);
     };
+    let by_hand = failover_move(&entry).is_none();
+    if by_hand && superseded.is_some() {
+        return Ok(true);
+    }
     let from = Host::parse(&from_domain).map_err(|e| e.to_string())?;
     let notice = pb::PeerFailover {
         from_domain: from_domain.clone(),
@@ -1891,6 +2025,9 @@ async fn tell_one(app: &App, id: u64, to: &Host) -> Result<bool, String> {
             ANSWER_BYTES,
         )
         .await?;
+    if by_hand {
+        return Ok(false);
+    }
     // A private server whose door this one doesn't know yet answers 404 too.
     if crate::doors::no_such(status, &answer) {
         // It holds no copy the log names it for. A keeper then has nothing
@@ -1966,7 +2103,7 @@ async fn give_way_to_refusal(
     refused: RefusedBy<'_>,
     retell: &[Host],
 ) -> Result<(), Failure> {
-    let Some(split) = split_of(service, refused.failover).await? else {
+    let Some(split) = split_of(app, service, refused.failover).await? else {
         return Ok(());
     };
     let mut next = split.at_fork.clone();
@@ -2011,7 +2148,7 @@ async fn give_way(
     let Some(first) = answer.entries.first() else {
         return Ok(());
     };
-    let Some(split) = split_of(service, first).await? else {
+    let Some(split) = split_of(app, service, first).await? else {
         return Ok(());
     };
     let theirs = &answer.entries;

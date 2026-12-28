@@ -1,9 +1,9 @@
 //! moose-bot: sets up and runs a Moose bot.
 
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::ExitCode;
 
-use moose_bot::{Config, Handing, Incoming, Outgoing, State, parse_command, run};
+use moose_bot::{Config, Handing, Incoming, Outgoing, State, parse_command, run, sender_in_words};
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
 
@@ -73,21 +73,29 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
 }
 
 #[tokio::main]
-async fn main() -> ExitCode {
-    let args = match parse(std::env::args().skip(1)) {
-        Ok(args) => args,
+async fn main() {
+    let code = match parse(std::env::args().skip(1)) {
+        Ok(args) => match go(args).await {
+            Ok(()) => 0,
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "{e}");
+                1
+            }
+        },
         Err(e) => {
-            eprintln!("{e}\n\n{USAGE}");
-            return ExitCode::from(2);
+            let _ = writeln!(std::io::stderr(), "{e}\n\n{USAGE}");
+            2
         }
     };
-    match go(args).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("{e}");
-            ExitCode::FAILURE
-        }
-    }
+    end(code)
+}
+
+/// Ends the process also while standard input is held open: a read of it
+/// can't be broken off, and returning from `main` would wait for it.
+fn end(code: i32) -> ! {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    std::process::exit(code)
 }
 
 async fn go(args: Args) -> Result<(), String> {
@@ -146,7 +154,12 @@ async fn go(args: Args) -> Result<(), String> {
             }
             let printer = tokio::spawn(async move {
                 while let Some(event) = incoming.recv().await {
-                    print(&event.incoming, json);
+                    if let Err(e) = print(&event.incoming, json) {
+                        // Whoever read it is gone. What wasn't printed comes
+                        // again at the next start.
+                        let _ = writeln!(std::io::stderr(), "The output can't be written ({e}).");
+                        end(1)
+                    }
                     event.done();
                 }
             });
@@ -190,29 +203,90 @@ async fn read_sends(
     }
 }
 
-fn print(event: &Incoming, json: bool) {
+fn print(event: &Incoming, json: bool) -> std::io::Result<()> {
+    let mut out = std::io::stdout();
     if json {
-        println!("{}", serde_json::to_string(event).expect("serialises"));
-        return;
+        let line = serde_json::to_string(event).expect("serialises");
+        return writeln!(out, "{line}");
     }
     match event {
-        Incoming::Ready { member: true } => println!("Connected."),
+        Incoming::Error { message } => writeln!(std::io::stderr(), "{message}"),
+        event => writeln!(out, "{}", plain(event)),
+    }
+}
+
+/// What a person reads of `event`.
+fn plain(event: &Incoming) -> String {
+    match event {
+        Incoming::Ready { member: true } => "Connected.".into(),
         Incoming::Ready { member: false } => {
-            println!("Connected; waiting for an admin to add the bot by its card.")
+            "Connected; waiting for an admin to add the bot by its card.".into()
         }
         Incoming::Message {
             channel_name,
             sender_name,
+            sender_doubt,
             text,
+            webhook,
+            webhook_gone,
             ..
-        } => println!("#{channel_name} {sender_name}: {text}"),
+        } => {
+            let of = match (webhook, webhook_gone) {
+                (Some(_), _) => " (relaying a webhook)",
+                (None, true) => " (relaying a removed webhook)",
+                (None, false) => "",
+            };
+            let from = sender_in_words(sender_name, *sender_doubt);
+            format!("#{channel_name} {from}{of}: {text}")
+        }
         Incoming::Command {
             channel_name,
             sender_name,
+            sender_doubt,
             name,
             args,
             ..
-        } => println!("#{channel_name} {sender_name} used /{name} {args}"),
-        Incoming::Error { message } => eprintln!("{message}"),
+        } => {
+            let from = sender_in_words(sender_name, *sender_doubt);
+            format!("#{channel_name} {from} used /{name} {args}")
+        }
+        Incoming::Error { message } => message.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moose_bot::SenderDoubt;
+
+    #[test]
+    fn a_webhooks_post_is_not_printed_as_the_members_own_words() {
+        let line = |webhook, webhook_gone, sender_doubt| {
+            plain(&Incoming::Message {
+                channel: 1,
+                channel_name: "general".into(),
+                id: 1,
+                sender: String::new(),
+                sender_name: "Ann".into(),
+                sender_doubt,
+                text: "hello".into(),
+                bot: false,
+                webhook,
+                webhook_gone,
+            })
+        };
+        assert_eq!(line(None, false, None), "#general Ann: hello");
+        assert_eq!(
+            line(None, false, Some(SenderDoubt::NotConfirmed)),
+            "#general Ann (not confirmed yet): hello"
+        );
+        assert_eq!(
+            line(Some(3), false, None),
+            "#general Ann (relaying a webhook): hello"
+        );
+        assert_eq!(
+            line(None, true, None),
+            "#general Ann (relaying a removed webhook): hello"
+        );
     }
 }

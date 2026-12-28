@@ -89,5 +89,8 @@ export const onDay = (at: number) => (sameDay(at, Date.now() / 1000) ? "today" :
 /// When something was, inside a sentence.
 export const when = (at: number) => (sameDay(at, Date.now() / 1000) ? `today at ${clock(at)}` : `on ${time(at)}`);
 
+/// When something before `now` was, with the date unless it was the same day.
+export const before = (at: number, now: number) => (sameDay(at, now) ? clock(at) : time(at));
+
 /// `text` as a sentence: a time may end in a stop of its own ("7:02 a.m.").
 export const sentence = (text: string) => (text.endsWith(".") ? text : `${text}.`);

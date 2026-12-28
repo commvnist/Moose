@@ -160,17 +160,30 @@ pub async fn until_ready_to_move(client: &mut Client, from: &str, space: u64, ro
 }
 
 /// `person`, on `client` with the conversation open, moves it to its copy
-/// `space` at `to`.
+/// `space` at `to`; again, as an app does, while that has yet to hear the
+/// log's last entry.
 pub async fn move_there(client: &mut Client, person: &Person, to: &str, space: u64) {
-    let moved = Change::HubMove(pb::HubMove {
-        space,
-        to_domain: to.into(),
-        reason: pb::MoveReason::Manual as i32,
-        base_sequence: client.head().await.sequence,
-        reachability: vec![],
-    });
-    let entry = client.entry(&person.identity, moved).await;
-    client.submit(entry).await.unwrap();
+    let started = Instant::now();
+    loop {
+        let moved = Change::HubMove(pb::HubMove {
+            space,
+            to_domain: to.into(),
+            reason: pb::MoveReason::Manual as i32,
+            base_sequence: client.head().await.sequence,
+            reachability: vec![],
+        });
+        let entry = client.entry(&person.identity, moved).await;
+        match client.submit(entry).await {
+            Err(e) if e.code == pb::ErrorCode::SpaceMoving as i32 => {
+                assert!(started.elapsed() < UNTIL, "{e:?}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            done => {
+                done.unwrap();
+                return;
+            }
+        }
+    }
 }
 
 /// Waits until `check` holds, for at most [`UNTIL`].
@@ -403,6 +416,16 @@ impl Recorder {
         *self.behind.lock().unwrap() = behind;
     }
 
+    /// Lets nothing through until it is given back what this returns, with
+    /// [`Self::opens`].
+    pub fn closes(&self) -> Option<webauthn_rs::prelude::Url> {
+        self.behind.lock().unwrap().take()
+    }
+
+    pub fn opens(&self, to: Option<webauthn_rs::prelude::Url>) {
+        *self.behind.lock().unwrap() = to;
+    }
+
     /// Has `change` make of each answer's body what is passed on.
     pub fn change(&self, change: impl FnMut(&str, Vec<u8>) -> Vec<u8> + Send + 'static) {
         *self.changing.lock().unwrap() = Some(Box::new(change));
@@ -491,4 +514,77 @@ pub async fn banned_from(server: &TestServer, person: &Person) {
     });
     let entry = client.entry(&owner.identity, ban).await;
     client.submit(entry).await.unwrap();
+}
+
+/// Stores step `epoch` of `channel`'s group at the hub, as delivery would.
+pub async fn store_step(server: &TestServer, chat: &Conversation, epoch: i64) {
+    let mut tx = server.pool.begin().await.unwrap();
+    for sql in [
+        "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($1, $2, $3 + 1, 1, 0)
+         ON CONFLICT (space, channel) DO UPDATE SET epoch = EXCLUDED.epoch",
+        "INSERT INTO group_commits (space, channel, epoch, commit, head_sequence)
+         VALUES ($1, $2, $3, int8send($3), 1)",
+    ] {
+        sqlx::query(sql)
+            .bind(chat.space as i64)
+            .bind(chat.channel as i64)
+            .bind(epoch)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+/// The step the group of copy `space` is at, and the last one it holds.
+pub async fn steps(server: &TestServer, space: u64) -> (i64, i64) {
+    sqlx::query_as(
+        "SELECT coalesce((SELECT max(epoch) FROM groups WHERE space = $1), 0),
+                coalesce((SELECT max(epoch) FROM group_commits WHERE space = $1), -1)",
+    )
+    .bind(space as i64)
+    .fetch_one(&server.pool)
+    .await
+    .unwrap()
+}
+
+/// Notes in a server's database that it was put back to a backup, as `moose
+/// restore` does. The server is started again afterwards.
+pub async fn mark_restored(pool: &sqlx::PgPool) {
+    let mut db = pool.acquire().await.unwrap();
+    for sql in [
+        "SET moose.went_back = 'yes'",
+        include_str!("../../../../deploy/after-restore.sql"),
+        "RESET moose.went_back",
+    ] {
+        sqlx::raw_sql(sql).execute(&mut *db).await.unwrap();
+    }
+}
+
+/// The app of `client` says that its record of the open space ends at
+/// `known`, as when it connects.
+pub async fn knows(client: &mut Client, known: u64) {
+    let asked = pb::GetEntries {
+        after: known,
+        from_start: false,
+        limit: 500,
+        reads_take_over: true,
+    };
+    client.request(Request::GetEntries(asked)).await.unwrap();
+}
+
+/// As if the first app that knew the record of `space` had connected ten
+/// minutes earlier: nothing more is waited for then.
+pub async fn heard_long_ago(pool: &sqlx::PgPool, space: u64) {
+    let moved = sqlx::query(
+        "UPDATE server_settings SET value = convert_to(jsonb_set(
+             convert_from(value, 'UTF8')::jsonb, '{first}',
+             to_jsonb((convert_from(value, 'UTF8')::jsonb->>'first')::bigint - 601))::text, 'UTF8')
+         WHERE name = $1",
+    )
+    .bind(format!("collecting/{space}"))
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(moved.rows_affected(), 1, "no app that knows it was heard");
 }

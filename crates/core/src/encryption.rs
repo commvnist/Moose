@@ -47,18 +47,21 @@ use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
+use openmls::treesync::errors::{LeafNodeValidationError, LifetimeError};
 use openmls_libcrux_crypto::Provider;
 use openmls_traits::signatures::{Signer, SignerError};
 use openmls_traits::storage::StorageProvider as _;
 use openmls_traits::types::SignatureScheme;
-use rand_core::{OsRng, RngCore};
+use rand_core::RngCore;
+
+use crate::chance::OsRng;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use crate::community::{Community, Effect, Hash, Id};
+use crate::community::{Community, Effect, Hash, Id, Subject};
 use crate::identity::verify_device_certificate;
 use crate::keys::{PublicKey, Purpose, SigningKey};
-use crate::permissions::Permissions;
+use crate::permissions::{Overwrite, Permissions};
 use crate::sealed_box;
 
 pub const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_256_XWING_CHACHA20POLY1305_SHA256_Ed25519;
@@ -117,6 +120,7 @@ const EPOCH_KEY_LABEL: &str = "moose.v1 epoch-key";
 const CHANNEL_KEY_LABEL: &[u8] = b"moose.v1 channel-key";
 const ENVELOPE_CONTEXT: &[u8] = b"moose.v1 envelope";
 const KEY_COMMITMENT_LABEL: &[u8] = b"moose.v1 key-commitment";
+const KEY_MARK_LABEL: &[u8] = b"moose.v1 key-mark";
 const KEYRING_LABEL: &[u8] = b"moose.v1 keyring";
 /// Largest envelope ciphertext: the server's message limit.
 pub const MAX_CIPHERTEXT_BYTES: usize = 64 * 1024;
@@ -204,12 +208,39 @@ pub enum EncryptionError {
     KeysWithheld,
     #[error("the welcome is for no key package this device holds")]
     NotWelcomed,
+    #[error("a device's key package isn't valid before {0} (Unix seconds)")]
+    NotValidYet(u64),
+    #[error("a device's key package ran out at {0} (Unix seconds)")]
+    RanOut(u64),
     #[error("MLS: {0}")]
     Mls(String),
 }
 
 fn mls<E: std::fmt::Display>(e: E) -> EncryptionError {
     EncryptionError::Mls(e.to_string())
+}
+
+/// What is wrong with a key package's dates, by this device's clock.
+fn dated(e: &LifetimeError) -> EncryptionError {
+    match e {
+        LifetimeError::NotValidYet { not_before, .. } => EncryptionError::NotValidYet(*not_before),
+        LifetimeError::Expired { not_after, .. } => EncryptionError::RanOut(*not_after),
+        e => mls(e),
+    }
+}
+
+/// Why a message of a group was refused, with the dates of a package that a
+/// commit adds told apart: those turn on the reader's clock.
+fn refused<S: std::fmt::Display>(e: ProcessMessageError<S>) -> EncryptionError {
+    match &e {
+        ProcessMessageError::ValidationError(ValidationError::KeyPackageVerifyError(
+            KeyPackageVerifyError::LifetimeError(e),
+        ))
+        | ProcessMessageError::InvalidCommit(StageCommitError::ProposalValidationError(
+            ProposalValidationError::LeafNodeValidation(LeafNodeValidationError::Lifetime(e)),
+        )) => dated(e),
+        e => mls(e),
+    }
 }
 
 /// A log position: the sequence and hash of an accepted entry.
@@ -367,7 +398,7 @@ impl Readers {
 
     /// The devices of the members who may join `channel`'s call at `now`
     /// (View Channel and Connect), as `community` replays at its head:
-    /// who a call's group may hold. `documents` is as for
+    /// who may have a frame key in it. `documents` is as for
     /// [`Readers::of_channel`]; history is never shared in a call.
     pub fn of_call(
         community: &Community,
@@ -679,27 +710,6 @@ pub fn parse_group_id(id: &[u8]) -> Option<(Id, u64)> {
     ))
 }
 
-/// The tag that opens a call group's id, so no call group's id is ever a
-/// channel group's.
-const CALL_GROUP_TAG: &[u8; 4] = b"call";
-
-/// The MLS group id of `channel`'s call group that starts at call epoch
-/// `start`: "call", then the channel id and `start`, 8 bytes each,
-/// big-endian. A channel's call epochs count on from one call group to
-/// the next, as its channel epochs do.
-pub fn call_group_id(channel: Id, start: u64) -> [u8; 20] {
-    let mut id = [0u8; 20];
-    id[..4].copy_from_slice(CALL_GROUP_TAG);
-    id[4..].copy_from_slice(&group_id(channel, start));
-    id
-}
-
-/// The channel and start epoch a call group id names; `None` unless it is
-/// one [`call_group_id`] makes.
-pub fn parse_call_group_id(id: &[u8]) -> Option<(Id, u64)> {
-    parse_group_id(id.strip_prefix(CALL_GROUP_TAG.as_slice())?)
-}
-
 /// One device's MLS state: its keys and every group it is in.
 pub struct Device {
     /// A changed app: what only adds devices renews the keys above it as well.
@@ -708,6 +718,12 @@ pub struct Device {
     /// Then its welcomes lack the keys above whoever they add.
     #[cfg(any(test, feature = "spoiling"))]
     pub withholds: bool,
+    /// But not from whoever these packages are of.
+    #[cfg(any(test, feature = "spoiling"))]
+    pub spares: Vec<Vec<u8>>,
+    /// It adds packages whatever their dates.
+    #[cfg(any(test, feature = "spoiling"))]
+    pub adds_any: bool,
     /// And one of them opens by the second of these keys, not the first.
     #[cfg(any(test, feature = "spoiling"))]
     pub misdirects: Option<(Vec<u8>, Vec<u8>)>,
@@ -721,7 +737,7 @@ pub struct Device {
     newest_names_key: Option<crate::names::NamesKey>,
     /// Seconds the message of the next sealed body stays.
     disappears_after: u32,
-    /// A sealed member profile the next sealed body carries, once set.
+    /// The member profile the next sealed body carries, once set.
     profile: Vec<u8>,
     /// The token key the server gave for sealed sending, carried in every
     /// body once set, so readers can see a server giving out different
@@ -741,6 +757,10 @@ impl Device {
             renews: false,
             #[cfg(any(test, feature = "spoiling"))]
             withholds: false,
+            #[cfg(any(test, feature = "spoiling"))]
+            spares: vec![],
+            #[cfg(any(test, feature = "spoiling"))]
+            adds_any: false,
             #[cfg(any(test, feature = "spoiling"))]
             misdirects: None,
             provider: Provider::new().map_err(mls)?,
@@ -767,9 +787,9 @@ impl Device {
     }
 
     /// Carries `key`, the log's first names key, in every body sealed from
-    /// now on. Returns whether it wasn't carried before.
-    pub fn carry_names_key(&mut self, key: crate::names::NamesKey) -> bool {
-        self.names_key.replace(key) != Some(key)
+    /// now on.
+    pub fn carry_names_key(&mut self, key: crate::names::NamesKey) {
+        self.names_key = Some(key);
     }
 
     /// Carries `key`, the log's newest names key where that isn't its first,
@@ -787,7 +807,7 @@ impl Device {
         self.disappears_after = seconds;
     }
 
-    /// Carries `profile`, a member profile sealed under the names key, in
+    /// Carries `profile`, a member profile, in
     /// bodies sealed from now on; empty carries none.
     pub fn carry_profile(&mut self, profile: Vec<u8>) {
         self.profile = profile;
@@ -797,6 +817,11 @@ impl Device {
     /// now on.
     pub fn carry_token_key(&mut self, key: [u8; 32]) {
         self.token_key = Some(key);
+    }
+
+    /// Carries none until the next is known.
+    pub fn carry_no_token_key(&mut self) {
+        self.token_key = None;
     }
 
     pub fn identity(&self) -> PublicKey {
@@ -830,6 +855,10 @@ impl Device {
         let mut builder = KeyPackage::builder().leaf_node_capabilities(capabilities());
         if last_resort {
             builder = builder.mark_as_last_resort();
+        }
+        #[cfg(any(test, feature = "spoiling"))]
+        if let Some(dates) = spoiling::earlier() {
+            builder = builder.key_package_lifetime(dates);
         }
         let bundle = builder
             .build(
@@ -869,12 +898,7 @@ impl Device {
         since: u64,
         now: u64,
     ) -> Result<bool, EncryptionError> {
-        let newest = self
-            .packages()?
-            .into_iter()
-            .filter(|p| p.last_resort() && p.life_time().not_before() <= now)
-            .max_by_key(|p| p.life_time().not_before());
-        let Some(package) = newest else {
+        let Some(package) = self.newest_last_resort(now)? else {
             return Ok(false);
         };
         Ok(package.life_time().not_before() >= since
@@ -884,6 +908,21 @@ impl Device {
                 .map_err(mls)?
                 .as_slice()
                 == reference)
+    }
+
+    fn newest_last_resort(&self, now: u64) -> Result<Option<KeyPackage>, EncryptionError> {
+        let made = |p: &KeyPackage| p.life_time().not_before();
+        let packages = self.packages()?.into_iter();
+        let made_by_now = packages.filter(|p| p.last_resort() && made(p) <= now);
+        Ok(made_by_now.max_by_key(made))
+    }
+
+    /// From when until when (Unix seconds) the newest set of
+    /// [`Device::newest_set_is`] is valid.
+    pub fn newest_set_dates(&self, now: u64) -> Option<(u64, u64)> {
+        let package = self.newest_last_resort(now).ok()??;
+        let dates = package.life_time();
+        Some((dates.not_before(), dates.not_after()))
     }
 
     /// Deletes the key packages older than the newest `sets` sets and the
@@ -946,17 +985,6 @@ impl Device {
         self.build_group(&group_id(name, start), head)
     }
 
-    /// Starts `channel`'s call group with this device alone, at call epoch
-    /// `start` and log head `head`.
-    pub fn create_call_group(
-        &self,
-        channel: Id,
-        start: u64,
-        head: Head,
-    ) -> Result<Group, EncryptionError> {
-        self.build_group(&call_group_id(channel, start), head)
-    }
-
     fn build_group(&self, id: &[u8], head: Head) -> Result<Group, EncryptionError> {
         let mls = MlsGroup::builder()
             .with_group_id(GroupId::from_slice(id))
@@ -996,10 +1024,8 @@ impl Device {
         readers: impl FnOnce(Head) -> Result<Readers, EncryptionError>,
     ) -> Result<Group, EncryptionError> {
         let mut group = self.join_shared_at(welcome, tree, hint, readers)?;
-        if !group.call {
-            let (name, start) = (group.name, group.start);
-            group.carry(name, start, start, Vec::new());
-        }
+        let (name, start) = (group.name, group.start);
+        group.carry(name, start, start, Vec::new());
         Ok(group)
     }
 
@@ -1026,6 +1052,12 @@ impl Device {
     /// before it joined), so it only picks the head this device's own
     /// replay judges every member at: a wrong hint is refused, or names a
     /// head at which every member is entitled.
+    ///
+    /// Opening a welcome uses up the key package it was made with. Where this
+    /// device's replay doesn't know the head, the package stays for as long as
+    /// one nobody used: the entry may be on its way, or on the side of a split
+    /// log that this device has yet to change to, and the same welcome lets it
+    /// in then.
     pub fn join_shared_at(
         &self,
         welcome: &[u8],
@@ -1051,6 +1083,7 @@ impl Device {
         let config = MlsGroupJoinConfig::builder()
             .use_ratchet_tree_extension(false)
             .build();
+        let used = self.package_opening(&welcome)?;
         // A leaf keeps the lifetime of the key package that added it until its
         // device first commits, which in a quiet channel may be never. It says
         // when a package may be used, not who is a member: that says the log.
@@ -1081,10 +1114,18 @@ impl Device {
             Some(hint) if hint.sequence >= context_head.sequence => hint,
             _ => context_head,
         };
-        let readers = readers(head)?;
-        if readers.head != head {
-            return Err(EncryptionError::UnknownHead);
-        }
+        let readers = match readers(head) {
+            Ok(readers) if readers.head == head => readers,
+            Ok(_) | Err(EncryptionError::UnknownHead) => {
+                if let Some((reference, package)) = used {
+                    (self.provider.storage())
+                        .write_key_package(&reference, &package)
+                        .map_err(mls)?;
+                }
+                return Err(EncryptionError::UnknownHead);
+            }
+            Err(e) => return Err(e),
+        };
         check_members(
             &self.verified,
             staged.members().map(|m| (m.credential, m.signature_key)),
@@ -1117,6 +1158,22 @@ impl Device {
         });
         group.keep_epoch_key(&self.provider)?;
         Ok(group)
+    }
+
+    /// The key package `welcome` opens with, by its reference: the first of
+    /// this device's, as OpenMLS takes it.
+    fn package_opening(
+        &self,
+        welcome: &Welcome,
+    ) -> Result<Option<(KeyPackageRef, KeyPackageBundle)>, EncryptionError> {
+        for secrets in welcome.secrets() {
+            let reference = secrets.new_member();
+            let package = self.provider.storage().key_package(&reference);
+            if let Some(package) = package.map_err(mls)? {
+                return Ok(Some((reference, package)));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether this device holds the key of its own leaf in `group`, and of
@@ -1228,6 +1285,10 @@ impl Device {
                 .leaf_owner(leaf.credential(), leaf.signature_key().as_slice())
                 .ok()?;
             let theirs = key == *device && readers.devices.get(device) == Some(&owner);
+            #[cfg(any(test, feature = "spoiling"))]
+            if theirs && self.adds_any {
+                return Some(package);
+            }
             (theirs && fits_beside(&self.provider, &package, used)).then_some(package)
         };
         let mut adds = Vec::new();
@@ -1270,8 +1331,8 @@ impl Device {
         group.pending_head = Some(readers.head);
         let (commit, welcome, _) = bundle.into_messages();
         // The tree the added devices join, as it stands after this commit.
-        let tree = match (&welcome, group.mls.pending_commit()) {
-            (Some(_), Some(staged)) => {
+        let tree = match group.mls.pending_commit() {
+            Some(staged) if welcome.is_some() => {
                 let tree = staged
                     .export_ratchet_tree(self.provider.crypto(), group.mls.export_ratchet_tree())
                     .map_err(mls)?
@@ -1318,8 +1379,9 @@ impl Device {
                 .propose_group_context_extensions(head_extensions(head)?)
                 .map_err(mls)?
         };
-        let names_keys = self.names_keys_told().filter(|_| !group.call);
+        let names_keys = self.names_keys_told();
         let builder = builder.load_psks(self.provider.storage()).map_err(mls)?;
+        let builder = builder.create_group_info(false);
         let builder = match names_keys {
             Some(keys) => builder
                 .create_group_info_with_extensions([keys])
@@ -1329,6 +1391,11 @@ impl Device {
         #[cfg(any(test, feature = "spoiling"))]
         let crypto = &spoiling::Spoiling {
             withholds: self.withholds,
+            spares: self
+                .spares
+                .iter()
+                .filter_map(|p| spoiling::init_key(p))
+                .collect(),
             misdirects: self.misdirects.clone(),
             ..spoiling::Spoiling::of(self)
         };
@@ -1379,10 +1446,14 @@ impl Device {
         let processed = group
             .mls
             .process_message(&self.provider, protocol)
-            .map_err(mls)?;
+            .map_err(refused)?;
         // Verified: inside the committer's signature, which OpenMLS checked.
         let aad = processed.aad().to_vec();
-        let Sender::Member(leaf) = *processed.sender() else {
+        let sender = processed.sender().clone();
+        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
+            return Err(EncryptionError::Malformed);
+        };
+        let Sender::Member(leaf) = sender else {
             return Err(EncryptionError::Malformed);
         };
         let committer = group
@@ -1392,9 +1463,6 @@ impl Device {
         let (by, _) = self
             .verified
             .leaf_owner(&committer.credential, &committer.signature_key)?;
-        let ProcessedMessageContent::StagedCommitMessage(staged) = processed.into_content() else {
-            return Err(EncryptionError::Malformed);
-        };
         let verdict = (|| {
             let sets_context = staged
                 .queued_proposals()
@@ -1513,6 +1581,27 @@ impl Device {
         // Messages name the channel, not the group, so they open with the
         // keys of whichever group carried the channel when they were sealed.
         let group_id = channel.to_be_bytes().to_vec();
+        // What else it says of its sender: their certificate and, in a text of
+        // someone who has one, the key of their picture and description.
+        let length = |content: pb::Content| {
+            pb::SealedBody {
+                content: Some(content),
+                ..Default::default()
+            }
+            .encoded_len()
+        };
+        let mut without = content.clone();
+        if let Some(pb::content::Kind::Text(text)) = &mut without.kind {
+            text.profile_key = Default::default();
+        }
+        // With the lengths before them, which can take a byte more too.
+        let beside = pb::Sealed {
+            device_certificate: Some(self.certificate.clone()),
+            ..Default::default()
+        }
+        .encoded_len()
+            + length(content.clone())
+            - length(without);
         let body = pb::SealedBody {
             group_id: group_id.clone(),
             epoch,
@@ -1521,7 +1610,8 @@ impl Device {
             gossip,
             nonce: nonce.to_vec(),
             names_key: self.names_key.map(|k| k.to_vec()).unwrap_or_default(),
-            profile: self.profile.clone(),
+            profile: crate::member::in_room(&self.profile, beside),
+            sealed_profile: Vec::new(),
             token_key: self.token_key.map(|k| k.to_vec()).unwrap_or_default(),
             key_commitment: key_commitment(key).to_vec(),
             newest_names_key: self
@@ -1539,6 +1629,7 @@ impl Device {
         sealed.padding = vec![0; padding];
         let mut nonce = [0u8; 24];
         OsRng.fill_bytes(&mut nonce);
+        let mark = key_mark(key, &nonce);
         let ciphertext = XChaCha20Poly1305::new(key.as_ref().into())
             .encrypt(
                 XNonce::from_slice(&nonce),
@@ -1553,6 +1644,7 @@ impl Device {
             epoch,
             nonce: nonce.to_vec(),
             ciphertext,
+            key_mark: mark.to_vec(),
         }
         .encode_to_vec())
     }
@@ -1560,31 +1652,33 @@ impl Device {
     /// Asks for history: returns the request to seal and send, and the
     /// secret that opens the answer.
     pub fn keyring_request(&self) -> (KeyringSecret, pb::Content) {
-        self.keyring_request_page(None, &[])
+        self.keyring_request_page(None, &[], &[])
     }
 
     /// Asks for the epoch keys below `before_epoch`: the next page after a
     /// keyring whose oldest epoch was `before_epoch`. A keyring reaching
     /// epoch 0 is the last.
     pub fn keyring_request_before(&self, before_epoch: u64) -> (KeyringSecret, pb::Content) {
-        self.keyring_request_page(Some(before_epoch), &[])
+        self.keyring_request_page(Some(before_epoch), &[], &[])
     }
 
-    /// Asks again, after a keyring's keys failed to open history, for the
-    /// keys below `before_epoch` (none: the newest), from any reader but
-    /// the members in `not_from`, whose keyrings offered the keys that
-    /// failed ([`Group::vouchers`]).
-    pub fn keyring_request_not_from(
+    /// Asks for the keys of `epochs` (at most [`MAX_EPOCHS_ASKED`]), and for
+    /// those below `before_epoch`; without either, for the newest. From any
+    /// reader but the members in `not_from`, whose keyrings offered keys that
+    /// failed to open history ([`Group::vouchers`]).
+    pub fn keyring_request_for(
         &self,
         before_epoch: Option<u64>,
+        epochs: &[u64],
         not_from: &[PublicKey],
     ) -> (KeyringSecret, pb::Content) {
-        self.keyring_request_page(before_epoch, not_from)
+        self.keyring_request_page(before_epoch, epochs, not_from)
     }
 
     fn keyring_request_page(
         &self,
         before_epoch: Option<u64>,
+        epochs: &[u64],
         not_from: &[PublicKey],
     ) -> (KeyringSecret, pb::Content) {
         let secret = x25519_dalek::StaticSecret::random_from_rng(OsRng);
@@ -1595,18 +1689,19 @@ impl Device {
                 before_epoch,
                 not_from: not_from.iter().map(|m| m.as_bytes().to_vec()).collect(),
                 for_names: false,
+                epochs: epochs.to_vec(),
             })),
         };
         (KeyringSecret(secret), content)
     }
 
-    /// Answers an opened keyring request with the newest
-    /// [`MAX_KEYRING_KEYS`] epoch keys this device holds for the group below
-    /// the request's `before_epoch`, if `readers` (this device's own replay) lets
+    /// Answers an opened keyring request with the keys this device holds of
+    /// the epochs it names and, where it names none or a `before_epoch` too,
+    /// with the newest below that, [`MAX_KEYRING_KEYS`] in all, if `readers` (this device's own replay) lets
     /// the requester's identity read history and lists its device, and lets
     /// this device's own identity read history (the requester refuses keys
-    /// from anyone else). A device holding no key below `before_epoch`, or
-    /// whose identity the request names in `not_from`, answers nothing
+    /// from anyone else). A device holding none of those, or whose identity
+    /// the request names in `not_from`, answers nothing
     /// ([`EncryptionError::NothingToShare`]), so another reader answers
     /// instead. As with
     /// [`Group::open_live`], nothing is answered while the group's head is
@@ -1648,7 +1743,7 @@ impl Device {
             .get(&request.channel)
             .map(|c| &c.keys)
             .ok_or(EncryptionError::NotCarried(request.channel))?;
-        let keyring = keyring_page(keys, ask.before_epoch);
+        let keyring = keyring_page(keys, &ask.epochs, ask.before_epoch);
         if keyring.keys.is_empty() {
             return Err(EncryptionError::NothingToShare);
         }
@@ -1766,8 +1861,8 @@ impl Device {
         let full = keyring.keys.len() + MAX_HELD > MAX_KEYRING_KEYS;
         let mut taken = KeyringTaken::default();
         if full {
-            let lowest = keyring.keys.iter().map(|k| k.epoch).min();
-            taken.reached = lowest.unwrap_or(0);
+            // Those asked for by epoch come before the page, which goes down.
+            taken.reached = keyring.keys.last().map_or(0, |k| k.epoch);
         }
         for k in keyring.keys {
             let key: [u8; 32] = k
@@ -1798,6 +1893,62 @@ impl Device {
         values.extend(entries);
     }
 
+    /// Drops all the store holds of a group that doesn't load, so that a
+    /// welcome to one of its id can be joined.
+    pub fn forget_group(&self, group_id: &[u8]) {
+        let Ok(named) = serde_json::to_vec(&GroupId::from_slice(group_id)) else {
+            return;
+        };
+        let mut values = self.provider.storage().values.write().expect("store lock");
+        values.retain(|key, _| !key.windows(named.len()).any(|part| part == named));
+    }
+
+    /// Whether what the store holds of `group_id` reads as what it is. The
+    /// store panics on some of it instead of saying so (as of
+    /// openmls_memory_storage 0.6), so those are read here first.
+    fn store_reads(&self, group_id: &GroupId) -> bool {
+        const VERSION: [u8; 2] = 1u16.to_be_bytes();
+        type Reads = fn(&[u8]) -> bool;
+        let once: [(&[u8], Reads); 5] = [
+            (b"Tree", |v| {
+                serde_json::from_slice::<openmls::treesync::TreeSync>(v).is_ok()
+            }),
+            (b"GroupContext", |v| {
+                serde_json::from_slice::<GroupContext>(v).is_ok()
+            }),
+            (b"InterimTranscriptHash", |v| {
+                serde_json::from_slice::<openmls::group::InterimTranscriptHash>(v).is_ok()
+            }),
+            (b"ConfirmationTag", |v| {
+                serde_json::from_slice::<ConfirmationTag>(v).is_ok()
+            }),
+            (b"OwnLeafNodes", |v| {
+                serde_json::from_slice::<Vec<Vec<u8>>>(v).is_ok()
+            }),
+        ];
+        let Ok(named) = serde_json::to_vec(group_id) else {
+            return false;
+        };
+        let values = self.provider.storage().values.read().expect("store lock");
+        let at = |label: &[u8], key: &[u8]| values.get(&[label, key, &VERSION].concat());
+        // One that isn't there makes no group, or stands for none.
+        let whole = once
+            .iter()
+            .all(|(label, reads)| at(label, &named).is_none_or(|value| reads(value)));
+        let queued = match at(b"ProposalQueueRefs", &named) {
+            Some(refs) => serde_json::from_slice::<Vec<Vec<u8>>>(refs).is_ok_and(|refs| {
+                refs.iter().all(|r| {
+                    let key = [b"[", named.as_slice(), b",", r, b"]"].concat();
+                    at(b"QueuedProposal", &key).is_some()
+                })
+            }),
+            None => true,
+        };
+        let keys_of = [b"EpochKeyPairs", named.as_slice()].concat();
+        let mut keys = values.iter().filter(|(key, _)| key.starts_with(&keys_of));
+        whole && queued && keys.all(|(_, value)| key_pairs_read(value))
+    }
+
     /// Loads a group from the store, with the channels it carried and
     /// their keys, kept beside it ([`Group::carried`]), and its head
     /// ([`Group::head`]). With no head kept (`None`) the group takes its
@@ -1809,9 +1960,18 @@ impl Device {
         carried: Vec<CarriedChannel>,
         head: Option<Head>,
     ) -> Result<Group, EncryptionError> {
-        let mls = MlsGroup::load(self.provider.storage(), &GroupId::from_slice(group_id))
+        let group_id = GroupId::from_slice(group_id);
+        if !self.store_reads(&group_id) {
+            return Err(EncryptionError::Malformed);
+        }
+        let mls = MlsGroup::load(self.provider.storage(), &group_id)
             .map_err(mls)?
             .ok_or(EncryptionError::Malformed)?;
+        // OpenMLS takes the place it saved as this device's for granted.
+        let own = |leaf: &LeafNode| leaf.signature_key().as_slice() == self.key.public().to_vec();
+        if mls.is_active() && !mls.own_leaf_node().is_some_and(own) {
+            return Err(EncryptionError::Malformed);
+        }
         let mut group = Group::new(mls)?;
         if head.is_some() {
             group.head = head;
@@ -1822,6 +1982,20 @@ impl Device {
         }
         Ok(group)
     }
+}
+
+/// Whether `value` holds the keys a group's store has for an epoch, a list
+/// of openmls's `EncryptionKeyPair`, which it keeps to itself.
+fn key_pairs_read(value: &[u8]) -> bool {
+    let Ok(pairs) = serde_json::from_slice::<Vec<serde_json::Value>>(value) else {
+        return false;
+    };
+    pairs.into_iter().all(|mut pair| {
+        let mut key = |of: &str| pair.get_mut(of)?.get_mut("key").map(|k| k.take());
+        let public = key("public_key").map(serde_json::from_value::<HpkePublicKey>);
+        let private = key("private_key").map(serde_json::from_value::<HpkePrivateKey>);
+        matches!((public, private), (Some(Ok(_)), Some(Ok(_))))
+    })
 }
 
 /// Every leaf (credential, signature key) a staged commit leaves in the
@@ -1867,7 +2041,10 @@ fn verify_key_package(provider: &Provider, bytes: &[u8]) -> Result<KeyPackage, E
     };
     let package = package
         .validate(provider.crypto(), ProtocolVersion::Mls10)
-        .map_err(|_| EncryptionError::Malformed)?;
+        .map_err(|e| match e {
+            KeyPackageVerifyError::LifetimeError(e) => dated(&e),
+            _ => EncryptionError::Malformed,
+        })?;
     if package.hpke_init_key().as_slice().len() != HPKE_PUBLIC_KEY_BYTES
         || !package
             .leaf_node()
@@ -1976,12 +2153,58 @@ pub const COMMITS_KEPT_DAYS: u64 = 30;
 /// 84 days each: one away for more than 53 days, or for more than 39 where
 /// they were about to be renewed, is added to no group until it is back and
 /// has published new ones. The groups that hold it go on holding it.
-const PACKAGE_VALID_FOR: u64 = (COMMITS_KEPT_DAYS + 1) * 24 * 60 * 60;
+pub const PACKAGE_VALID_FOR: u64 = (COMMITS_KEPT_DAYS + 1) * 24 * 60 * 60;
 
 /// For how many seconds a package has to be valid already, for the same
 /// reason: a member whose clock is behind refuses the commit that adds one
 /// from the future. Apps make theirs valid from an hour before.
-const CLOCKS_OFF: u64 = 10 * 60;
+pub const CLOCKS_OFF: u64 = 10 * 60;
+
+/// From when on (Unix seconds) `package` can be added, if this device's clock
+/// says that is still to come.
+pub fn addable_from(package: &[u8]) -> Option<u64> {
+    let from = match verify_key_package(&Provider::new().ok()?, package) {
+        Ok(package) => package.life_time().not_before(),
+        Err(EncryptionError::NotValidYet(from)) => from,
+        Err(_) => return None,
+    };
+    let from = from.saturating_add(CLOCKS_OFF);
+    (from > Lifetime::new(0).not_after()).then_some(from)
+}
+
+/// Whether the dates of `package` keep this device from adding it.
+pub fn is_misdated(package: &[u8]) -> bool {
+    let own = Lifetime::new(0).not_after();
+    match Provider::new().map(|p| verify_key_package(&p, package)) {
+        Ok(Ok(package)) => {
+            let dates = package.life_time();
+            dates.not_before().saturating_add(CLOCKS_OFF) > own
+                || dates.not_after() < own.saturating_add(PACKAGE_VALID_FOR)
+        }
+        Ok(Err(e)) => matches!(
+            e,
+            EncryptionError::NotValidYet(_) | EncryptionError::RanOut(_)
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Whether nothing but this device's clock keeps it from adding `package`: by
+/// one that says `now` (Unix seconds) the package's dates are fine.
+pub fn addable_by(package: &[u8], now: u64) -> bool {
+    let begun = |from: u64| from.saturating_add(CLOCKS_OFF) <= now;
+    let lasts = |until: u64| until >= now.saturating_add(PACKAGE_VALID_FOR);
+    let fits = match Provider::new().map(|p| verify_key_package(&p, package)) {
+        Ok(Ok(package)) => {
+            let dates = package.life_time();
+            begun(dates.not_before()) && lasts(dates.not_after())
+        }
+        Ok(Err(EncryptionError::NotValidYet(from))) => begun(from),
+        Ok(Err(EncryptionError::RanOut(until))) => lasts(until),
+        _ => false,
+    };
+    fits && is_misdated(package)
+}
 
 /// Whether a commit can add `package` beside leaves and packages with the
 /// keys in `used`, which gets its own if so. MLS refuses a whole commit for
@@ -2043,6 +2266,40 @@ pub fn key_package_ref(package: &[u8]) -> Option<Vec<u8>> {
     Some(reference.as_slice().to_vec())
 }
 
+/// Where [`key_package_keys`] finds them in a package made by an app: each
+/// after the two bytes of its length. The server's indexes of them name the
+/// same places (migration 0410).
+pub const PACKAGE_KEYS_AT: [usize; 2] = [10, 12 + HPKE_PUBLIC_KEY_BYTES];
+
+/// The init key and the leaf's key of a key package, read by where they stand
+/// alone, or `None` where they can't be.
+pub fn key_package_keys(package: &[u8]) -> Option<[&[u8]; 2]> {
+    // A length of 1, 2, 4 or 8 bytes, by its first two bits.
+    fn vector<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let size = 1usize << (bytes.first()? >> 6);
+        let (length, rest) = bytes.split_at_checked(size)?;
+        let first = usize::from(length[0] & 0x3f);
+        let more = length[1..].iter();
+        let length = more.fold(first, |n, b| n << 8 | usize::from(*b));
+        let (value, rest) = rest.split_at_checked(length)?;
+        *bytes = rest;
+        Some(value)
+    }
+    // The message's version and kind, the package's version and suite.
+    let mut rest = package.get(8..)?;
+    Some([vector(&mut rest)?, vector(&mut rest)?])
+}
+
+/// Whether apps can add a device to a group by `package` now: not by bytes
+/// that are no key package, nor by one that ran out or soon will.
+pub fn key_package_adds(package: &[u8]) -> bool {
+    let Ok(provider) = Provider::new() else {
+        return false;
+    };
+    verify_key_package(&provider, package)
+        .is_ok_and(|p| fits_beside(&provider, &p, &mut BTreeSet::new()))
+}
+
 /// The identity and the device a key package names, each having signed for
 /// the other: the identity the device's certificate, the device the
 /// package that holds it. `None` for bytes that are no valid key package.
@@ -2099,17 +2356,6 @@ pub fn trim_welcome(welcome: &[u8], references: &[Vec<u8>]) -> Option<Vec<u8>> {
         .then_some(trimmed)
 }
 
-/// One member's frame key in a call's current epoch.
-pub struct CallKey {
-    pub identity: PublicKey,
-    pub device: PublicKey,
-    /// The member's leaf index, which its KID carries.
-    pub leaf: u32,
-    /// The key slot: the epoch's low 4 bits.
-    pub key_index: u8,
-    pub key: Zeroizing<[u8; crate::call_keys::KEY_BYTES]>,
-}
-
 /// The secret half of a keyring request; used once.
 pub struct KeyringSecret(x25519_dalek::StaticSecret);
 
@@ -2129,9 +2375,8 @@ pub struct Group {
     /// The group's name: in a group of one channel, the channel.
     name: Id,
     start: u64,
-    call: bool,
     /// The current epoch's key, from which each carried channel's key is
-    /// derived; none in a call group, or in a replacing group's first
+    /// derived; none in a replacing group's first
     /// epoch, which seals nothing.
     epoch_key: Option<Zeroizing<[u8; 32]>>,
     channels: BTreeMap<Id, Carried>,
@@ -2211,12 +2456,19 @@ struct Held {
     /// by anyone else has, and for a key this device derived.
     vouched_by: Vec<PublicKey>,
     /// Kept from a version that didn't record who vouched for a key
-    /// ([`HeldKey::unchecked`]): the member whose message first opens with
-    /// it then vouches for it.
+    /// ([`HeldKey::unchecked`]), or in doubt since ([`Group::doubt_keys`]):
+    /// the member whose message first opens with it then vouches for it, and
+    /// it stays so until another's does.
     unchecked: bool,
 }
 
 impl Held {
+    /// Whether no keyring is known to have offered it: this device derived it,
+    /// or a message showed it to be right.
+    fn is_own(&self) -> bool {
+        self.vouched_by.is_empty() || self.unchecked
+    }
+
     fn confirmed(key: [u8; 32]) -> Self {
         Self {
             key: Zeroizing::new(key),
@@ -2279,8 +2531,8 @@ impl Carried {
                 *h = new;
             }
         } else if !confirmed {
-            let crowded =
-                !new.vouched_by.is_empty() && held.iter().any(|h| h.vouched_by == new.vouched_by);
+            let by_same = |h: &Held| !h.is_own() && h.vouched_by == new.vouched_by;
+            let crowded = !new.is_own() && held.iter().any(by_same);
             if held.len() < MAX_HELD && !crowded {
                 held.push(new);
             }
@@ -2434,11 +2686,11 @@ impl Carried {
             return false;
         };
         if let Some(h) = held.get_mut(index) {
-            if h.unchecked {
-                h.unchecked = false;
+            if h.unchecked && h.vouched_by.is_empty() {
                 h.vouched_by = vec![*signer];
             } else if committed && !h.vouched_by.contains(signer) {
                 h.vouched_by.clear();
+                h.unchecked = false;
             }
         }
         held.sort_by_key(|h| !h.is_confirmed());
@@ -2531,8 +2783,10 @@ pub struct Opened {
     pub names_key: Option<crate::names::NamesKey>,
     /// The log's newest names key where that isn't the first, likewise.
     pub newest_names_key: Option<crate::names::NamesKey>,
-    /// The sender's member profile, sealed under the names key; empty for none.
+    /// The sender's member profile; empty for none.
     pub profile: Vec<u8>,
+    /// The same as texts before 0.18 have it, sealed under the names key.
+    pub sealed_profile: Vec<u8>,
     /// The token key the sender's server gave it, if 32 bytes.
     pub token_key: Option<[u8; 32]>,
     /// How long the message stays, as its sender signed it, in seconds.
@@ -2555,15 +2809,10 @@ pub fn message_ref(identity: &PublicKey, nonce: &[u8]) -> [u8; 16] {
 impl Group {
     fn new(mls: MlsGroup) -> Result<Self, EncryptionError> {
         let id = mls.group_id().as_slice();
-        let (name, start, call) = match (parse_group_id(id), parse_call_group_id(id)) {
-            (Some((name, start)), _) => (name, start, false),
-            (None, Some((channel, start))) => (channel, start, true),
-            (None, None) => return Err(EncryptionError::Malformed),
-        };
+        let (name, start) = parse_group_id(id).ok_or(EncryptionError::Malformed)?;
         Ok(Self {
             name,
             start,
-            call,
             epoch_key: None,
             channels: BTreeMap::new(),
             leaving: BTreeMap::new(),
@@ -2588,9 +2837,6 @@ impl Group {
     /// the segment has started. Carrying a channel again replaces its
     /// segment and keeps its keys.
     pub fn carry(&mut self, channel: Id, channel_start: u64, group_start: u64, keys: Vec<HeldKey>) {
-        if self.call {
-            return;
-        }
         let carried = self.channels.entry(channel).or_insert(Carried {
             channel_start,
             group_start,
@@ -2630,9 +2876,6 @@ impl Group {
     /// Gives the keys of a channel on its way out from the current epoch on,
     /// this one's included, as [`Group::leave`] does.
     pub fn follow_leaving(&mut self, place: LeavingChannel) {
-        if self.call {
-            return;
-        }
         let keys = Vec::new();
         self.leaving
             .insert((place.channel, place.until), Leaving { place, keys });
@@ -2700,8 +2943,10 @@ impl Group {
     }
 
     /// Derives each carried channel's key at the current epoch from the
-    /// epoch key, replacing any key held for that epoch: a key this device
-    /// seals under is never one another device chose.
+    /// epoch key, before any key held for that epoch: a key this device seals
+    /// under is never one another device chose. Of those only this device's own
+    /// stay, of an earlier group, and what a message showed to be right: a server
+    /// put back to a backup counts on from before.
     fn derive_channel_keys(&mut self) {
         let Some(epoch_key) = &self.epoch_key else {
             return;
@@ -2711,10 +2956,11 @@ impl Group {
             let Some(channel_epoch) = carried.epoch_at(epoch) else {
                 continue;
             };
-            carried.keys.insert(
-                channel_epoch,
-                vec![Held::confirmed(channel_key(epoch_key, channel))],
-            );
+            let own = Held::confirmed(channel_key(epoch_key, channel));
+            let held = carried.keys.entry(channel_epoch).or_default();
+            held.retain(|h| h.is_own() && h.key != own.key);
+            held.insert(0, own);
+            held.truncate(MAX_HELD);
             carried.candidates.remove(&channel_epoch);
         }
         let head = self.head.map_or(0, |h| h.sequence);
@@ -2732,70 +2978,9 @@ impl Group {
         }
     }
 
-    /// Whether this is a call's group, whose epochs give frame keys for
-    /// the call rather than keys for messages.
-    pub fn is_call(&self) -> bool {
-        self.call
-    }
-
     /// This device's leaf index in the group.
     pub fn own_leaf(&self) -> u32 {
         self.mls.own_leaf_index().u32()
-    }
-
-    /// Each member's leaf index, identity and device.
-    pub fn member_leaves(&self) -> Vec<(u32, PublicKey, PublicKey)> {
-        let verified = Verified::default();
-        self.mls
-            .members()
-            .filter_map(|m| {
-                let (identity, device) =
-                    verified.leaf_owner(&m.credential, &m.signature_key).ok()?;
-                Some((m.index.u32(), identity, device))
-            })
-            .collect()
-    }
-
-    /// The frame key of every member of a call's group at its current
-    /// epoch, this device's own included, as RFC 9605 §5.2 derives them:
-    /// one base key exported from the epoch, each sender's key from it
-    /// and its KID. Never kept: a caller holds them only for the call.
-    pub fn call_keys(&self, device: &Device) -> Result<Vec<CallKey>, EncryptionError> {
-        if !self.call {
-            return Err(EncryptionError::Malformed);
-        }
-        let base: Zeroizing<Vec<u8>> = Zeroizing::new(
-            self.mls
-                .export_secret(
-                    device.provider.crypto(),
-                    crate::call_keys::BASE_KEY_LABEL,
-                    &[],
-                    crate::call_keys::KEY_BYTES,
-                )
-                .map_err(mls)?,
-        );
-        let base: &[u8; crate::call_keys::KEY_BYTES] = base
-            .as_slice()
-            .try_into()
-            .map_err(|_| EncryptionError::Malformed)?;
-        let epoch = self.epoch();
-        let verified = Verified::default();
-        Ok(self
-            .mls
-            .members()
-            .filter_map(|m| {
-                let (identity, device) =
-                    verified.leaf_owner(&m.credential, &m.signature_key).ok()?;
-                let leaf = m.index.u32();
-                Some(CallKey {
-                    identity,
-                    device,
-                    leaf,
-                    key_index: crate::call_keys::key_index(epoch),
-                    key: crate::call_keys::frame_key(base, crate::call_keys::kid(leaf, epoch)),
-                })
-            })
-            .collect())
     }
 
     /// The names keys told by the welcome this device joined by, once.
@@ -2834,6 +3019,16 @@ impl Group {
             return;
         };
         carried.keep_all(keys);
+    }
+
+    /// The group went on where it shouldn't have, so others may hold other
+    /// keys for the same epochs: until messages open with those held, they
+    /// stand for no epoch ([`HeldKey::unchecked`]).
+    pub fn doubt_keys(&mut self) {
+        let carried = self.channels.values_mut();
+        for held in carried.flat_map(|c| c.keys.values_mut()).flatten() {
+            held.unchecked |= held.is_confirmed();
+        }
     }
 
     /// The log head the group was last committed under.
@@ -2984,11 +3179,10 @@ impl Group {
 
     fn refresh_epoch_key(&mut self, provider: &Provider) -> Result<(), EncryptionError> {
         self.epoch_key = None;
-        // A call's group seals no messages: its secrets give frame keys,
-        // which are never kept. A replacing group's first epoch holds only
+        // A replacing group's first epoch holds only
         // its creator and shares its epoch with the group it replaces: it
         // gets no key, so nothing is sealed there.
-        if self.call || !self.mls.is_active() || self.unformed() {
+        if !self.mls.is_active() || self.unformed() {
             return Ok(());
         }
         let key = self
@@ -3007,11 +3201,17 @@ impl Group {
     /// device removed from the group, still sealing at its last epoch, is
     /// refused here, and so is every message while the removal's commit has
     /// not landed. The server accepts a message only at the group's stored
-    /// epoch, so an honest message is never at an older epoch when it
-    /// arrives.
+    /// epoch, but a commit ordered right after one may be applied here before
+    /// it arrives: such an honest message is refused too, with
+    /// [`EncryptionError::StaleEpoch`], and the caller looks whether its
+    /// sender is still a member with that device. And only one that says which
+    /// key it is sealed with ([`is_marked`]).
     pub fn open_live(&self, envelope: &[u8], newest: u64) -> Result<Opened, EncryptionError> {
         if self.head().is_none_or(|head| head.sequence < newest) {
             return Err(EncryptionError::BehindLog);
+        }
+        if !is_marked(envelope) {
+            return Err(EncryptionError::Malformed);
         }
         let opened = self.open(envelope)?;
         if Some(opened.epoch) != self.channel_epoch(opened.channel) {
@@ -3067,18 +3267,137 @@ impl Group {
         Ok(opened)
     }
 
+    /// Opens a message stored at `stored_epoch` with `key`, which member
+    /// `from` told ([`pb::KeysTold`]), if the envelope is marked as that key's.
+    /// It is held from then on as an offered one would be
+    /// ([`Group::open_history`]), or, where those that vouch for it have no
+    /// room, not at all. Whose message it is only its own signature says.
+    pub fn open_told(
+        &mut self,
+        envelope: &[u8],
+        stored_epoch: u64,
+        key: &[u8; 32],
+        from: PublicKey,
+    ) -> Result<Opened, EncryptionError> {
+        let id = envelope_hash(envelope);
+        let (envelope, channel) = envelope_read(envelope)?;
+        if envelope.key_mark.is_empty() || envelope.epoch != stored_epoch {
+            return Err(EncryptionError::BadMessage);
+        }
+        let (plaintext, _) = opened_by(&envelope, key).ok_or(EncryptionError::BadMessage)?;
+        let opened = self.checked(id, &envelope, channel, &plaintext)?;
+        let carried = self
+            .channels
+            .get_mut(&channel)
+            .ok_or(EncryptionError::NotCarried(channel))?;
+        let held = carried
+            .keys
+            .get(&stored_epoch)
+            .map_or(&[][..], Vec::as_slice);
+        let used = match held.iter().position(|h| *h.key == *key) {
+            Some(index) => KeyUsed::Held(index),
+            // Each of those opened a message already.
+            None if held.len() >= MAX_HELD => return Ok(opened),
+            None => {
+                let offered = carried.candidates.entry(stored_epoch).or_default();
+                offered.retain(|c| *c.key != *key);
+                offered.push(Candidate {
+                    from,
+                    key: Zeroizing::new(*key),
+                });
+                KeyUsed::Candidate(offered.len() - 1)
+            }
+        };
+        let took = carried.opened_with(stored_epoch, used, &opened.identity, true, true);
+        self.took_offered |= took;
+        if !took && let Some(offered) = carried.candidates.get_mut(&stored_epoch) {
+            offered.retain(|c| *c.key != *key);
+            if offered.is_empty() {
+                carried.candidates.remove(&stored_epoch);
+            }
+        }
+        Ok(opened)
+    }
+
+    /// The keys of `channel` at `epoch` that no keyring is known to have
+    /// offered: this device's own, and those a message showed to be right.
+    pub fn own_keys(&self, channel: Id, epoch: u64) -> Vec<EpochKey> {
+        let carried = self.channels.get(&channel);
+        let held = carried.and_then(|c| c.keys.get(&epoch));
+        held.into_iter()
+            .flatten()
+            .filter(|h| h.is_own())
+            .map(|h| *h.key)
+            .collect()
+    }
+
+    /// All keys held of `channel` at `epoch`, whoever vouches for them.
+    pub fn keys_at(&self, channel: Id, epoch: u64) -> Vec<EpochKey> {
+        let held = self.channels.get(&channel).and_then(|c| c.keys.get(&epoch));
+        held.into_iter().flatten().map(|h| *h.key).collect()
+    }
+
+    /// The key this group itself gives `channel` now, and its epoch.
+    pub fn key_now(&self, channel: Id) -> Option<(u64, EpochKey)> {
+        let epoch = self.channel_epoch(channel)?;
+        let key = channel_key(self.epoch_key.as_deref()?, channel);
+        Some((epoch, key))
+    }
+
+    /// Whether `key` is held of `channel` at `epoch`, whoever vouches for it.
+    pub fn holds_key(&self, channel: Id, epoch: u64, key: &EpochKey) -> bool {
+        let carried = self.channels.get(&channel);
+        let held = carried.and_then(|c| c.keys.get(&epoch));
+        held.is_some_and(|held| held.iter().any(|h| *h.key == *key))
+    }
+
+    /// The key held of `channel` at `epoch` that a told one, or a text asked for,
+    /// is by its `nonce` and `mark` ([`crate::told::MARK`]).
+    pub fn key_told(&self, channel: Id, epoch: u64, nonce: &[u8], mark: &[u8]) -> Option<EpochKey> {
+        let held = self.channels.get(&channel)?.keys.get(&epoch)?;
+        let marked = |h: &&Held| crate::told::is_mark_of(mark, &h.key, nonce);
+        held.iter().find(marked).map(|h| *h.key)
+    }
+
+    /// The key held of `channel` at `epoch` that sealed an envelope with this
+    /// `nonce` and `mark`.
+    pub fn key_marked(
+        &self,
+        channel: Id,
+        epoch: u64,
+        nonce: &[u8],
+        mark: &[u8],
+    ) -> Option<EpochKey> {
+        let held = self.channels.get(&channel)?.keys.get(&epoch)?;
+        let sealed = |h: &&Held| key_mark(&h.key, nonce) == *mark;
+        held.iter().find(sealed).map(|h| *h.key)
+    }
+
     /// The opened message, which of its epoch's keys opened it, and
     /// whether its signed body commits to that key ([`key_commitment`]).
     fn open_with(&self, envelope: &[u8]) -> Result<(Opened, KeyUsed, bool), EncryptionError> {
         let id = envelope_hash(envelope);
         let (envelope, channel, plaintext, used, committed) = self.decrypt(envelope)?;
-        let checked = verify_sealed_by(&plaintext, &self.verified)?;
+        let opened = self.checked(id, &envelope, channel, &plaintext)?;
+        Ok((opened, used, committed))
+    }
+
+    /// The message in `plaintext`, once its signatures say that it is of this
+    /// envelope's channel and epoch.
+    fn checked(
+        &self,
+        id: [u8; 32],
+        envelope: &pb::Envelope,
+        channel: Id,
+        plaintext: &[u8],
+    ) -> Result<Opened, EncryptionError> {
+        let checked = verify_sealed_by(plaintext, &self.verified)?;
         // The signature covers the group and epoch, so a member cannot
         // replay another's message into another group or epoch.
         if checked.channel != channel || checked.epoch != envelope.epoch {
             return Err(EncryptionError::BadMessage);
         }
-        let opened = Opened {
+        Ok(Opened {
             channel,
             identity: checked.identity,
             device: checked.device,
@@ -3092,10 +3411,10 @@ impl Group {
             names_key: checked.names_key,
             newest_names_key: checked.newest_names_key,
             profile: checked.profile,
+            sealed_profile: checked.sealed_profile,
             token_key: checked.token_key,
             disappears_after: checked.disappears_after,
-        };
-        Ok((opened, used, committed))
+        })
     }
 
     /// A stored message's plaintext, its `Sealed` exactly as sealed, for a
@@ -3106,21 +3425,14 @@ impl Group {
 
     /// The envelope, its channel and plaintext, opened with each key held
     /// for its epoch in turn, then each candidate; which key opened it; and
-    /// whether the body inside commits to that key. A key that opens the
-    /// envelope while the body commits to another is passed over: the
-    /// cipher does not bind its key, so one ciphertext can be made to open
-    /// under two keys, and the signed commitment says which one is the
-    /// sender's. With neither held nor candidate key for the epoch,
+    /// whether the body inside commits to that key ([`opened_by`]). With neither held nor candidate key for the epoch,
     /// [`EncryptionError::NoEpochKey`]; with keys that all fail,
     /// [`EncryptionError::BadMessage`].
     fn decrypt(
         &self,
         envelope: &[u8],
     ) -> Result<(pb::Envelope, Id, Vec<u8>, KeyUsed, bool), EncryptionError> {
-        let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
-        let channel = <[u8; 8]>::try_from(envelope.group_id.as_slice())
-            .map(u64::from_be_bytes)
-            .map_err(|_| EncryptionError::BadMessage)?;
+        let (envelope, channel) = envelope_read(envelope)?;
         let carried = self
             .channels
             .get(&channel)
@@ -3139,23 +3451,7 @@ impl Group {
         if envelope.nonce.len() != 24 {
             return Err(EncryptionError::Malformed);
         }
-        let aad = envelope_aad(&envelope.group_id, envelope.epoch);
-        let open = |key: &[u8; 32]| {
-            let plaintext = XChaCha20Poly1305::new(key.into())
-                .decrypt(
-                    XNonce::from_slice(&envelope.nonce),
-                    Payload {
-                        msg: &envelope.ciphertext,
-                        aad: &aad,
-                    },
-                )
-                .ok()?;
-            match committed_key(&plaintext) {
-                None => Some((plaintext, false)),
-                Some(c) if c == key_commitment(key) => Some((plaintext, true)),
-                Some(_) => None,
-            }
-        };
+        let open = |key: &[u8; 32]| opened_by(&envelope, key);
         let opened = held
             .iter()
             .enumerate()
@@ -3192,8 +3488,10 @@ pub struct VerifiedSealed {
     pub names_key: Option<crate::names::NamesKey>,
     /// Its newest one, where that isn't the first.
     pub newest_names_key: Option<crate::names::NamesKey>,
-    /// The sender's member profile, sealed under the names key; empty for none.
+    /// The sender's member profile; empty for none.
     pub profile: Vec<u8>,
+    /// The same as texts before 0.18 have it, sealed under the names key.
+    pub sealed_profile: Vec<u8>,
     /// The token key the sender's server gave it, if 32 bytes.
     pub token_key: Option<[u8; 32]>,
     /// How long the message stays, as its sender signed it, in seconds.
@@ -3236,7 +3534,8 @@ fn verify_sealed_by(sealed: &[u8], senders: &Verified) -> Result<VerifiedSealed,
         nonce: body.nonce,
         names_key: body.names_key.as_slice().try_into().ok(),
         newest_names_key: body.newest_names_key.as_slice().try_into().ok(),
-        profile: body.profile,
+        profile: crate::member::out_of_room(&body.profile).to_vec(),
+        sealed_profile: body.sealed_profile,
         token_key: body.token_key.as_slice().try_into().ok(),
         disappears_after: body.disappears_after,
     })
@@ -3701,25 +4000,29 @@ impl ReaderTracker {
     ) -> Vec<Id> {
         let mut changed = Vec::new();
         let mut open = OpenPermissions::default();
-        // Channels no overwrite touches all have the readers worked out for
-        // the first of them, unless a bot's grants differ between them.
+        // Channels with the same overwrites, as those of one category have,
+        // all have the readers worked out for the first of them, unless a
+        // bot's grants differ between them.
         let alike = after.members.values().all(|m| m.bot.is_none());
-        let mut shared: Option<(Id, Readers)> = None;
+        let mut shared: Vec<(&BTreeMap<Subject, Overwrite>, Id)> = Vec::new();
         for (&channel, c) in &after.channels {
             let tracked = self.readers.contains_key(&channel);
             if tracked && !whole(channel, tracked) {
                 continue;
             }
-            let untouched = alike && after.overwrites_of(c).is_empty();
-            if untouched
-                && !tracked
-                && let Some((like, readers)) = &shared
-            {
+            let overwrites = after.overwrites_of(c);
+            let like = shared.iter().find(|(o, _)| *o == overwrites);
+            let like = like.map(|&(_, like)| like).filter(|_| alike);
+            if let Some(like) = like {
                 for seen in self.seen.values_mut() {
-                    if let Some(&access) = seen.access.get(like) {
-                        seen.access.insert(channel, access);
-                    }
+                    match seen.access.get(&like) {
+                        Some(&access) => seen.access.insert(channel, access),
+                        None => seen.access.remove(&channel),
+                    };
                 }
+            }
+            if let Some(like) = like.filter(|_| !tracked) {
+                let readers = self.readers[&like].clone();
                 self.newest_change.insert(channel, after.head_sequence);
                 if self.history {
                     self.changes
@@ -3731,11 +4034,14 @@ impl ReaderTracker {
                         });
                 }
                 changed.push(channel);
-                self.readers.insert(channel, readers.clone());
+                self.readers.insert(channel, readers);
                 continue;
             }
-            let seen = &mut self.seen;
-            let now =
+            let now = if let Some(like) = like {
+                self.readers[&like].clone()
+            } else {
+                shared.push((overwrites, channel));
+                let seen = &mut self.seen;
                 Readers::of_channel_noting(after, channel, documents, &mut open, |m, access| {
                     let entry = seen.entry(m).or_default();
                     if access.views {
@@ -3743,7 +4049,8 @@ impl ReaderTracker {
                     } else {
                         entry.access.remove(&channel);
                     }
-                });
+                })
+            };
             // A new channel's first change is never undone (before it the
             // channel had no readers to find), so it records only when.
             let change = match self.readers.get(&channel) {
@@ -3769,9 +4076,6 @@ impl ReaderTracker {
                     self.changes.entry(channel).or_default().push(change);
                 }
                 changed.push(channel);
-            }
-            if untouched && shared.is_none() {
-                shared = Some((channel, now.clone()));
             }
             self.readers.insert(channel, now);
         }
@@ -3806,19 +4110,34 @@ pub const MAX_KEYRING_KEYS: usize = 800;
 /// never every reader.
 pub const UNCLAIMED_ANSWERS: usize = 2;
 
-/// The keys of the newest epochs below `before` (none: no bound), at most
-/// [`MAX_KEYRING_KEYS`], no epoch split across pages. For each epoch, its
+/// The most epochs one keyring request names.
+pub const MAX_EPOCHS_ASKED: usize = 64;
+
+/// The keys of `epochs`, then, where there are none or `before` is set, those
+/// of the newest epochs below that (none: no bound), at most
+/// [`MAX_KEYRING_KEYS`] in all, no epoch split across pages. For each epoch, its
 /// confirmed keys, else every key held: a requester tries each, so a
 /// wrong one a member vouched for is passed on only beside the right one,
 /// until the right one is confirmed. The first for each epoch is the one
 /// a requester that takes one key per epoch keeps.
-fn keyring_page(keys: &BTreeMap<u64, Vec<Held>>, before: Option<u64>) -> pb::Keyring {
-    let range = match before {
-        Some(below) => keys.range(..below),
-        None => keys.range(..),
+fn keyring_page(
+    keys: &BTreeMap<u64, Vec<Held>>,
+    epochs: &[u64],
+    before: Option<u64>,
+) -> pb::Keyring {
+    let named: BTreeSet<u64> = epochs.iter().take(MAX_EPOCHS_ASKED).copied().collect();
+    let below = match before {
+        Some(below) => below,
+        None if epochs.is_empty() => u64::MAX,
+        None => 0,
     };
+    let of = |epoch: &u64| keys.get_key_value(epoch);
+    let rest = keys
+        .range(..below)
+        .rev()
+        .filter(|(e, _)| !named.contains(e));
     let mut page = Vec::new();
-    for (&epoch, held) in range.rev() {
+    for (&epoch, held) in named.iter().rev().filter_map(of).chain(rest) {
         let confirmed = held.iter().any(Held::is_confirmed);
         let served: Vec<_> = held
             .iter()
@@ -3859,6 +4178,62 @@ pub fn key_commitment(key: &[u8; 32]) -> [u8; 32] {
     commitment
 }
 
+/// The key a channel's messages are sealed with at one epoch.
+pub type EpochKey = [u8; 32];
+
+/// What an envelope sealed with `nonce` says of its key: HKDF-Expand(key,
+/// "moose.v1 key-mark" || nonce, 32). No two keys give the same, and without
+/// the key it can't be told from random, so it links no two messages.
+pub fn key_mark(key: &[u8; 32], nonce: &[u8]) -> [u8; 32] {
+    let hk = hkdf::Hkdf::<Sha256>::from_prk(key).expect("a 32-byte key is a SHA-256 PRK");
+    let mut mark = [0u8; 32];
+    hk.expand_multi_info(&[KEY_MARK_LABEL, nonce], &mut mark)
+        .expect("32 bytes is within HKDF-SHA-256's output");
+    mark
+}
+
+/// An envelope and the channel it names.
+fn envelope_read(envelope: &[u8]) -> Result<(pb::Envelope, Id), EncryptionError> {
+    let envelope = pb::Envelope::decode(envelope).map_err(|_| EncryptionError::Malformed)?;
+    let channel = <[u8; 8]>::try_from(envelope.group_id.as_slice())
+        .map(u64::from_be_bytes)
+        .map_err(|_| EncryptionError::BadMessage)?;
+    Ok((envelope, channel))
+}
+
+/// Whether an envelope is marked with its key, as all are but what apps up to
+/// 0.17.2 sealed ([`pb::Envelope::key_mark`]).
+pub fn is_marked(envelope: &[u8]) -> bool {
+    pb::Envelope::decode(envelope).is_ok_and(|e| !e.key_mark.is_empty())
+}
+
+/// What `key` opens the envelope to, and whether the body inside commits to
+/// that key. One the envelope isn't marked as sealed with opens nothing, nor
+/// one while the body commits to another, or to none in a marked one: the
+/// cipher does not bind its key, so one ciphertext can be made to open under
+/// two keys.
+fn opened_by(envelope: &pb::Envelope, key: &[u8; 32]) -> Option<(Vec<u8>, bool)> {
+    let marked =
+        envelope.key_mark.is_empty() || envelope.key_mark == key_mark(key, &envelope.nonce);
+    if !marked || envelope.nonce.len() != 24 {
+        return None;
+    }
+    let plaintext = XChaCha20Poly1305::new(key.into())
+        .decrypt(
+            XNonce::from_slice(&envelope.nonce),
+            Payload {
+                msg: &envelope.ciphertext,
+                aad: &envelope_aad(&envelope.group_id, envelope.epoch),
+            },
+        )
+        .ok()?;
+    match committed_key(&plaintext) {
+        None => (envelope.key_mark.is_empty()).then_some((plaintext, false)),
+        Some(c) if c == key_commitment(key) => Some((plaintext, true)),
+        Some(_) => None,
+    }
+}
+
 /// The key commitment a `Sealed`'s body carries, read before its
 /// signature is checked (the caller checks it after): `None` for a body
 /// that carries none (sealed by 0.4.0 or earlier) or that doesn't
@@ -3893,7 +4268,7 @@ pub use assignment::{
 };
 
 #[cfg(any(test, feature = "spoiling"))]
-mod spoiling;
+pub mod spoiling;
 #[cfg(test)]
 mod tests;
 

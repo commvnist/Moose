@@ -357,7 +357,7 @@ impl Shadow {
     pub fn of(before: &Community) -> Self {
         let mut state = before.clone();
         // Not asked for here.
-        (state.lost, state.failover_base) = (None, None);
+        (state.carried, state.failover_base) = (None, None);
         Self {
             state,
             left_out: BTreeMap::new(),
@@ -895,9 +895,9 @@ impl Shadow {
                     broke |= self.take_grants(before, after, (by, barred), who);
                 }
             }
-            // Whoever carries it, only what it takes away counts.
+            // Whoever carries it, the replay judged each entry in it.
             PbChange::LostBranch(_) => {
-                self.state.narrow(before, after, after.head_time);
+                self.state.go_along(before, after, after.head_time, None);
                 let here = |who: &PublicKey| after.members.contains_key(who);
                 self.state.members.retain(|who, _| here(who));
             }

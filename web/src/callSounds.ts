@@ -20,7 +20,7 @@ export function callSounds(was: CallState | null, now: CallState | null): Sound[
   // Who is in a rejoined call is still being learnt: the roster emptying
   // and filling again isn't anyone leaving or joining.
   if (now.deafened || was.settling || now.settling) return sounds;
-  const others = (c: CallState) => new Set(c.participants.filter((p) => !p.me && !p.joining && !p.leaving).map((p) => p.device));
+  const others = (c: CallState) => new Set(c.participants.filter((p) => !p.me && !p.joining).map((p) => p.device));
   const then = others(was);
   const nowIn = others(now);
   if ([...nowIn].some((d) => !then.has(d))) sounds.push("peerJoin");

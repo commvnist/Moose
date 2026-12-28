@@ -76,25 +76,23 @@ export function keys() {
 /** @returns {Record<string, string>} */
 export function release(
   /** @type {ReturnType<typeof keys>} */ signing,
-  /** @type {{ version: string, web: Record<string, Buffer> | null, previous?: string, key?: string, namespace?: string, lines?: string[], headers?: string }} */
+  /** @type {{ version: string, web: Record<string, Buffer>, previous?: string, key?: string, namespace?: string, lines?: string[], headers?: string }} */
   { version, web, previous, key, namespace, lines = [], headers },
 ) {
-  const paths = Object.keys(web ?? {}).filter((f) => !f.endsWith(".gz"));
+  const paths = Object.keys(web).filter((f) => !f.endsWith(".gz"));
   /** @type {Record<string, string>} */
   const files = {
     RELEASE: `Moose v${version}\ncommit ${"a".repeat(40)}\ndate 2027-01-20\n${previous ? `previous ${previous}\n` : ""}later word\n`,
-    ...(web && {
-      "moose-web.files": [...Object.entries(web).map(([name, bytes]) => `${sha256(bytes)}  ${name}`), ...lines].map((l) => `${l}\n`).join(""),
-      "moose-web.headers":
-        headers ??
-        // As scripts/web-files.sh writes them.
-        paths
-          .flatMap((f) => {
-            const its = [["cache-control", "no-cache"], ["content-type", typeOf(f)], ...SECURITY];
-            return its.map(([name, value]) => `/${f === "index.html" ? "" : f} ${name}: ${value}\n`);
-          })
-          .join(""),
-    }),
+    "moose-web.files": [...Object.entries(web).map(([name, bytes]) => `${sha256(bytes)}  ${name}`), ...lines].map((l) => `${l}\n`).join(""),
+    "moose-web.headers":
+      headers ??
+      // As scripts/web-files.sh writes them.
+      paths
+        .flatMap((f) => {
+          const its = [["cache-control", "no-cache"], ["content-type", typeOf(f)], ...SECURITY];
+          return its.map(([name, value]) => `/${f === "index.html" ? "" : f} ${name}: ${value}\n`);
+        })
+        .join(""),
   };
   const sums = Object.entries(files).map(([name, text]) => `${sha256(text)}  ${name}\n`).join("");
   return { ...files, SHA256SUMS: sums, "SHA256SUMS.sig": signing.sign(sums, key, namespace) };

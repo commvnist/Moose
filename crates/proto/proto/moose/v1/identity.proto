@@ -85,14 +85,24 @@ message RecoveryChange {
 // Signed by an identity key: names the member key it joined one community
 // as. Sealed inside a `MemberProfile`, so only the community's members see
 // it.
+// It says all that the others need to know of the identity, as its document
+// has it, apart from its devices, which are none of their business, and its
+// recovery-key changes, which whoever compares keys asks its home for. One
+// made before 0.18 names the two keys only, beside the document itself.
 message MemberBinding {
   bytes identity_key = 1;
   bytes member_key = 2;
+  RecoveryPublic recovery = 3;
+  string address = 4;
+  string display_name = 5;
+  uint64 version = 6;
+  // Opens the member key's `CommunityEntry.identity_commitment`. The same for
+  // as long as the member key is, whoever is behind it.
+  bytes salt = 7;
 }
 
-// Who is behind a member key: the identity's own document and its binding
-// to the member key. Sealed under the community's names key.
+// Who is behind a member key.
 message MemberProfile {
-  Signed identity_document = 1;
+  Signed identity_document = 1; // only beside a binding from before 0.18
   Signed binding = 2; // a MemberBinding
 }

@@ -164,7 +164,7 @@ const CHOICES: { choice: Choice; name: string; about?: string }[] = [
   { choice: "online", name: STATE_NAMES.online },
   { choice: "away", name: STATE_NAMES.away },
   { choice: "dnd", name: STATE_NAMES.dnd, about: "No notifications, sounds or ringing on any device." },
-  { choice: "offline", name: "Appear offline", about: "People still see you when you write, join a call or change your message." },
+  { choice: "offline", name: "Appear offline", about: "People still see you when you write, join a call or change your message, and in rare cases when a server fails." },
 ];
 
 /// "A", "A and B", "A, B and C".
@@ -260,7 +260,6 @@ function Panel({
           </div>
         ))}
       </fieldset>
-      {status.homeOld && <p className="fine">Devices whose app is closed may still notify you: your server needs an update.</p>}
       {old.length > 0 &&
         (choice === "offline" ? (
           <Notice kind="warning" still>

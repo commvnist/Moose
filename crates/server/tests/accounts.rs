@@ -929,14 +929,16 @@ async fn wrong_passwords_are_limited_per_name_and_network_and_starts_lock_no_one
             .await;
         assert_eq!(reply.status, 200, "start {i}");
     }
-    // Wrong passwords from one network: 10, then refused there.
-    http.forwarded_for = Some("10.9.0.1".into());
-    for _ in 0..10 {
-        assert_eq!(password_login(&http, "owner", "guess").await.status, 401);
+    // Wrong passwords from one network: 10, and one more each 6 seconds,
+    // then refused there.
+    let started = std::time::Instant::now();
+    let mut n = 0;
+    while guess_is_taken(&mut http, "10.9.0.1".into()).await {
+        n += 1;
+        let most = 10 + started.elapsed().as_secs() / 6 + 1;
+        assert!(n <= most, "{n} wrong passwords from one network");
     }
-    let limited = password_login(&http, "owner", "guess").await;
-    assert_eq!(limited.status, 429);
-    assert_eq!(limited.code(), "RATE_LIMITED");
+    assert!(n >= 10, "only {n} wrong passwords from one network");
     // The owner, on their own network, still signs in.
     http.forwarded_for = Some("10.1.0.1".into());
     assert_eq!(password_login(&http, "owner", "pw").await.status, 200);
@@ -1966,7 +1968,7 @@ async fn refusals_say_when_to_try_again_and_keep_the_error_form() {
                 body["message"]
                     .as_str()
                     .unwrap()
-                    .contains(&format!("{wait} seconds")),
+                    .contains(&moose_core::wait::after(wait)),
                 "{body}"
             );
             return;
@@ -5115,7 +5117,7 @@ async fn a_member_under_a_member_key_makes_this_server_its_home_by_showing_the_l
     let server = community_with(&member).await;
     let http = Http::new(&server);
     let current = alice.document(1, vec![]);
-    let profile = moose_core::member::profile(&alice.identity, &current, &member.id());
+    let profile = moose_core::member::profile(&alice.identity, &verified(&current), &member.id());
     let at = now();
 
     let stranger = Person::new();
@@ -5129,7 +5131,7 @@ async fn a_member_under_a_member_key_makes_this_server_its_home_by_showing_the_l
             member_key_proof(
                 &alice,
                 &current,
-                &moose_core::member::profile(&alice.identity, &current, &stranger.id()),
+                &moose_core::member::profile(&alice.identity, &verified(&current), &stranger.id()),
                 Some(&stranger.identity),
                 at,
             ),
@@ -5145,7 +5147,7 @@ async fn a_member_under_a_member_key_makes_this_server_its_home_by_showing_the_l
                 &current,
                 &moose_core::member::profile(
                     &stranger.identity,
-                    &stranger.document(1, vec![]),
+                    &verified(&stranger.document(1, vec![])),
                     &member.id(),
                 ),
                 Some(&member.identity),
@@ -5332,7 +5334,9 @@ async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
     // out of its reach: it looks once it can again.
     let (open, ready) = sign_in().await;
     ready.unwrap();
-    sqlx::query("UPDATE home_accounts SET suspended_at = now() WHERE name = 'ada'")
+    let meanwhile = "UPDATE home_accounts SET suspended_at = now() WHERE name = 'ada';
+                     DELETE FROM account_sessions WHERE name = 'ada'";
+    sqlx::raw_sql(meanwhile)
         .execute(&server.pool)
         .await
         .unwrap();
@@ -5345,11 +5349,7 @@ async fn a_suspended_account_is_closed_out_at_once_until_it_is_resumed() {
     .unwrap();
     assert_eq!(cut, [true]);
     assert!(closes(open).await, "its connection");
-    // Its session is still there, as one is that 0.8.1 made meanwhile.
-    assert_eq!(sessions_of(&server, "ada").await, 1);
     assert_eq!(http.get_as("/v1/account/me", &token).await.status, 401);
-    moose_server::account::expire(&server.pool).await.unwrap();
-    assert_eq!(sessions_of(&server, "ada").await, 0);
     // Changed in the community's log alone, a key is still hers.
     operator::resume(&server.pool, "ada").await.unwrap();
     let entry = owner_client.entry(&renewed.identity, rotate).await;
@@ -5415,6 +5415,7 @@ async fn what_a_suspended_or_deleted_account_signs_is_not_passed_on() {
         };
         let attestation = attestation.encode_to_vec();
         pb::Relay {
+            replaced: vec![],
             attester: bob.id().to_vec(),
             attestation: Some(bob.identity.sign(Purpose::Vouch, attestation)),
         }
@@ -5485,34 +5486,33 @@ async fn joins(server: &TestServer, person: &Person, document: Signed) {
 
 /// The tables in which any column holds `key`.
 async fn tables_holding(pool: &sqlx::PgPool, key: &PublicKey) -> Vec<String> {
-    let columns: Vec<(String, String)> = sqlx::query_as(
-        "SELECT table_name::text, column_name::text FROM information_schema.columns
-         JOIN information_schema.tables USING (table_schema, table_name)
-         WHERE table_schema = 'public' AND table_type = 'BASE TABLE'",
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY 1",
     )
     .fetch_all(pool)
     .await
     .unwrap();
-    let mut holding = std::collections::BTreeSet::new();
-    let (hex, b64) = (key.to_vec(), B64.encode(key.to_vec()));
-    let hex: String = hex.iter().map(|b| format!("{b:02x}")).collect();
-    for (table, column) in columns {
-        let query = format!(
-            "SELECT EXISTS (SELECT 1 FROM \"{table}\"
-             WHERE position($1 IN \"{column}\"::text) > 0
-                OR position($2 IN \"{column}\"::text) > 0)"
-        );
-        let held: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
-            .bind(&hex)
-            .bind(&b64)
-            .fetch_one(pool)
+    // One question for all: one for each column took minutes among other tests.
+    let each: Vec<String> = tables
+        .iter()
+        .map(|t| {
+            format!(
+                "SELECT '{t}'::text WHERE EXISTS (SELECT 1 FROM \"{t}\" AS r
+                 WHERE position($1 IN r::text) > 0 OR position($2 IN r::text) > 0)"
+            )
+        })
+        .collect();
+    let hex: String = key.to_vec().iter().map(|b| format!("{b:02x}")).collect();
+    let mut holding: Vec<String> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(each.join(" UNION ALL ")))
+            .bind(hex)
+            .bind(B64.encode(key.to_vec()))
+            .fetch_all(pool)
             .await
             .unwrap();
-        if held {
-            holding.insert(table);
-        }
-    }
-    holding.into_iter().collect()
+    holding.sort();
+    holding
 }
 
 /// Deleted, an account's keys, also those from before a key change, stand
@@ -5693,7 +5693,7 @@ async fn what_the_operator_does_to_an_account_goes_for_its_member_key() {
     let http = Http::new(&server);
     let alice = Person::new();
     let current = alice.document(1, vec![]);
-    let profile = moose_core::member::profile(&alice.identity, &current, &member.id());
+    let profile = moose_core::member::profile(&alice.identity, &verified(&current), &member.id());
     let next = document_listing(&alice, &format!("alice@{DOMAIN}"), 2, &[], &alice.recovery);
     let made = password_register_with(
         &http,
@@ -6400,6 +6400,7 @@ async fn a_suspended_account_is_not_offered_the_community_and_does_not_take_it()
         created_at: now(),
     };
     let relay = pb::Relay {
+        replaced: vec![],
         attester: owner.id().to_vec(),
         attestation: Some(
             owner

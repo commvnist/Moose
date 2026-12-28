@@ -8,6 +8,250 @@ doesn't exist.
 
 ## [Unreleased]
 
+**Everybody should update all their devices at once:** the website comes with
+the server, the apps for computers and Android have to be updated too. The way
+an app says who wrote a message has changed. One of 0.17.2 can't tell who
+somebody new is, and whoever still writes with one can show to newcomers as in
+doubt. An updated app doesn't show what one of 0.17.2 sends as it arrives, only
+once it is opened anew, and what is sent from February 2027 on not at all.
+
+**Before you update a server,** see that it has about 2 GB of free space.
+
+### Added
+
+- **You see when a member's keys changed,** also if your app was closed then.
+  Until it has read something they wrote since, it says that it doesn't know
+  yet who they are.
+- **Moose notices when a member's key is used under another name.** What was
+  written so is marked, and the member's card says what to do. If it is your
+  own key, Moose tells you. Changing your keys, for which you need your
+  recovery key, ends it for everyone and keeps your roles. Where that can't
+  replace the key, Moose says to leave and join again; your roles then have to
+  be given again.
+- **A message waits for its files by itself.** Press Enter while they are
+  uploading: the message stands below everything sent since and goes when they
+  are there. Meanwhile you can write on, change channels, or take it back, and
+  its files come back with it.
+- **Messages written during slow mode** wait and go when it is over, in each
+  channel at its own time.
+- **A new password can be shown** while you choose it, and is hidden again once
+  you submit it or leave the page.
+- **After a server failed,** what somebody had taken away at the old one, but
+  may no longer take away here, is listed for those who may. They can do it
+  from there, and Moose first says exactly what is taken from whom. A ban
+  lifted or a role given back before an earlier takeover, and undone by it, can
+  be lifted or given again with one press.
+- **When a server was put back to a backup and lacks something,** the app names
+  what, and what was done there since by whoever may not, and goes on once you
+  say so, where it can read the server's state. What weighs most stands first.
+  Before, it could stand still for good.
+- **Choosing one person among more than 200** has a search.
+
+### Changed
+
+- **Very large pictures,** of more than about 52 megapixels, or 4 where they
+  move, aren't painted. Moose says so, and they can still be downloaded. Large
+  ones show in a conversation by a small copy, and a phone paints fewer of them
+  at once.
+- **Very long messages** show their beginning and "Show more". Search shows the
+  part where the word is.
+- **A name that nothing confirms yet says so,** and the member's card says what
+  confirms it. Members who haven't written since the update keep their names.
+- **A text that is too long** says by how much, and stays in the field.
+- **Mentions of two members of one name** say which of them you picked. Such a
+  name typed by hand no longer notifies the wrong one, and one made to look like
+  another member's address shows its own.
+
+### Fixed
+
+Messages and history
+
+- **Messages written while a device was apart from its channel's encryption,**
+  or before a server was put back to a backup, can be read by everyone who was
+  there once somebody who has the key opens the app, also if yours was closed
+  or offline in between.
+- **When somebody else's change to a channel's encryption is refused,** waiting
+  messages go within seconds, not after a minute.
+- **A message nobody can open** no longer has every device in the channel ask
+  for its key.
+- **A message counted as invalid** for what the server hadn't answered yet no
+  longer is, and one whose sender's entry comes late is read once it is there.
+- **After a server failed,** who was removed, banned or let in again at the old
+  one counts as it stood there in the end.
+- **Messages sent again after that** show when they were first written, and
+  what was lost with the server is told of until you've read it. Edits and
+  reactions no longer go again by themselves.
+- **After a community moved twice in a row,** messages the server in between
+  never had come back.
+- **After a restore,** what somebody changed with keys newer than the backup
+  comes back too, and joining a community again keeps the keys of its older
+  messages.
+- **Forums show all their posts,** by last activity, and open much faster. Long
+  threads load their older replies, and a search or a pin goes to any reply in
+  them. Both say in the list where something is missing or still loading, and
+  go on by themselves once the connection is back.
+- **A message that waits for slow mode** goes by itself when its time comes,
+  with its files, also after the app was closed. A wrong clock no longer makes
+  the wait longer than it is set to, nor one that was set right since, on your
+  device or the server.
+- **"Try again" sends a message's files** as you chose them, also one that the
+  server refused at the last moment. If they can't be had any more, Moose says
+  so and doesn't send the message without them.
+- **Going to an older reply in a thread** no longer leaves out replies that
+  arrive at that moment.
+- **Whoever you block in a community stays blocked** when they change their
+  keys, until they join again under a new one.
+- **Mentions work in every script.** A name with accents or vowel signs no
+  longer notifies somebody with a similar name.
+- **Somebody let into a channel** just as something else changes there comes in
+  within seconds. Before, it could take up to a minute.
+- **Removing or restricting somebody while you had no connection** is no longer
+  dropped if they renamed themselves, left and came back or changed keys
+  meanwhile.
+- **An invite to a conversation that has since moved** to another server works.
+  Before, it waited for ever.
+- **In Safari,** Moose should no longer stay at "Loading…" after a reload,
+  notifications don't end while it is open, and urgent notices aren't hidden
+  behind the one about what Safari deletes. Where the browser's storage doesn't
+  answer, Moose says so after 20 seconds, and what helps.
+- **On Android, Enter on a connected keyboard** sends the message also while a
+  word is underlined.
+- **What you wrote for a channel that was deleted** is there to copy, and an
+  edit under way outlives a restart of the app.
+- **If a message can't be sent** because the disk is full or you were removed,
+  Moose says so. You can copy its text, also where you were removed.
+- **The countdown of slow mode** no longer jumps back.
+- **A draft open in two tabs** is sent once.
+- **Typing with an input method,** as for Japanese or Chinese, sends nothing
+  and triggers no shortcut before a word is chosen, also in Safari.
+- **A press counts** where a member's row was just drawn anew, and none counts
+  that fell on something before you could see it.
+- **An invite link that was cut short** says so, and an old one leads to where
+  its community moved.
+
+A full or damaged device
+
+- **On a computer or Android, what a full disk leaves of Moose's storage is
+  mended** before the app opens it. The app says so where more than an
+  unfinished write is gone. The desktop app keeps a copy first, which you can
+  delete in the settings; the Android app keeps none, and what it cuts is gone.
+- **Where the device is too full to mend it,** you can free some room, open the
+  app as it is or, on a computer, delete an older copy.
+- **The warning that the device is full** goes once there is room again. On a
+  phone, whoever is typing reads at once that nothing is sent.
+- **Making an account or signing in** stops before the server is asked if the
+  device can't store it, and says how much to free. A browser that doesn't take
+  what an account needs is told of too.
+- **An account that is damaged** says so and lets you sign in again. Nothing of
+  it is deleted unless you choose that.
+- **When Moose starts anew after a full disk,** it waits while a field has text
+  that isn't saved, and never interrupts a call.
+- **Signing out, removing a device and deleting an account** also work on a
+  full disk. If something can't be deleted yet, Moose says what and why, and
+  goes on at the next start.
+- **An account that signed out** no longer opens again on that device. Signing in
+  with another one, a second tab, or a sign-out the server refuses no longer
+  deletes one that should stay: where it isn't clear, Moose asks.
+- **After a forgotten PIN,** a device can be erased while another tab is open,
+  also where the account's server is gone for good.
+
+Calls
+
+- **When the network changes several times,** a call connects again as soon as
+  its server answers. It no longer waits up to 30 seconds for a connection that
+  is gone.
+- **A call starts** though its code couldn't be loaded the first time.
+- **After a phone call or another app took the sound,** a call goes on.
+- **One member with a changed app can't take the sound from the others.** Each
+  device gives its key to each other one directly.
+
+Servers and bots
+
+- **A database that hangs** is let go within about a minute. Behind a pooler of
+  your own, set a time limit there. One that refuses settings it doesn't know
+  works now.
+- **After its clock jumped ahead,** a server waits an hour before it deletes
+  messages that disappear or are past their community's limit, and up to three
+  days before it deletes anything else by its age, so that you can set the
+  clock right. Once it is, what waited goes at once.
+- **When many people come or go at once,** nobody's connection is closed for
+  it.
+- **An update** whose new index finds no room on the disk starts all the same
+  and tells the owner.
+- **Another server's absurd numbers** can't keep yours from starting, and
+  taking a conversation over holds up nobody else's sending.
+- **Webhook posts** to a community that moved here are taken. They aren't shown
+  as a member's own words, also once the webhook is removed.
+- **Going back to an older version with its data** gives no message number
+  twice.
+- **Copies of conversations from other servers** get new messages sooner after
+  a restart, however many there are, and however many of those servers no
+  longer answer.
+- **Long logs of many conversations** are read piece by piece, so that they
+  don't fill the server's memory at once.
+- **A server put back to a backup** from before a conversation moved away lets
+  it go again within minutes, if that was less than a week ago.
+- **A bot** goes on after its disk was full for a while, and its program ends
+  when it can't go on, so that whatever watches it can start it again.
+
+### Faster
+
+- Bans, new members, invite links and the member list open and update quickly in
+  communities with thousands of people.
+
+### Security
+
+- The community's log ties each member key to one person, so nobody can put
+  another name behind it unseen. Changing your keys replaces it, except where
+  Moose tells you to leave and join again.
+- A message that arrives must name the key it was sealed with outside and
+  inside its signature, or it is refused. Older ones in the history are still
+  read.
+- The server keeps no key package that holds another device's keys, and deletes
+  those it had.
+- In channels of more than 40 devices too, the server bounds how often one
+  person can have the encryption start anew.
+- Every message is sealed with the same room for who wrote it, so that its size
+  doesn't show the server what kind of member that is. Each takes at least
+  about 2 KB for it.
+- A file's name can't be turned around to hide what it is, and a link whose
+  letters pass for others shows its real address.
+- However long a message is, it doesn't hold up the app, and pictures are
+  painted only up to a bounded size.
+
+### Known
+
+- **In a call,** somebody who comes in may be heard a few seconds later while
+  others with changed apps disturb it
+  ([SECURITY.md](SECURITY.md#known-limits)), or where many come at once on a
+  slow line. "You can't hear Ada yet" then stands there until it is over.
+- **"Some older messages here can't be read yet"** can show too early where
+  somebody's device takes over a minute to answer. The app goes on asking.
+- **Where newcomers can't read what was written before they came,** a message
+  written while its sender's device was cut off from the others can stay
+  unreadable for somebody who was away then, once all who could read it have
+  closed and opened their apps. Ask its sender to write it again.
+- **After a restore,** joining, or getting in with a recovery key, can be
+  refused for minutes, at most for a day. It helps if another member opens the
+  app.
+- **Around a restore or a takeover,** somebody who was removed may still be able
+  to send a conversation elsewhere for a while, as with earlier versions
+  ([SECURITY.md](SECURITY.md#known-limits)).
+- **If a conversation was moved by hand and its old server is then put back to
+  before that,** what somebody writes there in the first minutes may not reach
+  the others. Write it again.
+- **If the new server is put back to before the move,** neither has the
+  conversation, and everybody keeps only what their app holds. Look for what
+  was moved there before you restore.
+- **After a server failed,** somebody who changed their keys on it shortly
+  before can be in a community twice. Remove or ban both.
+- **A message whose files were still uploading** when the app closed comes back
+  as not sent, and its files have to be chosen again.
+- **In Safari and on iPhones,** the changes above were tried in the browser's
+  engine only, not on a device.
+- **On the website,** a browser can still delete what Moose stored when the disk
+  runs completely full. Keep a few GB free and your recovery key at hand.
+
 ## [0.17.2] - 2026-12-28
 
 **Before you update a server,** see that it has about 2 GB of free space.

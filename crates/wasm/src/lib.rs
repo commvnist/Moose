@@ -15,7 +15,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use moose_client::{
     Awaits, Engine, Event, Intent, Keep, Keys, Lasting, MoveStage, Notice, Place, Restored,
-    Sending, Signing, Trust, Unsent, UnsentEdit, rich,
+    Sending, Signing, Trust, Unsent, UnsentEdit, Unsure, rich,
 };
 use moose_core::account::{Suite, VaultKey};
 use moose_core::address::{self, Address, Host};
@@ -47,6 +47,8 @@ extern "C" {
 }
 
 mod audit;
+#[cfg(test)]
+mod called_tests;
 mod held;
 mod helpers;
 mod inbox;
@@ -168,7 +170,28 @@ fn err(e: impl std::fmt::Display) -> JsError {
 
 /// What a member key is called until its profile arrives; lists tell two of
 /// them apart by [`mark_of`].
-const UNNAMED: &str = "someone new";
+const UNNAMED: &str = "someone unnamed";
+
+/// Why it isn't certain who a member is, as the view's `keysChanged` has it.
+fn unsure_name(unsure: Unsure) -> &'static str {
+    match unsure {
+        Unsure::Unread => "unread",
+        Unsure::Doubted => "doubted",
+        Unsure::Unconfirmed => "unconfirmed",
+    }
+}
+
+/// What a member is called, and who stands behind them as far as this device knows.
+struct Called<'a> {
+    /// They take part under a key made for the community.
+    member_key: bool,
+    /// Who that is, where it is certain.
+    is: Option<&'a moose_core::member::Profile>,
+    name: String,
+    /// Something this device read or knows gives that name.
+    named: bool,
+    unsure: Option<Unsure>,
+}
 
 /// The first characters of a member key, from its address.
 fn mark_of(address: &str) -> &str {
@@ -863,7 +886,7 @@ pub fn member_move_proof(
     let host = Host::parse(host).map_err(err)?;
     let profile = moose_core::member::profile(
         &signing_key(identity_seed)?,
-        &signed(document)?,
+        &verify_document(&signed(document)?).map_err(err)?,
         &member.public(),
     );
     let signature =
@@ -1174,7 +1197,7 @@ pub fn member_identity(seed: &str, recovery: &str, identity: &str) -> Result<Str
     let member_device = member::device_key(&member_key, &device.public());
     let document = member::document(&member_key, recovery, &current);
     let certificate = issue_device_certificate(&member_key, member_device.public(), "", 0);
-    let profile = member::profile(&identity_key, &identity_document, &member_key.public());
+    let profile = member::bound_profile(&identity_key, &current, &member_key);
     Ok(json!({
         "identitySeed": b64(&member_key.to_seed()),
         "deviceSeed": b64(&member_device.to_seed()),
@@ -1485,9 +1508,6 @@ impl PasswordRegistration {
 #[wasm_bindgen]
 pub struct Session {
     engine: Engine,
-    /// Names from the log (see [`manage::add_names`]), and how many
-    /// entries they cover, read on from there as the log grows.
-    names: std::cell::RefCell<(usize, manage::Names)>,
     /// Asked for something since the last [`Session::take`] that may change
     /// what [`Session::view`] gives, perhaps with no event.
     changed: bool,
@@ -1788,7 +1808,6 @@ impl Session {
         }
         Ok(Self {
             engine,
-            names: Default::default(),
             changed: false,
         })
     }
@@ -1797,7 +1816,6 @@ impl Session {
     pub fn restore(state: &[u8], server: &str) -> Result<Session, JsError> {
         Ok(Self {
             engine: Engine::restore(state, server).map_err(err)?,
-            names: Default::default(),
             changed: false,
         })
     }
@@ -1851,15 +1869,12 @@ impl Session {
         Ok(self.engine.is_set_up(&intent_of(intent)?.0))
     }
 
-    /// What the log last called each of `ids` (a JSON list of hex
-    /// identities) that isn't a member now: `{id: {identity, address, name,
-    /// nickname}}`, without those it never named. A member key's name is in
-    /// the profile its messages carry, so someone who joined later has it
-    /// from those; until then it is named as [`Session::view`] names it.
+    /// What each of `ids` (a JSON list of hex identities) that isn't a member now
+    /// is called: `{id: {identity, address, name, nickname, keysChanged}}`, all as
+    /// in [`Session::view`], without those that nothing here knows of.
     pub fn former(&self, ids: &str) -> Result<String, JsError> {
         let ids: Vec<String> =
             serde_json::from_str(ids).map_err(|_| JsError::new("ids are a JSON list"))?;
-        let names = self.names();
         let mut people = serde_json::Map::new();
         for id in ids {
             let Some(key) = manage::key_hex(&id)
@@ -1868,26 +1883,32 @@ impl Session {
             else {
                 continue;
             };
-            let Some(named) = names.get(key.as_bytes().as_slice()) else {
+            let (last, called) = (self.engine.last_said(&key), self.called(&key));
+            if last.is_none() && !called.named && called.unsure.is_none() {
                 continue;
-            };
+            }
+            let last = last.unwrap_or_default();
             let nickname = moose_core::names::open_nickname(
                 self.engine.names_keys(),
-                &named.nickname,
-                &named.sealed_nickname,
+                &last.nickname,
+                &last.sealed_nickname,
             );
-            let (identity, address, name) = match self.engine.member_profile(&key) {
-                Some(d) => (
-                    hex(&d.identity_key),
-                    d.address.to_string(),
-                    d.display_name.clone(),
-                ),
-                None if named.member_key => (id.clone(), named.address.clone(), UNNAMED.to_owned()),
-                None => (id.clone(), named.address.clone(), named.name.clone()),
+            let (identity, address) = match called.is {
+                Some(d) => (hex(&d.identity_key), d.address.to_string()),
+                None if called.member_key => {
+                    (id.clone(), moose_core::member::address(&key).to_string())
+                }
+                None => (id.clone(), last.address),
             };
             people.insert(
                 id,
-                json!({"identity": identity, "address": address, "name": name, "nickname": nickname}),
+                json!({
+                    "identity": identity,
+                    "address": address,
+                    "name": called.name,
+                    "nickname": nickname,
+                    "keysChanged": called.unsure.map(unsure_name),
+                }),
             );
         }
         Ok(Value::Object(people).to_string())
@@ -1897,20 +1918,6 @@ impl Session {
     fn disputed(&self) -> &std::collections::BTreeMap<PublicKey, u64> {
         static NONE: std::collections::BTreeMap<PublicKey, u64> = std::collections::BTreeMap::new();
         self.engine.community().map_or(&NONE, |c| &c.disputed)
-    }
-
-    /// Names from the log, read on from where the last call stopped.
-    fn names(&self) -> std::cell::Ref<'_, manage::Names> {
-        {
-            let log = self.engine.log();
-            let mut names = self.names.borrow_mut();
-            let (seen, map) = &mut *names;
-            if *seen < log.len() {
-                manage::add_names(map, &log[*seen..]);
-                *seen = log.len();
-            }
-        }
-        std::cell::Ref::map(self.names.borrow(), |(_, map)| map)
     }
 
     fn steady(&mut self, now_ms: f64) {
@@ -2077,14 +2084,55 @@ impl Session {
         Ok(())
     }
 
-    /// Fetches the newest page of the thread `root` roots in `channel`.
-    pub fn load_thread(&mut self, channel: f64, root: f64) {
-        self.engine.load_thread(channel as Id, root as u64);
+    /// Fetches the posts of forum `channel` last answered before message
+    /// `before` (0: the first); answered by a postsRead event.
+    pub fn load_posts(&mut self, channel: f64, before: f64) {
+        self.engine.load_posts(channel as Id, before as u64);
+    }
+
+    /// Fetches the replies before message `before` (0: the newest) in the
+    /// thread `root` roots in `channel`, answered by a threadRead event.
+    pub fn load_thread(&mut self, channel: f64, root: f64, before: f64) {
+        self.engine
+            .load_thread(channel as Id, root as u64, before as u64);
+    }
+
+    /// Fetches the messages `ids` (a JSON array) of `channel` once more, which
+    /// the app lost since.
+    pub fn load_again(&mut self, channel: f64, ids: &str) -> Result<(), JsError> {
+        self.engine
+            .load_again(channel as Id, serde_json::from_str(ids)?);
+        Ok(())
+    }
+
+    /// Seconds until slow mode lets this member send in `channel` again; 0
+    /// where nothing holds them back.
+    pub fn slow_wait(&self, channel: f64, now_ms: f64) -> f64 {
+        self.engine
+            .slowmode_wait(channel as Id, (now_ms / 1000.0) as u64) as f64
     }
 
     /// Whether `channel`'s newest messages were read on this connection.
     pub fn has_newest(&self, channel: f64) -> bool {
         self.engine.has_newest(channel as Id)
+    }
+
+    /// The channels (a JSON array) where what the app keeps by message number
+    /// isn't settled after a failover: right after restoring too.
+    pub fn unsettled_channels(&self) -> String {
+        json!(self.engine.unsettled_channels()).to_string()
+    }
+
+    /// Another number after each failover that has all messages read anew, in
+    /// the same saved state as the numbers of the messages; 0 before the first.
+    pub fn times_read_anew(&self) -> f64 {
+        self.engine.times_read_anew() as f64
+    }
+
+    /// The app has saved what follows from the `copiedThrough` of `channel`
+    /// that named a number: it isn't told again. The state changes with it.
+    pub fn copied_through_kept(&mut self, channel: f64) {
+        self.changing().copied_through_kept(channel as Id);
     }
 
     /// Fetches messages of `channel` by id: `ids` is a JSON array of
@@ -2176,6 +2224,11 @@ impl Session {
             }),
             _ => return Err(JsError::new("a message's kind is text, reaction or edit")),
         };
+        for a in list_of(&m["attachments"], "attachments")? {
+            if let (Some(blob), Some(secret)) = (a["blob"].as_str(), a["attachSecret"].as_str()) {
+                self.engine.attaches_with(&unb64(blob)?, unb64(secret)?);
+            }
+        }
         let (channel, now_ms) = (channel as Id, now_ms as u64);
         let content = pb::Content { kind: Some(kind) };
         let send_id = match m["sendId"].as_str() {
@@ -2410,9 +2463,19 @@ impl Session {
             as f64)
     }
 
-    /// Gives up an upload (base64url blob id) not sent with a message.
-    pub fn remove_upload(&mut self, blob: &str, now_ms: f64) -> Result<(), JsError> {
-        self.engine.remove_upload(unb64(blob)?, now_ms as u64);
+    /// Gives up an upload (base64url blob id) not sent with a message, with
+    /// the `attachSecret` it came with, if any.
+    pub fn remove_upload(
+        &mut self,
+        blob: &str,
+        attach_secret: Option<String>,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let blob = unb64(blob)?;
+        if let Some(secret) = attach_secret {
+            self.engine.attaches_with(&blob, unb64(&secret)?);
+        }
+        self.engine.remove_upload(blob, now_ms as u64);
         Ok(())
     }
 
@@ -2428,8 +2491,19 @@ impl Session {
     /// This member's profile behind its member key ([`member_identity`]'s
     /// `profile`), sent sealed in its next text in each channel; empty for
     /// a session on the identity itself.
-    pub fn set_member_profile(&mut self, profile: &str) -> Result<(), JsError> {
-        self.changing().set_member_profile(unb64(profile)?);
+    ///
+    /// `former`: the identity keys (base64url) this account had before while its
+    /// member key stayed.
+    pub fn set_member_profile(
+        &mut self,
+        profile: &str,
+        former: Vec<String>,
+    ) -> Result<(), JsError> {
+        let former = former.iter().map(|key| public_key(key));
+        let former = former.collect::<Result<Vec<_>, _>>()?;
+        let engine = self.changing();
+        engine.set_own_former(former);
+        engine.set_member_profile(unb64(profile)?);
         Ok(())
     }
 
@@ -2443,9 +2517,15 @@ impl Session {
     /// Joins `channel`'s call, preferring `via`'s LiveKit (a server's
     /// name; this server's own for none other): a `callToken` event
     /// follows, or a `callTicket` to redeem at the server the call is
-    /// held on, then `callKeys` events as its group moves.
+    /// held on, then `callKeys` events with the keys to put into the
+    /// keyring, in that order, and `callPeople` ones.
     pub fn join_call(&mut self, channel: f64, via: &str, now_ms: f64) {
         self.changing().join_call(channel as Id, via, now_ms as u64);
+    }
+
+    /// The app has no connection to the call's room for now.
+    pub fn call_room_unseen(&mut self, channel: f64) {
+        self.changing().call_room_unseen(channel as Id);
     }
 
     /// LiveKit's participants in the call's room, as the JSON array of
@@ -2464,6 +2544,22 @@ impl Session {
             .collect();
         self.changing()
             .call_room(channel as Id, &devices, now_ms as u64);
+        Ok(())
+    }
+
+    /// Frames of `device` (a device key, unpadded base64url) have come for a
+    /// second and none opened (`blind`: to be said each second while it is so),
+    /// or they open again.
+    pub fn call_blind(
+        &mut self,
+        channel: f64,
+        device: &str,
+        blind: bool,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let device = PublicKey::from_bytes(&unb64(device)?).map_err(err)?;
+        self.changing()
+            .call_blind(channel as Id, &device, blind, now_ms as u64);
         Ok(())
     }
 
@@ -2486,7 +2582,16 @@ impl Session {
             (Some("offerCommunity"), Some(c)) => manage::offer(c, &action)?,
             _ => manage::change_of(&action)?,
         };
-        if action["anew"].as_bool() == Some(true) {
+        if let moose_proto::v1::community_entry::Change::DeleteMessage(d) = &change
+            && let Some(id) = action["id"].as_u64()
+        {
+            // `ref`: which message that is, should its number come to be
+            // another's before the server has the change.
+            let of = action["ref"].as_str().and_then(|of| unb64(of).ok());
+            let of = of.and_then(|of| of.try_into().ok());
+            self.changing()
+                .delete_as_moderator(d.channel, id, of, now_ms as u64);
+        } else if action["anew"].as_bool() == Some(true) {
             self.changing().change_anew(change, now_ms as u64);
         } else {
             self.changing().change(change, now_ms as u64);
@@ -2565,6 +2670,28 @@ impl Session {
         Ok(b64(&code))
     }
 
+    /// The person leaves what the view's `leftOpen` or `stillThere` names
+    /// `id` as it is: it isn't shown there again.
+    pub fn let_be(&mut self, id: &str) {
+        if let Ok(id) = unb64(id) {
+            self.changing().let_be(&id);
+        }
+    }
+
+    /// The person takes away again what the view's `leftOpen` names `id`.
+    /// False when that is refused at once (the reason comes as a `failed`
+    /// event), or it isn't there any more.
+    pub fn take_again(&mut self, id: &str, now_ms: f64) -> bool {
+        unb64(id).is_ok_and(|id| self.changing().take_again(&id, now_ms as u64))
+    }
+
+    /// The person goes on with the state of a server that went back to an
+    /// older one, as the view's `wentOn` says by `id`. False where there is
+    /// nothing to decide, or it says something else by now.
+    pub fn go_on(&mut self, id: &str) -> bool {
+        self.changing().go_on(id)
+    }
+
     /// Revokes each live invite for anyone that reveals its code, which
     /// must go before servers keep copies of the community. False when one
     /// is refused at once (the reason comes as a `failed` event).
@@ -2584,15 +2711,48 @@ impl Session {
         })
     }
 
-    /// The name the log last had for `identity` (hex), also once they left.
+    /// What `identity` (hex) is called, also once they left, as JSON `{name,
+    /// keysChanged}`, both as in [`Session::view`]; None where nothing here gives a
+    /// name or a doubt.
     pub fn name_of(&self, identity: &str) -> Option<String> {
         let id = moose_core::keys::PublicKey::from_bytes(&manage::key_hex(identity).ok()?).ok()?;
-        match self.engine.member_profile(&id) {
-            Some(behind) => Some(behind.display_name.clone()),
-            None => self
-                .names()
-                .get(id.as_bytes().as_slice())
-                .map(|n| n.name.clone()),
+        let called = self.called(&id);
+        let unsure = called.unsure.map(unsure_name);
+        (called.named || unsure.is_some())
+            .then(|| json!({"name": called.name, "keysChanged": unsure}).to_string())
+    }
+
+    /// Signed changes of keys show that two of the view's `doubt` of the
+    /// member `member` (hex) are one person: `held`, who counted as that was
+    /// asked, and `other` (of its `seen`; both base64url) by their `newer` key, or
+    /// by one from before. False where that isn't in doubt any more, or another
+    /// counts since: that one is asked about anew.
+    pub fn settle_doubt(&mut self, member: &str, held: &str, other: &str, newer: bool) -> bool {
+        let key = |bytes: Option<Vec<u8>>| PublicKey::from_bytes(&bytes?).ok();
+        let member = key(manage::key_hex(member).ok());
+        let (held, other) = (key(unb64(held).ok()), key(unb64(other).ok()));
+        let (Some(member), Some(held), Some(other)) = (member, held, other) else {
+            return false;
+        };
+        self.changing().settle_behind(&member, &held, &other, newer)
+    }
+
+    /// What a member is called ([`Engine::called`]), or what stands for a name.
+    fn called(&self, member: &PublicKey) -> Called<'_> {
+        let moose_client::Called { name, unsure } = self.engine.called(member);
+        let member_key = self.engine.is_member_key(member);
+        let nobody = match unsure {
+            Some(Unsure::Doubted) => "Someone",
+            _ => UNNAMED,
+        };
+        Called {
+            member_key,
+            is: member_key
+                .then(|| self.engine.member_profile(member))
+                .flatten(),
+            named: name.is_some(),
+            name: name.unwrap_or_else(|| nobody.to_owned()),
+            unsure,
         }
     }
 
@@ -2616,11 +2776,10 @@ impl Session {
     /// [`manage::invites`]); built only when asked for, since it reads the
     /// whole log.
     pub fn invites(&self, now_ms: f64) -> String {
-        let names = self.names();
         let list = self
             .engine
             .community()
-            .map(|c| manage::invites(c, self.engine.log(), &names, (now_ms / 1000.0) as u64));
+            .map(|c| manage::invites(c, self.engine.log(), (now_ms / 1000.0) as u64));
         Value::from(list.unwrap_or_default()).to_string()
     }
 
@@ -2660,8 +2819,7 @@ impl Session {
     /// The newest 200 entries by kind, as JSON (see [`manage::audit`]), for
     /// what the app itself looks up in the log.
     pub fn audit(&self) -> String {
-        let names = self.names();
-        Value::Array(manage::audit(self.engine.log(), &names)).to_string()
+        Value::Array(manage::audit(self.engine.log())).to_string()
     }
 
     /// Sends texts sealed where the server allows (decision record 0006).
@@ -2826,7 +2984,8 @@ impl Session {
     /// canShareScreen, overwrites, synced, viewers, voice: [{identity, device}],
     /// callStarted: Unix ms the call was seen to begin, or null}],
     /// categories: [{id, name, position}], members: [{id, name, address, nickname, owner,
-    /// roles, timeoutUntil, online}], roles, bans: [{id, name, reason}],
+    /// roles, timeoutUntil, online}], roles,
+    /// bans: [{id, name, keysChanged, reason}], `name` null where nothing gives one,
     /// permissions (this member's, across the community)}}`; `community` is
     /// null before the log loads.
     /// `viewers` are the members who may view the channel. See [`manage`]
@@ -2865,7 +3024,8 @@ impl Session {
                         "canVideo": p.contains(Permissions::VIDEO),
                         "canShareScreen": p.contains(Permissions::SHARE_SCREEN),
                         "slowmode": ch.slowmode_seconds,
-                        "slowWait": self.engine.slowmode_wait(*id),
+                        "slowmodeExempt": c.slowmode_exempt(&me, *id, now),
+                        "slowWait": self.engine.slowmode_wait(*id, now),
                         // What is written there waits, as nobody in charge
                         // was seen for a week (`trust`): for the person's
                         // answer (`answer_away`), or, once they chose so
@@ -2927,39 +3087,55 @@ impl Session {
                 .map(|(id, m)| {
                     // A member key shows the identity its profile names;
                     // until one arrives, it has no name.
-                    let behind = self.engine.member_profile(id);
                     let own = m.identity.document();
-                    let member_key = moose_core::member::is_member_address(&own.address);
-                    let document = behind.unwrap_or(own);
-                    let unnamed = (member_key && behind.is_none()).then(|| own.address.name());
-                    let name = match unnamed {
-                        Some(_) => UNNAMED,
-                        None => &document.display_name,
+                    let called = self.called(id);
+                    let (member_key, behind) = (called.member_key, called.is);
+                    let made = member_key.then(|| moose_core::member::address(id));
+                    let unnamed = made.as_ref().filter(|_| !called.named);
+                    let (identity, address) = match behind {
+                        Some(b) => (b.identity_key, &b.address),
+                        None => (own.identity_key, made.as_ref().unwrap_or(&own.address)),
                     };
                     let mut earlier = m.identity.key_history();
                     earlier.retain(|key| key != id);
-                    // Their log moved the keys they had to this one; all
-                    // name who they are only in the profiles.
+                    // Their log moved the keys they had to this one, or the key
+                    // stayed as they changed theirs; who they are is named only
+                    // in the profiles.
                     let mut was: Vec<PublicKey> = Vec::new();
                     if let Some(now) = behind {
-                        let before = earlier
-                            .iter()
-                            .filter_map(|key| self.engine.member_profile(key));
-                        for key in before.map(|before| before.identity_key) {
-                            if key != now.identity_key && !was.contains(&key) {
-                                was.push(key);
+                        for key in earlier.iter().chain([id]) {
+                            let is = self.engine.member_profile(key).map(|p| p.identity_key);
+                            for who in self.engine.former_behind(key).iter().copied().chain(is) {
+                                if who != now.identity_key && !was.contains(&who) {
+                                    was.push(who);
+                                }
                             }
                         }
                     }
+                    let both = member_key.then(|| self.engine.both_behind(id)).flatten();
+                    let doubt = both.map(|(held, seen)| {
+                        let fresh = self.engine.doubted_lately(id);
+                        let who = |p: &moose_core::member::Profile| {
+                            json!({
+                                "key": b64(p.identity_key.as_bytes()),
+                                "recovery": b64(p.recovery.sign_key.as_bytes()),
+                                "address": p.address.to_string(),
+                            })
+                        };
+                        let seen: Vec<Value> = seen.into_iter().map(who).collect();
+                        json!({"held": who(held), "seen": seen, "fresh": fresh})
+                    });
                     json!({
                         "id": hex(id),
                         "earlier": earlier.iter().map(hex).collect::<Vec<_>>(),
-                        "identity": hex(&document.identity_key),
+                        "identity": hex(&identity),
                         "was": was.iter().map(hex).collect::<Vec<_>>(),
                         "memberKey": member_key,
-                        "name": name,
-                        "unnamed": unnamed.map(mark_of),
-                        "address": document.address.to_string(),
+                        "name": called.name,
+                        "unnamed": unnamed.map(|a| mark_of(a.name())),
+                        "keysChanged": called.unsure.map(unsure_name),
+                        "doubt": doubt,
+                        "address": address.to_string(),
                         "nickname": m.nickname,
                         "owner": c.acts_as_owner(id),
                         "roles": m.roles,
@@ -2971,14 +3147,15 @@ impl Session {
                     })
                 })
                 .collect();
-            let names = self.names();
             let bans: Vec<Value> = c
                 .bans
                 .iter()
                 .map(|(id, reason)| {
+                    let called = self.engine.called(id);
                     json!({
                         "id": hex(id),
-                        "name": names.get(id.as_bytes().as_slice()).map(|n| &n.name),
+                        "name": called.name,
+                        "keysChanged": called.unsure.map(unsure_name),
                         "reason": reason,
                     })
                 })
@@ -2991,6 +3168,8 @@ impl Session {
                     moose_proto::v1::SpaceKind::Community => "community",
                 },
                 "root": b64(&c.root_hash),
+                // Somebody else may be using this member's own key here.
+                "keyTaken": self.engine.own_key_taken(),
                 // The names key, base64url, for invites to carry; null
                 // while this device holds none the log names.
                 "namesKey": self.engine.names_key_for_links().map(|k| b64(&k)),
@@ -3060,6 +3239,26 @@ impl Session {
             "member": self.engine.is_member(),
             "removed": self.engine.is_removed(),
             "reading": self.engine.is_reading(),
+            // Ways in that others closed just before the server failed, and
+            // that stand open since (see [`manage::left_open`]); messages
+            // they deleted then that are there again, each to be marked so
+            // where it is shown.
+            "leftOpen": manage::left_open(&self.engine),
+            "stillThere": manage::still_there(&self.engine),
+            // The server went back to an older state (see
+            // [`moose_client::WentOn`]).
+            "wentOn": self.engine.went_on().map(|w| json!({
+                "id": w.id,
+                "missing": w.missing.iter().map(missing_json).collect::<Vec<_>>(),
+                "others": w.others,
+                "also": w.also,
+                "othersDone": w.others_done,
+                "looking": w.looking,
+                "readable": w.readable,
+            })),
+            "joinLost": self.engine.restored() == Restored::JoinLost,
+            "keysLost": self.engine.restored() == Restored::KeysLost,
+            "keysReplaced": self.engine.restored() == Restored::Replaced,
             // This server deletes messages by their timer.
             "hubClears": self.engine.hub_clears(),
             // The largest file it takes, in bytes; 0: it hasn't said.
@@ -3228,16 +3427,30 @@ fn preview_json(p: &pb::LinkPreview) -> Value {
 /// A message not sent, its parts as its message event gives them.
 fn unsent_json(u: &Unsent) -> Value {
     let t = &u.text;
+    let attachments: Vec<_> = t
+        .attachments
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let mut file = attachment_json(a);
+            if let Some(secret) = u.attach_secrets.get(i).filter(|s| !s.is_empty()) {
+                file["attachSecret"] = json!(b64(secret));
+            }
+            file
+        })
+        .collect();
     json!({
         "ref": b64(&u.reference),
         "sendId": b64(&u.send_id),
         "channel": u.channel,
         "queuedAt": u.queued_at,
         "disappearsAfter": u.disappears_after,
+        "wait": u.wait,
+        "filesMissing": u.files_missing,
         "thread": u.thread.as_ref().map(thread_json),
         "title": t.title,
         "text": t.body,
-        "attachments": t.attachments.iter().map(attachment_json).collect::<Vec<_>>(),
+        "attachments": attachments,
         "replyTo": <[u8; 8]>::try_from(t.reply_to.as_slice()).ok().map(u64::from_be_bytes),
         "targetRef": (!t.reply_ref.is_empty()).then(|| b64(&t.reply_ref)),
         "emoji": t.emoji.iter().map(emoji_json).collect::<Vec<_>>(),
@@ -3316,17 +3529,30 @@ fn host_state_json(s: &pb::HostState) -> Value {
     })
 }
 
+/// What a server that went back lacks, and who does it again.
+fn missing_json(m: &moose_client::MissingChange) -> Value {
+    use moose_client::Again;
+    let (again, who) = match &m.again {
+        Again::Here => ("here", vec![]),
+        Again::Theirs(who) => ("theirs", vec![who.clone()]),
+        Again::You => ("you", vec![]),
+        Again::Ask(who) => ("ask", who.clone()),
+        Again::Nobody => ("nobody", vec![]),
+    };
+    json!({"text": m.text, "at": m.at, "isIn": m.is_in, "undue": m.undue, "again": again, "who": who})
+}
+
 /// An engine event as JSON: `{type: "signedIn", member}`, `{type:
 /// "changed"}`, `{type: "ready", channel}`, `{type: "historyRead", channel,
 /// newest}`, `{type: "place", channel, place: "in" | "out" | "waiting" |
 /// "contested", by}` (`by`, the members who list this device too, only with
-/// "contested"; none once they are gone), `{type: "takenOut", channels, by, times,
-/// signed}`,
+/// "contested"; none once they are gone), `{type: "takenOut", channels, by, times}`,
+/// `{type: "broken", channels, times}`, `{type: "timeUnheard"}`,
 /// `{type: "lacksKeys", channel, lacks}`, `{type: "awaits", channel, what:
 /// "ownDevice" | "others" | null}`, `{type: "changeLost", message}`,
 /// `{type: "hostState", ...}` ([`host_state_json`]),
 /// `{type: "restored", state: "over" | "settingUp" | "joinLost" |
-/// "differs"}`, `{type: "message", channel, id,
+/// "keysLost" | "keysReplaced" | "differs"}`, `{type: "message", channel, id,
 /// sender, sentAt, serverTime, text, history}`, `{type: "failed",
 /// channel, message, unsent}` (`unsent` as `Session::queued` lists them,
 /// or null), `{type: "editRefused", edit, message}` (`edit` as
@@ -3355,18 +3581,65 @@ fn event_json(event: &Event) -> Value {
             Restored::Over => "over",
             Restored::SettingUp => "settingUp",
             Restored::JoinLost => "joinLost",
+            Restored::KeysLost => "keysLost",
+            Restored::Replaced => "keysReplaced",
             Restored::Differs => "differs",
         }}),
         Event::TakenOut {
             channels,
             by,
             times,
-            signed,
         } => {
-            json!({"type": "takenOut", "channels": channels, "by": hex(by), "times": times, "signed": signed})
+            json!({"type": "takenOut", "channels": channels, "by": hex(by), "times": times})
         }
+        Event::Broken { channels, times } => {
+            json!({"type": "broken", "channels": channels, "times": times})
+        }
+        Event::TimeUnheard => json!({"type": "timeUnheard"}),
         Event::HistoryRead { channel, newest } => {
             json!({"type": "historyRead", "channel": channel, "newest": newest})
+        }
+        Event::PostsRead {
+            channel,
+            before,
+            next,
+            posts,
+        } => json!({
+            "type": "postsRead",
+            "channel": channel,
+            "before": before,
+            "next": next,
+            "posts": posts.iter().map(|p| json!({
+                "id": p.id,
+                "at": p.at,
+                "replies": p.replies,
+                "lastReplyAt": p.last_reply_at,
+                "lastReply": p.last_reply,
+            })).collect::<Vec<_>>(),
+        }),
+        Event::ThreadRead {
+            channel,
+            root,
+            before,
+            next,
+            ids,
+            had,
+        } => json!({
+            "type": "threadRead",
+            "channel": channel,
+            "root": root,
+            "before": before,
+            "next": next,
+            "ids": ids,
+            "had": had,
+        }),
+        Event::ReadAnew => json!({"type": "readAnew"}),
+        Event::CopiedThrough {
+            channel,
+            id,
+            refused,
+        } => {
+            json!({"type": "copiedThrough", "channel": channel, "id": id, "refused": refused})
         }
         Event::Message(m) => json!({
             "type": "message",
@@ -3406,13 +3679,18 @@ fn event_json(event: &Event) -> Value {
             "held": m.held,
             "thread": m.thread.map(|t| thread_json(&t)),
             "title": m.title,
+            // Set on one sent again after the server failed: when it was
+            // first sent.
+            "firstSentAt": (m.first_sent_at != 0).then_some(m.first_sent_at),
             "hash": b64(&m.hash),
             "replies": m.replies,
             "serverKnows": m.server_knows,
             "lastReplyAt": m.last_reply_at,
+            "lastReply": m.last_reply,
             // A relayed webhook post's webhook (shown under its name), or
             // null; a command's bot (hex identity), or null.
             "webhook": m.webhook,
+            "webhookGone": m.webhook_gone,
             "call": match m.call {
                 pb::CallNote::Missed => Some("missed"),
                 pb::CallNote::Declined => Some("declined"),
@@ -3472,11 +3750,13 @@ fn event_json(event: &Event) -> Value {
             handle,
             blob,
             token,
+            attach_secret,
         } => json!({
             "type": "uploadReady",
             "handle": handle,
             "blob": b64(blob),
             "token": token,
+            "attachSecret": (!attach_secret.is_empty()).then(|| b64(attach_secret)),
         }),
         Event::UploadRefused { handle, message } => {
             json!({"type": "uploadRefused", "handle": handle, "message": message})
@@ -3491,6 +3771,7 @@ fn event_json(event: &Event) -> Value {
             server_time,
             replies,
             last_reply_at,
+            last_reply,
         } => json!({
             "type": "deletedRoot",
             "channel": channel,
@@ -3499,6 +3780,7 @@ fn event_json(event: &Event) -> Value {
             "serverTime": server_time,
             "replies": replies,
             "lastReplyAt": last_reply_at,
+            "lastReply": last_reply,
         }),
         Event::DeletionRefused {
             channel,
@@ -3655,27 +3937,30 @@ fn event_json(event: &Event) -> Value {
         }
         // Devices as LiveKit names its participants (unpadded base64url);
         // keys likewise.
-        Event::CallKeys {
-            channel,
-            epoch,
-            keys,
-            removed,
-        } => json!({
+        Event::CallKeys { channel, puts } => json!({
             "type": "callKeys",
             "channel": channel,
-            "epoch": epoch,
-            "keys": keys.iter().map(|k| json!({
-                "identity": hex(&k.identity),
-                "device": b64(k.device.as_bytes()),
-                "keyIndex": k.key_index,
-                "key": b64(&k.key),
+            "puts": puts.iter().map(|put| json!({
+                "device": b64(put.device.as_bytes()),
+                "slot": put.slot,
+                "key": b64(&put.key),
             })).collect::<Vec<_>>(),
-            "removed": removed.iter().map(|d| b64(d.as_bytes())).collect::<Vec<_>>(),
         }),
-        Event::CallUnentitled { channel, devices } => json!({
-            "type": "callUnentitled",
+        Event::CallPeople {
+            channel,
+            me,
+            people,
+        } => json!({
+            "type": "callPeople",
             "channel": channel,
-            "devices": devices.iter().map(|d| b64(d.as_bytes())).collect::<Vec<_>>(),
+            "me": hex(me),
+            "people": people.iter().map(|p| json!({
+                "device": b64(p.device.as_bytes()),
+                "identity": p.identity.as_ref().map(hex),
+                "shutOut": p.shut_out,
+                "unheard": p.unheard,
+                "unhearing": p.unhearing,
+            })).collect::<Vec<_>>(),
         }),
         Event::CallLeft { channel, message } => {
             json!({"type": "callLeft", "channel": channel, "message": message})

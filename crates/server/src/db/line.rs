@@ -2,8 +2,9 @@
 //! long as it takes, and nothing tells it of a database whose machine went
 //! without a word (its power or its network) or whose processes stand still:
 //! what asked would wait for good, and with it all that waits for that. So
-//! the database is asked beside that whether it is there, and once it is
-//! gone the connections to it are ended ([`Watch`]). What asked then fails,
+//! the database is asked beside that whether it is there, at the address each
+//! connection goes to (its name may lead to another by now, which took over),
+//! and once it is gone the connections to it are ended ([`Watch`]). What asked then fails,
 //! as when the database closes a connection itself, and the next ask makes a
 //! new one.
 //!
@@ -11,11 +12,15 @@
 //! the database tells. Where something in between has connections of its own
 //! to the database (a pooler, a router), it tells of those: there each
 //! connection runs through this process ([`start`]), which costs every query
-//! a little.
+//! a little. A pooler that answers whether it speaks TLS itself is all that is
+//! asked then: a database that hangs behind one that is well isn't noticed
+//! here, so the pooler has to (PgBouncer: `query_timeout`,
+//! `server_check_delay`, `tcp_keepalive`).
 
+use std::collections::BTreeMap;
 use std::io;
-use std::net::IpAddr;
-use std::os::fd::BorrowedFd;
+use std::net::{IpAddr, SocketAddr};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,7 +28,6 @@ use sqlx::PgConnection;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
 
 /// How often a database with connections open is asked whether it is there,
 /// how long it has to answer, and after how many asks in a row without an
@@ -77,27 +81,33 @@ impl Database {
 
     /// Whether the database answers.
     pub async fn is_there(&self, within: Duration) -> io::Result<()> {
-        let asked = async {
-            let mut stream = self.connect(within).await?;
-            stream.write_all(&ASK).await?;
-            stream.read_u8().await
-        };
-        tokio::time::timeout(within, asked).await??;
-        Ok(())
+        is_there((self.host.as_str(), self.port), within).await
     }
 }
 
+async fn is_there(at: impl tokio::net::ToSocketAddrs, within: Duration) -> io::Result<()> {
+    let asked = async {
+        let mut stream = TcpStream::connect(at).await?;
+        stream.write_all(&ASK).await?;
+        stream.read_u8().await
+    };
+    tokio::time::timeout(within, asked).await??;
+    Ok(())
+}
+
 /// The connections to a database, each ended once that is gone.
+#[derive(Default)]
 pub struct Watch {
-    port: u16,
     held: Mutex<Vec<Held>>,
 }
 
-/// A connection's socket, beside the library's own hold on it.
+/// A connection's socket, beside the hold on it of whoever uses it.
 struct Held {
     socket: std::net::TcpStream,
-    /// Where the library holds it.
+    /// Where they hold it.
     at: Socket,
+    /// The database it goes to.
+    to: SocketAddr,
 }
 
 /// A socket of this process.
@@ -108,7 +118,7 @@ pub struct Socket {
 }
 
 impl Socket {
-    /// Whether the library still has it open.
+    /// Whether it is still open there.
     fn is_open(self) -> bool {
         socket_at(self.descriptor) == Some(self.inode)
     }
@@ -119,20 +129,14 @@ impl Socket {
 const LET_GO_WITHIN: Duration = Duration::from_secs(1);
 
 impl Watch {
-    /// Over connections to `port`. Asks `database` with `patience`, as long as
-    /// the process lasts.
-    pub fn start(database: Database, port: u16, patience: Patience) -> Arc<Self> {
-        let watch = Arc::new(Self {
-            port,
-            held: Mutex::default(),
-        });
+    /// Asks with `patience`, as long as the process lasts.
+    pub fn start(patience: Patience) -> Arc<Self> {
+        let watch = Arc::<Self>::default();
         crate::upkeep::keep_running("looking whether the database is there", {
             let watch = watch.clone();
             move || {
-                let (watch, database) = (watch.clone(), database.clone());
-                async move {
-                    look(&database, patience, || watch.held() > 0, || watch.end()).await;
-                }
+                let watch = watch.clone();
+                async move { watch.look(patience).await }
             }
         });
         crate::upkeep::keep_running("letting go of the database's connections", {
@@ -150,9 +154,9 @@ impl Watch {
         watch
     }
 
-    /// Ends `connection` once the database is gone.
-    pub async fn hold(&self, connection: &mut PgConnection) -> Result<(), sqlx::Error> {
-        let Some(at) = socket_of(connection, self.port).await? else {
+    /// Ends `connection`, made to `port`, once its database is gone.
+    pub async fn hold(&self, connection: &mut PgConnection, port: u16) -> Result<(), sqlx::Error> {
+        let Some(at) = socket_of(connection, port).await? else {
             tracing::warn!(
                 "which socket a connection to the database is can't be told any more: should the database stop answering, what asks it waits. A restart of the server mends it"
             );
@@ -161,15 +165,52 @@ impl Watch {
         // SAFETY: the descriptor is that of `connection`'s socket, which stays
         // open for as long as `connection` is borrowed here.
         let socket = unsafe { BorrowedFd::borrow_raw(at.descriptor) };
-        let socket = std::net::TcpStream::from(socket.try_clone_to_owned()?);
-        notice_silence(&socket)?;
-        let mut held = self.held.lock().expect("held lock");
-        held.push(Held { socket, at });
+        self.hold_socket(socket, at)?;
         Ok(())
     }
 
-    fn held(&self) -> usize {
-        self.held.lock().expect("held lock").len()
+    fn hold_socket(&self, socket: BorrowedFd<'_>, at: Socket) -> io::Result<()> {
+        let socket = std::net::TcpStream::from(socket.try_clone_to_owned()?);
+        notice_silence(&socket)?;
+        let to = socket.peer_addr()?;
+        let mut held = self.held.lock().expect("held lock");
+        held.push(Held { socket, at, to });
+        Ok(())
+    }
+
+    /// Asks each database there are connections to, and ends those to one
+    /// that is taken for gone, again each time it still is.
+    async fn look(&self, patience: Patience) {
+        let mut unanswered: BTreeMap<SocketAddr, u32> = BTreeMap::new();
+        loop {
+            tokio::time::sleep(patience.every).await;
+            let mut asked = tokio::task::JoinSet::new();
+            {
+                let held = self.held.lock().expect("held lock");
+                unanswered.retain(|at, _| held.iter().any(|held| held.to == *at));
+                for held in held.iter() {
+                    unanswered.entry(held.to).or_default();
+                }
+            }
+            for at in unanswered.keys().copied() {
+                asked.spawn(async move { (at, is_there(at, patience.answer).await) });
+            }
+            while let Some(answer) = asked.join_next().await {
+                let Ok((at, answer)) = answer else { continue };
+                let times = unanswered.entry(at).or_default();
+                let Err(e) = answer else {
+                    *times = 0;
+                    continue;
+                };
+                *times += 1;
+                if *times == patience.times {
+                    tracing::error!(error = %e, "the database has stopped answering; ending the connections to it");
+                }
+                if *times >= patience.times {
+                    self.end(at);
+                }
+            }
+        }
     }
 
     fn let_go(&self) {
@@ -177,11 +218,15 @@ impl Watch {
         held.retain(|held| held.at.is_open());
     }
 
-    fn end(&self) {
-        for held in self.held.lock().expect("held lock").drain(..) {
-            // One that is closed already is what is wanted.
-            let _ = held.socket.shutdown(std::net::Shutdown::Both);
-        }
+    fn end(&self, database: SocketAddr) {
+        self.held.lock().expect("held lock").retain(|held| {
+            let gone = held.to == database;
+            if gone {
+                // One that is closed already is what is wanted.
+                let _ = held.socket.shutdown(std::net::Shutdown::Both);
+            }
+            !gone
+        });
     }
 }
 
@@ -273,26 +318,12 @@ pub async fn start(database: Database, patience: Patience) -> io::Result<u16> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
     let (listener, database) = (Arc::new(listener), Arc::new(database));
-    // Told each time the database is taken for gone. Each connection listens.
-    let gone = watch::Sender::new(());
-    crate::upkeep::keep_running("looking whether the database is there", {
-        let (database, gone) = (database.clone(), gone.clone());
-        move || {
-            let (database, gone) = (database.clone(), gone.clone());
-            async move {
-                let any = || gone.receiver_count() > 0;
-                look(&database, patience, any, || {
-                    gone.send_replace(());
-                })
-                .await;
-            }
-        }
-    });
+    let watch = Watch::start(patience);
     crate::upkeep::keep_running("the line to the database", move || {
         take(
             listener.clone(),
             database.clone(),
-            gone.clone(),
+            watch.clone(),
             REACHED_WITHIN,
         )
     });
@@ -302,13 +333,13 @@ pub async fn start(database: Database, patience: Patience) -> io::Result<u16> {
 async fn take(
     listener: Arc<TcpListener>,
     database: Arc<Database>,
-    gone: watch::Sender<()>,
+    watch: Arc<Watch>,
     within: Duration,
 ) {
     loop {
         match listener.accept().await {
             Ok((near, _)) => {
-                tokio::spawn(carry(near, database.clone(), gone.subscribe(), within));
+                tokio::spawn(carry(near, database.clone(), watch.clone(), within));
             }
             Err(e) => {
                 tracing::warn!(error = %e, "a connection to the database couldn't be made");
@@ -318,38 +349,9 @@ async fn take(
     }
 }
 
-/// Runs `end` once `database` is taken for gone, and again each time it still
-/// is. It is only asked while there are `any` connections.
-async fn look(database: &Database, patience: Patience, any: impl Fn() -> bool, end: impl Fn()) {
-    let mut unanswered = 0;
-    loop {
-        tokio::time::sleep(patience.every).await;
-        if !any() {
-            unanswered = 0;
-            continue;
-        }
-        let Err(e) = database.is_there(patience.answer).await else {
-            unanswered = 0;
-            continue;
-        };
-        unanswered += 1;
-        if unanswered == patience.times {
-            tracing::error!(error = %e, "the database has stopped answering; ending the connections to it");
-        }
-        if unanswered >= patience.times {
-            end();
-        }
-    }
-}
-
 /// Passes on what comes each way, until either end closes or the database is
 /// gone; then both ends close.
-async fn carry(
-    near: TcpStream,
-    database: Arc<Database>,
-    mut gone: watch::Receiver<()>,
-    within: Duration,
-) {
+async fn carry(near: TcpStream, database: Arc<Database>, watch: Arc<Watch>, within: Duration) {
     let mut near = near;
     let far = tokio::select! {
         far = reach(&database, within) => match far {
@@ -360,9 +362,14 @@ async fn carry(
         // It speaks first, and is only answered through `far`.
         () = given_up(&mut near) => return,
     };
-    // It is there, however long it was taken for gone meanwhile.
-    gone.mark_unchanged();
-    let set = near.set_nodelay(true).and_then(|()| notice_silence(&far));
+    let set = near.set_nodelay(true).and_then(|()| {
+        let at = socket_at(far.as_raw_fd()).map(|inode| Socket {
+            descriptor: far.as_raw_fd(),
+            inode,
+        });
+        let at = at.ok_or_else(|| io::Error::other("its socket can't be told"))?;
+        watch.hold_socket(far.as_fd(), at)
+    });
     if let Err(e) = set {
         tracing::warn!(error = %e, "a connection to the database couldn't be set up");
         return;
@@ -372,7 +379,6 @@ async fn carry(
     tokio::select! {
         () = pass(from_near, to_far) => {}
         () = pass(from_far, to_near) => {}
-        _ = gone.changed() => {}
     }
 }
 
@@ -435,4 +441,51 @@ fn notice_silence<S: std::os::fd::AsFd>(stream: &S) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let _ = (stream, SILENT, SILENT_TIMES);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database at an address of its own, and a connection to it that
+    /// `watch` holds. It takes connections; only a `there` one answers.
+    async fn database(watch: &Watch, there: bool) -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                let (mut asker, _) = listener.accept().await.unwrap();
+                if there {
+                    let _ = asker.write_all(b"N").await;
+                }
+                open.push(asker);
+            }
+        });
+        let mut connection = TcpStream::connect(at).await.unwrap();
+        if there {
+            connection.read_u8().await.unwrap();
+        }
+        let descriptor = connection.as_raw_fd();
+        let inode = socket_at(descriptor).unwrap();
+        let socket = Socket { descriptor, inode };
+        watch.hold_socket(connection.as_fd(), socket).unwrap();
+        connection
+    }
+
+    /// One that took over from it answers for itself alone.
+    #[tokio::test]
+    async fn only_the_connections_to_the_database_that_is_gone_end() {
+        let watch = Watch::start(Patience {
+            every: Duration::from_millis(100),
+            answer: Duration::from_millis(300),
+            times: 3,
+        });
+        let mut old = database(&watch, false).await;
+        let mut new = database(&watch, true).await;
+        let ended = tokio::time::timeout(Duration::from_secs(20), old.read_u8()).await;
+        assert!(ended.expect("it ends").is_err());
+        let waits = tokio::time::timeout(Duration::from_secs(2), new.read_u8()).await;
+        assert!(waits.is_err(), "the new one's goes on");
+    }
 }

@@ -82,6 +82,8 @@ pub const ACTS: &[(&str, u64)] = &[
     ("restore", 2),
     ("break", 1),
     ("eject", 1),
+    // Only where a story names it.
+    ("foul", 0),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -783,6 +785,14 @@ impl World {
             }
             "days" => {
                 let days = 1 + b % 12;
+                // A server that slept a week tells of no takeover any more:
+                // both sides then go on (docs/other-servers.md).
+                for _ in 0..60 {
+                    if !self.takeovers_untold().await {
+                        break;
+                    }
+                    self.run(10_000).await;
+                }
                 self.tell(format!("{days} days go by ({step})"));
                 self.sleep(Duration::from_secs(days * 86_400)).await;
             }
@@ -908,8 +918,14 @@ impl World {
                 ));
                 let down = [0, 3_000, 40_000][c as usize % 3];
                 let meanwhile = [5_000, 60_000, 600_000][c as usize / 3 % 3];
-                self.put_back(host, declared, down, meanwhile).await;
+                // Whoever knows what the backup lacks comes only once the
+                // server has gone on without that.
+                let late = declared && host == 0 && a % 6 > 2;
+                self.put_back(host, declared, down, meanwhile, late, None)
+                    .await;
             }
+            // Whoever lost a right since the backup uses it after the restore.
+            "foul" => return self.use_a_lost_right(a as usize, b % 2 == 1, c).await,
             // Members with an app of their own making, one or two, keep the
             // community's encryption from working for as long as they can.
             "break" | "eject" => {

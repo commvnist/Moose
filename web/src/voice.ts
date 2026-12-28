@@ -4,6 +4,7 @@
 // and shared screens it sends are. Kept on this device only.
 
 import { localSettings } from "./localSettings";
+import { VOICE } from "./storageNames";
 
 /// Off: the microphone as it is. Standard: the browser's own noise
 /// suppression. Strong: RNNoise, a small neural network run on this
@@ -15,10 +16,6 @@ export type NoiseSuppression = "off" | "standard" | "strong";
 export type VoiceMode = "voice" | "ptt";
 
 /// The Opus bitrate the microphone is sent at, all the time (callSound.ts).
-/// Below some 80 kbps Opus codes speech and other sounds in two ways, which
-/// can be told apart from outside; 96 leaves room for a phone's slower
-/// encoder and for lost packets, both of which move that point up. So "low"
-/// is sent only where all can open it sealed (callSaving.ts).
 /// Named as they are stored: up to 0.13 there was "standard" too, at 64.
 export type AudioQuality = "low" | "high" | "max";
 export const AUDIO_BITRATE: Record<AudioQuality, number> = { low: 24_000, high: 96_000, max: 128_000 };
@@ -126,7 +123,7 @@ function hotkey(value: unknown): string | null {
   return typeof value === "string" && parseHotkey(value) ? value : null;
 }
 
-const store = localSettings<VoiceSettings>("moose.voice", (saved) => {
+const store = localSettings<VoiceSettings>(VOICE, (saved) => {
   const s = (saved ?? {}) as Partial<Record<keyof VoiceSettings, unknown>>;
   return {
     muteKey: hotkey(s.muteKey),

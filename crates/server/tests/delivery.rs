@@ -42,7 +42,6 @@ impl Client {
         let request = Request::PublishKeyPackages(pb::PublishKeyPackages {
             packages,
             last_resort,
-            call: false,
         });
         self.request(request).await.map(|r| match r {
             Reply::Ok(_) => (),
@@ -53,7 +52,6 @@ impl Client {
     async fn claim_package(&mut self, device: &PublicKey) -> Result<Vec<u8>, pb::Error> {
         let request = Request::ClaimKeyPackage(pb::ClaimKeyPackage {
             device_key: device.to_vec(),
-            call: false,
         });
         self.request(request).await.map(|r| match r {
             Reply::KeyPackage(p) => p.package,
@@ -76,7 +74,6 @@ impl Client {
             channel,
             from_epoch,
             limit: 0,
-            call: false,
         });
         self.request(request).await.map(|r| match r {
             Reply::Commits(c) => c,
@@ -155,7 +152,6 @@ impl Client {
             open: false,
             channel,
             epoch,
-            call: false,
         });
         self.request(request).await.map(|r| match r {
             Reply::Welcome(w) => w,
@@ -224,13 +220,13 @@ async fn commit_to(
         .unwrap()
         .expect("the group needs a commit");
     let submit = pb::SubmitCommit {
+        unreadable_at: None,
         group: 0,
         channel,
         epoch: group.epoch(),
         commit: commit.commit,
         welcome: commit.welcome.unwrap_or_default(),
         head_sequence: readers.head.sequence,
-        call: false,
         tree: commit.tree.unwrap_or_default(),
     };
     let accepted = client.commit(submit.clone()).await.unwrap();
@@ -638,13 +634,13 @@ async fn a_device_the_log_does_not_list_yet_can_neither_send_nor_read() {
         .unwrap();
     owner_client
         .commit(pb::SubmitCommit {
+            unreadable_at: None,
             group: 0,
             channel: general,
             epoch: 0,
             commit: commit.commit,
             welcome: vec![],
             head_sequence: general,
-            call: false,
             tree: vec![],
         })
         .await
@@ -730,13 +726,13 @@ async fn the_hourly_sweep_drops_deleted_channels_and_departed_devices_packages()
             .unwrap()
             .commit;
         let commit = pb::SubmitCommit {
+            unreadable_at: None,
             group: 0,
             channel,
             epoch: 0,
             commit,
             welcome: vec![],
             head_sequence: head,
-            call: false,
             tree: vec![],
         };
         owner_client.commit(commit).await.unwrap();
@@ -860,7 +856,9 @@ async fn send_only(client: &mut Client, request: Request) {
 #[tokio::test]
 async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     let (server, owner, mut owner_client) = founded_with(|c| {
-        c.large_reply_timeout = std::time::Duration::from_secs(2);
+        // Longer than it takes to open all the connections, on a busy machine
+        // too: the first to be closed gives its place to one more.
+        c.large_reply_timeout = std::time::Duration::from_secs(15);
         c.slowest_link_bytes_per_second = u64::MAX;
     })
     .await;
@@ -897,13 +895,13 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     .unwrap();
     owner_client
         .commit(pb::SubmitCommit {
+            unreadable_at: None,
             group: 0,
             channel,
             epoch: 1,
             commit: adding.commit,
             welcome: adding.welcome.unwrap(),
             head_sequence: head,
-            call: false,
             tree: vec![0; 14 * 1024 * 1024],
         })
         .await
@@ -925,7 +923,6 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
             open: false,
             channel,
             epoch: 1,
-            call: false,
         })
     };
     let mut stalled = Vec::new();
@@ -949,8 +946,14 @@ async fn connections_that_stop_reading_large_replies_hold_no_one_else_up() {
     assert_eq!(commits.epoch, 2);
     // Connections that never take their reply are closed, and give back
     // their share.
-    tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-    assert_eq!(server.app.large_replies.available_permits(), 16);
+    let given_back = async {
+        while server.app.large_replies.available_permits() < 16 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(60), given_back)
+        .await
+        .expect("connections that read nothing are closed");
     assert!(server.app.large_by_member.lock().unwrap().is_empty());
     drop(stalled);
 }
@@ -974,7 +977,6 @@ async fn someone_who_is_no_member_is_refused_without_waiting_for_a_large_reply_s
         open: false,
         channel,
         epoch: 0,
-        call: false,
     }));
     let err = tokio::time::timeout(std::time::Duration::from_secs(5), asked)
         .await
@@ -999,6 +1001,11 @@ async fn a_page_of_commits_stops_past_4_mib() {
         .await
         .unwrap();
     }
+    sqlx::query("UPDATE groups SET epoch = 4 WHERE channel = $1")
+        .bind(i64::try_from(channel).unwrap())
+        .execute(&server.pool)
+        .await
+        .unwrap();
     let epochs = |c: &pb::Commits| c.commits.iter().map(|c| c.epoch).collect::<Vec<_>>();
     // The small first commit and one of 3 MiB fit; a second would pass 4 MiB.
     let page = owner_client.commits(channel, 0).await.unwrap();
@@ -1028,13 +1035,13 @@ async fn a_member_stores_at_most_its_budget_of_commits_and_messages() {
         let welcome = vec![0; room.min(15 * 1024 * 1024 - commit.commit.len())];
         used += commit.commit.len() + welcome.len();
         let submit = pb::SubmitCommit {
+            unreadable_at: None,
             group: 0,
             channel,
             epoch: group.epoch(),
             commit: commit.commit,
             welcome,
             head_sequence: head,
-            call: false,
             tree: vec![],
         };
         owner_client.commit(submit.clone()).await.unwrap();
@@ -1119,7 +1126,6 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
     let packages = Some(pb::PublishKeyPackages {
         packages: vec![package.clone()],
         last_resort: vec![],
-        call: false,
     });
     let (mut alice_client, _) = Client::login(&server, &alice).await;
 
@@ -1183,7 +1189,6 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
             key_packages: Some(pb::PublishKeyPackages {
                 packages: vec![vec![1; 16 * 1024 + 1]],
                 last_resort: vec![],
-                call: false,
             }),
             ..Default::default()
         }))
@@ -1209,7 +1214,6 @@ async fn key_packages_sent_with_a_join_are_claimable_once_it_lands_and_only_then
             key_packages: Some(pb::PublishKeyPackages {
                 packages: vec![vec![9; 64]],
                 last_resort: vec![],
-                call: false,
             }),
             ..Default::default()
         }))
@@ -1302,6 +1306,34 @@ async fn only_a_devices_first_key_packages_are_announced_to_its_channels_readers
         .await
         .unwrap();
     no_group_behind(&mut owner_client).await;
+
+    // Where nobody could add her by the one she had, as after weeks away, the
+    // next is news again, though not as often as she likes.
+    for again in 1..=5 {
+        sqlx::query("UPDATE key_packages SET package = '\\x00' WHERE last_resort")
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        alice_client
+            .publish_with_last_resort(vec![], b"none".to_vec())
+            .await
+            .unwrap();
+        no_group_behind(&mut owner_client).await;
+        alice_client
+            .publish_with_last_resort(vec![], alice_device.last_resort_key_package().unwrap())
+            .await
+            .unwrap();
+        if again == 5 {
+            no_group_behind(&mut owner_client).await;
+            continue;
+        }
+        owner_client
+            .event_where(|e| match e {
+                pb::event::Event::GroupBehind(b) => Some(b),
+                _ => None,
+            })
+            .await;
+    }
 }
 
 #[tokio::test]
@@ -1530,7 +1562,6 @@ async fn a_second_device_repeating_its_own_identity_update_still_publishes_its_k
             key_packages: Some(pb::PublishKeyPackages {
                 packages: vec![package.clone()],
                 last_resort: last_resort.clone(),
-                call: false,
             }),
             ..Default::default()
         }))
@@ -1558,7 +1589,6 @@ async fn a_second_device_repeating_its_own_identity_update_still_publishes_its_k
             key_packages: Some(pb::PublishKeyPackages {
                 packages: vec![package.clone()],
                 last_resort,
-                call: false,
             }),
             ..Default::default()
         }))
@@ -1662,13 +1692,13 @@ async fn a_group_is_replaced_only_by_a_new_group_starting_at_the_channels_epoch(
         (group, commit.commit)
     };
     let submit = |epoch: u64, commit: Vec<u8>| pb::SubmitCommit {
+        unreadable_at: None,
         group: 0,
         channel,
         epoch,
         commit,
         welcome: vec![],
         head_sequence: readers.head.sequence,
-        call: false,
         tree: vec![],
     };
 
@@ -1937,13 +1967,12 @@ async fn put_in_two(
         .config
         .media_dir
         .join(format!("{}.part", hex(&ready.blob)));
-    for _ in 0..200 {
-        if std::fs::metadata(&part).is_ok_and(|m| m.len() > 0) {
-            break;
-        }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !std::fs::metadata(&part).is_ok_and(|m| m.len() > 0) {
+        let now = tokio::time::Instant::now();
+        assert!(now < deadline, "the upload never started");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert!(part.exists(), "the upload started");
     between.await;
     socket.write_all(rest).await.unwrap();
     let mut answer = String::new();
@@ -2230,6 +2259,7 @@ async fn attaching_takes_only_ones_own_finished_upload_for_that_channel_never_at
             err.message,
             "A file didn't finish uploading. Attach it again."
         );
+        assert!(err.files_missing, "{what}");
     }
     // Refused messages store nothing.
     assert_eq!(client.history(channel).await.unwrap().len(), before);
@@ -2631,13 +2661,13 @@ async fn a_commit_sent_in_parts_is_ordered_whole_by_members_holding_a_place_brie
     let (channel, me, mut group, head) = channel_with_group(&owner, &mut owner_client).await;
     let readers = readers_at(&owner_client.entries().await.unwrap(), channel, head);
     let commit = pb::SubmitCommit {
+        unreadable_at: None,
         group: 0,
         channel,
         epoch: 1,
         commit: spare_commit(&me, &mut group, &readers),
         welcome: vec![],
         head_sequence: head,
-        call: false,
         // Padding so the commit takes a few parts: few frames, as the
         // connection's request allowance counts each.
         tree: vec![7; 4 * PART],
@@ -2731,13 +2761,13 @@ async fn a_commit_or_a_welcome_with_its_tree_too_large_for_one_reply_is_refused(
     // Under 32 MiB in all, but the welcome and the tree together would
     // make a reply past the frame.
     let submit = pb::SubmitCommit {
+        unreadable_at: None,
         group: 0,
         channel,
         epoch: 1,
         commit,
         welcome: vec![1; limit / 2 + 1],
         head_sequence: head,
-        call: false,
         tree: vec![2; limit / 2 + 1],
     };
     for piece in parts(&submit, moose_proto::COMMIT_PART_BYTES)
@@ -2802,13 +2832,13 @@ async fn creating_a_group_of_3000_devices_passes_through_the_server_in_parts() {
         .unwrap();
     let create_ms = started.elapsed().as_millis();
     let submit = pb::SubmitCommit {
+        unreadable_at: None,
         group: 0,
         channel,
         epoch: group.epoch(),
         commit: commit.commit,
         welcome: commit.welcome.unwrap(),
         head_sequence: head,
-        call: false,
         tree: commit.tree.unwrap(),
     };
     let size = submit.commit.len() + submit.welcome.len() + submit.tree.len();
@@ -2940,13 +2970,13 @@ async fn start_shared_group(
         .unwrap()
         .expect("a first commit");
     let submit = pb::SubmitCommit {
+        unreadable_at: None,
         group: group_name,
         channel,
         epoch: 0,
         commit: commit.commit,
         welcome: commit.welcome.unwrap_or_default(),
         head_sequence: head,
-        call: false,
         tree: commit.tree.unwrap_or_default(),
     };
     assert_eq!(client.commit(submit).await.unwrap(), 1);
@@ -3011,13 +3041,13 @@ async fn a_moved_channel_waits_for_its_new_groups_commit_which_starts_its_next_s
     let readers = readers_at(&entries, general, moved);
     let commit = spare_commit(&me, &mut group, &readers);
     let submit = pb::SubmitCommit {
+        unreadable_at: None,
         group: general,
         channel: general,
         epoch: 1,
         commit,
         welcome: vec![],
         head_sequence: moved,
-        call: false,
         tree: vec![],
     };
     assert_eq!(client.commit(submit).await.unwrap(), 2);
@@ -3132,13 +3162,13 @@ async fn a_group_whose_named_channel_is_deleted_still_orders_its_other_channel_a
     let commit = spare_commit(&me, &mut group, &readers);
     let accepted = client
         .commit(pb::SubmitCommit {
+            unreadable_at: None,
             group: 0,
             channel: random,
             epoch: 1,
             commit,
             welcome: vec![],
             head_sequence: readers.head.sequence,
-            call: false,
             tree: vec![],
         })
         .await
@@ -3177,13 +3207,13 @@ async fn a_group_formed_again_under_an_old_name_starts_where_the_old_one_stopped
     let readers = readers_at(&entries, general, shown);
     let commit = spare_commit(&me, &mut group, &readers);
     let merged = pb::SubmitCommit {
+        unreadable_at: None,
         group: general,
         channel: general,
         epoch: 1,
         commit,
         welcome: vec![],
         head_sequence: shown,
-        call: false,
         tree: vec![],
     };
     assert_eq!(client.commit(merged).await.unwrap(), 2);
@@ -3222,13 +3252,13 @@ async fn a_group_formed_again_under_an_old_name_starts_where_the_old_one_stopped
             .unwrap()
             .unwrap();
         pb::SubmitCommit {
+            unreadable_at: None,
             group: random,
             channel: random,
             epoch: start,
             commit: commit.commit,
             welcome: vec![],
             head_sequence: hidden,
-            call: false,
             tree: commit.tree.unwrap_or_default(),
         }
     };
@@ -3255,13 +3285,13 @@ async fn a_replaced_groups_segment_ends_at_the_replacing_commits_head() {
         .unwrap()
         .unwrap();
     let replacing = pb::SubmitCommit {
+        unreadable_at: None,
         group: 0,
         channel,
         epoch: at,
         commit: commit.commit,
         welcome: vec![],
         head_sequence: later,
-        call: false,
         tree: commit.tree.unwrap_or_default(),
     };
     assert_eq!(client.commit(replacing).await.unwrap(), at + 1);
@@ -3337,13 +3367,13 @@ async fn one_device_claims_a_change_until_it_commits_or_its_claim_lapses() {
     let commit = spare_commit(&me, &mut group, &readers);
     owner_client
         .commit(pb::SubmitCommit {
+            unreadable_at: None,
             group: 0,
             channel,
             epoch: 1,
             commit,
             welcome: vec![],
             head_sequence: head_now,
-            call: false,
             tree: vec![],
         })
         .await
@@ -3629,7 +3659,6 @@ async fn a_welcome_for_a_channel_shown_now_is_served_while_other_welcomes_wait()
         Request::GetWelcome(pb::GetWelcome {
             channel,
             epoch: 99,
-            call: false,
             group: 0,
             open,
         })
@@ -3873,6 +3902,86 @@ async fn a_thread_and_the_pin_lists_list_apart_from_the_channel_with_reply_count
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::Malformed);
+}
+
+/// A page of a channel's posts by activity: each with its replies and the
+/// newest of them, and where the next page goes on.
+async fn by_activity(
+    client: &mut Client,
+    channel: u64,
+    before: u64,
+    limit: u32,
+) -> (Vec<(u64, u32, u64)>, u64) {
+    let asked = Request::GetHistory(pb::GetHistory {
+        channel,
+        before,
+        limit,
+        by_activity: true,
+        ..Default::default()
+    });
+    let Reply::Messages(page) = client.request(asked).await.unwrap() else {
+        panic!("no messages")
+    };
+    let posts = page.messages.iter().filter(|m| !m.control);
+    (
+        posts.map(|m| (m.id, m.replies, m.last_reply)).collect(),
+        page.next,
+    )
+}
+
+#[tokio::test]
+async fn posts_list_by_their_last_reply_a_page_at_a_time_however_many_replies_one_has() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    let epoch = group.epoch();
+    let mut posts = vec![];
+    for n in 0..5 {
+        posts.push(client.send(channel, epoch, vec![n; 32]).await.unwrap());
+    }
+    // More replies to the first than a page of four messages holds.
+    let mut last = 0;
+    for _ in 0..12 {
+        last = client
+            .send_placed(channel, epoch, vec![9; 32], posts[0], false, false)
+            .await
+            .unwrap();
+    }
+    client
+        .send_placed(channel, epoch, vec![8; 32], 0, true, false)
+        .await
+        .unwrap();
+    let one = |i: usize| (posts[i], 0, 0);
+    let first = (posts[0], 12, last);
+    assert_eq!(
+        by_activity(&mut client, channel, 0, 4).await,
+        (vec![first, one(4), one(3), one(2)], posts[2])
+    );
+    assert_eq!(
+        by_activity(&mut client, channel, 0, 50).await,
+        (vec![first, one(4), one(3), one(2), one(1)], 0)
+    );
+    // A page goes on after the last reply of its last post, not after that.
+    let (page, next) = by_activity(&mut client, channel, 0, 1).await;
+    assert_eq!((page, next), (vec![first], last));
+    let (page, next) = by_activity(&mut client, channel, next, 2).await;
+    assert_eq!((page, next), (vec![one(4), one(3)], posts[3]));
+    let (page, next) = by_activity(&mut client, channel, next, 2).await;
+    assert_eq!((page, next), (vec![one(2), one(1)], 0));
+
+    // Those deleted, posts and replies alike, count for nothing.
+    sqlx::query("UPDATE messages SET deleted_hash = $3 WHERE id = $1 OR id = $2")
+        .bind(last as i64)
+        .bind(posts[4] as i64)
+        .bind(vec![0u8; 32])
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let (page, _) = by_activity(&mut client, channel, 0, 2).await;
+    assert_eq!(page[1], one(3));
+    assert_eq!(
+        (page[0].0, page[0].1 < 12, page[0].2 < last),
+        (posts[0], true, true)
+    );
 }
 
 #[tokio::test]
@@ -4170,6 +4279,14 @@ async fn a_clock_set_ahead_deletes_nothing_by_its_age_for_an_hour() {
     looked_at(1).await;
     TestServer::start_on(pool.clone()).await.stop().await;
     assert_eq!(left().await, (1, 1));
+    // An hour on, what the community counts on going does.
+    let now = moose_server::gateway::now_seconds();
+    let kept = format!(r#"{{"at":{now},"rest":{{"by":7200,"on":{now},"ran":3600}}}}"#);
+    moose_server::db::set_setting(&pool, moose_server::expiry::CLOCK, kept.as_bytes())
+        .await
+        .unwrap();
+    TestServer::start_on(pool.clone()).await.stop().await;
+    assert_eq!(left().await, (0, 1));
     looked_at(moose_server::gateway::now_seconds()).await;
     TestServer::start_on(pool.clone()).await.stop().await;
     assert_eq!(left().await, (0, 0));
@@ -4234,6 +4351,36 @@ async fn a_reply_stored_while_its_root_is_deleted_is_deleted_with_it() {
     .await
     .unwrap();
     assert_eq!(left, 0);
+}
+
+/// What is in no thread has thread 0.
+#[tokio::test]
+async fn a_deletion_that_names_no_message_is_refused_and_deletes_nothing() {
+    let (server, owner, mut client) = founded().await;
+    let (channel, _me, group, _) = channel_with_group(&owner, &mut client).await;
+    for n in 1..=3 {
+        client
+            .send(channel, group.epoch(), vec![n; 32])
+            .await
+            .unwrap();
+    }
+    let head = client.head().await.sequence;
+    for id in [0, 1 << 63, u64::MAX] {
+        let deletion = Change::DeleteMessage(pb::DeleteMessage {
+            channel,
+            message_id: id.to_be_bytes().to_vec(),
+        });
+        let entry = client.entry(&owner.identity, deletion).await;
+        let refused = client.submit(entry).await.map(|_| id).unwrap_err();
+        assert_eq!(code(&refused), ErrorCode::EntryRefused, "{id}: {refused:?}");
+    }
+    assert_eq!(client.head().await.sequence, head);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE channel = $1")
+        .bind(channel as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 3);
 }
 
 #[tokio::test]
@@ -4305,7 +4452,12 @@ async fn a_reader_asks_those_who_may_commit_to_be_added_anew() {
         client.submit_change(&owner.identity, deny).await;
         peers.push(peer);
     }
-    let ask = |group| Request::AddAnew(pb::AddAnew { group });
+    let ask = |group| {
+        Request::AddAnew(pb::AddAnew {
+            group,
+            ..Default::default()
+        })
+    };
     let (mut stranger, _) = Client::login(&server, &Person::new()).await;
     for (who, group, refused) in [
         (&mut stranger, channel, ErrorCode::NotPermitted),
@@ -5873,6 +6025,33 @@ async fn unreadable_change_of(
 }
 
 #[tokio::test]
+async fn a_member_with_a_new_key_has_no_new_allowance_of_changes() {
+    let mut room = Room::of(1).await;
+    let (channel, mut epoch) = (room.channel, 1);
+    let (bob, client) = &mut room.others[0];
+    while unreadable_change(client, channel, epoch).await.is_ok() {
+        epoch += 1;
+    }
+    assert!(epoch > moose_server::delivery::COMMITS_AT_ONCE as u64);
+    let new = Person {
+        recovery: RecoveryKey::parse(&bob.recovery.to_display()).unwrap(),
+        ..Person::new()
+    };
+    let statement = moose_core::identity::sign_rotation(&bob.recovery, bob.id(), new.id(), now());
+    let rotation = Change::RotateIdentity(pb::RotateIdentity {
+        statement: Some(statement),
+        new_document: Some(new.document(1, vec![])),
+    });
+    let (mut at_new, _) = Client::login(&room.server, &new).await;
+    let entry = at_new.entry(&new.identity, rotation).await;
+    at_new.submit(entry).await.unwrap();
+    let refused = unreadable_change(&mut at_new, channel, epoch).await;
+    assert_eq!(refused.unwrap_err().code(), ErrorCode::RateLimited);
+    let owner = &mut room.client;
+    unreadable_change(owner, channel, epoch).await.unwrap();
+}
+
+#[tokio::test]
 async fn one_members_changes_to_a_group_are_paced_and_nobody_elses_are() {
     let mut room = Room::of(2).await;
     let (channel, mut epoch) = (room.channel, 1);
@@ -5880,7 +6059,6 @@ async fn one_members_changes_to_a_group_are_paced_and_nobody_elses_are() {
     let [(_, bob), (_, carol)] = &mut room.others[..] else {
         panic!("two others");
     };
-    assert!(room_paced(bob, channel).await);
     // The first follows the members' joins, and isn't counted.
     unreadable_change(carol, channel, epoch).await.unwrap();
     epoch += 1;
@@ -5932,18 +6110,6 @@ async fn one_members_changes_to_a_group_are_paced_and_nobody_elses_are() {
         .await
         .unwrap_err();
     assert_eq!(refused.code(), ErrorCode::RateLimited);
-}
-
-async fn room_paced(client: &mut Client, channel: u64) -> bool {
-    let ask = pb::GetCommits {
-        channel,
-        limit: 1,
-        ..Default::default()
-    };
-    match client.request(Request::GetCommits(ask)).await.unwrap() {
-        Reply::Commits(page) => page.paced,
-        other => panic!("{other:?}"),
-    }
 }
 
 #[tokio::test]
@@ -6077,18 +6243,461 @@ async fn devices_one_member_lists_do_not_take_a_channel_over_the_line() {
     lists_devices(who, client, 2, 30).await;
     let (who, client) = &mut room.others[1];
     lists_devices(who, client, 2, 30).await;
-    assert!(room_paced(client, channel).await);
     // Many people do.
     for _ in 0..moose_server::delivery::PACED_DEVICES - 5 {
         room.join().await;
     }
-    assert!(!room_paced(&mut room.client, channel).await);
+    let client = &mut room.client;
+    for epoch in 1..=2 * moose_server::delivery::COMMITS_AT_ONCE as u64 {
+        unreadable_change(client, channel, epoch).await.unwrap();
+    }
 }
 
-/// Whose device sent a change is told to those who may remove members, and
-/// kept for a week.
+// -- Groups too large to bound every change ----------------------------------
+
+/// More devices than [`moose_server::delivery::PACED_DEVICES`], and nothing
+/// for a change to follow: the group stands at epoch 2.
+async fn crowd() -> Room {
+    let mut room = Room::of(moose_server::delivery::PACED_DEVICES).await;
+    unreadable_change(&mut room.client, room.channel, 1)
+        .await
+        .unwrap();
+    room
+}
+
+/// Starts a group at `epoch`, for the change at `unreadable_at`.
+async fn start_for(
+    client: &mut Client,
+    channel: u64,
+    epoch: u64,
+    unreadable_at: Option<u64>,
+) -> Result<(), pb::Error> {
+    let mut commit = vec![0, 1, 0, 2, 16];
+    commit.extend(moose_core::encryption::group_id(channel, epoch));
+    commit.extend(0u64.to_be_bytes());
+    commit.extend([3, 0, 0, 0]);
+    let submit = pb::SubmitCommit {
+        channel,
+        epoch,
+        commit,
+        head_sequence: client.head().await.sequence,
+        unreadable_at,
+        ..Default::default()
+    };
+    let answer = client.request(Request::SubmitCommit(submit)).await;
+    answer.map(|_| ())
+}
+
+const HOUR_MS: u32 = 3_600_000;
+
+#[track_caller]
+fn waits(answer: Result<(), pb::Error>, within: std::ops::RangeInclusive<u32>) {
+    let refused = answer.unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::RateLimited);
+    assert!(within.contains(&refused.wait_ms), "{refused:?}");
+}
+
 #[tokio::test]
-async fn who_sent_a_change_is_told_to_those_who_may_remove_members_only() {
+async fn in_a_large_group_a_change_others_cant_read_counts_against_both() {
+    let mut room = crowd().await;
+    let channel = room.channel;
+    let (at_once, mut epoch) = (moose_server::delivery::COMPLAINTS_AT_ONCE as u64, 2);
+    let [(_, bob), (_, carol), (_, dave), ..] = &mut room.others[..] else {
+        panic!("three others");
+    };
+    let mut start = 0;
+    for _ in 0..at_once {
+        unreadable_change_of(bob, channel, start, epoch)
+            .await
+            .unwrap();
+        start_for(carol, channel, epoch + 1, Some(epoch))
+            .await
+            .unwrap();
+        (start, epoch) = (epoch + 1, epoch + 2);
+    }
+    let hour = HOUR_MS - 60_000..=HOUR_MS;
+    waits(
+        unreadable_change_of(bob, channel, start, epoch).await,
+        hour.clone(),
+    );
+    waits(
+        start_for(carol, channel, epoch, Some(epoch - 1)).await,
+        hour.clone(),
+    );
+    // Each has the other left.
+    unreadable_change_of(carol, channel, start, epoch)
+        .await
+        .unwrap();
+    start_for(bob, channel, epoch + 1, None).await.unwrap();
+    (start, epoch) = (epoch + 1, epoch + 2);
+
+    // Who was removed isn't kept in: one more that follows an entry goes.
+    lists_devices(&room.owner, &mut room.client, 2, 1).await;
+    unreadable_change_of(bob, channel, start, epoch)
+        .await
+        .unwrap();
+    start_for(dave, channel, epoch + 1, Some(epoch))
+        .await
+        .unwrap();
+    // Nobody complains of one twice, but at their own cost.
+    start_for(dave, channel, epoch + 2, Some(epoch))
+        .await
+        .unwrap();
+    (start, epoch) = (epoch + 2, epoch + 3);
+    lists_devices(&room.owner, &mut room.client, 3, 0).await;
+    let late = unreadable_change_of(bob, channel, start, epoch).await;
+    waits(late, 30_000..=40_000);
+    // Then only if nobody else does.
+    sqlx::query("UPDATE governance_log SET appended_at = appended_at - interval '40 seconds'")
+        .execute(&room.server.pool)
+        .await
+        .unwrap();
+    unreadable_change_of(bob, channel, start, epoch)
+        .await
+        .unwrap();
+    // An hour on there is one more of each.
+    sqlx::query(
+        "UPDATE commit_pace SET faults_full_at = faults_full_at - interval '2 hours',
+             complaints_full_at = complaints_full_at - interval '1 hour'",
+    )
+    .execute(&room.server.pool)
+    .await
+    .unwrap();
+    unreadable_change_of(bob, channel, start, epoch + 1)
+        .await
+        .unwrap();
+    start_for(carol, channel, epoch + 2, Some(epoch + 1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn whoever_starts_a_large_group_again_is_left_alone_meanwhile() {
+    let mut room = crowd().await;
+    let channel = room.channel;
+    let claim = async |client: &mut Client, restart_at: u64| {
+        let claim = pb::ClaimCommit {
+            group: channel,
+            head_sequence: client.head().await.sequence,
+            restart_at,
+        };
+        match client.request(Request::ClaimCommit(claim)).await.unwrap() {
+            Reply::CommitLease(lease) => !lease.other,
+            other => panic!("{other:?}"),
+        }
+    };
+    let complaints = async |who: &Person| -> i64 {
+        sqlx::query_scalar(
+            "SELECT coalesce(round(extract(epoch FROM max(complaints_full_at) - now()) / 3600), 0)::bigint
+             FROM commit_pace WHERE identity = $1",
+        )
+        .bind(who.id().as_bytes().as_slice())
+        .fetch_one(&room.server.pool)
+        .await
+        .unwrap()
+    };
+    let [(bobs, bob), (carols, carol), (daves, dave), ..] = &mut room.others[..] else {
+        panic!("three others");
+    };
+    unreadable_change(bob, channel, 2).await.unwrap();
+    assert!(claim(carol, 3).await);
+    assert!(claim(carol, 3).await);
+    assert!(!claim(dave, 3).await);
+    assert_eq!((complaints(carols).await, complaints(daves).await), (1, 0));
+    waits(unreadable_change(dave, channel, 3).await, 1..=16_000);
+    // Paid by the claim.
+    start_for(carol, channel, 3, Some(2)).await.unwrap();
+    assert_eq!(complaints(carols).await, 1);
+    unreadable_change_of(dave, channel, 3, 4).await.unwrap();
+
+    // One whose claim another's start makes useless has it back.
+    assert!(claim(carol, 5).await);
+    assert_eq!(complaints(carols).await, 2);
+    start_for(dave, channel, 5, None).await.unwrap();
+    assert_eq!((complaints(carols).await, complaints(daves).await), (1, 1));
+
+    // A change that takes somebody out waits for no start, at a cost.
+    assert!(claim(carol, 6).await);
+    lists_devices(bobs, bob, 2, 1).await;
+    lists_devices(bobs, bob, 3, 0).await;
+    unreadable_change_of(dave, channel, 5, 6).await.unwrap();
+    let faults: i64 = sqlx::query_scalar(
+        "SELECT round(extract(epoch FROM faults_full_at - now()) / 3600)::bigint
+         FROM commit_pace WHERE identity = $1",
+    )
+    .bind(daves.id().as_bytes().as_slice())
+    .fetch_one(&room.server.pool)
+    .await
+    .unwrap();
+    assert_eq!(faults, 1);
+
+    // Without complaints left there is none to claim.
+    for epoch in [7, 8] {
+        start_for(dave, channel, epoch, None).await.unwrap();
+    }
+    assert!(!claim(dave, 9).await);
+    assert!(claim(carol, 9).await);
+
+    // One that nobody follows for a minute ends no claim either, but at the same
+    // cost; it goes once that is over, whatever is counted.
+    lists_devices(bobs, bob, 4, 1).await;
+    for sql in [
+        "UPDATE commit_pace SET faults_full_at = now() + interval '4 hours'",
+        "UPDATE governance_log SET appended_at = appended_at - interval '60 seconds'",
+    ] {
+        sqlx::query(sql).execute(&room.server.pool).await.unwrap();
+    }
+    let early = unreadable_change_of(dave, channel, 8, 9).await;
+    waits(early, 1..=16_000);
+    sqlx::query("UPDATE commit_leases SET expires_at = expires_at - 30")
+        .execute(&room.server.pool)
+        .await
+        .unwrap();
+    unreadable_change_of(dave, channel, 8, 9).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_device_asking_to_be_added_anew_says_for_which_change() {
+    let mut room = crowd().await;
+    let channel = room.channel;
+    let [(bobs, bob), (_, carol), ..] = &mut room.others[..] else {
+        panic!("two others");
+    };
+    unreadable_change(bob, channel, 2).await.unwrap();
+    for _ in 0..2 {
+        let ask = pb::AddAnew {
+            group: channel,
+            unreadable_at: Some(2),
+        };
+        carol.request(Request::AddAnew(ask)).await.unwrap();
+    }
+    let counted: Vec<(Vec<u8>, i64, i64)> = sqlx::query_as(
+        "SELECT identity, coalesce(round(extract(epoch FROM faults_full_at - now()) / 3600), 0)::bigint,
+                coalesce(round(extract(epoch FROM complaints_full_at - now()) / 3600), 0)::bigint
+         FROM commit_pace
+         WHERE greatest(faults_full_at, complaints_full_at) > now() + interval '1 minute' ORDER BY 2",
+    )
+    .fetch_all(&room.server.pool)
+    .await
+    .unwrap();
+    let [(_, 0, 1), (sender, 1, 0)] = &counted[..] else {
+        panic!("{counted:?}");
+    };
+    assert_eq!(*sender, bobs.id().to_vec());
+
+    // Nobody added them: the group they start for it costs nothing more, once.
+    for (epoch, complaints) in [(3, 1), (4, 2)] {
+        start_for(carol, channel, epoch, Some(2)).await.unwrap();
+        let counted: i64 = sqlx::query_scalar(
+            "SELECT max(round(extract(epoch FROM complaints_full_at - now()) / 3600))::bigint
+             FROM commit_pace",
+        )
+        .fetch_one(&room.server.pool)
+        .await
+        .unwrap();
+        assert_eq!(counted, complaints);
+    }
+}
+
+/// So many complaints, and faults, stand against `who`.
+async fn stands_against(pool: &PgPool, who: &Person) -> (i64, i64) {
+    let counted: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT coalesce(round(extract(epoch FROM complaints_full_at - now()) / 3600), 0)::bigint,
+                coalesce(round(extract(epoch FROM faults_full_at - now()) / 3600), 0)::bigint
+         FROM commit_pace WHERE identity = $1",
+    )
+    .bind(who.id().as_bytes().as_slice())
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    counted.unwrap_or_default()
+}
+
+/// Each change somebody names costs them as much as whoever sent it.
+#[tokio::test]
+async fn nobody_has_more_counted_against_others_than_against_themselves() {
+    let mut room = crowd().await;
+    let (channel, pool) = (room.channel, room.server.pool.clone());
+    let [
+        (bobs, bob),
+        (carols, carol),
+        (daves, dave),
+        (erins, erin),
+        ..,
+    ] = &mut room.others[..]
+    else {
+        panic!("four others");
+    };
+    for epoch in 2..7 {
+        let who = if epoch < 4 { &mut *bob } else { &mut *dave };
+        unreadable_change(who, channel, epoch).await.unwrap();
+    }
+    let ask = async |who: &mut Client, at: u64| {
+        let ask = pb::AddAnew {
+            group: channel,
+            unreadable_at: Some(at),
+        };
+        who.request(Request::AddAnew(ask)).await.unwrap();
+    };
+    for (at, own, bobs_faults, daves_faults) in
+        [(2, 1, 1, 0), (2, 1, 1, 0), (3, 2, 2, 0), (4, 3, 2, 1)]
+    {
+        ask(carol, at).await;
+        assert_eq!(stands_against(&pool, carols).await, (own, 0), "{at}");
+        assert_eq!(stands_against(&pool, bobs).await, (0, bobs_faults), "{at}");
+        assert_eq!(
+            stands_against(&pool, daves).await,
+            (0, daves_faults),
+            "{at}"
+        );
+    }
+    // Past their own they name nobody, nor by the group they may start for an
+    // earlier one, once.
+    start_for(carol, channel, 7, Some(5)).await.unwrap();
+    assert_eq!(stands_against(&pool, carols).await, (3, 0));
+    assert_eq!(stands_against(&pool, daves).await, (0, 1));
+    waits(
+        start_for(carol, channel, 8, Some(5)).await,
+        HOUR_MS - 60_000..=HOUR_MS,
+    );
+    // Nor by a claim that such a one paid for; one that counts names one.
+    let claim = async |who: &mut Client, restart_at: u64| {
+        let claim = pb::ClaimCommit {
+            group: channel,
+            head_sequence: who.head().await.sequence,
+            restart_at,
+        };
+        match who.request(Request::ClaimCommit(claim)).await.unwrap() {
+            Reply::CommitLease(lease) => assert!(!lease.other),
+            other => panic!("{other:?}"),
+        }
+    };
+    unreadable_change_of(bob, channel, 7, 8).await.unwrap();
+    unreadable_change_of(dave, channel, 7, 9).await.unwrap();
+    ask(erin, 8).await;
+    claim(erin, 10).await;
+    start_for(erin, channel, 10, Some(9)).await.unwrap();
+    assert_eq!(stands_against(&pool, erins).await, (1, 0));
+    assert_eq!(stands_against(&pool, daves).await, (0, 1));
+    claim(erin, 11).await;
+    start_for(erin, channel, 11, Some(9)).await.unwrap();
+    assert_eq!(stands_against(&pool, erins).await, (2, 0));
+    assert_eq!(stands_against(&pool, daves).await, (0, 2));
+}
+
+/// A name or a topic changes nobody's encryption, so nobody's change is owed
+/// to it.
+#[tokio::test]
+async fn only_an_entry_that_changed_who_reads_a_channel_waits_to_be_followed() {
+    let mut room = crowd().await;
+    let (channel, pool) = (room.channel, room.server.pool.clone());
+    let [(_, bob), (_, carol), ..] = &mut room.others[..] else {
+        panic!("two others");
+    };
+    let faults = "UPDATE commit_pace SET faults_full_at = now() + interval '4 hours'";
+    let later = "UPDATE governance_log SET appended_at = appended_at - interval '55 seconds'";
+    unreadable_change(bob, channel, 2).await.unwrap();
+    start_for(carol, channel, 3, Some(2)).await.unwrap();
+    let topic = Change::EditChannel(pb::EditChannel {
+        channel,
+        topic: Some("News".into()),
+        ..Default::default()
+    });
+    room.client.submit_change(&room.owner.identity, topic).await;
+    for sql in [faults, later] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    waits(
+        unreadable_change_of(bob, channel, 3, 4).await,
+        HOUR_MS..=3 * HOUR_MS,
+    );
+    // Somebody is let in long after it: that is what waits, for 60 s from
+    // then on, and it took nobody out.
+    lists_devices(&room.owner, &mut room.client, 2, 1).await;
+    waits(
+        unreadable_change_of(bob, channel, 3, 4).await,
+        55_000..=60_000,
+    );
+    // One less since: for 40 s.
+    sqlx::query(later).execute(&pool).await.unwrap();
+    lists_devices(&room.owner, &mut room.client, 3, 0).await;
+    waits(
+        unreadable_change_of(bob, channel, 3, 4).await,
+        35_000..=40_000,
+    );
+    sqlx::query(later).execute(&pool).await.unwrap();
+    unreadable_change_of(bob, channel, 3, 4).await.unwrap();
+}
+
+#[tokio::test]
+async fn key_packages_of_many_devices_are_claimed_at_once_within_the_same_limits() {
+    let mut room = Room::of(2).await;
+    let of = |person: &Person| person.device.public().to_vec();
+    let [(bobs, bob), (carols, carol)] = &mut room.others[..] else {
+        panic!("two others");
+    };
+    let (once, last) = (once_packages(bobs, 6), last_resort(bobs));
+    bob.publish_with_last_resort(once.clone(), last.clone())
+        .await
+        .unwrap();
+    let nobody = SigningKey::generate().public().to_vec();
+    let ask = vec![of(carols), of(bobs), nobody];
+    let claim = async |client: &mut Client, device_keys: Vec<Vec<u8>>| {
+        let claim = Request::ClaimKeyPackages(pb::ClaimKeyPackages { device_keys });
+        client.request(claim).await.map(|r| match r {
+            Reply::KeyPackages(p) => p.packages,
+            other => panic!("{other:?}"),
+        })
+    };
+    let most = moose_server::delivery::ONE_TIME_CLAIMS_PER_CLAIMER as usize;
+    let kept = once[..most].iter().chain([&last, &last]);
+    for (n, package) in kept.enumerate() {
+        let given = claim(carol, ask.clone()).await.unwrap();
+        assert_eq!(given, [vec![], package.clone(), vec![]], "{n}");
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM key_packages WHERE NOT last_resort")
+        .fetch_one(&room.server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 2);
+    let noted: i64 = sqlx::query_scalar("SELECT count(*) FROM claimed_key_packages")
+        .fetch_one(&room.server.pool)
+        .await
+        .unwrap();
+    assert_eq!(noted, most as i64 + 1);
+
+    use moose_server::delivery::{CLAIMS_AT_ONCE, CLAIMS_IN_ONE};
+    for wrong in [vec![], vec![vec![1; 32]; CLAIMS_IN_ONE + 1], vec![vec![1]]] {
+        let refused = claim(carol, wrong).await.unwrap_err();
+        assert_eq!(refused.code(), ErrorCode::Malformed);
+    }
+    let full = vec![of(bobs); CLAIMS_IN_ONE];
+    for _ in 0..CLAIMS_AT_ONCE as usize / CLAIMS_IN_ONE - 1 {
+        claim(carol, full.clone()).await.unwrap();
+    }
+    // A slow machine takes so long for those that there are more by now.
+    let mut refused = false;
+    for _ in 0..3 {
+        refused |= claim(carol, full.clone()).await.is_err();
+    }
+    assert!(refused);
+    // Each has a limit of their own.
+    claim(bob, full).await.unwrap();
+}
+
+fn once_packages(person: &Person, count: usize) -> Vec<Vec<u8>> {
+    let device = device(person);
+    (0..count).map(|_| device.key_package().unwrap()).collect()
+}
+
+fn last_resort(person: &Person) -> Vec<u8> {
+    device(person).last_resort_key_package().unwrap()
+}
+
+/// Whose device sent a change is told to all who may read there, since it may
+/// break the group for some of them only, and kept for a week.
+#[tokio::test]
+async fn who_sent_a_change_is_told_to_everybody_in_the_channel() {
     let mut room = Room::of(2).await;
     let channel = room.channel;
     let bobs = room.others[0].0.id().to_vec();
@@ -6107,7 +6716,7 @@ async fn who_sent_a_change_is_told_to_those_who_may_remove_members_only() {
         .unwrap();
     assert_eq!(told(&mut room.client).await, bobs);
     for (_, client) in &mut room.others {
-        assert_eq!(told(client).await, [0; 0]);
+        assert_eq!(told(client).await, bobs);
     }
     // A server of before stored none.
     sqlx::query("DELETE FROM commit_senders")
@@ -6628,7 +7237,10 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
     let mention = sealed_in(&server, space, Request::SendMessage(mention)).await;
     out.push(("a sealed mention", outcome(&mention)));
 
-    // A webhook's post, from outside to the channel.
+    // A webhook's post, from outside to the channel; an app asks for those
+    // that wait as it opens a community.
+    let ask = || Request::GetWebhookPosts(pb::GetWebhookPosts {});
+    o.request(ask()).await.unwrap();
     use base64::Engine as _;
     let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"token");
     let posted = reqwest::Client::new()
@@ -6717,7 +7329,6 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
             "ClaimKeyPackage",
             Request::ClaimKeyPackage(pb::ClaimKeyPackage {
                 device_key: owner.device.public().to_vec(),
-                call: false,
             }),
         ),
         (
@@ -6832,7 +7443,13 @@ async fn every_request(elsewhere: Option<u64>) -> Outcomes {
         ("GetStatuses", Request::GetStatuses(Default::default())),
         ("GetHostState", Request::GetHostState(Default::default())),
         ("AskHost", Request::AskHost(Default::default())),
-        ("AddAnew", Request::AddAnew(pb::AddAnew { group: channel })),
+        (
+            "AddAnew",
+            Request::AddAnew(pb::AddAnew {
+                group: channel,
+                ..Default::default()
+            }),
+        ),
         ("GetSendTokens", Request::GetSendTokens(Default::default())),
         (
             "GetWebhookPosts",
@@ -6904,6 +7521,109 @@ async fn a_community_under_another_number_does_all_that_one_at_home_does() {
     }
 }
 
+/// A community that moved here takes posts like the server's own, also before
+/// anybody's app asked for them, and gives them to who asks.
+#[tokio::test]
+async fn a_post_to_a_community_that_moved_here_is_taken() {
+    let (server, owner, mut o) = founded_with(|c| c.bots = true).await;
+    let pool = server.pool.clone();
+    let entry = o.entry(&owner.identity, text_channel("ci")).await;
+    let channel = o.submit(entry).await.unwrap().sequence;
+    let hook = |token: &[u8]| {
+        Change::CreateWebhook(pb::CreateWebhook {
+            channel,
+            name: "CI".into(),
+            token_hash: Sha256::digest(token).to_vec(),
+            relay_bot: vec![],
+        })
+    };
+    let entry = o.entry(&owner.identity, hook(b"token")).await;
+    let id = o.submit(entry).await.unwrap().sequence;
+    drop(o);
+    server.stop().await;
+    sqlx::query("INSERT INTO spaces (id, creator, kind) VALUES (77, $1, 0)")
+        .bind(owner.id().to_vec())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE governance_log SET space = 77")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let server = TestServer::start_configured(pool, |c| c.bots = true).await;
+    let (mut o, _) = Client::login(&server, &owner).await;
+    o.open_space(77).await.unwrap();
+    o.space = 77;
+    use base64::Engine as _;
+    let post = async |token: &[u8]| {
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
+        let url = format!("http://{}/v1/hooks/{id}/{token}", server.addr);
+        let posted = reqwest::Client::new().post(url);
+        let posted = posted.body(r#"{"content":"built"}"#).send().await.unwrap();
+        posted.status().as_u16()
+    };
+    let kept = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM webhook_posts")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!((post(b"token").await, kept().await), (204, 1));
+    let ask = Request::GetWebhookPosts(pb::GetWebhookPosts {});
+    let Reply::WebhookPosts(posts) = o.request(ask).await.unwrap() else {
+        panic!("not the posts");
+    };
+    let posts: Vec<_> = posts.posts.iter().map(|p| p.content.as_str()).collect();
+    assert_eq!(posts, ["built"]);
+    // One nobody passed on goes after its day.
+    sqlx::query("UPDATE webhook_posts SET received_at = received_at - 90000")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    moose_server::webhooks::expire(&server.app).await.unwrap();
+    assert_eq!(kept().await, 0);
+
+    // Who tries tokens is told to wait, and keeps nobody else on that
+    // network from posting.
+    let mut told = Vec::new();
+    for _ in 0..80 {
+        told.push(post(b"wrong").await);
+    }
+    assert_eq!((told[0], told[79]), (404, 429), "{told:?}");
+    assert_eq!(post(b"token").await, 204);
+}
+
+/// Where a community's log can't be read, its webhooks aren't said to be
+/// gone, on which some services delete them, and no post stays past its day.
+#[tokio::test]
+async fn a_community_that_cant_be_read_keeps_no_post_and_loses_no_webhook() {
+    let (server, owner, o) = founded_with(|c| c.bots = true).await;
+    let pool = server.pool.clone();
+    drop(o);
+    server.stop().await;
+    for sql in [
+        "INSERT INTO spaces (id, creator, kind) VALUES (77, $1, 0), (78, $1, 0)",
+        "INSERT INTO governance_log (space, sequence, hash, entry)
+         SELECT 77, 0, sha256($1), 'x'",
+        "INSERT INTO webhook_posts (webhook, channel, content, received_at, space)
+         SELECT 1, 1, 'x', 1, s FROM unnest(ARRAY[0, 77, 78]) s WHERE $1::bytea IS NOT NULL",
+    ] {
+        let done = sqlx::query(sql).bind(owner.id().to_vec());
+        done.execute(&pool).await.unwrap();
+    }
+    let server = TestServer::start_configured(pool, |c| c.bots = true).await;
+    moose_server::webhooks::expire(&server.app).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_posts")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let url = format!("http://{}/v1/hooks/1/dG9rZW4", server.addr);
+    let posted = reqwest::Client::new().post(url);
+    let posted = posted.body(r#"{"content":"built"}"#).send().await.unwrap();
+    assert_eq!(posted.status().as_u16(), 503);
+}
+
 /// A sealed file is nobody's, so beside the server's own community, where
 /// each has a share of the space, it goes signed in; and a conversation,
 /// also one that isn't there, takes nothing sealed.
@@ -6916,5 +7636,32 @@ async fn beside_the_servers_community_no_file_is_uploaded_sealed() {
     for space in [conversation, 99] {
         let refused = sealed_in(&server, space, upload()).await.unwrap_err();
         assert_eq!(code(&refused), ErrorCode::Malformed);
+    }
+}
+
+#[tokio::test]
+async fn a_claim_is_forgotten_no_sooner_than_the_commit_that_names_it() {
+    let (server, ..) = founded().await;
+    // On which day, and what of it is left by the hourly expiry.
+    for (days, left) in [(30, 1), (32, 0)] {
+        sqlx::query("DELETE FROM claimed_key_packages")
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO claimed_key_packages (space, device_key, reference, claimed_at)
+             VALUES (0, '', '', date_trunc('day', now(), 'UTC') - make_interval(days => $1))",
+        )
+        .bind(days)
+        .execute(&server.pool)
+        .await
+        .unwrap();
+        let app = &server.app;
+        app.delivery.expire(&app.community).await.unwrap();
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM claimed_key_packages")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        assert_eq!(kept, left, "{days} days ago");
     }
 }

@@ -62,10 +62,9 @@ again: the newest 50 in each channel, without replies in threads. A
 message counts as handed on once its line is printed and, with
 `--forward`, once its POST has landed or was given up. A bot stopped before
 that hands it on again when it starts: its `id` tells repeats apart.
-
-When a community gets another owner, a bot program from before 0.9 can't
-follow it any more, and says to update: build `moose-bot` anew. Its folder
-stays as it is.
+Where the server was put back to a backup, a message may be stored again
+under another `id`. The bot knows it for the same one and doesn't hand it on
+a second time.
 
 A bot runs at the server it was started with and doesn't follow a
 community that moves to another server: once it moved, what the bot sends
@@ -77,12 +76,25 @@ there is refused, as the community's webhooks are (410, below).
   and reads lines such as `{"op":"send","channel":12,"text":"Hello"}` to
   send. Each line it prints is `{"type":"ready","member":true}`,
   `{"type":"message","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"text":…,"bot":false}`
-  (with `"webhook":<id>` for a relayed webhook post),
+  (with `"webhook":<id>` for a relayed webhook post, or
+  `"webhookGone":true` where that webhook was removed or can't be told:
+  neither is the sender's own words, and with `"senderDoubt"` where it isn't
+  certain who the sender is, below),
   `{"type":"command","channel":…,"channelName":…,"id":…,"sender":…,"senderName":…,"name":…,"args":…}`,
   or `{"type":"error","message":…}` for a notice such as a reconnect,
-  or that posts wait in a channel which the server opened to people against
-  the community's rules.
+  that its state couldn't be saved, which it tries again, or that posts wait in
+  a channel which the server opened to people against the community's rules.
   Ending its input stops it, once its state is saved.
+
+  Go by `sender`, never by `senderName`: anyone can call themselves what they
+  like, two members can have one name, and it changes when they change it.
+  `sender` is the member's key in this community, and stays until they change
+  their keys. `senderDoubt`, in messages and commands, says why the name may not
+  be that of whoever wrote: `"maybeSomeoneElse"` (somebody else may be using the
+  member's key: do nothing for them that you wouldn't do for a stranger),
+  `"notConfirmed"` (nothing confirmed the name yet) or `"keysChanged"` (they have
+  a new key, and the name is the one from before). It isn't there where nothing
+  is in doubt. Where nothing gives a name, `senderName` is empty.
 - **JavaScript or TypeScript:** the [`@moose/bot`](../sdk/bot) package
   runs the program for you and gives these as events.
 - **Rust:** the `moose-bot` crate's `run` function is the same loop.
@@ -95,7 +107,9 @@ there is refused, as the community's webhooks are (410, below).
   dropped. Answers go back through `--json`'s input.
 
 The bot reconnects by itself after a dropped connection: after 1 second,
-then waiting twice as long each time, up to 30 seconds.
+then waiting twice as long each time, up to 30 seconds. If it can't go on, the
+program ends with a code other than 0, also while its input is held open: have
+a service manager start it again.
 
 ## Webhooks
 
@@ -115,7 +129,11 @@ characters, 404 for an unknown webhook, a wrong token or a webhook whose
 maker is banned, 413 for a body over 16 KiB, 410 once the community moved
 to another server (webhooks don't follow a move; posts still waiting then
 are deleted after a day), and 429 (with `Retry-After`) past 10 posts in a
-burst or 30 a minute, or while 100 posts wait.
+burst or 30 a minute, while 100 posts wait, or after 60 posts a minute from
+one network that name no webhook (others there keep posting). In a community
+that isn't the server's own (one that moved there), a webhook that names a bot
+answers 503, since bots don't go there: make a new one that names none. The
+server also answers 503 while it can't read a community the webhook may be in.
 
 The post waits on the server, unencrypted, until a member's app that may
 send in the channel is online and encrypts it into the channel, shown

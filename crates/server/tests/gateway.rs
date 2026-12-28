@@ -1050,6 +1050,7 @@ fn vouch(attester: &Person, root: &[u8], sequence: u64, hash: &[u8]) -> pb::Rela
         created_at: now(),
     };
     pb::Relay {
+        replaced: vec![],
         attester: attester.id().to_vec(),
         attestation: Some(
             attester
@@ -1072,9 +1073,14 @@ async fn an_entry_signed_by_another_or_long_ago_is_added_only_with_a_members_vou
         .await;
     alice_client.submit(entry).await.unwrap();
 
-    // An owner's entry that this server never stored (as after a restore
-    // from an old backup), relayed by alice.
-    let old = owner_client.entry(&owner.identity, invite(b"old")).await;
+    // A join that this server never stored (as after a restore from an old
+    // backup), relayed by alice.
+    let entry = owner_client.entry(&owner.identity, invite(b"erin")).await;
+    owner_client.submit(entry).await.unwrap();
+    let erin = Person::new();
+    let old = owner_client
+        .entry(&erin.identity, join(&erin, b"erin"))
+        .await;
     let sequence = owner_client.head().await.sequence + 1;
     let hash = entry_hash(&old);
     // A vouch must name this entry and this community, and be signed as a
@@ -1099,8 +1105,8 @@ async fn an_entry_signed_by_another_or_long_ago_is_added_only_with_a_members_vou
         .unwrap();
     assert_eq!(owner_client.head().await.hash, hash.to_vec());
 
-    // So does its author's own: after a restore from an old backup the
-    // author may be the only one still holding it.
+    // What a member wrote needs only their own: they or whoever it removed
+    // may be the only one still holding it.
     let own = owner_client.entry(&owner.identity, invite(b"own")).await;
     let sequence = owner_client.head().await.sequence + 1;
     let relay = vouch(&owner, &root, sequence, &entry_hash(&own));
@@ -1772,7 +1778,6 @@ async fn member_with_packages(server: &TestServer, person: &Person) -> Client {
     let publish = pb::PublishKeyPackages {
         packages: vec![],
         last_resort: device(person).last_resort_key_package().unwrap(),
-        call: false,
     };
     let request = Request::PublishKeyPackages(publish);
     client.request(request).await.unwrap();
@@ -1960,6 +1965,7 @@ async fn a_member_cannot_list_a_device_that_is_signed_in_to_anothers_account_her
         };
         let attestation = attestation.encode_to_vec();
         let vouched = pb::Relay {
+            replaced: vec![],
             attester: owner.id().to_vec(),
             attestation: Some(owner.identity.sign(Purpose::Vouch, attestation)),
         };
@@ -2038,7 +2044,6 @@ async fn devices_a_member_listed_first_come_back_with_their_owner() {
     let publish = pb::PublishKeyPackages {
         packages: vec![],
         last_resort: device(&phone).last_resort_key_package().unwrap(),
-        call: false,
     };
     other
         .request(Request::PublishKeyPackages(publish))

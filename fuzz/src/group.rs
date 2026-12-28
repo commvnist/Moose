@@ -5,8 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::encryption::{
     CarriedChannel, Commit, Device, EncryptionError, Group, Head, HeldKey, Readers, commit_frame,
-    commit_head_hint, key_package_owner, key_package_ref, parse_call_group_id, parse_group_id,
-    trim_welcome,
+    commit_head_hint, key_package_owner, key_package_ref, parse_group_id, trim_welcome,
 };
 use moose_core::keys::PublicKey;
 use moose_proto::v1 as pb;
@@ -214,7 +213,7 @@ impl Handed {
             TREE => self.join(welcome, &patched(tree, bytes), said),
             PACKAGE => self.package(&patched(&self.package, bytes)),
             _ => {
-                let _ = (parse_group_id(bytes), parse_call_group_id(bytes));
+                let _ = parse_group_id(bytes);
                 self.join(bytes, tree, said.clone());
                 self.join(welcome, bytes, said.clone());
                 self.commit(bytes, said);

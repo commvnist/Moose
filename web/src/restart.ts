@@ -12,12 +12,12 @@ import { LOCK_CHANGED } from "./Settings";
 export function useRestartable(call: boolean, sends: boolean) {
   const busy = call || sends;
   useEffect(() => {
-    if (!desktop?.restartable) return;
+    if (!desktop) return;
     let left = false;
     const say = () =>
       void client.request<LockState>({ op: "lockState" }).then(
-        ({ asks }) => left || desktop!.restartable!(!busy && !asks, busy, call),
-        () => left || desktop!.restartable!(false, busy, call),
+        ({ asks }) => left || desktop!.restartable(!busy && !asks, busy, call),
+        () => left || desktop!.restartable(false, busy, call),
       );
     desktop.restartable(false, busy, call);
     say();
@@ -25,7 +25,7 @@ export function useRestartable(call: boolean, sends: boolean) {
     return () => {
       left = true;
       removeEventListener(LOCK_CHANGED, say);
-      desktop!.restartable!(false, busy, call);
+      desktop!.restartable(false, busy, call);
     };
   }, [busy, call]);
 }

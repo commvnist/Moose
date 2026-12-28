@@ -35,9 +35,17 @@ async function open(page: Page, path: string, account: boolean, phone = true, mo
   if (phone)
     await page.addInitScript(() => {
       const told: string[] = [];
+      const keys = {
+        onmessage: null as ((event: { data: string }) => void) | null,
+        // Nothing is damaged. The rest gets no answer.
+        postMessage(text: string) {
+          const [id, call] = text.split(" ");
+          if (call === "mendStart") setTimeout(() => keys.onmessage?.({ data: JSON.stringify({ id, mended: 0, whole: true }) }));
+        },
+      };
       Object.assign(globalThis, {
         told,
-        mooseKeys: { postMessage() {}, onmessage: null },
+        mooseKeys: keys,
         mooseServers: { signedIn: () => void told.push("signed in"), show: (server: string) => void told.push(`show ${server}`) },
       });
     });
@@ -49,8 +57,9 @@ async function open(page: Page, path: string, account: boolean, phone = true, mo
           preview: { name: "Book club", member_count: 3 }, linkAccept: { address: "ada@here.example" }, linkTo: { link: "https://here.example/", needsDoor: false },
           userName: "ada", passwordRegister: "ada", ...${JSON.stringify(more)} };
         onmessage = ({ data }) => {
-          if (!("id" in data)) return;
+          if (!("id" in data) || data.request.op === "systemAnswer") return;
           self.asked.push(data.request);
+          if (data.request.op === "init") postMessage({ type: "system", id: 1, call: "mendStart" });
           const value = (data.request.op === "preview" && self.later) || (values[data.request.op] ?? null);
           postMessage({ id: data.id, reply: value?.fails ? { ok: false, message: value.fails, code: value.code } : { ok: true, value } });
           if ((data.request.op === "init" && ${account}) || data.request.op === "passwordRegister") postMessage({ type: "screen", change: { set: ${JSON.stringify(shows)} } });
@@ -131,7 +140,9 @@ for (const [agent, files] of [
       await expect(app.getByRole("link", { name: "Open this invite in the app" })).toHaveAttribute("href", `moose://${new URL(baseURL!).host}/invite#abc.root`);
       for (const width of [1280, 390]) {
         await page.setViewportSize({ width, height: 900 });
-        await page.screenshot({ path: `test-results/offer-app-${files[0]}-${width}.png`, fullPage: true });
+        const shot = () => page.screenshot({ path: `test-results/offer-app-${files[0]}-${width}.png`, fullPage: true });
+        // Chromium says now and then that it can't take one, and can the next moment.
+        await shot().catch(shot);
       }
     } else await expect(app).toHaveCount(0);
     expect(elsewhere).toEqual([]);
@@ -151,7 +162,7 @@ test("an invite that doesn't work still lets someone with an account sign in", a
 });
 
 test("someone with only a passkey is told in the app to set a password, once a month at most", async ({ page, context }) => {
-  const needs = { keyChangeNeeds: { password: false, names: ["ada"], keyHere: true } };
+  const needs = { keyChangeNeeds: { password: false, names: ["ada"], keyHere: true }, passkeys: { passkeys: [], password: false } };
   await open(page, "/", true, true, needs, { noPassword: true });
   const banner = page.getByRole("region", { name: "You have no password" });
   await expect(banner).toContainText("You sign in with a passkey, which this app can't use.");
@@ -185,7 +196,7 @@ test("someone with only a passkey is told in the app to set a password, once a m
 });
 
 test("after a move the app leads to its first page with the new server filled in, and to paste a private one's link", async ({ page, context }) => {
-  const moved = { address: "ada@b.example", host: "b.example", untold: false, unsure: false };
+  const moved = { address: "ada@b.example", host: "b.example", untold: false };
   await open(page, "/", true, true, { linkTo: { link: "https://b.example/", needsDoor: false } }, { moved });
   await page.getByRole("button", { name: "Sign in there" }).click();
   await expect.poll(() => told(page)).toEqual(["signed in", "show https://b.example/"]);

@@ -4,8 +4,10 @@
 // the server or from anyone else to show it.
 
 import { APP } from "./name";
+import { chosenPicture, EMOJI_SIDE, FACE_SIDE, smallData } from "./paint";
 import type { CustomEmoji } from "./protocol";
 import { client } from "./session";
+import { OWN_EMOJI } from "./storageNames";
 
 /// The emoji offered first when reacting or writing.
 export const COMMON = ["👍", "❤️", "😂", "😮", "😢", "🎉", "👀", "🙏", "🔥", "✅", "👏", "😅"];
@@ -35,7 +37,6 @@ export const MAX_EMOJI = 10;
 const SIDE = 64;
 
 const NAME = /^[A-Za-z0-9_]{2,32}$/;
-const KEY = "moose.emoji";
 
 export function validName(name: string): boolean {
   return NAME.test(name);
@@ -44,7 +45,7 @@ export function validName(name: string): boolean {
 /// This device's custom emoji, by name.
 export function library(): CustomEmoji[] {
   try {
-    const kept = JSON.parse(localStorage.getItem(KEY) ?? "[]") as unknown;
+    const kept = JSON.parse(localStorage.getItem(OWN_EMOJI) ?? "[]") as unknown;
     if (!Array.isArray(kept)) return [];
     return kept.filter(
       (e): e is CustomEmoji =>
@@ -60,7 +61,13 @@ export function library(): CustomEmoji[] {
 }
 
 function save(list: CustomEmoji[]) {
-  localStorage.setItem(KEY, JSON.stringify(list));
+  try {
+    localStorage.setItem(OWN_EMOJI, JSON.stringify(list));
+  } catch (e) {
+    // What was kept before stays.
+    console.error("moose: the custom emoji weren't kept:", e);
+    throw new Error("This browser's storage for the app is full, so this wasn't saved. The emoji you have are as they were.");
+  }
   window.dispatchEvent(new Event("moose-emoji"));
 }
 
@@ -85,9 +92,15 @@ export function named(text: string, known: CustomEmoji[]): CustomEmoji[] {
   return [...out.values()];
 }
 
-/// The image of a custom emoji, as a URL an <img> can show.
-export function emojiUrl(e: { type: string; image: string }): string {
-  return `data:${e.type};base64,${standard(e.image)}`;
+/// The image of a custom emoji, as an address an <img> can show; null where
+/// it isn't painted (paint.ts).
+export function emojiUrl(e: { image: string }): string | null {
+  return smallData(standard(e.image), EMOJI_SIDE);
+}
+
+/// The same of a link's picture.
+export function previewUrl(image: string): string | null {
+  return smallData(standard(image), FACE_SIDE);
 }
 
 function standard(b64url: string): string {
@@ -110,12 +123,8 @@ export async function shrink(
   side = SIDE,
   maxBytes = MAX_EMOJI_BYTES,
 ): Promise<{ type: string; image: string }> {
-  let bitmap: ImageBitmap;
-  try {
-    bitmap = await createImageBitmap(file);
-  } catch {
-    throw new Error(`That file isn't an image ${APP} can read.`);
-  }
+  const bitmap = await chosenPicture(file);
+  if (!bitmap) throw new Error(`That file isn't an image ${APP} can read.`);
   const scale = Math.min(1, side / Math.max(bitmap.width, bitmap.height));
   const width = Math.max(1, Math.round(bitmap.width * scale));
   const height = Math.max(1, Math.round(bitmap.height * scale));

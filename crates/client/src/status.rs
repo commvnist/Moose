@@ -146,6 +146,12 @@ impl Statuses {
         self.served = false;
     }
 
+    /// Built anew, it is used as `before` was.
+    pub(crate) fn goes_on_as(&mut self, before: &Self) {
+        self.used = before.used;
+        self.idle = before.idle;
+    }
+
     fn count_post(&mut self, now: u64) {
         let (since, count) = self.posts;
         self.posts = if now < since + POSTS_WITHIN_MS {
@@ -346,6 +352,13 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn seem_offline(&mut self) {
         self.statuses.hidden = Some(true);
+    }
+
+    /// As right after signing in, before the app said whether they do.
+    #[cfg(test)]
+    pub(crate) fn seem_undecided(&mut self) {
+        (self.statuses.used, self.statuses.hidden) = (true, None);
+        self.statuses.since = Some(self.now_ms);
     }
 
     /// Whether this member appears offline; `None` while that isn't known
@@ -938,7 +951,10 @@ impl Engine {
             return None;
         }
         let ahead = self.server_clock.at(self.now).cast_signed() - self.now.cast_signed();
-        let here = |at: u64| at.saturating_add_signed(-ahead).saturating_mul(1_000);
+        let here = |at: u64| {
+            let at = at.saturating_add_signed(-ahead).saturating_mul(1_000);
+            self.waits_until(at)
+        };
         let ends = s.ends_at.map(here);
         if !s.served {
             return ends;

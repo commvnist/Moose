@@ -17,7 +17,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import { availableParallelism, cpus, loadavg } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -31,6 +31,9 @@ const LONGEST_MS = 900_000;
 /// The same with --at-most, for a test it knows no time of yet. That one fails,
 /// and is left out of the next such run as one that takes long.
 const QUICK_MS = 240_000;
+/// How much longer where more wants to run than the machine has processors:
+/// there a test waits for its turn most of the time, and stands still in none.
+const crowded = () => Math.min(3, Math.max(1, loadavg()[0] / Math.max(1, cpus().length)));
 /// What a test says when its surroundings failed it.
 const MACHINE = /No space left on device|connect to the test database server|too many clients already|Too many open files|Cannot allocate memory/;
 
@@ -139,7 +142,7 @@ function runOne({ name, test, program }, done) {
   child.stdout.on("data", hear);
   child.stderr.on("data", hear);
   let hung = false;
-  const limit = setTimeout(() => { hung = true; child.kill("SIGKILL"); }, atMost < Infinity ? QUICK_MS : LONGEST_MS);
+  const limit = setTimeout(() => { hung = true; child.kill("SIGKILL"); }, (atMost < Infinity ? QUICK_MS : LONGEST_MS) * crowded());
   child.on("error", (e) => hear(String(e)));
   child.on("close", (code) => {
     clearTimeout(limit);

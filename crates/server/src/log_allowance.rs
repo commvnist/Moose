@@ -220,7 +220,9 @@ impl Counted {
         // A statement that names someone else's key is refused when the
         // entry is applied, and counts for nothing then.
         let person = match change {
-            Some(Change::RotateIdentity(r)) => replaced(r).unwrap_or(signer),
+            Some(Change::RotateIdentity(r)) => {
+                moose_core::community::key_replaced(r).unwrap_or(signer)
+            }
             Some(Change::ChangeRecovery(c)) => changed(c).unwrap_or(signer),
             _ => signer,
         };
@@ -301,12 +303,6 @@ fn removes_a_device(state: &Community, who: &PublicKey, u: &pb::UpdateIdentity) 
     held.devices
         .iter()
         .any(|d| !held.revoked.contains(&d.device_key) && new.revoked.contains(&d.device_key))
-}
-
-/// The key a move to a new one replaces, as its statement says.
-pub(crate) fn replaced(r: &pb::RotateIdentity) -> Option<PublicKey> {
-    let statement = pb::RotationStatement::decode(r.statement.as_ref()?.body.as_slice()).ok()?;
-    PublicKey::from_bytes(&statement.old_identity_key).ok()
 }
 
 /// Whose recovery key a change replaces, as its statement says.

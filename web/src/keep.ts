@@ -1,6 +1,7 @@
 // Whether the browser keeps what the app stores here. One that runs low on
 // room may delete all of a site's databases, unless it said that it won't.
 
+import { HAD_ACCOUNT } from "./storageNames";
 import { inApp } from "./system";
 
 const agent = typeof navigator === "undefined" ? "" : navigator.userAgent;
@@ -39,11 +40,10 @@ export async function askToKeep(byPerson: boolean): Promise<boolean> {
   return navigator.storage.persist().catch(() => false);
 }
 
-/// That an account of this server is on this device, and nothing about it.
-/// Kept twice. Chromium leaves localStorage as it deletes the databases;
-/// Firefox deletes both and leaves the cookie. Safari may delete all three.
-/// Signing out and erasing the device take it along (`clearBrowser`).
-const HAD_ACCOUNT = "moose.hadAccount";
+// That an account of this server is on this device, and nothing about it, is
+// kept twice (`HAD_ACCOUNT`). Chromium leaves localStorage as it deletes the
+// databases; Firefox deletes both and leaves the cookie. Safari may delete all
+// three. Signing out and erasing the device take it along (`clearBrowser`).
 const YEAR_S = 365 * 24 * 60 * 60;
 
 function setCookie(seconds: number) {
@@ -59,6 +59,24 @@ export function noteAccount() {
   }
 }
 
+const DAMAGED = "damaged";
+/// Notes with it that what is gone was damaged: the browser has no trace of it
+/// at the next start.
+export function noteDamaged() {
+  try {
+    if (hadAccount()) localStorage.setItem(HAD_ACCOUNT, DAMAGED);
+  } catch {
+    // The next start says that it was deleted, then.
+  }
+}
+export function wasDamaged(): boolean {
+  try {
+    return localStorage.getItem(HAD_ACCOUNT) === DAMAGED;
+  } catch {
+    return false;
+  }
+}
+
 /// Whether this device had an account that it was never signed out of.
 export function hadAccount(): boolean {
   try {
@@ -70,13 +88,14 @@ export function hadAccount(): boolean {
 }
 
 /// Runs `leave`, which takes the account from this device, with the note gone
-/// before anything else: cut short, it isn't a loss. Back where it failed.
+/// before anything else: cut short, it isn't a loss. Back where it failed, but
+/// not where the account is gone and only its deletion here isn't done.
 export async function notingFirst<T>(leave: () => Promise<T>): Promise<T> {
   forgetHadAccount();
   try {
     return await leave();
   } catch (error) {
-    noteAccount();
+    if ((error as { code?: string }).code !== "UNDELETED") noteAccount();
     throw error;
   }
 }

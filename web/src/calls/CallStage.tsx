@@ -187,7 +187,7 @@ const Tile = memo(function Tile({ device, kind, large, width }: Picture & { larg
   return (
     <figure
       style={width === undefined ? undefined : { width }}
-      className={["tile", large && "large", screen && "screen", track && "video", speaking && "speaking", (person.joining || person.leaving) && "joining"].filter(Boolean).join(" ")}
+      className={["tile", large && "large", screen && "screen", track && "video", speaking && "speaking", person.joining && "joining"].filter(Boolean).join(" ")}
     >
       {track ? (
         <Video track={track} mirrored={person.me && !screen} device={device} kind={kind} remote={!person.me} />
@@ -206,8 +206,7 @@ const Tile = memo(function Tile({ device, kind, large, width }: Picture & { larg
         {screen ? <span className="person-plain">{what}</span> : <PersonName person={person} name={what} />}
         {!screen && <Verified person={person} />}
         {speaking && <span className="visually-hidden">, speaking</span>}
-        {!screen && person.leaving && <span>leaving</span>}
-        {!screen && person.muted && !person.joining && !person.leaving && <Muted />}
+        {!screen && person.muted && !person.joining && <Muted />}
         {!screen && (person.quality === "poor" || person.quality === "lost") && <QualityBars quality={person.quality} />}
       </figcaption>
     </figure>

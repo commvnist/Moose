@@ -28,9 +28,7 @@ const NOBODY_ON_WAIT_MS: u64 = 3_000;
 const NOBODY_ON_SPREAD_MS: u64 = 3_000;
 /// The same where only this member's own other devices might add it. Who is
 /// online is told by person, so whether one of them is open isn't known; an
-/// open one adds this device within seconds ([`crate::OWN_TURN_MS`]), but in
-/// 0.10.0 only where the server ranks it, which it doesn't where the member
-/// appears offline.
+/// open one adds this device within seconds ([`crate::OWN_TURN_MS`]).
 const OWN_WAIT_MS: u64 = 8_000;
 const OWN_SPREAD_MS: u64 = 4_000;
 /// How long a device is out before the app says what it waits for.
@@ -38,13 +36,13 @@ const AWAITS_AFTER_MS: u64 = 3_000;
 /// The least time between one start of a slot's group and the next. The
 /// last is short on purpose: a member who keeps putting every device out
 /// silences the channel for that long each time.
-const RESTART_WAITS_MS: [u64; 5] = [0, 5_000, 15_000, 30_000, 60_000];
+/// The server bounds what each such start costs ([`Engine::is_bounded`]).
+const RESTART_WAITS_MS: [u64; 5] = [0, 0, 0, 1_000, 2_000];
 /// The same for a device put out of a group past [`RESTART_DEVICES`], which
 /// is the only one that is.
-const RESTART_WAITS_ALONE_MS: [u64; 5] = ROUND_WAITS_LARGE_MS;
-/// The same where the server bounds each member's changes.
-const RESTART_WAITS_BOUNDED_MS: [u64; 5] = [0, 0, 0, 1_000, 2_000];
-/// How many devices such a group has at most ([`Engine::is_bounded`]).
+const RESTART_WAITS_ALONE_MS: [u64; 5] = [0, 15_000, 60_000, 180_000, 600_000];
+/// In a group of at most so many devices the server bounds how many changes
+/// one member makes ([`Engine::is_bounded`]).
 const BOUNDED_DEVICES: usize = 40;
 /// The waits begin anew once this long passed without a start.
 const RESTARTS_FORGOTTEN_MS: u64 = 60 * 60 * 1000;
@@ -56,7 +54,9 @@ const TOLD_AFTER_MS: u64 = 10_000;
 const WAITING_AFTER_MS: u64 = 5 * 60 * 1000;
 /// How often within a day one member's app may meddle with a group before
 /// the person is told by whom: once can be a fault that is gone.
-const TAKEN_OUT_TOLD: usize = 2;
+pub(crate) const TAKEN_OUT_TOLD: usize = 2;
+/// The most of these kept: past that the person was told often enough.
+const BREAKS_NOTED: usize = 200;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
@@ -75,17 +75,10 @@ const ANEW_ONLINE_MS: u64 = 15 * 60 * 1000;
 const ANEW_ONCE_MS: u64 = HOUR_MS;
 
 /// How long a group that this device can't go on with waits before it is
-/// replaced, by how often it was lately. A member whose changed app spoils it
-/// each time costs everyone a new group, of megabytes in a large one, for a
-/// change of a few kilobytes: so in one past [`RESTART_DEVICES`] these grow
-/// further. Those who can't go on wait meanwhile; it ends once that member is
-/// removed.
-pub(crate) const ROUND_WAITS_MS: [u64; 5] = [0, 5_000, 15_000, 30_000, 60_000];
-const ROUND_WAITS_LARGE_MS: [u64; 5] = [0, 15_000, 60_000, 180_000, 600_000];
-/// The same where the server bounds how many changes one member makes, which
-/// then bounds what that costs. Everyone who can't go on is silent meanwhile,
-/// so these stay small.
-pub(crate) const ROUND_WAITS_BOUNDED_MS: [u64; 4] = [0, 0, 1_000, 2_000];
+/// replaced, by how often it was lately. The server bounds how often a member
+/// whose changed app spoils it can have everyone make a new one, and everyone
+/// who can't go on is silent meanwhile, so these stay small.
+const ROUND_WAITS_MS: [u64; 4] = [0, 0, 1_000, 2_000];
 
 /// Who starts a group again: whoever has something to send, within this time,
 const SENDERS_TURN_MS: u64 = 1_000;
@@ -108,11 +101,9 @@ pub enum Place {
     /// Nor has it got one in minutes: somebody in the channel has to be
     /// online to let it in.
     Waiting,
-    /// The members `by` list the device as theirs too. Apps hold it for
-    /// whoever listed it first, and those of 0.10.0 don't agree on whose it
-    /// is. Where it is held for one of `by`, it is let in once they are out.
-    /// With `by` empty they are: apps let it in as any other, except those of
-    /// 0.10.0, which do once this member has left and joined again.
+    /// The members `by` list the device as theirs too, and apps hold it for
+    /// whoever listed it first. Where that is one of `by`, it is let in once
+    /// they are out.
     Contested { by: Vec<PublicKey> },
 }
 
@@ -168,9 +159,13 @@ pub(crate) struct Outside {
     /// The epoch where the group that replaced this device's began, if that
     /// is how it came to be out: everybody may be.
     pub(crate) replaced_at: Option<u64>,
-    /// Who the server says started that group, the log this device's stood at,
-    /// and the epoch: noted if it lets this device in nowhere.
-    pub(crate) started_by: Option<(PublicKey, u64, u64)>,
+    /// Who the server says started that group, and those in its place since:
+    /// noted if they let this device in nowhere, though they could have added
+    /// it.
+    pub(crate) started_by: Vec<Started>,
+    /// The log this device's group stood at that others took the place of, and
+    /// up to which epoch it noted who did.
+    pub(crate) stood_at: Option<(u64, u64)>,
     /// A member took this device alone out of a group past
     /// [`RESTART_DEVICES`].
     put_out: bool,
@@ -183,11 +178,77 @@ pub(crate) struct Outside {
     /// everybody must refuse, when, and at which epoch: one that waits to be
     /// replaced is read again and again.
     taken: Vec<(PublicKey, u64, u64)>,
-    /// Who the server says sent a change the group was given up for, as
-    /// above.
-    sent: Vec<(PublicKey, u64, u64)>,
+    /// When this device couldn't go on with the group.
+    broken: Vec<Break>,
     /// Told once this device is back: by whom, and how often.
     untold: Option<(PublicKey, usize)>,
+}
+
+#[cfg(test)]
+impl Outside {
+    pub(crate) fn breaks(&self) -> &[Break] {
+        &self.broken
+    }
+}
+
+/// Whether something noted `at` then is of the last day. What is dated ahead
+/// was noted before the clock was put right, nobody knows when.
+fn within_a_day(at: u64, now: u64) -> bool {
+    at <= now && now < at.saturating_add(DAY_MS)
+}
+
+/// A time that a device couldn't go on with a group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Break {
+    at: u64,
+    epoch: u64,
+}
+
+/// Who let this device into a group that stood already, while it heard nobody
+/// else there. All whom a start lets in stand in one place; by a later change
+/// that may differ.
+#[derive(Clone)]
+pub(crate) struct AloneWith {
+    /// The epoch the group starts at.
+    start: u64,
+    by: Option<PublicKey>,
+}
+
+impl AloneWith {
+    #[cfg(test)]
+    pub(crate) fn nobody(start: u64) -> Self {
+        Self { start, by: None }
+    }
+
+    pub(crate) fn of(candidate: &crate::Candidate) -> Option<Self> {
+        let start = parse_group_id(&candidate.group).map_or(0, |(_, start)| start);
+        let by = candidate.sent_by;
+        (!candidate.starts()).then_some(Self { start, by })
+    }
+}
+
+/// The start of a group that took the place of this device's, as the server
+/// tells it.
+#[derive(Clone, Copy)]
+pub(crate) struct Started {
+    pub(crate) by: PublicKey,
+    /// The log this device's group stood at.
+    pub(crate) before: u64,
+    pub(crate) epoch: u64,
+    /// The newest entry its starter knew.
+    pub(crate) logged: u64,
+}
+
+impl Started {
+    /// `before`: the log this device's group stood at.
+    pub(crate) fn of(commit: &pb::GroupCommit, before: u64) -> Option<Self> {
+        Some(Self {
+            by: PublicKey::from_bytes(&commit.sent_by).ok()?,
+            before,
+            epoch: commit.epoch,
+            logged: commit.head_sequence,
+        })
+    }
 }
 
 /// The starts of a slot's group by this device, lately.
@@ -314,51 +375,6 @@ pub(crate) struct Seek {
     pub(crate) found: Vec<Candidate>,
     /// If there is none, this device starts a group.
     pub(crate) starts: bool,
-    pub(crate) unread: Option<Unread>,
-}
-
-/// Who the server says sent the change that this device gave its group up
-/// for: groups given up after further ones of theirs, while this device was
-/// away, count as well.
-pub(crate) struct Unread {
-    pub(crate) by: PublicKey,
-    /// The log the group stood at.
-    pub(crate) before: u64,
-    /// Who sent the last commit looked at.
-    last: Vec<u8>,
-    /// A new group was seen: the first one is for the change counted already.
-    first_seen: bool,
-}
-
-impl Unread {
-    pub(crate) fn of(by: PublicKey, before: u64) -> Self {
-        Self {
-            by,
-            before,
-            last: vec![],
-            first_seen: false,
-        }
-    }
-
-    /// The changes of theirs after which others started further groups.
-    pub(crate) fn more<'a>(
-        &mut self,
-        slot: Id,
-        commits: impl Iterator<Item = &'a pb::GroupCommit>,
-    ) -> Vec<u64> {
-        let mut more = vec![];
-        for commit in commits {
-            let by = self.by.as_bytes().as_slice();
-            if crate::replaces(slot, commit) && commit.sent_by != by {
-                let first = !std::mem::replace(&mut self.first_seen, true);
-                if !first && self.last == by {
-                    more.push(commit.epoch - 1);
-                }
-            }
-            self.last.clone_from(&commit.sent_by);
-        }
-        more
-    }
 }
 
 impl Seek {
@@ -370,7 +386,6 @@ impl Seek {
             log,
             found: vec![],
             starts,
-            unread: None,
         }
     }
 }
@@ -409,12 +424,12 @@ impl Engine {
             return self.replace_group(slot, at);
         }
         let bounded = self.is_bounded(slot);
-        let (waits, turn) = match (bounded, self.devices(slot) > RESTART_DEVICES) {
+        let (waits, turn) = match bounded {
             // What the server lets this member do is wait enough for a text.
-            (true, _) if self.writes(slot) => (&[0][..], self.start_turn(slot, at)),
-            (true, _) => (&ROUND_WAITS_BOUNDED_MS[..], self.start_turn(slot, at)),
-            (false, true) => (&ROUND_WAITS_LARGE_MS[..], 0),
-            (false, false) => (&ROUND_WAITS_MS[..], 0),
+            true if self.writes(slot) => (&[0][..], self.start_turn(slot, at)),
+            true => (&ROUND_WAITS_MS[..], self.start_turn(slot, at)),
+            // One of them at a time claims it.
+            false => (&ROUND_WAITS_MS[..], 0),
         };
         let (now, own) = (self.now_ms, self.restart_waits(slot));
         let s = self.slots.entry(slot).or_default();
@@ -463,11 +478,32 @@ impl Engine {
 
     /// Whether the server bounds how many changes one member makes to the
     /// slot's group, so that apps may start a new one within seconds each
-    /// time. One up to 0.17.1 doesn't, nor in a large group, where each start
-    /// costs everybody more.
+    /// time. In a larger group, where each start costs everybody more, it
+    /// counts each change that others say they can't read, and each start of
+    /// another, which is claimed first ([`Engine::claim_restart`]).
     pub(crate) fn is_bounded(&self, slot: Id) -> bool {
-        let said = self.slots.get(&slot).is_some_and(|s| s.bounded);
-        said && self.devices(slot) <= BOUNDED_DEVICES
+        self.devices(slot) <= BOUNDED_DEVICES
+    }
+
+    /// `who` was heard where this device stands.
+    pub(crate) fn heard_beside(&mut self, slot: Id, who: PublicKey) {
+        if let Some(s) = self.slots.get_mut(&slot)
+            && s.alone_with.as_ref().is_some_and(|a| a.by != Some(who))
+        {
+            s.alone_with = None;
+            for channel in self.slot_channels(slot) {
+                let ch = self.channels.entry(channel).or_default();
+                ch.stays.heard_beside();
+            }
+        }
+    }
+
+    /// Keeps the epoch of a change that its sender did wrong by: the first of
+    /// the group that stands.
+    fn note_unreadable(&mut self, slot: Id, epoch: u64) {
+        let s = self.slots.entry(slot).or_default();
+        let stands = s.seen.0;
+        s.unreadable_at = s.unreadable_at.filter(|at| *at >= stands).or(Some(epoch));
     }
 
     /// This device starts a group in the slot at epoch `at`, once that is its
@@ -576,7 +612,11 @@ impl Engine {
             at = now + ANEW_AGAIN_MS + random_below(ANEW_AGAIN_SPREAD_MS);
             out.ask_at = Some(at);
             out.asked_ms = Some(now);
-            let ask = Request::AddAnew(pb::AddAnew { group: slot });
+            let unreadable_at = self.slots[&slot].unreadable_at;
+            let ask = Request::AddAnew(pb::AddAnew {
+                group: slot,
+                unreadable_at,
+            });
             self.request(Pending::AddAnew, ask);
         }
         let s = self.slots.entry(slot).or_default();
@@ -666,11 +706,10 @@ impl Engine {
         readers.devices.get(&self.device.device_key()) == Some(&self.identity())
     }
 
-    /// Whether another member lists this device as theirs. Apps now hold it
-    /// for whoever listed it first (`Community::lists_before`), but those of
-    /// 0.10.0 may disagree with them and with each other. They would replace
-    /// a group this device started, again and again, so while such apps are
-    /// about it starts none.
+    /// Whether another member lists this device as theirs. Apps hold it for
+    /// whoever listed it first (`Community::lists_before`), so where that is
+    /// the other one they would replace a group this device started, again
+    /// and again. It starts none while its place is in question.
     pub(crate) fn contested(&self) -> bool {
         self.community
             .as_ref()
@@ -769,11 +808,12 @@ impl Engine {
             out.start_at = None;
             out.group_head = None;
             out.replaced_at = None;
-            out.started_by = None;
+            out.started_by.clear();
+            out.stood_at = None;
             out.put_out = false;
             out.look_at = None;
             out.ask_at = None;
-            s.restart_from = None;
+            (s.restart_from, s.start_claimed, s.unreadable_at) = (None, false, None);
         }
     }
 
@@ -830,9 +870,10 @@ impl Engine {
         if self.has_reason(by, before) {
             return;
         }
+        self.note_unreadable(slot, epoch);
         let now = self.now_ms;
         let out = &mut self.slots.entry(slot).or_default().outside;
-        out.taken.retain(|(_, at, _)| now < at + DAY_MS);
+        out.taken.retain(|(_, at, _)| within_a_day(*at, now));
         if out.taken.iter().any(|(_, _, e)| *e == epoch) {
             return;
         }
@@ -855,39 +896,188 @@ impl Engine {
         by == me || returned || self.contested_since(before)
     }
 
-    /// The slot's group was given up for changes at `epochs` that nobody can
-    /// read, or join by, and that the server says `by` sent. It says so only to those who may
-    /// remove members, who are told at once: until somebody does, the group may
-    /// be broken more than it works.
-    pub(crate) fn note_unread(&mut self, slot: Id, by: PublicKey, before: u64, epochs: &[u64]) {
-        if self.has_reason(by, before) {
+    /// This device couldn't go on with the slot's group, which stood at the
+    /// log entry `before`, for what the server says `by` did at `epoch`. The
+    /// person is told at once that it happens: until somebody sees to it, the
+    /// group may be broken more than it works. Not `sure`: that can be for
+    /// what this device lacks itself, or for its clock.
+    pub(crate) fn note_broken(
+        &mut self,
+        slot: Id,
+        by: Option<PublicKey>,
+        before: u64,
+        epoch: u64,
+        sure: bool,
+    ) {
+        let me = self.identity();
+        if by.is_some_and(|by| by != me && self.has_reason(by, before)) {
             return;
         }
+        // One that may stand where nobody else does knows of no change that
+        // others can't read either.
+        let s = self.slots.entry(slot).or_default();
+        let alone_since = s.alone_with.as_ref().map(|a| a.start);
+        let alone = alone_since.is_some() && s.group.as_ref().map(Group::start) == alone_since;
+        if sure && !alone {
+            self.note_unreadable(slot, epoch);
+        }
         let now = self.now_ms;
-        let sent = &mut self.slots.entry(slot).or_default().outside.sent;
-        sent.retain(|(_, at, _)| now < at + DAY_MS);
-        let count = |sent: &[(PublicKey, u64, u64)]| {
-            let theirs = sent.iter().filter(|(who, ..)| *who == by);
-            theirs.count()
-        };
-        let earlier = count(sent);
-        for epoch in epochs {
-            if !sent.iter().any(|(_, _, e)| e == epoch) {
-                sent.push((by, now, *epoch));
-            }
+        let broken = &mut self.slots.entry(slot).or_default().outside.broken;
+        broken.retain(|b| within_a_day(b.at, now));
+        if broken.iter().any(|b| b.epoch == epoch) {
+            return;
         }
-        let times = count(sent);
+        if broken.len() == BREAKS_NOTED {
+            broken.remove(0);
+        }
+        broken.push(Break { at: now, epoch });
+        self.keep(Keep::Soon);
+        let times = self.slots[&slot].outside.broken.len();
         // The second time, the fourth, the eighth and so on.
-        let due = |t: usize| t >= TAKEN_OUT_TOLD && t.is_power_of_two();
-        if (earlier + 1..=times).any(due) {
-            let channels = self.slot_channels(slot);
-            self.events.push(Event::TakenOut {
-                channels,
-                by,
-                times,
-                signed: false,
-            });
+        if times < TAKEN_OUT_TOLD || !times.is_power_of_two() {
+            return;
         }
+        let channels = self.slot_channels(slot);
+        self.events.push(Event::Broken { channels, times });
+    }
+
+    /// The server ordered a change of this device's, which `started` the
+    /// group or not.
+    pub(crate) fn own_change_ordered(&mut self, slot: Id, started: bool) {
+        if started {
+            self.slots.entry(slot).or_default().alone_with = None;
+            for channel in self.slot_carries(slot) {
+                self.stands_in_another(slot, channel);
+            }
+        } else {
+            self.stepped(slot);
+        }
+    }
+
+    /// What this device noted of its groups, to be saved with them: an app is
+    /// closed and opened many times a day.
+    pub(crate) fn noted_saved(&self) -> Vec<pb::GroupNoted> {
+        let saved = |(&group, s): (&Id, &Slot)| {
+            let out = &s.outside;
+            let broke = out.broken.iter().map(|b| pb::GroupBroke {
+                at_ms: b.at,
+                epoch: b.epoch,
+                ..Default::default()
+            });
+            let taken = out.taken.iter().map(|(by, at, epoch)| pb::GroupBroke {
+                at_ms: *at,
+                epoch: *epoch,
+                by: by.to_vec(),
+            });
+            let started = out.started_by.iter().map(|s| s.epoch).min();
+            let noted = pb::GroupNoted {
+                group,
+                broke: broke.collect(),
+                taken: taken.collect(),
+                alone_since: s.alone_with.as_ref().map(|a| a.start),
+                alone_with: (s.alone_with.as_ref())
+                    .and_then(|a| Some(a.by?.to_vec()))
+                    .unwrap_or_default(),
+                stood_at: out.stood_at.map(|(at, _)| at),
+                noted_to: started.or(out.stood_at.map(|(_, to)| to)).unwrap_or(0),
+            };
+            let empty = pb::GroupNoted {
+                group,
+                ..Default::default()
+            };
+            (noted != empty).then_some(noted)
+        };
+        self.slots.iter().filter_map(saved).collect()
+    }
+
+    pub(crate) fn restore_noted(&mut self, groups: &[pb::GroupNoted]) {
+        for g in groups {
+            let s = self.slots.entry(g.group).or_default();
+            s.alone_with = g.alone_since.map(|start| AloneWith {
+                start,
+                by: crate::apart::key(&g.alone_with),
+            });
+            let out = &mut s.outside;
+            let broke = g.broke.iter().map(|b| Break {
+                at: b.at_ms,
+                epoch: b.epoch,
+            });
+            out.broken = broke.collect();
+            out.taken = (g.taken.iter())
+                .filter_map(|b| Some((crate::apart::key(&b.by)?, b.at_ms, b.epoch)))
+                .collect();
+            out.stood_at = g.stood_at.map(|at| (at, g.noted_to));
+        }
+    }
+
+    /// A member has another key from now on: what was noted of them stays.
+    pub(crate) fn renamed(&mut self, old: PublicKey, new: PublicKey) {
+        let rename = |who: &mut PublicKey| {
+            if *who == old {
+                *who = new;
+            }
+        };
+        for s in self.slots.values_mut() {
+            let out = &mut s.outside;
+            out.taken.iter_mut().for_each(|(who, ..)| rename(who));
+            out.untold.iter_mut().for_each(|(who, _)| rename(who));
+            out.started_by.iter_mut().for_each(|s| rename(&mut s.by));
+        }
+    }
+
+    /// How far the server's clock is ahead of this device's, in seconds.
+    pub(crate) fn server_ahead(&self) -> Option<i64> {
+        self.server_clock.ahead
+    }
+
+    /// Whether this device's clock and the server's agree.
+    pub(crate) fn clocks_agree(&self) -> bool {
+        self.server_ahead()
+            .is_some_and(|ahead| ahead.unsigned_abs() <= CLOCK_OFF)
+    }
+
+    /// Whether what this device refused with `e` is the doing of whoever sent
+    /// it. The dates of a package they added may be fine but for this device's
+    /// clock: they count only where the server's says the same. That is known to
+    /// a few seconds, and an adder's clock may be off as well, but a server
+    /// hands out no package that begins less than ten minutes before
+    /// ([`CLOCKS_OFF`](moose_core::encryption::CLOCKS_OFF)), and none that
+    /// doesn't see to it says who sent a change.
+    pub(crate) fn is_their_doing(&self, e: &EncryptionError) -> bool {
+        let server_now = self.server_clock.at(self.now);
+        match e {
+            EncryptionError::NotValidYet(from) => self.clocks_agree() && *from > server_now,
+            EncryptionError::RanOut(until) => self.clocks_agree() && *until <= server_now,
+            _ => true,
+        }
+    }
+
+    /// Who started a group in place of this device's that has no place for it,
+    /// though the log they knew gave it one.
+    pub(crate) fn left_out_by(&self, slot: Id) -> Vec<Started> {
+        if self.log_differs() {
+            return vec![];
+        }
+        let started_by = self.slots.get(&slot).map(|s| &s.outside.started_by);
+        let placed = |s: &&Started| {
+            let readers = self.slot_readers_at(slot, s.logged);
+            readers.is_some_and(|r| self.holds_me(&r))
+        };
+        let left_out = started_by.into_iter().flatten().filter(placed);
+        left_out.copied().collect()
+    }
+
+    /// Whether they could surely have added it: the server had packages of
+    /// its to do so by, which this device holds the secrets of and any clock
+    /// takes that is off by less than a day.
+    pub(crate) fn could_be_added(&self) -> bool {
+        let server_now = self.server_clock.at(self.now);
+        let lasts = moose_core::encryption::PACKAGE_VALID_FOR + PACKAGES_SETTLED;
+        self.clocks_agree()
+            && self.packages_dated.is_some_and(|(from, until)| {
+                from.saturating_add(PACKAGES_SETTLED) <= server_now
+                    && until >= server_now.saturating_add(lasts)
+            })
     }
 
     /// Whether the log gives this device to its own member in the slot's
@@ -906,14 +1096,6 @@ impl Engine {
             .iter()
             .flat_map(|c| self.contenders(c))
             .collect();
-        // Once that member is gone the device is its own member's again, but
-        // to apps of 0.10.0 it stays nobody's until that member joins again.
-        let me = self.identity();
-        let community = self.community.as_ref();
-        let joined = community
-            .and_then(|c| c.members.get(&me))
-            .map(|m| m.joined_sequence);
-        let contested = self.contested() || joined.is_some_and(|at| self.contested_since(at));
         let now = self.now_ms;
         let s = self.slots.entry(slot).or_default();
         s.outside.since.get_or_insert(now);
@@ -935,9 +1117,9 @@ impl Engine {
         let s = self.slots.entry(slot).or_default();
         s.outside.look_at = next.into_iter().flatten().min().map(|after| now + after);
         // Where the log holds it for its own member, apps let it in as any
-        // other: only one that waits longer has met those of 0.10.0.
+        // other: only where that takes long does the other one matter.
         let mine = self.held_as_mine(slot);
-        let place = if contested && (!mine || out_ms >= TOLD_AFTER_MS) {
+        let place = if !by.is_empty() && (!mine || out_ms >= TOLD_AFTER_MS) {
             Place::Contested { by }
         } else if out_ms < TOLD_AFTER_MS {
             Place::In
@@ -1071,7 +1253,6 @@ impl Engine {
                 channels,
                 by,
                 times,
-                signed: true,
             });
         }
     }
@@ -1094,6 +1275,15 @@ impl Engine {
             }
         }
         self.still_outside(slot);
+        // Judged by the log its starter knew, once that is here.
+        for s in self.left_out_by(slot) {
+            if s.logged <= log {
+                let sure = self.could_be_added();
+                self.note_broken(slot, Some(s.by), s.before, s.epoch, sure);
+            }
+        }
+        let started_by = &mut self.slots.entry(slot).or_default().outside.started_by;
+        started_by.retain(|s| s.logged > log);
         let may = self.may_commit(slot) && !self.contested();
         let readers = self
             .readers_with_me(self.lead(slot))
@@ -1104,10 +1294,6 @@ impl Engine {
             self.ask_to_add_anew(slot);
             return self.idle(slot);
         };
-        let s = self.slots.entry(slot).or_default();
-        if let Some((by, before, epoch)) = s.outside.started_by.take() {
-            self.note_unread(slot, by, before, &[epoch]);
-        }
         // No other device may read here, so none will ever add this one: an
         // identity that was the channel's only reader moved to new keys,
         // say.
@@ -1234,7 +1420,7 @@ impl Engine {
             if self.writes(slot) {
                 return &[0];
             }
-            &RESTART_WAITS_BOUNDED_MS
+            &RESTART_WAITS_MS
         } else if self.slots.get(&slot).is_some_and(|s| s.outside.put_out) {
             &RESTART_WAITS_ALONE_MS
         } else {
@@ -1242,13 +1428,10 @@ impl Engine {
         }
     }
 
-    /// Whether this device starts the slot's group again now, at epoch
-    /// `at`: once the server told it that no other device is doing so. One
-    /// that is gets a minute, once until a group holds this device again,
-    /// whatever epochs pass meanwhile; then this device starts it all the
-    /// same, and the server orders one group. After a start within the last
-    /// hour it asks for nothing: a member who keeps replacing the group
-    /// could claim it each time as well, and double every wait.
+    /// Whether this device starts the slot's group, a large one, again now,
+    /// at epoch `at`: once the server told it that no other device is doing
+    /// so. It asks each time, also after another's: the server counts claims,
+    /// so nobody can hold one for long, and changes wait for whoever does.
     pub(crate) fn claim_restart(&mut self, slot: Id, at: u64) -> Turn {
         if self.contested() {
             return Turn::Later;
@@ -1264,7 +1447,8 @@ impl Engine {
             s.turn_at = Some(from);
             return Turn::Later;
         }
-        if s.restart_from.is_some() || s.restarts.lately(now) {
+        s.restart_from = None;
+        if std::mem::take(&mut s.start_claimed) {
             return Turn::Now;
         }
         self.request(
@@ -1281,15 +1465,22 @@ impl Engine {
     /// The server answered the claim to start the slot's group again:
     /// another device holds it (`other`), or this one goes on, after a look
     /// at what the group has become meanwhile.
-    pub(crate) fn restart_claimed(&mut self, slot: Id, other: bool) {
+    pub(crate) fn restart_claimed(&mut self, slot: Id, lease: &pb::CommitLease) {
         let now = self.now_ms;
+        let left = lease
+            .expires_at
+            .saturating_sub(self.server_clock.at(self.now));
+        let left = match self.clocks_agree() {
+            true => (left.max(1) * 1000).min(LEASE_WAIT_MS),
+            false => LEASE_WAIT_MS,
+        };
         let s = self.slots.entry(slot).or_default();
-        if other {
-            let from = now + LEASE_WAIT_MS + random_below(TAKEN_OUT_SPREAD_MS);
+        if lease.other {
+            let from = now + left + random_below(TAKEN_OUT_SPREAD_MS);
             s.restart_from = Some(from);
             s.turn_at = Some(from);
         } else {
-            s.restart_from = Some(now);
+            (s.restart_from, s.start_claimed) = (Some(now), true);
             s.again = true;
         }
         self.idle(slot);
@@ -1519,7 +1710,11 @@ pub(crate) mod tests {
 
     /// A community of this member's and three others, each with a device.
     pub(crate) fn four() -> (Read, [Engine; 3]) {
-        let mut r = Read::owned();
+        with_three(Read::owned())
+    }
+
+    /// Three others come in, each with a device.
+    fn with_three(mut r: Read) -> (Read, [Engine; 3]) {
         let by = r.owner_key();
         let them = [engine(), engine(), engine()];
         for other in &them {
@@ -1605,6 +1800,363 @@ pub(crate) mod tests {
         asked
             .filter(|(_, request)| matches!(request, Request::SubmitCommit(_)))
             .count()
+    }
+
+    /// Servers up to 0.17.2 may order a commit while they put a page together,
+    /// which then names a step whose commit it lacks.
+    #[test]
+    fn a_group_is_kept_where_a_page_lacks_the_newest_commit() {
+        let (mut r, them) = four();
+        let channel = r.channel;
+        let _ = asked_by_a_reader(&mut r, &them);
+        let step = |r: &Read| {
+            let group = r.e.slots[&channel].group.as_ref();
+            group.map(|g| (g.start(), g.epoch(), g.head().unwrap().sequence))
+        };
+        let held = step(&r);
+        let (start, epoch, head_sequence) = held.unwrap();
+        for _ in 0..3 {
+            r.e.sync_slot(channel);
+            r.e.pump();
+            r.answer(
+                |p| matches!(p, Pending::Commits { .. }),
+                Reply::Commits(pb::Commits {
+                    epoch: epoch + 1,
+                    head_sequence,
+                    start,
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(step(&r), held);
+        }
+    }
+
+    /// Has `r` look at its channel's group, which stands where it does here,
+    /// and gives what it asks for then.
+    fn looks(r: &mut Read) -> Vec<Request> {
+        let channel = r.channel;
+        r.e.sync_slot(channel);
+        r.e.pump();
+        stands(r)
+    }
+
+    /// Answers `r` that the group stands where it does here.
+    fn stands(r: &mut Read) -> Vec<Request> {
+        let group = r.e.slots[&r.channel].group.as_ref().unwrap();
+        let page = pb::Commits {
+            epoch: group.epoch(),
+            head_sequence: group.head().unwrap().sequence,
+            ..Default::default()
+        };
+        r.requests();
+        r.answer(
+            |p| matches!(p, Pending::Commits { .. }),
+            Reply::Commits(page),
+        );
+        r.requests().into_iter().map(|(_, asked)| asked).collect()
+    }
+
+    /// The newest entry comes with the server naming `r`'s device first.
+    fn is_first(r: &mut Read) -> u64 {
+        let head = r.e.current_readers(r.channel).unwrap().head.sequence;
+        let me = r.e.device.device_key();
+        r.e.slots.get_mut(&r.channel).unwrap().ranked = Some((head, vec![me]));
+        head
+    }
+
+    fn claimed(asked: &[Request]) -> Vec<u64> {
+        let claims = asked.iter().filter_map(|asked| match asked {
+            Request::ClaimCommit(c) => Some(c.head_sequence),
+            _ => None,
+        });
+        claims.collect()
+    }
+
+    fn changed(asked: &[Request]) -> usize {
+        let changes = |asked: &&Request| matches!(asked, Request::SubmitCommit(_));
+        asked.iter().filter(changes).count()
+    }
+
+    fn overtaken(r: &mut Read) {
+        let refused = pb::Error {
+            code: ErrorCode::StaleHead.into(),
+            ..Default::default()
+        };
+        r.answer(
+            |p| matches!(p, Pending::Lease { .. }),
+            Reply::Error(refused),
+        );
+    }
+
+    #[test]
+    fn a_claim_that_newer_entries_overtook_keeps_nobody_out() {
+        let (mut r, them) = four();
+        let _ = asked_by_a_reader(&mut r, &them);
+        r.admit(&SigningKey::generate());
+        let head = is_first(&mut r);
+        assert_eq!(claimed(&looks(&mut r)), [head]);
+        overtaken(&mut r);
+        let asked = stands(&mut r);
+        assert_eq!((claimed(&asked), changed(&asked)), (vec![], 1));
+    }
+
+    /// Nobody hears that the other's change was refused, which ends its claim.
+    #[test]
+    fn a_claim_that_another_holds_is_tried_for_again_within_seconds() {
+        let (mut r, them) = four();
+        let _ = asked_by_a_reader(&mut r, &them);
+        r.admit(&SigningKey::generate());
+        let head = is_first(&mut r);
+        assert_eq!(claimed(&looks(&mut r)), [head]);
+        let held = pb::Error {
+            code: ErrorCode::AlreadyDone.into(),
+            ..Default::default()
+        };
+        r.answer(|p| matches!(p, Pending::Lease { .. }), Reply::Error(held));
+        assert!(claimed(&stands(&mut r)).is_empty());
+        r.e.set_time(r.e.now_ms + 15_000);
+        assert_eq!(claimed(&looks(&mut r)), [head]);
+    }
+
+    #[test]
+    fn a_claim_goes_for_what_comes_until_a_change_is_made() {
+        let (mut r, them) = four();
+        let _ = asked_by_a_reader(&mut r, &them);
+        r.admit(&SigningKey::generate());
+        let head = is_first(&mut r);
+        assert_eq!(claimed(&looks(&mut r)), [head]);
+        r.admit(&SigningKey::generate());
+        let lease = Reply::CommitLease(pb::CommitLease::default());
+        r.answer(|p| matches!(p, Pending::Lease { .. }), lease);
+        let asked = stands(&mut r);
+        assert_eq!((claimed(&asked), changed(&asked)), (vec![], 1));
+        // The next change is anybody's again.
+        r.admit(&SigningKey::generate());
+        let head = is_first(&mut r);
+        let taken = Reply::CommitAccepted(pb::CommitAccepted::default());
+        r.answer(|p| matches!(p, Pending::Commit { .. }), taken);
+        assert_eq!(claimed(&stands(&mut r)), [head]);
+    }
+
+    /// An entry that comes while the claim is under way takes somebody out:
+    /// the one change that follows takes them out as well.
+    #[test]
+    fn a_change_made_after_its_claim_was_overtaken_leaves_out_whoever_was_removed() {
+        let (mut r, them) = four();
+        let _ = asked_by_a_reader(&mut r, &them);
+        let by = r.owner_key();
+        r.admit(&SigningKey::generate());
+        let head = is_first(&mut r);
+        assert_eq!(claimed(&looks(&mut r)), [head]);
+        let kick = pb::Kick {
+            member: them[0].identity().to_vec(),
+            ..Default::default()
+        };
+        r.write(&by, Change::Kick(kick), None);
+        overtaken(&mut r);
+        stands(&mut r);
+        let taken = Reply::CommitAccepted(pb::CommitAccepted::default());
+        r.answer(|p| matches!(p, Pending::Commit { .. }), taken);
+        let group = r.e.slots[&r.channel].group.as_ref().unwrap();
+        let held: Vec<PublicKey> = group.members().into_iter().map(|(_, d)| d).collect();
+        assert_eq!(group.head().unwrap().sequence, head + 1);
+        let holds = |n: usize| held.contains(&them[n].device.device_key());
+        assert_eq!([holds(0), holds(1), holds(2)], [false, true, true]);
+    }
+
+    #[test]
+    fn a_device_shut_out_while_its_claim_was_under_way_changes_nothing() {
+        for removed in [false, true] {
+            let (mut r, them) = with_three(Read::joined());
+            let (channel, by) = (r.channel, r.owner_key());
+            let _ = asked_by_a_reader(&mut r, &them);
+            r.admit(&SigningKey::generate());
+            let head = is_first(&mut r);
+            assert_eq!(claimed(&looks(&mut r)), [head]);
+            let shut_out = if removed {
+                Change::Kick(pb::Kick {
+                    member: r.e.identity().to_vec(),
+                    ..Default::default()
+                })
+            } else {
+                use pb::set_overwrite::{Subject, Target};
+                Change::SetOverwrite(pb::SetOverwrite {
+                    target: Some(Target::Channel(channel)),
+                    subject: Some(Subject::Role(moose_core::community::EVERYONE)),
+                    allow: 0,
+                    deny: Permissions::VIEW_CHANNEL.0,
+                })
+            };
+            r.write(&by, shut_out, None);
+            overtaken(&mut r);
+            r.e.sync_slot(channel);
+            r.e.pump();
+            let asked: Vec<Request> = r.requests().into_iter().map(|(_, asked)| asked).collect();
+            let commits = |asked: &Request| matches!(asked, Request::GetCommits(_));
+            assert!(!asked.iter().any(commits), "{removed}");
+            assert_eq!((claimed(&asked), changed(&asked)), (vec![], 0));
+        }
+    }
+
+    #[test]
+    fn a_change_without_a_welcome_is_asked_about_once_a_connection() {
+        let mut r = Read::owned();
+        let channel = r.channel;
+        let changes = |epochs: std::ops::Range<u64>| {
+            let one = |epoch| Candidate {
+                epoch,
+                group: vec![1],
+                head: None,
+                sent_by: None,
+                logged: 0,
+            };
+            epochs.map(one).collect::<Vec<_>>()
+        };
+        let asked = |r: &mut Read, epochs| {
+            r.e.try_welcomes(channel, changes(epochs));
+            r.e.pump();
+            let mut asked = vec![];
+            loop {
+                let next = r.requests().into_iter().find_map(|(_, asked)| match asked {
+                    Request::GetWelcome(w) => Some(w.epoch),
+                    _ => None,
+                });
+                let Some(epoch) = next else { return asked };
+                asked.push(epoch);
+                let none = pb::Error {
+                    code: ErrorCode::NotFound.into(),
+                    ..Default::default()
+                };
+                r.answer(|p| matches!(p, Pending::Welcome { .. }), Reply::Error(none));
+            }
+        };
+        assert_eq!(asked(&mut r, 1..4), [3, 2, 1]);
+        assert_eq!(asked(&mut r, 1..6), [5, 4]);
+        r.e.slots.get_mut(&channel).unwrap().no_welcome.clear();
+        assert_eq!(asked(&mut r, 1..3), [2, 1]);
+    }
+
+    /// The entry a welcome names may never come: whoever made it may have
+    /// made up the entry as well.
+    #[test]
+    fn a_welcome_that_came_before_its_entry_is_asked_for_once_until_the_log_goes_on() {
+        let (mut r, them) = with_three(Read::joined());
+        let channel = r.channel;
+        let mut readers = r.e.current_readers(channel).unwrap();
+        readers.head.sequence += 2;
+        readers.head.hash = [7; 32];
+        let device = &them[0].device;
+        let mut group = device.create_group(channel, 0, readers.head).unwrap();
+        let package = r.e.device.key_package().unwrap();
+        let mine = r.e.device.device_key();
+        let packages = |d: &PublicKey| (*d == mine).then(|| package.clone());
+        let commit = device
+            .reconcile(&mut group, &readers, &packages, true)
+            .unwrap()
+            .unwrap();
+        let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
+        let change = pb::GroupCommit {
+            channel,
+            commit: commit.commit,
+            head_sequence: readers.head.sequence,
+            has_welcome: true,
+            ..Default::default()
+        };
+        let asks = |r: &mut Read| {
+            r.requests();
+            let found = Candidate::among(std::slice::from_ref(&change));
+            r.e.try_welcomes(channel, found);
+            r.e.pump();
+            let mut asked = r.requests().into_iter();
+            let asked = asked.any(|(_, asked)| matches!(asked, Request::GetWelcome(_)));
+            if asked {
+                let (welcome, tree) = (welcome.clone(), tree.clone());
+                r.answer(
+                    |p| matches!(p, Pending::Welcome { .. }),
+                    Reply::Welcome(pb::Welcome { welcome, tree }),
+                );
+            }
+            asked
+        };
+        let looks = |r: &Read| {
+            let mut asked = r.e.requests.values();
+            asked.any(|(p, _)| matches!(p, Pending::Commits { .. }))
+        };
+        assert!(asks(&mut r));
+        for _ in 0..3 {
+            assert!(!asks(&mut r));
+        }
+        let by = r.owner_key();
+        for came in [false, true] {
+            let invite = pb::CreateInvite {
+                code_hash: invite_code_hash(&[u8::from(came)]).to_vec(),
+                ..Default::default()
+            };
+            r.write(&by, Change::CreateInvite(invite), None);
+            r.e.after_entry(vec![]);
+            r.e.pump();
+            // By itself only for the entry the server knows it by.
+            assert_eq!(looks(&r), came);
+            assert!(asks(&mut r));
+            assert!(!asks(&mut r));
+        }
+        // Another entry stands where it names one, and it is left at that.
+        r.e.requests.clear();
+        r.e.after_entry(vec![]);
+        assert!(!looks(&r));
+    }
+
+    /// No event comes between them, only the server's answers.
+    #[test]
+    fn changes_that_get_somewhere_follow_each_other_at_once() {
+        let taken = |r: &mut Read| {
+            r.answer(
+                |p| matches!(p, Pending::Commit { .. }),
+                Reply::CommitAccepted(pb::CommitAccepted::default()),
+            );
+        };
+        let (mut r, them) = four();
+        let channel = r.channel;
+        let _ = asked_by_a_reader(&mut r, &them);
+        for n in 0..30 {
+            r.e.set_time(r.e.now_ms + 1_000);
+            r.admit(&SigningKey::generate());
+            let head = r.e.current_readers(channel).unwrap().head.sequence;
+            r.e.slots.get_mut(&channel).unwrap().lease = Some(head);
+            r.e.sync_slot(channel);
+            r.e.pump();
+            r.requests();
+            let group = r.e.slots[&channel].group.as_ref().unwrap();
+            let (epoch, head_sequence) = (group.epoch(), group.head().unwrap().sequence);
+            r.answer(
+                |p| matches!(p, Pending::Commits { .. }),
+                Reply::Commits(pb::Commits {
+                    epoch,
+                    head_sequence,
+                    ..Default::default()
+                }),
+            );
+            assert_eq!(commits(&mut r), 1, "{n}");
+            taken(&mut r);
+        }
+        // Each is taken, and the group is where it was.
+        let mut went = 0;
+        for _ in 0..30 {
+            r.e.set_time(r.e.now_ms + 1_000);
+            let change = pb::SubmitCommit {
+                channel,
+                ..Default::default()
+            };
+            let pending = Pending::Commit { slot: channel };
+            r.e.request(pending, Request::SubmitCommit(change));
+            r.e.pump();
+            if commits(&mut r) == 0 {
+                break;
+            }
+            went += 1;
+            taken(&mut r);
+        }
+        assert!((1..=11).contains(&went), "{went}");
     }
 
     #[test]
@@ -1740,13 +2292,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_group_spoiled_again_and_again_is_replaced_within_seconds_only_where_that_is_bounded() {
-        for (waits, most) in [
-            (&ROUND_WAITS_BOUNDED_MS[..], 2_000),
-            (&ROUND_WAITS_MS[..], 60_000),
-            (&ROUND_WAITS_LARGE_MS[..], 600_000),
-        ] {
-            assert_eq!(waits.last(), Some(&most));
+    fn a_group_spoiled_again_and_again_is_replaced_within_seconds() {
+        {
+            let waits = &ROUND_WAITS_MS[..];
+            assert_eq!(waits.last(), Some(&2_000));
             let (mut rounds, mut now) = (Rounds::default(), T0);
             for n in 0..8 {
                 let from = rounds.begin(now, waits, 7);
@@ -1768,7 +2317,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_turn_to_replace_a_group_comes_sooner_once_there_is_something_to_send() {
-        let (mut rounds, waits) = (Rounds::default(), &ROUND_WAITS_BOUNDED_MS);
+        let (mut rounds, waits) = (Rounds::default(), &ROUND_WAITS_MS);
         assert_eq!(rounds.begin(T0, waits, 9_000), T0 + 9_000);
         assert_eq!(rounds.begin(T0 + 100, waits, 400), T0 + 500);
         assert_eq!(rounds.begin(T0 + 300, waits, 9_000), T0 + 500);
@@ -1810,13 +2359,6 @@ pub(crate) mod tests {
         assert!((1..40).any(|at| turn(&r.e, at) == SENDERS_TURN_MS + START_TURN_MS));
         r.e.send_text(slot, "hello", r.e.now_ms);
         assert!((1..40).all(|at| turn(&r.e, at) < SENDERS_TURN_MS));
-    }
-
-    #[test]
-    fn a_group_nobody_can_change_any_more_is_replaced() {
-        for bounded in [false, true] {
-            nobody_can_change_it(bounded);
-        }
     }
 
     #[test]
@@ -1863,41 +2405,463 @@ pub(crate) mod tests {
         assert_eq!(page(vec![commit(8, 6, true)]), [(8, "welcome")]);
     }
 
-    #[test]
-    fn groups_given_up_after_one_persons_changes_are_counted_while_a_device_is_away() {
-        let [one, two, three] = [1, 2, 3].map(|n| SigningKey::from_seed(&[n; 32]).public());
-        let commit = |epoch: u64, starts: bool, by: PublicKey| {
-            let start = if starts { epoch } else { 0 };
+    /// Packages the server has held for long, and that last.
+    const LONG: Option<(u64, u64)> = Some((0, u64::MAX));
+
+    /// How often the person was told that a group broke.
+    fn told_broken(e: &Engine) -> Vec<usize> {
+        let told = e.events.iter().filter_map(|e| match e {
+            Event::Broken { times, .. } => Some(*times),
+            _ => None,
+        });
+        told.collect()
+    }
+
+    /// The app is closed and opened again.
+    fn reopened(r: &mut Read) {
+        let mut state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
+        let (noted, stays) = (
+            std::mem::take(&mut state.groups_noted),
+            std::mem::take(&mut state.channel_stays),
+        );
+        for s in r.e.slots.values_mut() {
+            (s.outside, s.alone_with) = Default::default();
+        }
+        for ch in r.e.channels.values_mut() {
+            ch.stays = Default::default();
+        }
+        r.e.restore_noted(&noted);
+        r.e.restore_stays(&stays);
+        assert_eq!(r.e.noted_saved(), noted);
+        // A group held is a stay too where none was saved.
+        let again = r.e.stays_saved();
+        assert!(stays.iter().all(|s| again.contains(s)));
+    }
+
+    /// What this device notes of two groups in place of its own that have no
+    /// place for it, or that began since the server `lost` its own: how many,
+    /// and whether it complains of who started them.
+    fn left_out_twice(lost: bool, set: impl Fn(&mut Engine)) -> (usize, bool) {
+        let (mut r, them) = four();
+        let (channel, by) = (r.channel, them[0].identity());
+        r.e.packages_dated = LONG;
+        r.e.server_clock.heard(r.e.now, r.e.now);
+        set(&mut r.e);
+        r.e.events.clear();
+        for epoch in [5, 9] {
+            let head = r.e.current_readers(channel).unwrap().head;
+            let group = r.e.device.create_group(channel, epoch - 1, head).unwrap();
+            let slot = r.e.slots.entry(channel).or_default();
+            (slot.group, slot.busy) = (Some(group), true);
             let mut commit = vec![0, 1, 0, 2, 16];
-            commit.extend(moose_core::encryption::group_id(7, start));
-            commit.extend((epoch - start).to_be_bytes());
+            commit.extend(moose_core::encryption::group_id(channel, epoch));
+            commit.extend(0u64.to_be_bytes());
             commit.extend([3, 0, 0, 0]);
-            pb::GroupCommit {
-                epoch,
-                commit,
-                sent_by: by.to_vec(),
+            let page = pb::Commits {
+                commits: vec![pb::GroupCommit {
+                    epoch,
+                    commit,
+                    head_sequence: head.sequence,
+                    has_welcome: true,
+                    sent_by: by.to_vec(),
+                    ..Default::default()
+                }],
+                epoch: epoch + 1,
+                start: epoch,
                 ..Default::default()
+            };
+            if lost {
+                r.e.let_go_of_lost(channel, &page).unwrap();
+            } else {
+                r.e.group_replaced(channel, &page.commits[0], &page)
+                    .unwrap();
             }
+            r.e.pump();
+            r.requests();
+            r.answer(
+                |p| matches!(p, Pending::Welcome { .. }),
+                Reply::Error(pb::Error {
+                    code: pb::ErrorCode::NotFound.into(),
+                    ..Default::default()
+                }),
+            );
+        }
+        let s = &r.e.slots[&channel];
+        let noted = s.outside.breaks().len();
+        assert_eq!(told_broken(&r.e).len(), noted / 2);
+        (noted, s.unreadable_at.is_some())
+    }
+
+    #[test]
+    fn every_group_without_a_device_is_noted_and_complained_of_if_it_could_have_been_added() {
+        assert_eq!(left_out_twice(false, |_| {}), (2, true));
+        // A page that lacks commits looks like a server that lost some.
+        assert_eq!(left_out_twice(true, |_| {}).0, 0);
+        // None are known to be there.
+        let unknown = left_out_twice(false, |e| e.packages_dated = None);
+        assert_eq!(unknown, (2, false));
+        // They are of today, so that an app with a slow clock can't add them,
+        // or run out soon, or were made while this device's clock was fast.
+        let day = 24 * 60 * 60;
+        for (from, until, sure) in [
+            (-day, 90 * day, true),
+            (-day + 60, 90 * day, false),
+            (-60 * day, 24 * day, false),
+            (60 * day, 150 * day, false),
+        ] {
+            let dated = |e: &mut Engine| {
+                let at = |days| e.now.saturating_add_signed(days);
+                e.packages_dated = Some((at(from), at(until)));
+            };
+            assert_eq!(left_out_twice(false, dated), (2, sure), "{from}");
+        }
+        // Its clock is off, so its packages may be dated wrongly.
+        for off in [-400_i64, 400] {
+            let clock = |e: &mut Engine| {
+                let server = e.now.saturating_add_signed(off);
+                e.server_clock.heard(server, e.now);
+            };
+            assert_eq!(left_out_twice(false, clock), (2, false));
+        }
+    }
+
+    /// Tells `r` twice of a change by the first of `them` that can't be read,
+    /// and of a group by the second after it that leaves this device out;
+    /// `then` after each.
+    fn broken_and_left_out(
+        r: &mut Read,
+        them: &[Engine; 3],
+        refused: bool,
+        mut then: impl FnMut(&mut Read),
+    ) {
+        let channel = r.channel;
+        let keys = [them[0].identity(), them[1].identity()];
+        for epoch in [5, 9] {
+            let head = r.e.current_readers(channel).unwrap().head;
+            let group = r.e.device.create_group(channel, epoch - 1, head).unwrap();
+            let slot = r.e.slots.entry(channel).or_default();
+            (slot.group, slot.busy) = (Some(group), true);
+            // As on another connection: the same numbers come again a day on.
+            slot.no_welcome.clear();
+            let commit = |at: u64, start: u64, by: PublicKey| {
+                let mut commit = vec![0, 1, 0, 2, 16];
+                commit.extend(moose_core::encryption::group_id(channel, start));
+                commit.extend((at - start).to_be_bytes());
+                commit.extend([3, 0, 0, 0]);
+                pb::GroupCommit {
+                    epoch: at,
+                    commit,
+                    head_sequence: head.sequence,
+                    has_welcome: at == start,
+                    sent_by: by.to_vec(),
+                    ..Default::default()
+                }
+            };
+            let page = pb::Commits {
+                commits: vec![
+                    commit(epoch, epoch - 1, keys[0]),
+                    commit(epoch + 1, epoch + 1, keys[1]),
+                ],
+                epoch: epoch + 2,
+                start: epoch + 1,
+                ..Default::default()
+            };
+            if refused {
+                r.e.note_broken(channel, Some(keys[0]), head.sequence, epoch, true);
+            }
+            r.e.group_replaced(channel, &page.commits[0], &page)
+                .unwrap();
+            r.e.pump();
+            r.requests();
+            r.answer(
+                |p| matches!(p, Pending::Welcome { .. }),
+                Reply::Error(pb::Error {
+                    code: pb::ErrorCode::NotFound.into(),
+                    ..Default::default()
+                }),
+            );
+            then(r);
+        }
+    }
+
+    /// Also where the app was closed before, between and after, and a member
+    /// has another key since.
+    #[test]
+    fn each_break_is_noted_and_kept_for_a_day() {
+        for reopens in [false, true] {
+            let (mut r, them) = four();
+            let new = SigningKey::generate().public();
+            let old = them[0].identity();
+            let mut told = vec![];
+            broken_and_left_out(&mut r, &them, true, |r| {
+                told.extend(told_broken(&r.e));
+                r.e.events.clear();
+                if reopens {
+                    reopened(r);
+                }
+                r.e.renamed(old, new);
+            });
+            // Each time is two: a change, and a group.
+            assert_eq!(told, [2, 4]);
+            r.e.now_ms += DAY_MS;
+            broken_and_left_out(&mut r, &them, false, |_| {});
+            assert_eq!(r.e.slots[&r.channel].outside.breaks().len(), 2, "a day on");
+        }
+    }
+
+    /// Until somebody else is heard, also once the app was opened again.
+    #[test]
+    fn whoever_may_stand_alone_complains_of_nobody() {
+        let (mut r, them) = four();
+        let [by, other] = [0, 1].map(|n| them[n].identity());
+        let head = r.e.current_readers(r.channel).unwrap().head;
+        let group = r.e.device.create_group(r.channel, 4, head).unwrap();
+        let slot = r.e.slots.entry(r.channel).or_default();
+        let start = group.start();
+        slot.alone_with = Some(AloneWith {
+            start,
+            by: Some(by),
+        });
+        slot.group = Some(group);
+        for (n, heard) in [by, other].into_iter().enumerate() {
+            r.e.heard_beside(r.channel, heard);
+            reopened(&mut r);
+            r.e.note_broken(r.channel, None, 0, 5 + n as u64, true);
+            let noted = r.e.slots[&r.channel].unreadable_at;
+            assert_eq!(noted, (n == 1).then_some(6));
+        }
+    }
+
+    /// The app was closed and opened again in between.
+    #[test]
+    fn breaks_noted_while_the_clock_was_fast_are_not_of_today() {
+        let (mut r, them) = four();
+        broken_and_left_out(&mut r, &them, true, |_| {});
+        let by = them[0].identity();
+        let days = 60 * DAY_MS;
+        let fast = |r: &mut Read| {
+            let out = &mut r.e.slots.get_mut(&r.channel).unwrap().outside;
+            out.broken.iter_mut().for_each(|b| b.at += days);
+            out.taken = vec![(by, r.e.now_ms + days, 1), (by, r.e.now_ms + days, 2)];
         };
-        let mut unread = Unread::of(one, 0);
-        // The first new group is for the change that this device met.
-        let first = [commit(5, false, one), commit(6, true, two)];
-        assert_eq!(unread.more(7, first.iter()), [0; 0]);
-        let then = [
-            commit(7, false, one),
-            commit(8, true, three),
-            commit(9, true, one),
-        ];
-        assert_eq!(unread.more(7, then.iter()), [7]);
-        // On another page, and one after somebody else's change.
-        let last = [
-            commit(10, true, two),
-            commit(11, false, three),
-            commit(12, true, two),
-            commit(13, false, one),
-            commit(14, false, two),
-        ];
-        assert_eq!(unread.more(7, last.iter()), [9]);
+        fast(&mut r);
+        reopened(&mut r);
+        r.e.events.clear();
+        r.e.note_broken(r.channel, None, 0, 20, true);
+        r.e.note_meddling(r.channel, by, r.log().head_sequence, 20);
+        let out = &r.e.slots[&r.channel].outside;
+        assert_eq!((out.broken.len(), out.taken.len()), (1, 1));
+        assert_eq!(told_broken(&r.e), [0; 0]);
+        assert_eq!(out.untold, None);
+    }
+
+    /// Whether or not what it last had of a device was of any use.
+    #[test]
+    fn whoever_starts_a_group_asks_for_every_devices_packages() {
+        let (mut r, them) = four();
+        let (channel, now) = (r.channel, r.e.now_ms);
+        let [unusable, had_none, had_none_long_ago] =
+            them.each_ref().map(|o| o.device.device_key());
+        for (device, at, none) in [
+            (unusable, now, false),
+            (had_none, now, true),
+            (had_none_long_ago, now - HAD_NONE_MS, true),
+        ] {
+            let found = Unclaimable { at, times: 9, none };
+            r.e.unclaimable.insert(device, found);
+        }
+        for (at, unordered, asked) in [
+            (4, true, vec![unusable, had_none_long_ago]),
+            (8, false, vec![]),
+        ] {
+            let head = r.e.current_readers(channel).unwrap().head;
+            let group = r.e.device.create_group(channel, at, head).unwrap();
+            let slot = r.e.slots.entry(channel).or_default();
+            (slot.group, slot.unordered, slot.busy) = (Some(group), unordered, true);
+            slot.claims.clear();
+            r.e.follow_log(channel).unwrap();
+            let claims: BTreeSet<_> = r.e.slots[&channel].claims.keys().copied().collect();
+            assert_eq!(claims, asked.into_iter().collect());
+        }
+    }
+
+    /// The server says its time as a device connects.
+    #[test]
+    fn a_device_whose_clock_was_set_asks_for_the_time_and_then_tells() {
+        let (mut r, them) = four();
+        let real = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let real = real.unwrap().as_millis() as u64;
+        r.e.set_time(real);
+        let channel = r.channel;
+        r.e.server_clock.heard(r.e.now, r.e.now);
+        r.e.server_clock.ahead = None;
+        let readers = r.e.current_readers(channel).unwrap();
+        for (n, wait) in [
+            CLOCK_UNHEARD_WAIT_MS,
+            CLOCK_UNHEARD_WAIT_MS,
+            WRONG_CLOCK_WAIT_MS,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            r.e.events.clear();
+            let device = &r.e.device;
+            let [old, new] = [0, 4]
+                .map(|at| 8 * n as u64 + at)
+                .map(|at| device.create_group(channel, at, readers.head));
+            let slot = r.e.slots.entry(channel).or_default();
+            (slot.previous, slot.group) = (Some(old.unwrap()), Some(new.unwrap()));
+            (slot.unordered, slot.busy) = (true, true);
+            let made = r.e.now + 86_400;
+            for other in &them {
+                let package = other.device.key_package_dated(made, made + 90 * 86_400);
+                slot.claims.insert(other.device.device_key(), Some(package));
+            }
+            r.e.commit(channel, &readers).unwrap();
+            let asks = r.e.events.iter().any(|e| matches!(e, Event::TimeUnheard));
+            let tells = r.e.events.iter().any(|e| matches!(e, Event::Failed { .. }));
+            assert_eq!((asks, tells), (n == 0, n == 1), "{n}");
+            let at = r.e.slots[&channel].held_until();
+            assert_eq!(at - r.e.now_ms, wait);
+        }
+    }
+
+    /// The change it was for is on its way, or gone.
+    #[test]
+    fn a_package_that_comes_late_makes_no_second_change() {
+        let (mut r, them) = four();
+        let channel = r.channel;
+        let head = r.e.current_readers(channel).unwrap().head;
+        let group = r.e.device.create_group(channel, 4, head).unwrap();
+        let slot = r.e.slots.entry(channel).or_default();
+        (slot.group, slot.unordered, slot.busy) = (Some(group), true, true);
+        let device = them[0].device.device_key();
+        r.e.claimed(channel, device, vec![1]).unwrap();
+        r.e.pump();
+        assert_eq!(commits(&mut r), 0);
+    }
+
+    /// One put back to an older copy finds others there.
+    #[test]
+    fn packages_a_device_holds_no_secrets_of_are_not_ones_it_can_be_added_by() {
+        let (mut r, _) = four();
+        let of = |e: &Engine| {
+            let package = e.device.last_resort_key_package().unwrap();
+            moose_core::encryption::key_package_ref(&package).unwrap()
+        };
+        // Packages are dated by the real time.
+        let real = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let real = real.unwrap().as_millis() as u64;
+        r.e.set_time(real);
+        let lost = of(&engine());
+        let held = of(&r.e);
+        for (reference, known) in [(held, true), (lost, false)] {
+            (r.e.published, r.e.packages_dated) = (false, None);
+            r.e.packages_held = (reference, 50);
+            r.e.publish_once_listed();
+            assert_eq!(r.e.packages_dated.is_some(), known);
+        }
+    }
+
+    #[test]
+    fn dates_of_a_package_count_against_whoever_added_it_by_both_clocks_only() {
+        let (mut r, _) = four();
+        let now = r.e.now;
+        let their = |e: &Engine, error| e.is_their_doing(&error);
+        let (early, late) = (
+            |from| EncryptionError::NotValidYet(from),
+            |until| EncryptionError::RanOut(until),
+        );
+        // Not before the server said what time it is.
+        assert!(!their(&r.e, early(now + 60)));
+        r.e.server_clock.heard(now, now);
+        assert!(their(&r.e, early(now + 60)) && their(&r.e, late(now - 60)));
+        assert!(their(&r.e, EncryptionError::Malformed));
+        // Two minutes slow, and two minutes fast.
+        r.e.server_clock.heard(now + 120, now);
+        assert!(!their(&r.e, early(now + 60)));
+        r.e.server_clock.heard(now - 120, now);
+        assert!(!their(&r.e, late(now - 60)));
+        // Over an hour slow.
+        r.e.server_clock.heard(now + 4_300, now);
+        assert!(!their(&r.e, early(now + 60)) && !their(&r.e, early(now + 9_000)));
+    }
+
+    /// Of whoever adds what the server handed out, by a clock right or not,
+    /// nobody complains whose clock is a little off, however late the server's
+    /// time came; of whoever adds what no server hands out they do.
+    #[test]
+    fn no_clock_a_little_off_complains_of_a_package_the_server_handed_out() {
+        let (mut r, _) = four();
+        let server = r.e.now;
+        let margin = moose_core::encryption::CLOCKS_OFF;
+        for off in [0i64, 1, 2, 30, 200, 270] {
+            for off in [off, -off] {
+                for late in [0, 1, 30] {
+                    // It heard the time `late` seconds after it was told.
+                    r.e.now = server.saturating_add_signed(off);
+                    r.e.server_clock.heard(server - late, r.e.now);
+                    for from in [server - margin, server - margin - 1] {
+                        let refused = EncryptionError::NotValidYet(from);
+                        assert!(!r.e.is_their_doing(&refused), "{off} {late}");
+                        assert!(from <= r.e.now, "it isn't even refused");
+                    }
+                    let refused = EncryptionError::NotValidYet(server + 1);
+                    assert!(r.e.is_their_doing(&refused), "{off} {late}");
+                }
+            }
+        }
+    }
+
+    /// It would be started without those whose packages are new, or seem old.
+    #[test]
+    fn a_device_whose_clock_is_wrong_leaves_others_out_of_no_group() {
+        const DAY: i64 = 86_400;
+        // How far the server is ahead, when the others' packages were made by
+        // this device's clock, and whether it heard the server since that was
+        // set.
+        for (ahead, made, heard, starts) in [
+            (0, 0, true, true),
+            (7_200, 6_600, true, false),
+            (-60 * DAY, -61 * DAY, true, false),
+            (-60 * DAY, -61 * DAY, false, false),
+            (0, 0, false, true),
+            // By the server's clock they are of no use either.
+            (0, -61 * DAY, true, true),
+        ] {
+            let (mut r, them) = four();
+            // Packages are dated by the real time.
+            let real = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let real = real.unwrap().as_millis() as u64;
+            r.e.set_time(real);
+            let channel = r.channel;
+            let server = r.e.now.saturating_add_signed(ahead);
+            r.e.server_clock.heard(server, r.e.now);
+            if !heard {
+                r.e.server_clock.ahead = None;
+            }
+            let readers = r.e.current_readers(channel).unwrap();
+            let device = &r.e.device;
+            let [old, new] = [0, 4].map(|at| device.create_group(channel, at, readers.head));
+            let slot = r.e.slots.entry(channel).or_default();
+            (slot.previous, slot.group) = (Some(old.unwrap()), Some(new.unwrap()));
+            (slot.unordered, slot.busy) = (true, true);
+            let made = r.e.now.saturating_add_signed(made) - 3_600;
+            for other in &them {
+                let package = other.device.key_package_dated(made, made + 90 * 86_400);
+                slot.claims.insert(other.device.device_key(), Some(package));
+            }
+            r.e.commit(channel, &readers).unwrap();
+            r.e.pump();
+            let sent = |(_, q): (_, Request)| matches!(q, Request::SubmitCommit(_));
+            assert_eq!(r.requests().into_iter().any(sent), starts);
+            let slot = &r.e.slots[&channel];
+            assert_eq!(
+                slot.group.as_ref().unwrap().start(),
+                if starts { 4 } else { 0 }
+            );
+            assert_eq!(slot.held_until() > r.e.now_ms, !starts);
+        }
     }
 
     #[test]
@@ -1905,7 +2869,7 @@ pub(crate) mod tests {
         let (mut r, _) = four();
         let channel = r.channel;
         let slot = r.e.slots.entry(channel).or_default();
-        (slot.busy, slot.bounded, slot.seen) = (true, true, (4, 5));
+        (slot.busy, slot.seen) = (true, (4, 5));
         r.e.look_through(channel, true);
         let from = |r: &mut Read| {
             let asked = r.requests().into_iter().find_map(|(_, q)| match q {
@@ -1917,7 +2881,6 @@ pub(crate) mod tests {
                 Reply::Commits(pb::Commits {
                     epoch: 5,
                     start: 4,
-                    paced: true,
                     ..Default::default()
                 }),
             );
@@ -1931,7 +2894,38 @@ pub(crate) mod tests {
         assert!(r.e.slots[&channel].unordered);
     }
 
-    fn nobody_can_change_it(bounded: bool) {
+    /// One by one they would use up what a large group's change may ask for.
+    #[test]
+    fn packages_of_many_that_were_refused_are_asked_for_together_again() {
+        let (mut r, them) = four();
+        let slot = r.channel;
+        let devices: Vec<PublicKey> = them.iter().map(|o| o.device.device_key()).collect();
+        let s = r.e.slots.entry(slot).or_default();
+        s.busy = true;
+        s.claims = devices.iter().map(|d| (*d, None)).collect();
+        let device_keys = devices.iter().map(|d| d.to_vec()).collect();
+        r.e.request(
+            Pending::Claims { slot, devices },
+            Request::ClaimKeyPackages(pb::ClaimKeyPackages { device_keys }),
+        );
+        r.e.pump();
+        r.requests();
+        r.answer(
+            |p| matches!(p, Pending::Claims { .. }),
+            Reply::Error(pb::Error {
+                code: ErrorCode::NotAMember.into(),
+                ..Default::default()
+            }),
+        );
+        r.e.pump();
+        assert!(r.requests().is_empty());
+        let s = &r.e.slots[&slot];
+        assert!(!s.busy && s.claims.is_empty());
+        assert_eq!(s.turn_at, Some(r.e.now_ms + CLAIMS_AGAIN_MS));
+    }
+
+    #[test]
+    fn a_group_nobody_can_change_any_more_is_replaced() {
         let (mut r, mut them) = four();
         // In the order they are added: with one of the last two gone, what
         // stands above them would be too.
@@ -1949,7 +2943,7 @@ pub(crate) mod tests {
         let gone = SigningKey::from_seed(&them[0].keys.identity.to_seed());
         r.write(&gone, Change::Leave(pb::Leave {}), None);
         let slot = r.e.slots.entry(channel).or_default();
-        (slot.group, slot.busy, slot.bounded) = (Some(group), true, bounded);
+        (slot.group, slot.busy) = (Some(group), true);
         // The third within the hour waits.
         slot.rounds.over(r.e.now_ms);
         slot.rounds.over(r.e.now_ms);
@@ -1958,27 +2952,12 @@ pub(crate) mod tests {
         r.e.pump();
         assert!(r.requests().is_empty());
         let at = r.e.slots[&channel].turn_at.unwrap();
-        if bounded {
-            assert!(at >= r.e.now_ms + ROUND_WAITS_BOUNDED_MS[2] + SENDERS_TURN_MS);
-            assert!(at <= r.e.now_ms + 60_000);
-        } else {
-            assert_eq!(at, r.e.now_ms + ROUND_WAITS_MS[2]);
-        }
+        assert!(at >= r.e.now_ms + ROUND_WAITS_MS[2] + SENDERS_TURN_MS);
+        assert!(at <= r.e.now_ms + 60_000);
         assert!(!r.e.slots[&channel].unordered);
         r.e.set_time(at);
         r.e.commit(channel, &readers).unwrap();
         r.e.pump();
-        if !bounded {
-            // Not before the server said that nobody else does.
-            assert!(!r.e.slots[&channel].unordered);
-            r.requests();
-            r.answer(
-                |p| matches!(p, Pending::RestartLease { .. }),
-                Reply::CommitLease(pb::CommitLease::default()),
-            );
-            r.e.commit(channel, &readers).unwrap();
-            r.e.pump();
-        }
         let slot = &r.e.slots[&channel];
         assert!(slot.unordered && slot.previous.is_some());
         let claims = r.requests().into_iter();

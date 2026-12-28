@@ -37,7 +37,7 @@ export function watchUse(client: Client, inCall: () => boolean): () => void {
   const look = async () => {
     const visible = document.visibilityState === "visible";
     if (phone && visible) last = Date.now();
-    const system = (await desktop?.systemIdle?.().catch(() => null)) ?? null;
+    const system = (await desktop?.systemIdle().catch(() => null)) ?? null;
     const idle = isIdle({ phone, visible, inCall: inCall(), since: Date.now() - last, system });
     if (idle === told) return;
     told = idle;

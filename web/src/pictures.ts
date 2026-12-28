@@ -1,6 +1,8 @@
 // The room kept for a picture or video before it is fetched, so nothing
 // moves when it comes.
 
+import { largeUrl } from "./paint";
+
 /// The most a picture takes in a conversation, in pixels, and the least a
 /// side of it has, which is also the least that can be tapped.
 export const ROOM = { width: 352, height: 304 };
@@ -32,7 +34,9 @@ function usable(side: unknown): side is number {
 export async function sizeOf(file: File): Promise<{ width: number; height: number } | null> {
   const video = file.type.startsWith("video/");
   if (!video && !file.type.startsWith("image/")) return null;
-  const url = URL.createObjectURL(file);
+  // One that isn't shown needs no room.
+  const url = video ? URL.createObjectURL(file) : await largeUrl(file).then((p) => p.url, () => null);
+  if (!url) return null;
   try {
     const size = await new Promise<{ width: number; height: number } | null>((resolve) => {
       setTimeout(() => resolve(null), 3000);

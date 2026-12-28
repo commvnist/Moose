@@ -144,13 +144,13 @@ async fn ninety_five_percent_of_messages_reach_every_online_device_within_300_ms
             .unwrap()
             .expect("a commit adding the batch");
         let request = Request::SubmitCommit(pb::SubmitCommit {
+            unreadable_at: None,
             group: 0,
             channel: general,
             epoch: group.epoch(),
             commit: commit.commit,
             welcome: commit.welcome.unwrap_or_default(),
             head_sequence: readers.head.sequence,
-            call: false,
             tree: commit.tree.unwrap_or_default(),
         });
         match owner_client.request(request).await.unwrap() {

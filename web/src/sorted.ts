@@ -67,6 +67,14 @@ export function placeOf<T>(list: readonly T[], id: number, idOf: (x: T) => numbe
   return low;
 }
 
+/// The place in `list` of the first thing with an id later than `id`: that may
+/// be a part of a number later only (rich.ts, `numberOf`).
+function placeAfter<T>(list: readonly T[], id: number, idOf: (x: T) => number): number {
+  let at = placeOf(list, id, idOf);
+  while (at < list.length && idOf(list[at]) === id) at += 1;
+  return at;
+}
+
 /// The thing in `list` with `id`.
 export function byId<T>(list: readonly T[], id: number, idOf: (x: T) => number): T | undefined {
   const x = list[placeOf(list, id, idOf)];
@@ -126,7 +134,7 @@ export class Made<T, M> {
     this.made = patched(
       this.made,
       parts.map(([at, now]) => ({
-        from: at === 0 ? 0 : placeOf(this.made, this.idOf(list[at - 1]) + 1, this.idIn),
+        from: at === 0 ? 0 : placeAfter(this.made, this.idOf(list[at - 1]), this.idIn),
         to: now === list.length ? this.made.length : placeOf(this.made, this.idOf(list[now]), this.idIn),
         by: make(list.slice(at, now), at),
       })),

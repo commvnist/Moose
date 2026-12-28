@@ -3,6 +3,7 @@
 // person's voice at that volume.
 
 import { localSettings } from "./localSettings";
+import { CALL_VOLUMES } from "./storageNames";
 
 export interface PersonVolume {
   /// 0 to 2: silent to twice as loud.
@@ -17,7 +18,7 @@ const DEFAULT: PersonVolume = { volume: 1, muted: false };
 const KEPT = 500;
 const IDENTITY = /^[0-9a-f]{1,256}$/;
 
-const store = localSettings<Record<string, PersonVolume>>("moose.callVolumes", (saved) => {
+const store = localSettings<Record<string, PersonVolume>>(CALL_VOLUMES, (saved) => {
   const kept: Record<string, PersonVolume> = {};
   if (!saved || typeof saved !== "object") return kept;
   for (const [identity, value] of Object.entries(saved as Record<string, unknown>).slice(-KEPT)) {
@@ -101,7 +102,7 @@ export class Playback {
       source.connect(gain).connect(context.destination);
       this.boost = { source, gain };
       // Raised from a slider, a click the browser lets start sound.
-      if (context.state === "suspended") void context.resume();
+      if (context.state !== "running") void context.resume().catch(() => undefined);
     }
     this.boost.gain.gain.value = audible ? volume : 0;
   }

@@ -14,18 +14,21 @@
 import type { KeptCopies, RecoveryCopy } from "./recoveryCopy";
 import type { HeldKey, KeyDoubt } from "./keyChecks";
 import type { PlaceEntry } from "./levels";
-import type { ChatMessage, Draft, FileInfo, PendingMessage, Remembered, Request } from "./protocol";
+import type { ChatMessage, Draft, FileInfo, PendingMessage, Remembered, Request, ThreadRef, UploadChip } from "./protocol";
 import { disappeared, emptied } from "./deletions";
+import { dropForums, ENTRY, entryOf, FORUM, forumAt, isBefore, newForum, NOTHING, PostIndex, repliesTo, threadOf, type Change, type Cursor, type Entry, type Forum, type Listed, type Told } from "./postIndex";
 import { changes, dueAt, isDue, strays, sweep } from "./expiry";
+import { beforeOpening, isDiskFull, mayDelete, mayOpen, mayStore, mayWrite, mended, saysFull, tore } from "./disk";
 import { plain } from "./markdown";
 import type { QueuedText } from "./saver";
 import type { SignInKept } from "./signins";
 import type { StatusEntry } from "./status";
 import type { HelperEntry } from "./helpers";
 import type { StrictEntry } from "./strict";
-import { editsMessage } from "./rich";
+import { editsMessage, isSentAgain, namingNow } from "./rich";
 import { matches, terms, words } from "./search";
 import type { VaultSeen } from "./vault";
+import { begun, ONE_AT_A_TIME, turnOn } from "./turns";
 import type { KeptWay } from "./ways";
 
 const DB = "moose";
@@ -37,9 +40,7 @@ const HISTORY_DB = "moose-history";
 const PUSH_DB = "moose-push";
 /// How many bytes of sealed messages a device keeps before the oldest go.
 export const HISTORY_LIMIT = 2 * 1024 ** 3;
-/// The search index of the kept messages, in a database of its own: an
-/// app from before search still opens the messages' database at the
-/// version it knows.
+/// The search index of the kept messages, in a database of its own.
 const SEARCH_DB = "moose-search";
 
 /// One server this account is on, as this browser keeps it.
@@ -63,13 +64,16 @@ export interface SavedServer {
   /// from: what was kept of it before, put back if the join is refused.
   /// `at` is there where the join went on at another server (null: it was
   /// at its own).
-  before?: { snapshot: string | null; intent: string | null; at?: { host: string; space: string } | null };
+  /// `inherit` and `inheritNames` as they stood then.
+  before?: { snapshot: string | null; intent: string | null; at?: { host: string; space: string } | null; inherit?: string; inheritNames?: string };
   /// The server refused this account as banned from the community, and it
   /// hasn't been in it since.
   banned?: boolean;
   /// The community was founded from this device and its owner hasn't yet
   /// checked that calls reach the server.
   callCheck?: boolean;
+  /// Where the join `intent` was sent on from, each server and space.
+  via?: { intent: string; places: string[] };
   /// The founding intent (`{"found": ...}`, without its spent claim token)
   /// of a community founded from this device, until its log holds the
   /// channels and invite that follow the founding: a session restored
@@ -100,7 +104,7 @@ export interface ListEntry {
   /// listed: its other devices, not told why they are out, can say so.
   left?: boolean;
   /// Whether the account takes part there under a member key: a device that
-  /// hasn't got it yet waits for it. Apps up to 0.9.x don't say.
+  /// hasn't got it yet waits for it. Not there where nobody looked yet.
   member?: boolean;
   /// The server's door, where one is known, for the account's new devices.
   door?: string;
@@ -118,10 +122,13 @@ export interface MemberEntry {
   recovery: string;
   /// The member recovery key's seed, sealed to the identity's recovery key.
   sealedRecovery: string;
-  /// The recovery key it is sealed to (its public signing key), which apps
-  /// up to 0.6.2 don't say: an account whose document names another can't
-  /// replace this member key.
+  /// The recovery key it is sealed to (its public signing key), where that is
+  /// known: an account whose document names another can't replace this
+  /// member key.
   sealedTo?: string;
+  /// The identity keys the account had before while this member key stayed,
+  /// oldest first: the community's log may bind it to one of them.
+  former?: string[];
   addedAt: number;
   removedAt?: number;
 }
@@ -241,6 +248,7 @@ export interface SavedSpace {
   /// As in `SavedServer`.
   inherit?: string;
   inheritNames?: string;
+  via?: { intent: string; places: string[] };
   /// Where the conversation is hosted now, once its log moved it from the
   /// server and space its key names; its key stays as it was.
   at?: { host: string; space: string };
@@ -286,13 +294,12 @@ export interface Saved {
   signIn?: SignInKept;
   /// The home server's own key (base64url), as read when this device was
   /// last signed in to the account there. Another one later: the server was
-  /// set up anew. Absent until read, as in what apps up to 0.9.0 kept.
+  /// set up anew. Absent until read.
   homeKey?: string;
   /// The recovery key, until the user saves it or it is 30 days old.
   recovery: string | null;
   recoveryMadeAt: number;
-  /// False until the person writes their first message; absent since, and in
-  /// what apps up to 0.15 kept.
+  /// False until the person writes their first message; absent since.
   wrote?: false;
   friends: FriendEntry[];
   verified: VerifiedEntry[];
@@ -308,9 +315,8 @@ export interface Saved {
   /// This device was signed in to the account, and nothing has shown it yet
   /// that this is the one the recovery key was made for: until the key's own
   /// word does, or the person says that they compared safety numbers, the
-  /// key doesn't say so from here. A device that made the account, or was
-  /// signed in by an app up to 0.17.1, has no such mark. It is kept here
-  /// alone, as a home could take it out of the vault.
+  /// key doesn't say so from here. A device that made the account has no
+  /// such mark. It is kept here alone, as a home could take it out of the vault.
   accountUnsure?: true;
   /// The recovery key that friends gave back to this device, until the keys
   /// of the account it came with, `identity`, are replaced.
@@ -400,6 +406,9 @@ export interface Saved {
   hidden?: string[];
   /// Deletions whose messages this device has not seen (`deletionKey`).
   unmatched?: string[];
+  /// The member keys (hex) beside whose name the list said that they are new
+  /// and nobody read who has them, newest last.
+  keysTold?: string[];
   /// Profile keys others' messages carried, by their address.
   profileKeys?: Record<string, string>;
   /// A new recovery key sent to the home and not yet seen there: shown
@@ -446,8 +455,13 @@ export interface Saved {
   /// The vault item of the secret that opened this device, until it is
   /// emptied: the device goes on without the system's key store.
   keyToEmpty?: string;
+  /// The keys were changed here, and the app's copy of what was damaged, which
+  /// has the old ones, isn't deleted yet.
+  copyGoes?: true;
   /// What this device has read, by server host or conversation key.
   read?: Record<string, ReadMarks>;
+  /// The places whose messages' numbers are still to be settled.
+  anew?: Record<string, Anew>;
   notify?: SavedNotify;
 }
 
@@ -462,6 +476,20 @@ export interface SavedNotify {
   /// The home holds this device's push subscription, or why it doesn't.
   push: { on: true } | { on: false; problem: string } | null;
   tokens: Record<string, string>;
+}
+
+/// What is still to be settled of a place that another server took over from
+/// a copy that may have lagged: it gives the numbers of messages its copy
+/// lacked to others.
+export interface Anew {
+  /// The failovers since, as the engine counts them. What came after each is
+  /// kept beside the rest (`sideOf`) until it is known how far the copy went.
+  eras: number[];
+  /// How far the person read of what came since the last, by channel.
+  read: Record<number, number>;
+  /// What moderators deleted since the last, `[channel, id]`, by numbers that
+  /// here still mean other messages.
+  deleted: [number, number][];
 }
 
 /// What this device has read of a community or conversation: in each
@@ -490,7 +518,7 @@ export interface KeptKeyChange {
   earlier?: KeptKeyChange;
 }
 
-/// What accounts saved before friends and conversations lack.
+/// What an account that was saved may lack.
 export function socialDefaults() {
   return {
     friends: [] as FriendEntry[],
@@ -504,34 +532,6 @@ export function socialDefaults() {
     outbox: [] as OutboxItem[],
     dmsToStart: [] as string[],
     dmsAtHome: false,
-  };
-}
-
-/// The shape saved before this browser kept several servers.
-interface SavedV1 {
-  server: string;
-  identity: string;
-  snapshot: string | null;
-  intent: string | null;
-  recovery: string | null;
-  recoveryMadeAt: number;
-  inviteLink: string | null;
-}
-
-/// `raw` in the current shape. Before several servers, the one server was
-/// the home, which serves this app at `home`.
-export function upgrade(raw: Saved | SavedV1, home: string): Saved {
-  if ("servers" in raw) return { ...socialDefaults(), ...raw };
-  return {
-    ...socialDefaults(),
-    home,
-    identity: raw.identity,
-    servers: { [home]: { snapshot: raw.snapshot, intent: raw.intent, inviteLink: raw.inviteLink } },
-    list: [{ server: home, addedAt: 0 }],
-    vaultKey: null,
-    token: null,
-    recovery: raw.recovery,
-    recoveryMadeAt: raw.recoveryMadeAt,
   };
 }
 
@@ -680,7 +680,7 @@ export class LockGone extends Error {
 export class AuthMissing extends Error {}
 
 /// The lock record, kept in the clear: what unlocking needs.
-interface Lock {
+export interface Lock {
   v: 1;
   /// Changes only when the storage key does (at the first lock), so a tab
   /// opened before then writes nothing the new key can't open.
@@ -693,9 +693,8 @@ interface Lock {
   /// one, which reads try first.
   rekeying?: CryptoKey;
   /// The same while a device whose data was already under the second names
-  /// gets a new storage key (`renewWith`). A field of its own: under
-  /// `rekeying`, an app that doesn't know it would look at the first names,
-  /// find nothing there and drop the old key.
+  /// gets a new storage key (`renewWith`): `rekeying` goes from the first
+  /// names to the second.
   renewing?: CryptoKey;
   /// With remote wipe on: the share's id at this site's home.
   server?: { id: string };
@@ -746,9 +745,30 @@ export class StorageClosed extends Error {
 
 /// The browser doesn't answer for this device's storage at all.
 class StorageStuck extends StorageClosed {
-  constructor(message = "This device's storage doesn't open. Close the app everywhere on this device, or restart the device, then open the app again. Nothing stored here was deleted.") {
+  constructor(message = `This device's storage doesn't open. ${QUIT} Nothing stored here was deleted.`) {
     super();
     this.message = message;
+  }
+}
+/// What helps where the browser's own storage hangs: in Safari a reload or
+/// another tab doesn't (turns.ts), and closing its window doesn't quit it.
+const QUIT =
+  "Reloading may not help: quit the browser, or the app, and open it again. On an iPhone or iPad, swipe it away in the app switcher; on a Mac, choose Quit in its menu. If that doesn't help, restart the device.";
+/// Once it is open. What was being stored may not have been.
+const UNANSWERED = `This device's storage doesn't answer, so what is new here may not be stored. ${QUIT}`;
+
+const HELD = "What is stored on this device isn't deleted yet, as the app is open elsewhere. Close the app everywhere else on this device, then try again." + (ONE_AT_A_TIME ? " If that doesn't help, quit the browser and open it again." : "");
+/// Whether something else has open what is to be deleted.
+export const isHeld = (error: unknown) => error instanceof StorageStuck;
+
+/// The account is deleted, but not yet all that it left beside its database, as
+/// `why` says. `marked`: the next start deletes that by itself.
+export class Leftover extends Error {
+  constructor(
+    readonly why: unknown,
+    readonly marked: boolean,
+  ) {
+    super(why instanceof Error ? why.message : String(why));
   }
 }
 
@@ -756,11 +776,19 @@ class StorageStuck extends StorageClosed {
 /// a connection they closed, and not what was asked of them.
 const STORAGE_FAILS = ["QuotaExceededError", "UnknownError", "NotReadableError", "InvalidStateError", "TransactionInactiveError"];
 export const storageFailed = (error: unknown) =>
-  error instanceof StorageClosed || (error instanceof DOMException && STORAGE_FAILS.includes(error.name));
+  error instanceof StorageClosed ||
+  (error instanceof DOMException && (STORAGE_FAILS.includes(error.name) || (error.name === "DataError" && NOT_WRITTEN.test(error.message))));
+/// Chromium says "DataError" of what was asked, and also of a value it writes
+/// as a file of its own that found no room.
+const NOT_WRITTEN = /failed to write blobs/i;
 /// What they say where what a database holds is damaged. Some say the same
 /// of a full disk or a wrong question, so it is looked into (`damageIn`).
 const DAMAGE = ["UnknownError", "NotReadableError", "DataError", "EncodingError", "NotFoundError", "InvalidAccessError"];
-const saysDamage = (error: unknown) => error instanceof DOMException && DAMAGE.includes(error.name);
+export const saysDamage = (error: unknown) => error instanceof DOMException && DAMAGE.includes(error.name);
+/// What a record that is there but reads as nothing is called.
+export const READS_EMPTY = "It reads as nothing";
+/// What one is called that was read whole and that its key doesn't open.
+export const OPENS_NOT = "It doesn't open";
 /// What is wrong with the kept messages: their database doesn't open, or it
 /// opens and some of it can't be read or written.
 export type Damage = "shut" | "torn";
@@ -803,9 +831,7 @@ function keptFor(kept: KeptAuth | undefined, way: Salted): kept is KeptAuth {
 /// the storage key: what the vault lost is put back from it.
 const RECOVERY = "lock-recovery@2";
 /// The copies of an unsaved recovery key (recoveryCopy.ts), as they are:
-/// sealed under this device's own key, which lies behind the lock. Under
-/// the storage key, a lock set by an app that doesn't know them would lose
-/// them.
+/// sealed under this device's own key, which lies behind the lock.
 const RECOVERY_COPY = "recovery-copy";
 export interface DeviceKey {
   item: string;
@@ -947,6 +973,8 @@ const DELETE_MS = 10_000;
 /// How long after one was closed it is opened again by itself, to learn
 /// whether it was deleted.
 const CLOSED_WAIT_MS = 500;
+/// How long after that what ran on it may still say why it failed.
+const CUT_WAIT_MS = 100;
 
 /// A connection to a database, made again where the browser closed it (its
 /// disk was full, say). Not where another tab erases the database, nor once
@@ -954,6 +982,11 @@ const CLOSED_WAIT_MS = 500;
 class Connection {
   private over = false;
   private opening: Promise<IDBDatabase> | null = null;
+  /// Over once the last write may begin, or not.
+  private asking: Promise<void> | null = null;
+  /// What ends each transaction that runs on a connection: one begun as the
+  /// browser closes it hears neither that it is done nor that it failed.
+  private going = new Map<IDBDatabase, Set<() => void>>();
 
   private constructor(
     private readonly name: string,
@@ -964,7 +997,8 @@ class Connection {
 
   /// Opens database `name` at version 1, making its stores with `make` when
   /// new.
-  static open(name: string, make: (db: IDBDatabase) => void): Promise<Connection> {
+  static async open(name: string, make: (db: IDBDatabase) => void): Promise<Connection> {
+    await mayOpen();
     return new Promise((resolve, reject) => {
       const opening = indexedDB.open(name, 1);
       let given = false;
@@ -980,6 +1014,7 @@ class Connection {
       };
       opening.onerror = () => {
         clearTimeout(late);
+        if (saysFull(opening.error)) tore();
         reject(opening.error);
       };
     });
@@ -988,12 +1023,55 @@ class Connection {
   /// Runs `run` with a transaction over `stores`, or all there are. A
   /// connection found closed as it begins is made again first.
   async begin<T>(stores: string | null, mode: IDBTransactionMode, run: (tx: IDBTransaction) => Promise<T>, durability?: "strict"): Promise<T> {
-    return run(this.started(this.now, stores, mode, durability) ?? this.started(await this.again(), stores, mode, durability, true)!);
+    // What is read after a write was asked for finds it.
+    const asked = mode === "readwrite" ? mayWrite() : this.asking;
+    if (mode === "readwrite") this.asking = asked && asked.catch(() => undefined);
+    if (asked) await asked;
+    const unanswered = () => new StorageStuck(UNANSWERED);
+    const turn = await turnOn(this.name).catch(() => Promise.reject(unanswered()));
+    let tx: IDBTransaction;
+    try {
+      tx = this.started(this.now, stores, mode, durability) ?? this.started(await this.again(), stores, mode, durability, true)!;
+    } catch (error) {
+      turn?.over();
+      throw error;
+    }
+    const going = this.going.get(tx.db);
+    return new Promise((resolve, reject) => {
+      const cut = () => {
+        turn?.over();
+        reject(new StorageClosed());
+      };
+      going?.add(cut);
+      turn?.with(tx, () => {
+        going?.delete(cut);
+        reject(unanswered());
+      });
+      run(tx)
+        .then(resolve, (error: unknown) => {
+          if (saysFull(error)) tore();
+          reject(error);
+        })
+        .finally(() => going?.delete(cut));
+    });
+  }
+
+  /// Ends what still runs on `db`, which is closed: a while later, as what
+  /// does hear of it says why.
+  private cutOff(db: IDBDatabase) {
+    const going = this.going.get(db);
+    if (!going) return;
+    this.going.delete(db);
+    setTimeout(() => going.forEach((cut) => cut()), CUT_WAIT_MS);
   }
 
   close() {
     this.over = true;
     this.now?.close();
+  }
+
+  isOver(): boolean {
+    return this.over;
   }
 
   /// Whether it has the stores `names`.
@@ -1007,6 +1085,9 @@ class Connection {
     } catch (error) {
       if (this.over || !(error instanceof DOMException && error.name === "InvalidStateError")) throw error;
       if (this.now === db) this.now = null;
+      // Its `close` is still to come.
+      if (db) tore();
+      if (db) this.cutOff(db);
       if (last) throw new StorageClosed();
       return null;
     }
@@ -1014,8 +1095,11 @@ class Connection {
 
   private hold(db: IDBDatabase) {
     this.now = db;
+    this.going.set(db, new Set());
     db.onversionchange = () => this.close();
     db.onclose = () => {
+      tore();
+      this.cutOff(db);
       if (this.now !== db) return;
       this.now = null;
       void this.lost();
@@ -1036,7 +1120,20 @@ class Connection {
 
   private again(): Promise<IDBDatabase> {
     if (this.over) return Promise.reject(new StorageClosed());
-    this.opening ??= new Promise<IDBDatabase>((resolve, reject) => {
+    this.opening ??= mended().then(() => this.reopened()).finally(() => {
+      this.opening = null;
+    });
+    // One nobody waits for any more fails unheard.
+    this.opening.catch(() => undefined);
+    const opening = this.opening;
+    return new Promise((resolve, reject) => {
+      const late = setTimeout(() => reject(new StorageClosed()), OPEN_AGAIN_MS);
+      opening.then(resolve, reject).finally(() => clearTimeout(late));
+    });
+  }
+
+  private reopened(): Promise<IDBDatabase> {
+    return new Promise((resolve, reject) => {
       const opening = indexedDB.open(this.name, 1);
       let gone = false;
       // Not made anew: what it held is gone, and nothing here would open.
@@ -1054,28 +1151,21 @@ class Connection {
       };
       opening.onerror = () => {
         console.warn(`moose: ${this.name} doesn't open again:`, opening.error);
+        if (saysFull(opening.error)) tore();
         reject(isFull(opening.error) ? opening.error : new StorageClosed(gone));
       };
-    }).finally(() => {
-      this.opening = null;
-    });
-    // One nobody waits for any more fails unheard.
-    this.opening.catch(() => undefined);
-    const opening = this.opening;
-    return new Promise((resolve, reject) => {
-      const late = setTimeout(() => reject(new StorageClosed()), OPEN_AGAIN_MS);
-      opening.then(resolve, reject).finally(() => clearTimeout(late));
     });
   }
 }
 
 /// Deletes the database `name`. Where another tab holds it, that is said
 /// after a while; it is still deleted once that one lets go.
-function dropDatabase(name: string): Promise<void> {
+async function dropDatabase(name: string): Promise<void> {
+  await mayDelete();
   return new Promise((resolve, reject) => {
     const deleting = indexedDB.deleteDatabase(name);
     const late = setTimeout(
-      () => reject(new StorageStuck("What is stored on this device isn't deleted yet, as the app is open elsewhere. Close the app everywhere else on this device, then try again.")),
+      () => reject(new StorageStuck(HELD)),
       DELETE_MS,
     );
     deleting.onsuccess = () => {
@@ -1110,8 +1200,8 @@ function call<T>(db: Connection, mode: IDBTransactionMode, run: (s: IDBObjectSto
 
 /// The account's records: under `account` and `signing-in` while sealed
 /// under the browser-made key, and `account@2` and `signing-in@2` once a
-/// lock was first set, so a tab of an older release, which knows only the
-/// first names, can't overwrite what the new key seals.
+/// lock was first set, so nothing sealed under that key can take the place of
+/// what the new one seals.
 const ACCOUNT = ["account", "account@2"] as const;
 /// Beside each, the texts queued since it was written (`Beside`).
 const QUEUED = { account: "account-queued", "account@2": "account@2-queued" } as const;
@@ -1119,13 +1209,12 @@ const SIGNING_IN = ["signing-in", "signing-in@2"] as const;
 const DESK = ["desk", "desk@2"] as const;
 /// What this device asked an account's friends for (helpers.ts).
 const ASKING = ["asking", "asking@2"] as const;
-/// What is written and not sent, under names of its own: an app from before
-/// drafts were kept neither reads nor writes them.
+/// What is written and not sent.
 const DRAFTS = ["drafts", "drafts@2"] as const;
 /// The messages received, and those deleted, that were not in the kept
 /// history yet when the account was saved, sealed as the account is, with
-/// the mark of the account they go with: beside another (one an app saved
-/// that doesn't know them) they are out of date and are dropped.
+/// the mark of the account they go with: beside another they are out of date
+/// and are dropped.
 const UNKEPT = ["unkept", "unkept@2"] as const;
 /// What the history was handed since, each part written at once beside the
 /// account under its name and this: `unkept+{n}`, numbered in the order
@@ -1153,14 +1242,17 @@ const EPOCH = "epoch";
 /// change of the account's keys keeps it. In the messages' database too
 /// (`META`). A tab writes and deletes only under the one it opened with.
 const SIGN_IN = "signIn";
+/// A number: the account stays here, whatever a note up to it says of its
+/// leaving (leaving.ts), wherever that lies and whenever it can be read again.
+/// None: nobody ever took one back.
+const STAYED = "stayed";
 /// The devices signed out here lately, as `deviceMark` names them: a device
 /// that signed out never comes back, as each sign-in makes a new one.
 const SIGNED_OUT = "signedOut";
 const SIGNED_OUT_KEPT = 16;
 /// How many times the files are still to be rid of a key that opened what is
 /// kept here before a lock (`wipeTraces`), and what is written for that. With
-/// the lock's generation: a version before this one leaves the number as it is
-/// when it sets a lock of its own.
+/// the generation of the lock it was counted for.
 const TRACES = "traces";
 interface Traces {
   left: number;
@@ -1199,8 +1291,16 @@ const FORGETTING_LOCK = "moose-forgetting";
 const FORGET_WAIT_MS = 5000;
 /// While the kept messages are repaired: how far that is (`Rescue`), and
 /// beside it, numbered, what could be read of them (`Rescued`), until it is
-/// in the new database. An app that doesn't know them leaves them alone.
+/// in the new database.
 const RESCUE = "rescue";
+/// Set once what is kept was looked through for such replies
+/// (`Store.mayHaveReplies`). True or false and nothing else, so it stays
+/// readable beside a lock: it says nothing of which threads or how many.
+const THREADS_LOOKED = "threadsLooked";
+/// What is stored here went back to before its damage: when the copy of what
+/// was damaged was made, which tells one time from another, and whether the person
+/// has read of it.
+const WENT_BACK = "wentBack";
 const RESCUED = "rescued/";
 const RESCUED_ALL = IDBKeyRange.bound(RESCUED, `${RESCUED}\uffff`);
 interface Rescue {
@@ -1208,7 +1308,7 @@ interface Rescue {
   /// in the parts, and the damaged one may be there still. "deleted": the
   /// parts go into the new one. "back": all are in it.
   step: "reading" | "read" | "deleted" | "back";
-  /// It was cut short, and an older version may have run since: what that
+  /// It was cut short, and the app may have run without them since: what it
   /// heard deleted wasn't there to go (`Store.unlooked`).
   cut?: true;
   /// The sign-in whose messages they are (`SIGN_IN`).
@@ -1237,8 +1337,7 @@ const DRAFTS_LOCK = "moose-drafts";
 
 /// A message on its way (`pending.failed` false) or not sent, kept until it
 /// arrives or is removed: the account has the first as well, but each tab
-/// saves its own account over the others'. Its files are not kept: they are
-/// the person's own, and were never copied here.
+/// saves its own account over the others'.
 export interface KeptUnsent {
   /// The community or conversation it was for, as the app shows it.
   where: string;
@@ -1246,6 +1345,34 @@ export interface KeptUnsent {
   request: Extract<Request, { op: "send" }>;
   /// The tab sending it, where one is.
   tab?: string;
+  /// Its files, once its server has them all: what it takes to send them.
+  /// What they hold is never copied here, so before that they are gone with
+  /// the app.
+  files?: StoredFile[];
+}
+
+/// A file of a message not sent, as its server has it. It is kept, and
+/// erased, with the text it belongs to.
+export interface StoredFile {
+  id: string;
+  name: string;
+  type: string;
+  /// As sent, in bytes.
+  size: number;
+  pixels?: { width: number; height: number };
+  /// Its id there, what opens it, what fetches it, and what attaches it where
+  /// it was uploaded without saying whose it is. All base64url.
+  blob: string;
+  key: string;
+  secret: string;
+  attachSecret?: string;
+  /// Whether the person wanted its hidden data taken out, and what was found.
+  clean: boolean;
+  hidden?: UploadChip["hidden"];
+  asIs?: boolean;
+  song?: boolean;
+  /// When all of it was there (Unix ms).
+  uploadedAt: number;
 }
 
 /// What was written here and has gone nowhere else.
@@ -1292,10 +1419,45 @@ export interface WrittenBy {
   changes: WrittenChanges;
 }
 
+/// See `Store.handOver`.
+export interface HandedOver {
+  key: CryptoKey;
+  lock: Lock | null;
+  epoch: string | undefined;
+  signIn: string | undefined;
+  saved: Saved;
+  texts: QueuedText[];
+  by: WrittenBy | undefined;
+  anew: boolean;
+  unwritten: Unwritten[];
+}
+
 interface KeptDrafts extends Partial<Written> {
   /// The identity that wrote them: another account's are not shown.
   of: string;
 }
+
+/// Which account a store holds, by its marks: another tab may have put another
+/// in its place, or given it new keys.
+export interface Leaves {
+  epoch?: string;
+  signIn?: string;
+  /// Whatever its keys are by now: what the app noted, whose one page alone
+  /// changes them.
+  by?: "sign-in";
+  /// The number of the note that says so (leaving.ts).
+  at?: number;
+}
+/// The marks of what is here. `held`: an account is, and not only marks.
+/// `forgetting`: what is left of one before is still to be deleted. `stayed`: no
+/// note up to that number counts (`Store.stays`).
+type Marks = Leaves & { held: boolean; forgetting: boolean; stayed?: number };
+/// Whether `there`, the marks of an account here, is what `of` names.
+const isNamed = (of: Leaves, there: Marks) =>
+  there.signIn === of.signIn && (of.by === "sign-in" || there.epoch === of.epoch) && !(of.at !== undefined && there.stayed !== undefined && of.at <= there.stayed);
+
+/// A storage key for a device without a lock.
+const newKey = () => crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 
 export class Store {
   /// Writes and the switch to a new storage key run one at a time, so no
@@ -1318,6 +1480,8 @@ export class Store {
 
   /// The kept history opened with this store.
   private history: History | null = null;
+  /// `STAYED` as this tab read or wrote it.
+  stayed: number | undefined;
   /// What waits for a history while none opens.
   private held: Held | null = null;
   /// Handed to the history and not written beside the account yet.
@@ -1348,8 +1512,20 @@ export class Store {
 
   /// Opens this browser's store, locked when a lock was set.
   static async open(): Promise<Store> {
+    const then = await beforeOpening();
     const db = await Connection.open(DB, (db) => db.createObjectStore(STORE));
-    const store = await Store.openedIn(db);
+    // One that opened may still answer nothing: in WebKit, seldom, after a
+    // reload.
+    const opened = async () => {
+      const store = await Store.openedIn(db);
+      store.stayed = await call<number | undefined>(db, "readonly", (s) => s.get(STAYED));
+      return store;
+    };
+    const store = await inTime(opened(), OPEN_MS, new StorageStuck()).catch((error: unknown) => {
+      db.close();
+      throw error;
+    });
+    void then?.(store.neverHeld()).catch((error: unknown) => console.warn("moose: whether a full disk left traces isn't settled:", error));
     db.onClosed = (error) => store.onClosed(error);
     return store;
   }
@@ -1357,7 +1533,7 @@ export class Store {
   private static async openedIn(db: Connection): Promise<Store> {
     // What is there, made where it isn't in the same transaction, so that two
     // tabs opening at once have the same.
-    const fresh = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    const fresh = await newKey();
     const read = async (s: IDBObjectStore, make: boolean) => {
       const [epoch, signIn, lock, key, accounts] = await Promise.all([
         request<string | undefined>(s.get(EPOCH)),
@@ -1386,49 +1562,57 @@ export class Store {
     return new Store(db, key!, null, epoch, signIn);
   }
 
-  /// Deletes everything this browser keeps for Moose, whether or not it
-  /// can be opened: the person lost their way to unlock it. Throws
-  /// `StaleKey`, deleting nothing, where another tab signed out or in since.
-  async erase(): Promise<void> {
-    await inKv(this.db, async (s) => {
-      await this.checkOwn(s);
-      s.clear();
-    });
-    await Store.erase();
-  }
-
-  /// The same where nothing opened. All of it is asked for at once, so that
-  /// what another tab holds keeps nothing else here.
-  static async erase(): Promise<void> {
-    await everyOne([History.erase(), dropDatabase(DB), forgetPushNames()]);
+  /// Deletes all this browser keeps for Moose. All of it is asked for at once,
+  /// so that what another tab holds keeps nothing else here.
+  private static async eraseAll(): Promise<void> {
+    const [account, ...rest] = await Promise.allSettled([dropDatabase(DB), History.erase(), forgetPushNames()]);
+    if (account.status === "rejected") throw account.reason;
+    for (const each of rest) if (each.status === "rejected") throw new Leftover(each.reason, false);
   }
 
   /// Hears that the browser closed what this has open, and that it doesn't
   /// open again (`error`).
   onClosed: (error: unknown) => void = () => {};
 
+  /// Lets go of the database for good.
+  close() {
+    this.db.close();
+  }
+
   /// Whether no account was ever here since the browser made this storage.
   neverHeld(): boolean {
     return this.signIn === undefined;
   }
 
+  /// Whether an account is stored here, whether or not it can be read.
+  hasAccount(): Promise<boolean> {
+    return transaction(this.db, "readonly", async (tx) => (await request<number>(tx.objectStore(STORE).count(IDBKeyRange.bound("account", "account@2")))) > 0);
+  }
+
   /// Whether this browser is seen to keep an account and messages, though
   /// something failed. Changes nothing.
   static async holds(): Promise<boolean> {
-    const count = (name: string, store: string, key?: IDBKeyRange) =>
-      new Promise<number>((resolve, reject) => {
+    const count = async (name: string, store: string, key?: IDBKeyRange) => {
+      await mayOpen();
+      return new Promise<number>((resolve, reject) => {
         const opening = indexedDB.open(name);
         // Not there: it isn't made by looking.
         opening.onupgradeneeded = () => opening.transaction!.abort();
         opening.onerror = () => reject(opening.error);
         opening.onsuccess = () => {
           const db = opening.result;
-          const counting = db.transaction(store).objectStore(store).count(key);
-          counting.onsuccess = () => resolve(counting.result);
-          counting.onerror = () => reject(counting.error);
-          db.close();
+          turnOn(name)
+            .then((turn) => {
+              const tx = begun(turn, () => db.transaction(store), reject);
+              const counting = tx.objectStore(store).count(key);
+              counting.onsuccess = () => resolve(counting.result);
+              counting.onerror = () => reject(counting.error);
+            })
+            .catch(reject)
+            .finally(() => db.close());
         };
       });
+    };
     const all = Promise.all([count(DB, STORE, IDBKeyRange.bound("account", "account@2")), count(HISTORY_DB, MESSAGES)]);
     const late = new Promise<number[]>((resolve) => setTimeout(resolve, FORGET_WAIT_MS, [0]));
     return (await Promise.race([all, late]).catch(() => [0])).every((n) => n > 0);
@@ -2171,11 +2355,13 @@ export class Store {
     await write((s) => s.put({ left: left - 1, generation } satisfies Traces, TRACES));
   }
 
-  ///
-  /// Not one that was signed out here: a tab of 0.9.2, asleep since before
-  /// that, wrote it over the account here now, and what is kept isn't its own.
-  async load(): Promise<Saved | SavedV1 | null> {
-    const account = await this.read<Saved | SavedV1>(ACCOUNT);
+  /// The account kept here. Not one that was signed out here and is back, as
+  /// where the disk went back to before that: what is kept isn't its own.
+  async load(): Promise<Saved | null> {
+    const account = await this.read<Saved>(ACCOUNT, (lost) => {
+      console.error(`moose: ${lost.name} didn't open:`, lost.error);
+      return new DOMException(`${OPENS_NOT}: ${lost.name}`, "DataError");
+    });
     const device = await deviceMark(account);
     const out = device && (await call<string[] | undefined>(this.db, "readonly", (s) => s.get(SIGNED_OUT)));
     if (out && out.includes(device)) {
@@ -2268,6 +2454,35 @@ export class Store {
       // Written meanwhile: nothing else would bring it up to date.
       if (this.carrying && this.history?.unwritten().length === 0) void this.history.follow();
     });
+  }
+
+  /// All that another worker needs to do in this one's place what `save` does
+  /// (`saveFor`), for when no database opens here any more.
+  handOver(saved: Saved, texts: QueuedText[], by: WrittenBy | undefined, anew: boolean): HandedOver {
+    const { key, lock, epoch, signIn } = this;
+    if (!key) throw new StorageClosed();
+    return { key, lock, epoch, signIn, saved, texts, by, anew, unwritten: (this.held ?? this.history)?.unwritten() ?? [] };
+  }
+
+  /// Saves what the store of another worker handed over, unless another tab
+  /// changed the lock or the sign-in since (`StaleKey`).
+  /// Answers the account's mark then, for `savedBy`.
+  static async saveFor({ key, lock, epoch, signIn, saved, texts, by, anew, unwritten }: HandedOver): Promise<Leaves> {
+    const db = await Connection.open(DB, (db) => db.createObjectStore(STORE));
+    try {
+      const store = new Store(db, key, lock, epoch, signIn);
+      store.held = new Held(unwritten);
+      await store.save(saved, texts, by, anew);
+      return store.leaves();
+    } finally {
+      db.close();
+    }
+  }
+
+  /// What this handed over is stored, as `marks` says: with new keys of the
+  /// account, what it hands over next would else pass for another tab's.
+  savedBy({ epoch, signIn }: Leaves) {
+    if (signIn === this.signIn) this.epoch = epoch;
   }
 
   /// Brings what goes with the account saved last up to what the history
@@ -2400,6 +2615,7 @@ export class Store {
   /// `by` into its own transaction.
   private beside<T>(by: WrittenBy | undefined, job: (put: ((s: IDBObjectStore) => void) & { lasting?: "strict" }) => Promise<T>): Promise<T> {
     if (!by) return this.exclusive(() => job(() => undefined));
+    const asked = this.wiped;
     return this.changing(by.of, by.changes, (written) =>
       this.exclusive(async () => {
         const at = this.lock ? 1 : 0;
@@ -2409,17 +2625,23 @@ export class Store {
           else for (const name of DRAFTS) s.delete(name);
         };
         return job(Object.assign(put, { lasting: lasting(sealed || null) }));
-      }),
+      }, asked),
     );
   }
 
   /// Deletes everything kept for the account, the messages it received
-  /// included: this device was removed. Its lock goes too. Throws
+  /// included: this device was removed. Its lock goes too, and the storage key
+  /// first of all, so that nobody can read what can't be deleted yet. Throws
   /// `StaleKey`, deleting nothing, where another tab signed out or in, or
-  /// changed the account's keys, since this one opened.
+  /// changed the account's keys, since this one opened, and `Leftover` where
+  /// only the account itself is gone, and `StorageStuck` where another tab
+  /// holds what is stored: it is made unreadable once that lets go, where the
+  /// app is still open.
   async forget(): Promise<void> {
+    this.wiped++;
     const next = randomId();
-    await inKv(this.db, async (s) => {
+    const key = await newKey();
+    const wiping = inKv(this.db, async (s) => {
       await this.checkOwn(s);
       for (const name of [...ACCOUNT, ...Object.values(QUEUED), ...SIGNING_IN, ...ASKING, ...DESK, ...DRAFTS, ...UNKEPT, "lock", AUTHS, RECOVERY, RECOVERY_COPY, TRIAL, TRACES]) s.delete(name);
       for (const name of UNKEPT) s.delete(since(name));
@@ -2427,26 +2649,156 @@ export class Store {
       s.delete(RESCUE);
       s.delete(RESCUED_ALL);
       s.delete(IDBKeyRange.bound(`${ASIDE}/`, `${ASIDE}/\uffff`));
+      s.delete(THREADS_LOOKED);
+      // Whoever signs in next isn't told of what this account went back to,
+      // also where the app couldn't delete its copy yet.
+      const back = await request<{ made: number } | undefined>(s.get(WENT_BACK));
+      if (back) s.put({ made: back.made, read: true }, WENT_BACK);
       if (this.device) {
         const out = (await request<string[] | undefined>(s.get(SIGNED_OUT))) ?? [];
         s.put([...out.filter((each) => each !== this.device), this.device].slice(-SIGNED_OUT_KEPT), SIGNED_OUT);
       }
+      s.put(key, "key");
       s.put(next, SIGN_IN);
       s.put(true, FORGETTING);
+    }).then(() => false, async (error: unknown) => {
+      if (!isDiskFull(error)) throw error;
+      await transaction(this.db, "readonly", (tx) => this.checkOwn(tx.objectStore(STORE)));
+      return true;
+    }).then((refused) => {
+      this.signIn = next;
+      this.key = key;
+      this.device = null;
+      this.lock = null;
+      this.history?.end();
+      this.history = null;
+      this.held = null;
+      this.carrying = null;
+      return refused;
     });
-    this.signIn = next;
-    this.device = null;
-    this.lock = null;
-    this.history?.end();
-    this.history = null;
-    this.held = null;
-    this.carrying = null;
-    await this.finishForgetting().catch((error: unknown) => {
-      console.error("moose: the messages kept aren't deleted yet; the next start goes on with it:", error);
+    const refused = await inTime(wiping, DELETE_MS, new StorageStuck(HELD));
+    // On a full disk the marks go too: only deleting all of it needs no room.
+    if (refused) return Store.aloneForgetting(() => Store.eraseAll());
+    await Store.aloneForgetting(() => Store.eraseRest(true)).catch((error: unknown) => {
+      throw error instanceof Leftover ? error : new Leftover(error, true);
     });
-    await forgetPushNames().catch((error: unknown) => {
-      console.error("moose: the names push notifications show weren't deleted:", error);
+    await this.forgotten().catch((error: unknown) => {
+      // All it stands for is gone.
+      console.warn("moose: the mark of messages to delete stays:", error);
     });
+  }
+
+  /// Whether nothing is read or written with this any more, as its database
+  /// was deleted.
+  isOver(): boolean {
+    return this.db.isOver();
+  }
+
+  /// The account kept here, for `finishLeaving`.
+  leaves(): Leaves {
+    return { epoch: this.epoch, signIn: this.signIn };
+  }
+
+  /// Has the account that `of` names stay, whatever a note up to `upTo` says.
+  /// Needs no key, so a locked device can. Throws where that can't be written.
+  static async stays(of: Leaves, upTo: number): Promise<void> {
+    if (!(await Store.marks())) return;
+    const db = await Connection.open(DB, (db) => db.createObjectStore(STORE));
+    try {
+      const wrote = inKv(db, async (s) => {
+        const [signIn, stayed] = await Promise.all([request<string | undefined>(s.get(SIGN_IN)), request<number | undefined>(s.get(STAYED))]);
+        if (signIn === of.signIn) s.put(Math.max(stayed ?? 0, upTo), STAYED);
+      });
+      await inTime(wrote, DELETE_MS, new StorageStuck(HELD));
+    } finally {
+      db.close();
+    }
+  }
+
+  /// Which account is kept here, without opening it: null where nothing is.
+  /// Throws where that can't be told, which is never the same as none.
+  static async marks(): Promise<Marks | null> {
+    await mayOpen();
+    return inTime(
+      new Promise((resolve, reject) => {
+        const opening = indexedDB.open(DB);
+        // Gone already: it isn't made by looking.
+        opening.onupgradeneeded = () => {
+          resolve(null);
+          opening.transaction!.abort();
+        };
+        opening.onerror = () => {
+          if (saysFull(opening.error)) tore();
+          reject(opening.error);
+        };
+        opening.onsuccess = () => {
+          const db = opening.result;
+          if (!db.objectStoreNames.contains(STORE)) {
+            resolve(null);
+            db.close();
+            return;
+          }
+          turnOn(DB)
+            .then((turn) => {
+              const kv = begun(turn, () => db.transaction(STORE), reject).objectStore(STORE);
+              Promise.all([
+                request<string | undefined>(kv.get(EPOCH)),
+                request<string | undefined>(kv.get(SIGN_IN)),
+                request<number>(kv.count(IDBKeyRange.bound(...ACCOUNT))),
+                request<unknown>(kv.get(FORGETTING)),
+                request<number | undefined>(kv.get(STAYED)),
+              ]).then(([epoch, signIn, accounts, forgetting, stayed]) => resolve({ epoch, signIn, stayed, held: accounts > 0, forgetting: !!forgetting }), reject);
+            })
+            .catch(reject)
+            .finally(() => db.close());
+        };
+      }),
+      OPEN_MS,
+      new StorageStuck(HELD),
+    );
+  }
+
+  /// Deletes all that is still here of the account that left, where `of` names
+  /// it (null: only what is marked as left by one before), and nothing of one that came
+  /// since. To be called again until it doesn't throw: `Leftover` once the
+  /// account itself is gone.
+  static async finishLeaving(of: Leaves | null): Promise<void> {
+    // Looked at and deleted in one: another tab may be at the same, or making
+    // an account.
+    await Store.aloneForgetting(async () => {
+      const now = await Store.marks();
+      // Not the account's database, which another tab may be opening anew.
+      if (!now) return Store.eraseRest(false);
+      // With neither an account nor a sign-in it was made anew since.
+      const isNew = !now.held && now.signIn === undefined;
+      if (of && !isNew && isNamed(of, now)) return Store.eraseAll();
+      if (now.held || !(now.forgetting || (of && isNew))) return;
+      await Store.eraseRest(now.forgetting);
+      if (!now.forgetting) return;
+      const db = await Connection.open(DB, (db) => db.createObjectStore(STORE));
+      await inKv(db, async (s) => void s.delete(FORGETTING))
+        // All it stands for is gone.
+        .catch((error: unknown) => console.warn("moose: the mark of messages to delete stays:", error))
+        .finally(() => db.close());
+    });
+  }
+
+  /// Runs `job` with no other tab at a deletion, or at making an account. One
+  /// that sleeps while it is would never end.
+  private static aloneForgetting(job: () => Promise<void>): Promise<void> {
+    return navigator.locks.request(FORGETTING_LOCK, { signal: AbortSignal.timeout(DELETE_MS) }, job).catch((error: unknown) => {
+      throw error instanceof DOMException && error.name === "TimeoutError" ? new StorageStuck(HELD) : error;
+    });
+  }
+
+  /// Deletes what an account leaves beside its own database. `marked`: the next
+  /// start knows by `FORGETTING` that it is to go.
+  private static async eraseRest(marked: boolean): Promise<void> {
+    try {
+      await everyOne([inTime(History.erase(), FORGET_WAIT_MS, new StorageStuck(HELD)), inTime(forgetPushNames())]);
+    } catch (error) {
+      throw new Leftover(error, marked);
+    }
   }
 
   /// Deletes the messages of an account no longer here, where that didn't
@@ -2491,6 +2843,9 @@ export class Store {
 
   private async emptied(open: () => Promise<History>): Promise<History | null> {
     await this.begin();
+    await inTime(forgetPushNames()).catch((error: unknown) => {
+      console.error("moose: the names push notifications showed for an account before aren't deleted:", error);
+    });
     try {
       if (!this.history) throw new Error("The kept messages aren't open.");
       await inTime(this.history.clear(this.signIn));
@@ -2588,8 +2943,9 @@ export class Store {
 
   /// Keeps `changes`. The others stay as another tab may have left them.
   async changeWritten(of: string, changes: WrittenChanges): Promise<void> {
+    const asked = this.wiped;
     await this.changing(of, changes, (written) =>
-      written ? this.write(() => DRAFTS[this.lock ? 1 : 0], written) : this.eraseDrafts(),
+      written ? this.write(() => DRAFTS[this.lock ? 1 : 0], written, asked) : this.eraseDrafts(),
     );
   }
 
@@ -2598,13 +2954,14 @@ export class Store {
   /// changing nothing, where another identity's are kept by now: the
   /// account's keys changed.
   changeUnsent<T>(of: string, act: (unsent: Written["unsent"], drafts: Written["drafts"], gone: Written["gone"], waits: Written["waits"]) => T): Promise<T | null> {
+    const asked = this.wiped;
     return navigator.locks.request(DRAFTS_LOCK, async () => {
       const kept = (await this.take<KeptDrafts>(DRAFTS))?.value;
       if (kept && kept.of !== of) return null;
       const { drafts = {}, unsent = {}, gone = {}, waits = {} } = kept ?? {};
       const answer = act(unsent, drafts, gone, waits);
       const left = [drafts, unsent, gone, waits].some((by) => Object.keys(by).length > 0);
-      if (left) await this.write(() => DRAFTS[this.lock ? 1 : 0], { of, drafts, unsent, gone, waits } satisfies KeptDrafts);
+      if (left) await this.write(() => DRAFTS[this.lock ? 1 : 0], { of, drafts, unsent, gone, waits } satisfies KeptDrafts, asked);
       else await this.eraseDrafts();
       return answer;
     });
@@ -2694,19 +3051,25 @@ export class Store {
   }
 
   /// Whether this device's storage still takes something, beside the account.
-  private async hasRoom(): Promise<boolean> {
+  private hasRoom(): Promise<boolean> {
+    return this.tryRoom().then(
+      () => true,
+      (error: unknown) => {
+        if (error instanceof StaleKey) throw error;
+        return false;
+      },
+    );
+  }
+
+  /// Stores as much as an account may take, and deletes it again. Throws what
+  /// storing that did.
+  async tryRoom(): Promise<void> {
     // Random, as the browser would press anything else into nothing.
     const filler = new Uint8Array(ROOM_TRIED);
     for (let at = 0; at < filler.length; at += 65_536) crypto.getRandomValues(filler.subarray(at, at + 65_536));
     const name = `${FILLER}/room`;
-    try {
-      await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.put(filler, name)));
-      await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.delete(name)));
-      return true;
-    } catch (error) {
-      if (error instanceof StaleKey) throw error;
-      return false;
-    }
+    await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.put(filler, name)));
+    await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.delete(name)));
   }
 
   /// Makes the messages' database anew where it is damaged, with what can
@@ -2756,13 +3119,45 @@ export class Store {
     await navigator.locks.request(REPAIR_LOCK, { signal: AbortSignal.timeout(REPAIR_WAIT_MS) }, () => this.putBack(key));
   }
 
-  /// Whether messages came back from a repair that was cut short, and it
-  /// isn't looked at yet whether they were deleted meanwhile (`lookedAt`).
+  /// Whether messages came back from a repair that was cut short, or as what is
+  /// stored went back, and it isn't looked at yet whether they were deleted
+  /// meanwhile (`lookedAt`).
   unlooked = false;
 
   async lookedAt(): Promise<void> {
+    const asked = this.wiped;
     this.unlooked = false;
     await this.dropRescued();
+    await this.exclusive(() => this.guarded(this.lock?.generation ?? null, (s) => s.put(true, THREADS_LOOKED)), asked);
+  }
+
+  /// Notes that what is stored went back to before its damage; a copy of that
+  /// was `made`, which tells it from another. Answers whether the person is
+  /// still to read of it.
+  async wentBack(made: number): Promise<boolean> {
+    const known = await call<{ made: number; read: boolean } | undefined>(this.db, "readonly", (s) => s.get(WENT_BACK));
+    if (known?.made === made) {
+      this.unlooked ||= (await call<boolean | undefined>(this.db, "readonly", (s) => s.get(THREADS_LOOKED))) === false;
+      return !known.read;
+    }
+    // With no account here there is nothing to say of it to whoever signs in.
+    const read = this.neverHeld();
+    this.unlooked ||= !read;
+    await inKv(this.db, async (s) => {
+      if (!read) s.put(false, THREADS_LOOKED);
+      s.put({ made, read }, WENT_BACK);
+    });
+    return !read;
+  }
+
+  async readOfBack(made: number): Promise<void> {
+    await inKv(this.db, async (s) => void s.put({ made, read: true }, WENT_BACK));
+  }
+
+  /// Whether replies may be left of threads whose first message was deleted,
+  /// as up to 0.17.1 those not on screen stayed.
+  async mayHaveReplies(): Promise<boolean> {
+    return !(await call<true | undefined>(this.db, "readonly", (s) => s.get(THREADS_LOOKED)));
   }
 
   private rescue(): Promise<Rescue | undefined> {
@@ -2835,7 +3230,7 @@ export class Store {
     if (rescue.step === "back") return rescue.saved;
     const cut = !erased || rescue.cut ? ({ cut: true } as const) : {};
     if (rescue.step === "read") {
-      // Not one made since, by a version that knows of no repair.
+      // Not one made since.
       if (!erased && (await History.damageIn())) await History.erase();
       await this.rescueStep({ ...rescue, ...cut, step: "deleted" });
     }
@@ -2905,12 +3300,24 @@ export class Store {
   }
 
   /// Opens what is kept under `names` (before a first lock, and after it),
-  /// null where there is nothing. Throws where the newest doesn't open.
-  private async read<T>(names: Names): Promise<T | null> {
+  /// null where there is nothing. Throws where the newest doesn't open, what
+  /// `says` makes of that.
+  private async read<T>(names: Names, says = (lost: Unopened): unknown => lost.error): Promise<T | null> {
     const { value, failed } = await this.exclusive(() => this.opened<T>(names));
     const lost = failed.find((f) => f.newest);
-    if (lost) throw lost.error;
+    if (lost) throw says(lost);
+    if (!value) await this.lookForEmpty(names);
     return value?.value ?? null;
+  }
+
+  /// Throws where something is kept under one of `names` but reads as
+  /// nothing: so Chromium does where a large record's file was overwritten,
+  /// null among it.
+  private async lookForEmpty(names: Names) {
+    for (const name of names) {
+      const at = await call<IDBCursorWithValue | null>(this.db, "readonly", (s) => s.openCursor(name));
+      if (at && at.value == null) throw new DOMException(`${READS_EMPTY}: ${name}`, "DataError");
+    }
   }
 
   /// As `read`, for what the app goes on without: what doesn't open is set
@@ -2987,11 +3394,11 @@ export class Store {
     );
   }
 
-  private write(name: () => string, value: unknown): Promise<void> {
+  private write(name: () => string, value: unknown, asked = this.wiped): Promise<void> {
     return this.exclusive(async () => {
       const sealed = await seal(this.key!, value);
       await this.guarded(this.lock?.generation ?? null, (s) => s.put(sealed, name()), lasting(sealed));
-    });
+    }, asked);
   }
 
   /// Runs `job` after those before it, in this tab's order. A job never
@@ -2999,11 +3406,20 @@ export class Store {
   /// its turn here, so each would wait for the other. That is why `rekey`
   /// has the history sealed again outside this order. Nor does a job ask
   /// for `DRAFTS_LOCK`, whose holder may be waiting for its turn.
-  private exclusive<T>(job: () => Promise<T>): Promise<T> {
-    const done = this.turn.then(job);
+  private exclusive<T>(job: () => Promise<T>, asked = this.wiped): Promise<T> {
+    const done = this.turn.then(() => {
+      this.askedAt = asked;
+      return job();
+    });
     this.turn = done.catch(() => undefined);
     return done;
   }
+
+  /// How often this tab had an account wiped, and how often it had when the
+  /// job whose turn it is was asked for. What was asked before a wiping isn't
+  /// written after it: the key that opens it stays here.
+  private wiped = 0;
+  private askedAt = 0;
 
   /// Throws `StaleKey` where another tab signed out or in, or changed the
   /// account's keys, since this one opened; the check holds for the rest of
@@ -3016,8 +3432,10 @@ export class Store {
   /// Runs `run` in a write transaction only while the lock record's
   /// generation is `generation` (null: no lock set), and the sign-in and the
   /// account's keys are those this tab knows; throws `StaleKey` otherwise,
-  /// since another tab replaced them.
+  /// since another tab replaced them. Does nothing for an account wiped
+  /// since the job (`exclusive`) was asked for.
   private guarded(generation: string | null, run: (s: IDBObjectStore) => IDBRequest, durability?: "strict"): Promise<void> {
+    if (this.askedAt !== this.wiped) return Promise.resolve();
     return this.db.begin(
       STORE,
       "readwrite",
@@ -3032,8 +3450,15 @@ export class Store {
             if (((lock.result as Lock | undefined)?.generation ?? null) !== generation || !own) {
               stale = true;
               tx.abort();
-            } else {
+              return;
+            }
+            try {
               run(store);
+            } catch (error) {
+              // Firefox refuses a write so right after one found the disk full.
+              // It fails as the browser itself has it fail.
+              reject(new DOMException(String(error), "AbortError"));
+              tx.abort();
             }
           };
           tx.oncomplete = () => resolve();
@@ -3066,7 +3491,8 @@ function mark(sealed: Sealed): string {
 /// their names. Closed after each change: a connection left open keeps the
 /// table from being deleted. The Android app's page hears of it, as it hands
 /// the names on (notify.tsx).
-export function changePushNames(change: (names: IDBObjectStore) => void): Promise<void> {
+export async function changePushNames(change: (names: IDBObjectStore) => void): Promise<void> {
+  await mayStore();
   return new Promise((resolve, reject) => {
     const open = indexedDB.open(PUSH_DB, 1);
     open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });
@@ -3082,7 +3508,11 @@ export function changePushNames(change: (names: IDBObjectStore) => void): Promis
         channel.close();
         resolve();
       };
-      tx.onabort = () => (db.close(), reject(tx.error));
+      tx.onabort = () => {
+        db.close();
+        if (saysFull(tx.error)) tore();
+        reject(tx.error);
+      };
     };
   });
 }
@@ -3090,10 +3520,13 @@ export function changePushNames(change: (names: IDBObjectStore) => void): Promis
 /// Leaves none of the names push notifications show. Emptied first: the
 /// table itself goes only once no tab or service worker has it open.
 async function forgetPushNames(): Promise<void> {
-  await changePushNames((names) => names.clear());
+  // A full disk refuses that, but not the deletion.
+  const kept = await changePushNames((names) => names.clear()).then(() => null, (error: unknown) => ({ error }));
+  await mayDelete();
   await new Promise<void>((resolve, reject) => {
     const deleting = indexedDB.deleteDatabase(PUSH_DB);
-    deleting.onsuccess = deleting.onblocked = () => resolve();
+    deleting.onsuccess = () => resolve();
+    deleting.onblocked = () => (kept ? reject(kept.error) : resolve());
     deleting.onerror = () => reject(deleting.error);
   });
 }
@@ -3104,10 +3537,10 @@ function shared<T>(open: () => Promise<T>): Promise<T> {
   return navigator.locks.request(REPAIR_LOCK, { mode: "shared", signal: AbortSignal.timeout(REPAIR_WAIT_MS) }, open) as Promise<T>;
 }
 
-/// `promise`, or a failure when it takes longer than `ms`.
-function inTime<T>(promise: Promise<T>, ms = FORGET_WAIT_MS): Promise<T> {
+/// `promise`, or a failure, `late`, when it takes longer than `ms`.
+function inTime<T>(promise: Promise<T>, ms = FORGET_WAIT_MS, late = new Error("It takes too long.")): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("It takes too long.")), ms);
+    const timer = setTimeout(() => reject(late), ms);
     promise.then(resolve, reject).finally(() => clearTimeout(timer));
   });
 }
@@ -3182,13 +3615,30 @@ export type KeptMessage = Omit<ChatMessage, "attachments"> & {
   /// naming its ref, as web/src/rich.ts applies edits), and that edit's id:
   /// what search finds it by.
   shown?: { text: string; by: number };
+  /// After which failover it came (`Anew`), so that its number is the new
+  /// server's.
+  era?: number;
 };
 
 /// Whether `edit` gives `target` the text it shows (web/src/rich.ts
 /// `editsMessage`), newer than any edit it already shows.
-type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "targetRef" | "edit" | "reaction" | "deleted" | "shown">;
+type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "was" | "targetRef" | "edit" | "reaction" | "deleted" | "shown">;
 export function edits(edit: Editing, target: Editing): boolean {
   return !target.edit && !target.reaction && !target.deleted && editsMessage(edit, target) && (target.shown?.by ?? 0) <= edit.id;
+}
+
+/// What `now` takes over from `old`, the same message before it was sent
+/// again (rich.ts, `isSentAgain`).
+export function takenOver(now: KeptMessage | ChatMessage, old: KeptMessage | ChatMessage, read: boolean): Pick<KeptMessage, "was" | "received" | "shown"> {
+  const [first] = [old, old.was, now.was].filter((x) => x !== undefined).sort((a, b) => a.id - b.id);
+  const { shown } = old as KeptMessage;
+  // A shorter time counts from when it came again.
+  const received = old.disappearsAfter === now.disappearsAfter ? Math.min(old.received ?? Infinity, now.received ?? Infinity) : Infinity;
+  return {
+    was: { id: first.id, ...(first.hash ? { hash: first.hash } : {}), ...(read || old.was?.read || now.was?.read ? { read: true } : {}) },
+    ...(received < Infinity ? { received } : {}),
+    ...(shown && !(now as KeptMessage).shown ? { shown } : {}),
+  };
 }
 
 /// Where kept messages belong: a community's host, or a conversation's
@@ -3199,11 +3649,16 @@ export interface Place {
   root: string;
 }
 
+/// Where what came to `place` after the failover `era` is kept until the
+/// numbers there are settled.
+export const sideOf = ({ where, root }: Place, era: number): Place => ({ where, root: `${root}#${era}` });
+
 /// What the kept history is still to write: a message to keep, the id of
 /// one to drop, with what names it where `answers` says so, or that of one
 /// to leave only the place of (`History.empty`).
 type Keeping = { place: Place; keep: KeptMessage };
-type Dropping = { place: Place; channel: number; drop: number; answers: boolean };
+/// `replies`: also those in its thread, which their server deletes with it.
+type Dropping = { place: Place; channel: number; drop: number; answers: boolean; replies?: true };
 type Emptying = { place: Place; channel: number; empty: number; sender: string; ref: string; hidden: boolean };
 type Removing = Dropping | Emptying;
 export type Unwritten = Keeping | Removing;
@@ -3248,6 +3703,16 @@ export class Held {
     this.dropping({ place, channel, drop: id, answers: true });
   }
 
+  /// As `History.dropThread`.
+  dropThread(place: Place, channel: number, id: number, went: (replies: number[]) => void) {
+    const replies = this.all.flatMap((each) =>
+      "keep" in each && each.place.where === place.where && each.place.root === place.root && each.keep.channel === channel && each.keep.thread?.id === id ? [each.keep.id] : [],
+    );
+    for (const reply of replies) this.dropping({ place, channel, drop: reply, answers: true });
+    this.dropping({ place, channel, drop: id, answers: true, replies: true });
+    went(replies);
+  }
+
   forget(where: string) {
     this.keepOnly((each) => each.place.where !== where);
   }
@@ -3270,8 +3735,7 @@ export class Held {
     return this.all;
   }
 
-  /// The deletion stays among the rest: a history kept from before may
-  /// hold the message.
+  /// The deletion stays among the rest: the history may hold the message.
   private dropping(d: Dropping) {
     const here = (each: Unwritten): each is Keeping =>
       "keep" in each && each.place.where === d.place.where && each.place.root === d.place.root && each.keep.channel === d.channel;
@@ -3324,9 +3788,44 @@ interface Row extends Sealed {
   left?: true;
 }
 
-/// A row to write, with what its message names, and whether it is without
-/// files.
-type Writing = Row & { links?: Link[]; bare?: boolean };
+/// A row to write, with what its message names, whether it is without
+/// files, the key its pictures were kept under where that was another, and
+/// what its channel's index holds of it.
+type Writing = Row & { links?: Link[]; bare?: boolean; from?: Key; entry?: Entry };
+
+/// Some of a forum's posts, each with its replies counted, and what edits and
+/// reacts to them; how many posts there are, where that is known by now.
+export interface SomePosts {
+  posts: ListedPost[];
+  changes: KeptMessage[];
+  total: number | null;
+}
+export type ListedPost = KeptMessage & Required<Pick<KeptMessage, "replies" | "lastReplyAt" | "lastReply" | "here">>;
+
+/// Messages in the order of their numbers, as a page is read. Where `changes`
+/// are given, they are all that edits and reacts to them.
+export interface Page {
+  messages: KeptMessage[];
+  changes?: KeptMessage[];
+  more: boolean;
+  /// The last number looked at: messages that can't be shown aren't given.
+  /// Undefined where none was.
+  end?: number;
+  /// Of a thread: older messages of the channel are still to be looked through
+  /// for its replies.
+  deeper?: boolean;
+}
+/// The kept messages of a channel, or of a thread in it (`inThread`), as they
+/// are read page by page (reading.ts).
+export type Kept = Pick<History, "earlier" | "later" | "some" | "count" | "idAt">;
+
+/// The same for the replies in a thread. The channel may not all be looked
+/// through for them yet: then `later` gives those found so far, and `count` is
+/// at least 1.
+export interface KeptReplies extends Kept {
+  /// Looks through the channel back to message `from`.
+  through(from: number): Promise<void>;
+}
 
 /// Messages of one channel that went, and what is left of those whose place
 /// stays.
@@ -3368,20 +3867,11 @@ const ANSWERS = "answers";
 type Link = [kind: typeof NAMES | typeof ANSWERS, named: number, by?: 0];
 type LinkKey = [typeof NAMES | typeof ANSWERS, string, string, number, number, number];
 /// In `META`: the channels where all of those are noted, as `[LINKED, where,
-/// root, channel]`, and the bytes the rows took (`BYTES`) when an app that
-/// notes them last changed any. Any other figure means that an app from
-/// before messages disappeared did since: they are looked for anew.
+/// root, channel]`.
 const LINKED = "linked";
-/// In `META`: the channels where the messages that a version which knows no
-/// times may have kept without theirs were asked for again, as `[TIMED,
-/// where, root, channel]`.
+/// In `META`: what 0.17.2 noted of a channel, as `[TIMED, where, root,
+/// channel]`. It names a place, so it goes with it.
 const TIMED = "timed";
-/// None that disappears is older: the first version with them is of
-/// December 2026.
-const TIMED_SINCE = Date.UTC(2026, 11, 1) / 1000;
-/// How many of a channel are asked for again at most.
-const TIMED_MOST = 500;
-const NOTED = "noted";
 /// In `META`: the pictures of kept messages, sealed as their server has them
 /// (the message holds the key), as `[FILE, where, root, channel, id, index]`,
 /// and beside each what is known of it, as `[FILES, ...]`: when it was last
@@ -3404,6 +3894,8 @@ const FILE_SHOWN_MS = 3_600_000;
 /// written takes its turn between; and those looked through for links.
 const SWEPT = 100;
 const LOOKED = 250;
+/// Messages taken into a channel's index at a time.
+const TAKEN = 1000;
 /// How often some that changed meanwhile are tried again at once.
 const SWEEP_TRIES = 3;
 
@@ -3486,6 +3978,7 @@ export class History {
   broke: (error: unknown) => void = () => {};
   /// Who hears of each message emptied, while the app runs.
   private emptying = new WeakMap<Emptying, (kept: boolean) => void>();
+  private threads = new WeakMap<Dropping, (replies: number[]) => void>();
   /// Hears that writing fails again and again, and once it works.
   failing: (failing: boolean) => void = () => {};
   /// Has what was saved with the account follow (`Store.carry`).
@@ -3502,6 +3995,19 @@ export class History {
   /// those of them where a message kept meanwhile got a time.
   private linking = new Map<string, Promise<void>>();
   private linkAgain = new Set<string>();
+  /// The channels being taken into their index, and those whose index was
+  /// found to be of just what is kept.
+  private taking = new Map<string, number>();
+  private compared = new Set<string>();
+  /// The indexes that a full disk has no room for (`roomless`), and what is
+  /// still to change in them.
+  private crowded = new Map<string, PostIndex>();
+  private crowding: Promise<unknown> = Promise.resolve();
+  private roomless = false;
+  /// Hears that all of a forum is in its index now.
+  counted: (place: Place, channel: number) => void = () => {};
+  /// Hears of posts with fewer replies than they had.
+  fewer: (place: Place, channel: number, posts: ReadonlySet<number>) => void = () => {};
 
   /// Whether the search index is kept up here (not in `adoptAll`'s copy).
   private live = true;
@@ -3530,11 +4036,15 @@ export class History {
     older: CryptoKey | null = null,
   ): Promise<History> {
     const db = await openMessages();
-    // Tabs of the key before write nothing from here on.
+    // Tabs of the key before write nothing from here on, or from when there
+    // is room for that (`claim`).
     if (older && generation) {
-      await transaction(db, "readwrite", async (tx) => {
-        tx.objectStore(META).put(generation, GENERATION);
-      });
+      const has = await transaction(db, "readonly", (tx) => request<unknown>(tx.objectStore(META).get(GENERATION)));
+      if (has !== generation) {
+        await transaction(db, "readwrite", async (tx) => void tx.objectStore(META).put(generation, GENERATION)).catch((error: unknown) => {
+          if (!isDiskFull(error)) throw error;
+        });
+      }
     }
     const index = new SearchIndex(
       await openSearch().catch((error: unknown) => {
@@ -3777,6 +4287,9 @@ export class History {
           // What names what is looked for again as it is needed (`link`).
           await note(store, meta, row, []);
         }
+        // Forums too are looked through again.
+        bytes -= await dropForums(meta, FORUMS_ALL);
+        this.crowded.clear();
         countBytes(meta, bytes);
         // The part itself is deleted next.
       }, "strict"),
@@ -3800,21 +4313,24 @@ export class History {
   /// Those of the messages at `place` that `judge` finds something to do
   /// with, and what; null for one that doesn't open.
   judged<T>(place: Place, judge: (channel: number, id: number, m: KeptMessage | null) => T | null): Promise<{ channel: number; id: number; m: KeptMessage | null; is: T }[]> {
-    return this.run("look for deleted messages", async () => {
+    return (async () => {
       const found: { channel: number; id: number; m: KeptMessage | null; is: T }[] = [];
-      let after: IDBValidKey = [place.where, place.root];
-      for (;;) {
-        const rows: Row[] = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(after, [place.where, place.root, []], true), REKEY_BATCH);
-        const opened = new Map((await openKeyed(this.key, rows, this.older)).map(({ k, message }) => [JSON.stringify(k), message]));
-        for (const { k } of rows) {
-          const m = opened.get(JSON.stringify(k)) ?? null;
-          const is = judge(k[2], k[3], m);
-          if (is !== null) found.push({ channel: k[2], id: k[3], m, is });
-        }
-        if (rows.length < REKEY_BATCH) return found;
-        after = rows[rows.length - 1].k;
+      // In parts, so that whatever else is read or written takes its turn between.
+      for (let after: Key | null | undefined; after !== null; ) {
+        const from: IDBValidKey = after ?? [place.where, place.root];
+        after = await this.run("look for deleted messages", async () => {
+          const rows: Row[] = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(from, [place.where, place.root, []], true), REKEY_BATCH);
+          const opened = new Map((await openKeyed(this.key, rows, this.older)).map(({ k, message }) => [JSON.stringify(k), message]));
+          for (const { k } of rows) {
+            const m = opened.get(JSON.stringify(k)) ?? null;
+            const is = judge(k[2], k[3], m);
+            if (is !== null) found.push({ channel: k[2], id: k[3], m, is });
+          }
+          return rows.length < REKEY_BATCH ? null : rows[rows.length - 1].k;
+        });
       }
-    });
+      return found;
+    })();
   }
 
   private async resealAll(previous: CryptoKey, drops: boolean): Promise<void> {
@@ -3858,9 +4374,10 @@ export class History {
           await put();
           break;
         } catch (error) {
-          if (!isFull(error)) throw error;
+          if (!isFull(error) || isDiskFull(error)) throw error;
           // Pictures can be fetched again, messages can't.
           if (await this.dropFiles()) continue;
+          if (await this.dropIndexes()) continue;
           // The browser's quota reached: the oldest tenth goes, as when
           // keeping messages, and the batch is tried once more. Once for each
           // new key: on a full disk, each start would cost another tenth.
@@ -3886,24 +4403,40 @@ export class History {
   /// Records the sign-in as the one these messages are of, and this
   /// instance's generation where a database made after the lock (kept history
   /// was off, or it was lost) has none.
-  claim(): Promise<void> {
-    return transaction(this.db, "readwrite", async (tx) => {
-      const meta = tx.objectStore(META);
-      const [kept, signIn] = await Promise.all([
-        request<string | undefined>(meta.get(GENERATION)),
-        request<string | undefined>(meta.get(SIGN_IN)),
-      ]);
-      if (kept === undefined && this.generation !== null) meta.put(this.generation, GENERATION);
-      // Another version wrote since.
-      const [bytes, was] = await Promise.all([request<unknown>(meta.get(BYTES)), request<unknown>(meta.get(NOTED))]);
-      if (bytes !== was) meta.delete(IDBKeyRange.bound([TIMED], [TIMED, []]));
-      if (signIn !== this.signIn && this.signIn !== undefined) meta.put(this.signIn, SIGN_IN);
+  /// On a full disk that is done with the first write there is room for.
+  async claim(): Promise<void> {
+    // Mostly there is nothing to write.
+    if ((await transaction(this.db, "readonly", (tx) => this.claims(tx))).length === 0) return;
+    this.unclaimed = true;
+    await transaction(this.db, "readwrite", (tx) => this.claimIn(tx)).catch((error: unknown) => {
+      if (!isDiskFull(error)) throw error;
+      console.warn("moose: no room to note whose the messages kept are; they are read all the same");
     });
+  }
+
+  private unclaimed = false;
+
+  /// What `claim` is to write.
+  private async claims(tx: IDBTransaction): Promise<(() => void)[]> {
+    const meta = tx.objectStore(META);
+    const [kept, signIn] = await Promise.all([GENERATION, SIGN_IN].map((key) => request<unknown>(meta.get(key))));
+    const all: (() => void)[] = [];
+    const lacks = kept === undefined || (!!this.older && kept !== this.generation);
+    if (lacks && this.generation !== null) all.push(() => meta.put(this.generation, GENERATION));
+    if (signIn !== this.signIn && this.signIn !== undefined) all.push(() => meta.put(this.signIn, SIGN_IN));
+    return all;
+  }
+
+  private async claimIn(tx: IDBTransaction): Promise<void> {
+    if (!this.unclaimed) return;
+    tx.addEventListener("complete", () => (this.unclaimed = false));
+    (await this.claims(tx)).forEach((write) => write());
   }
 
   /// Throws `StaleKey` when another tab set a lock, or signed out or in,
   /// after this one opened.
   private async checkGeneration(tx: IDBTransaction): Promise<void> {
+    await this.claimIn(tx);
     await this.checkSignIn(tx);
     const kept = (await request<string | undefined>(tx.objectStore(META).get(GENERATION))) ?? null;
     if (kept !== this.generation) throw new StaleKey();
@@ -4052,8 +4585,10 @@ export class History {
     });
   }
 
-  private async keepNow(all: Keeping[]): Promise<() => Promise<void>> {
-    const batch = all.map(({ place, keep: message }) => ({
+  private async keepNow(all: (Keeping & { from?: Key })[], gone: Key[] = []): Promise<() => Promise<void>> {
+    const going = new Set(gone.map((k) => JSON.stringify(k)));
+    const batch = all.map(({ place, keep: message, from }) => ({
+      from,
       row: { k: [place.where, place.root, message.channel, message.id] as Key, t: filedAt(message.serverTime) },
       message,
     }));
@@ -4071,26 +4606,188 @@ export class History {
       if (!message.edit) continue;
       const k: Key = [row.k[0], row.k[1], row.k[2], message.edit.target];
       const same = batch.find((b) => b.row.k[2] === k[2] && b.row.k[3] === k[3] && b.row.k[0] === k[0] && b.row.k[1] === k[1]);
+      if (!same && going.has(JSON.stringify(k))) continue;
       // One that doesn't open is skipped by openRows and left as kept.
       const stored = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(k));
       const target = same?.message ?? (await openRows(this.key, stored, this.older))[0];
       if (!target || !edits(message, target)) continue;
       const shown = { text: message.text, by: message.id };
       if (same) same.message = { ...same.message, shown };
-      else batch.push({ row: { k, t: filedAt(target.serverTime) }, message: { ...target, shown } });
+      else batch.push({ from: undefined, row: { k, t: filedAt(target.serverTime) }, message: { ...target, shown } });
     }
     const rows: Writing[] = await Promise.all(
-      batch.map(async ({ row, message }) => {
+      batch.map(async ({ row, message, from }) => {
         const sealed = await seal(this.key, message, row.k);
         // The sealed text, and about what its key and fields take.
-        return { ...row, ...sealed, n: sealed.data.byteLength + 64, ...noted(message), links: linksOf(message), bare: !message.attachments?.length };
+        return { ...row, ...sealed, n: sealed.data.byteLength + 64, ...noted(message), links: linksOf(message), bare: !message.attachments?.length, entry: entryOf(message), ...(from ? { from } : {}) };
       }),
     );
-    const { replaced, dropped } = await this.put(rows);
+    const { replaced, dropped } = await this.put(rows, gone, { older: await this.untaken(rows) });
     return async () => {
       await this.index.added(batch.map(({ row, message }) => ({ k: row.k, message, replaced: replaced.has(JSON.stringify(row.k)) })));
-      await this.index.removed(dropped);
+      await this.index.removed([...gone, ...dropped]);
     };
+  }
+
+  /// Settles the numbers of `channel` at `place` after failovers. The copy
+  /// went up to message `to`: what was kept above it goes, as the server gave
+  /// those numbers anew, and what came since (at `sides`, the last failover's
+  /// last) takes its place, in one write. Null for `to`: that isn't known, and
+  /// nothing goes: what is here under a number given anew stays just after it.
+  /// What is here twice, by its ref, is kept once. Safe to repeat.
+  settle(place: Place, channel: number, to: number | null, sides: Place[], era: number): Promise<void> {
+    return this.run("settle the messages after a failover", async () => {
+      await this.follow();
+      const within = ({ where, root }: Place) => IDBKeyRange.bound([where, root, channel], [where, root, channel, []]);
+      const beside: Key[] = [];
+      const read = async (at: Place) => {
+        const messages: KeptMessage[] = [];
+        await this.eachRow(within(at), (k, m) => {
+          beside.push(k);
+          if (m) messages.push(m);
+        });
+        return messages;
+      };
+      const older: { at: Place; m: KeptMessage }[] = [];
+      for (const at of sides.slice(0, -1)) older.push(...(await read(at)).map((m) => ({ at, m })));
+      const last = sides.at(-1);
+      const fresh = new Map((last ? await read(last) : []).map((m) => [m.id, m]));
+      if (beside.length === 0 && to === null) return;
+      const refs = new Map([...fresh.values()].filter((m) => m.ref).map((m) => [m.ref!, m.id]));
+      const gone: Key[] = [];
+      // The same message, by the number it had here: its pictures go along.
+      const had = new Map<string, Key>();
+      const puts: (Keeping & { from?: Key })[] = [];
+      const side = (at: Place, id: number): Key => [at.where, at.root, channel, id];
+      const here = new Set<number>();
+      const hereByRef = new Set<string>();
+      const nextTo = (id: number) => {
+        let at = id + 0.5;
+        while (here.has(at)) at = (at + id + 1) / 2;
+        return at;
+      };
+      const moves: { k: Key; m: KeptMessage }[] = [];
+      await this.eachRow(within(place), (k, m) => {
+        const id = k[3];
+        const again = m?.ref ? refs.get(m.ref) : undefined;
+        const stands = to === null || id <= to || m?.era === era || again === id;
+        if (!stands || (again !== undefined && again !== id)) {
+          if (again !== undefined && again !== id) had.set(m!.ref!, k);
+          return void gone.push(k);
+        }
+        // Above `to` only by the new server's word: a second time it must
+        // still count.
+        if (to !== null && id > to && m && m.era !== era) puts.push({ place, keep: { ...m, era } });
+        if (again === id) fresh.delete(id);
+        else if (to === null && m && m.era !== era && fresh.has(id)) return void moves.push({ k, m });
+        here.add(id);
+        if (m?.ref) hereByRef.add(m.ref);
+      });
+      for (const { k, m } of moves) {
+        const id = nextTo(k[3]);
+        puts.push({ place, keep: { ...m, id }, from: k });
+        gone.push(k);
+        here.add(id);
+        if (m.ref) hereByRef.add(m.ref);
+      }
+      for (const m of fresh.values()) {
+        // By the server's word: what is here under its number is another.
+        if (to === null && here.has(m.id)) continue;
+        puts.push({ place, keep: { ...m, era }, from: (m.ref && had.get(m.ref)) || side(last!, m.id) });
+        here.add(m.id);
+        if (m.ref) hereByRef.add(m.ref);
+      }
+      // Nothing above what the last copy held, nor from a server whose
+      // failover didn't count: they are read again.
+      for (const { at, m } of older) {
+        if (m.ref && hereByRef.has(m.ref)) continue;
+        if (to !== null && (to === Number.MAX_SAFE_INTEGER || m.id > to || here.has(m.id))) continue;
+        const id = here.has(m.id) ? nextTo(m.id) : m.id;
+        puts.push({ place, keep: { ...m, id }, from: side(at, m.id) });
+        here.add(id);
+        if (m.ref) hereByRef.add(m.ref);
+      }
+      if (gone.length + puts.length > 0) await (await this.keepNow(puts, gone))();
+      if (beside.length === 0) return;
+      for (const at of sides) await this.remove(within(at));
+      await this.index.removed(beside);
+    });
+  }
+
+  /// Keeps once what `channel` holds twice from message `from` on, as it was
+  /// sent again after its server was put back: by the newer number, with the
+  /// pictures it had, and named by it in what names it. `read` says whether a
+  /// message was read. Safe to repeat.
+  once(place: Place, channel: number, from: number, read: (m: KeptMessage) => boolean): Promise<void> {
+    return this.run("keep a message once", async () => {
+      await this.follow();
+      const { where, root } = place;
+      const all: KeptMessage[] = [];
+      await this.eachRow(IDBKeyRange.bound([where, root, channel, from], [where, root, channel, []]), (_, m) => m && all.push(m));
+      const newest = new Map(all.filter((m) => m.ref).map((m) => [m.ref!, m]));
+      const olds = all.filter((m) => m.ref && isSentAgain(m, newest.get(m.ref)!));
+      if (olds.length === 0) return;
+      const went = new Set(olds);
+      const of = new Map<string, KeptMessage[]>();
+      for (const old of olds) of.set(old.ref!, [...(of.get(old.ref!) ?? []), old]);
+      const threads = new Map(olds.filter((m) => m.hash).map((m) => [`${m.id}:${m.hash}`, m]));
+      const key = (m: KeptMessage): Key => [where, root, channel, m.id];
+      const puts: (Keeping & { from?: Key })[] = [];
+      for (const m of all) {
+        if (went.has(m)) continue;
+        let keep = m;
+        let had: Key | undefined;
+        if (newest.get(m.ref ?? "") === m) {
+          for (const old of of.get(m.ref!) ?? []) {
+            keep = { ...keep, ...takenOver(keep, old, read(old)) };
+            if (old.attachments.length > 0 && m.attachments.length > 0) had = key(old);
+          }
+        }
+        for (const old of [...(of.get(m.targetRef ?? "") ?? []), ...(m.thread ? [threads.get(`${m.thread.id}:${m.thread.hash}`)] : [])]) {
+          if (old) keep = namingNow(keep, old, newest.get(old.ref!)!);
+        }
+        if (keep !== m) puts.push({ place, keep, ...(had ? { from: had } : {}) });
+      }
+      await (await this.keepNow(puts, olds.map(key)))();
+    });
+  }
+
+  /// The newest `count` messages of `channel` from before its numbers last
+  /// jumped by `by` or more; none where they never did.
+  async beforeJump(place: Place, channel: number, by: number, count: number): Promise<KeptMessage[]> {
+    return this.run("look for messages from before a restore", async () => {
+      const { where, root } = place;
+      const range = IDBKeyRange.bound([where, root, channel], [where, root, channel, []]);
+      const keys = await transaction(this.db, "readonly", (tx) => request<IDBValidKey[]>(tx.objectStore(MESSAGES).getAllKeys(range)));
+      const ids = keys.map((k) => (k as Key)[3]);
+      const at = ids.findLastIndex((id, i) => i > 0 && id - ids[i - 1] >= by);
+      if (at < 0) return [];
+      const found: KeptMessage[] = [];
+      const from = ids[Math.max(at - count, 0)];
+      await this.eachRow(IDBKeyRange.bound([where, root, channel, from], [where, root, channel, ids[at - 1]]), (_, m) => m && found.push(m));
+      return found;
+    });
+  }
+
+  /// The channels messages are kept of at any of `places`.
+  channelsOf(places: Place[]): Promise<number[]> {
+    return this.run("look which channels messages are of", async () => {
+      const found = new Set<number>();
+      for (const { where, root } of places) await this.eachRow(IDBKeyRange.bound([where, root], [where, root, []]), (k) => found.add(k[2]));
+      return [...found];
+    });
+  }
+
+  /// Gives `each` the rows in `range`, some at a time, with null for one
+  /// that doesn't open.
+  private async eachRow(range: IDBKeyRange, each: (k: Key, m: KeptMessage | null) => void) {
+    for (let from: IDBKeyRange = range; ; ) {
+      const rows = await readAll<Row>(this.db, MESSAGES, from, REKEY_BATCH);
+      const opened = new Map((await openKeyed(this.key, rows, this.older)).map(({ k, message }) => [JSON.stringify(k), message]));
+      for (const { k } of rows) each(k, opened.get(JSON.stringify(k)) ?? null);
+      if (rows.length < REKEY_BATCH) return;
+      from = IDBKeyRange.bound(rows[rows.length - 1].k, range.upper, true, range.upperOpen);
+    }
   }
 
   /// Drops the kept message `id` of `channel`: one deleted for everyone.
@@ -4102,6 +4799,14 @@ export class History {
   /// reactions naming it (by id and ref): its edits hold its newer text.
   dropAnswered(place: Place, channel: number, id: number) {
     this.hand([{ place, channel, drop: id, answers: true }]);
+  }
+
+  /// As `dropAnswered`, with the replies in its thread and what names those;
+  /// `went` hears which replies were kept.
+  dropThread(place: Place, channel: number, id: number, went: (replies: number[]) => void) {
+    const each: Dropping = { place, channel, drop: id, answers: true, replies: true };
+    this.threads.set(each, went);
+    this.hand([each]);
   }
 
   /// Leaves of the kept message `id` only its place (`emptied`), and drops
@@ -4137,11 +4842,17 @@ export class History {
       /// itself has aged out, anything naming its id goes: a row whose ref
       /// matches no kept message is never shown.
       const naming = new Map<number, string | undefined>();
+      const threads = new Map<number, number[]>();
       for (const each of its) {
         const id = removes(each);
         const m = kept.get(id);
         if ("drop" in each) {
           if (each.answers) naming.set(id, m?.ref ?? naming.get(id));
+          if (each.replies) {
+            const replies = threads.get(id) ?? [];
+            threads.set(id, replies);
+            told.push(() => this.threads.get(each)?.(replies));
+          }
           going.add(id);
           kept.delete(id);
           continue;
@@ -4153,11 +4864,19 @@ export class History {
         emptying.add(id);
         kept.set(id, emptied(m, each.hidden));
       }
-      // Edits and reactions come after the message they name.
+      // Edits and reactions come after the message they name, and replies
+      // after the one that began their thread.
       let after: Key | null = naming.size > 0 ? at([...naming.keys()].reduce((least, id) => Math.min(least, id))) : null;
       while (after) {
         const rows: Row[] = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.bound(after, at(Infinity), true), REKEY_BATCH);
         for (const m of await this.open(rows)) {
+          const replies = m.thread && threads.get(m.thread.id);
+          if (replies) {
+            going.add(m.id);
+            naming.set(m.id, m.ref);
+            replies.push(m.id);
+            continue;
+          }
           const target = m.edit?.target ?? m.reaction?.target;
           if (target === undefined || !naming.has(target)) continue;
           const ref = naming.get(target);
@@ -4171,10 +4890,10 @@ export class History {
     const rows = await Promise.all(
       left.map(async ({ k, message }): Promise<Writing> => {
         const sealed = await seal(this.key, message, k);
-        return { k, t: filedAt(message.serverTime), ...sealed, n: sealed.data.byteLength + 64, ...noted(message), bare: true };
+        return { k, t: filedAt(message.serverTime), ...sealed, n: sealed.data.byteLength + 64, ...noted(message), bare: true, entry: entryOf(message) };
       }),
     );
-    const { dropped } = rows.length + gone.length > 0 ? await this.put(rows, gone) : { dropped: [] };
+    const { dropped } = rows.length + gone.length > 0 ? await this.put(rows, gone, { deleted: true }) : { dropped: [] };
     return async () => {
       for (const tell of told) tell();
       await this.index.added(left.map((each) => ({ ...each, replaced: true })));
@@ -4290,6 +5009,7 @@ export class History {
       await this.checkGeneration(tx);
       const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
       let bytes = await bytesIn(meta);
+      const forums = this.indexes(tx);
       /// The row of `id`, where it is still as read: another tab may have
       /// deleted it, or kept it or a reply to it since.
       const still = async (id: number) => {
@@ -4305,6 +5025,7 @@ export class History {
         if (!row) continue;
         bytes -= row.n;
         store.delete(row.k);
+        forums.note(row.k, null, true);
         if (row.due !== undefined) meta.delete([DUE, row.due, ...row.k]);
         for (const link of linksOf(byId.get(id)!)) meta.delete(key(link, id));
         for (const kind of [NAMES, ANSWERS, FILE, FILES]) meta.delete(linkRange(kind, row.k));
@@ -4315,6 +5036,7 @@ export class History {
         if (!old) continue;
         bytes += row.n - old.n;
         store.put(row);
+        forums.note(row.k, entryOf(message));
         if (!message.replies) meta.delete(key([ANSWERS, id, 0], id));
         if (places.has(id)) for (const kind of [FILE, FILES]) meta.delete(linkRange(kind, row.k));
         if (places.has(id)) expired.left.push(message);
@@ -4324,6 +5046,7 @@ export class History {
         const row = await request<Row | undefined>(store.get(at(key[5])));
         if (row?.due !== key[1] && !moved.has(key[5])) meta.delete(key);
       }
+      bytes += await forums.settle();
       countBytes(meta, bytes);
     });
     // Made again from what is kept now, without the words of either.
@@ -4349,9 +5072,8 @@ export class History {
     return strays(await this.open(rows.filter((r) => r !== undefined)), last).map((m) => m.id);
   }
 
-  /// Notes what names what in `channel`, unless that is noted: an app from
-  /// before messages disappeared may have kept some of it since. It wrote no
-  /// time either beside a message it kept again. In parts, each in its turn;
+  /// Notes what names what in `channel`, and when each goes, unless that is
+  /// noted. In parts, each in its turn;
   /// `from`: after which message, where that is known.
   private link(place: Place, channel: number, from: number | null = null): Promise<void> {
     const name = channelName(place, channel);
@@ -4374,8 +5096,7 @@ export class History {
     this.linkAgain.delete(channelName(place, channel));
     return transaction(this.db, "readonly", async (tx) => {
       const meta = tx.objectStore(META);
-      const [bytes, was, linked] = await Promise.all([BYTES, NOTED, [LINKED, place.where, place.root, channel]].map((k) => request<unknown>(meta.get(k))));
-      if (linked && bytes === was) return null;
+      if (await request<unknown>(meta.get([LINKED, place.where, place.root, channel]))) return null;
       // What names a message that disappears comes after it.
       const ids = (await dueKeys(tx, Infinity)).filter((k) => k[2] === place.where && k[3] === place.root && k[4] === channel).map((k) => k[5]);
       return ids.length > 0 ? ids.reduce((least, id) => Math.min(least, id)) - 1 : null;
@@ -4402,7 +5123,6 @@ export class History {
         await note(store, meta, { ...row, ...say }, linksOf(m));
       }
       if (more || again) return;
-      countBytes(meta, await bytesIn(meta));
       meta.put(true, [LINKED, place.where, place.root, channel]);
     });
     return more ? rows[rows.length - 1].k[3] : again ? this.unlinked(place, channel) : null;
@@ -4515,6 +5235,12 @@ export class History {
     this.failed = this.failed.filter((each) => this.unkept.has(each));
     this.run("forget messages", async () => {
       await this.follow();
+      // First: with an index, each message is taken out of that one by one.
+      await transaction(this.db, "readwrite", async (tx) => {
+        await this.checkGeneration(tx);
+        const meta = tx.objectStore(META);
+        countBytes(meta, (await bytesIn(meta)) - (await dropForums(meta, IDBKeyRange.bound([FORUM, where], [FORUM, where, []]))));
+      });
       await this.remove(IDBKeyRange.bound([where], [where, []]));
       await transaction(this.db, "readwrite", async (tx) => {
         await this.checkGeneration(tx);
@@ -4541,6 +5267,7 @@ export class History {
         tx.objectStore(MESSAGES).clear();
         countBytes(meta, 0);
         for (const kind of [DUE, NAMES, ANSWERS, LINKED, TIMED, FILE, FILES]) meta.delete(IDBKeyRange.bound([kind], [kind, []]));
+        await dropForums(meta, FORUMS_ALL);
         meta.put(signIn, SIGN_IN);
         // It may name a lock that went with that account.
         if (this.generation === null) meta.delete(GENERATION);
@@ -4548,6 +5275,7 @@ export class History {
         // That they are still to go is forgotten next.
       }, "strict");
       this.signIn = signIn;
+      this.crowded.clear();
       await this.index.clear(signIn);
     });
   }
@@ -4585,7 +5313,7 @@ export class History {
 
   /// Up to `count` messages of `channel` kept at `place` before message
   /// `before`, and whether more are kept before those.
-  earlier(place: Place, channel: number, before: number, count: number): Promise<{ messages: KeptMessage[]; more: boolean }> {
+  earlier(place: Place, channel: number, before: number, count: number): Promise<Page> {
     return this.run("read messages", async () => {
       const range = IDBKeyRange.bound([place.where, place.root, channel], [place.where, place.root, channel, before], false, true);
       await this.linkOver(place, channel);
@@ -4595,7 +5323,7 @@ export class History {
         if (its) return { ...(await this.within(tx, range, count, true, its)), hidden };
         return { ...(await this.last(tx, range, count)), hidden };
       });
-      return { messages: await this.shown(rows, hidden), more };
+      return { messages: await this.shown(rows, hidden), more, end: rows[0]?.k[3] };
     });
   }
 
@@ -4613,9 +5341,10 @@ export class History {
   /// Up to `count` messages of `channel` kept at `place` after message
   /// `after` and before message `before`, oldest first, and whether more
   /// are kept between those and `before`.
-  later(place: Place, channel: number, after: number, before: number, count: number): Promise<{ messages: KeptMessage[]; more: boolean }> {
+  later(place: Place, channel: number, after: number, before: number, count: number): Promise<Page> {
     return this.run("read messages", async () => {
-      if (after + 1 >= before) return { messages: [], more: false };
+      // One may be kept beside the number `after`.
+      if (after >= before) return { messages: [], more: false };
       const range = IDBKeyRange.bound([place.where, place.root, channel, after], [place.where, place.root, channel, before], true, true);
       return this.first(place, channel, range, count);
     });
@@ -4623,7 +5352,7 @@ export class History {
 
   /// The first `count` messages of `range` in `channel`, and whether there
   /// are more.
-  private async first(place: Place, channel: number, range: IDBKeyRange, count: number): Promise<{ messages: KeptMessage[]; more: boolean }> {
+  private async first(place: Place, channel: number, range: IDBKeyRange, count: number): Promise<Page> {
     await this.linkOver(place, channel);
     const { rows, more, hidden } = await transaction(this.db, "readonly", async (tx) => {
       const hidden = await this.hidden(tx, place, channel);
@@ -4632,7 +5361,7 @@ export class History {
       const rows = await request<Row[]>(tx.objectStore(MESSAGES).getAll(range, count + 1));
       return { rows: rows.slice(0, count), more: rows.length > count, hidden };
     });
-    return { messages: await this.shown(rows, hidden), more };
+    return { messages: await this.shown(rows, hidden), more, end: rows.at(-1)?.k[3] };
   }
 
   /// The messages `ids` of `channel` that are kept at `place`.
@@ -4694,6 +5423,384 @@ export class History {
     });
   }
 
+  // -- Forums and threads --------------------------------------------------------
+
+  /// Up to `count` posts of the forum `channel` after `after`, the one last
+  /// written in first, and from where to go on; null where there are no more.
+  /// While older messages are still to be looked through, the posts that surely
+  /// come next, maybe none, after one part of those.
+  async posts(place: Place, channel: number, after: Cursor | null, count: number): Promise<SomePosts & { next: Cursor | null; partial: boolean }> {
+    for (let took = false; ; took = true) {
+      const page = await this.run("read posts", async () => {
+        await this.linkOver(place, channel);
+        return this.readIndex(place, channel, async (index, tx, { from, time }) => {
+          const { posts, more } = await index.page(after, count);
+          const partial = from !== null;
+          // One written in before all that was taken in may still be missing.
+          const sure = partial ? posts.filter(([at]) => at > time) : posts;
+          if (sure.length < count && partial && !took) return null;
+          const read: Cursor = [time, Infinity];
+          const last = sure.at(-1) ?? null;
+          let next = more ? last : null;
+          if (partial) next = sure.length === count ? last : after && isBefore(read, after) ? after : read;
+          return { ...(await this.listed(index, tx, place, channel, sure.map(([, id]) => id), from)), next, partial };
+        });
+      });
+      if (page) {
+        this.takeRest(place, channel);
+        return { ...(await this.openPosts(page)), next: page.next, partial: page.partial, total: page.total };
+      }
+      await this.run("look through a forum", () => this.takePart(place, channel));
+    }
+  }
+
+  /// Those of the posts `ids` that are kept and listed.
+  async somePosts(place: Place, channel: number, ids: number[]): Promise<SomePosts> {
+    const page = await this.run("read posts", () =>
+      this.readIndex(place, channel, (index, tx, { from }) => this.listed(index, tx, place, channel, ids, from)),
+    );
+    return page ? { ...(await this.openPosts(page)), total: page.total } : { posts: [], changes: [], total: null };
+  }
+
+  /// The replies kept in the thread under message `root` of `channel`.
+  inThread(place: Place, channel: number, root: ThreadRef): KeptReplies {
+    const thread = threadOf(root);
+    const through = async (from: number) => {
+      const there = async () => (await this.readIndex(place, channel, async (_, __, at) => at.from === null || at.from <= Math.max(from, root.id))) ?? false;
+      while (await this.run("look through a channel", async () => !(await there()) && (await this.takePart(place, channel))));
+    };
+    /// `last`: those before the first looked through are left out, as some may
+    /// still be missing between them.
+    const page = async (after: number, before: number, count: number, last: boolean): Promise<Page | null> => {
+      const read = await this.run("read a thread", () =>
+        this.readIndex(place, channel, async (index, _, { from }) => {
+          const deeper = last && from !== null && from > root.id;
+          const above = deeper ? Math.max(after, from - 1) : after;
+          const { ids, more } = above < before ? await index.replies(thread, above, before, count, last) : { ids: [], more: true };
+          return { ids, more: more || deeper, deeper, changes: await index.changesOf(ids) };
+        }),
+      );
+      if (!read) return null;
+      const replies = new Set(read.ids);
+      const found = await this.some(place, channel, [...read.ids, ...read.changes]);
+      return { messages: found.filter((m) => replies.has(m.id)), changes: found.filter((m) => !replies.has(m.id)), more: read.more, deeper: read.deeper, end: read.ids.at(last ? 0 : -1) };
+    };
+    const none: Page = { messages: [], changes: [], more: false };
+    return {
+      some: (_, __, ids) => this.some(place, channel, ids),
+      // Maybe none, with more to come, after one part of those not looked
+      // through yet.
+      earlier: async (_, __, before, count) => {
+        let read = await page(0, before, count, true);
+        if (!read || (read.deeper && read.messages.length < count)) {
+          await this.run("look through a channel", () => this.takePart(place, channel));
+          read = await page(0, before, count, true);
+        }
+        if (read?.deeper || !this.compared.has(channelName(place, channel))) this.takeRest(place, channel, root.id);
+        return read ?? none;
+      },
+      later: async (_, __, after, before, count) => (after < before ? await page(after, before, count, false) : null) ?? none,
+      // At least one where some may be missing still.
+      count: async (_, __, before, after = 0) =>
+        after >= before
+          ? 0
+          : ((await this.run("count replies", () =>
+              this.readIndex(place, channel, async (index, _, { from }) =>
+                Math.max(await index.count(thread, Math.max(after, 0), before), from !== null && from > Math.max(after, root.id) && before > root.id ? 1 : 0),
+              ),
+            )) ?? (before > root.id ? 1 : 0)),
+      through,
+      idAt: async (_, __, rank) => {
+        const read = await this.run("find a reply", () => this.readIndex(place, channel, (index) => index.replies(thread, 0, Infinity, rank + 1, false)));
+        return read?.ids[rank] ?? null;
+      },
+    };
+  }
+
+  /// Takes over what the server says of the replies to posts, and those of
+  /// them into the index that are kept and weren't looked through yet; answers
+  /// those of which it is news.
+  told(place: Place, channel: number, posts: Told[]): Promise<number[]> {
+    return this.run("note how many replies posts have", async () => {
+      const crowded = await this.inMemory(place, channel);
+      if (crowded) return crowded.told(posts);
+      const missing = await this.readIndex(place, channel, async (index, _, { from }) => {
+        const has = await Promise.all(posts.map(({ id }) => from === null || id >= from || index.has(id)));
+        return posts.filter((_, i) => !has[i]).map((p) => p.id);
+      });
+      const older = missing?.length ? [...(await this.found(place, channel, missing)).values()] : [];
+      const entries = older.map((m) => ({ id: m.id, entry: entryOf(m) }));
+      return transaction(this.db, "readwrite", async (tx) => {
+        await this.checkGeneration(tx);
+        const meta = tx.objectStore(META);
+        const index = await this.indexes(tx).of([place.where, place.root, channel, 0]);
+        if (!index) return posts.map((p) => p.id);
+        await index.takeIn(await stillKept(tx, place, channel, entries));
+        const news = await index.told(posts);
+        if (index.grown) countBytes(meta, (await bytesIn(meta)) + index.grown * ENTRY);
+        return news;
+      }).catch((error: unknown) => {
+        if (!isFull(error)) throw error;
+        // The page shows them all the same, and the server says so again.
+        return posts.map((p) => p.id);
+      });
+    });
+  }
+
+  /// The indexes of the channels a transaction changes.
+  private indexes(tx: IDBTransaction) {
+    const meta = tx.objectStore(META);
+    const found = new Map<string, Promise<PostIndex | null>>();
+    const noted = new Map<string, { k: Key; all: Map<number, Change> }>();
+    const fewer = (name: string, index: PostIndex) => {
+      if (index.fewer.size === 0) return;
+      const [where, root, channel] = JSON.parse(name) as [string, string, number];
+      this.fewer({ where, root }, channel, new Set(index.fewer));
+      index.fewer.clear();
+    };
+    /// That of the channel key `k` is of; null for one without.
+    const of = ([where, root, channel]: Key) => {
+      const name = channelName({ where, root }, channel);
+      let index = found.get(name);
+      if (!index) {
+        index = forumAt(meta, where, root, channel).then((forum) => {
+          if (!forum) return null;
+          const index = PostIndex.onDisk(meta, forum.no);
+          tx.addEventListener("complete", () => fewer(name, index));
+          return index;
+        });
+        found.set(name, index);
+      }
+      return index;
+    };
+    return {
+      of,
+      /// Notes what became of the message at `k`, for `settle`.
+      note: (k: Key, entry: Entry | null, deleted = false) => {
+        const name = channelName({ where: k[0], root: k[1] }, k[2]);
+        const its = noted.get(name);
+        if (its) its.all.set(k[3], { entry, deleted });
+        else noted.set(name, { k, all: new Map([[k[3], { entry, deleted }]]) });
+      },
+      /// Changes the indexes by what was noted: the last step of each
+      /// transaction that notes anything. Answers how many bytes that takes.
+      settle: async () => {
+        let bytes = 0;
+        for (const [name, { k, all }] of noted) {
+          const index = await of(k);
+          const had = index?.grown ?? 0;
+          await index?.change(all);
+          bytes += ((index?.grown ?? 0) - had) * ENTRY;
+          const crowded = this.crowded.get(name);
+          if (!crowded) continue;
+          // Once it is so on the disk.
+          tx.addEventListener("complete", () => {
+            this.crowding = this.crowding
+              .then(() => crowded.change(all))
+              .then(() => fewer(name, crowded))
+              .catch(() => this.crowded.delete(name));
+          });
+        }
+        noted.clear();
+        return bytes;
+      },
+    };
+  }
+
+  /// The index of `channel` where the disk has no room for it, if there is one:
+  /// made anew where another tab changed what is kept.
+  private async inMemory(place: Place, channel: number): Promise<PostIndex | null> {
+    const name = channelName(place, channel);
+    const crowded = this.crowded.get(name);
+    if (!crowded) return null;
+    await this.crowding;
+    const kept = await transaction(this.db, "readonly", (tx) => request<number>(tx.objectStore(MESSAGES).count(channelRange(place, channel))));
+    return kept === (await crowded.size()) ? crowded : this.remember(place, channel);
+  }
+
+  /// Makes the index of `channel` in memory.
+  private async remember(place: Place, channel: number): Promise<PostIndex> {
+    const all = new Map<number, Change>();
+    await this.eachRow(channelRange(place, channel), (k, m) => all.set(k[3], { entry: m ? entryOf(m) : NOTHING }));
+    const index = PostIndex.inMemory();
+    await index.change(all);
+    this.crowded.set(channelName(place, channel), index);
+    return index;
+  }
+
+  private async readIndex<T>(place: Place, channel: number, read: (index: PostIndex, tx: IDBTransaction, of: Pick<Forum, "from" | "time">) => Promise<T>): Promise<T | null> {
+    const crowded = await this.inMemory(place, channel);
+    return transaction(this.db, "readonly", async (tx) => {
+      if (crowded) return read(crowded, tx, { from: null, time: 0 });
+      const meta = tx.objectStore(META);
+      const forum = await forumAt(meta, place.where, place.root, channel);
+      return forum && read(PostIndex.onDisk(meta, forum.no), tx, forum);
+    });
+  }
+
+  /// The rows of posts `ids`, less what is over, with those of what changes
+  /// them.
+  private async listed(index: PostIndex, tx: IDBTransaction, place: Place, channel: number, ids: number[], from: number | null) {
+    const hidden = await this.hidden(tx, place, channel);
+    const gone = hidden.get(channel)?.gone;
+    const store = tx.objectStore(MESSAGES);
+    const row = (id: number) => request<Row | undefined>(store.get([place.where, place.root, channel, id]));
+    const [total, posts] = await Promise.all([
+      from === null ? index.total() : null,
+      Promise.all(
+        ids
+          .filter((id) => !gone?.has(id))
+          .map(async (id) => {
+            const of = await index.listed(id);
+            if (!of) return null;
+            // There may be more replies among those not looked through yet.
+            if (from !== null && from > id) of.here.of = Math.max(of.here.of, of.here.all + 1);
+            const [post, ...changes] = await Promise.all([id, ...of.changes.filter((id) => !gone?.has(id))].map(row));
+            return post ? { of, rows: [post, ...changes.filter((r) => r !== undefined)] } : null;
+          }),
+      ),
+    ]);
+    const all = posts.filter((p) => p !== null);
+    return { rows: all.flatMap((p) => p.rows), of: new Map(all.map((p) => [p.of.id, p.of])), hidden, total };
+  }
+
+  /// The posts among `rows`, in the order of `of`, and what changes them.
+  private async openPosts({ rows, of, hidden }: { rows: Row[]; of: Map<number, Listed>; hidden: Map<number, Hidden> }): Promise<Pick<SomePosts, "posts" | "changes">> {
+    const opened = await this.shown(rows, hidden);
+    const by = new Map(opened.map((m) => [m.id, m]));
+    const posts = [...of.values()].flatMap(({ id, replies, lastReplyAt, lastReply, here }) => {
+      const m = by.get(id);
+      return m ? [{ ...m, replies, lastReplyAt, lastReply, here }] : [];
+    });
+    return { posts, changes: opened.filter((m) => !of.has(m.id)) };
+  }
+
+  /// Takes the rest of a channel into its index, or what follows message
+  /// `down`, a part at a time, each in its turn. Once a start what is in it is
+  /// compared with what is kept first, whatever parted them.
+  private takeRest(place: Place, channel: number, down = 0) {
+    const name = channelName(place, channel);
+    const to = this.taking.get(name);
+    if (this.crowded.has(name)) return;
+    this.taking.set(name, Math.min(down, to ?? down));
+    if (to !== undefined) return;
+    void (async () => {
+      const left = () => this.readIndex(place, channel, async (_, __, { from }) => from !== null && from > this.taking.get(name)!);
+      if (!(await this.run("look through a forum", async () => (await this.parted(place, channel)) || (await left()) !== false))) return;
+      while (!this.ended && (await this.run("look through a forum", async () => (await left()) !== false && (await this.takePart(place, channel)))));
+      if (!this.ended) this.counted(place, channel);
+    })()
+      // Said by `run`; the next read tries again.
+      .catch(() => undefined)
+      .finally(() => this.taking.delete(name));
+  }
+
+  /// Whether the index of `channel` was of other messages than are kept: it is
+  /// dropped then.
+  private async parted(place: Place, channel: number): Promise<boolean> {
+    const name = channelName(place, channel);
+    if (this.compared.has(name)) return false;
+    this.compared.add(name);
+    const same = await transaction(this.db, "readonly", async (tx) => {
+      const meta = tx.objectStore(META);
+      const forum = await forumAt(meta, place.where, place.root, channel);
+      if (!forum) return true;
+      const from = forum.from ?? 0;
+      const all = IDBKeyRange.bound([place.where, place.root, channel, from], [place.where, place.root, channel, []]);
+      const [kept, known] = await Promise.all([request<number>(tx.objectStore(MESSAGES).count(all)), PostIndex.onDisk(meta, forum.no).size(from)]);
+      return kept === known;
+    });
+    if (same) return false;
+    console.warn("moose: a channel's index wasn't of the messages kept, and is made anew");
+    await transaction(this.db, "readwrite", async (tx) => {
+      await this.checkGeneration(tx);
+      const meta = tx.objectStore(META);
+      countBytes(meta, (await bytesIn(meta)) - (await dropForums(meta, IDBKeyRange.only([FORUM, place.where, place.root, channel]))));
+    });
+    return true;
+  }
+
+  /// Takes the newest messages of a channel that aren't in its index into it;
+  /// answers whether there are more.
+  private async takePart(place: Place, channel: number): Promise<boolean> {
+    const { where, root } = place;
+    const at = (id: number): Key => [where, root, channel, id];
+    try {
+      if (await this.inMemory(place, channel)) return false;
+      if (this.roomless) throw new DOMException("No room for an index", "QuotaExceededError");
+      const forum =
+        (await transaction(this.db, "readonly", (tx) => forumAt(tx.objectStore(META), where, root, channel))) ??
+        // From here on every tab takes in what it writes.
+        (await transaction(this.db, "readwrite", async (tx) => {
+          await this.checkGeneration(tx);
+          return (await forumAt(tx.objectStore(META), where, root, channel)) ?? newForum(tx.objectStore(META), where, root, channel);
+        }));
+      if (forum.from === null) return false;
+      const range = IDBKeyRange.bound([where, root, channel], at(forum.from), false, true);
+      const { rows, more } = await transaction(this.db, "readonly", (tx) => this.last(tx, range, TAKEN));
+      const opened = new Map((await this.open(rows)).map((m) => [m.id, entryOf(m)]));
+      const found = rows.map(({ k }) => ({ id: k[3], entry: opened.get(k[3]) ?? NOTHING }));
+      const here = new Set(found.map(({ id }) => id));
+      const further = new Set(found.map(({ entry }) => repliesTo(entry)).filter((id) => id !== undefined && !here.has(id)) as number[]);
+      const older = [...(await this.found(place, channel, [...further])).values()];
+      const first = rows[0];
+      await transaction(this.db, "readwrite", async (tx) => {
+        await this.checkGeneration(tx);
+        const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
+        const now = await forumAt(meta, where, root, channel);
+        // Another tab took these in, or all of it went.
+        if (now?.no !== forum.no || now.from !== forum.from) return;
+        const iv = new Map((first ? await request<Row[]>(store.getAll(IDBKeyRange.bound(first.k, rows[rows.length - 1].k))) : []).map((row) => [row.k[3], row.iv]));
+        const was = new Map(rows.map((row) => [row.k[3], row.iv]));
+        const same = found.filter(({ id }) => iv.has(id) && sameBytes(iv.get(id)!, was.get(id)!));
+        const index = PostIndex.onDisk(meta, forum.no);
+        await index.takeIn(same, new Map(older.map((m) => [m.id, entryOf(m)])));
+        const bytes = (await bytesIn(meta)) + index.grown * ENTRY;
+        if (bytes > this.limit) {
+          this.roomless = true;
+          throw new DOMException("No room for an index", "QuotaExceededError");
+        }
+        countBytes(meta, bytes);
+        meta.put({ no: forum.no, from: more ? first.k[3] : null, time: first?.t ?? 0 } satisfies Forum, [FORUM, where, root, channel]);
+      });
+      return more;
+    } catch (error) {
+      if (!isFull(error)) throw error;
+      // The browser's own limit: pictures can be fetched again.
+      if (!this.roomless && !isDiskFull(error) && (await this.dropFiles())) return true;
+      await this.remember(place, channel);
+      return false;
+    }
+  }
+
+  /// The posts that `rows` reply to and that aren't in their forum's index
+  /// yet, as it isn't whole.
+  private async untaken(rows: Writing[]): Promise<{ k: Key; entry: Entry }[]> {
+    const wanted = new Map<string, Key>();
+    for (const { k, entry } of rows) {
+      const post = repliesTo(entry);
+      if (post === undefined) continue;
+      const of: Key = [k[0], k[1], k[2], post];
+      wanted.set(JSON.stringify(of), of);
+    }
+    if (wanted.size === 0) return [];
+    const found = await transaction(this.db, "readonly", async (tx) => {
+      const [store, meta] = [tx.objectStore(MESSAGES), tx.objectStore(META)];
+      const forums = new Map<string, Forum | null>();
+      const all: Row[] = [];
+      for (const k of wanted.values()) {
+        const name = channelName({ where: k[0], root: k[1] }, k[2]);
+        if (!forums.has(name)) forums.set(name, await forumAt(meta, k[0], k[1], k[2]));
+        const from = forums.get(name)?.from;
+        if (from == null || k[3] >= from) continue;
+        const row = await request<Row | undefined>(store.get(k));
+        if (row) all.push(row);
+      }
+      return all;
+    });
+    return (await openKeyed(this.key, found, this.older)).map(({ k, message }) => ({ k, entry: entryOf(message) }));
+  }
+
   private run<T>(what: string, job: () => Promise<T>): Promise<T> {
     const done = this.work.then(job);
     this.work = done.catch((error: unknown) => {
@@ -4715,8 +5822,14 @@ export class History {
   /// Deletes `gone` and puts `rows`, then drops the oldest while more than the limit is kept.
   /// Where the browser's own quota is reached first, the oldest tenth goes
   /// and the write is tried once more. Answers the rows that replaced one
-  /// kept under their key (as JSON) and the keys of those dropped.
-  private async put(rows: Writing[], gone: Key[] = [], retried = false): Promise<{ replaced: Set<string>; dropped: Key[] }> {
+  /// kept under their key (as JSON) and the keys of those dropped. `deleted`:
+  /// those `gone` were deleted, not moved; `older`: posts from further back
+  /// that forums' indexes need first.
+  private async put(
+    rows: Writing[],
+    gone: Key[],
+    { deleted = false, older = [], retried = false }: { deleted?: boolean; older?: { k: Key; entry: Entry }[]; retried?: boolean },
+  ): Promise<{ replaced: Set<string>; dropped: Key[] }> {
     const replaced = new Set<string>();
     const dropped: Key[] = [];
     try {
@@ -4725,14 +5838,28 @@ export class History {
         const store = tx.objectStore(MESSAGES);
         const meta = tx.objectStore(META);
         let bytes = await bytesIn(meta);
+        const forums = this.indexes(tx);
+        const first = new Map<PostIndex | null, { id: number; entry: Entry }[]>();
+        for (const { k, entry } of older) {
+          const forum = await forums.of(k);
+          first.set(forum, [...(first.get(forum) ?? []), { id: k[3], entry }]);
+        }
+        for (const [forum, found] of first) {
+          await forum?.takeIn(found);
+          bytes += (forum?.grown ?? 0) * ENTRY;
+        }
+        const going = new Set(gone.map((k) => JSON.stringify(k)));
+        const carried = new Map<string, Picture[]>();
+        for (const { from } of rows) if (from && going.has(JSON.stringify(from))) carried.set(JSON.stringify(from), await picturesOf(meta, from));
         for (const k of gone) {
           for (const kind of [FILE, FILES]) meta.delete(linkRange(kind, k));
           const old = await request<Row | undefined>(store.get(k));
           if (!old) continue;
           bytes -= old.n;
           store.delete(k);
+          forums.note(k, null, deleted);
         }
-        for (const { links = [], bare, ...row } of rows) {
+        for (const { links = [], bare, from, entry = NOTHING, ...row } of rows) {
           const old = await request<Row | undefined>(store.get(row.k));
           if (old && bare) for (const kind of [FILE, FILES]) meta.delete(linkRange(kind, row.k));
           if (old) replaced.add(JSON.stringify(row.k));
@@ -4745,6 +5872,18 @@ export class History {
             this.linkAgain.add(channelName({ where: row.k[0], root: row.k[1] }, row.k[2]));
           }
           await note(store, meta, row, links);
+          forums.note(row.k, entry);
+          if (!from) continue;
+          for (const { index, of, sealed } of carried.get(JSON.stringify(from)) ?? (await picturesOf(meta, from))) {
+            meta.put(sealed, [FILE, ...row.k, index] satisfies FileKey);
+            meta.put({ ...of, iv: row.iv }, [FILES, ...row.k, index] satisfies FileKey);
+          }
+        }
+        bytes += await forums.settle();
+        if (bytes > this.limit) {
+          // Indexes can be made again, messages can't.
+          bytes -= await dropForums(meta, FORUMS_ALL);
+          this.roomless = true;
         }
         bytes = await this.dropOldest(store, bytes, this.limit, dropped);
         countBytes(meta, bytes);
@@ -4755,12 +5894,12 @@ export class History {
     } catch (error) {
       // Once for what is tried again and again: where something else fills
       // the disk, each time would cost another tenth.
-      if (retried || !isFull(error)) throw error;
+      if (retried || !isFull(error) || isDiskFull(error)) throw error;
       // Pictures can be fetched again, messages can't.
-      if (await this.dropFiles()) return this.put(rows, gone);
+      if ((await this.dropFiles()) || (await this.dropIndexes())) return this.put(rows, gone, { deleted, older });
       if (this.failures > 0) throw error;
       const freed = await this.dropOldestTenth();
-      const again = await this.put(rows, gone, true);
+      const again = await this.put(rows, gone, { deleted, older, retried: true });
       return { replaced: again.replaced, dropped: [...freed, ...again.dropped] };
     }
   }
@@ -4781,17 +5920,19 @@ export class History {
   /// most `limit`, adding their keys to `dropped`; answers the bytes left.
   private async dropOldest(store: IDBObjectStore, bytes: number, limit: number, dropped: Key[]): Promise<number> {
     if (bytes <= limit) return bytes;
+    const forums = this.indexes(store.transaction);
     let cursor = await request<IDBCursorWithValue | null>(store.index("t").openCursor());
     while (cursor && bytes > limit) {
       const row = cursor.value as Row;
       bytes -= row.n;
       dropped.push(row.k);
       for (const kind of [FILE, FILES]) store.transaction.objectStore(META).delete(linkRange(kind, row.k));
+      forums.note(row.k, null);
       cursor.delete();
       cursor.continue();
       cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
     }
-    return bytes;
+    return bytes + (await forums.settle());
   }
 
   /// Written through to the disk, as the account counts it as done; nothing
@@ -4805,57 +5946,21 @@ export class History {
     await transaction(this.db, "readwrite", async (tx) => {
       await this.checkGeneration(tx);
       const meta = tx.objectStore(META);
+      const forums = this.indexes(tx);
       let bytes = await bytesIn(meta);
       let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(range));
       while (cursor) {
-        bytes -= (cursor.value as Row).n;
+        const { k, n } = cursor.value as Row;
+        bytes -= n;
+        forums.note(k, null);
         cursor.delete();
         cursor.continue();
         cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
       }
+      bytes += await forums.settle();
       countBytes(meta, bytes);
       for (const kind of [FILE, FILES]) meta.delete(files(kind));
     }, "strict");
-  }
-
-  /// Whether messages of `place` are kept that disappear.
-  async hasTimed(place: Place): Promise<boolean> {
-    const due = await this.run("look for messages that disappear", () => transaction(this.db, "readonly", (tx) => dueKeys(tx, Infinity)));
-    return due.some((k) => k[2] === place.where && k[3] === place.root);
-  }
-
-  /// The newest messages of `channel` that a version which knows no times
-  /// kept, and which may have one: their server says so where it still has
-  /// them. None once they were `asked` for.
-  untimed(place: Place, channel: number): Promise<number[]> {
-    const from = [place.where, place.root, channel];
-    return this.run("look for messages kept without their time", async () => {
-      const rows = await transaction(this.db, "readonly", async (tx) => {
-        const rows: Row[] = [];
-        if (await request(tx.objectStore(META).get([TIMED, ...from]))) return rows;
-        let cursor = await request<IDBCursorWithValue | null>(tx.objectStore(MESSAGES).openCursor(IDBKeyRange.bound(from, [...from, []]), "prev"));
-        while (cursor && rows.length < TIMED_MOST) {
-          const row = cursor.value as Row;
-          if (row.t < TIMED_SINCE) break;
-          if (row.due === undefined && !row.left) rows.push(row);
-          cursor.continue();
-          cursor = await request<IDBCursorWithValue | null>(cursor.request as IDBRequest);
-        }
-        return rows;
-      });
-      // Every version since notes when it had a message.
-      return (await this.open(rows)).filter((m) => m.received === undefined && !m.deleted && !m.disappeared).map((m) => m.id).sort((a, b) => b - a);
-    });
-  }
-
-  /// Those of `untimed` were asked for.
-  asked(place: Place, channel: number): Promise<void> {
-    return this.run("note what was asked for", () =>
-      transaction(this.db, "readwrite", async (tx) => {
-        await this.checkGeneration(tx);
-        tx.objectStore(META).put(true, [TIMED, place.where, place.root, channel]);
-      }),
-    );
   }
 
   // -- Pictures ---------------------------------------------------------------
@@ -4947,6 +6052,19 @@ export class History {
     });
   }
 
+  /// Drops the index of every channel, which are kept in memory from here on;
+  /// answers whether there were any.
+  private dropIndexes(): Promise<boolean> {
+    this.roomless = true;
+    return transaction(this.db, "readwrite", async (tx) => {
+      await this.checkGeneration(tx);
+      const meta = tx.objectStore(META);
+      const freed = await dropForums(meta, FORUMS_ALL);
+      if (freed > 0) countBytes(meta, (await bytesIn(meta)) - freed);
+      return freed > 0;
+    });
+  }
+
   /// `dropFiles`, in its turn: for room that something else needs.
   makeRoom(): Promise<boolean> {
     return this.run("delete pictures", () => this.dropFiles());
@@ -4958,6 +6076,15 @@ async function filesIn(meta: IDBObjectStore): Promise<{ key: FileKey; of: KeptFi
   const range = IDBKeyRange.bound([FILES], [FILES, []]);
   const [keys, all] = await Promise.all([request<FileKey[]>(meta.getAllKeys(range)), request<KeptFile[]>(meta.getAll(range))]);
   return keys.map((key, i) => ({ key, of: all[i] }));
+}
+
+const FORUMS_ALL = IDBKeyRange.bound([FORUM], [FORUM, []]);
+const channelRange = ({ where, root }: Place, channel: number) => IDBKeyRange.bound([where, root, channel], [where, root, channel, []]);
+
+/// Those of `found` in `channel` that are kept still.
+async function stillKept(tx: IDBTransaction, { where, root }: Place, channel: number, found: { id: number; entry: Entry }[]) {
+  const keys = await Promise.all(found.map(({ id }) => request(tx.objectStore(MESSAGES).getKey([where, root, channel, id]))));
+  return found.filter((_, i) => keys[i] !== undefined);
 }
 
 const channelName = (place: Place, channel: number) => JSON.stringify([place.where, place.root, channel]);
@@ -4993,6 +6120,23 @@ const dueKeys = (tx: IDBTransaction, until: number) =>
   request<DueKey[]>(tx.objectStore(META).getAllKeys(IDBKeyRange.bound([DUE], [DUE, until, []])));
 
 const linkRange = (kind: string, k: Key) => IDBKeyRange.bound([kind, ...k], [kind, ...k, []]);
+/// The pictures kept of the message under `k`.
+interface Picture {
+  index: number;
+  of: KeptFile;
+  sealed: Uint8Array;
+}
+async function picturesOf(meta: IDBObjectStore, k: Key): Promise<Picture[]> {
+  const keys = (await request(meta.getAllKeys(linkRange(FILES, k)))) as FileKey[];
+  const all = await Promise.all(
+    keys.map(async (key) => {
+      const index = key[key.length - 1] as number;
+      const [of, sealed] = await Promise.all([request<KeptFile | undefined>(meta.get(key)), request<Uint8Array | undefined>(meta.get([FILE, ...k, index]))]);
+      return of && sealed ? [{ index, of, sealed }] : [];
+    }),
+  );
+  return all.flat();
+}
 /// What names the message kept under `k`.
 const linksTo = async (tx: IDBTransaction, k: Key) =>
   (await Promise.all([NAMES, ANSWERS].map((kind) => request<LinkKey[]>(tx.objectStore(META).getAllKeys(linkRange(kind, k)))))).flat();
@@ -5000,13 +6144,11 @@ const linksTo = async (tx: IDBTransaction, k: Key) =>
 /// The bytes all rows take, to be changed and counted anew (`countBytes`) in
 /// the same transaction.
 async function bytesIn(meta: IDBObjectStore): Promise<number> {
-  const [bytes, was] = await Promise.all([BYTES, NOTED].map((k) => request<number | undefined>(meta.get(k))));
-  if (bytes !== was) meta.delete(IDBKeyRange.bound([LINKED], [LINKED, []]));
-  return bytes ?? 0;
+  return (await request<number | undefined>(meta.get(BYTES))) ?? 0;
 }
 
 function countBytes(meta: IDBObjectStore, bytes: number) {
-  for (const k of [BYTES, NOTED]) meta.put(Math.max(0, bytes), k);
+  meta.put(Math.max(0, bytes), BYTES);
 }
 
 /// Opens `rows` with `key`, or `older` where there is one still, leaving out
@@ -5145,6 +6287,8 @@ export interface SearchHit {
   files: string[];
   /// The webhook it is a relayed post of, shown under that name.
   webhook?: number | null;
+  /// Of a webhook that is none here (`ChatMessage.webhookGone`).
+  webhookGone?: boolean;
   /// One's own message still on its way, or not sent, by its key
   /// (`PendingMessage.key`): shown, and so found, though not kept yet.
   pending?: { key: string; failed: boolean };
@@ -5166,8 +6310,7 @@ const STATE = "state";
 const PROGRESS = "progress";
 /// In `STATE`: the bytes the kept messages took (`BYTES`) when the index
 /// last took a change of them. Any other figure at the start means a
-/// change the index missed: the app closed between the two writes, or an
-/// app from before search ran.
+/// change the index missed: the app closed between the two writes.
 const SEEN = "seen";
 /// The messages a chunk of the index is made of when it is rebuilt; one
 /// added to grows to twice this before it is rebuilt in pieces.
@@ -5225,6 +6368,7 @@ function hitOf(where: string, m: KeptMessage): SearchHit {
     title: m.title ?? "",
     files: m.attachments.map((a) => a.name),
     ...(m.webhook != null ? { webhook: m.webhook } : {}),
+    ...(m.webhookGone ? { webhookGone: true } : {}),
   };
 }
 

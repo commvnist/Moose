@@ -13,7 +13,10 @@
 export interface HeldKey {
   key: string;
   recovery: string;
-  changes: string[];
+  /// The signed changes of recovery key that led to `recovery`. Left out where
+  /// what named the key says nothing of them, as a member's texts do: their
+  /// home's document has them.
+  changes?: string[];
 }
 
 /// What a member of a place says of themselves.
@@ -123,13 +126,23 @@ export class KeyChecks {
 
   constructor(private readonly hooks: Hooks) {}
 
-  /// Whether `held` and `seen` are one person's, by what the servers of
-  /// `domains` have of their key changes.
-  async judge(held: HeldKey, seen: HeldKey, domains: string[]): Promise<Verdict> {
+  /// Whether `held` and `seen`, both known at `address`, are one person's, by
+  /// what the servers of `domains` have of their key changes.
+  async judge(address: string, held: HeldKey, seen: HeldKey, domains: string[]): Promise<Verdict> {
     const statements: string[] = [];
     const none: string[] = [];
+    let unanswered = false;
+    if ((!held.changes || !seen.changes) && !this.settles(held, seen)) {
+      const home = await this.hooks.answer(address).then((a) => a.held, () => null);
+      // One that names a third key says nothing of the changes these two had.
+      unanswered = !home || (home.key !== held.key && home.key !== seen.key);
+      // Only the document of that very key, which it signed, speaks for it.
+      const whole = (one: HeldKey) => (one.changes || home?.key !== one.key ? one : { ...one, changes: home.changes });
+      [held, seen] = [whole(held), whole(seen)];
+    }
     for (let round = 0; round < MOST_ROUNDS; round++) {
       const compared = this.hooks.compare(held, seen, statements, none);
+      if (compared.is === "differs" && unanswered) return "unanswered";
       if (compared.is !== "unsettled") return compared.is;
       let failed = false;
       const had = statements.length + none.length;
@@ -142,9 +155,15 @@ export class KeyChecks {
         else none.push(key);
       }
       // One that is no statement of theirs leaves the same key wanted.
-      if (statements.length + none.length === had) return failed ? "unanswered" : "differs";
+      if (statements.length + none.length === had) return failed || unanswered ? "unanswered" : "differs";
     }
     return "differs";
+  }
+
+  /// Whether the two are one person's by themselves.
+  private settles(held: HeldKey, seen: HeldKey): boolean {
+    const { is } = this.hooks.compare(held, seen, [], []);
+    return is === "same" || is === "moved";
   }
 
   /// Holds what `from` shows for `address` against the one known there.
@@ -183,7 +202,7 @@ export class KeyChecks {
       const pair = JSON.stringify([held, seen]);
       const before = this.judged.get(pair);
       const fresh = before && before.until > this.hooks.now();
-      const verdict = fresh ? before.verdict : await this.judge(held, seen, [domainOf(address), ...(pin.homes ?? [])]);
+      const verdict = fresh ? before.verdict : await this.judge(address, held, seen, [domainOf(address), ...(pin.homes ?? [])]);
       if (!fresh) this.judged.set(pair, { verdict, until: this.hooks.now() + ASK_AGAIN });
       if (!still() || verdict === "same" || verdict === "moved") this.settled(address, seen);
       else this.doubt({ ...pin, held }, seen, from, verdict === "differs");
@@ -223,14 +242,14 @@ export class KeyChecks {
       return;
     }
     const asked = [domainOf(pin.address), ...(pin.homes ?? [])];
-    let verdict = await this.judge(pin.held, seen, asked);
+    let verdict = await this.judge(pin.address, pin.held, seen, asked);
     if (verdict === "differs" && from.kind === "home") {
       // The answer may have been read from a cache, from before their change.
       const fresh = await this.hooks.answer(address).then((a) => a.held, () => null);
       if (!fresh) verdict = "unanswered";
       else if (JSON.stringify(fresh) !== JSON.stringify(seen)) {
         seen = fresh;
-        verdict = await this.judge(pin.held, fresh, asked);
+        verdict = await this.judge(pin.address, pin.held, fresh, asked);
       }
     }
     // The friend may have been followed to a new key meanwhile.
@@ -244,7 +263,7 @@ export class KeyChecks {
   /// `seen` names the key the pin has. Kept with it are the first recovery key
   /// named so, and then the changes that lead from there to a later one.
   private learn({ identity, held }: Pin, seen: HeldKey) {
-    const later = held && seen.changes.length > held.changes.length && this.hooks.compare(held, seen, [], []).is === "same";
+    const later = held && (seen.changes?.length ?? 0) > (held.changes?.length ?? 0) && this.hooks.compare(held, seen, [], []).is === "same";
     if (!held || later) this.hooks.learnt(identity, seen);
   }
 
@@ -302,7 +321,7 @@ export class KeyChecks {
     const words: string[] = [];
     let sure = true;
     const hold = async (held: HeldKey, from: Source, shows: string, homes: string[] = []) => {
-      const verdict = await this.judge(held, seen, [domainOf(address), ...homes]);
+      const verdict = await this.judge(address, held, seen, [domainOf(address), ...homes]);
       if (verdict === "same" || verdict === "moved") return;
       each.push({ held, from });
       words.push(shows);
@@ -335,7 +354,7 @@ export class KeyChecks {
   /// key signed for it. Where it didn't, the person is told, if the home they
   /// are known at (`theirHome`) says so.
   async followable(pin: Pin & { held: HeldKey }, seen: HeldKey, theirHome = true): Promise<boolean> {
-    const verdict = await this.judge(pin.held, seen, [domainOf(pin.address), ...(pin.homes ?? [])]);
+    const verdict = await this.judge(pin.address, pin.held, seen, [domainOf(pin.address), ...(pin.homes ?? [])]);
     if (verdict === "same" || verdict === "moved") return true;
     if (theirHome) this.doubt(pin, seen, { kind: "home" }, verdict === "differs");
     return false;

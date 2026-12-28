@@ -71,6 +71,8 @@ message ClientFrame {
     GetHostState get_host_state = 110;
     AskHost ask_host = 111;
     AddAnew add_anew = 120;
+    ClaimKeyPackages claim_key_packages = 121;
+    SendCallKeys send_call_keys = 122;
   }
 }
 
@@ -202,6 +204,9 @@ message Ready {
   // before this field took it, or nobody passed it on. Its ids may then name
   // other messages than those the hub before gave them to.
   repeated Takeover takeovers = 26;
+  // For somebody who is no member by the key they signed in with: that key was
+  // changed for another, which is a member's now.
+  bool keys_replaced = 27;
 }
 
 // Where a failover's new hub goes on in the message ids of the one before.
@@ -280,7 +285,9 @@ message SubmitEntry {
   // For an entry the submitter did not sign, or timed more than 5 minutes
   // before the server's clock: a vouch (an Attestation signed for the vouch
   // purpose) of exactly this entry's sequence and hash, by a member before
-  // and after it, that the community accepted it before.
+  // and after it, that the community accepted it before. Where a member
+  // before it wrote the entry, anybody may hand it in, and the vouch may be
+  // of no member: it counts as if its author had.
   Relay relay = 3;
   // The submitting device's key packages, stored with the entry when it
   // makes or keeps the submitter a member (a Join, an UpdateIdentity that
@@ -292,6 +299,10 @@ message SubmitEntry {
 message Relay {
   bytes attester = 1;
   Signed attestation = 2;
+  // Where the server's record knows the attester by an older key: each
+  // change of keys since, oldest first. Whoever changed their keys after a
+  // backup may be the only one who holds what followed it.
+  repeated RotateIdentity replaced = 3;
 }
 
 message EntryAccepted {
@@ -355,22 +366,28 @@ message InvitePreview {
 message PublishKeyPackages {
   repeated bytes packages = 1; // each an MLS KeyPackage message, ≤ 16 KiB
   bytes last_resort = 2;
-  // Packages for call groups, kept apart from those for channel groups:
-  // their secrets live only in the running app, never in saved state, so
-  // publishing them replaces every call package the device published
-  // before (an app that restarted can't open a welcome to the old ones).
-  bool call = 3;
 }
 
 // Takes the oldest key package of a member's device, removing it, or its
 // last-resort package, kept. NOT_FOUND when the device has none.
 message ClaimKeyPackage {
   bytes device_key = 1;
-  bool call = 2;  // one of the device's call packages
 }
 
 message KeyPackage {
   bytes package = 1;
+}
+
+// The same for up to 500 devices at once, which starting a large group needs:
+// for channel groups only. Each counts as a ClaimKeyPackage of its own;
+// RATE_LIMITED past 6,000 at once and 15 a second.
+message ClaimKeyPackages {
+  repeated bytes device_keys = 1;
+}
+
+// In the order asked for; an empty one where the device has none.
+message KeyPackages {
+  repeated bytes packages = 1;
 }
 
 // A commit moving the channel's group from `epoch` to `epoch + 1`, made
@@ -386,19 +403,21 @@ message SubmitCommit {
   bytes commit = 3;
   bytes welcome = 4;          // empty when the commit adds no one
   uint64 head_sequence = 5;
-  // A commit to the channel's call group (its framing names
-  // "call" || channel || start) rather than its channel group: ordered from
-  // a device whose member has View Channel and Connect there, in a channel
-  // with calls, instead of Send Messages. NOT_PERMITTED otherwise.
-  bool call = 6;
+  reserved 6, 10, 11, 12;
   // The group's ratchet tree after this commit, which the welcome's
   // devices join with (a welcome carries none inside). Empty when the
   // commit adds no one. Commit, welcome and tree ≤ 32 MiB together.
   bytes tree = 7;
   // The text channels' group the commit moves (its framing names it),
-  // which must hold `channel` now; 0: `channel`'s group. A channel group's
-  // `epoch` counts the group's epochs. Ignored for a call group.
+  // which must hold `channel` now; 0: `channel`'s group. A group's `epoch`
+  // counts the group's epochs.
   uint64 group = 8;
+  // On the first commit of a group that takes another's place: the epoch of
+  // the change it is for, which this device couldn't read by the doing of
+  // whoever sent it. In a group of more than 40 devices the server counts it
+  // against both, once for each change; who has no more left is refused with
+  // RATE_LIMITED and `wait_ms`.
+  optional uint64 unreadable_at = 9;
 }
 
 // A piece of an encoded SubmitCommit too large for one frame (16 MiB),
@@ -420,6 +439,7 @@ message SubmitCommitPart {
 
 message CommitAccepted {
   uint64 epoch = 1; // the group's new epoch
+  reserved 2;
 }
 
 // The channel's commits that start at `from_epoch` or later, oldest
@@ -429,7 +449,7 @@ message GetCommits {
   uint64 channel = 1;
   uint64 from_epoch = 2;
   uint32 limit = 3;
-  bool call = 4;              // the call group's, for devices that may join the call
+  reserved 4, 6;
   // A group of text channels standing now, for a device that reads its
   // channels (`channel` is then ignored); 0: `channel`'s group.
   uint64 group = 5;
@@ -444,11 +464,11 @@ message GroupCommit {
   reserved 4;
   uint64 head_sequence = 5;
   bool has_welcome = 6;
-  bool call = 7;
+  reserved 7;
   uint64 group = 8;         // the group of text channels it moves
-  // Whose device sent it, by what the server says: given only to a member who
-  // may remove members, to know whom a change that nobody can read came from.
-  // No proof. Empty from servers up to 0.17.1, for a call, and after a week.
+  // Whose device sent it, by what the server says: to know whom a change
+  // came from that can't be read, which may be so for some of a group only.
+  // No proof. Empty after a week.
   bytes sent_by = 9;
 }
 
@@ -457,7 +477,7 @@ message GroupCommit {
 message GetWelcome {
   uint64 channel = 1;
   uint64 epoch = 2;
-  bool call = 3;
+  reserved 3;
   uint64 group = 4; // as for GetCommits
   // The app shows one of the group's channels now: served ahead of other
   // welcomes while the server is busy serving them.
@@ -480,9 +500,7 @@ message CommitOrdered {
   uint64 epoch = 2;          // the epoch the commit starts
   uint64 head_sequence = 3;
   bool has_welcome = 4;
-  // A call group's commit: sent to the devices that may join the call,
-  // not to every reader.
-  bool call = 5;
+  reserved 5;
   uint64 group = 6; // the group of text channels it moves
 }
 
@@ -491,15 +509,40 @@ message Commits {
   uint64 epoch = 2;         // the group's current epoch
   uint64 head_sequence = 3; // the log head its last commit was made under
   uint64 newest_change = 4; // the newest entry that changed its readers
-  // The epoch the current group started at. For a call group, equal to
-  // `epoch` once the call has ended (or none began): the next commit must
-  // start a new group there.
+  // The epoch the current group started at.
   uint64 start = 5;
-  // The server bounds how many changes one member may make to this group, so
-  // apps may replace a broken one without waits of their own. Not set by
-  // servers up to 0.17.1, nor for a group of more than 40 devices, of which
-  // no more than two of one person count.
-  bool paced = 6;
+  reserved 7, 8, 9;
+}
+
+// What this device tells others in `channel`'s call about their frame keys
+// (docs/design/0014-call-keys.md): passed on to each device named that may be
+// in the call, and kept nowhere. From a device whose member has View Channel and
+// Connect there; NOT_PERMITTED otherwise. A device that may not be in the call
+// is left out without a word. MALFORMED where one is named twice, or for a
+// message over 4 KiB.
+message SendCallKeys {
+  uint64 channel = 1;
+  repeated CallKeysTo to = 2; // up to 500
+}
+
+message CallKeysTo {
+  bytes device = 1;
+  bytes message = 2;          // a CallKeyMessage (encryption.proto)
+}
+
+message CallKeysSent {
+  // Those that nothing was passed on to, as this device's member sent them, or
+  // everybody, as much as one member may for now; and how long until then.
+  repeated bytes later = 1;
+  uint32 wait_ms = 2;
+}
+
+// Another device's word to this one, whose the server says it is.
+message CallKeysFrom {
+  uint64 channel = 1;
+  bytes identity = 2;
+  bytes device = 3;
+  bytes message = 4;
 }
 
 // A sealed message (an Envelope) at the group's current epoch. Refused with
@@ -663,6 +706,7 @@ message StoredMessage {
   // its envelope had, which they name it by. `envelope` is then empty.
   // Only in answers to GetHistory.deleted_roots.
   bytes deleted_hash = 61;
+  uint64 last_reply = 62;    // the id of the newest of `replies`, 0 for none
 }
 
 // Messages before `before` (0: the newest), newest first, at most `limit`
@@ -691,6 +735,12 @@ message GetHistory {
   // Which rows count where neither `pins`, `ids` nor `deletions` is set. A
   // server from before 0.10 ignores this and answers with all.
   ControlRows control = 70;
+  // The channel's messages outside threads by when each was last answered,
+  // or sent where it wasn't: those before message `before` (the id of a
+  // reply, or their own), the latest first. Of the other filters only
+  // `deleted_roots` counts. The answer may hold few or none and go on all
+  // the same (Messages.next).
+  bool by_activity = 71;
 }
 
 // Rows with StoredMessage.control carry keys and show nothing.
@@ -704,6 +754,8 @@ message Messages {
   repeated StoredMessage messages = 1;
   // The answer went by GetHistory.control.
   bool control_apart = 70;
+  // With GetHistory.by_activity: `before` of the next page, 0 after the last.
+  uint64 next = 71;
 }
 
 // Claims the answer to the keyring request in message `message_id`, so
@@ -742,7 +794,10 @@ message ClaimCommit {
   // Not 0: the device starts the group again at this epoch, the group's
   // newest (STALE_EPOCH otherwise), which no log head shows. While another
   // device holds the group, the answer is its lease, marked `other`.
-  // Servers before this field answer as for any change.
+  // Servers before this field answer as for any change. In a group of more
+  // than 40 devices holding it counts as starting a group (SubmitCommit),
+  // and nobody else's changes are ordered meanwhile but one that follows an
+  // entry which takes devices away.
   uint64 restart_at = 3;
 }
 
@@ -754,6 +809,9 @@ message ClaimCommit {
 // Servers up to 0.17.0 answer MALFORMED.
 message AddAnew {
   uint64 group = 1;
+  // As in SubmitCommit: the change that put the device out, or that it can't
+  // read.
+  optional uint64 unreadable_at = 2;
 }
 
 // To the members who may manage the community: an account was suspended or
@@ -854,6 +912,8 @@ message Response {
     StatusKept status_kept = 100;
     Statuses statuses = 101;
     HostState host_state = 110;
+    KeyPackages key_packages = 121;
+    CallKeysSent call_keys_sent = 122;
   }
 }
 
@@ -975,6 +1035,12 @@ message Error {
   // member may make or store: when to come back with one, in milliseconds from now.
   // The change itself is dropped, since the group may move on meanwhile.
   uint32 wait_ms = 93;
+  // With RATE_LIMITED to a text that the channel's slow mode holds back: in
+  // how many seconds the sender may write there again.
+  uint32 slow_mode_seconds = 94;
+  // With NOT_FOUND to a message: a file it names isn't an upload it can attach,
+  // or not any longer. Uploaded anew, it can go.
+  bool files_missing = 95;
 }
 
 enum ErrorCode {
@@ -1029,6 +1095,7 @@ message Event {
     AccountActivity account_activity = 101;
     ToAddAnew to_add_anew = 120;
     RenewRights renew_rights = 121;
+    CallKeysFrom call_keys = 122;
   }
 }
 
@@ -1196,14 +1263,9 @@ message AttestationEvent {
 // on this server the answer is a VoiceToken, as before; where it is on
 // another, a CallTicket for that server (a server that doesn't run calls
 // for others answers as if `via` were empty).
-//
-// `sealed`: the app opens voice packets sent wholly sealed. The token then
-// says so to the others in the call (LiveKit's attribute `sealed`), who
-// send them so only once everyone there can open them.
 message JoinVoice {
   uint64 channel = 1;
   string via = 2;
-  bool sealed = 3;
 }
 
 // A CallTicket for `via`, which the device presents there

@@ -8,13 +8,11 @@
 // the way it was coded. So the encoder works at a constant bitrate and sends
 // silence as it does speech; the loudness isn't sent; each packet is padded
 // to one size before it is encrypted, in the way Opus itself has for it (RFC
-// 6716, section 3.2.5), which every decoder takes, older apps' included.
+// 6716, section 3.2.5), which every decoder takes.
 //
 // That first byte tells speech from silence at any rate that saves data. So
-// where everyone in the call has an app that can open it, the whole packet is
-// put behind two bytes that are always the same, of which LiveKit's worker
-// then encrypts the second and all that follows. Where someone's can't, the
-// bitrate is one at which Opus codes speech and silence alike (voice.ts).
+// the whole packet is put behind two bytes that are always the same, of which
+// LiveKit's worker then encrypts the second and all that follows.
 //
 // What LiveKit's page code and worker pass each other is read from
 // livekit-client 2.26.3, as in callFrames.ts. Check it again on any upgrade.
@@ -123,17 +121,14 @@ function frameMs(toc: number): number {
 /// How many frames `packet`, a whole one, has.
 const frameCount = (packet: Uint8Array) => [1, 2, 2, packet[1]! & 63][packet[0]! & 3]!;
 
-/// `count` frames of silence, each coded as `toc` says: as Opus has it for
-/// its low-delay coding, and else an empty frame, for which a decoder fades
-/// out.
-function silence(toc: number, count: number): Uint8Array {
+/// Silence as long as `packet`, a whole one, and coded as it is: as Opus has
+/// it for its low-delay coding, and else empty frames, for which a decoder
+/// fades out.
+export function silent(packet: Uint8Array): Uint8Array {
+  const [toc, count] = [packet[0]!, frameCount(packet)];
   const frame = toc >> 3 < 16 ? [] : [0xff, 0xfe];
   return new Uint8Array([toc | 3, count, ...Array.from({ length: count }, () => frame).flat()]);
 }
-
-/// Silence as long as `packet`, a whole one, and coded as it is, which can't
-/// be told from it by its first byte.
-export const silent = (packet: Uint8Array): Uint8Array => silence(packet[0]!, frameCount(packet));
 
 /// The sounds sent as silence now: with push to talk, the microphone's while
 /// the key isn't held, so that a packet leaves all the same.
@@ -155,35 +150,9 @@ export function hush(message: unknown): boolean {
   return true;
 }
 
-/// How packets are sent now, as the page last told the worker: `sealed`, all
-/// of each behind the same two bytes; `strict`, for a bitrate at which the
-/// first byte would tell, never one with another first byte than sound at a
-/// high bitrate has.
-let form = { sealed: false, strict: false };
-
-/// What the page tells its worker of how to send sound.
-export interface Form {
-  kind: "form";
-  sealed: boolean;
-  strict: boolean;
-}
-
-/// Takes a `Form`; false for any other message.
-export function take(message: unknown): boolean {
-  const m = message as Partial<Form> | null;
-  if (m?.kind !== "form") return false;
-  form = { sealed: m.sealed === true, strict: m.strict === true };
-  return true;
-}
-
-/// How Opus codes sound at a high bitrate: all its frequencies, 20 ms a
-/// frame, and one more bit where it is in stereo.
-const FULL = 0xf8;
-const STEREO = 4;
-/// What a sealed packet begins with. The first byte is the one that sound at
-/// a high bitrate has once padded; the second says that no frame follows,
-/// which no real packet does, so an app that can't open it plays nothing.
-const SEAL = [FULL | 3, 0] as const;
+/// What a sealed packet begins with: as one of Opus with no frame in it, which
+/// no real packet is.
+const SEAL = [0xfb, 0] as const;
 
 /// `packet` behind the seal.
 export function sealed(packet: Uint8Array): Uint8Array {
@@ -200,9 +169,9 @@ export function opened(packet: Uint8Array): Uint8Array {
 
 /// The step packets' size grows by, where the encoder makes a larger one.
 const STEP = 32;
-/// What a sealed one has from the first on, however small the encoder starts:
-/// as much as one takes at the bitrate they are for.
-const SEALED = 128;
+/// What each has from the first on, however small the encoder starts: as much
+/// as one takes at the lowest bitrate.
+const LEAST = 128;
 
 /// How far apart the moments are at which packets may leave, in ms.
 const BEAT = 5;
@@ -261,34 +230,29 @@ class Beat {
 }
 
 /// Pads each Opus packet that passes to the size of the largest so far, so
-/// that all are of one size within the first few, sealed or not. Pictures
-/// pass as they are.
+/// that all are of one size within the first few, and seals it. Pictures pass
+/// as they are; sound that is no whole Opus packet is left out.
 export function evenPackets(track?: unknown): TransformStream<RTCEncodedAudioFrame | RTCEncodedVideoFrame, RTCEncodedAudioFrame | RTCEncodedVideoFrame> {
-  let size = 0;
-  let stereo: number | null = null;
+  let size = LEAST;
   const beat = new Beat();
   return new TransformStream({
     transform(frame, controller) {
       if (!("type" in frame)) {
         const packet = new Uint8Array(frame.data);
         const least = padded(packet, 0);
-        if (least) {
-          const { sealed: seal, strict } = form;
-          size = Math.max(size, seal ? SEALED : 0, Math.ceil((least.length + SEAL.length) / STEP) * STEP);
-          const full = (packet[0]! & ~7) === FULL;
-          if (full || stereo === null) stereo = packet[0]! & STEREO;
-          const ms = frameCount(packet) * frameMs(packet[0]!);
-          const sound = !seal && strict && !full ? silence(FULL | stereo, Math.max(1, Math.round(ms / 20))) : hushed.has(track) ? silent(packet) : packet;
-          frame.data = (seal ? sealed(padded(sound, size - SEAL.length)!) : padded(sound, size)!).buffer as ArrayBuffer;
-          // Not waited for here, or the next one would come only after it.
-          return beat.give(ms, () => {
-            try {
-              controller.enqueue(frame);
-            } catch {
-              // The call ended meanwhile.
-            }
-          });
-        } else if (hushed.has(track) || form.sealed || form.strict) return;
+        if (!least) return;
+        size = Math.max(size, Math.ceil((least.length + SEAL.length) / STEP) * STEP);
+        const ms = frameCount(packet) * frameMs(packet[0]!);
+        const sound = hushed.has(track) ? silent(packet) : packet;
+        frame.data = sealed(padded(sound, size - SEAL.length)!).buffer as ArrayBuffer;
+        // Not waited for here, or the next one would come only after it.
+        return beat.give(ms, () => {
+          try {
+            controller.enqueue(frame);
+          } catch {
+            // The call ended meanwhile.
+          }
+        });
       }
       controller.enqueue(frame);
     },
@@ -296,10 +260,11 @@ export function evenPackets(track?: unknown): TransformStream<RTCEncodedAudioFra
   });
 }
 
-/// Opens each sealed Opus packet that passes.
-export function openPackets(): TransformStream<RTCEncodedAudioFrame | RTCEncodedVideoFrame, RTCEncodedAudioFrame | RTCEncodedVideoFrame> {
+/// Opens each sealed Opus packet that passes; `passed` hears of every frame.
+export function openPackets(passed: Passed = () => undefined): TransformStream<RTCEncodedAudioFrame | RTCEncodedVideoFrame, RTCEncodedAudioFrame | RTCEncodedVideoFrame> {
   return new TransformStream({
     transform(frame, controller) {
+      passed(frame);
       if (!("type" in frame)) {
         const packet = new Uint8Array(frame.data);
         const inside = opened(packet);
@@ -310,9 +275,12 @@ export function openPackets(): TransformStream<RTCEncodedAudioFrame | RTCEncoded
   });
 }
 
+/// Hears of each frame that LiveKit's worker lets pass.
+export type Passed = (frame: RTCEncodedAudioFrame | RTCEncodedVideoFrame) => void;
+
 /// `writable`, with what is written to it opened first.
-function opening(writable: WritableStream): WritableStream {
-  const open = openPackets();
+function opening(writable: WritableStream, passed?: Passed): WritableStream {
+  const open = openPackets(passed);
   // LiveKit's worker sees a stream that ended by the one it writes to.
   open.readable.pipeTo(writable).catch(() => undefined);
   return open.writable;
@@ -320,23 +288,24 @@ function opening(writable: WritableStream): WritableStream {
 
 /// A message LiveKit's page code sends its worker, with the packets this
 /// device sends made even before the worker encrypts them, and those it gets
-/// opened after it decrypted them.
-export function evenMessage(message: unknown): void {
+/// opened after it decrypted them, of which `passed` hears.
+export function evenMessage(message: unknown, passed?: Passed): void {
   const m = message as { kind?: unknown; data?: { readableStream?: ReadableStream; writableStream?: WritableStream; trackId?: unknown } } | null;
   if (m?.kind === "encode" && m.data?.readableStream) {
     m.data.readableStream = m.data.readableStream.pipeThrough(evenPackets(m.data.trackId));
   }
-  if (m?.kind === "decode" && m.data?.writableStream) m.data.writableStream = opening(m.data.writableStream);
+  if (m?.kind === "decode" && m.data?.writableStream) m.data.writableStream = opening(m.data.writableStream, passed);
 }
 
-/// As `evenMessage`, for the browsers that hand the worker a transformer.
-export function evenTransformer<T extends { readable: ReadableStream; writable: WritableStream; options: unknown }>(transformer: T): T {
+/// As `evenMessage`, for the browsers that hand the worker a transformer;
+/// `counted` is what comes by it to be decrypted, where that was changed.
+export function evenTransformer<T extends { readable: ReadableStream; writable: WritableStream; options: unknown }>(transformer: T, passed?: Passed, counted?: ReadableStream | null): T {
   const options = transformer.options as { kind?: unknown; trackId?: unknown } | null;
   if (options?.kind !== "encode" && options?.kind !== "decode") return transformer;
   const own: Record<PropertyKey, unknown> =
     options.kind === "encode"
       ? { readable: transformer.readable.pipeThrough(evenPackets(options.trackId)) }
-      : { writable: opening(transformer.writable) };
+      : { writable: opening(transformer.writable, passed), ...(counted ? { readable: counted } : {}) };
   // The rest of it, key frame requests among them, stays the browser's own.
   return new Proxy(transformer, {
     get(target, name) {

@@ -322,6 +322,7 @@ test.describe.serial("the desktop app", () => {
       "sealKey",
       "openKey",
       "freeSpace",
+      "mend",
       "restartable",
       "servers",
     ]);

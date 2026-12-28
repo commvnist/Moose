@@ -10,8 +10,10 @@ import static org.junit.Assert.assertTrue;
 import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.security.ProviderException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
 import java.util.Set;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -250,6 +252,47 @@ public class SystemKeyTest {
             throw new IllegalArgumentException("Invalid path: /data/user/0/an.app");
         };
         assertEquals(later, KeyBridge.answer(system, gone, ORIGIN, "1 freeSpace"));
+    }
+
+    @Test
+    public void thePageLearnsWhatCameOfMendingTheDatabases() {
+        List<String> asked = new ArrayList<>();
+        String[] error = { null };
+        Mend.Came[] came = { new Mend.Came(2, true) };
+        KeyBridge.Disk disk = new KeyBridge.Disk() {
+            @Override
+            public long free() {
+                return 1;
+            }
+
+            @Override
+            public Mend.Came mend(String when, String origin) {
+                asked.add(when + " " + origin);
+                if ("a mistake".equals(error[0])) throw new IllegalStateException();
+                return error[0] == null ? came[0] : new Mend.Came(error[0]);
+            }
+        };
+        List<String> calls = List.of("mendStart", "mendAgain", "mendKeep", "mendAnyway", "mendOver", "mendTold 1700000000000", "mendLost", "mendNew", "mendLeaves a-b_C9", "mendStays", "mendGone a-b_C9", "mendDrop", "mendKept", "mendTime 1800000000000");
+        for (String call : calls) {
+            assertEquals("{\"id\":\"1\",\"mended\":2,\"whole\":true}", KeyBridge.answer(system, disk, ORIGIN, "1 " + call));
+            assertEquals("{\"id\":\"1\",\"error\":\"refused\"}", KeyBridge.answer(system, disk, null, "1 " + call));
+        }
+        for (String call : new String[] { "mendNext", "mendRead", "mendTold", "mendTold a", "mendTime", "mendTime a", "mendTime 1234567890123456", "mendDrop 1", "mendLeaves", "mendLeaves a+b", "mendGone", "mendGone a+b", "mendStays a" }) {
+            assertEquals(call, "{\"id\":\"1\",\"error\":\"refused\"}", KeyBridge.answer(system, disk, ORIGIN, "1 " + call));
+        }
+        assertEquals(calls.size(), asked.size());
+        error[0] = Mend.FULL;
+        assertEquals("{\"id\":\"1\",\"error\":\"full\"}", KeyBridge.answer(system, disk, ORIGIN, "1 mendStart"));
+        for (int n = 0; n < calls.size(); n++) assertEquals(calls.get(n) + " " + ORIGIN, asked.get(n));
+        // The page opens nothing until it is answered.
+        error[0] = "a mistake";
+        assertEquals("{\"id\":\"1\",\"error\":\"unread\"}", KeyBridge.answer(system, disk, ORIGIN, "1 mendStart"));
+        error[0] = null;
+        came[0].back = 1_700_000_000_000L;
+        came[0].out = "";
+        assertEquals("{\"id\":\"1\",\"mended\":2,\"whole\":true,\"back\":1700000000000,\"out\":true}", KeyBridge.answer(system, disk, ORIGIN, "1 mendStart"));
+        came[0].out = "a-b_C9";
+        assertEquals("{\"id\":\"1\",\"mended\":2,\"whole\":true,\"back\":1700000000000,\"out\":\"a-b_C9\"}", KeyBridge.answer(system, disk, ORIGIN, "1 mendStart"));
     }
 
     @Test

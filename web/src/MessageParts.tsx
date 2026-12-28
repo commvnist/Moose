@@ -13,15 +13,16 @@ import {
 } from "react";
 import { linkHost, visible, webLink } from "./clean";
 import { DISAPPEARED } from "./Disappearing";
+import { useFolded } from "./foldText";
 import { parse, plain, type Inline } from "./markdown";
 import type { CustomEmoji, LinkPreview } from "./protocol";
 import type { Reacted } from "./rich";
-import { emojiUrl, forget, keep, library, shrink, validName } from "./emoji";
+import { emojiUrl, forget, keep, library, previewUrl, shrink, validName } from "./emoji";
 import { CloseIcon } from "./icons";
 import { MentionsIn } from "./mentions";
 import { Add } from "./ui/Add";
 import { FormEnd } from "./ui/FormEnd";
-import { Notice } from "./ui/Notice";
+import { Notice, say } from "./ui/Notice";
 
 let kept = library();
 const subscribe = (changed: () => void) => {
@@ -37,23 +38,30 @@ const subscribe = (changed: () => void) => {
   };
 };
 
-/// Message text as formatted (markdown.ts); `emoji` gives the image URL
-/// of each custom emoji the message carries, by name.
 /// No mentions to show.
 const NO_MENTIONS = new Map<string, string>();
 
-/// `text` formatted, its custom emoji drawn and its mentions shown by name
-/// (web/src/mentions.tsx `mentionsShown`).
+/// `text` formatted (markdown.ts), its custom emoji drawn and its mentions
+/// shown by name (web/src/mentions.tsx `mentionsShown`). A long one is folded:
+/// `message` is what it is remembered by, and `onTurn` hears that more of it
+/// is about to show, or less. `after` follows its last line.
 export function Markdown({
   text,
   emoji,
   mentions = NO_MENTIONS,
+  message,
+  onTurn,
+  after,
 }: {
   text: string;
   emoji: Map<string, string>;
   mentions?: Map<string, string>;
+  message: string;
+  onTurn?: (more: boolean) => void;
+  after?: ReactNode;
 }) {
-  const blocks = useMemo(() => parse(text), [text]);
+  const all = useMemo(() => parse(text), [text]);
+  const { blocks, more, turn } = useFolded(message, all);
   const lines = (list: Inline[][]) =>
     list.map((line, i) => (
       <Fragment key={i}>
@@ -101,6 +109,21 @@ export function Markdown({
             );
         }
       })}
+      {after}
+      {turn && (
+        <button
+          type="button"
+          tabIndex={-1}
+          className="link show-more"
+          aria-expanded={!more}
+          onClick={() => {
+            onTurn?.(more);
+            turn();
+          }}
+        >
+          {more ? "Show more" : "Show less"}
+        </button>
+      )}
     </>
   );
 }
@@ -168,9 +191,26 @@ export function useEmojiLibrary(): CustomEmoji[] {
   return useSyncExternalStore(subscribe, () => kept);
 }
 
-/// The image URLs of `emoji`, by name.
+/// The image addresses of `emoji`, by name; one that isn't painted isn't
+/// there, and stays as written.
 export function emojiMap(emoji: CustomEmoji[]): Map<string, string> {
-  return new Map(emoji.map((e) => [e.name, emojiUrl(e)]));
+  return new Map(
+    emoji.flatMap((e) => {
+      const url = emojiUrl(e);
+      return url ? [[e.name, url] as const] : [];
+    }),
+  );
+}
+
+/// Kinds of reactions shown under a message at first, and at each press more:
+/// one person can leave thousands.
+const KINDS = 20;
+const MORE_KINDS = 100;
+
+/// A custom emoji as its picture, or by name where that isn't painted.
+function EmojiPicture({ of, name }: { of: CustomEmoji; name: string }) {
+  const url = useMemo(() => emojiUrl(of), [of.image]);
+  return url ? <img className="emoji" src={url} alt={name} /> : <span>{name}</span>;
 }
 
 /// The reactions under a message; selecting one adds or takes back this
@@ -185,10 +225,14 @@ export function Reactions({
   names: string[];
   onToggle?: (r: Reacted) => void;
 }) {
+  const [most, setMost] = useState(KINDS);
   if (reactions.length === 0) return null;
+  // One's own is always there, to take back.
+  const shown = reactions.map((r, i) => ({ r, i })).filter(({ r, i }) => i < most || r.mine);
+  const rest = reactions.length - shown.length;
   return (
     <div className="reactions">
-      {reactions.map((r, i) => {
+      {shown.map(({ r, i }) => {
         const who = names[i] ?? "";
         return (
           <button
@@ -202,11 +246,16 @@ export function Reactions({
             disabled={!onToggle}
             onClick={() => onToggle?.(r)}
           >
-            {r.custom ? <img className="emoji" src={emojiUrl(r.custom)} alt={r.emoji} /> : <span>{r.emoji}</span>}
+            {r.custom ? <EmojiPicture of={r.custom} name={r.emoji} /> : <span>{r.emoji}</span>}
             <span className="tally">{r.who.length}</span>
           </button>
         );
       })}
+      {rest > 0 && (
+        <button type="button" tabIndex={-1} className="reaction" aria-label={`${rest} more kinds of reactions`} title="Show more" onClick={() => setMost(most + MORE_KINDS)}>
+          +{rest}
+        </button>
+      )}
     </div>
   );
 }
@@ -241,13 +290,18 @@ export function RepliedTo({
   );
 }
 
+function PreviewPicture({ image }: { image: string }) {
+  const url = useMemo(() => previewUrl(image), [image]);
+  return url && <img src={url} alt="" />;
+}
+
 /// Link previews its sender's device made: nothing here is fetched.
 export function Previews({ previews }: { previews: LinkPreview[] }) {
   return (
     <>
       {previews.map((p, i) => (
         <a key={i} tabIndex={-1} className="link-preview" href={webLink(p.url)?.href} target="_blank" rel="noopener noreferrer">
-          {p.image && <img src={emojiUrl({ type: p.imageType, image: p.image })} alt="" />}
+          {p.image && <PreviewPicture image={p.image} />}
           <span>
             {/* The site it opens, not the one its sender says it is. */}
             <small className="muted">{linkHost(p.url)}</small>
@@ -301,14 +355,20 @@ export function CustomEmojiSettings() {
         <ul className="emoji-list" aria-label="Your custom emoji">
           {custom.map((e) => (
             <li key={e.name}>
-              <img className="emoji" src={emojiUrl(e)} alt="" />
+              <img className="emoji" src={emojiUrl(e) ?? undefined} alt="" />
               <code>:{e.name}:</code>
               <button
                 type="button"
                 className="icon-button small"
                 aria-label={`Remove :${e.name}:`}
                 title="Remove"
-                onClick={() => forget(e.name)}
+                onClick={() => {
+                  try {
+                    forget(e.name);
+                  } catch (failed) {
+                    say((failed as Error).message);
+                  }
+                }}
               >
                 <CloseIcon size={16} />
               </button>

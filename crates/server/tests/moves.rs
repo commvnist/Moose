@@ -7,7 +7,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::kept::{Recorder, at_home, bring, servers_linking_with, stored_file, until_kept};
+use common::kept::{
+    Recorder, at_home, bring, heard_long_ago, knows, mark_restored, servers_linking_with,
+    stored_file, until_kept,
+};
 use common::*;
 use moose_core::address::Host;
 use moose_server::doors::Give;
@@ -389,6 +392,186 @@ async fn a_conversation_moves_back_to_the_server_it_left() {
     assert_eq!(accepted.sequence, log.len() as u64);
 }
 
+/// `a` as a backup from before entry `from` of `space`'s log has it, put back
+/// as `moose restore` does.
+async fn put_back(a: TestServer, space: u64, from: u64) -> TestServer {
+    sqlx::query("DELETE FROM governance_log WHERE space = $1 AND sequence >= $2")
+        .bind(space as i64)
+        .bind(from as i64)
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    mark_restored(&a.pool).await;
+    a.restart_with(|_| {}).await
+}
+
+async fn log_head(server: &TestServer, space: u64) -> i64 {
+    sqlx::query_scalar("SELECT max(sequence) FROM governance_log WHERE space = $1")
+        .bind(space as i64)
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// Has `server` tell the servers that conversations left now, and waits until
+/// each was asked and answered twice since, so once wholly after this call.
+async fn told_twice(server: &TestServer) {
+    sqlx::query("UPDATE failover_notices SET tries = 0")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+    let started = Instant::now();
+    loop {
+        sqlx::query("UPDATE failover_notices SET next_at = now() WHERE next_at > now()")
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let least: Option<i32> = sqlx::query_scalar("SELECT min(tries) FROM failover_notices")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        if least.expect("a notice is held") >= 2 {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "nobody is told"
+        );
+    }
+}
+
+/// The answer of `to` to `b`, naming `entry` as the move of `space` there.
+async fn tell_of(b: &TestServer, to: &str, space: u64, entry: Signed) -> u16 {
+    let m = match moose_core::community::open_entry(&entry).unwrap().0.change {
+        Some(Change::HubMove(m)) => m,
+        other => panic!("{other:?}"),
+    };
+    let notice = pb::PeerFailover {
+        from_domain: to.into(),
+        from_space: space,
+        space: m.space,
+        entry: Some(entry),
+        messages_through: 0,
+        superseded: None,
+    };
+    let (to, path) = (Host::parse(to).unwrap(), "/v1/peer/failover");
+    let body = notice.encode_to_vec();
+    let signature = peer::sign(&b.app, &to, "POST", path, &body, now());
+    let give = (&*signature, Give::Nothing);
+    let wait = Duration::from_secs(10);
+    let sent = b.app.peers.post(&to, path, give, body, wait, 1 << 20).await;
+    sent.unwrap().0.as_u16()
+}
+
+/// Whoever's app hadn't followed the move goes on there alone otherwise.
+#[tokio::test]
+async fn a_server_put_back_to_before_a_move_lets_the_conversation_go_again() {
+    let mut all = servers(&[A, B]).await;
+    let b = all.pop().unwrap();
+    let a = all.pop().unwrap();
+    let mut chat = conversation(&a).await;
+    let mut at_b_bob = bob_at_home(&b, &chat).await;
+    let id = until_ready(&mut at_b_bob, A, chat.space, &chat.root).await;
+    let moved = move_entry(&mut chat.at_a_bob, &chat.bob.identity, B, id).await;
+    let at = chat.at_a_bob.submit(moved).await.unwrap().sequence;
+    open_once_landed(&mut at_b_bob, id).await;
+    // It answers that it knows, which a restore undoes later.
+    told_twice(&b).await;
+
+    drop((chat.at_a_alice, chat.at_a_bob));
+    let a = put_back(a, chat.space, at).await;
+    let (mut alice, _) = Client::login_with(
+        &a,
+        &chat.alice,
+        chat.alice.document_at("alice@a.example", 1),
+    )
+    .await;
+    assert!(alice.open_space(chat.space).await.unwrap().member);
+    // Not before it knows whether Bob was removed since the backup.
+    told_twice(&b).await;
+    assert_eq!(log_head(&a, chat.space).await, at as i64 - 1);
+    knows(&mut alice, at - 1).await;
+    told_twice(&b).await;
+    assert_eq!(log_head(&a, chat.space).await, at as i64 - 1);
+    heard_long_ago(&a.pool, chat.space).await;
+    told_twice(&b).await;
+    assert_eq!(log_head(&a, chat.space).await, at as i64);
+    let entry = alice.entry(&chat.alice.identity, invite(b"late")).await;
+    let refused = alice.submit(entry).await.unwrap_err();
+    assert_eq!(code(&refused), ErrorCode::SpaceMoved, "{refused:?}");
+    assert_eq!(refused.moved_domain, B);
+
+    // Nor is that a takeover, of which anybody would hear after the week.
+    sqlx::query("UPDATE failover_notices SET created_at = created_at - interval '8 days'")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    moose_server::failover::look(&b.app).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM failover_notices")
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// The server told of a move takes no more than it would from the member who
+/// signed it.
+#[tokio::test]
+async fn a_server_is_told_of_no_move_that_its_own_log_and_rules_do_not_allow() {
+    let mut all = servers(&[A, B, C]).await;
+    let c = all.pop().unwrap();
+    let b = all.pop().unwrap();
+    let a = all.pop().unwrap();
+    let mut chat = conversation(&a).await;
+    let head = log_head(&a, chat.space).await;
+    let good = move_entry(&mut chat.at_a_bob, &chat.bob.identity, B, 9).await;
+
+    // By nobody there, to a server that isn't the one telling, to one that is
+    // no member's home, and past an entry this log lacks.
+    let stranger = move_entry(&mut chat.at_a_bob, &Person::new().identity, B, 9).await;
+    assert_eq!(tell_of(&b, A, chat.space, stranger).await, 409);
+    assert_eq!(tell_of(&c, A, chat.space, good.clone()).await, 400);
+    let to_c = move_entry(&mut chat.at_a_bob, &chat.bob.identity, C, 9).await;
+    assert_ne!(tell_of(&c, A, chat.space, to_c).await, 200);
+    let further = sign_entry(
+        &chat.bob.identity,
+        head as u64 + 2,
+        Some([7; 32]),
+        now(),
+        hub_move(B, 9),
+    );
+    assert_eq!(tell_of(&b, A, chat.space, further).await, 409);
+    assert_eq!(log_head(&a, chat.space).await, head);
+
+    // Where moving is turned off.
+    drop((chat.at_a_alice, chat.at_a_bob));
+    let a = a.restart_with(|c| c.hub_moves = false).await;
+    assert_eq!(tell_of(&b, A, chat.space, good.clone()).await, 404);
+    assert_eq!(log_head(&a, chat.space).await, head);
+    let a = a.restart_with(|c| c.hub_moves = true).await;
+
+    // Where the log went on another way.
+    let (mut alice, _) = Client::login_with(
+        &a,
+        &chat.alice,
+        chat.alice.document_at("alice@a.example", 1),
+    )
+    .await;
+    alice.open_space(chat.space).await.unwrap();
+    let entry = alice.entry(&chat.alice.identity, invite(b"went on")).await;
+    alice.submit(entry).await.unwrap();
+    assert_eq!(tell_of(&b, A, chat.space, good).await, 409);
+    assert_eq!(log_head(&a, chat.space).await, head + 1);
+
+    // What that member could give it themselves, it takes, once.
+    let next = move_entry(&mut alice, &chat.bob.identity, B, 9).await;
+    for _ in 0..2 {
+        assert_eq!(tell_of(&b, A, chat.space, next.clone()).await, 200);
+        assert_eq!(log_head(&a, chat.space).await, head + 2);
+    }
+}
+
 /// A file already here passes to a copy only from the copy of the same
 /// conversation, never from another conversation, whatever the hub copied
 /// from lists.
@@ -695,7 +878,7 @@ async fn servers_changing(
 /// enough for.
 async fn stored_steps(server: &TestServer, space: u64) {
     for step in [
-        "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($1, 2, 2, 1, 0)",
+        "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($1, 2, 3, 1, 0)",
         "INSERT INTO group_commits (space, channel, epoch, commit, head_sequence)
          VALUES ($1, 2, 1, '\\x0701', 1), ($1, 2, 2, '\\x0702', 1)",
     ] {
@@ -734,6 +917,12 @@ async fn a_copy_whose_groups_steps_dont_go_on_is_given_up() {
         let (a, b) = (&all[0], &all[1]);
         let chat = conversation(a).await;
         stored_steps(a, chat.space).await;
+        // Further than the steps on the first page.
+        sqlx::query("UPDATE groups SET epoch = 9 WHERE space = $1")
+            .bind(chat.space as i64)
+            .execute(&a.pool)
+            .await
+            .unwrap();
         let mut at_b_bob = bob_at_home(b, &chat).await;
         let asked = ask_move(&mut at_b_bob, A, chat.space, &chat.root)
             .await
@@ -1505,15 +1694,19 @@ async fn a_copy_under_another_id_takes_its_deleted_copys_file() {
 /// A hub serving message ids past what this server gives out: the copy
 /// is refused, so the new server's shared message id sequence stays
 /// usable for every conversation it serves and exact as a number in
-/// browsers. Past it are ids near the top of the bigint range, ids more
-/// than 2^32 past the server's last, and ids past 2^52 however near the
+/// browsers. Past it are ids near the top of the bigint range, ids the
+/// ceiling reaches only in decades, and ids past 2^52 however near the
 /// server's last.
 #[tokio::test]
 async fn a_copy_whose_message_ids_are_past_what_the_server_gives_out_is_refused() {
+    let since_2026 = moose_server::gateway::now_seconds() as i64 - 1_767_225_600;
+    let by_clock = since_2026 << 20;
     for (sequence_at, first_id) in [
         (None, i64::MAX - 2),
-        (None, 1 << 35),
+        (None, 1 << 50),
         (Some((1i64 << 52) - 1000), 1 << 52),
+        // However far the server's own numbers went.
+        (Some(by_clock + (5 << 30) - 1000), by_clock + (5 << 30)),
     ] {
         let all = servers(&[A, B]).await;
         let (a, b) = (&all[0], &all[1]);
@@ -1863,6 +2056,10 @@ async fn asking_again_whether_a_copy_is_complete_reads_no_log() {
     let kept = conversation(c).await;
     let mut other = at_home(b, &kept.bob, "other@b.example").await;
     let replica = until_kept(&mut other, C, kept.space, &kept.root).await;
+    // Complete a moment before it is served, for which its log is read.
+    while b.app.spaces.loaded(replica).await.is_none() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let ask = async |from: &TestServer, id: u64, space: u64| {
         let path = format!("/v1/peer/moves/{id}?from={space}");
         let host = Host::parse(B).unwrap();

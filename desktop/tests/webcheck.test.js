@@ -29,7 +29,7 @@ async function checked(
   /** @type {import("./website.js").Change | undefined} */ change,
   /** @type {{ served?: Record<string, Buffer>, releases?: Record<string, Record<string, string>>, newest?: string, current?: string }} */ {
     served = web,
-    releases = { "0.10.0": release(signing, { version: "0.10.0", web, previous: "0.9.2" }), "0.9.2": release(signing, { version: "0.9.2", web: null }) },
+    releases = { "0.10.0": release(signing, { version: "0.10.0", web }) },
     newest = Object.keys(releases)[0],
     current = "0.10.0",
   } = {},
@@ -118,7 +118,7 @@ test("an older release is compared with its own files, and told from the newest"
   const releases = {
     "0.10.2": release(signing, { version: "0.10.2", web: webFiles("0.10.2"), previous: "0.10.1" }),
     "0.10.1": release(signing, { version: "0.10.1", web: webFiles("0.10.1"), previous: "0.10.0" }),
-    "0.10.0": release(signing, { version: "0.10.0", web: older, previous: "0.9.2" }),
+    "0.10.0": release(signing, { version: "0.10.0", web: older }),
   };
   assert.deepEqual(await said(undefined, { releases }), { ...MATCH, newest: "0.10.2" });
   assert.deepEqual(await said((at, r) => (at === "/sw.js" ? { ...r, status: 404 } : r), { releases }), { ...changed("/sw.js"), newest: "0.10.2" });
@@ -126,10 +126,8 @@ test("an older release is compared with its own files, and told from the newest"
   assert.deepEqual(await said(undefined, { releases, newest: "0.10.0", current: "0.10.2" }), { ...MATCH, newest: "0.10.2" });
 });
 
-test("a build of someone's own, or a server from before, gets a neutral answer", async () => {
+test("a build of someone's own gets a neutral answer", async () => {
   assert.deepEqual(await said(undefined, { served: webFiles("0.10.0", "own") }), { kind: "unknown" });
-  const old = { "0.9.2": release(signing, { version: "0.9.2", web: null }) };
-  assert.deepEqual(await said(undefined, { releases: old }), { kind: "unknown" });
 });
 
 test("a release that isn't signed as it should be is never compared with", async () => {

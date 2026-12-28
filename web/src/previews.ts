@@ -9,9 +9,10 @@ import { shrink } from "./emoji";
 import type { LinkPreview } from "./protocol";
 import { desktop } from "./desktop";
 import { hasDoor } from "./links";
+import { PREVIEWS } from "./storageNames";
 
 /// Whether this app can make previews at all.
-export const canPreview = typeof desktop?.preview === "function";
+export const canPreview = !!desktop;
 
 /// Link previews one message carries at most (crates/client/src/rich.rs).
 const MAX_PREVIEWS = 3;
@@ -19,9 +20,9 @@ const MAX_PREVIEWS = 3;
 const MAX_IMAGE_BYTES = 16 * 1024;
 /// How long writing pauses before its links are fetched.
 const SETTLE_MS = 700;
-const KEY = "moose.previews";
 
 const listeners = new Set<() => void>();
+let allowed = canPreview && localStorage.getItem(PREVIEWS) === "on";
 
 /// Whether the person lets this device fetch the links they write: not until
 /// they turn it on, as the sites see this device's address.
@@ -31,12 +32,21 @@ export function usePreviewSetting(): boolean {
       listeners.add(changed);
       return () => listeners.delete(changed);
     },
-    () => canPreview && localStorage.getItem(KEY) === "on",
+    () => allowed,
   );
 }
 
 export function setPreviewSetting(on: boolean) {
-  localStorage.setItem(KEY, on ? "on" : "off");
+  allowed = canPreview && on;
+  // Off is what it is where nothing is kept, which full storage can't refuse.
+  if (!on) localStorage.removeItem(PREVIEWS);
+  else {
+    try {
+      localStorage.setItem(PREVIEWS, "on");
+    } catch {
+      // Kept for this page only.
+    }
+  }
   for (const l of listeners) l();
 }
 
@@ -60,7 +70,7 @@ function links(text: string): string[] {
 }
 
 async function made(url: string): Promise<LinkPreview | null> {
-  const got = (await desktop?.preview?.(url).catch(() => null)) ?? null;
+  const got = (await desktop?.preview(url).catch(() => null)) ?? null;
   if (!got) return null;
   let image = { imageType: "", image: "" };
   if (got.image) {

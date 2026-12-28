@@ -2,6 +2,7 @@
 
 pub mod line;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sqlx::migrate::{Migrate as _, MigrateError};
@@ -13,12 +14,12 @@ use crate::error::ServerError;
 /// What the database is to do about a server gone without a word, as
 /// [`line`] does about the database: end its connections, and with them the
 /// locks they hold, after a minute and not after two hours.
-const WHERE_THE_SERVER_IS_GONE: [(&str, &str); 4] = [
-    ("tcp_keepalives_idle", "30"),
-    ("tcp_keepalives_interval", "10"),
-    ("tcp_keepalives_count", "3"),
-    ("tcp_user_timeout", "60000"),
-];
+/// Set once connected, not as it connects: a pooler between refuses who asks
+/// there for what it doesn't know.
+const WHERE_THE_SERVER_IS_GONE: &str = "SET tcp_keepalives_idle = 30;
+    SET tcp_keepalives_interval = 10;
+    SET tcp_keepalives_count = 3;
+    SET tcp_user_timeout = 60000";
 
 /// Connects, retrying for up to 60 seconds while the database starts, and
 /// brings the schema up to date.
@@ -28,17 +29,31 @@ pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
     Ok(pool)
 }
 
+/// As [`connect`], with an eye on the room left on the disk members' files
+/// are on, which as installed is the database's too.
+pub async fn open(config: &crate::config::Config) -> Result<PgPool, sqlx::Error> {
+    let pool = pool(&config.database_url, line::PATIENCE).await?;
+    migrate_within(&pool, MIGRATED_WITHIN, free_in(&config.media_dir)).await?;
+    Ok(pool)
+}
+
+/// How many bytes a server may still write in `folder`; `None` where that
+/// can't be told.
+fn free_in(folder: &std::path::Path) -> Option<u64> {
+    let disk = rustix::fs::statvfs(folder).ok()?;
+    Some(disk.f_bavail.saturating_mul(disk.f_frsize))
+}
+
 /// As [`connect`], with the schema as it is and `patience` with a database
 /// that doesn't answer.
 pub async fn pool(url: &str, patience: line::Patience) -> Result<PgPool, sqlx::Error> {
     let options = url.parse::<PgConnectOptions>()?;
-    let options = options.options(WHERE_THE_SERVER_IS_GONE);
     let mut attempt = 0;
     loop {
         let connecting = async {
             // One reached through a file is on this machine, and gone with it.
             if options.get_socket().is_some() || options.get_host().starts_with('/') {
-                return pooled().connect_with(options.clone()).await;
+                return pooled(None).connect_with(options.clone()).await;
             }
             let database = line::Database {
                 host: address_in(url)
@@ -50,12 +65,8 @@ pub async fn pool(url: &str, patience: line::Patience) -> Result<PgPool, sqlx::E
             let own = line::socket_of(&mut first, database.port).await?.is_some();
             first.close().await?;
             if own {
-                let watch = line::Watch::start(database, options.get_port(), patience);
-                pooled()
-                    .after_connect(move |connection, _| {
-                        let watch = watch.clone();
-                        Box::pin(async move { watch.hold(connection).await })
-                    })
+                let watch = line::Watch::start(patience);
+                pooled(Some((watch, options.get_port())))
                     .connect_with(options.clone())
                     .await
             } else {
@@ -63,7 +74,7 @@ pub async fn pool(url: &str, patience: line::Patience) -> Result<PgPool, sqlx::E
                 // The host stays named for TLS, which checks it.
                 let options = options.clone();
                 let options = options.hostaddr(std::net::Ipv4Addr::LOCALHOST).port(port);
-                pooled().connect_with(options).await
+                pooled(None).connect_with(options).await
             }
         };
         match connecting.await {
@@ -78,10 +89,30 @@ pub async fn pool(url: &str, patience: line::Patience) -> Result<PgPool, sqlx::E
     }
 }
 
-fn pooled() -> PgPoolOptions {
+/// `watch` ends its connections, to the port beside it, once the database is
+/// gone.
+fn pooled(watch: Option<(Arc<line::Watch>, u16)>) -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(20)
         .acquire_timeout(Duration::from_secs(5))
+        .after_connect(move |connection, _| {
+            let watch = watch.clone();
+            Box::pin(async move {
+                if let Some((watch, port)) = watch {
+                    watch.hold(connection, port).await?;
+                }
+                match connection.execute(WHERE_THE_SERVER_IS_GONE).await {
+                    // Only what the database does about a lost server.
+                    Err(e @ sqlx::Error::Database(_)) => {
+                        tracing::debug!(error = %e, "the database takes no settings for a lost server");
+                    }
+                    done => {
+                        done?;
+                    }
+                }
+                Ok(())
+            })
+        })
 }
 
 /// The address `url` or the environment gives beside the host's name, which
@@ -98,29 +129,154 @@ fn address_in(url: &str) -> Option<String> {
 /// How long a process waits while another changes the schema: an index on
 /// many messages may take minutes to build.
 const MIGRATED_WITHIN: Duration = Duration::from_secs(10 * 60);
+/// How long a database that ended while it built an index has to start again.
+const COMES_BACK_WITHIN: Duration = Duration::from_secs(60);
 
 /// Brings the schema up to date. Migrations the database holds that this
 /// image lacks (a newer release ran here, and this is the way back to the
 /// one before) are skipped rather than refused, since migrations add
 /// before they remove.
 pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
-    migrate_within(pool, MIGRATED_WITHIN).await
+    migrate_within(pool, MIGRATED_WITHIN, None).await
 }
 
-/// As [`migrate`], once no other process does, which may take `within`.
-pub async fn migrate_within(pool: &PgPool, within: Duration) -> Result<(), MigrateError> {
+/// As [`migrate`], once no other process does, which may take `within`, on a
+/// disk with `free` bytes left if that is known.
+///
+/// An index makes queries quick and changes nothing else, so one there is no
+/// room for waits for a start with more. That is looked at before: the
+/// database ends when its disk is full, and doesn't start again until
+/// somebody makes room.
+pub async fn migrate_within(
+    pool: &PgPool,
+    within: Duration,
+    free: Option<u64>,
+) -> Result<(), MigrateError> {
     let mut migrator = sqlx::migrate!("./migrations");
     migrator.set_ignore_missing(true);
     // The lock goes with this connection, however this ends.
     let mut connection = pool.acquire().await?.detach();
     take_turn(&mut connection, within).await?;
     let done = match drop_unfinished_indexes(&mut connection, &migrator).await {
-        // Takes the lock again, which the connection that has it may.
-        Ok(()) => migrator.run(&mut connection).await,
+        Ok(()) => bring_up_to_date(&mut connection, &migrator, free).await,
         Err(e) => Err(e),
     };
+    let e = match done {
+        Err(e) if lacks_room(&e) => e,
+        done => {
+            if done.is_ok() {
+                without_calls_of_before(&mut connection).await?;
+            }
+            connection.close().await?;
+            return done;
+        }
+    };
+    // Lost with the database, or in a state nobody knows.
+    drop(connection);
+    let started = Instant::now();
+    let mut connection = loop {
+        match pool.acquire().await {
+            Ok(connection) => break connection.detach(),
+            Err(_) if started.elapsed() < COMES_BACK_WITHIN => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(_) => return Err(e),
+        }
+    };
+    take_turn(&mut connection, within).await?;
+    let left = without_indexes(&mut connection, &migrator).await?;
+    if left > 0 {
+        tracing::error!(error = %e, "{NO_ROOM}");
+    }
+    // Unfinished, it takes room, and time of each write.
+    if let Err(e) = drop_unfinished_indexes(&mut connection, &migrator).await {
+        tracing::warn!(error = %e, "what was built of the index couldn't be dropped; dropped at the next start");
+    }
+    without_calls_of_before(&mut connection).await?;
     connection.close().await?;
-    done
+    Ok(())
+}
+
+/// Where an update was taken back and made again, 0.17 stored key packages for
+/// calls meanwhile. Nothing here tells them from those for channels.
+async fn without_calls_of_before(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
+    connection
+        .execute(
+            "DELETE FROM key_packages WHERE call;
+             DELETE FROM claimed_key_packages WHERE call",
+        )
+        .await?;
+    Ok(())
+}
+
+const NO_ROOM: &str = "an index of the database isn't built yet: the disk had too little room, or the database stopped meanwhile; the server runs without it, slower at times, and builds it at its next start, once there is room";
+
+/// Runs the migrations yet to be done, but for the indexes where `free`
+/// bytes are too few to build them.
+async fn bring_up_to_date(
+    connection: &mut PgConnection,
+    migrator: &sqlx::migrate::Migrator,
+    free: Option<u64>,
+) -> Result<(), MigrateError> {
+    if let Some(free) = free {
+        let size: i64 = sqlx::query_scalar("SELECT pg_database_size(current_database())")
+            .fetch_one(&mut *connection)
+            .await?;
+        // An index and the log of its build took a fifteenth of a database of
+        // 2.3 GB. The rest is for all that is written beside it.
+        let enough = 256 * 1024 * 1024 + size.unsigned_abs() / 8;
+        if free < enough {
+            if without_indexes(connection, migrator).await? > 0 {
+                tracing::error!(free, enough, "{NO_ROOM}");
+            }
+            return Ok(());
+        }
+    }
+    // Takes the lock again, which the connection that has it may.
+    migrator.run(connection).await
+}
+
+/// Runs the migrations yet to be done but for those that only build an index
+/// without blocking writes, and says how many those are.
+async fn without_indexes(
+    connection: &mut PgConnection,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<usize, MigrateError> {
+    connection
+        .ensure_migrations_table(&migrator.table_name)
+        .await?;
+    let done = connection
+        .list_applied_migrations(&migrator.table_name)
+        .await?;
+    let waits = |m: &sqlx::migrate::Migration| {
+        !built_without_blocking(m.sql.as_str()).is_empty()
+            && !done.iter().any(|d| d.version == m.version)
+    };
+    let (left, now): (Vec<_>, Vec<_>) = migrator.iter().cloned().partition(waits);
+    let mut now = sqlx::migrate::Migrator::with_migrations(now);
+    now.set_ignore_missing(true);
+    now.run(connection).await?;
+    Ok(left.len())
+}
+
+/// How many indexes a database with the migrations `done` still waits for.
+pub fn indexes_left(done: &[i64]) -> usize {
+    sqlx::migrate!("./migrations")
+        .iter()
+        .filter(|m| !done.contains(&m.version))
+        .map(|m| built_without_blocking(m.sql.as_str()).len())
+        .sum()
+}
+
+/// Whether the database ran out of disk space or memory, or ended meanwhile,
+/// as it does where there is no room for its own log.
+fn lacks_room(e: &MigrateError) -> bool {
+    let (MigrateError::Execute(e) | MigrateError::ExecuteMigration(e, _)) = e else {
+        return false;
+    };
+    let code = e.as_database_error().and_then(|e| e.code());
+    matches!(e, sqlx::Error::Io(_))
+        || code.is_some_and(|code| ["53100", "53200", "57P02"].contains(&code.as_ref()))
 }
 
 /// Drops each index a migration builds without blocking writes that is
@@ -148,7 +304,7 @@ async fn drop_unfinished_indexes(
     for name in unfinished {
         tracing::warn!(
             index = name,
-            "an index whose build was cut off is dropped and built again"
+            "an index whose build was cut off is dropped, to be built again"
         );
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP INDEX CONCURRENTLY IF EXISTS \"{name}\""
@@ -217,7 +373,8 @@ const AFTER_RESTORE: &str = include_str!("../../../deploy/after-restore.sql");
 /// How far goes by the clock, 2^20 steps for each minute since 2026, so
 /// that the same backup put back twice repeats none either. The groups of
 /// replicas, and of copies still under way, go by their hub's steps and
-/// stay. A call's group ends, as when everyone has left.
+/// stay. A group past the last
+/// step taken from another server (`MAX_STEP` in moves.rs) stays where it is.
 const MOVE_STEPS: &str = r"
 DO $$
 DECLARE
@@ -225,13 +382,39 @@ DECLARE
         floor(extract(epoch FROM now() - TIMESTAMPTZ '2026-01-01 00:00:00+00') / 60)::bigint) << 20;
 BEGIN
     UPDATE groups SET epoch = epoch + further
-        WHERE epoch > 0 AND (space = 0 OR space IN (SELECT id FROM spaces WHERE landed));
-    DELETE FROM call_commits
-        WHERE space = 0 OR space IN (SELECT id FROM spaces WHERE landed);
-    UPDATE call_groups SET epoch = epoch + further, start_epoch = epoch + further
-        WHERE epoch > 0 AND (space = 0 OR space IN (SELECT id FROM spaces WHERE landed));
+        WHERE epoch BETWEEN 1 AND 1::bigint << 62 AND (space = 0 OR space IN (SELECT id FROM spaces WHERE landed));
     UPDATE server_settings
         SET value = convert_to(jsonb_set(convert_from(value, 'UTF8')::jsonb, '{steps_moved}', 'true')::text, 'UTF8')
+        WHERE name = 'restored';
+END
+$$";
+
+/// The other half of what a restore does to message numbers, for a backup that
+/// lacked the tables for it until it was migrated: [`AFTER_RESTORE`] does the
+/// same in one that has them. Each conversation here keeps the last number that may have been
+/// given ([`crate::moves::note_given`]), for whoever goes on from it, even
+/// where nobody writes there again. A copy may be taken over here once more,
+/// where it was before the restore: it goes on as much further.
+///
+/// Done once for each mark.
+const NOTE_NUMBERS: &str = r"
+DO $$
+DECLARE
+    -- 0.17.2 went on by this much, and its mark doesn't say so.
+    leap CONSTANT BIGINT := coalesce((SELECT (convert_from(value, 'UTF8')::jsonb->>'leap')::bigint
+        FROM server_settings WHERE name = 'restored'), 1 << 26);
+    last CONSTANT BIGINT := nextval('messages_id_seq');
+BEGIN
+    INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, deleted_hash)
+        SELECT s.id, last, 0, '', 0, '', 0, sha256('')
+        FROM (SELECT id FROM spaces WHERE landed
+              UNION SELECT 0 WHERE EXISTS (SELECT 1 FROM governance_log WHERE space = 0)) s
+        ON CONFLICT DO NOTHING;
+    UPDATE spaces SET given_through = greatest(given_through,
+            greatest(replica_checked, (SELECT max(id) FROM messages WHERE space = spaces.id)) + leap)
+        WHERE NOT landed;
+    UPDATE server_settings
+        SET value = convert_to(jsonb_set(convert_from(value, 'UTF8')::jsonb, '{numbers_noted}', 'true')::text, 'UTF8')
         WHERE name = 'restored';
 END
 $$";
@@ -314,6 +497,13 @@ pub async fn after_restore(pool: &PgPool) -> Result<(), sqlx::Error> {
                 .await?;
         let restored: Option<serde_json::Value> =
             restored.and_then(|r| serde_json::from_slice(&r).ok());
+        if let Some(restored) = &restored
+            && restored["numbers_noted"] != true
+        {
+            sqlx::raw_sql(NOTE_NUMBERS)
+                .execute(&mut *connection)
+                .await?;
+        }
         if let Some(restored) = restored
             && restored["steps_moved"] == false
         {

@@ -255,6 +255,15 @@ async fn community_with(level: pb::WakeLevel, more: impl FnOnce(&mut Config)) ->
     }
 }
 
+/// The same, where silence ends a connection after `idle`, once all is set
+/// up: on a busy machine that alone takes longer.
+async fn community_idling(idle: Duration) -> Community {
+    let mut c = community_with(pb::WakeLevel::Mentions, within(1)).await;
+    c.server = c.server.restart_with(|c| c.idle_timeout = idle).await;
+    c.at_bea = Client::login(&c.server, &c.bea).await.0;
+    c
+}
+
 // -- Tests -----------------------------------------------------------------------
 
 #[tokio::test]
@@ -817,11 +826,7 @@ async fn a_vanished_device_that_asked_for_every_message_is_woken_for_any() {
 /// connection ends as idle, or breaks off, it isn't woken.
 #[tokio::test]
 async fn a_device_that_took_the_message_is_not_woken() {
-    let mut c = community_with(pb::WakeLevel::Mentions, |c| {
-        c.answer_within = Duration::from_secs(1);
-        c.idle_timeout = Duration::from_secs(4);
-    })
-    .await;
+    let mut c = community_idling(Duration::from_secs(4)).await;
     let mut at_erin = c.erin_speaking().await;
     c.mention_erin().await;
     // Reads the event and the ping behind it, and answers.
@@ -905,11 +910,7 @@ async fn a_device_whose_older_app_got_the_messages_is_not_woken_as_its_connectio
 /// open, and the device is woken as that ends.
 #[tokio::test]
 async fn a_device_whose_app_sleeps_is_woken_once_its_connection_ends_as_idle() {
-    let mut c = community_with(pb::WakeLevel::Mentions, |c| {
-        c.answer_within = Duration::from_secs(1);
-        c.idle_timeout = Duration::from_secs(5);
-    })
-    .await;
+    let mut c = community_idling(Duration::from_secs(5)).await;
     let reading = read_on(c.erin_speaking().await);
     c.mention_erin().await;
     c.erin_browser.none().await;
@@ -923,11 +924,7 @@ async fn a_device_whose_app_sleeps_is_woken_once_its_connection_ends_as_idle() {
 /// before it slept: its device isn't woken then, as in 0.10.
 #[tokio::test]
 async fn a_device_whose_older_app_sleeps_is_not_woken_at_the_idle_end() {
-    let mut c = community_with(pb::WakeLevel::Mentions, |c| {
-        c.answer_within = Duration::from_secs(1);
-        c.idle_timeout = Duration::from_secs(3);
-    })
-    .await;
+    let mut c = community_idling(Duration::from_secs(3)).await;
     let reading = read_on(c.erin_back().await);
     c.mention_erin().await;
     reading.await.unwrap();

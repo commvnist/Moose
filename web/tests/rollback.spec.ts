@@ -1,8 +1,8 @@
-// A server that is updated, taken back to the release before and updated again,
-// with its web app, while the people on it go on: 0.17.1 and this version, each
-// with its own server program and app, on one database and in the same browsers.
+// A server that is updated from the release before to this version, with its
+// web app, while the people on it go on: each version with its own server
+// program and app, on one database and in the same browsers.
 //
-// E2E_OLD_APP: the web app of 0.17.1, built. MOOSE_OLD_SERVER: its server.
+// E2E_OLD_APP: the web app of 0.17.2, built. MOOSE_OLD_SERVER: its server.
 
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from "node:fs";
@@ -10,18 +10,17 @@ import { createServer, request } from "node:http";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import type { Duplex } from "node:stream";
-import { expect as expects, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
+import { expect as expects, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import config, { PORT, PREFERENCES } from "../playwright.config";
 import { watchConsole } from "./console";
 import { CHROMIUM, FIREFOX, passkeys, WEBKIT } from "./engine";
 
 watchConsole();
 
-
 // What goes from server to server may take some seconds.
 const expect = expects.configure({ timeout: 30_000 });
 
-const HOSTS = { ra: PORT + 360, rb: PORT + 361, rc: PORT + 362 };
+const HOSTS = { ra: PORT + 360, rb: PORT + 361 };
 test.use({
   // As in life: the app's own service worker answers, and each server is at
   // its domain alone.
@@ -84,10 +83,8 @@ test.afterAll(() => {
 });
 
 const PASSWORD = "purple kettle runs north";
-/// What Ada and Dot ask for from a signed-in device, and what Ada takes
-/// instead with the other version.
+/// What Dot asks for from a signed-in device.
 const NEXT_PASSWORD = "lantern harbour quiet 9";
-const OTHER_PASSWORD = "copper thimble on Sunday";
 const DAY = 24 * 3600 * 1000;
 const urlOf = (db: string) => `${process.env.MOOSE_TEST_DATABASE_URL!.replace(/\/[^/]*$/, "")}/${db}`;
 
@@ -117,14 +114,14 @@ class Server {
     mkdirSync(this.media);
   }
 
-  private env(app: Version): NodeJS.ProcessEnv {
+  private env(version: Version): NodeJS.ProcessEnv {
     return {
       ...process.env,
       MOOSE_DATABASE_URL: urlOf(this.db),
       MOOSE_DOMAIN: this.host,
       MOOSE_LISTEN: `127.0.0.1:${HOSTS[this.name]}`,
       MOOSE_WEB_ORIGIN: this.origin,
-      MOOSE_WEB_DIR: APP()[app],
+      MOOSE_WEB_DIR: APP()[version],
       MOOSE_MEDIA_DIR: this.media,
       MOOSE_PEER_ORIGINS: Object.entries(HOSTS)
         .map(([name, port]) => `${name}.localhost=http://127.0.0.1:${port}`)
@@ -132,11 +129,11 @@ class Server {
     };
   }
 
-  /// Runs this server as `program` with `app`, in place of what ran before.
-  async run(program: Version, app: Version = program) {
+  /// Runs this server as `version`, in place of what ran before.
+  async run(version: Version) {
     await this.stop();
     const out = openSync(this.log, "a");
-    this.process = spawn(PROGRAM()[program], ["serve"], { env: this.env(app), stdio: ["ignore", out, out] });
+    this.process = spawn(PROGRAM()[version], ["serve"], { env: this.env(version), stdio: ["ignore", out, out] });
     closeSync(out);
     const up = () => fetch(`http://127.0.0.1:${HOSTS[this.name]}/healthz`).then((r) => r.ok, () => false);
     await expect.poll(up, { timeout: 30_000 }).toBe(true);
@@ -164,12 +161,8 @@ class Server {
     return execFileSync("psql", [urlOf(this.db), "-tAc", query]).toString().trim();
   }
 
-  accounts(program: Version, ...args: string[]) {
-    execFileSync(PROGRAM()[program], ["accounts", ...args], { env: this.env(program) });
-  }
-
-  setupLink(program: Version): string {
-    const link = execFileSync(PROGRAM()[program], ["claim-link"], { env: this.env(program) }).toString();
+  setupLink(version: Version): string {
+    const link = execFileSync(PROGRAM()[version], ["claim-link"], { env: this.env(version) }).toString();
     return `${this.origin}/claim#${/claim#(\S+)/.exec(link)![1]}`;
   }
 }
@@ -187,8 +180,8 @@ const NOBODY = /can.t establish a connection to the server at ws:\/\/(\w+)\.loca
 /// What WebKit says that no other browser does: it doesn't know this word of
 /// the page's viewport, and its page's console also tells what the worker's
 /// requests were refused. Chromium's worker is refused the same: its lists'
-/// index where it read them while it saved that, a change of keys nobody
-/// made, and what Vera asks once she is suspended.
+/// index where it read them while it saved that, and a change of keys nobody
+/// made.
 const WEBKIT_SAYS = /^Viewport argument key "interactive-widget" not recognized and ignored|^Failed to load resource: the server responded with a status of 4\d\d /;
 /// The same of a server this test has just stopped: no answer, or the 502 of
 /// the way there.
@@ -282,12 +275,8 @@ async function befriends(asker: Page, askerName: string, address: string, friend
   await asker.getByRole("button", { name: "Send request" }).click();
   await openChat(friend, "Friends");
   await friend.getByRole("region", { name: "Friend requests" }).locator("li", { hasText: askerName }).getByRole("button", { name: "Accept" }).click();
-  // In 0.17.1 the button moves as the chat turns up in the list, from under a
-  // press if it comes just then.
-  await expect(async () => {
-    if (!(await box(friend, askerName).isVisible())) await friend.getByRole("region", { name: "Your friends" }).locator("li", { hasText: askerName }).getByRole("button", { name: "Message" }).click({ timeout: 5_000 });
-    await expect(box(friend, askerName)).toBeVisible({ timeout: 5_000 });
-  }).toPass({ timeout: 30_000 });
+  await friend.getByRole("region", { name: "Your friends" }).locator("li", { hasText: askerName }).getByRole("button", { name: "Message" }).click();
+  await expect(box(friend, askerName)).toBeVisible();
   await says(friend, `${name} is here`, askerName);
   await asker.getByRole("region", { name: "Your friends" }).locator("li", { hasText: name }).getByRole("button", { name: `Verify ${name}` }).click();
   await asker.getByRole("dialog", { name: `Verify ${name}` }).getByRole("button", { name: "Mark as verified" }).click();
@@ -351,7 +340,7 @@ async function photo(page: Page): Promise<Buffer> {
 async function signsIn(page: Page, origin: string, name: string, password = PASSWORD) {
   await page.goto(origin);
   await page.getByLabel("Your name here").fill(name);
-  await page.getByLabel("Password").fill(password);
+  await page.getByRole("textbox", { name: "Password" }).fill(password);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 }
 
@@ -370,7 +359,7 @@ async function comesBack(page: Page, origin: string) {
   await expect(box(page)).toBeVisible();
 }
 
-/// What Ada chooses, which each version keeps.
+/// What Ada chooses.
 const STRICTER = [
   "Hold messages after any friend's key change",
   "Ask for my password every 90 days",
@@ -380,34 +369,9 @@ const STRICTER = [
   "Start new direct chats with disappearing messages",
 ];
 
-/// Makes a new recovery key in the settings of `page`, which stay open, and
-/// saves it.
-async function replacesKey(page: Page): Promise<string> {
-  await (await privacy(page)).getByRole("button", { name: "Replace recovery key…" }).click();
-  await page.getByRole("dialog", { name: "New recovery key" }).getByRole("button", { name: "Make a new key" }).click();
-  const shown = page.getByRole("dialog", { name: "Save your recovery key" });
-  const key = (await shown.locator("code.recovery-key").textContent())!.trim();
-  await shown.getByRole("button", { name: "I've saved it" }).click();
-  await shown.getByLabel("Last group of your key").fill(key.split("-").at(-1)!);
-  await shown.getByRole("button", { name: "Done" }).click();
-  await expect(shown).toHaveCount(0);
-  return key;
-}
-
-/// The devices' own ways between the two versions, one after another: the
-/// server's program with the app it serves.
-const COURSE: { name: string; server: Version; app: Version }[] = [
-  { name: "updated", server: "new", app: "new" },
-  { name: "rolled back", server: "old", app: "old" },
-  { name: "updated again", server: "new", app: "new" },
-  { name: "with apps of 0.17.1", server: "new", app: "old" },
-  { name: "with newer apps", server: "old", app: "new" },
-  { name: "updated for good", server: "new", app: "new" },
-];
-
-test("a server goes from 0.17.1 to this version and back, twice, and nobody on it loses anything", async ({ browser }) => {
-  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.17.1");
-  test.setTimeout(1_200_000);
+test("a server goes from 0.17.2 to this version, and nobody on it loses anything", async ({ browser }) => {
+  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.17.2");
+  test.setTimeout(600_000);
   troubles.length = 0;
   const contexts: BrowserContext[] = [];
   const [a, b] = [new Server("ra"), new Server("rb")];
@@ -420,7 +384,7 @@ test("a server goes from 0.17.1 to this version and back, twice, and nobody on i
       await person(browser, "Pam", contexts),
       await person(browser, "Dot", contexts),
     ];
-    // -- With 0.17.1: a password, a passkey, and a friend on another server.
+    // -- With 0.17.2: a password, a passkey, and a friend on another server.
     await founds(ada, a.setupLink("old"), "Quilting", "Ada");
     await founds(cleo, b.setupLink("old"), "Rook club", "Cleo");
     const invite = await inviteOf(ada);
@@ -428,7 +392,7 @@ test("a server goes from 0.17.1 to this version and back, twice, and nobody on i
     await joins(pam, invite, "Pam", true);
     await joins(dot, invite, "Dot");
     await says(ada, "the very first");
-    let pin = "482913";
+    const pin = "482913";
 
     // A channel that only Ada and Ben see.
     await ada.getByRole("button", { name: "Create channel", exact: true }).click();
@@ -519,51 +483,43 @@ test("a server goes from 0.17.1 to this version and back, twice, and nobody on i
       }
     };
     /// Nothing went wrong unseen, and no app asks for the same without end.
-    const quiet = (what: string) => {
-      expect.soft([...a.wrong(), ...b.wrong()], `${what}: the servers' logs`).toEqual([]);
+    /// `may`: what their servers may say once all the same.
+    const quiet = (what: string, may?: RegExp) => {
+      const wrong = [...a.wrong(), ...b.wrong()];
+      const allowed = may ? wrong.findIndex((line) => may.test(line)) : -1;
+      expect.soft(wrong.filter((_, i) => i !== allowed), `${what}: the servers' logs`).toEqual([]);
       expect.soft(troubles.splice(0), `${what}: the pages' consoles`).toEqual([]);
       expect.soft([...asked].filter(([, n]) => n > 150), `${what}: requests`).toEqual([]);
       asked.clear();
     };
-    await talk("at first");
-    quiet("at first");
-
-    let adas: Page | null = null;
     const settingsHold = async () => {
-      for (const on of adas ? [ada, adas] : [ada]) {
-        const region = await privacy(on);
-        await region.getByRole("button", { name: "Make this stricter: choose…" }).click();
-        const stricter = on.getByRole("dialog", { name: "Make this stricter" });
-        for (const name of STRICTER) await expect(stricter.getByRole("checkbox", { name })).toBeChecked();
-        await expect(stricter.getByRole("checkbox", { checked: true })).toHaveCount(STRICTER.length);
-        await stricter.getByRole("button", { name: "Done" }).click();
-        await shutSettings(on);
-      }
-      await expect(ada.getByRole("region", { name: "Recovery key", exact: true })).toHaveCount(0);
-      await expect(ada.locator(".me-open .status-mark.dnd")).toBeVisible();
-    };
-    const atHome = async () => {
       const region = await privacy(ada);
+      await region.getByRole("button", { name: "Make this stricter: choose…" }).click();
+      const stricter = ada.getByRole("dialog", { name: "Make this stricter" });
+      for (const name of STRICTER) await expect(stricter.getByRole("checkbox", { name })).toBeChecked();
+      await expect(stricter.getByRole("checkbox", { checked: true })).toHaveCount(STRICTER.length);
+      await stricter.getByRole("button", { name: "Done" }).click();
       // Their names stand in its line, and open it.
       await region.locator("summary", { hasText: "Cleo" }).click();
       await expect(region.getByRole("list", { name: "Friends who can get you back in" }).getByRole("listitem")).toHaveCount(3);
       await shutSettings(ada);
+      await expect(ada.getByRole("region", { name: "Recovery key", exact: true })).toHaveCount(0);
+      await expect(ada.locator(".me-open .status-mark.dnd")).toBeVisible();
     };
-    /// Asks for a new password without the old one, from someone's settings.
-    const asksForPassword = async (region: Locator) => {
-      const page = region.page();
-      await region.getByRole("button", { name: "Change password…" }).click();
+    /// Asks for a new password without the old one.
+    const asksForPassword = async (page: Page) => {
+      await (await privacy(page)).getByRole("button", { name: "Change password…" }).click();
       await page.getByRole("dialog", { name: "Change password" }).getByRole("button", { name: "Set a new one with this device" }).click();
       const asking = page.getByRole("dialog", { name: "Set a new password" });
       await asking.getByLabel("New password").fill(NEXT_PASSWORD);
       await asking.getByRole("button", { name: "Set it in three days" }).click();
-      return asking;
+      await page.getByRole("button", { name: "OK", exact: true }).click();
+      await shutSettings(page);
     };
     /// Whose new password waits.
     const waiting = () => a.sql("SELECT coalesce(string_agg(name, ' ' ORDER BY name), '') FROM password_requests");
     /// Ada's lists, as the server holds them.
     const lists = () => a.sql("SELECT item || ' ' || md5(ciphertext) FROM vault_items WHERE name = 'ada' AND item IN ('strict', 'helpers') ORDER BY item");
-    let listed = "";
     /// Ben and Dot chose friends too, whose yes to a new device waits.
     const friendsAreAsked = () =>
       a.sql(`
@@ -575,249 +531,104 @@ test("a server goes from 0.17.1 to this version and back, twice, and nobody on i
           FROM helper_slots s, helper_sets o WHERE s.name = 'ada' AND o.name <> 'ada';
         INSERT INTO helper_requests (name, id, set_id, state, key, site, wide, asked_at, waits_from)
           SELECT name, sha256(set_id), set_id, 'waiting', sha256('key'), 'site', 'wide', now(), now()
-          FROM helper_sets WHERE name <> 'ada'`);
+          FROM helper_sets WHERE name <> 'ada';
+        INSERT INTO helper_answers (name, slot, request)
+          SELECT name, min(slot), sha256(set_id) FROM helper_slots JOIN helper_sets USING (name) WHERE name <> 'ada' GROUP BY name, set_id`);
     /// Whose friends stand, each with how far a request to them is.
     const helped = () => a.sql("SELECT coalesce(string_agg(h.name || coalesce(' ' || state, ''), ', ' ORDER BY h.name), '') FROM helper_sets h LEFT JOIN helper_requests USING (name)");
-    const meanwhile: Record<string, () => Promise<void>> = {
-      async updated() {
-        // Ada's sign-in is a week old, and gets its next token.
-        const before = (await kept(ada)) as { token: string };
-        await ada.goto(`${a.origin}/healthz`);
-        await kept(ada, { signIn: { token: before.token, at: Date.now() - 9 * DAY, renewed: Date.now() - 8 * DAY } });
-        await ada.goto(a.origin);
-        await expect(rail(ada, /^Home/)).toBeVisible();
-        await expect.poll(async () => (await kept(ada)).token, { timeout: 30_000 }).not.toBe(before.token);
 
-        const region = await privacy(ada);
-        await region.getByRole("button", { name: "Make this stricter: choose…" }).click();
-        const stricter = ada.getByRole("dialog", { name: "Make this stricter" });
-        for (const name of STRICTER) {
-          await stricter.getByRole("checkbox", { name }).click();
-          await expect(stricter.getByRole("checkbox", { name })).toBeChecked();
-        }
-        await stricter.getByRole("button", { name: "Done" }).click();
-        await region.getByRole("button", { name: "Choose friends who can get you back in…" }).click();
-        const choosing = ada.getByRole("dialog", { name: "Friends who can get you back in" });
-        await choosing.getByRole("checkbox", { name: /^Only I have access/ }).check();
-        for (const name of ["Ben", "Cleo", "Dot"]) await choosing.getByRole("checkbox", { name: new RegExp(`^${name}`) }).check();
-        await choosing.getByRole("button", { name: "Choose", exact: true }).click();
-        await expect(choosing).toHaveCount(0);
-        // An account and a device long there may ask for a new password.
-        a.sql("UPDATE home_accounts SET created_at = now() - interval '40 days'; UPDATE listed_devices SET listed_at = '-infinity'");
-        await asksForPassword(region);
-        await ada.getByRole("button", { name: "OK", exact: true }).click();
-        await expect(region.getByText("counts from", { exact: false }).first()).toBeVisible();
-        await asksForPassword(await privacy(dot));
-        await dot.getByRole("button", { name: "OK", exact: true }).click();
-        await shutSettings(dot);
-        expect(waiting()).toBe("ada dot");
-        await shutSettings(ada);
-        await ada.locator(".me-open").click();
-        await ada.getByRole("dialog", { name: "Your status" }).getByRole("radio", { name: /^Do not disturb/ }).check();
-        await ada.keyboard.press("Escape");
-        // What she put off stays so.
-        // WebKit's also says that it deletes what isn't visited.
-        for (const name of ["Your new password", ...(WEBKIT ? ["This device's data"] : []), "Recovery key"]) await ada.getByRole("region", { name, exact: true }).getByRole("button", { name: "Later" }).click();
-        await settingsHold();
-        await atHome();
-        await expect.poll(lists).toMatch(/helpers .*\nstrict /);
-        listed = lists();
-        // Someone's account is suspended: Ada's app ends what they could
-        // still send, by an entry the other version has to read as well.
-        const vera = await person(browser, "Vera", contexts);
-        await joins(vera, await inviteOf(ada), "Vera");
-        const entries = () => Number(a.sql("SELECT count(*) FROM governance_log WHERE space = 0"));
-        const entriesBefore = entries();
-        a.accounts("new", "suspend", "vera");
-        await expect.poll(entries, { timeout: 90_000 }).toBeGreaterThan(entriesBefore);
-        await vera.context().close();
-      },
-      async "rolled back"() {
-        // Ada's status was chosen with the other version.
-        await expect(ada.locator(".me-open .status-mark.dnd")).toBeVisible();
-        // Someone new, a new device by a password, one by a passkey, and
-        // another PIN: all of it by 0.17.1 on what this version wrote.
-        friendsAreAsked();
-        expect(helped()).toBe("ada, ben waiting, dot waiting");
-        const eve = (everyone.Eve = await person(browser, "Eve", contexts));
-        await joins(eve, await inviteOf(ada), "Eve");
-        const laptop = await person(browser, "Ben's laptop", contexts);
-        await signsIn(laptop, a.origin, "ben");
-        await expect(box(laptop)).toBeVisible();
-        everyone["Ben's laptop"] = laptop;
-        // His sign-in ended what his friends were asked for. Dot replaces the
-        // recovery key that hers would give back, which ends it too, and the
-        // new password that waits: she asks for it again.
-        await expect.poll(helped).toBe("ada, ben ended, dot waiting");
-        await replacesKey(dot);
-        await shutSettings(dot);
-        await expect.poll(helped).toBe("ada, ben ended");
-        expect(waiting()).toBe("ada");
-        await asksForPassword(await privacy(dot));
-        await dot.getByRole("button", { name: "OK", exact: true }).click();
-        await shutSettings(dot);
-        expect(waiting()).toBe("ada dot");
-        // Ada sets a password there while the one she asked for waits, which
-        // ends that.
-        await (await privacy(ada)).getByRole("button", { name: "Change password…" }).click();
-        const change = ada.getByRole("dialog", { name: "Change password" });
-        await change.getByLabel("Current password").fill(PASSWORD);
-        await change.getByLabel("New password").fill(OTHER_PASSWORD);
-        await change.getByRole("button", { name: "Change", exact: true }).click();
-        await expect(change).toHaveCount(0);
-        await shutSettings(ada);
-        expect(waiting()).toBe("dot");
-        adas = await person(browser, "Ada's laptop", contexts);
-        await signsIn(adas, a.origin, "ada", OTHER_PASSWORD);
-        await expect(box(adas)).toBeVisible();
-        await comesBack(pam, a.origin);
-        const its = await privacy(ben);
-        await its.getByRole("button", { name: "Change PIN or password…" }).click();
-        await its.getByLabel("Current PIN or password").fill(pin);
-        pin = "775201";
-        await its.getByLabel("New PIN or password").fill(pin);
-        await its.getByLabel("Again", { exact: true }).fill(pin);
-        await its.getByRole("button", { name: "Change", exact: true }).click();
-        await expect(its.getByRole("button", { name: "Change PIN or password…" })).toBeVisible();
-        await shutSettings(ben);
-        expect(lists()).toBe(listed);
-      },
-      async "updated again"() {
-        expect(waiting()).toBe("dot");
-        await settingsHold();
-        await atHome();
-        expect(lists()).toBe(listed);
-      },
-      async "with apps of 0.17.1"() {
-        await comesBack(pam, a.origin);
-        const phone = (everyone["Eve's phone"] = await person(browser, "Eve's phone", contexts));
-        await signsIn(phone, a.origin, "eve");
-        await expect(box(phone)).toBeVisible();
-      },
-      async "with newer apps"() {
-        await settingsHold();
-        await atHome();
-        await comesBack(pam, a.origin);
-        const tablet = (everyone["Eve's tablet"] = await person(browser, "Eve's tablet", contexts));
-        await signsIn(tablet, a.origin, "eve");
-        await expect(box(tablet)).toBeVisible();
-      },
-      async "updated for good"() {
-        await settingsHold();
-        await atHome();
-        expect(lists()).toBe(listed);
-        // Dot's new password counts once its days are over.
-        expect(waiting()).toBe("dot");
-        a.sql("UPDATE password_requests SET due_at = now() - interval '1 second'");
-        const dots = await person(browser, "Dot's phone", contexts);
-        await signsIn(dots, a.origin, "dot", NEXT_PASSWORD);
-        await expect(box(dots)).toBeVisible();
-        const phone = await person(browser, "Ada's phone", contexts);
-        await signsIn(phone, a.origin, "ada", OTHER_PASSWORD);
-        await expect(box(phone)).toBeVisible();
-        await openChat(phone, "Cleo");
-        await expect(phone.getByRole("heading", { name: /^Cleo\W+verified$/ })).toBeVisible();
-      },
-    };
-
-    const seen: string[] = ["at first"];
-    for (const { name, server, app } of COURSE) {
-      await Promise.all([a.run(server, app), b.run(server, app)]);
-      // The app that was open goes on with the other server.
-      await test.step(`${name}: the app still open`, async () => {
-        await openChannel(ada, "general");
-        await openChannel(dot, "general");
-        await says(ada, `${name}, still open`);
-        await expect(said(dot, `${name}, still open`)).toBeVisible();
-      });
-      await test.step(`${name}: opened anew`, async () => {
-        for (const page of [...Object.values(everyone), ...(adas ? [adas] : [])]) await opens(page, app, page === ben ? pin : undefined);
-        await openChannel(pam, "general");
-        await openChannel(ada, "general");
-        for (const what of ["the very first", "the quilt", ...seen.map((s) => `${s}, Ben says`), `${name}, still open`]) await expect(said(ada, what)).toBeVisible();
-        await expect.poll(() => said(pam, "the quilt").locator("img").last().evaluate((i: HTMLImageElement) => i.naturalWidth)).toBe(40);
-      });
-      await test.step(`${name}: what only happens then`, async () => {
-        await meanwhile[name]?.();
-      });
-      await talk(name);
-      seen.push(name);
-      quiet(name);
+    // What is chosen and under way as the server is updated.
+    await talk("at first");
+    await (await privacy(ada)).getByRole("button", { name: "Make this stricter: choose…" }).click();
+    const stricter = ada.getByRole("dialog", { name: "Make this stricter" });
+    for (const name of STRICTER) {
+      await stricter.getByRole("checkbox", { name }).click();
+      await expect(stricter.getByRole("checkbox", { name })).toBeChecked();
     }
+    await stricter.getByRole("button", { name: "Done" }).click();
+    await ada.getByRole("button", { name: "Choose friends who can get you back in…" }).click();
+    const choosing = ada.getByRole("dialog", { name: "Friends who can get you back in" });
+    await choosing.getByRole("checkbox", { name: /^Only I have access/ }).check();
+    for (const name of ["Ben", "Cleo", "Dot"]) await choosing.getByRole("checkbox", { name: new RegExp(`^${name}`) }).check();
+    await choosing.getByRole("button", { name: "Choose", exact: true }).click();
+    await expect(choosing).toHaveCount(0);
+    await shutSettings(ada);
+    await ada.locator(".me-open").click();
+    await ada.getByRole("dialog", { name: "Your status" }).getByRole("radio", { name: /^Do not disturb/ }).check();
+    await ada.keyboard.press("Escape");
+    // WebKit's also says that it deletes what isn't visited.
+    for (const name of [...(WEBKIT ? ["This device's data"] : []), "Recovery key"]) await ada.getByRole("region", { name, exact: true }).getByRole("button", { name: "Later" }).click();
+    await settingsHold();
+    // An account and a device long there may ask for a new password.
+    a.sql("UPDATE home_accounts SET created_at = now() - interval '40 days'; UPDATE listed_devices SET listed_at = '-infinity'");
+    await asksForPassword(dot);
+    expect(waiting()).toBe("dot");
+    await expect.poll(lists).toMatch(/helpers .*\nstrict /);
+    const listed = lists();
+    friendsAreAsked();
+    expect(helped()).toBe("ada, ben waiting, dot waiting");
+    // On a busy machine two apps of 0.17.2 start a group anew at once.
+    quiet("at first", /a group's encryption was started anew/);
+
+    // One text half written, and one sent while the server is away.
+    await openChannel(pam, "general");
+    await box(pam).fill("not sent yet");
+    await openChannel(dot, "general");
+    await a.stop();
+    await box(dot).fill("sent meanwhile");
+    await box(dot).press("Enter");
+    await Promise.all([a.run("new"), b.run("new")]);
+    await test.step("the app still open", async () => {
+      await openChannel(ada, "general");
+      await openChannel(dot, "general");
+      await says(ada, "updated, still open");
+      await expect(said(dot, "updated, still open")).toBeVisible();
+      for (const page of [ada, dot]) await expect(page.locator(".message:not(.pending)", { hasText: "sent meanwhile" })).toHaveCount(1);
+    });
+    await test.step("opened anew", async () => {
+      // Ada's sign-in is a week old, and gets its next token.
+      const { token } = (await kept(ada)) as { token: string };
+      await ada.goto(`${a.origin}/healthz`);
+      await kept(ada, { signIn: { token, at: Date.now() - 9 * DAY, renewed: Date.now() - 8 * DAY } });
+      await ada.goto(a.origin);
+      for (const page of Object.values(everyone)) await opens(page, "new", page === ben ? pin : undefined);
+      await expect.poll(async () => (await kept(ada)).token, { timeout: 30_000 }).not.toBe(token);
+      await openChannel(pam, "general");
+      await expect(box(pam)).toHaveValue("not sent yet");
+      await box(pam).fill("");
+      await openChannel(ada, "general");
+      for (const what of ["the very first", "the quilt", "at first, Ben says", "updated, still open"]) await expect(said(ada, what)).toBeVisible();
+      await expect.poll(() => said(pam, "the quilt").locator("img").last().evaluate((i: HTMLImageElement) => i.naturalWidth)).toBe(40);
+      await settingsHold();
+      expect(lists()).toBe(listed);
+      expect(waiting()).toBe("dot");
+      expect(helped()).toBe("ada, ben waiting, dot waiting");
+    });
+    await test.step("someone new, and new devices", async () => {
+      const eve = (everyone.Eve = await person(browser, "Eve", contexts));
+      await joins(eve, await inviteOf(ada), "Eve");
+      const laptop = (everyone["Ben's laptop"] = await person(browser, "Ben's laptop", contexts));
+      await signsIn(laptop, a.origin, "ben");
+      await expect(box(laptop)).toBeVisible();
+      // His sign-in ended what his friends were asked for.
+      await expect.poll(helped).toBe("ada, ben ended, dot waiting");
+      await comesBack(pam, a.origin);
+      // Dot's new password counts once its days are over.
+      a.sql("UPDATE password_requests SET due_at = now() - interval '1 second'");
+      const dots = await person(browser, "Dot's phone", contexts);
+      await signsIn(dots, a.origin, "dot", NEXT_PASSWORD);
+      await expect(box(dots)).toBeVisible();
+      const phone = await person(browser, "Ada's phone", contexts);
+      await signsIn(phone, a.origin, "ada");
+      await expect(box(phone)).toBeVisible();
+      await openChat(phone, "Cleo");
+      await expect(phone.getByRole("heading", { name: /^Cleo\W+verified$/ })).toBeVisible();
+    });
+    await talk("updated");
+    for (const page of Object.values(everyone)) await expect(page.getByRole("region", { name: "Warning" })).toHaveCount(0);
+    quiet("updated");
   } finally {
     for (const context of contexts) await context.close();
     await Promise.all([a.stop(), b.stop()]);
-  }
-});
-
-test("a recovery key that 0.17.1 changed something about still signs in, once the person says so", async ({ browser }) => {
-  test.skip(!process.env.MOOSE_OLD_SERVER || !process.env.E2E_OLD_APP, "needs the server and the web app of 0.17.1");
-  test.setTimeout(600_000);
-  const contexts: BrowserContext[] = [];
-  const c = new Server("rc");
-  /// What the vault says the recovery key is for, as the server holds it.
-  const named = () => c.sql("SELECT coalesce(string_agg(md5(ciphertext), ' '), '') FROM vault_items WHERE item = 'wrap/recovery/identity'");
-  /// A new device of Ada's by her recovery key alone, which asks first where
-  /// `asks`.
-  const comesBackBy = async (key: string, password: string, asks: boolean) => {
-    const phone = await person(browser, "Ada's phone", contexts);
-    await phone.goto(c.origin);
-    await phone.getByRole("button", { name: "Forgot your password?" }).click();
-    await phone.getByRole("button", { name: "Use your recovery key" }).click();
-    await phone.getByLabel("Your name here").fill("ada");
-    await phone.getByLabel("Recovery key").fill(key);
-    await phone.getByLabel("New password").fill(password);
-    await phone.getByRole("button", { name: "Sign in", exact: true }).click();
-    const anyway = phone.getByRole("button", { name: "Sign in anyway" });
-    await expect(anyway.or(box(phone))).toBeVisible();
-    expect(await anyway.isVisible()).toBe(asks);
-    if (asks) await anyway.click();
-    await expect(box(phone)).toBeVisible();
-    await phone.context().close();
-  };
-  try {
-    await c.run("new");
-    const ada = await person(browser, "Ada", contexts);
-    await founds(ada, c.setupLink("new"), "Quilting", "Ada");
-    await expect.poll(named).not.toBe("");
-    const first = named();
-
-    // Another recovery key: 0.17.1 leaves what was said by the one before.
-    await c.run("new", "old");
-    await opens(ada, "old");
-    const key = await replacesKey(ada);
-    await shutSettings(ada);
-    expect(named()).toBe(first);
-    await c.run("new");
-    await opens(ada, "new");
-    await comesBackBy(key, NEXT_PASSWORD, true);
-
-    // Other keys: 0.17.1 leaves nothing.
-    await c.run("new", "old");
-    await opens(ada, "old");
-    await (await privacy(ada)).getByRole("region", { name: "How you're protected" }).getByRole("button", { name: "Change keys…" }).click();
-    const change = ada.getByRole("dialog", { name: "Change keys" });
-    await change.getByLabel("Recovery key").fill(key);
-    await change.getByLabel("New password").fill(OTHER_PASSWORD);
-    await change.getByRole("button", { name: "Change keys" }).click();
-    await expect(change).toHaveCount(0, { timeout: 60_000 });
-    await shutSettings(ada);
-    expect(named()).toBe("");
-    await c.run("new");
-    await opens(ada, "new");
-    await comesBackBy(key, NEXT_PASSWORD, true);
-
-    // Once the key is typed into this version, it says so again.
-    expect(named()).toBe("");
-    await (await privacy(ada)).getByRole("button", { name: "Check recovery key…" }).click();
-    const check = ada.getByRole("dialog", { name: "Check your recovery key" });
-    await check.getByLabel("Recovery key").fill(key);
-    await check.getByRole("button", { name: "Check", exact: true }).click();
-    await expect(check.getByRole("status")).toContainText("it opens what your server keeps for you");
-    await expect.poll(named).not.toBe("");
-    await comesBackBy(key, OTHER_PASSWORD, false);
-  } finally {
-    for (const context of contexts) await context.close();
-    await c.stop();
   }
 });

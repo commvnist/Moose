@@ -22,15 +22,14 @@ export interface CallStats {
 
 export interface CallParticipant {
   device: string;
-  /// The member's hex identity, once the call's group names the device.
+  /// The member's hex identity, once the engine says whose the device is.
   identity: string | null;
-  /// In LiveKit's room but not yet in the call's group: hears and is
-  /// heard by no one until added.
+  /// In LiveKit's room, and not yet known whose it is.
   joining: boolean;
-  /// Gone from LiveKit's room, but still in the call's group until the
-  /// group's next keys, which shut it out. Shown until then, since the
-  /// group, not the call server, says who can hear.
-  leaving: boolean;
+  /// What has been so for a few seconds, by the engine's word (`CallPerson`).
+  unheard?: boolean;
+  unhearing?: boolean;
+  shutOut?: boolean;
   /// Audio decoded from it is audible now.
   speaking: boolean;
   me: boolean;
@@ -78,11 +77,13 @@ export interface CallState {
   /// This device called and no one has answered: "calling" while it rings
   /// for them, "unanswered" once it stopped (a group's call stays open).
   calling: "calling" | "unanswered" | null;
+  /// The connection is back, and the server hasn't answered over its own yet:
+  /// it may have new keys for the call, without which nobody is heard.
+  unanswered: boolean;
   /// The automatic rejoin under way after a dropped call: its try and how
   /// many there are.
   rejoin: { attempt: number; of: number } | null;
-  /// The call's group hasn't given its first keys since this device
-  /// joined: no one is heard, and who is in the call is still being learnt.
+  /// The engine hasn't said yet who is in the call since this device joined.
   settling: boolean;
   /// This device joined again by itself after the call dropped.
   rejoined: boolean;

@@ -111,14 +111,14 @@ pub fn hex32(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Whether `word` stands in `text` with no letter, digit or `_` just
-/// after it (`@everyones` is not `@everyone`).
+/// Whether `word` stands in `text` with no letter, accent, digit or `_` just
+/// after it (`@everyones` is not `@everyone`). The page marks by the same rule
+/// (`TOKEN` in web/src/mentions.tsx), read from one table in both tests.
 fn has_word(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(at, _)| {
-        !text[at + word.len()..]
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        !text[at + word.len()..].chars().next().is_some_and(|c| {
+            c.is_alphanumeric() || c == '_' || ('\u{300}'..='\u{36f}').contains(&c)
+        })
     })
 }
 
@@ -136,11 +136,30 @@ mod tests {
         assert!(wake.everyone);
     }
 
+    /// The page's test reads the same table.
+    #[test]
+    fn what_ends_everyone_is_what_the_page_marks() {
+        let table = include_str!("../../../web/tests/data/after-everyone.txt");
+        let mut rows = 0;
+        for line in table.lines().filter(|l| !l.starts_with('#')) {
+            let (code, goes) = line.split_once(' ').unwrap();
+            let after = char::from_u32(u32::from_str_radix(code, 16).unwrap()).unwrap();
+            let named = goes.starts_with("mention");
+            for word in ["@everyone", "@here"] {
+                let body = format!("a {word}{after}b");
+                assert_eq!(has_word(&body, word), named, "{code}");
+            }
+            rows += 1;
+        }
+        assert!(rows > 40, "{rows} rows");
+    }
+
     #[test]
     fn here_and_lookalikes_make_no_hint() {
         for body in [
             "@here",
             "@everyones",
+            "@everyone\u{301}",
             "<@&x>",
             "<@abcd>",
             "a <@ without end",

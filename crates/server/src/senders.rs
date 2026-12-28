@@ -19,11 +19,11 @@ const BATCH: i64 = 5_000;
 /// channel, so `$2` is empty.
 macro_rules! named {
     (conversation) => {
-        "space = $1 AND sender_device > '' AND channel <> ALL($2)
+        "space = $1 AND sender_device > '' AND abs(channel) <> ALL($2)
          AND (control OR pins OR deletes IS NOT NULL OR delete_tag IS NOT NULL)"
     };
     (community) => {
-        "space = $1 AND sender_device > '' AND channel <> ALL($2) AND control"
+        "space = $1 AND sender_device > '' AND abs(channel) <> ALL($2) AND control"
     };
 }
 
@@ -67,7 +67,8 @@ macro_rules! forget {
                         AS clashes
                  FROM named),
              cleared AS (
-                 UPDATE messages m SET sender_device = '', send_id = CASE WHEN NOT clashes THEN key END
+                 UPDATE messages m SET sender_device = '',
+                        send_id = CASE WHEN NOT clashes THEN key END
                  FROM keyed k WHERE m.space = $1 AND m.id = k.id
                  RETURNING m.id, clashes)
              SELECT count(*), count(*) FILTER (WHERE clashes), max(id) FROM cleared"
@@ -196,7 +197,7 @@ async fn forget_in(pool: &PgPool, space: i64, kind: Kind<'_>) -> Result<bool, Se
     // PostgreSQL's idea of the table is brought up to date after the
     // 1st, 2nd, 4th, 8th batch and so on: while it takes empty senders
     // for rare, it looks a message sent again up by reading them all.
-    let (mut after, mut batches) = (0, 0u32);
+    let (mut after, mut batches) = (i64::MIN, 0u32);
     while let Some(last) = forget_messages(pool, space, kind, after).await? {
         after = last;
         batches += 1;

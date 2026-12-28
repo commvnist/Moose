@@ -4,6 +4,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { time } from "../dates";
+import { fileName } from "../clean";
 import { ChevronLeftIcon, ChevronRightIcon, CloseIcon, CopyIcon, DownloadIcon } from "../icons";
 import { shownInline, type ChatMessage, type FileInfo } from "../protocol";
 import type { Shown } from "../rich";
@@ -63,7 +64,7 @@ export function Viewer({
   const dialog = useRef<HTMLDialogElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const picture = useRef<HTMLImageElement>(null);
-  const { url, problem, again } = useOpened(shown);
+  const { painted, problem, again } = useOpened(shown);
   const [broken, setBroken] = useState(false);
   const [busy, setBusy] = useState(false);
   const opener = useRef(document.activeElement);
@@ -186,11 +187,12 @@ export function Viewer({
     e.preventDefault();
   };
 
+  const name = item ? fileName(item.file.name) : "Picture";
   const save = async () => {
     if (!item) return;
     setBusy(true);
     try {
-      await saveFile(await fetchFile(item.at), item.file.name);
+      await saveFile(await fetchFile(item.at), name);
     } catch (e) {
       say(e instanceof Error ? e.message : String(e));
     } finally {
@@ -214,7 +216,6 @@ export function Viewer({
     }
   };
 
-  const name = item?.file.name ?? "Picture";
   return (
     <dialog
       ref={dialog}
@@ -242,7 +243,7 @@ export function Viewer({
             type="button"
             className="icon-button"
             onClick={() => void copy()}
-            disabled={!url || broken}
+            disabled={!painted || broken}
             aria-label="Copy picture"
             title="Copy picture"
           >
@@ -272,13 +273,13 @@ export function Viewer({
         onPointerCancel={onUp}
         onDoubleClick={(e) => (view.current.scale > 1 ? reset() : closer(2.5, e.clientX, e.clientY))}
       >
-        {url && !broken ? (
-          <img ref={picture} src={url} alt={name} draggable={false} onError={() => setBroken(true)} onLoad={put} />
+        {painted && !broken ? (
+          <img ref={picture} src={painted.url} alt={name} draggable={false} onError={() => setBroken(true)} onLoad={put} />
         ) : (
-          <p role="status">{broken ? "This picture can't be shown. You can still download it." : (problem ?? "Fetching…")}</p>
+          <p role="status">{broken ? "This picture can't be shown. You can still download it." : problem ? `${problem}${again ? "" : " You can still download it."}` : "Fetching…"}</p>
         )}
       </div>
-      {problem && (
+      {problem && again && (
         <button type="button" className="viewer-again" onClick={again}>
           Try again
         </button>

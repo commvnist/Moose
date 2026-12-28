@@ -569,7 +569,6 @@ async fn join_call(client: &mut Client, channel: u64, via: &str) -> Reply {
         .request(Request::JoinVoice(pb::JoinVoice {
             channel,
             via: via.into(),
-            sealed: true,
         }))
         .await
         .unwrap()
@@ -596,7 +595,6 @@ async fn redeem(
     let body = pb::RedeemTicket {
         presentation: Some(presentation),
         identity_document: Some(document),
-        sealed: true,
     }
     .encode_to_vec();
     let response = reqwest::Client::new()
@@ -1009,7 +1007,7 @@ fn member_key_admission(
     use base64::Engine;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let current = person.document(1, vec![]);
-    let profile = moose_core::member::profile(&person.identity, &current, &key.id());
+    let profile = moose_core::member::profile(&person.identity, &verified(&current), &key.id());
     let mut admission = member_admission(person, domain, name);
     let signature = moose_core::account::sign_move_proof(
         &key.identity,
@@ -1153,6 +1151,8 @@ async fn a_community_moves_to_the_network_peer_keeping_its_copy_and_newcomers_fo
         (ErrorCode::SpaceMoved, B, copy),
         "{refused:?}"
     );
+    // A number a browser reads exactly, as refusals name it in JSON.
+    assert!(copy < 1 << 53, "{copy}");
     // Its webhooks stop there rather than keep posts no one relays.
     assert_eq!(post_hook(a, webhook, b"hook").await, 410);
     let carol = Person::new();

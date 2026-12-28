@@ -9,6 +9,7 @@ mod messages;
 mod raw;
 mod reaches;
 mod requests;
+mod saved;
 mod seals;
 mod server;
 
@@ -54,6 +55,7 @@ pub fn all() -> Vec<Target> {
         ("copy", server::copy(), crate::server::copy),
         ("pages", requests::pages(), crate::requests::pages),
         ("requests", requests::requests(), crate::requests::requests),
+        ("saved", saved::saved(), crate::saved::saved),
     ]
 }
 

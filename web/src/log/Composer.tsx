@@ -11,12 +11,14 @@ import {
   type KeyboardEvent,
   type Ref,
 } from "react";
-import { answered, draftKey, keepDraft, keptDraft, sentDraft } from "../drafts";
+import { fileName } from "../clean";
+import { ANSWERS_ANOTHER, answered, backTo, draftKey, keepDraft, keptDraft, onDraftSent, sentDraft } from "../drafts";
 import { named } from "../emoji";
 import { CloseIcon, FileIcon, PaperclipIcon, SendIcon, SmileIcon } from "../icons";
 import { useMentions } from "../mentions";
 import { EmojiPicker } from "../EmojiPicker";
 import { useEmojiLibrary } from "../MessageParts";
+import { largeUrl } from "../paint";
 import { sizeOf } from "../pictures";
 import { useLinkPreviews } from "../previews";
 import {
@@ -26,13 +28,16 @@ import {
   type CustomEmoji,
   type Draft,
   type LinkPreview,
+  type TakenBack,
   type UploadChip,
 } from "../protocol";
 import type { Shown } from "../rich";
 import { client } from "../session";
 import { useHint } from "../ui/hint";
-import { Notice, orSay, say } from "../ui/Notice";
+import { Notice, orSay, say, wordsOf } from "../ui/Notice";
 import { MentionPicker } from "./MentionPicker";
+import type { Adding } from "./own";
+import { tooLong, TooLong } from "./TooLong";
 import { useMentionOptions } from "./writing";
 
 /// The message a draft answers.
@@ -44,7 +49,11 @@ export interface Written {
   /// With its mentions as the text carries them.
   text: string;
   title: string;
-  files: UploadChip[];
+  files: Pick<UploadChip, "id" | "name" | "type" | "size" | "room">[];
+  /// Whether their hidden data is taken out.
+  clean: boolean;
+  /// Those of them the worker hasn't yet (own.ts).
+  adding: Adding[];
   emoji: CustomEmoji[];
   previews: LinkPreview[];
   replyTo: Answered | null;
@@ -62,8 +71,11 @@ export interface ComposerHandle {
   focus(): void;
   reply(m: Shown): void;
   attach(files: Iterable<File>): void;
-  /// Puts back what was written, after what is in the field.
-  write(words: Draft): void;
+  /// Puts back what was written, after what is in the field, and with `back`
+  /// the files it had.
+  write(words: Draft, back?: TakenBack & { adding?: Adding[] }): void;
+  /// Whether hidden data is taken out of the files here.
+  cleans(): boolean;
   /// The same, where the person is somewhere else and stays there.
   keep(text: string): void;
 }
@@ -92,9 +104,22 @@ function keepPicture(id: string, file: File) {
 function Thumb({ file }: { file: File }) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
-    const made = URL.createObjectURL(file);
-    setUrl(made);
-    return () => URL.revokeObjectURL(made);
+    let live = true;
+    let made: string | null = null;
+    largeUrl(file).then(
+      ({ url }) => {
+        if (!live) return URL.revokeObjectURL(url);
+        made = url;
+        setUrl(url);
+      },
+      // One too large to paint goes with the message all the same.
+      () => {},
+    );
+    return () => {
+      live = false;
+      setUrl(null);
+      if (made) URL.revokeObjectURL(made);
+    };
   }, [file]);
   return url && <img src={url} alt="" />;
 }
@@ -148,27 +173,23 @@ export function Composer({
   const [replying, setReplying] = useState<Answered | null>(() => keptDraft(keptAt)?.replyTo ?? null);
   const [picking, setPicking] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
-  /// Sent once its files finish uploading.
-  const [waiting, setWaiting] = useState(false);
   /// Whether hidden data is taken out of this message's files: for each
   /// message anew, unless the person says otherwise. One that goes as it is
   /// decides nothing for the others.
   const [clean, setClean] = useState(() => files.every((f) => f.clean || f.asIs));
-  /// Files chosen and not yet among `files`, each by a name of its own
-  /// until the worker gives its id: a message sent meanwhile waits for them.
-  const [adding, setAdding] = useState<string[]>([]);
-  const [, setThumbs] = useState(0);
+  /// Files chosen and not yet among `files`: a message sent meanwhile has them.
+  const [adding, setAdding] = useState<Adding[]>([]);
+  /// Those the worker hasn't answered for.
+  const asked = useRef(new Set<Adding>());
   const box = useRef<HTMLTextAreaElement>(null);
   const hint = useHint(box, placeholder);
   const emojiButton = useRef<HTMLButtonElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const mentions = useMentions(draft, setDraft, options);
   const previewsFor = useLinkPreviews(maySend ? draft : "");
-  // One not yet as the person last chose isn't ready either.
-  const uploading = adding.length > 0 || files.some((f) => !f.ready || (!f.asIs && f.clean !== clean));
-
   const stuck = clean ? files.find((f) => f.hidden === "stuck") : undefined;
-  const chosen = files.length + adding.length;
+  const coming = adding.filter((f) => !files.some((has) => has.id === f.id));
+  const chosen = files.length + coming.length;
   if (chosen === 0 && !clean) setClean(true);
   /// How many files were here when the app closed, which went with it: said
   /// until others are chosen, the message goes, or the person has read it.
@@ -200,38 +221,51 @@ export function Composer({
   const added = useRef(new Set<string>());
   useEffect(() => {
     for (const f of files) added.current.add(f.id);
-    if (adding.some((id) => added.current.has(id))) setAdding(adding.filter((id) => !added.current.has(id)));
+    if (adding.some((f) => added.current.has(f.id))) setAdding(adding.filter((f) => !added.current.has(f.id)));
   }, [files, adding]);
 
   const typed = draft.startsWith("/") ? draft.slice(1).split(/\s/, 1)[0].toLowerCase() : null;
   const hints = typed === null || draft.includes(" ") ? [] : commands.filter((c) => c.name.startsWith(typed));
   const nothing = (!draft.trim() && chosen === 0) || (forum && !title.trim());
+  const over = tooLong(draft);
 
+  // Another tab had the same words in its field, and sent them.
+  const cleared = useRef<(text: string) => void>(null!);
+  cleared.current = (text) => {
+    if (chosen > 0 || mentions.sent(draft.trim()) !== text) return;
+    setDraft("");
+    mentions.reset();
+    setTitle("");
+    setReplying(null);
+  };
+  useEffect(() => onDraftSent((sent) => sent.key === keptAt && cleared.current(sent.text)), [keptAt]);
+
+  /// Hands over all that is in the field as it is now. What it has to wait for,
+  /// it waits for among the messages (worker.ts `waitsFor`).
   function send() {
-    if (wait > 0 || !maySend) return;
-    if (nothing) {
-      setWaiting(false);
+    if (!maySend || nothing || over > 0) return;
+    if (chosen > MAX_FILES) {
+      setProblem(`A message carries up to ${MAX_FILES} files. Remove ${chosen - MAX_FILES} of these.`);
       return;
     }
     if (stuck) {
-      setWaiting(false);
       setProblem(`Hidden data can't be removed from ${stuck.name}. Send it as it is, or remove it from the message.`);
       return;
     }
-    if (uploading) {
-      setWaiting(true);
+    const text = draft.trim();
+    // "/name args" for a bot here goes to that bot alone, sealed.
+    const slash =
+      chosen === 0 && !forum && root === null && !replying && /^\/([a-z0-9_-]{1,32})(?:\s+([\s\S]*))?$/i.exec(text);
+    const command = slash && commands.find((c) => c.name === slash[1].toLowerCase());
+    if (slash && command && wait > 0) {
+      setProblem(`Slow mode: you can use this command in ${wait} second${wait === 1 ? "" : "s"}.`);
       return;
     }
-    setWaiting(false);
+    const sent = mentions.sent(text);
     setGone(0);
-    const text = draft.trim();
     setProblem(null);
     setDraft("");
     mentions.reset();
-    // "/name args" for a bot here goes to that bot alone, sealed.
-    const slash =
-      files.length === 0 && !forum && root === null && !replying && /^\/([a-z0-9_-]{1,32})(?:\s+([\s\S]*))?$/i.exec(text);
-    const command = slash && commands.find((c) => c.name === slash[1].toLowerCase());
     if (slash && command) {
       onCommand(command, (slash[2] ?? "").trim()).catch((e: unknown) => {
         const why = e instanceof Error ? e.message : String(e);
@@ -248,79 +282,88 @@ export function Composer({
       });
       return;
     }
-    sentDraft(keptAt);
+    sentDraft(keptAt, sent);
+    // As the box says now, also where that wasn't heard of one of them yet.
+    // One taken back may be clean though the box isn't ticked: it stays so.
+    const other = clean ? files.filter((f) => !f.asIs && !f.clean).map((f) => f.id) : [];
+    if (other.length > 0) orSay(client.request({ op: "cleanUploads", ids: other, clean }));
+    for (const f of asked.current) f.clean = clean;
     onSend({
       draft: keptAt,
-      text: mentions.sent(text),
+      text: sent,
       title: forum ? title.trim() : "",
-      files,
+      files: [...files, ...coming],
+      clean,
+      adding: [...asked.current],
       emoji: named(text, custom),
       previews: previewsFor(text),
       replyTo: replying,
     });
-    for (const f of files) pictures.delete(f.id);
+    setAdding([]);
     setClean(true);
     setReplying(null);
     setTitle("");
   }
 
-  // Sends a waiting message once its files are up; a file that failed
-  // meanwhile leaves it unsent, the draft kept, so the reason is read
-  // before anything goes.
-  const count = useRef(files.length);
   // As it is when a file is added, which can be after its size was read.
   const cleaning = useRef(clean);
   cleaning.current = clean;
-  useEffect(() => {
-    const lost = files.length < count.current;
-    count.current = files.length;
-    if (!waiting) return;
-    if (lost) setWaiting(false);
-    else if (stuck || !uploading) send();
-  }, [waiting, uploading, stuck?.id, files.length]);
 
-  async function attach(list: Iterable<File>) {
-    const chosen = [...list];
-    if (chosen.length === 0) return;
+  function attach(list: Iterable<File>) {
+    const given = [...list];
+    if (given.length === 0) return;
     if (!mayAttach) {
       setProblem("You can't attach files here.");
       return;
     }
-    const taken = chosen.slice(0, Math.max(0, MAX_FILES - files.length - adding.length));
-    if (taken.length === chosen.length) setProblem(null);
+    const taken = given.slice(0, Math.max(0, MAX_FILES - chosen));
+    if (taken.length === given.length) setProblem(null);
     else if (taken.length === 0) setProblem(`A message carries up to ${MAX_FILES} files.`);
     else {
       const some = taken.length === 1 ? "file was" : `${taken.length} files were`;
       setProblem(`Only the first ${some} added: a message carries up to ${MAX_FILES}.`);
     }
     box.current?.focus();
-    const names = taken.map(() => crypto.randomUUID());
-    setAdding((now) => [...now, ...names]);
-    const sizes = await Promise.all(taken.map(sizeOf));
+    const sizes = Promise.all(taken.map(sizeOf));
     const batch = crypto.randomUUID();
-    taken.forEach((file, i) => {
-      const size = sizes[i];
-      const asked = cleaning.current;
-      client.request<string>({ op: "attach", channel, ...(root !== null ? { root } : {}), community: conversation ? undefined : where, conversation, file, clean: asked, batch, ...(size ? { size } : {}) }).then(
-        (id) => {
-          if (cleaning.current !== asked) orSay(client.request({ op: "cleanUploads", ids: [id], clean: cleaning.current }));
-          if (IMAGE_TYPES.includes(file.type)) keepPicture(id, file);
-          setThumbs((n) => n + 1);
-          setAdding((now) => now.map((x) => (x === names[i] ? id : x)));
-        },
-        (e: unknown) => {
-          setProblem(e instanceof Error ? e.message : String(e));
-          // The words stay: a message goes with all that was chosen for it.
-          setWaiting(false);
-          setAdding((now) => now.filter((x) => x !== names[i]));
-        },
-      );
+    const pieces = taken.map((file, i) => {
+      const piece: Adding = { id: crypto.randomUUID(), name: file.name || "file", type: file.type, size: file.size, taken: Promise.resolve() };
+      const wanted = () => piece.clean ?? cleaning.current;
+      if (IMAGE_TYPES.includes(file.type)) keepPicture(piece.id, file);
+      piece.taken = (async () => {
+        const size = (await sizes)[i];
+        const was = wanted();
+        await client.request({ op: "attach", id: piece.id, channel, ...(root !== null ? { root } : {}), community: conversation ? undefined : where, conversation, file, clean: was, batch, ...(size ? { size } : {}) });
+        if (wanted() !== was) await client.request({ op: "cleanUploads", ids: [piece.id], clean: wanted() });
+      })();
+      return piece;
     });
+    follow(pieces);
+  }
+
+  /// Has `pieces` in the field until the worker has them, or refuses them.
+  function follow(pieces: Adding[]) {
+    for (const piece of pieces) {
+      asked.current.add(piece);
+      piece.taken.finally(() => asked.current.delete(piece)).catch((e: unknown) => {
+        pictures.delete(piece.id);
+        setAdding((now) => now.filter((f) => f !== piece));
+        // One that is sent says it there.
+        if (piece.clean === undefined) setProblem(wordsOf(e));
+      });
+    }
+    setAdding((now) => [...now, ...pieces.filter((f) => !now.includes(f))]);
   }
 
   function takeOut(f: UploadChip) {
     setProblem(null);
-    orSay(client.request({ op: "unattach", id: f.id }));
+    const remove = () => orSay(client.request({ op: "unattach", id: f.id }));
+    const piece = coming.find((c) => c.id === f.id);
+    if (piece) {
+      asked.current.delete(piece);
+      setAdding((now) => now.filter((c) => c !== piece));
+      piece.taken.then(remove, () => {});
+    } else remove();
     pictures.delete(f.id);
     box.current?.focus();
   }
@@ -344,12 +387,27 @@ export function Composer({
       setReplying(answered(m.message));
       box.current?.focus();
     },
-    attach: (list) => void attach(list),
+    attach,
     keep: (text) => add(text),
-    write(words) {
-      add(words.text);
-      if (words.title) setTitle(words.title);
-      if (words.replyTo) setReplying(words.replyTo);
+    cleans: () => cleaning.current,
+    write(words, back) {
+      const { draft: now, lost } = backTo({ text: draft && mentions.sent(draft), title, ...(replying ? { replyTo: replying } : {}), files: gone }, words);
+      setDraft(mentions.restore(now.text));
+      if (back?.files.length) {
+        // They go clean where the field says so, however they were to go, and
+        // never get back what was taken out of them, for another file's sake.
+        const [late, there] = [back.adding ?? [], back.files.filter((id) => !back.adding?.some((f) => f.id === id))];
+        if (clean && there.length > 0) orSay(client.request({ op: "cleanUploads", ids: there, clean }));
+        for (const f of late) {
+          if (clean || !f.clean) delete f.clean;
+          f.taken.then(() => cleaning.current && orSay(client.request({ op: "cleanUploads", ids: [f.id], clean: true })), () => {});
+        }
+        follow(late);
+      }
+      if (words.files) setGone(now.files ?? 0);
+      if (now.title) setTitle(now.title);
+      if (now.replyTo) setReplying(now.replyTo);
+      if (lost) say(ANSWERS_ANOTHER);
       box.current?.focus();
     },
   }));
@@ -357,12 +415,12 @@ export function Composer({
   function onPaste(event: ClipboardEvent<HTMLTextAreaElement>) {
     if (event.clipboardData.files.length === 0) return;
     event.preventDefault();
-    void attach(event.clipboardData.files);
+    attach(event.clipboardData.files);
   }
 
   function onKey(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (mentions.onKey(event)) return;
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       send();
     } else if (event.key === "Escape" && replying) {
@@ -379,6 +437,7 @@ export function Composer({
   return (
     <>
       {problem && <Notice kind="error">{problem}</Notice>}
+      <TooLong by={over} />
       {gone > 0 && (
         <Notice
           kind="warning"
@@ -391,18 +450,18 @@ export function Composer({
           {gone === 1 ? "The file you added here has to be chosen again." : "The files you added here have to be chosen again."}
         </Notice>
       )}
-      {files.length > 0 && (
+      {chosen > 0 && (
         <ul className="uploads" aria-label="Files to send">
-          {files.map((f) => {
+          {[...files, ...coming.map((f) => ({ ...f, channel, sent: 0, total: f.size, ready: false, clean }))].map((f: UploadChip) => {
             const picture = pictures.get(f.id);
             return (
               <li key={f.id} className="upload">
                 <span className="upload-picture">{picture ? <Thumb file={picture} /> : <FileIcon size={20} />}</span>
-                <span className="file-name" title={f.name} dir="auto">
-                  <span className="file-start">{f.name}</span>
+                <span className="file-name" title={fileName(f.name)} dir="auto">
+                  <span className="file-start">{fileName(f.name)}</span>
                   {hiddenNote(f) && <small className="muted">{hiddenNote(f)}</small>}
                 </span>
-                {!f.ready && f.hidden !== "stuck" && <progress value={f.sent} max={f.total} aria-label={`Uploading ${f.name}`} />}
+                {!f.ready && f.hidden !== "stuck" && <progress value={f.sent} max={f.total} aria-label={`Uploading ${fileName(f.name)}`} />}
                 {clean && f.hidden === "stuck" ? (
                   <span className="upload-ways">
                     <button
@@ -415,12 +474,12 @@ export function Composer({
                     >
                       Send as it is
                     </button>
-                    <button type="button" aria-label={`Remove ${f.name}`} onClick={() => takeOut(f)}>
+                    <button type="button" aria-label={`Remove ${fileName(f.name)}`} onClick={() => takeOut(f)}>
                       Remove
                     </button>
                   </span>
                 ) : (
-                  <button type="button" className="icon-button small" aria-label={`Remove ${f.name}`} title="Remove" onClick={() => takeOut(f)}>
+                  <button type="button" className="icon-button small" aria-label={`Remove ${fileName(f.name)}`} title="Remove" onClick={() => takeOut(f)}>
                     <CloseIcon size={16} />
                   </button>
                 )}
@@ -495,6 +554,7 @@ export function Composer({
       )}
       <form
         className={forum && maySend ? "composer forum" : "composer"}
+        data-kept
         onSubmit={(e) => {
           e.preventDefault();
           send();
@@ -529,7 +589,7 @@ export function Composer({
               multiple
               hidden
               onChange={(e) => {
-                void attach(e.target.files ?? []);
+                attach(e.target.files ?? []);
                 e.target.value = "";
               }}
             />
@@ -573,25 +633,19 @@ export function Composer({
           disabled={!maySend}
           rows={1}
           aria-label={label}
-          maxLength={4000}
+          aria-invalid={over > 0 || undefined}
         />
         <button
-          className={waiting ? "primary send" : "primary send icon-only"}
+          className="primary send icon-only"
           type="submit"
-          disabled={!maySend || waiting || wait > 0 || nothing}
-          title={waiting ? undefined : "Send (Enter)"}
+          disabled={!maySend || nothing || over > 0}
+          title="Send (Enter)"
           // The field keeps focus, and a phone its keyboard. Not by the
           // pointer's event: without that, WebKit makes no click of a tap.
           onMouseDown={(e) => e.preventDefault()}
         >
-          {waiting ? (
-            "Sending after upload…"
-          ) : (
-            <>
-              <SendIcon size={20} />
-              <span className="visually-hidden">Send</span>
-            </>
-          )}
+          <SendIcon size={20} />
+          <span className="visually-hidden">Send</span>
         </button>
       </form>
     </>

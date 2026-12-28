@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use moose_server::db::line::{Database, Watch};
+use moose_server::db::line::Database;
 
 #[tokio::test]
 async fn a_database_holding_a_newer_release_s_migration_still_starts_this_one() {
@@ -19,6 +19,95 @@ async fn a_database_holding_a_newer_release_s_migration_still_starts_this_one() 
     .await
     .unwrap();
     moose_server::db::migrate(&pool).await.unwrap();
+}
+
+/// The release before has to run on what this one made of the database: an
+/// update that fails, or `moose rollback`, goes back to it. What nothing uses
+/// any more is dropped once that release doesn't either.
+#[test]
+fn no_migration_takes_away_what_the_release_before_needs() {
+    const RELEASED: i64 = 400;
+    let mut looked_at = 0;
+    for migration in sqlx::migrate!("./migrations").iter() {
+        if migration.version <= RELEASED {
+            continue;
+        }
+        looked_at += 1;
+        let sql = migration.sql.as_str().to_uppercase();
+        for gone in [
+            "DROP TABLE",
+            "DROP COLUMN",
+            "DROP INDEX",
+            "RENAME",
+            "SET NOT NULL",
+        ] {
+            assert!(
+                !sql.contains(gone),
+                "{gone} in migration {}",
+                migration.version
+            );
+        }
+    }
+    assert!(looked_at > 0);
+}
+
+/// An update taken back and made again: 0.17 stored packages for calls, which
+/// nobody may be handed for a channel.
+#[tokio::test]
+async fn key_packages_for_calls_that_0_17_stored_go_at_the_next_start() {
+    let pool = fresh_database().await;
+    // As 0.17.2 asks for them.
+    for call in [false, true] {
+        for (package, last_resort) in [("one", false), ("last", true), ("newer", true)] {
+            let sql = match last_resort {
+                true => {
+                    "INSERT INTO key_packages (space, device_key, package, last_resort, call)
+                     VALUES (1, 'device', $1, true, $2)
+                     ON CONFLICT (space, device_key, call) WHERE last_resort
+                     DO UPDATE SET package = EXCLUDED.package"
+                }
+                false => {
+                    "INSERT INTO key_packages (space, device_key, package, call)
+                     VALUES (1, 'device', $1, $2)"
+                }
+            };
+            sqlx::query(sql)
+                .bind(package.as_bytes())
+                .bind(call)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO claimed_key_packages (space, device_key, reference, call)
+             VALUES (1, 'device', $1, $2)",
+        )
+        .bind([u8::from(call); 32].as_slice())
+        .bind(call)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::raw_sql(
+        "SELECT epoch, head_sequence, start_epoch FROM call_groups;
+         SELECT epoch, commit, welcome, tree, head_sequence FROM call_commits",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    moose_server::db::migrate(&pool).await.unwrap();
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT encode(package, 'escape') || ' ' || call FROM key_packages ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, ["one false", "newer false"]);
+    let claimed: Vec<bool> = sqlx::query_scalar("SELECT call FROM claimed_key_packages")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(claimed, [false]);
 }
 
 #[tokio::test]
@@ -46,6 +135,298 @@ async fn an_index_whose_build_was_cut_off_is_built_again() {
     assert!(valid);
 }
 
+/// The server ends while the database builds an index: what is left of it goes
+/// at the next start, which builds it anew.
+#[tokio::test]
+async fn an_index_whose_build_ends_under_way_is_built_at_the_next_start() {
+    let pool = fresh_database().await;
+    let run = async |sql: &'static str| sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    let state = async || -> Option<bool> {
+        sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('messages_delete_tag')",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+    };
+    run("DROP INDEX messages_delete_tag; DELETE FROM _sqlx_migrations WHERE version = 401").await;
+    // A build waits for whoever writes there.
+    let mut writes = pool.begin().await.unwrap();
+    sqlx::query("LOCK messages IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writes)
+        .await
+        .unwrap();
+    let cut_off = async {
+        let since = std::time::Instant::now();
+        while state().await != Some(false) {
+            assert!(since.elapsed() < std::time::Duration::from_secs(60));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        run("SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE datname = current_database() AND query LIKE '%CREATE INDEX CONCURRENTLY%'
+               AND pid <> pg_backend_pid()")
+        .await;
+    };
+    let (started, ()) = tokio::join!(moose_server::db::migrate(&pool), cut_off);
+    assert!(started.is_err(), "it was cut off");
+    assert_eq!(state().await, Some(false));
+    writes.rollback().await.unwrap();
+    moose_server::db::migrate(&pool).await.unwrap();
+    assert_eq!(state().await, Some(true));
+}
+
+/// A disk too full for an index keeps nobody out: the server starts without
+/// it, leaves nothing half built, and builds it once there is room. What a
+/// migration changes besides isn't gone without.
+#[tokio::test]
+async fn an_index_there_is_no_room_for_waits_for_a_later_start() {
+    let pool = fresh_database().await;
+    let run = async |sql: &'static str| sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    let state = async || -> Option<bool> {
+        sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('messages_delete_tag')",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+    };
+    run("DROP INDEX messages_delete_tag; DELETE FROM _sqlx_migrations WHERE version = 401").await;
+    run("CREATE FUNCTION no_room() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN
+             IF current_query() LIKE '%IF NOT EXISTS _sqlx_migrations%' THEN RETURN; END IF;
+             RAISE EXCEPTION 'could not extend file' USING ERRCODE = 'disk_full';
+         END $$;
+         CREATE EVENT TRIGGER no_room ON ddl_command_start WHEN TAG IN ('CREATE INDEX', 'CREATE TABLE')
+             EXECUTE FUNCTION no_room()")
+    .await;
+    moose_server::db::migrate(&pool).await.unwrap();
+    assert_eq!(state().await, None);
+    // Not even begun where the disk is seen to be nearly full.
+    let nearly_full = async || {
+        let within = std::time::Duration::from_secs(60);
+        moose_server::db::migrate_within(&pool, within, Some(100 << 20)).await
+    };
+    nearly_full().await.unwrap();
+    let left = async || {
+        let done = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        moose_server::db::indexes_left(&done)
+    };
+    assert_eq!(left().await, 1, "`moosed status` says so");
+
+    // One before it is yet to be done, which makes tables.
+    run("UPDATE _sqlx_migrations SET version = -400 WHERE version = 400").await;
+    assert!(moose_server::db::migrate(&pool).await.is_err());
+    assert!(nearly_full().await.is_err());
+    run("UPDATE _sqlx_migrations SET version = 400 WHERE version = -400").await;
+
+    run("DROP EVENT TRIGGER no_room").await;
+    nearly_full().await.unwrap();
+    assert_eq!(state().await, None);
+    moose_server::db::migrate(&pool).await.unwrap();
+    assert_eq!((state().await, left().await), (Some(true), 0));
+}
+
+/// The database ends while it builds an index, as it does where there is no
+/// room for its own log, and is back a moment later: the server starts without
+/// that index, and the next start builds it.
+#[tokio::test]
+async fn an_index_the_database_ended_over_waits_for_a_later_start() {
+    let url = empty_database().await;
+    let direct = sqlx::PgPool::connect(&url).await.unwrap();
+    moose_server::db::migrate(&direct).await.unwrap();
+    let run = async |sql: &'static str| sqlx::raw_sql(sql).execute(&direct).await.unwrap();
+    let state = async || -> Option<bool> {
+        sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('messages_delete_tag')",
+        )
+        .fetch_optional(&direct)
+        .await
+        .unwrap()
+    };
+    run("DROP INDEX messages_delete_tag; DELETE FROM _sqlx_migrations WHERE version = 401").await;
+    let (url, gone) = ends(&url).await;
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut writes = direct.begin().await.unwrap();
+    sqlx::query("LOCK messages IN ROW EXCLUSIVE MODE")
+        .execute(&mut *writes)
+        .await
+        .unwrap();
+    let ended = async {
+        let since = std::time::Instant::now();
+        while state().await != Some(false) {
+            assert!(since.elapsed() < std::time::Duration::from_secs(60));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        gone.send_replace(true);
+        run("SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE datname = current_database() AND query LIKE '%CREATE INDEX CONCURRENTLY%'
+               AND pid <> pg_backend_pid()")
+        .await;
+        writes.rollback().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        gone.send_replace(false);
+    };
+    let (started, ()) = tokio::join!(moose_server::db::migrate(&pool), ended);
+    started.unwrap();
+    assert_eq!(state().await, None, "nothing half built is left");
+    moose_server::db::migrate(&pool).await.unwrap();
+    assert_eq!(state().await, Some(true));
+}
+
+/// The way to the database at `url`, which breaks each connection, and takes
+/// none, while it is said to be gone.
+async fn ends(url: &str) -> (String, tokio::sync::watch::Sender<bool>) {
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let to = (options.get_host().to_owned(), options.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let gone = tokio::sync::watch::Sender::new(false);
+    let ended = gone.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            let (to, mut gone) = (to.clone(), ended.subscribe());
+            tokio::spawn(async move {
+                let mut far = tokio::net::TcpStream::connect(to).await.unwrap();
+                tokio::select! {
+                    biased;
+                    _ = gone.wait_for(|gone| *gone) => {}
+                    _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                }
+            });
+        }
+    });
+    let (who, _) = url.rsplit_once('@').unwrap();
+    let database = options.get_database().unwrap();
+    (format!("{who}@{at}/{database}"), gone)
+}
+
+/// A group so far on that no step is left after it, as another server may have
+/// given it to an earlier version, keeps the server from starting neither after
+/// a restore nor later, and the other groups are moved on.
+#[tokio::test]
+async fn a_group_at_the_last_step_there_is_keeps_no_server_from_starting() {
+    let pool = fresh_database().await;
+    moose_server::db::after_restore(&pool).await.unwrap();
+    let last = i64::MAX - 5;
+    for sql in [
+        "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space) VALUES
+             (5, sha256('x'), 2, true, 'a.example', 5), (6, sha256('x'), 2, true, 'a.example', 6)
+         ON CONFLICT DO NOTHING",
+        "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
+             VALUES (5, 1, $1, 3, 0), (6, 1, 9, 3, 0)",
+    ] {
+        let sql = match sql.contains("$1") {
+            true => sqlx::query(sql).bind(last),
+            false => sqlx::query(sql),
+        };
+        sql.execute(&pool).await.unwrap();
+    }
+    sqlx::raw_sql(concat!(
+        "SET moose.went_back = 'yes';",
+        include_str!("../../../deploy/after-restore.sql"),
+        "RESET moose.went_back;"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let server = TestServer::start_configured(pool, |_| {}).await;
+    let steps: Vec<i64> = sqlx::query_scalar("SELECT epoch FROM groups ORDER BY space")
+        .fetch_all(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(steps[0], last);
+    assert!(steps[1] > 1 << 20, "{steps:?}");
+    // Nor does taking the conversation over fail on it.
+    let mut tx = server.pool.begin().await.unwrap();
+    moose_server::moves::settle_steps(&mut tx, 5).await.unwrap();
+}
+
+/// Of two last-resort packages with one key nothing says whose it is; one for
+/// a single use is the copy, since whoever sees such a one takes it away.
+#[tokio::test]
+async fn copies_of_a_key_package_stored_before_go() {
+    let pool = fresh_database().await;
+    let package = |init: u8, leaf: u8| {
+        let mut bytes = vec![0; 10];
+        bytes.extend([init; 1216]);
+        bytes.extend([0; 2]);
+        bytes.extend([leaf; 1216]);
+        bytes
+    };
+    sqlx::raw_sql(BEFORE_0410).execute(&pool).await.unwrap();
+    for (space, device, last_resort, package) in [
+        (1, "one", true, package(1, 2)),
+        (1, "its copy", true, package(3, 2)),
+        (1, "two", true, package(4, 5)),
+        (1, "crossed", false, package(5, 6)),
+        // Its own twice, another place's, and what isn't a package.
+        (1, "two", false, package(4, 7)),
+        (2, "elsewhere", true, package(1, 2)),
+        (1, "short", true, vec![1]),
+        (1, "short too", true, vec![1]),
+    ] {
+        sqlx::query(
+            "INSERT INTO key_packages (space, device_key, last_resort, package) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(i64::from(space))
+        .bind(device.as_bytes())
+        .bind(last_resort)
+        .bind(package)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    moose_server::db::migrate(&pool).await.unwrap();
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT encode(device_key, 'escape') || ' ' || last_resort FROM key_packages ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        left,
+        [
+            "two true",
+            "two false",
+            "elsewhere true",
+            "short true",
+            "short too true"
+        ]
+    );
+    // Among many, what the server asks for each set published goes by both
+    // indexes: read one by one, 3,000 took 80 ms.
+    sqlx::raw_sql(
+        "INSERT INTO key_packages (space, device_key, last_resort, package)
+         SELECT 1, convert_to('device ' || n, 'UTF8'), true, decode(repeat(md5(n::text), 160), 'hex')
+         FROM generate_series(1, 3000) AS n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql("ANALYZE key_packages")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let query = moose_server::delivery::PACKAGES_WITH_KEYS;
+    let mut plan = String::new();
+    for line in sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!("EXPLAIN {query}")))
+        .bind("somebody".as_bytes())
+        .bind(1_i64)
+        .bind(vec![vec![1_u8; 32], vec![2; 32]])
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    {
+        plan.push_str(&line);
+    }
+    for index in ["key_packages_init_key", "key_packages_leaf_key"] {
+        assert!(plan.contains(index), "{plan}");
+    }
+}
+
 /// As a 0.13 leaves them, and as it goes on writing them after a rollback.
 #[tokio::test]
 async fn times_kept_by_0_13_become_days_and_it_can_go_on_writing_its_own() {
@@ -53,8 +434,8 @@ async fn times_kept_by_0_13_become_days_and_it_can_go_on_writing_its_own() {
     sqlx::raw_sql(
         "ALTER TABLE sign_in_places DROP COLUMN sealed;
          ALTER TABLE account_sessions DROP COLUMN made_under;
-         ALTER TABLE claimed_key_packages DROP COLUMN call,
-             ALTER COLUMN claimed_at SET DEFAULT now();
+         ALTER TABLE claimed_key_packages
+             ALTER COLUMN claimed_at SET DEFAULT now(), DROP COLUMN call;
          DELETE FROM _sqlx_migrations WHERE version = 290;
          INSERT INTO identities (identity_key, document, version, recovery_key, address)
              VALUES (repeat('a', 32)::bytea, '', 1, '', 'ada@localhost');
@@ -102,12 +483,12 @@ async fn times_kept_by_0_13_become_days_and_it_can_go_on_writing_its_own() {
     .unwrap();
     assert_eq!(
         read(
-            "SELECT concat_ws(' ', convert_from(reference, 'UTF8'), call,
+            "SELECT concat_ws(' ', convert_from(reference, 'UTF8'),
                  claimed_at = date_trunc('day', claimed_at, 'UTC'))
              FROM claimed_key_packages ORDER BY claimed_at"
         )
         .await,
-        ["before f t", "after f t"]
+        ["before t", "after t"]
     );
     assert_eq!(
         read(
@@ -202,6 +583,43 @@ async fn make_settings_again(pool: &sqlx::PgPool) {
     .unwrap();
 }
 
+/// 0.17.2's mark doesn't say how far message numbers went on, nor that the
+/// conversations here don't know it yet.
+#[tokio::test]
+async fn a_restore_by_0_17_2_is_noted_in_each_conversation_too() {
+    let pool = fresh_database().await;
+    moose_server::db::after_restore(&pool).await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO spaces (id, creator, kind, landed, replica, replica_checked) VALUES
+             (5, decode(repeat('00', 32), 'hex'), 2, true, false, 0),
+             (6, decode(repeat('00', 32), 'hex'), 2, false, true, 40);
+         INSERT INTO server_settings (name, value) VALUES ('restored', convert_to(
+             '{\"at\": 1, \"backup\": null, \"went_back\": true, \"steps_moved\": true}', 'UTF8'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let noted = async || -> (Option<i64>, Option<i64>) {
+        sqlx::query_as(
+            "SELECT (SELECT max(id) FROM messages WHERE space = 5),
+                    (SELECT given_through FROM spaces WHERE id = 6)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(noted().await, (None, None));
+    moose_server::db::after_restore(&pool).await.unwrap();
+    let once = noted().await;
+    let last: i64 = sqlx::query_scalar("SELECT last_value FROM messages_id_seq")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(once, (Some(last), Some(40 + (1 << 26))));
+    moose_server::db::after_restore(&pool).await.unwrap();
+    assert_eq!(noted().await, once, "noted once");
+}
+
 /// The steps go by the clock, so a backup put back twice gives none out
 /// twice. Space 5 is a conversation hosted here, 6 a replica of one hosted
 /// elsewhere.
@@ -214,11 +632,7 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
              (5, decode(repeat('00', 32), 'hex'), 2, true, false),
              (6, decode(repeat('00', 32), 'hex'), 2, false, true);
          INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
-             VALUES (0, 1, 7, 3, 2), (5, 1, 8, 3, 0), (6, 1, 9, 3, 0);
-         INSERT INTO call_groups (space, channel, epoch, head_sequence, start_epoch)
-             VALUES (0, 1, 4, 3, 1);
-         INSERT INTO call_commits (space, channel, epoch, commit, head_sequence)
-             VALUES (0, 1, 3, '\\x00', 3)",
+             VALUES (0, 1, 7, 3, 2), (5, 1, 8, 3, 0), (6, 1, 9, 3, 0)",
     )
     .execute(&pool)
     .await
@@ -271,14 +685,6 @@ async fn only_a_database_that_went_back_has_the_steps_of_groups_hosted_here_move
     assert_eq!(moved, [(7 + further, 2), (8 + further, 0), (9, 0)]);
     assert_eq!(further % (1 << 20), 0);
     assert!((before..=minutes()).contains(&(further >> 20)), "{further}");
-    let call: (i64, i64, i64) = sqlx::query_as(
-        "SELECT epoch, start_epoch, (SELECT count(*) FROM call_commits) FROM call_groups",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(call, (4 + further, 4 + further, 0));
-
     moose_server::db::after_restore(&pool).await.unwrap();
     assert_eq!(steps().await, moved, "moved once");
 
@@ -327,12 +733,12 @@ async fn a_process_waits_for_another_s_migrations_while_it_lives() {
     let mut other = pool.acquire().await.unwrap().detach();
     other.lock().await.unwrap();
     let within = std::time::Duration::from_secs(1);
-    let waited = moose_server::db::migrate_within(&pool, within).await;
+    let waited = moose_server::db::migrate_within(&pool, within, None).await;
     let said = waited.unwrap_err().to_string();
     assert!(said.contains("another process is still changing"), "{said}");
     drop(other);
     let within = std::time::Duration::from_secs(10);
-    moose_server::db::migrate_within(&pool, within)
+    moose_server::db::migrate_within(&pool, within, None)
         .await
         .unwrap();
 }
@@ -396,52 +802,12 @@ async fn what_waits_for_a_database_that_is_gone_fails_and_goes_on_once_it_is_bac
     }
 }
 
-/// A pool straight to the database, whose connections end once `asked`
-/// doesn't answer: a server that stands still as a whole can't be had here.
-async fn watched(asked: std::net::SocketAddr) -> PgPool {
-    let options: sqlx::postgres::PgConnectOptions = empty_database().await.parse().unwrap();
-    let database = Database {
-        host: asked.ip().to_string(),
-        port: asked.port(),
-    };
-    let watch = Watch::start(database, options.get_port(), SHORT);
-    sqlx::postgres::PgPoolOptions::new()
-        .max_connections(3)
-        .after_connect(move |connection, _| {
-            let watch = watch.clone();
-            Box::pin(async move { watch.hold(connection).await })
-        })
-        .connect_with(options)
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn connections_straight_to_a_database_that_is_gone_end_too() {
-    // It takes connections, and nobody ever answers.
-    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let pool = watched(silent.local_addr().unwrap()).await;
-    let asked = sqlx::query("SELECT pg_sleep(60)").execute(&pool);
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(30), asked).await;
-    let answer = answer.expect("it fails, and doesn't wait for good");
-    assert!(matches!(answer, Err(sqlx::Error::Io(_))), "{answer:?}");
-    // And whoever asks next gets a new one.
-    sqlx::query("SELECT 1").execute(&pool).await.unwrap();
-}
-
 /// The hold on a connection that ends it must not keep it: the database would
 /// go on holding its locks.
 #[tokio::test]
 async fn a_connection_the_server_lets_go_of_closes() {
-    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = silent.local_addr().unwrap();
-    tokio::spawn(async move {
-        use tokio::io::AsyncWriteExt as _;
-        while let Ok((mut asker, _)) = silent.accept().await {
-            let _ = asker.write_all(b"N").await;
-        }
-    });
-    let pool = watched(at).await;
+    let url = empty_database().await;
+    let pool = moose_server::db::pool(&url, SHORT).await.unwrap();
     let mut lost = pool.acquire().await.unwrap().detach();
     let me: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut lost)
@@ -519,6 +885,53 @@ async fn an_address_given_beside_the_name_is_used() {
     sqlx::query("SELECT 1").execute(&pool).await.unwrap();
 }
 
+/// A pooler between, which refuses who asks for settings as they connect.
+#[tokio::test]
+async fn a_pooler_that_takes_no_settings_is_connected_through() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+    let url = empty_database().await;
+    let options: sqlx::postgres::PgConnectOptions = url.parse().unwrap();
+    let to = (options.get_host().to_owned(), options.get_port());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let serve = async |mut near: TcpStream, to: (String, u16)| -> std::io::Result<()> {
+        let start = loop {
+            let mut start = vec![0; near.read_u32().await? as usize - 4];
+            near.read_exact(&mut start).await?;
+            // Whether it speaks TLS: no.
+            if start != [4, 210, 22, 47] {
+                break start;
+            }
+            near.write_all(b"N").await?;
+        };
+        if start.windows(9).any(|part| part == b"\0options\0") {
+            let said = b"SFATAL\0C08P01\0Munsupported startup parameter: options\0\0";
+            near.write_all(b"E").await?;
+            near.write_u32(said.len() as u32 + 4).await?;
+            return near.write_all(said).await;
+        }
+        let mut far = TcpStream::connect(to).await?;
+        far.write_u32(start.len() as u32 + 4).await?;
+        far.write_all(&start).await?;
+        tokio::io::copy_bidirectional(&mut near, &mut far)
+            .await
+            .map(|_| ())
+    };
+    tokio::spawn(async move {
+        loop {
+            let (near, _) = listener.accept().await.unwrap();
+            tokio::spawn(serve(near, to.clone()));
+        }
+    });
+    let (who, _) = url.rsplit_once('@').unwrap();
+    let through = format!("{who}@{at}/{}", options.get_database().unwrap());
+    let asked = moose_server::db::pool(&through, SHORT);
+    let pool = tokio::time::timeout(std::time::Duration::from_secs(20), asked).await;
+    let pool = pool.expect("connected").unwrap();
+    sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_database_that_is_only_slow_is_waited_for() {
     let straight = empty_database().await;
@@ -531,11 +944,13 @@ async fn a_database_that_is_only_slow_is_waited_for() {
     straight.unwrap();
     through.unwrap();
     // And it, for its part, gives up a server that is gone.
-    let waits: String = sqlx::query_scalar("SHOW tcp_keepalives_idle")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(waits, "30");
+    for pool in [own, pool] {
+        let waits: String = sqlx::query_scalar("SHOW tcp_keepalives_idle")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(waits, "30");
+    }
 }
 
 #[tokio::test]

@@ -57,7 +57,7 @@ export function Connection({ person }: { person: CallParticipant }) {
   );
 }
 
-/// What `person` is called: "Joining…" until the call's group knows them.
+/// What `person` is called: "Joining…" until the engine says whose the device is.
 export function useName(person: CallParticipant | undefined): { name: string; address: string | undefined } {
   const known = useNamed(person);
   if (!person?.identity) return { name: "Joining…", address: undefined };
@@ -89,7 +89,7 @@ const Person = memo(function Person({ device }: { device: string }) {
   const person = usePerson(device);
   const { name, address } = useName(person);
   if (!person) return null;
-  const className = person.speaking ? "speaking" : person.joining || person.leaving ? "joining" : undefined;
+  const className = person.speaking ? "speaking" : person.joining ? "joining" : undefined;
   return (
     <li className={className}>
       <Avatar name={name} of={address} size="small" />
@@ -97,9 +97,8 @@ const Person = memo(function Person({ device }: { device: string }) {
       <Verified person={person} />
       {person.speaking && <span className="visually-hidden">, speaking</span>}
       <span className="person-marks">
-        {person.leaving && <small>leaving</small>}
-        {person.muted && !person.joining && !person.leaving && <Muted />}
-        {!person.joining && !person.leaving && <QualityBars quality={person.quality} />}
+        {person.muted && !person.joining && <Muted />}
+        {!person.joining && <QualityBars quality={person.quality} />}
       </span>
     </li>
   );

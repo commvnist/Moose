@@ -33,7 +33,7 @@ test.afterAll(() => server.close());
 
 const WEEK = 7 * 86_400;
 
-type Set = { timer?: number; may?: boolean; clears?: boolean; manages?: boolean };
+type Set = { timer?: number; may?: boolean; manages?: boolean };
 
 /// Shows the community as `set` says, or, with `kind`, a conversation so.
 async function shows(page: Page, set: Set, kind?: "direct" | "group", more: Partial<ConversationScreen> = {}) {
@@ -45,7 +45,7 @@ async function shows(page: Page, set: Set, kind?: "direct" | "group", more: Part
       const was = fake.screen.view!;
       const community = { ...was.community!, messageTimer: set.timer ?? 0, mayChangeTimer: !!set.may };
       if (set.manages) community.permissions = 0x7fffffff;
-      const view: View = { ...was, hubClears: set.clears ?? true, community };
+      const view: View = { ...was, hubClears: true, community };
       if (!kind) return fake.set({ view });
       const conversation: ConversationScreen = {
         ...{ key: "here/1", name: kind === "group" ? "Patches" : "Ana", kind, blocked: null, connection: "online", view },
@@ -69,13 +69,11 @@ async function shows(page: Page, set: Set, kind?: "direct" | "group", more: Part
 
 const line = (page: Page) => page.locator(".timer-line");
 
-test("the line above the message box says how long messages stay, and where the server keeps them", async ({ page }) => {
+test("the line above the message box says how long messages stay", async ({ page }) => {
   await shows(page, {});
   await expect(line(page)).toHaveCount(0);
   await shows(page, { timer: WEEK });
   await expect(line(page)).toHaveText("Messages disappear 7 days after they are sent.");
-  await shows(page, { timer: 86_400, clears: false });
-  await expect(line(page)).toHaveText("Messages disappear from the apps after 1 day, but this server keeps them until it is updated.");
   await shows(page, {});
   await expect(line(page)).toHaveCount(0);
 });
@@ -97,13 +95,13 @@ test("what will go is marked with when, and what went leaves its place for repli
   // From one sender, one after the other: the mark isn't hidden by the first.
   await expect(row("for a week").getByRole("img", { name: /^Disappears / })).toBeVisible();
   await expect(row("for good").getByRole("img", { name: /^Disappears / })).toHaveCount(0);
-  await expect(row("2 replies")).toContainText("This message disappeared.");
+  // What its server counts may be reactions to a reply as well.
+  await expect(row("See replies")).toContainText("This message disappeared.");
   await expect(row("an answer").locator(".replied")).toHaveText("This message disappeared.");
 });
 
 for (const [who, set, kind, more, said] of [
   ["a member who doesn't manage the community", {}, undefined, {}, "Only people who may manage this community can change this."],
-  ["whoever manages it, on an older server", { may: true, manages: true, clears: false }, undefined, {}, "This server has to be updated first."],
   ["a group's member", {}, "group", {}, "Only the group's owner can change this."],
   ["one of two, before the other's app allows it", {}, "direct", {}, "Ana has to update Moose before either of you can change this."],
   ["one of two, with the server away", { may: true }, "direct", { gone: true }, "This can't be changed right now."],

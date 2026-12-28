@@ -111,7 +111,7 @@ test("someone blocked keeps the status out of the places they are in, unless it 
   expect(a.last("direct")![0]).toMatchObject({ status: null, hidden: true });
 });
 
-test("Do not disturb has the home hold pushes back until it ends, and says where that can't be", async () => {
+test("Do not disturb has the home hold pushes back until it ends", async () => {
   const a = account();
   await a.connect();
   expect(a.at.home).toEqual([]);
@@ -126,10 +126,6 @@ test("Do not disturb has the home hold pushes back until it ends, and says where
   await a.done();
   expect(a.at.home.at(-1)).toBe("DELETE");
   expect(a.at.quiet.at(-1)).toBeNull();
-  a.at.code = 404;
-  a.statuses.choose("dnd", Date.now() + 60_000);
-  await a.done();
-  expect(a.statuses.own().homeOld).toBe(true);
   // Chosen on another device, and there already: nothing to say.
   const b = account([entry("state", { state: "dnd", until: null })]);
   b.at.me = { quiet: { until: null } };
@@ -150,14 +146,63 @@ async function silent(until: number | null | undefined, after: number): Promise<
     registration: { showNotification: async (_: string, how: { silent: boolean }) => void shown.push(how) },
   };
   const asked = <T extends object>(request: T) => (queueMicrotask(() => (request as any).onsuccess()), request);
+  const caches = { has: async () => false };
   const get = (id: string) => asked({ result: id === "quiet" && until != null ? { id, until } : undefined });
   const db = { transaction: () => ({ objectStore: () => ({ get }) }), close() {} };
-  new Function("self", "indexedDB", "Date", source)(self, { open: () => asked({ result: db }) }, { now: () => Date.now() + after });
+  new Function("self", "indexedDB", "caches", "Date", source)(self, { open: () => asked({ result: db }) }, caches, { now: () => Date.now() + after });
   await new Promise<void>((done) => on.push({ data: { json: () => ({ t: "a place", k: "mention" }) }, waitUntil: (all: Promise<void>) => void all.then(done) }));
   return shown[0].silent;
 }
 
-test("a closed app sounds again once another device ends Do not disturb, and stays quiet where only it can", async () => {
+test("a push after a full disk opens no database before the app has mended it, and names nothing", async () => {
+  const source = readFileSync(new URL("../sw/sw.js", import.meta.url), "utf8").replace("__RELEASE__", '""').replace("__ASSETS__", "[]");
+  const shows = async (well: boolean) => {
+    const on: Record<string, (event: object) => void> = {};
+    const said: string[] = [];
+    const self = {
+      addEventListener: (name: string, does: (event: object) => void) => void (on[name] = does),
+      clients: { matchAll: async () => [] },
+      registration: { showNotification: async (title: string, { body, silent }: { body: string; silent: boolean }) => void said.push(title, body, silent ? "silent" : "heard") },
+    };
+    const asked = <T extends object>(request: T) => (queueMicrotask(() => (request as any).onsuccess()), request);
+    const get = (id: string) => asked({ result: id === "a place" ? { id, name: "Book club", place: "p" } : undefined });
+    const open = () => (said.push("opened"), asked({ result: { transaction: () => ({ objectStore: () => ({ get }) }), close() {} } }));
+    const caches = { has: async (name: string) => name === "disk", match: async () => (well ? {} : undefined) };
+    new Function("self", "indexedDB", "caches", source)(self, { open }, caches);
+    await new Promise<void>((done) => on.push({ data: { json: () => ({ t: "a place", k: "mention" }) }, waitUntil: (all: Promise<void>) => void all.then(done) }));
+    return said;
+  };
+  expect(await shows(true)).toEqual(["opened", "opened", "opened", "You were mentioned", "In Book club", "heard"]);
+  // Whether the person wants names shown, or any sound, isn't known either.
+  expect(await shows(false)).toEqual(["Something new arrived", "Open Moose to read it.", "silent"]);
+});
+
+test("a push while the app is looked at shows nothing, but in Safari, which ends notifications after three such, one that goes at once", async () => {
+  const source = readFileSync(new URL("../sw/sw.js", import.meta.url), "utf8").replace("__RELEASE__", '""').replace("__ASSETS__", "[]");
+  const shows = async (userAgent: string) => {
+    const on: Record<string, (event: object) => void> = {};
+    const said: string[] = [];
+    let there: string[] = [];
+    const self = {
+      navigator: { userAgent },
+      addEventListener: (name: string, does: (event: object) => void) => void (on[name] = does),
+      clients: { matchAll: async () => [{ visibilityState: "visible", focused: true }] },
+      registration: {
+        showNotification: async (_: string, { tag, silent }: { tag: string; silent: boolean }) => void (said.push(silent ? "silent" : "heard"), there.push(tag)),
+        getNotifications: async ({ tag }: { tag: string }) => there.filter((t) => t === tag).map(() => ({ close: () => (there = there.filter((t) => t !== tag)) })),
+      },
+    };
+    new Function("self", source)(self);
+    await new Promise<void>((done) => on.push({ data: { json: () => ({ t: "a place", k: "mention" }) }, waitUntil: (all: Promise<void>) => void all.then(done) }));
+    return [...said, ...there];
+  };
+  const iPhone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";
+  expect(await shows(iPhone)).toEqual(["silent"]);
+  expect(await shows("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")).toEqual([]);
+  expect(await shows("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0")).toEqual([]);
+});
+
+test("a closed app sounds again once another device ends Do not disturb", async () => {
   const minute = 60_000;
   const phone = account([entry("state", { state: "dnd", until: null })]);
   phone.at.me = { quiet: { until: null } };
@@ -169,22 +214,10 @@ test("a closed app sounds again once another device ends Do not disturb, and sta
   phone.statuses.choose("dnd", Date.now() + minute);
   await phone.done();
   expect(await silent(phone.at.quiet.at(-1), minute + 1_000)).toBe(false);
-
-  // A home that holds nothing back leaves it to the service worker.
-  const old = account([entry("state", { state: "dnd", until: null })]);
-  old.at.code = 404;
-  await old.connect();
-  await old.done();
-  expect(await silent(old.at.quiet.at(-1), 600 * minute)).toBe(true);
   // Opened again without reaching its home, it leaves that as it was.
   const again = account([entry("state", { state: "dnd", until: null })]);
   await again.connect(false);
   expect(again.at.quiet).toEqual([]);
-  // Once the home can, it does.
-  old.at.code = 200;
-  old.statuses.read(performance.now());
-  await old.done();
-  expect(await silent(old.at.quiet.at(-1), 3 * minute)).toBe(false);
 });
 
 test("a home that couldn't be told is told again until it was", async () => {
@@ -317,7 +350,7 @@ const members = [
   person(4, "Dov"),
   person(5, "Eli", { online: false, status: says("online", "🚲", "On the road") }),
 ];
-const own: OwnStatus = { choice: "online", until: null, away: false, line: null, ownText: false, old: [], withheld: [], homeOld: false };
+const own: OwnStatus = { choice: "online", until: null, away: false, line: null, ownText: false, old: [], withheld: [] };
 const tab = (n: number, more: Partial<ConversationTab> = {}): ConversationTab => ({
   ...{ key: `here.example/${n}`, name: members[n - 1].name, kind: "direct", replaced: false, unread: false, count: 0, mentions: 0 },
   ...{ muted: false, heard: true, call: null, other: { online: members[n - 1].online, status: members[n - 1].status }, ...more },
@@ -337,7 +370,7 @@ const screen = (status: Partial<OwnStatus> = {}, more: Partial<Screen> = {}): Sc
         {
           ...{ id: 1, name: "general", topic: "", kind: "text", forum: false, category: null, position: 1, canView: true, canSend: true },
           ...{ canMentionEveryone: true, canAttach: true, canManageMessages: true, canConnect: true, canSpeak: true, canVideo: true, canShareScreen: true },
-          ...{ slowmode: 0, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
+          ...{ slowmode: 0, slowmodeExempt: true, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
         },
       ],
     },
@@ -415,7 +448,7 @@ test("one's own is chosen at the foot, with a message that clears by itself", as
   await page.getByRole("button", { name: /^Ada\b.*, Online$/ }).click();
   const panel = page.getByRole("dialog", { name: "Your status" });
   await expect(panel.getByRole("radio", { name: "Online" })).toBeFocused();
-  await expect(panel).toContainText("People still see you when you write, join a call or change your message.");
+  await expect(panel).toContainText("People still see you when you write, join a call or change your message, and in rare cases when a server fails.");
   await shot(page, "72-status-panel");
   await panel.getByRole("radio", { name: /^Do not disturb/ }).check();
   await expect.poll(() => asked(page, "status")).toEqual({ op: "status", choice: "dnd", until: null });

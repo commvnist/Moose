@@ -166,6 +166,50 @@ async fn a_request_signed_by_another_key_late_or_for_another_server_is_refused()
     assert_eq!(ask(a, &path, &stranger).await, (401, "PEER_UNKNOWN".into()));
 }
 
+/// After a jump, another server's clock that says the same is enough: not one
+/// on this machine, nor one nobody here has to do with.
+#[tokio::test]
+async fn a_clock_another_server_agrees_with_is_taken_as_right() {
+    let mut all = servers_with(&[A, B, C], |c| c.behind_proxy = true).await;
+    let a = all.remove(0);
+    let (b, c) = (&all[0], &all[1]);
+    let (space, _) = conversation_with_bob(&a).await;
+    // It starts after the jump: while it runs, it notes that there was none.
+    let again = a
+        .restart_after(async |pool| {
+            let now = moose_server::gateway::now_seconds();
+            let kept = format!(r#"{{"at":{}}}"#, now - 8 * 86_400);
+            moose_server::db::set_setting(pool, moose_server::expiry::CLOCK, kept.as_bytes())
+                .await
+                .unwrap();
+        })
+        .await;
+    let path = log_path(space);
+    let clock = async || -> String {
+        sqlx::query_scalar(moose_server::expiry::STATUS)
+            .fetch_one(&again.pool)
+            .await
+            .unwrap()
+    };
+    for (from, ip, waits) in [
+        (b, "10.0.0.7", true),
+        (c, "93.184.216.34", true),
+        (b, "93.184.216.34", false),
+    ] {
+        let time = moose_server::gateway::now_seconds();
+        let header = peer::sign(&from.app, &Host::parse(A).unwrap(), "GET", &path, &[], time);
+        reqwest::Client::new()
+            .get(format!("http://{}{path}", again.addr))
+            .header(peer::HEADER, &header)
+            .header("x-forwarded-for", ip)
+            .send()
+            .await
+            .unwrap();
+        let said = clock().await;
+        assert_eq!(said != "ok", waits, "{ip}: {said}");
+    }
+}
+
 #[tokio::test]
 async fn a_server_answers_one_peer_at_most_its_rate() {
     let all = servers(&[A, B]).await;
@@ -239,7 +283,7 @@ async fn a_member_home_pulls_a_conversations_groups_commits_messages_and_files_a
         groups.groups,
         [pb::PeerGroup {
             name: 5,
-            epoch: 2,
+            epoch: 3,
             head_sequence: 3,
             start_epoch: 0
         }]

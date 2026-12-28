@@ -196,6 +196,16 @@ pub struct Channel {
     pub slowmode_seconds: u32,
 }
 
+/// Where the log bound a member key to one identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundAt {
+    pub sequence: u64,
+    /// As its entry says, Unix seconds.
+    pub time: u64,
+    /// The key took part unbound before.
+    pub was_here: bool,
+}
+
 /// What stays of a member who is gone.
 #[derive(Clone, Debug)]
 pub struct Gone {
@@ -207,6 +217,9 @@ pub struct Gone {
     /// The unrevoked devices their document listed: what they sent stays
     /// theirs.
     pub devices: BTreeSet<PublicKey>,
+    /// The sequence of the entry by which others removed them; 0 where they
+    /// left.
+    pub removed_at: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -334,6 +347,12 @@ pub struct Community {
     /// The id of the first key that sealed this log's names (crate::names),
     /// once an entry names one; it never changes after.
     pub names_key_id: Option<KeyId>,
+    /// What binds each member key to one identity (`member::commitment`): the
+    /// first that an entry of its own brought. A key that left keeps it, so
+    /// whoever comes back with it is still the same.
+    pub bound: BTreeMap<PublicKey, [u8; 32]>,
+    /// Where the entry stands that did, for each of them.
+    pub bound_at: BTreeMap<PublicKey, BoundAt>,
     /// The id of the key that seals the names written from here on:
     /// `names_key_id` until a step names a newer one.
     pub names_key_newest: Option<KeyId>,
@@ -388,6 +407,10 @@ pub struct Community {
     /// Every identity key rotated away from here. Its holder may have been
     /// a thief, so none of them may join again or be rotated to.
     pub retired: BTreeSet<PublicKey>,
+    /// The key each of those was changed to, and the way back.
+    renamed: carried::Renamed,
+    /// The same as it went on losing sides of failovers.
+    elsewhere: carried::Renamed,
     /// Bots removed since they were last added: none of them may join as a
     /// person; only another `AddBot` brings one back.
     pub removed_bots: BTreeSet<PublicKey>,
@@ -407,6 +430,8 @@ pub struct Community {
     pub hub: Option<Hub>,
     /// The sequence of the entry that named `hub`.
     pub hub_moved_at: Option<u64>,
+    /// The sequence of the latest move that was a failover.
+    pub failed_over_at: Option<u64>,
     /// Whether the move that named `hub` was a failover carrying
     /// reachability reports from more than half the members who are
     /// people (bots excluded), which exempts it from the one-move-a-week
@@ -414,10 +439,26 @@ pub struct Community {
     pub hub_move_exempt: bool,
     /// After a failover: the state the move built on, where the old hub's
     /// side of a split starts.
-    pub failover_base: Option<Box<Community>>,
-    /// After a failover whose losing side was carried here (`LostBranch`),
-    /// the state that side replays to, as far as carried.
-    pub lost: Option<Box<Community>>,
+    pub failover_base: Option<Arc<Community>>,
+    /// This is a state of an earlier split, which no longer knows the one it
+    /// came from itself.
+    forgot_split: bool,
+    /// Something this state of a side came from is no longer known. Never so
+    /// for a log itself.
+    inexact: bool,
+    /// After a failover whose losing side was carried here (`LostBranch`):
+    /// how far, and what it took.
+    pub carried: Option<Arc<Carried>>,
+    /// Those let in again since the latest failover after others had removed
+    /// them here: no removal on its losing side counts against them, but for
+    /// a ban, which only an unban here outweighs. By when they joined, which
+    /// stays as it is when they change keys.
+    let_in_again: BTreeSet<u64>,
+    /// Those unbanned here since the latest failover.
+    unbanned: BTreeSet<PublicKey>,
+    /// What entries of losing sides that don't count here would have taken of
+    /// rights.
+    passed: carried::Passed,
     /// Whether members' home servers keep copies of this conversation
     /// (`ReplicaSet`): on until a member turns it off. Always off in a
     /// community.
@@ -461,6 +502,7 @@ fn narrows_rights(change: &PbChange) -> bool {
             | PbChange::RotateIdentity(_)
             | PbChange::SetCommunity(_)
             | PbChange::TakeOver(_)
+            | PbChange::LostBranch(_)
     )
 }
 
@@ -482,7 +524,7 @@ pub const PROVEN_CODE_TAG: u8 = 1;
 /// A new invite code for an invite with a code key.
 pub fn new_invite_code() -> Vec<u8> {
     let mut code = vec![0u8; 17];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut code[1..]);
+    rand_core::RngCore::fill_bytes(&mut crate::chance::OsRng, &mut code[1..]);
     code[0] = PROVEN_CODE_TAG;
     code
 }
@@ -557,6 +599,13 @@ fn key(bytes: &[u8]) -> Result<PublicKey, EntryError> {
     PublicKey::from_bytes(bytes).map_err(|_| EntryError::Malformed)
 }
 
+/// The number of the message that a `DeleteMessage` names: 8 bytes, big-endian.
+/// None where no message has it: servers count from 1 and store 63 bits.
+pub fn message_number(message_id: &[u8]) -> Option<i64> {
+    let number = i64::from_be_bytes(message_id.try_into().ok()?);
+    (number > 0).then_some(number)
+}
+
 /// Decodes and verifies an entry's signature, without judging it against
 /// any state.
 pub fn open_entry(signed: &Signed) -> Result<(CommunityEntry, PublicKey), EntryError> {
@@ -589,17 +638,27 @@ pub fn sign_entry(
     created_at: u64,
     change: PbChange,
 ) -> Signed {
-    sign_naming_entry(author, sequence, previous_hash, created_at, change, None)
+    sign_entry_with(
+        author,
+        sequence,
+        previous_hash,
+        created_at,
+        change,
+        None,
+        Vec::new(),
+    )
 }
 
-/// As [`sign_entry`], naming a new names key where there is one.
-pub fn sign_naming_entry(
+/// As [`sign_entry`], naming a new names key where there is one, and binding
+/// the member key that signs it by `identity_commitment`; empty for none.
+pub fn sign_entry_with(
     author: &SigningKey,
     sequence: u64,
     previous_hash: Option<Hash>,
     created_at: u64,
     change: PbChange,
     names_key: Option<pb::NamesKeyStep>,
+    identity_commitment: Vec<u8>,
 ) -> Signed {
     let entry = CommunityEntry {
         sequence,
@@ -608,6 +667,7 @@ pub fn sign_naming_entry(
         created_at,
         change: Some(change),
         names_key,
+        identity_commitment,
     };
     author.sign(Purpose::CommunityEntry, entry.encode_to_vec())
 }
@@ -681,6 +741,8 @@ impl Community {
             head_time: entry.created_at,
             name: found.name,
             sealed_name: found.sealed_name,
+            bound: BTreeMap::new(),
+            bound_at: BTreeMap::new(),
             names_key_id: found.names_key_id.as_slice().try_into().ok(),
             names_key_newest: found.names_key_id.as_slice().try_into().ok(),
             names_steps: BTreeMap::new(),
@@ -709,6 +771,8 @@ impl Community {
             invites: BTreeMap::new(),
             disputed: BTreeMap::new(),
             retired: BTreeSet::new(),
+            renamed: carried::Renamed::default(),
+            elsewhere: carried::Renamed::default(),
             removed_bots: BTreeSet::new(),
             been_members: BTreeSet::from([author]),
             listings: Arc::default(),
@@ -716,9 +780,15 @@ impl Community {
             webhooks: BTreeMap::new(),
             hub: None,
             hub_moved_at: None,
+            failed_over_at: None,
             hub_move_exempt: false,
             failover_base: None,
-            lost: None,
+            forgot_split: false,
+            inexact: false,
+            carried: None,
+            let_in_again: BTreeSet::new(),
+            unbanned: BTreeSet::new(),
+            passed: carried::Passed::default(),
             // A community keeps copies only on servers its log names.
             replicas_on_homes: kind != pb::SpaceKind::Community,
             replica_servers: BTreeSet::new(),
@@ -726,6 +796,12 @@ impl Community {
             removed_unsaid: 0,
         };
         community.note_listings(&author, 0);
+        let at = BoundAt {
+            sequence: entry.sequence,
+            time: entry.created_at,
+            was_here: false,
+        };
+        community.bind(&author, &entry.identity_commitment, at);
         let applied = Applied {
             sequence: 0,
             hash,
@@ -773,8 +849,16 @@ impl Community {
         };
         let before = self.devices_before(&change);
         let narrows = narrows_rights(&change);
+        let carries = matches!(change, PbChange::LostBranch(_));
         let was_member = self.is_member(&author);
+        let was_here = was_member || self.gone.contains_key(&author);
         let effect = self.change(&context, change)?;
+        if !carries {
+            self.settle_carried();
+        }
+        if carries || narrows {
+            self.settle_passed();
+        }
         match &effect {
             Effect::MemberJoined(m)
             | Effect::MemberChanged(m)
@@ -805,6 +889,12 @@ impl Community {
         {
             self.take_step(&author, step, entry.created_at);
         }
+        let at = BoundAt {
+            sequence: entry.sequence,
+            time: entry.created_at,
+            was_here,
+        };
+        self.bind(&author, &entry.identity_commitment, at);
         let hash = entry_hash(signed);
         self.head_sequence = entry.sequence;
         self.head_hash = hash;
@@ -816,6 +906,19 @@ impl Community {
             created_at: entry.created_at,
             effect,
         })
+    }
+
+    /// Binds the member key `author` to what `commitment` names, once.
+    fn bind(&mut self, author: &PublicKey, commitment: &[u8], at: BoundAt) {
+        let Ok(commitment) = <[u8; 32]>::try_from(commitment) else {
+            return;
+        };
+        let member = self.members.get(author);
+        let member = member.map(|m| &m.identity.document().address);
+        if member.is_some_and(crate::member::is_member_address) {
+            self.bound.entry(*author).or_insert(commitment);
+            self.bound_at.entry(*author).or_insert(at);
+        }
     }
 
     /// The steps from the newest names key back to the one that seals the
@@ -1221,9 +1324,30 @@ impl Community {
     pub fn check_new(&self, signed: &Signed) -> Result<(), EntryError> {
         // Every field, those too that replay would pass over. A founding
         // entry, which is not checked here, may hold one.
-        CommunityEntry::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
+        let entry =
+            CommunityEntry::decode(signed.body.as_slice()).map_err(|_| EntryError::Malformed)?;
+        if let Some(PbChange::DeleteMessage(c)) = &entry.change
+            && message_number(&c.message_id).is_none()
+        {
+            return Err(EntryError::Invalid("no message has this number"));
+        }
         self.check_settings(signed)?;
+        self.check_commitment(signed)?;
         self.check_step(signed)
+    }
+
+    /// Refuses a new entry whose commitment is none, and one that is there for
+    /// nothing else where the member key is bound: it would only make the log
+    /// longer.
+    fn check_commitment(&self, signed: &Signed) -> Result<(), EntryError> {
+        let (entry, author) = open_entry(signed)?;
+        let binds = matches!(entry.change, Some(PbChange::BindIdentity(_)));
+        match entry.identity_commitment.len() {
+            0 if !binds => Ok(()),
+            32 if !binds || !self.bound.contains_key(&author) => Ok(()),
+            32 => Err(EntryError::Invalid("the key is bound already")),
+            _ => Err(EntryError::Invalid("a commitment has 32 bytes")),
+        }
     }
 
     /// Refuses a new entry whose names key replay would pass over.
@@ -1377,6 +1501,7 @@ impl Community {
             Some(
                 PbChange::Leave(_)
                 | PbChange::UpdateIdentity(_)
+                | PbChange::BindIdentity(_)
                 | PbChange::RotateIdentity(_)
                 | PbChange::ChangeRecovery(_)
                 | PbChange::LostBranch(_)
@@ -1608,6 +1733,13 @@ impl Community {
         }
     }
 
+    /// Whether `author` may make `change` next, at `time`, and isn't timed
+    /// out.
+    pub fn takes_from(&self, author: &PublicKey, change: &PbChange, time: u64) -> bool {
+        self.with_change(author, change, time).is_ok()
+            && self.check_timeout(author, time, Some(change)).is_ok()
+    }
+
     /// This state after `change` by `author`, made next at `time`.
     fn with_change(
         &self,
@@ -1676,14 +1808,21 @@ impl Community {
         let Some(c) = self.channels.get(&channel) else {
             return 0;
         };
-        if c.slowmode_seconds == 0
-            || self
-                .channel_permissions(member, channel, now)
-                .intersects(Permissions::MANAGE_MESSAGES | Permissions::MANAGE_CHANNELS)
-        {
+        if c.slowmode_seconds == 0 || self.slowmode_exempt(member, channel, now) {
+            return 0;
+        }
+        // One stored later than now is from before a clock was set back: it
+        // would hold them back until that time comes again.
+        if last_sent > now {
             return 0;
         }
         (last_sent + u64::from(c.slowmode_seconds)).saturating_sub(now)
+    }
+
+    /// Whether slow mode never holds `member` back in `channel`.
+    pub fn slowmode_exempt(&self, member: &PublicKey, channel: Id, now: u64) -> bool {
+        self.channel_permissions(member, channel, now)
+            .intersects(Permissions::MANAGE_MESSAGES | Permissions::MANAGE_CHANNELS)
     }
 
     /// Whether @everyone, with no other role, may view a channel: such a
@@ -2379,7 +2518,11 @@ impl Community {
                     self.invites.get_mut(&hash).expect("checked").uses += 1;
                 }
                 self.been_members.insert(author);
-                self.gone.remove(&author);
+                let gone = self.gone.remove(&author);
+                let since = self.failed_over_at.filter(|_| self.failover_base.is_some());
+                if since.is_some_and(|since| gone.is_some_and(|gone| gone.removed_at > since)) {
+                    self.let_in_again.insert(cx.sequence);
+                }
                 self.members.insert(
                     author,
                     Member {
@@ -2415,7 +2558,9 @@ impl Community {
                 self.require(&author, Permissions::KICK_MEMBERS)?;
                 self.require_member(&member)?;
                 self.require_above(&author, &member)?;
-                Ok(self.drop_member(member, false, cx.time))
+                let effect = self.drop_member(member, false, cx.time);
+                self.removed_by_others(&member, cx.sequence);
+                Ok(effect)
             }
             PbChange::Ban(c) => {
                 let member = key(&c.member)?;
@@ -2430,6 +2575,7 @@ impl Community {
                     return Err(EntryError::Hierarchy);
                 }
                 let effect = self.drop_member(member, true, cx.time);
+                self.removed_by_others(&member, cx.sequence);
                 // They may have been given the names key without joining.
                 self.names_key_due = true;
                 self.bans.insert(member, c.reason);
@@ -2437,6 +2583,11 @@ impl Community {
                     self.sealed_ban_reasons.remove(&member);
                 } else {
                     self.sealed_ban_reasons.insert(member, c.sealed_reason);
+                }
+                if self.failed_over_at.is_some() {
+                    for more in self.keys_known(&member) {
+                        self.bans_key_too(&member, more);
+                    }
                 }
                 Ok(effect)
             }
@@ -2449,6 +2600,13 @@ impl Community {
                 self.sealed_ban_reasons.remove(&member);
                 if let Some(gone) = self.gone.get_mut(&member) {
                     gone.timeout_until = 0;
+                }
+                if self.failed_over_at.is_some() {
+                    for key in self.keys_known(&member) {
+                        self.bans.remove(&key);
+                        self.sealed_ban_reasons.remove(&key);
+                        self.unbanned.insert(key);
+                    }
                 }
                 Ok(Effect::None)
             }
@@ -2579,6 +2737,11 @@ impl Community {
                     _ => Err(EntryError::Invalid("the document changes nothing")),
                 }
             }
+            // Only its commitment counts (`bind`).
+            PbChange::BindIdentity(_) => {
+                self.require_member(&author)?;
+                Ok(Effect::None)
+            }
             PbChange::HubMove(c) => {
                 let community = !self.is_conversation();
                 if community {
@@ -2643,22 +2806,39 @@ impl Community {
                 }
                 let failover = c.reason == pb::MoveReason::Failover as i32;
                 let base = failover.then(|| {
+                    // With the split before it, as what its losing side
+                    // carried of that one replays as it did there.
                     let mut base = self.clone();
-                    base.failover_base = None;
-                    base.lost = None;
-                    Box::new(base)
+                    if let Some(before) = &mut base.failover_base {
+                        Arc::make_mut(before).forget_split();
+                    }
+                    if let Some(carried) = &mut base.carried {
+                        Arc::make_mut(carried).forget_splits();
+                    }
+                    Arc::new(base)
                 });
                 self.failover_base = base;
-                self.lost = None;
+                self.carried = { self.carried.take() }
+                    .filter(|_| failover)
+                    .map(|carried| Arc::new(carried.at_next_split()));
+                self.let_in_again.clear();
+                self.unbanned.clear();
                 self.hub = Some(hub.clone());
                 self.hub_moved_at = Some(cx.sequence);
+                if failover {
+                    self.failed_over_at = Some(cx.sequence);
+                }
                 self.hub_move_exempt = exempt;
                 Ok(Effect::HubMoved(hub))
             }
             PbChange::LostBranch(c) => {
-                // Any member: what it carries only narrows access.
+                // Any member: what it carries gives nobody more.
                 self.require_member(&author)?;
-                self.carry_lost(&c.entries, cx.time)?;
+                if self.forgot_split {
+                    self.inexact = true;
+                    return Ok(Effect::None);
+                }
+                self.carry_lost(&c.entries, cx.time, &author)?;
                 Ok(Effect::AccessChanged)
             }
             PbChange::TakeOver(c) => {
@@ -2827,168 +3007,9 @@ impl Community {
         Ok(seen.len())
     }
 
-    /// Takes a part of the losing side of the latest failover's split
-    /// (`LostBranch`): the entries must replay on from where the last part
-    /// left off (the failover's base at first), hold no move, and narrow
-    /// what they narrow here. On error nothing changes: an entry that
-    /// fails after others narrowed leaves none of their narrowing.
-    fn carry_lost(&mut self, entries: &[Signed], time: u64) -> Result<(), EntryError> {
-        let base = self.failover_base.as_ref().ok_or(EntryError::Invalid(
-            "only a log a failover split carries a lost branch",
-        ))?;
-        if entries.is_empty() {
-            return Err(EntryError::Invalid("a lost branch carries entries"));
-        }
-        let mut lost = self.lost.as_deref().unwrap_or(base).clone();
-        let mut narrowed = self.clone();
-        for entry in entries {
-            if let Some(PbChange::HubMove(_) | PbChange::LostBranch(_)) =
-                open_entry(entry)?.0.change
-            {
-                return Err(EntryError::Invalid(
-                    "a lost branch holding a move would have won",
-                ));
-            }
-            let before = lost.clone();
-            lost.apply(entry)?;
-            narrowed.narrow(&before, &lost, time);
-        }
-        narrowed.lost = Some(Box::new(lost));
-        narrowed.names_key_due = true;
-        *self = narrowed;
-        Ok(())
-    }
-
-    /// This state with what `lost_side`, the losing side of the latest
-    /// failover's split (its entries after the split, as its old hub
-    /// stored them), narrows beyond what `LostBranch` entries carried
-    /// already: the access a hub holds members to until a member carries
-    /// the rest. `None` when nothing is left to carry, or no failover
-    /// split this log. Refused as a `LostBranch` carrying the rest would
-    /// be: entries that don't replay on from where the carried part left
-    /// off (the split at first), or that hold a move.
-    pub fn narrowed_by_lost(&self, lost_side: &[Signed]) -> Result<Option<Community>, EntryError> {
-        let Some(base) = self.failover_base.as_deref() else {
-            return Ok(None);
-        };
-        let carried = self.lost.as_deref().unwrap_or(base).head_sequence;
-        let rest: Vec<Signed> = lost_side
-            .iter()
-            .filter(|e| open_entry(e).map_or(true, |(e, _)| e.sequence > carried))
-            .cloned()
-            .collect();
-        if rest.is_empty() {
-            return Ok(None);
-        }
-        let mut held = self.clone();
-        held.carry_lost(&rest, self.head_time)?;
-        Ok(Some(held))
-    }
-
-    /// Takes here what one step of another branch, from `before` to
-    /// `after`, narrowed: members gone (and bans), timeouts, permissions
-    /// taken from roles, overwrites and members, removed devices. Widening
-    /// is never taken, and a member or role this branch no longer has is
-    /// left alone.
-    fn narrow(&mut self, before: &Community, after: &Community, time: u64) {
-        // Names keys named there seal the ban reasons taken from there.
-        for (check, step) in &after.names_steps {
-            if !before.names_steps.contains_key(check) && self.names_key(check).is_none() {
-                self.keep_step(step.id, step.by, step.older.clone(), step.at);
-            }
-        }
-        // An order used there serves for no offer here.
-        self.offer_changed = self.offer_changed.max(after.offer_changed);
-        // An offer taken back there, or that ended there, ends here too; one
-        // made there isn't taken, nor is its being accepted.
-        if self.offered_to == before.offered_to
-            && after.offered_to != before.offered_to
-            && after.taken_over_at == before.taken_over_at
-        {
-            self.offered_to = None;
-        }
-        for (key, was) in &before.members {
-            let Some(now) = after.members.get(key) else {
-                if after.retired.contains(key) {
-                    // Rotated to another key there: the member stays here
-                    // under the old one until their devices rotate again.
-                    continue;
-                }
-                if *key == self.owner
-                    && !self.is_conversation()
-                    && (self.taken_over_at.is_some() || after.taken_over_at.is_some())
-                {
-                    // Owner here but not there, as only one side holds a
-                    // handover. That gave someone more, so it isn't taken
-                    // here, and a community keeps its owner, who couldn't
-                    // leave or be removed here.
-                    continue;
-                }
-                if let Some(reason) = after.bans.get(key)
-                    && !self.bans.contains_key(key)
-                {
-                    self.bans.insert(*key, reason.clone());
-                    if let Some(sealed) = after.sealed_ban_reasons.get(key) {
-                        self.sealed_ban_reasons.insert(*key, sealed.clone());
-                    }
-                }
-                if self.remove_member(key, time).is_some() && *key == self.owner {
-                    self.pass_ownership();
-                }
-                continue;
-            };
-            // A role that denies is kept, since losing it would widen.
-            let denying: BTreeSet<Id> = self.denying_roles();
-            if let Some(here) = self.members.get_mut(key) {
-                here.timeout_until = here.timeout_until.max(now.timeout_until);
-                for role in was.roles.difference(&now.roles) {
-                    if !denying.contains(role) {
-                        here.roles.remove(role);
-                    }
-                }
-                if now.identity.current_key() == here.identity.current_key()
-                    && now.identity.document().version > here.identity.document().version
-                {
-                    here.identity = now.identity.clone();
-                }
-            }
-        }
-        for (id, was) in &before.roles {
-            let taken = after
-                .roles
-                .get(id)
-                .map_or(Permissions::NONE, |r| was.permissions.minus(r.permissions));
-            if let Some(here) = self.roles.get_mut(id) {
-                here.permissions = here.permissions.minus(taken);
-            }
-        }
-        let narrowed = |here: &mut BTreeMap<Subject, Overwrite>,
-                        was: &BTreeMap<Subject, Overwrite>,
-                        now: &BTreeMap<Subject, Overwrite>| {
-            for subject in was.keys().chain(now.keys()) {
-                let (w, n) = (
-                    was.get(subject).copied().unwrap_or_default(),
-                    now.get(subject).copied().unwrap_or_default(),
-                );
-                let (allow_taken, deny_added) = (w.allow.minus(n.allow), n.deny.minus(w.deny));
-                if allow_taken.is_empty() && deny_added.is_empty() {
-                    continue;
-                }
-                let o = here.entry(*subject).or_default();
-                o.allow = o.allow.minus(allow_taken);
-                o.deny = o.deny.union(deny_added);
-            }
-        };
-        for (id, was) in &before.channels {
-            if let (Some(here), Some(now)) = (self.channels.get_mut(id), after.channels.get(id)) {
-                narrowed(&mut here.overwrites, &was.overwrites, &now.overwrites);
-            }
-        }
-        for (id, was) in &before.categories {
-            if let (Some(here), Some(now)) = (self.categories.get_mut(id), after.categories.get(id))
-            {
-                narrowed(&mut here.overwrites, &was.overwrites, &now.overwrites);
-            }
+    fn removed_by_others(&mut self, who: &PublicKey, sequence: u64) {
+        if let Some(gone) = self.gone.get_mut(who) {
+            gone.removed_at = sequence;
         }
     }
 
@@ -3007,6 +3028,7 @@ impl Community {
                 until: time,
                 timeout_until: member.timeout_until,
                 devices: listed.filter(|d| document.device(d).is_ok()).collect(),
+                removed_at: 0,
             },
         );
         Some(member)
@@ -3054,6 +3076,7 @@ impl Community {
     /// old key.
     fn rekey(&mut self, old: PublicKey, new: PublicKey, known: KnownIdentity, time: u64) {
         self.retired.insert(old);
+        self.renamed.note(old, new);
         if let Some(mut member) = self.remove_member(&old, time) {
             member.identity = known;
             self.been_members.insert(new);
@@ -3082,6 +3105,38 @@ impl Community {
         for webhook in self.webhooks.values_mut().filter(|w| w.maker == old) {
             webhook.maker = new;
         }
+    }
+
+    /// The member here who goes by `holder` since `changes` of their keys,
+    /// which this record doesn't hold: each signed by the recovery key that
+    /// was theirs then, as [`RotateIdentity`](pb::RotateIdentity) entries are,
+    /// and the last to `holder`. Changes from before this record are passed
+    /// over.
+    pub fn member_behind(
+        &self,
+        holder: &PublicKey,
+        changes: &[pb::RotateIdentity],
+    ) -> Option<PublicKey> {
+        let since = changes.iter().enumerate().find_map(|(at, change)| {
+            let old = key_replaced(change)?;
+            self.is_member(&old).then_some((at, old))
+        });
+        let (at, member) = since?;
+        let mut known = self.members[&member].identity.clone();
+        let mut now = member;
+        for change in &changes[at..] {
+            let document = identity::verify_document(change.new_document.as_ref()?).ok()?;
+            known.follow_recovery_changes(&document);
+            match known.offer_rotation(change.statement.as_ref()?).ok()? {
+                identity::Change::Rotated { old, new } if old == now => now = new,
+                _ => return None,
+            }
+        }
+        let used = self.members.contains_key(&now)
+            || self.bans.contains_key(&now)
+            || self.disputed.contains_key(&now)
+            || self.retired.contains(&now);
+        (now == *holder && !used).then_some(member)
     }
 
     /// The member whose identity has, or once had, this key. Statements
@@ -3149,6 +3204,13 @@ pub struct Attested {
     pub created_at: u64,
 }
 
+/// The key a move to a new one replaces, as its statement says.
+pub fn key_replaced(change: &pb::RotateIdentity) -> Option<PublicKey> {
+    let statement = change.statement.as_ref()?;
+    let named = pb::RotationStatement::decode(statement.body.as_slice()).ok()?;
+    PublicKey::from_bytes(&named.old_identity_key).ok()
+}
+
 /// Verifies an attestation by a member of `community`.
 pub fn verify_attestation(
     community: &Community,
@@ -3194,6 +3256,25 @@ fn verify_head(
     signed: &Signed,
 ) -> Result<Attested, EntryError> {
     community.require_member(signer)?;
+    open_head(purpose, community, signer, signed)
+}
+
+/// As [`verify_vouch`], by anybody: whether they are a member is the
+/// caller's to look at.
+pub fn open_vouch(
+    community: &Community,
+    signer: &PublicKey,
+    signed: &Signed,
+) -> Result<Attested, EntryError> {
+    open_head(Purpose::Vouch, community, signer, signed)
+}
+
+fn open_head(
+    purpose: Purpose,
+    community: &Community,
+    signer: &PublicKey,
+    signed: &Signed,
+) -> Result<Attested, EntryError> {
     let body = signer
         .verify(purpose, signed)
         .map_err(|_| EntryError::BadSignature)?;
@@ -3665,11 +3746,17 @@ pub struct ReplayBenchmark {
     pub restored_ms: f64,
 }
 
+mod carried;
 mod hidden;
 mod later_fields;
 mod lengths;
+mod onward;
+mod parted;
 mod shadow;
+pub use carried::{Carried, Given};
 pub use lengths::check_lengths;
+pub use onward::{By, Onward, Stands, Undue};
+pub use parted::{Lack, Lacked};
 pub use shadow::{Joined, LetIn, OpenedBy, Shadow, moves_sight};
 
 mod bots;

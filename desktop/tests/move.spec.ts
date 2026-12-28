@@ -9,20 +9,25 @@
 //   MOOSE_SMALL_DISK=/mnt/small npx playwright test move.spec.ts
 //
 // About 1 GB suits it, and five times MOOSE_HISTORY_MB where that is more.
-// Everything on that disk is deleted.
+// Everything on that disk is deleted. With several, "/mnt/a:/mnt/b", as many
+// tests run at once, each on a disk and a server of its own.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statfsSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expect, test, type ElectronApplication, type Page } from "@playwright/test";
 import { PORT } from "../playwright.config";
 import { has, keyring, launch } from "./keyring";
 
-const DISK = process.env.MOOSE_SMALL_DISK ?? "";
-const ORIGIN = `http://localhost:${PORT}`;
-const DB = process.env.E2E_DB ?? "moose_desktop";
+const DISK = (process.env.MOOSE_SMALL_DISK ?? "").split(":")[Number(process.env.TEST_PARALLEL_INDEX ?? 0)] ?? "";
+/// Another for each worker, also for one that takes the place of one that ended:
+/// its server and what is ready below are made anew.
+const WORKER = Number(process.env.TEST_WORKER_INDEX ?? 0);
+const OWN_PORT = PORT + 10 + WORKER;
+const ORIGIN = `http://localhost:${OWN_PORT}`;
+const DB = `${process.env.E2E_DB ?? "moose_desktop"}_move${WORKER}`;
 const MB = 1024 * 1024;
 /// How many starts are watched for the old key's bytes.
 const STARTS = Number(process.env.MOOSE_STARTS ?? 10);
@@ -33,13 +38,17 @@ const ROUNDS = Number(process.env.MOOSE_ROUNDS ?? 5);
 const OLD = createHash("sha256").update("the old key of this test").digest();
 
 test.skip(!DISK || !has("gnome-keyring-daemon") || !has("dbus-daemon"), "needs a small disk (MOOSE_SMALL_DISK), gnome-keyring and dbus-daemon");
-test.describe.configure({ timeout: 1_200_000 });
+test.describe.configure({ mode: "parallel", timeout: 1_200_000 });
 
 let login: Awaited<ReturnType<typeof keyring>>;
-/// A device signed in, its history long, moved nowhere yet: kept off the disk,
-/// and for the whole run, as a test that fails starts this file again.
-const READY = `${tmpdir()}/moose-ready-${process.ppid}`;
-let failed = false;
+let server: ChildProcess;
+/// A device signed in, its history long, moved nowhere yet: kept off the disk.
+const READY = `${tmpdir()}/moose-ready-${process.pid}`;
+/// The same once it was moved, from the first test that needs it.
+const READY_MOVED = `${READY}-moved`;
+/// How far into the move the tests stop it, and the message that is moved then.
+const PARTS = [0.05, 0.3, 0.4, 0.8];
+let places: { k: (string | number)[]; iv: number[] }[] = [];
 /// How many messages it has.
 let ALL = 0;
 /// How much history that is.
@@ -80,19 +89,13 @@ function fill() {
 
 const empty = () => rmSync(`${DISK}/filler`, { force: true });
 
-/// Runs `then` once the app wrote `bytes` to the disk, and then as often as
-/// it says true. `least` is the least that was free meanwhile.
-function watch(bytes = Infinity, then: () => boolean = () => false) {
-  const began = free();
-  const seen = { least: began, stop: () => clearInterval(timer) };
-  let on = true;
+/// Looks at the disk all the time: `least` is the least that was free. Runs
+/// `then` each time.
+function watch(then = () => {}) {
+  const seen = { least: free(), stop: () => clearInterval(timer) };
   const timer = setInterval(() => {
-    const now = free();
-    seen.least = Math.min(seen.least, now);
-    if (on && (began - now > bytes || bytes === 0)) {
-      bytes = 0;
-      on = then();
-    }
+    seen.least = Math.min(seen.least, free());
+    then();
   }, 20);
   return seen;
 }
@@ -134,8 +137,13 @@ function lockOf(page: Page): Promise<{ ways: string[]; moving: boolean; trial: b
 }
 
 const shown = async (page: Page) => {
-  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 60_000 });
+  await opened(page);
   await expect(page.getByRole("log", { name: "Messages in general" }).getByText("the club starts here")).toBeVisible({ timeout: 60_000 });
+};
+/// The same after a test that sent more than the log shows at once, which the
+/// server gives this device too: the first message is far up then.
+const opened = async (page: Page) => {
+  await expect(page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 60_000 });
   await expect(page.getByRole("textbox", { name: "Message #general" })).toHaveText("a draft that isn't sent");
 };
 async function send(page: Page, text: string) {
@@ -167,15 +175,47 @@ async function kept(app: ElectronApplication, page: Page): Promise<{ messages: n
   }, [...OLD]);
 }
 
+/// The messages that are moved after each of `PARTS`, as they are before it.
+const placesOf = (page: Page) =>
+  page.evaluate(async (parts) => {
+    const answer = <T,>(asked: IDBRequest) => new Promise<T>((done, failed) => ((asked.onsuccess = () => done(asked.result as T)), (asked.onerror = () => failed(asked.error))));
+    const db = await answer<IDBDatabase>(indexedDB.open("moose-history"));
+    // The app goes through them in this order.
+    const keys = await answer<IDBValidKey[]>(db.transaction("messages").objectStore("messages").getAllKeys());
+    const found: { k: (string | number)[]; iv: number[] }[] = [];
+    for (const part of parts) {
+      const row = await answer<{ k: (string | number)[]; iv: Uint8Array }>(db.transaction("messages").objectStore("messages").get(keys[Math.floor(keys.length * part)]));
+      found.push({ k: row.k, iv: [...row.iv] });
+    }
+    db.close();
+    return found;
+  }, PARTS);
+
+/// Resolves once the move has come so far, by the messages themselves: what it
+/// takes of the disk meanwhile says little, as the databases give much of it
+/// back while they are written.
+async function comesTo(page: Page, part: number) {
+  const before = free();
+  await page.evaluate(async ({ k, iv }) => {
+    const answer = <T,>(asked: IDBRequest) => new Promise<T>((done, failed) => ((asked.onsuccess = () => done(asked.result as T)), (asked.onerror = () => failed(asked.error))));
+    const db = await answer<IDBDatabase>(indexedDB.open("moose-history"));
+    for (const end = Date.now() + 300_000; ; ) {
+      const row = await answer<{ iv: Uint8Array }>(db.transaction("messages").objectStore("messages").get(k));
+      if (row.iv.some((byte, n) => byte !== iv[n])) break;
+      if (Date.now() > end) throw new Error("the move doesn't come so far");
+      await new Promise((done) => setTimeout(done, 20));
+    }
+    db.close();
+  }, places[PARTS.indexOf(part)]);
+  console.log(`  ${part * 100}% into the move: ${((before - free()) / MB).toFixed()} MB less free than as the page answered`);
+}
+
 test.beforeAll(async () => {
   test.setTimeout(600_000);
+  server = spawn("sh", ["../web/scripts/e2e-server.sh"], { env: { ...process.env, E2E_PORT: String(OWN_PORT), E2E_DB: DB }, stdio: ["ignore", "ignore", "inherit"] });
+  await expect.poll(() => fetch(`${ORIGIN}/healthz`).then((is) => is.ok, () => false), { timeout: 60_000 }).toBe(true);
   mkdirSync(`${READY}-keys`, { recursive: true });
   login = await keyring(`${READY}-keys`);
-  if (existsSync(`${READY}-messages`)) {
-    ALL = Number(readFileSync(`${READY}-messages`, "utf8"));
-    return;
-  }
-  rmSync(READY, { recursive: true, force: true });
   mkdirSync(READY);
   let { app, page } = await launch(READY, login.env);
   await bare(app, page);
@@ -275,26 +315,23 @@ test.beforeAll(async () => {
   await app.close();
   ({ app, page } = await launch(READY));
   ALL = (await kept(app, page)).messages;
+  places = await placesOf(page);
   await app.close();
   console.log(`  ${ALL} messages in a profile of ${(sizeOf(READY) / MB).toFixed()} MB; the old key is in ${holding(READY)}`);
   expect(holding(READY)).not.toEqual([]);
-  writeFileSync(`${READY}-messages`, String(ALL));
 });
 
 test.afterAll(() => {
   login?.stop();
-  if (!failed) for (const each of [READY, `${READY}-erin`, `${READY}-keys`, `${READY}-messages`]) rmSync(each, { recursive: true, force: true });
-});
-
-test.afterEach(({}, info) => {
-  failed ||= info.status !== info.expectedStatus;
+  server?.kill();
+  for (const each of [READY, READY_MOVED, `${READY}-erin`, `${READY}-keys`]) rmSync(each, { recursive: true, force: true });
 });
 
 /// That profile on the small disk, with nothing else there.
-function onDisk(): string {
+function onDisk(from = READY): string {
   for (const name of readdirSync(DISK)) if (name !== "lost+found") rmSync(path.join(DISK, name), { recursive: true });
   const home = path.join(DISK, "home");
-  cpSync(READY, home, { recursive: true });
+  cpSync(from, home, { recursive: true });
   return home;
 }
 
@@ -309,6 +346,18 @@ async function complete(app: ElectronApplication, page: Page, asLeft = true) {
   expect(has.old).toBe(0);
   // And those that the tests before this one sent.
   expect(has.messages).toBeGreaterThanOrEqual(ALL);
+}
+
+/// A device that was moved with room enough, on the small disk.
+async function movedOnDisk(): Promise<string> {
+  if (existsSync(READY_MOVED)) return onDisk(READY_MOVED);
+  const home = onDisk();
+  const { app, page } = await launch(home, login.env);
+  await opened(page);
+  await complete(app, page, false);
+  await app.close();
+  cpSync(home, READY_MOVED, { recursive: true });
+  return home;
 }
 
 test("with room enough a device is moved, and opens", async () => {
@@ -338,7 +387,9 @@ test("without the room nothing changes, and the settings name what is missing", 
     const settings = page.getByRole("dialog", { name: "Settings", exact: true });
     await settings.getByRole("button", { name: "Privacy and security", exact: true }).click();
     const said = settings.getByText(/^Free up about [\d.]+ GB on this device to use/);
-    await expect(said).toBeVisible();
+    const since = Date.now();
+    await expect(said).toBeVisible({ timeout: 60_000 });
+    console.log(`  told after ${Date.now() - since} ms`);
     console.log(`  ${await said.innerText()}`);
     await page.waitForTimeout(15_000);
     expect(await lockOf(page)).toEqual({ ways: [], moving: false, trial: true, key: true });
@@ -378,12 +429,15 @@ for (const [part, press] of [[0.05, "later"], [0.4, "as space is freed"], [0.8, 
     let mine = "";
     const hers = `to a full disk at ${part * 100}`;
     const home = onDisk();
-    leave(wanted(home) + 20 * MB);
+    leave(wanted(home) + 100 * MB);
     const erin = await launch(`${READY}-erin`);
     let { app, page } = await launch(home, login.env);
-    let filled = false;
-    const disk = watch(HISTORY * part, () => (fill(), (filled = true)));
-    await expect.poll(() => filled, { timeout: 120_000, intervals: [100] }).toBe(true);
+    await comesTo(page, part);
+    // Not once it is full: then the page may not open them a second time.
+    expect((await lockOf(page)).moving).toBe(true);
+    // And what the app frees from then on.
+    const disk = watch(fill);
+    fill();
     await page.waitForTimeout(15_000);
     // A small one may still fit in what the databases have already.
     for (let n = 1; n <= 10 && (n === 1 || !(await page.getByText(FULL).first().isVisible())); n++) {
@@ -438,10 +492,8 @@ test("a move cut short opens without the room it needs, and ends once there is r
   leave(wanted(home) + 20 * MB);
   const erin = await launch(`${READY}-erin`);
   let { app, page } = await launch(home, login.env);
-  let killed = false;
-  const disk = watch(HISTORY * 0.3, () => (app.process().kill("SIGKILL"), (killed = true), false));
-  await expect.poll(() => killed, { timeout: 120_000, intervals: [100] }).toBe(true);
-  disk.stop();
+  await comesTo(page, 0.3);
+  app.process().kill("SIGKILL");
   await app.close().catch(() => {});
   await new Promise((done) => setTimeout(done, 3_000));
   leave(80 * MB);
@@ -476,16 +528,23 @@ test("a move cut short opens without the room it needs, and ends once there is r
 });
 
 test("a full disk before a start costs a moved device nothing", async () => {
-  const home = onDisk();
-  let { app, page } = await launch(home, login.env);
-  await complete(app, page);
-  await app.close();
-  for (const room of [0, 30, 60]) {
+  const home = await movedOnDisk();
+  let app: ElectronApplication, page: Page;
+  for (const room of [0, 20, 30, 60]) {
     if (room > 0) leave(room * MB);
     else fill();
     ({ app, page } = await launch(home, login.env));
+    // With any room at all it opens and shows what is here, though it stores
+    // nothing below 50 MB.
+    if (room > 0) await shown(page);
+    if (room > 0 && room < 50) await expect(page.getByText(FULL).first()).toBeVisible({ timeout: 30_000 });
     await page.waitForTimeout(15_000);
     await sees(page, `with ${room} MB free`);
+    if (room === 60) await expect(page.getByText(FULL)).toHaveCount(0);
+    if (room === 30) {
+      empty();
+      await expect(page.getByText(FULL)).toHaveCount(0, { timeout: 10_000 });
+    }
     await app.close();
   }
   empty();
@@ -513,20 +572,16 @@ async function missingOf(page: Page, texts: string[]): Promise<string[]> {
   return [...missing];
 }
 
-test("a disk that fills up in ordinary use loses no message", async () => {
-  const home = onDisk();
-  let { app, page } = await launch(home, login.env);
-  await complete(app, page);
-  await app.close();
-  ({ app, page } = await launch(home, login.env));
-  await shown(page);
-  const erin = await launch(`${READY}-erin`);
-  await expect(erin.page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 60_000 });
-  const missing: string[] = [];
-  for (let round = 0; round <= ROUNDS; round++) {
-    // Each time with a little more left, so that another write is the first to
-    // fail; the first time the disk stays as it is, and all must be found.
-    const fills = round > 0;
+for (let round = 0; round <= ROUNDS; round++) {
+  // Each time with a little more left, so that another write is the first to
+  // fail; the first time the disk stays as it is, and all must be found.
+  const fills = round > 0;
+  test(`a disk that fills up in ordinary use loses no message: ${fills ? `${round * 3} MB before` : "with room all along"}`, async () => {
+    const home = await movedOnDisk();
+    let { app, page } = await launch(home, login.env);
+    await opened(page);
+    const erin = await launch(`${READY}-erin`);
+    await expect(erin.page.getByRole("heading", { name: "Book club" })).toBeVisible({ timeout: 60_000 });
     if (fills) leave(round * 3 * MB);
     const sent: string[] = [];
     const say = async (who: Page, text: string) => (sent.push(text), send(who, text));
@@ -536,13 +591,15 @@ test("a disk that fills up in ordinary use loses no message", async () => {
       if (n % 10 === 0) await say(page, `r${round} from Ada ${n}`);
     }
     await expect(erin.page.locator(".message.pending")).toHaveCount(0, { timeout: 60_000 });
-    await page.waitForTimeout(12_000);
-    if (fills) fill();
-    await sees(page, `round ${round}, the disk full`);
-    await page.waitForTimeout(3_000);
-    empty();
-    await page.waitForTimeout(20_000);
-    await sees(page, `round ${round}, with room again`);
+    if (fills) {
+      await page.waitForTimeout(12_000);
+      fill();
+      await sees(page, "the disk full");
+      await page.waitForTimeout(3_000);
+      empty();
+      await page.waitForTimeout(20_000);
+      await sees(page, "with room again");
+    }
     // What the app said it didn't send, the person sends again.
     const again = page.getByRole("log", { name: "Messages in general" }).getByRole("button", { name: "Try again" });
     const notSent = await again.count();
@@ -557,24 +614,20 @@ test("a disk that fills up in ordinary use loses no message", async () => {
     const lost = await missingOf(page, sent);
     const lostThere = await missingOf(erin.page, sent);
     console.log(`  round ${round}: ${sent.length} sent, ${notSent} of them only again; missing after the next start: ${JSON.stringify(lost)}, at the other person: ${JSON.stringify(lostThere)}`);
-    missing.push(...lost, ...lostThere);
-  }
-  await erin.app.close();
-  await app.close();
-  expect(missing).toEqual([]);
-});
+    await erin.app.close();
+    await app.close();
+    expect([...lost, ...lostThere]).toEqual([]);
+  });
+}
 
 test("the old key's bytes in a moved device's files", async () => {
   test.skip(STARTS === 0, "MOOSE_STARTS is 0");
-  const home = onDisk();
-  let { app, page } = await launch(home, login.env);
-  await shown(page);
-  await expect.poll(() => lockOf(page), { timeout: 600_000 }).toEqual(MOVED);
-  await app.close();
+  const home = await movedOnDisk();
+  let app: ElectronApplication, page: Page;
   const found = [holding(home)];
   for (let start = 1; start <= STARTS && found.at(-1)!.length > 0; start++) {
     ({ app, page } = await launch(home, login.env));
-    await shown(page);
+    await opened(page);
     await app.close();
     found.push(holding(home));
   }

@@ -50,7 +50,7 @@ const isRows = (v: unknown): v is Row[] => Array.isArray(v) && new Set(v.map((ro
 
 /// Whether the two say the same, a field that is undefined being as good as
 /// absent.
-function same(a: unknown, b: unknown): boolean {
+export function same(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (typeof a !== "object" || typeof b !== "object" || !a || !b || Array.isArray(a) !== Array.isArray(b)) return false;
   if (Array.isArray(a)) return a.length === (b as unknown[]).length && a.every((v, i) => same(v, (b as unknown[])[i]));

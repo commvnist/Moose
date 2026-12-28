@@ -765,6 +765,10 @@ fn describe(
         Change::RotateIdentity(_) => line("devices", vec![say("got a new identity key")]),
         Change::ChangeRecovery(_) => line("devices", vec![say("changed their recovery key")]),
         Change::UpdateIdentity(_) => line("devices", vec![say("changed their devices or profile")]),
+        Change::BindIdentity(_) => line(
+            "devices",
+            vec![say("got their key here tied to an account")],
+        ),
         Change::HubMove(c) => line(
             "community",
             vec![say("moved this to the server "), Name(c.to_domain)],

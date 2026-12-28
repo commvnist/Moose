@@ -211,9 +211,9 @@ test("two people from two servers see one number on each other's card and as fri
   test.setTimeout(240_000);
   await twoServers(browser, "num", 300, async (_a, b, ada, ben) => {
     // Nothing tells yet who stands behind the key Ben takes part under.
-    await cardOf(ada, /^New here, no name yet \w{6}/);
+    await cardOf(ada, /^No name yet \w{6}/);
     const card = ada.getByRole("dialog").last();
-    await expect(card.getByText("You can verify them once they have written here")).toBeVisible();
+    await expect(card.getByText("You can verify them once this device has read something they wrote here")).toBeVisible();
     await expect(card.getByRole("button", { name: "Verify…" })).toHaveCount(0);
     await shot(ada, "2-not-known-yet");
     await ada.keyboard.press("Escape");
@@ -743,6 +743,63 @@ test("someone verified who changes keys twice is asked about each time, also whe
     await cardOf(cleo, /Ada/);
     await expect(card(cleo).getByText(/safety number changed/)).toBeVisible({ timeout: 30_000 });
     await shot(cleo, "2-changed-twice");
+  });
+});
+
+test("someone verified is asked about too where the key they take part under stayed as they changed theirs", async ({ browser }) => {
+  test.setTimeout(240_000);
+  await twoServers(browser, "stay", 390, async (_a, server, ada, ben) => {
+    await ben.getByRole("navigation", { name: "Servers" }).getByRole("button", { name: /^Bens place/ }).click();
+    const invite = await inviteOf(ben);
+    // In no other community with her, whose log would tell.
+    const cleo = await server.joined(invite, "Bens place", "Cleo");
+    await comes(ada, invite, "Bens place");
+    await says(ada, "hello from Ada");
+    await expect(said(cleo, "hello from Ada")).toBeVisible({ timeout: 30_000 });
+    await cardOf(cleo, /Ada/);
+    await cleo.getByRole("button", { name: "Verify…" }).click();
+    await cleo.getByRole("dialog", { name: "Verify Ada" }).getByRole("button", { name: "Mark as verified" }).click();
+    await expect(cleo.getByText("You verified Ada.")).toBeVisible();
+    await cleo.reload();
+    await expect(box(cleo)).toBeVisible({ timeout: 60_000 });
+
+    // As where it is sealed to a recovery key she no longer has.
+    await ada.route(/\/assets\/worker-[\w-]+\.js$/, async (route) => {
+      const response = await route.fetch({ url: route.request().url().replace("staya.localhost", "127.0.0.1") });
+      const body = await response.text();
+      expect(body).toContain(".rotate_member(");
+      await route.fulfill({ response, body: body.replaceAll(".rotate_member(", ".opens_nothing(") });
+    });
+    await ada.reload();
+    await expect(box(ada)).toBeVisible({ timeout: 60_000 });
+    await passkeys(ada);
+    const recovery = await recoveryOf(ada);
+    await changesKeys(ada, recovery, "staple horse battery");
+    await opens(ada, "Bens place");
+    await says(ada, "after the change");
+    await expect(said(cleo, "after the change")).toBeVisible({ timeout: 60_000 });
+    await cardOf(cleo, /Ada/);
+    await expect(cleo.getByRole("dialog").last().getByText(/safety number changed/)).toBeVisible({ timeout: 30_000 });
+    // There, and only there, leaving and joining again brings another key.
+    const keyOf = () => ben.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /^Ada/ }).getAttribute("data-member");
+    const stays = ada.getByText("Changing your keys doesn't lock a lost device out of Bens place");
+    const before = await keyOf();
+    expect(before).toBeTruthy();
+    await settingsAt(ada, "Privacy and security");
+    await expect(stays).toBeVisible();
+    await ada.getByRole("dialog", { name: "Settings", exact: true }).getByRole("button", { name: /^Close/ }).click();
+    await ada.getByRole("button", { name: "Community settings" }).click();
+    await ada.getByRole("button", { name: "Leave Bens place" }).click();
+    await ada.getByRole("alertdialog").getByRole("button", { name: /^Leave/ }).click();
+    await expect(ben.getByRole("complementary", { name: "Members" }).getByRole("button", { name: /^Ada/ })).toHaveCount(0, { timeout: 30_000 });
+    await comes(ada, invite, "Bens place");
+    await says(ada, "back again");
+    await expect(said(ben, "back again")).toBeVisible({ timeout: 60_000 });
+    await expect.poll(keyOf).not.toBe(before);
+    expect(await keyOf()).toBeTruthy();
+    await settingsAt(ada, "Privacy and security");
+    await expect(ada.getByRole("button", { name: "Change keys…" })).toBeVisible();
+    await expect(stays).toHaveCount(0);
   });
 });
 

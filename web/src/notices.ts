@@ -15,6 +15,7 @@
 
 import { useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { localSettings, type LocalSettings } from "./localSettings";
+import { NOTICES } from "./storageNames";
 
 /// In the order they go: something is stopped or lost now; a question that
 /// only the person can answer; something good to know, told once.
@@ -35,6 +36,10 @@ export interface NoticeItem {
   /// What it is called on the page, and to a screen reader.
   name: string;
   text: ReactNode;
+  /// Said above the message field while somebody writes over a phone's open
+  /// keyboard, where there is no room for the notice: one line on the narrowest
+  /// phone. Only for what they have to know before they write on.
+  short?: string;
   /// The first stands first. A tip without any gets "OK", which ends it for
   /// good on this device.
   actions: NoticeAction[];
@@ -43,6 +48,8 @@ export interface NoticeItem {
   /// Puts it off for so long (ms), by a button "Later": it then stands on the
   /// page only. `times` counts how often that was pressed before.
   later?: (times: number) => number;
+  /// Another place in `ORDER` than its id's own.
+  place?: string;
   /// Called once it is in sight over the app.
   onShown?: () => void;
 }
@@ -61,13 +68,17 @@ export const ORDER = [
   "friends-lapsed",
   "warning",
   "change-lost",
+  "edit-left",
   "password-changed",
+  "key-taken",
   "passkey-added",
   "passkey-removed",
   "new-sign-in",
   // Another device, or someone with one, changed who can get back in.
   "friends-changed",
   "friends-were-asked",
+  // Where nobody saw it on their first day (RecoveryNotices.tsx).
+  "forgets-unseen",
   // What to type to sign in, which a phone shows before the card.
   "renamed",
   // Someone's account may be given away for want of an answer.
@@ -75,7 +86,6 @@ export const ORDER = [
   "friends-helping",
   "key-doubt",
   "lists-from",
-  "forgets-unvisited",
   "battery",
   "recovery-key",
   "recovery-key-gone",
@@ -87,6 +97,10 @@ export const ORDER = [
   "server-trouble",
   "server-needs-owner",
   "no-password",
+  // It never ends in a browser's tab, so all that does goes before it: what
+  // gets someone back in once their data is deleted most of all. But it goes
+  // before tips.
+  "forgets-unvisited",
   "notifications",
 ];
 
@@ -95,7 +109,7 @@ export const ORDER = [
 const WAIT = ["forgets-unvisited", "battery", "low-room", "server-trouble", "server-needs-owner", "no-password", "notifications"];
 export const canWait = ({ id }: NoticeItem) => WAIT.includes(id.split(":")[0]);
 
-const place = ({ id }: NoticeItem) => (ORDER.indexOf(id.split(":")[0]) + 1 || ORDER.length + 1);
+const placeOf = ({ id, place }: NoticeItem) => (ORDER.indexOf(place ?? id.split(":")[0]) + 1 || ORDER.length + 1);
 
 /// What was put off, and which tips were read, on this device.
 interface PutOff {
@@ -183,7 +197,7 @@ export class NoticeQueue {
     for (const [id, { until }] of this.items) if (until !== undefined && until <= now) this.items.delete(id);
     const putOff = this.putOff.get();
     const hiddenUntil = ({ id }: NoticeItem) => putOff[id]?.until ?? 0;
-    const sorted = [...this.items.values()].sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level) || place(a) - place(b));
+    const sorted = [...this.items.values()].sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level) || placeOf(a) - placeOf(b));
     this.all = sorted.filter((item) => item.level !== "tip" || hiddenUntil(item) <= now);
     this.first = this.all.find((item) => hiddenUntil(item) <= now) ?? null;
     const next = Math.min(...sorted.flatMap((item) => [item.until ?? 0, hiddenUntil(item)]).filter((at) => at > now && at !== FOR_GOOD));
@@ -192,7 +206,7 @@ export class NoticeQueue {
   }
 }
 
-export const notices = new NoticeQueue(localSettings("moose.notices", readPutOff));
+export const notices = new NoticeQueue(localSettings(NOTICES, readPutOff));
 
 /// Has `item` stand while the component that calls this is shown and gives
 /// one: null or false for none.

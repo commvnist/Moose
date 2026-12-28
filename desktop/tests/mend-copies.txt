@@ -1,0 +1,481 @@
+# What becomes of the copies in `Mended`, start after start: which are there, and
+# what is known of the database. mend-copies.test.js goes through it. When a copy
+# may go is told and proven in mend.js (`mayGo`) and mend.test.js.
+#
+# log, list: how it is made, as in mend-cases.txt.
+# clock: what it is wrong by on a day, in days; else it is right. server: its
+# clock, which is right, is told after each start.
+# starts: the days on which the app is started, after day 0.
+# state, event: what is done, in steps. start: the app starts, `keep` after a full
+# disk. log: that one is there, then a start; `again` for the one from last. list:
+# that list of tables is there. time: the server's clock is told once. tell: what
+# the page says. open: the app is left open for 80 days.
+# case: the state | the event | when it comes: at once, or on day 3 | the clock |
+# each time something is another after a day: the day, the copies (0 is the first)
+# or "-", and what is known: all of them are of what was healthy, something went
+# that the person hasn't read of (back), signed out.
+log several | writes 1:3:500 4:1:40000 5:4:20000; cut 51528; writes 5:1:900 6:1:50 5:2:800 7:1:9000 8:1:700; fill 57306 57396 167
+log well | writes 1:3:500 4:1:40000 5:1:900 6:1:50
+log other | writes 1:1:13 2:1:100000 3:1:14 4:1:32750 5:1:15 6:1:40000 7:1:200 8:1:5000; cut 177993
+list odd | list 60 80; turn 60 2
+clock right |
+clock behind at first | 0:-1000 1:-1000 3:-1000
+clock ahead at first | 0:1000 1:1000 3:1000
+clock ahead for one start | 10:60
+clock back for one start | 33:-1000
+clock ahead at every other start | 1:500 10:500 30.5:500 33:500 72:500 400:500
+clock ahead at every other start, and the server's known | 1:500 10:500 30.5:500 33:500 72:500 400:500 server
+starts | 1 3 10 29 30.5 31.6 33 40 72 74 400 402
+state mended | log several
+state kept whole | log well keep
+state not understood | list odd; log well
+state kept whole, then damaged | log well keep; log several
+state read | log several; tell over
+state read, damaged again | log several; tell over; log several
+state read, damaged anew | log several; tell over; log other
+state signed out, damaged since | log several; tell gone; log several
+state signed out, damaged since, read | log several; tell gone; log several; tell over
+event nothing |
+event lost | tell lost
+event told | tell told
+event over | tell over
+event new | tell new
+event gone | tell gone
+event drop | tell drop
+event the server's time | time
+event the same damage | log again
+event another damage | log other
+event a full disk | start keep
+event left open | open
+case mended | nothing | at once | right | 0 0 back
+case mended | nothing | day 3 | right | 0 0 back
+case mended | lost | at once | right | 0 0 back
+case mended | lost | day 3 | right | 0 0 back
+case mended | told | at once | right | 0 0
+case mended | told | day 3 | right | 0 0 back; 3 0
+case mended | over | at once | right | 0 0 back; 40 - back
+case mended | over | day 3 | right | 0 0 back; 72 - back
+case mended | new | at once | right | 0 0
+case mended | new | day 3 | right | 0 0 back; 3 0
+case mended | gone | at once | right | 0 - out
+case mended | gone | day 3 | right | 0 0 back; 3 - out
+case mended | drop | at once | right | 0 - back
+case mended | drop | day 3 | right | 0 0 back; 3 - back
+case mended | the server's time | at once | right | 0 0 back
+case mended | the server's time | day 3 | right | 0 0 back
+case mended | the same damage | at once | right | 0 0 back
+case mended | the same damage | day 3 | right | 0 0 back
+case mended | another damage | at once | right | 0 0,1 back
+case mended | another damage | day 3 | right | 0 0 back; 3 0,1 back
+case mended | a full disk | at once | right | 0 0,1 back
+case mended | a full disk | day 3 | right | 0 0 back; 3 0,1 back
+case mended | left open | at once | right | 0 0 back
+case mended | left open | day 3 | right | 0 0 back
+case kept whole | nothing | at once | right | 0 0 healthy
+case kept whole | nothing | day 3 | right | 0 0 healthy
+case kept whole | lost | at once | right | 0 0 healthy
+case kept whole | lost | day 3 | right | 0 0 healthy
+case kept whole | told | at once | right | 0 0 healthy
+case kept whole | told | day 3 | right | 0 0 healthy
+case kept whole | over | at once | right | 0 0 healthy; 40 -
+case kept whole | over | day 3 | right | 0 0 healthy; 72 -
+case kept whole | new | at once | right | 0 0 healthy
+case kept whole | new | day 3 | right | 0 0 healthy
+case kept whole | gone | at once | right | 0 - out
+case kept whole | gone | day 3 | right | 0 0 healthy; 3 - out
+case kept whole | drop | at once | right | 0 -
+case kept whole | drop | day 3 | right | 0 0 healthy; 3 -
+case kept whole | the server's time | at once | right | 0 0 healthy
+case kept whole | the server's time | day 3 | right | 0 0 healthy
+case kept whole | the same damage | at once | right | 0 0 healthy
+case kept whole | the same damage | day 3 | right | 0 0 healthy
+case kept whole | another damage | at once | right | 0 0,1
+case kept whole | another damage | day 3 | right | 0 0 healthy; 3 0,1
+case kept whole | a full disk | at once | right | 0 0 healthy
+case kept whole | a full disk | day 3 | right | 0 0 healthy
+case kept whole | left open | at once | right | 0 0 healthy
+case kept whole | left open | day 3 | right | 0 0 healthy
+case not understood | nothing | at once | right | 0 0
+case not understood | nothing | day 3 | right | 0 0
+case not understood | lost | at once | right | 0 0
+case not understood | lost | day 3 | right | 0 0
+case not understood | told | at once | right | 0 0
+case not understood | told | day 3 | right | 0 0
+case not understood | over | at once | right | 0 0
+case not understood | over | day 3 | right | 0 0
+case not understood | new | at once | right | 0 0
+case not understood | new | day 3 | right | 0 0
+case not understood | gone | at once | right | 0 - out; 1 0 out
+case not understood | gone | day 3 | right | 0 0; 3 - out; 10 0 out
+case not understood | drop | at once | right | 0 -; 1 0
+case not understood | drop | day 3 | right | 0 0; 3 -; 10 0
+case not understood | the server's time | at once | right | 0 0
+case not understood | the server's time | day 3 | right | 0 0
+case not understood | the same damage | at once | right | 0 0
+case not understood | the same damage | day 3 | right | 0 0
+case not understood | another damage | at once | right | 0 0; 10 0,1
+case not understood | another damage | day 3 | right | 0 0; 10 0,1
+case not understood | a full disk | at once | right | 0 0
+case not understood | a full disk | day 3 | right | 0 0
+case not understood | left open | at once | right | 0 0
+case not understood | left open | day 3 | right | 0 0
+case kept whole, then damaged | nothing | at once | right | 0 0,1 back
+case kept whole, then damaged | nothing | day 3 | right | 0 0,1 back
+case kept whole, then damaged | lost | at once | right | 0 0,1 back
+case kept whole, then damaged | lost | day 3 | right | 0 0,1 back
+case kept whole, then damaged | told | at once | right | 0 0,1
+case kept whole, then damaged | told | day 3 | right | 0 0,1 back; 3 0,1
+case kept whole, then damaged | over | at once | right | 0 0,1 back; 40 - back
+case kept whole, then damaged | over | day 3 | right | 0 0,1 back; 72 - back
+case kept whole, then damaged | new | at once | right | 0 0,1
+case kept whole, then damaged | new | day 3 | right | 0 0,1 back; 3 0,1
+case kept whole, then damaged | gone | at once | right | 0 - out
+case kept whole, then damaged | gone | day 3 | right | 0 0,1 back; 3 - out
+case kept whole, then damaged | drop | at once | right | 0 - back
+case kept whole, then damaged | drop | day 3 | right | 0 0,1 back; 3 - back
+case kept whole, then damaged | the server's time | at once | right | 0 0,1 back
+case kept whole, then damaged | the server's time | day 3 | right | 0 0,1 back
+case kept whole, then damaged | the same damage | at once | right | 0 0,1 back
+case kept whole, then damaged | the same damage | day 3 | right | 0 0,1 back
+case kept whole, then damaged | another damage | at once | right | 0 0,2 back
+case kept whole, then damaged | another damage | day 3 | right | 0 0,1 back; 3 0,2 back
+case kept whole, then damaged | a full disk | at once | right | 0 0,1 back
+case kept whole, then damaged | a full disk | day 3 | right | 0 0,1 back
+case kept whole, then damaged | left open | at once | right | 0 0,1 back
+case kept whole, then damaged | left open | day 3 | right | 0 0,1 back
+case read | nothing | at once | right | 0 0 back; 40 - back
+case read | nothing | day 3 | right | 0 0 back; 40 - back
+case read | lost | at once | right | 0 0 back; 40 - back
+case read | lost | day 3 | right | 0 0 back; 40 - back
+case read | told | at once | right | 0 0; 40 -
+case read | told | day 3 | right | 0 0 back; 3 0; 40 -
+case read | over | at once | right | 0 0 back; 40 - back
+case read | over | day 3 | right | 0 0 back; 40 - back
+case read | new | at once | right | 0 0; 40 -
+case read | new | day 3 | right | 0 0 back; 3 0; 40 -
+case read | gone | at once | right | 0 - out
+case read | gone | day 3 | right | 0 0 back; 3 - out
+case read | drop | at once | right | 0 - back
+case read | drop | day 3 | right | 0 0 back; 3 - back
+case read | the server's time | at once | right | 0 0 back
+case read | the server's time | day 3 | right | 0 0 back
+case read | the same damage | at once | right | 0 0 back
+case read | the same damage | day 3 | right | 0 0 back
+case read | another damage | at once | right | 0 0,1 back; 40 1 back
+case read | another damage | day 3 | right | 0 0 back; 3 0,1 back; 40 1 back
+case read | a full disk | at once | right | 0 0,1 back; 40 1 healthy back
+case read | a full disk | day 3 | right | 0 0 back; 3 0,1 back; 40 1 healthy back
+case read | left open | at once | right | 0 0 back; 29 - back
+case read | left open | day 3 | right | 0 0 back; 29 - back
+case read, damaged again | nothing | at once | right | 0 0 back
+case read, damaged again | nothing | day 3 | right | 0 0 back
+case read, damaged again | lost | at once | right | 0 0 back
+case read, damaged again | lost | day 3 | right | 0 0 back
+case read, damaged again | told | at once | right | 0 0
+case read, damaged again | told | day 3 | right | 0 0 back; 3 0
+case read, damaged again | over | at once | right | 0 0 back; 40 - back
+case read, damaged again | over | day 3 | right | 0 0 back; 72 - back
+case read, damaged again | new | at once | right | 0 0
+case read, damaged again | new | day 3 | right | 0 0 back; 3 0
+case read, damaged again | gone | at once | right | 0 - out
+case read, damaged again | gone | day 3 | right | 0 0 back; 3 - out
+case read, damaged again | drop | at once | right | 0 - back
+case read, damaged again | drop | day 3 | right | 0 0 back; 3 - back
+case read, damaged again | the server's time | at once | right | 0 0 back
+case read, damaged again | the server's time | day 3 | right | 0 0 back
+case read, damaged again | the same damage | at once | right | 0 0 back
+case read, damaged again | the same damage | day 3 | right | 0 0 back
+case read, damaged again | another damage | at once | right | 0 0,1 back
+case read, damaged again | another damage | day 3 | right | 0 0 back; 3 0,1 back
+case read, damaged again | a full disk | at once | right | 0 0,1 back
+case read, damaged again | a full disk | day 3 | right | 0 0 back; 3 0,1 back
+case read, damaged again | left open | at once | right | 0 0 back
+case read, damaged again | left open | day 3 | right | 0 0 back
+case read, damaged anew | nothing | at once | right | 0 0,1 back; 40 1 back
+case read, damaged anew | nothing | day 3 | right | 0 0,1 back; 40 1 back
+case read, damaged anew | lost | at once | right | 0 0,1 back; 40 1 back
+case read, damaged anew | lost | day 3 | right | 0 0,1 back; 40 1 back
+case read, damaged anew | told | at once | right | 0 0,1; 40 1
+case read, damaged anew | told | day 3 | right | 0 0,1 back; 3 0,1; 40 1
+case read, damaged anew | over | at once | right | 0 0,1 back; 40 - back
+case read, damaged anew | over | day 3 | right | 0 0,1 back; 40 1 back; 72 - back
+case read, damaged anew | new | at once | right | 0 0,1; 40 1
+case read, damaged anew | new | day 3 | right | 0 0,1 back; 3 0,1; 40 1
+case read, damaged anew | gone | at once | right | 0 - out
+case read, damaged anew | gone | day 3 | right | 0 0,1 back; 3 - out
+case read, damaged anew | drop | at once | right | 0 - back
+case read, damaged anew | drop | day 3 | right | 0 0,1 back; 3 - back
+case read, damaged anew | the server's time | at once | right | 0 0,1 back
+case read, damaged anew | the server's time | day 3 | right | 0 0,1 back
+case read, damaged anew | the same damage | at once | right | 0 0,1 back; 40 1 back
+case read, damaged anew | the same damage | day 3 | right | 0 0,1 back; 40 1 back
+case read, damaged anew | another damage | at once | right | 0 0,1 back; 40 1 back
+case read, damaged anew | another damage | day 3 | right | 0 0,1 back; 40 1 back
+case read, damaged anew | a full disk | at once | right | 0 1,2 back
+case read, damaged anew | a full disk | day 3 | right | 0 0,1 back; 3 1,2 back
+case read, damaged anew | left open | at once | right | 0 0,1 back; 29 1 back
+case read, damaged anew | left open | day 3 | right | 0 0,1 back; 29 1 back
+case signed out, damaged since | nothing | at once | right | 0 0 back out
+case signed out, damaged since | nothing | day 3 | right | 0 0 back out
+case signed out, damaged since | lost | at once | right | 0 0 back out
+case signed out, damaged since | lost | day 3 | right | 0 0 back out
+case signed out, damaged since | told | at once | right | 0 0 out
+case signed out, damaged since | told | day 3 | right | 0 0 back out; 3 0 out
+case signed out, damaged since | over | at once | right | 0 0 back out; 40 - back out
+case signed out, damaged since | over | day 3 | right | 0 0 back out; 72 - back out
+case signed out, damaged since | new | at once | right | 0 0
+case signed out, damaged since | new | day 3 | right | 0 0 back out; 3 0
+case signed out, damaged since | gone | at once | right | 0 - out
+case signed out, damaged since | gone | day 3 | right | 0 0 back out; 3 - out
+case signed out, damaged since | drop | at once | right | 0 - back out
+case signed out, damaged since | drop | day 3 | right | 0 0 back out; 3 - back out
+case signed out, damaged since | the server's time | at once | right | 0 0 back out
+case signed out, damaged since | the server's time | day 3 | right | 0 0 back out
+case signed out, damaged since | the same damage | at once | right | 0 0 back out
+case signed out, damaged since | the same damage | day 3 | right | 0 0 back out
+case signed out, damaged since | another damage | at once | right | 0 0,1 back out
+case signed out, damaged since | another damage | day 3 | right | 0 0 back out; 3 0,1 back out
+case signed out, damaged since | a full disk | at once | right | 0 0 back out
+case signed out, damaged since | a full disk | day 3 | right | 0 0 back out
+case signed out, damaged since | left open | at once | right | 0 0 back out
+case signed out, damaged since | left open | day 3 | right | 0 0 back out
+case signed out, damaged since, read | nothing | at once | right | 0 0 back out; 40 - back out
+case signed out, damaged since, read | nothing | day 3 | right | 0 0 back out; 40 - back out
+case signed out, damaged since, read | lost | at once | right | 0 0 back out; 40 - back out
+case signed out, damaged since, read | lost | day 3 | right | 0 0 back out; 40 - back out
+case signed out, damaged since, read | told | at once | right | 0 0 out; 40 - out
+case signed out, damaged since, read | told | day 3 | right | 0 0 back out; 3 0 out; 40 - out
+case signed out, damaged since, read | over | at once | right | 0 0 back out; 40 - back out
+case signed out, damaged since, read | over | day 3 | right | 0 0 back out; 40 - back out
+case signed out, damaged since, read | new | at once | right | 0 0; 40 -
+case signed out, damaged since, read | new | day 3 | right | 0 0 back out; 3 0; 40 -
+case signed out, damaged since, read | gone | at once | right | 0 - out
+case signed out, damaged since, read | gone | day 3 | right | 0 0 back out; 3 - out
+case signed out, damaged since, read | drop | at once | right | 0 - back out
+case signed out, damaged since, read | drop | day 3 | right | 0 0 back out; 3 - back out
+case signed out, damaged since, read | the server's time | at once | right | 0 0 back out
+case signed out, damaged since, read | the server's time | day 3 | right | 0 0 back out
+case signed out, damaged since, read | the same damage | at once | right | 0 0 back out
+case signed out, damaged since, read | the same damage | day 3 | right | 0 0 back out
+case signed out, damaged since, read | another damage | at once | right | 0 0,1 back out; 40 1 back out
+case signed out, damaged since, read | another damage | day 3 | right | 0 0 back out; 3 0,1 back out; 40 1 back out
+case signed out, damaged since, read | a full disk | at once | right | 0 0 back out; 40 - back out
+case signed out, damaged since, read | a full disk | day 3 | right | 0 0 back out; 40 - back out
+case signed out, damaged since, read | left open | at once | right | 0 0 back out; 29 - back out
+case signed out, damaged since, read | left open | day 3 | right | 0 0 back out; 29 - back out
+case mended | nothing | day 3 | behind at first | 0 0 back
+case mended | over | day 3 | behind at first | 0 0 back; 40 - back
+case mended | another damage | day 3 | behind at first | 0 0 back; 3 0,1 back
+case mended | a full disk | day 3 | behind at first | 0 0 back; 3 0,1 back
+case kept whole | nothing | day 3 | behind at first | 0 0 healthy
+case kept whole | over | day 3 | behind at first | 0 0 healthy; 40 -
+case kept whole | another damage | day 3 | behind at first | 0 0 healthy; 3 0,1
+case kept whole | a full disk | day 3 | behind at first | 0 0 healthy
+case not understood | nothing | day 3 | behind at first | 0 0
+case not understood | over | day 3 | behind at first | 0 0
+case not understood | another damage | day 3 | behind at first | 0 0; 3 0,1
+case not understood | a full disk | day 3 | behind at first | 0 0
+case kept whole, then damaged | nothing | day 3 | behind at first | 0 0,1 back
+case kept whole, then damaged | over | day 3 | behind at first | 0 0,1 back; 40 - back
+case kept whole, then damaged | another damage | day 3 | behind at first | 0 0,1 back; 3 0,2 back
+case kept whole, then damaged | a full disk | day 3 | behind at first | 0 0,1 back; 3 0,2 healthy back
+case read | nothing | day 3 | behind at first | 0 0 back; 40 - back
+case read | over | day 3 | behind at first | 0 0 back; 40 - back
+case read | another damage | day 3 | behind at first | 0 0 back; 3 0,1 back; 40 1 back
+case read | a full disk | day 3 | behind at first | 0 0 back; 3 0,1 back; 40 1 healthy back
+case read, damaged again | nothing | day 3 | behind at first | 0 0 back
+case read, damaged again | over | day 3 | behind at first | 0 0 back; 40 - back
+case read, damaged again | another damage | day 3 | behind at first | 0 0 back; 3 0,1 back
+case read, damaged again | a full disk | day 3 | behind at first | 0 0 back; 3 0,1 back
+case read, damaged anew | nothing | day 3 | behind at first | 0 0,1 back; 40 1 back
+case read, damaged anew | over | day 3 | behind at first | 0 0,1 back; 40 - back
+case read, damaged anew | another damage | day 3 | behind at first | 0 0,1 back; 40 1 back
+case read, damaged anew | a full disk | day 3 | behind at first | 0 0,1 back; 3 1,2 back
+case signed out, damaged since | nothing | day 3 | behind at first | 0 0 back out
+case signed out, damaged since | over | day 3 | behind at first | 0 0 back out; 40 - back out
+case signed out, damaged since | another damage | day 3 | behind at first | 0 0 back out; 3 0,1 back out
+case signed out, damaged since | a full disk | day 3 | behind at first | 0 0 back out
+case signed out, damaged since, read | nothing | day 3 | behind at first | 0 0 back out; 40 - back out
+case signed out, damaged since, read | over | day 3 | behind at first | 0 0 back out; 40 - back out
+case signed out, damaged since, read | another damage | day 3 | behind at first | 0 0 back out; 3 0,1 back out; 40 1 back out
+case signed out, damaged since, read | a full disk | day 3 | behind at first | 0 0 back out; 40 - back out
+case mended | nothing | day 3 | ahead at first | 0 0 back
+case mended | over | day 3 | ahead at first | 0 0 back; 72 - back
+case mended | another damage | day 3 | ahead at first | 0 0 back; 3 0,1 back
+case mended | a full disk | day 3 | ahead at first | 0 0 back; 3 0,1 back
+case kept whole | nothing | day 3 | ahead at first | 0 0 healthy
+case kept whole | over | day 3 | ahead at first | 0 0 healthy; 72 -
+case kept whole | another damage | day 3 | ahead at first | 0 0 healthy; 3 0,1
+case kept whole | a full disk | day 3 | ahead at first | 0 0 healthy
+case not understood | nothing | day 3 | ahead at first | 0 0
+case not understood | over | day 3 | ahead at first | 0 0
+case not understood | another damage | day 3 | ahead at first | 0 0; 3 0,1
+case not understood | a full disk | day 3 | ahead at first | 0 0
+case kept whole, then damaged | nothing | day 3 | ahead at first | 0 0,1 back
+case kept whole, then damaged | over | day 3 | ahead at first | 0 0,1 back; 72 - back
+case kept whole, then damaged | another damage | day 3 | ahead at first | 0 0,1 back; 3 0,2 back
+case kept whole, then damaged | a full disk | day 3 | ahead at first | 0 0,1 back; 3 0,2 healthy back
+case read | nothing | day 3 | ahead at first | 0 0 back; 72 - back
+case read | over | day 3 | ahead at first | 0 0 back; 72 - back
+case read | another damage | day 3 | ahead at first | 0 0 back; 3 0,1 back; 72 1 back
+case read | a full disk | day 3 | ahead at first | 0 0 back; 3 0,1 back; 72 1 healthy back
+case read, damaged again | nothing | day 3 | ahead at first | 0 0 back
+case read, damaged again | over | day 3 | ahead at first | 0 0 back; 72 - back
+case read, damaged again | another damage | day 3 | ahead at first | 0 0 back; 3 0,1 back
+case read, damaged again | a full disk | day 3 | ahead at first | 0 0 back; 3 0,1 back
+case read, damaged anew | nothing | day 3 | ahead at first | 0 0,1 back; 72 1 back
+case read, damaged anew | over | day 3 | ahead at first | 0 0,1 back; 72 - back
+case read, damaged anew | another damage | day 3 | ahead at first | 0 0,1 back; 72 1 back
+case read, damaged anew | a full disk | day 3 | ahead at first | 0 0,1 back; 3 1,2 back
+case signed out, damaged since | nothing | day 3 | ahead at first | 0 0 back out
+case signed out, damaged since | over | day 3 | ahead at first | 0 0 back out; 72 - back out
+case signed out, damaged since | another damage | day 3 | ahead at first | 0 0 back out; 3 0,1 back out
+case signed out, damaged since | a full disk | day 3 | ahead at first | 0 0 back out
+case signed out, damaged since, read | nothing | day 3 | ahead at first | 0 0 back out; 72 - back out
+case signed out, damaged since, read | over | day 3 | ahead at first | 0 0 back out; 72 - back out
+case signed out, damaged since, read | another damage | day 3 | ahead at first | 0 0 back out; 3 0,1 back out; 72 1 back out
+case signed out, damaged since, read | a full disk | day 3 | ahead at first | 0 0 back out; 72 - back out
+case mended | nothing | day 3 | ahead for one start | 0 0 back
+case mended | over | day 3 | ahead for one start | 0 0 back; 72 - back
+case mended | another damage | day 3 | ahead for one start | 0 0 back; 3 0,1 back
+case mended | a full disk | day 3 | ahead for one start | 0 0 back; 3 0,1 back
+case kept whole | nothing | day 3 | ahead for one start | 0 0 healthy
+case kept whole | over | day 3 | ahead for one start | 0 0 healthy; 72 -
+case kept whole | another damage | day 3 | ahead for one start | 0 0 healthy; 3 0,1
+case kept whole | a full disk | day 3 | ahead for one start | 0 0 healthy
+case not understood | nothing | day 3 | ahead for one start | 0 0
+case not understood | over | day 3 | ahead for one start | 0 0
+case not understood | another damage | day 3 | ahead for one start | 0 0; 10 0,1
+case not understood | a full disk | day 3 | ahead for one start | 0 0
+case kept whole, then damaged | nothing | day 3 | ahead for one start | 0 0,1 back
+case kept whole, then damaged | over | day 3 | ahead for one start | 0 0,1 back; 72 - back
+case kept whole, then damaged | another damage | day 3 | ahead for one start | 0 0,1 back; 3 0,2 back
+case kept whole, then damaged | a full disk | day 3 | ahead for one start | 0 0,1 back
+case read | nothing | day 3 | ahead for one start | 0 0 back; 72 - back
+case read | over | day 3 | ahead for one start | 0 0 back; 72 - back
+case read | another damage | day 3 | ahead for one start | 0 0 back; 3 0,1 back; 72 1 back
+case read | a full disk | day 3 | ahead for one start | 0 0 back; 3 0,1 back; 72 1 healthy back
+case read, damaged again | nothing | day 3 | ahead for one start | 0 0 back
+case read, damaged again | over | day 3 | ahead for one start | 0 0 back; 72 - back
+case read, damaged again | another damage | day 3 | ahead for one start | 0 0 back; 3 0,1 back
+case read, damaged again | a full disk | day 3 | ahead for one start | 0 0 back; 3 0,1 back
+case read, damaged anew | nothing | day 3 | ahead for one start | 0 0,1 back; 72 1 back
+case read, damaged anew | over | day 3 | ahead for one start | 0 0,1 back; 72 - back
+case read, damaged anew | another damage | day 3 | ahead for one start | 0 0,1 back; 72 1 back
+case read, damaged anew | a full disk | day 3 | ahead for one start | 0 0,1 back; 3 1,2 back
+case signed out, damaged since | nothing | day 3 | ahead for one start | 0 0 back out
+case signed out, damaged since | over | day 3 | ahead for one start | 0 0 back out; 72 - back out
+case signed out, damaged since | another damage | day 3 | ahead for one start | 0 0 back out; 3 0,1 back out
+case signed out, damaged since | a full disk | day 3 | ahead for one start | 0 0 back out
+case signed out, damaged since, read | nothing | day 3 | ahead for one start | 0 0 back out; 72 - back out
+case signed out, damaged since, read | over | day 3 | ahead for one start | 0 0 back out; 72 - back out
+case signed out, damaged since, read | another damage | day 3 | ahead for one start | 0 0 back out; 3 0,1 back out; 72 1 back out
+case signed out, damaged since, read | a full disk | day 3 | ahead for one start | 0 0 back out; 72 - back out
+case mended | nothing | day 3 | back for one start | 0 0 back
+case mended | over | day 3 | back for one start | 0 0 back; 72 - back
+case mended | another damage | day 3 | back for one start | 0 0 back; 3 0,1 back
+case mended | a full disk | day 3 | back for one start | 0 0 back; 3 0,1 back
+case kept whole | nothing | day 3 | back for one start | 0 0 healthy
+case kept whole | over | day 3 | back for one start | 0 0 healthy; 72 -
+case kept whole | another damage | day 3 | back for one start | 0 0 healthy; 3 0,1
+case kept whole | a full disk | day 3 | back for one start | 0 0 healthy
+case not understood | nothing | day 3 | back for one start | 0 0
+case not understood | over | day 3 | back for one start | 0 0
+case not understood | another damage | day 3 | back for one start | 0 0; 10 0,1
+case not understood | a full disk | day 3 | back for one start | 0 0
+case kept whole, then damaged | nothing | day 3 | back for one start | 0 0,1 back
+case kept whole, then damaged | over | day 3 | back for one start | 0 0,1 back; 72 - back
+case kept whole, then damaged | another damage | day 3 | back for one start | 0 0,1 back; 3 0,2 back
+case kept whole, then damaged | a full disk | day 3 | back for one start | 0 0,1 back
+case read | nothing | day 3 | back for one start | 0 0 back; 40 - back
+case read | over | day 3 | back for one start | 0 0 back; 40 - back
+case read | another damage | day 3 | back for one start | 0 0 back; 3 0,1 back; 40 1 back
+case read | a full disk | day 3 | back for one start | 0 0 back; 3 0,1 back; 40 1 healthy back
+case read, damaged again | nothing | day 3 | back for one start | 0 0 back
+case read, damaged again | over | day 3 | back for one start | 0 0 back; 72 - back
+case read, damaged again | another damage | day 3 | back for one start | 0 0 back; 3 0,1 back
+case read, damaged again | a full disk | day 3 | back for one start | 0 0 back; 3 0,1 back
+case read, damaged anew | nothing | day 3 | back for one start | 0 0,1 back; 40 1 back
+case read, damaged anew | over | day 3 | back for one start | 0 0,1 back; 40 1 back; 72 - back
+case read, damaged anew | another damage | day 3 | back for one start | 0 0,1 back; 40 1 back
+case read, damaged anew | a full disk | day 3 | back for one start | 0 0,1 back; 3 1,2 back
+case signed out, damaged since | nothing | day 3 | back for one start | 0 0 back out
+case signed out, damaged since | over | day 3 | back for one start | 0 0 back out; 72 - back out
+case signed out, damaged since | another damage | day 3 | back for one start | 0 0 back out; 3 0,1 back out
+case signed out, damaged since | a full disk | day 3 | back for one start | 0 0 back out
+case signed out, damaged since, read | nothing | day 3 | back for one start | 0 0 back out; 40 - back out
+case signed out, damaged since, read | over | day 3 | back for one start | 0 0 back out; 40 - back out
+case signed out, damaged since, read | another damage | day 3 | back for one start | 0 0 back out; 3 0,1 back out; 40 1 back out
+case signed out, damaged since, read | a full disk | day 3 | back for one start | 0 0 back out; 40 - back out
+case mended | nothing | day 3 | ahead at every other start | 0 0 back
+case mended | over | day 3 | ahead at every other start | 0 0 back; 33 - back
+case mended | another damage | day 3 | ahead at every other start | 0 0 back; 3 0,1 back
+case mended | a full disk | day 3 | ahead at every other start | 0 0 back; 3 0,1 back
+case kept whole | nothing | day 3 | ahead at every other start | 0 0 healthy
+case kept whole | over | day 3 | ahead at every other start | 0 0 healthy; 33 -
+case kept whole | another damage | day 3 | ahead at every other start | 0 0 healthy; 3 0,1
+case kept whole | a full disk | day 3 | ahead at every other start | 0 0 healthy
+case not understood | nothing | day 3 | ahead at every other start | 0 0
+case not understood | over | day 3 | ahead at every other start | 0 0
+case not understood | another damage | day 3 | ahead at every other start | 0 0; 10 0,1
+case not understood | a full disk | day 3 | ahead at every other start | 0 0
+case kept whole, then damaged | nothing | day 3 | ahead at every other start | 0 0,1 back
+case kept whole, then damaged | over | day 3 | ahead at every other start | 0 0,1 back; 33 - back
+case kept whole, then damaged | another damage | day 3 | ahead at every other start | 0 0,1 back; 3 0,2 back
+case kept whole, then damaged | a full disk | day 3 | ahead at every other start | 0 0,1 back
+case read | nothing | day 3 | ahead at every other start | 0 0 back; 30.5 - back
+case read | over | day 3 | ahead at every other start | 0 0 back; 30.5 - back
+case read | another damage | day 3 | ahead at every other start | 0 0 back; 3 0,1 back; 30.5 1 back
+case read | a full disk | day 3 | ahead at every other start | 0 0 back; 3 0,1 back; 30.5 1 healthy back
+case read, damaged again | nothing | day 3 | ahead at every other start | 0 0 back
+case read, damaged again | over | day 3 | ahead at every other start | 0 0 back; 33 - back
+case read, damaged again | another damage | day 3 | ahead at every other start | 0 0 back; 3 0,1 back
+case read, damaged again | a full disk | day 3 | ahead at every other start | 0 0 back; 3 0,1 back
+case read, damaged anew | nothing | day 3 | ahead at every other start | 0 0,1 back; 30.5 1 back
+case read, damaged anew | over | day 3 | ahead at every other start | 0 0,1 back; 30.5 1 back; 33 - back
+case read, damaged anew | another damage | day 3 | ahead at every other start | 0 0,1 back; 30.5 1 back
+case read, damaged anew | a full disk | day 3 | ahead at every other start | 0 0,1 back; 3 1,2 back
+case signed out, damaged since | nothing | day 3 | ahead at every other start | 0 0 back out
+case signed out, damaged since | over | day 3 | ahead at every other start | 0 0 back out; 33 - back out
+case signed out, damaged since | another damage | day 3 | ahead at every other start | 0 0 back out; 3 0,1 back out
+case signed out, damaged since | a full disk | day 3 | ahead at every other start | 0 0 back out
+case signed out, damaged since, read | nothing | day 3 | ahead at every other start | 0 0 back out; 30.5 - back out
+case signed out, damaged since, read | over | day 3 | ahead at every other start | 0 0 back out; 30.5 - back out
+case signed out, damaged since, read | another damage | day 3 | ahead at every other start | 0 0 back out; 3 0,1 back out; 30.5 1 back out
+case signed out, damaged since, read | a full disk | day 3 | ahead at every other start | 0 0 back out; 30.5 - back out
+case mended | nothing | day 3 | ahead at every other start, and the server's known | 0 0 back
+case mended | over | day 3 | ahead at every other start, and the server's known | 0 0 back; 72 - back
+case mended | another damage | day 3 | ahead at every other start, and the server's known | 0 0 back; 3 0,1 back
+case mended | a full disk | day 3 | ahead at every other start, and the server's known | 0 0 back; 3 0,1 back
+case kept whole | nothing | day 3 | ahead at every other start, and the server's known | 0 0 healthy
+case kept whole | over | day 3 | ahead at every other start, and the server's known | 0 0 healthy; 72 -
+case kept whole | another damage | day 3 | ahead at every other start, and the server's known | 0 0 healthy; 3 0,1
+case kept whole | a full disk | day 3 | ahead at every other start, and the server's known | 0 0 healthy
+case not understood | nothing | day 3 | ahead at every other start, and the server's known | 0 0
+case not understood | over | day 3 | ahead at every other start, and the server's known | 0 0
+case not understood | another damage | day 3 | ahead at every other start, and the server's known | 0 0; 10 0,1
+case not understood | a full disk | day 3 | ahead at every other start, and the server's known | 0 0
+case kept whole, then damaged | nothing | day 3 | ahead at every other start, and the server's known | 0 0,1 back
+case kept whole, then damaged | over | day 3 | ahead at every other start, and the server's known | 0 0,1 back; 72 - back
+case kept whole, then damaged | another damage | day 3 | ahead at every other start, and the server's known | 0 0,1 back; 3 0,2 back
+case kept whole, then damaged | a full disk | day 3 | ahead at every other start, and the server's known | 0 0,1 back
+case read | nothing | day 3 | ahead at every other start, and the server's known | 0 0 back; 40 - back
+case read | over | day 3 | ahead at every other start, and the server's known | 0 0 back; 40 - back
+case read | another damage | day 3 | ahead at every other start, and the server's known | 0 0 back; 3 0,1 back; 40 1 back
+case read | a full disk | day 3 | ahead at every other start, and the server's known | 0 0 back; 3 0,1 back; 40 1 healthy back
+case read, damaged again | nothing | day 3 | ahead at every other start, and the server's known | 0 0 back
+case read, damaged again | over | day 3 | ahead at every other start, and the server's known | 0 0 back; 72 - back
+case read, damaged again | another damage | day 3 | ahead at every other start, and the server's known | 0 0 back; 3 0,1 back
+case read, damaged again | a full disk | day 3 | ahead at every other start, and the server's known | 0 0 back; 3 0,1 back
+case read, damaged anew | nothing | day 3 | ahead at every other start, and the server's known | 0 0,1 back; 40 1 back
+case read, damaged anew | over | day 3 | ahead at every other start, and the server's known | 0 0,1 back; 40 1 back; 72 - back
+case read, damaged anew | another damage | day 3 | ahead at every other start, and the server's known | 0 0,1 back; 40 1 back
+case read, damaged anew | a full disk | day 3 | ahead at every other start, and the server's known | 0 0,1 back; 3 1,2 back
+case signed out, damaged since | nothing | day 3 | ahead at every other start, and the server's known | 0 0 back out
+case signed out, damaged since | over | day 3 | ahead at every other start, and the server's known | 0 0 back out; 72 - back out
+case signed out, damaged since | another damage | day 3 | ahead at every other start, and the server's known | 0 0 back out; 3 0,1 back out
+case signed out, damaged since | a full disk | day 3 | ahead at every other start, and the server's known | 0 0 back out
+case signed out, damaged since, read | nothing | day 3 | ahead at every other start, and the server's known | 0 0 back out; 40 - back out
+case signed out, damaged since, read | over | day 3 | ahead at every other start, and the server's known | 0 0 back out; 40 - back out
+case signed out, damaged since, read | another damage | day 3 | ahead at every other start, and the server's known | 0 0 back out; 3 0,1 back out; 40 1 back out
+case signed out, damaged since, read | a full disk | day 3 | ahead at every other start, and the server's known | 0 0 back out; 40 - back out

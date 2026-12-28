@@ -148,14 +148,11 @@ the member list, press **Hand over…** and enter your recovery key. They then
 see "Become the owner…" above the channels, and it is theirs once they
 accept. Until then you can take the offer back; after that, only they can
 give it back to you. You stay a member with the roles you have, and can
-leave; whoever takes over should look at which roles that is. Update the
-server first, and ask members with the desktop or Android app and whoever
-runs a bot to update too: a version before 0.9 can't follow the community
-from then on. If you hold no role, give yourself one first to keep more than
-what every member may do. If only you can see a channel, give them access
-before you hand over, or they can't read what is in it. This changes who
-runs the community, not who runs the machine: `sudo moose` and the settings
-stay with whoever can sign in there. A community that went to another server
+leave; whoever takes over should look at which roles that is. If you hold no
+role, give yourself one first to keep more than what every member may do. If
+only you can see a channel, give them access before you hand over, or they
+can't read what is in it. This changes who runs the community,
+not who runs the machine: `sudo moose` and the settings stay with whoever can sign in there. A community that went to another server
 because its own was out of reach can change hands there once its old server
 has answered, or a week later.
 
@@ -378,25 +375,7 @@ leave less than 1 GB free stops with nothing changed. If the power goes in the
 middle of it, or of another change, the server goes back too, once the machine
 is on again.
 
-Update the server before the apps. With a server of 0.9, up-to-date apps can
-[warn of something](#what-members-may-ask-you) that a moderator may do there.
-
-**From 0.8.1,** run this once, also if you built the server yourself:
-
-```sh
-sudo moose update --newest --releases
-```
-
-This one step still goes the old way: the script of 0.8.1 fetches the new
-script from the repository and runs it unchecked, and the new one then
-checks everything else. To check that step too, download the new script,
-[check it by hand](#checking-what-you-run), and let it do the update:
-`sudo sh install.sh update --releases`. From then on `sudo moose update` is
-enough. If you'd rather go on building it yourself, see
-[Building it yourself](#building-it-yourself).
-
-A server of 0.7.0 or earlier can't be updated: install anew, as the
-[changelog](../CHANGELOG.md) of 0.8.0 says.
+Update the server before the apps.
 
 If a new version runs but misbehaves:
 
@@ -409,32 +388,10 @@ as they are now. Updates then stay on that version, and say so, until you
 run `sudo moose update --newest`. To go back to another version, name its
 backup: `sudo moose rollback 20261219T101500Z`.
 
-While a version before 0.10 runs, people who set themselves to appear
-offline show as online, and "Do not disturb" holds back no notifications on
-devices whose app is closed. Both work again after the next update; nobody
-has to set anything anew. Files that people had attached but not yet sent have
-to be attached again.
-
-A version before 0.10 has no private mode. If yours is on, the rollback
-stops and says so, since strangers would see the server; `--visible` goes back
-all the same. Webhooks and bots on addresses with your link's 32 characters
-stop meanwhile. The next `sudo moose update --newest` hides the server again,
-with the same link, and they work again.
-
 If the earlier version can't use the database as it is now, the rollback
 says so and leaves the server as it was. Then you can go back with that
 version's own database, by adding `--with-data`. That is a restore: read
-"Putting a backup back" first. A version before 0.9 can't use the database
-once the server's community was handed to another owner.
-
-Version 0.8.1 knows nothing of [suspended and deleted
-accounts](#suspending-or-deleting-an-account). While it runs, suspended
-people can sign in, and the names and keys of deleted accounts can be used
-to sign up again. Once you update again, suspended people are signed out. An
-account made meanwhile with a deleted account's name stays. One made with a
-deleted account's keys stays too, and its person can sign in, but their app
-can't connect. Look at `sudo moose accounts` then, and delete those you don't
-want.
+"Putting a backup back" first.
 
 ### New versions at night
 
@@ -613,13 +570,6 @@ computer with age 1.3 or later and a file `key` that holds your key:
 age -d -i key -o postgres.dump postgres.dump.age
 ```
 
-A version of `install.sh` before 0.10 doesn't see encrypted backups. It
-deletes none, and can't put one back: use the newest. The one your server has
-is that of the newest version it ever ran, also after a `rollback`. So use
-only `sudo moose …` then: an older `install.sh` that you download and run
-becomes the server's own, and the nightly backups are readable again.
-`sudo moose update --newest` puts that right.
-
 To go back to readable backups, delete `/opt/moose/backup-recipient`.
 
 ## Putting a backup back
@@ -668,7 +618,7 @@ one, which then couldn't come back. So these are refused for now:
 With anything else that somebody does, the app tries for up to five minutes
 and then says that the server is still collecting. Make the change again after
 that: it isn't kept. Messages don't
-wait. Nor does anything where the server only noticed that its database was
+wait, except those of someone whose app is still trying to remove somebody. Nor does anything where the server only noticed that its database was
 put in place by hand, until you say `sudo moose restored yes`.
 
 **To keep somebody out at once meanwhile,** suspend their account:
@@ -698,15 +648,36 @@ it.
    for two minutes: some of what it gives back is only taken after a minute.
    The app of someone who was away since the backup can't tell that others know more. If only
    such apps connect within that time, and something is changed then, what
-   the others know can't come back. Their apps say so. Taking the restore
-   back cures that. Otherwise each of them has to remove the community from
-   the app and join again, and you repeat the changes made since the backup.
-2. Look at who is a member. People and devices you removed after the backup
-   may be back until an app that saw it connects. Remove again whoever is
-   still there.
+   the others know can't come back by itself. Their apps then say that the
+   server was put back to an older state and what is missing there ("Ada
+   removed Cara"), and send nothing until they press **Go on with the server's
+   state**; everything on the device can be read meanwhile. They also
+   name what was done there since by somebody who may not by what they know,
+   such as an administrator who was removed after the backup and used that
+   place again ("Mallory, whom Ada removed, made Eve an administrator"). What
+   matters most stands first: who owns the community, whose keys count, who is
+   in, and who may do what. Many of one kind by one person are one line, which
+   names some of them and counts the rest. Of channels and other smaller
+   things, 20 lines are shown and the rest is counted. Changed names, looks
+   and nicknames aren't listed. The app of whoever may do so then removes, bans or takes away again
+   what it lists as missing, and undoes those things done since that gave
+   somebody a place, a right or a way in.
+   What it can't do by itself, such as deleting a channel, bringing back
+   somebody who was removed there, or taking the community back from another
+   owner, it names. Whoever goes on doing there what they may not doesn't
+   have you asked again for more of the same: it is undone where the app can,
+   and you are told of it afterwards. Apps
+   that come later name only what is still so then. They follow without
+   asking where nothing is, or only names, looks and others' invites are
+   missing. Taking
+   the restore back instead makes all of it unnecessary.
+2. Look at who is a member. People and devices removed after the backup are
+   back until an app that saw it has connected and its user has gone on. Until
+   then, whoever was removed can read what others write there, and nobody who
+   didn't see the removal is told. Remove again whoever is still there.
 
 Someone who joined after the backup can't get in until the app of another
-member who saw them join has connected. That takes up to two minutes, unless
+member who saw them join has connected. Their app says so meanwhile. That takes up to two minutes, unless
 it is your app or that of someone who manages the community. If none has it,
 invite them again.
 
@@ -717,7 +688,12 @@ their devices. They choose a new password, and their name, friends, servers
 and conversations come back from the device. On their other devices they then
 press "Sign in again…" and use that password. If someone took the name
 meanwhile, the account gets a number after it, and the app shows the new
-name. The same goes for someone who changed their keys after the backup.
+name. The same goes for the account of someone who changed their keys after
+the backup. In communities, their app hands in that change again by itself,
+also where the server went on without it. If an app names somebody who "is
+there in their place", or says that their keys were changed there, another
+person used the recovery key they had replaced: remove that member, and invite
+the right one again.
 
 A device whose "Remote wipe" was turned on, or whose PIN was changed with it
 on, after the backup can't be unlocked any more: half of what opens it was on
@@ -762,7 +738,7 @@ numbers at once, and `moose doctor` asks which of the two it was. When a copy
 or snapshot of the whole disk is put back, it can't tell that from a machine
 that was off. If more than a day and a half is missing, the app and `moose
 doctor` ask the owner which it was. If it's less, nobody asks: say
-`restored yes` by yourself. A backup from 0.7.0 or earlier can't be put back.
+`restored yes` by yourself.
 
 ### If the database itself is damaged
 
@@ -836,7 +812,7 @@ can show it to someone who helps.
 | "Your network seems to block calls", for some people only | Their network allows only web pages | [Let calls use port 443](#calls-on-restricted-networks) |
 | Nobody can send | The disk is full | Free some space or add a disk. The server goes on by itself then. Files members sent are kept; old backups in `/opt/moose/backups` can go. |
 | People read that their clock is off, and it isn't | The server's clock is wrong | `sudo timedatectl set-ntp true` |
-| Disappearing messages went too soon, or stay | The server's clock is wrong, or was when they were sent: one sent while it was days behind goes days early. After a jump ahead, and after more than an hour off, the server deletes none for an hour, so that you can set the clock right. A server that never runs for an hour at a stretch deletes none at all; up-to-date apps still clear theirs | `sudo timedatectl set-ntp true` |
+| Disappearing messages went too soon, or stay | The server's clock is wrong, or was when they were sent: one sent while it was days behind goes days early. After a jump ahead, and after more than an hour off, the server deletes none until it has run for an hour, nor messages past the community's limit, so that you can set the clock right; up-to-date apps still clear theirs. What else goes by its age (conversations that moved away, devices taken out) waits until it has run for three days, or until another server yours works with says the same time | `sudo timedatectl set-ntp true` |
 | Someone's right password is refused with "Slow down" | Others are guessing at it. The last 10 places they signed in from can still sign in; a new one can't until it stops, nor can a home connection whose IPv4 address changed | Sign in with a passkey, or go on with a device that is already signed in. |
 | `doctor` says another server changed its key | It was set up anew, or someone else answers under its name | [Ask its owner](other-servers.md#when-another-servers-key-changes) |
 | Someone can't send or get in after a restore | Their app is ahead of the server | [Putting a backup back](#putting-a-backup-back) |
@@ -868,24 +844,151 @@ cd /opt/moose && sudo docker compose up -d --force-recreate
 
 | What they see | Why | What helps |
 |---|---|---|
-| Older messages in a channel don't open | Read Message History is off there. Messages written while a device was away can stay unreadable on it, if people joined or the channel's access was changed meanwhile, or the app was closed before it had used the keys it was sent | Turn Read Message History on: other members' devices then give the keys back |
-| Names of channels or people can't be read | The device lacks the key to them. A message from someone who has it brings it | If nobody had it for three days, any member who may change their own nickname can press **Start names anew…**. Whoever manages the community then gives new names. In an app of 0.9.2, whoever pressed it shows as "…" if they have no nickname |
+| Older messages in a channel don't open | Read Message History is off there. Messages written while a device was away can stay unreadable on it, if people joined or the channel's access was changed meanwhile, or the app was closed before it had used the keys it was sent. What was written while devices were apart in the encryption comes back by itself for those who were there, once somebody who has the key opens the app | Turn Read Message History on: other members' devices then give the keys back |
+| Names of channels or people can't be read | The device lacks the key to them. A message from someone who has it brings it | If nobody had it for three days, any member who may change their own nickname can press **Start names anew…**. Whoever manages the community then gives new names. |
 | "This device is also on the device list of …" | That member's app was changed, and claims a device that isn't theirs. Others' apps may not let the real owner's device in | Remove the member it names |
-| Names stay unreadable for many, or statuses don't show, again and again | A member with a changed app can hold them up for some minutes at a time, or for one hour more where nobody has the key any longer, and apps of 0.17.1 and before for longer. It opens no messages to them | Update the apps. If the community's audit log shows one member making new keys for the names again and again, remove them. Not every such trick leaves a trace there |
-| "… let people into #…, a channel … can't see" | A server let someone do what the community's rules don't allow. What people write in that channel waits until they press **Send anyway**; in a voice channel they leave the call, and can press **Join anyway**. A bot's posts wait too, and its program says so. A device added to an account later doesn't hold what was opened before; the person's other devices do | Someone who may set who sees the channel presses **Who can see it…** and takes out who shouldn't be there. If the community's server still runs 0.9, a moderator may have done nothing wrong: update that server, best before the apps |
+| Names stay unreadable for many, or statuses don't show, again and again | A member with a changed app can hold them up for some minutes at a time, or for one hour more where nobody has the key any longer. It opens no messages to them | If the community's audit log shows one member making new keys for the names again and again, remove them. Not every such trick leaves a trace there |
+| "… let people into #…, a channel … can't see" | A server let someone do what the community's rules don't allow. What people write in that channel waits until they press **Send anyway**; in a call their voice doesn't go to whoever was let in, until they press **Let them hear you**. A bot's posts wait too, and its program says so. A device added to an account later doesn't hold what was opened before; the person's other devices do | Someone who may set who sees the channel presses **Who can see it…** and takes out who shouldn't be there. |
 | "… joined by an invite of …, who is banned", "… made while timed out" or "… was timed out, left and joined again" | The same, but they joined the community against its rules | Someone who may remove members presses **Remove …**, unless they belong there |
 | "This device can't show your recovery key any more" | The copy the app kept is gone or doesn't open, as after a change of password on another device | If they saved the key, nothing. If not, they keep the password or passkey safe and stay signed in on a second device: nobody can make them another key |
 | "Codes can't be read here just now" in the Android app | The phone's reader of codes failed several times | Try again later, or link the device the way the app names |
 | The Android app doesn't start, or stays white | Its Android System WebView is too old. Moose says so where it can tell the age, but not for makes of their own, such as Huawei's | Update Android System WebView, or use a browser |
 | A phone shows as offline though its owner only left the app | Android 15 and newer cut an app off a few seconds after it is left | Nothing: messages still notify them |
-| A closed phone stays silent though "Do not disturb" was ended on another device | The server their account is on is older than 0.10 | Open Moose on the phone once, or have that server updated |
-| What Moose stored on the device was deleted | The disk was full and the browser or Android made room, or somebody cleared it | Sign in again with the password, passkey or recovery key. Messages come back from the person's other devices or the people they talk with, as far as those still have them. Without another device, the recovery key, or friends they chose for this, are the only way back if the password is forgotten |
+| What Moose stored on the device was deleted | The disk was full and the browser or Android made room, or somebody cleared it | Sign in again with the password, passkey or recovery key. Messages come back from the person's other devices or the people they talk with, as far as those still have them. If every device was lost, a channel's older messages come back only from somebody who can still read that channel: where nobody is left who can, they are gone, and those who could once and no longer may don't hand them on. Without another device, the recovery key, or friends they chose for this, are the only way back if the password is forgotten |
 | An invite to a private server opens in the browser, but their account is elsewhere, and the page says that it needs the whole link | They came by an invite before the server's last update, or typed its address | Open the invite once more from where it was sent. Or copy it and paste it in their own app, under "Add a server" |
 | A community they left is still in their list | The app was closed before the server had answered | Leave it again |
 | An empty place in a thread | A reply names a message that this device never had | Nothing |
 
-In browsers, deleting on a full disk can't be prevented: a page isn't told how
-much room is left. The desktop app warns when less than 1 GB is free, and the
+On a full disk a browser may delete what it never promised to keep, which no
+page can prevent. Even one that promised may delete everything if the disk
+fills up at the very moment Moose stores something, as a page isn't told how
+much room is left. The desktop and Android apps know, and stop storing below
+50 MB.
+
+After such a failed write, Moose opens nothing before there is room to mend
+what it left. In a browser it looks for that room by writing 40 MB, deleting
+it and writing 20 MB more; the apps ask the system for 40 MB. The mending
+itself writes about 15 MB. If the browser or the computer ends while the
+first half of that is written, the data can still be lost.
+
+The desktop app and the Android app mend the files themselves before they open
+them, so they need no such room. Both cut nothing that didn't read the same
+twice, or that something still uses. The second reading finds what is written
+meanwhile. It doesn't find what the disk gave wrong the first time: the system
+keeps what it has read, and gives the same again. Files that can't be read are
+no damage: nothing is opened then, and the app says so. What is said here of a
+copy is only true of the desktop app: on a phone nobody can reach the app's
+files, so nobody could open one, and the Android app makes none. What it cuts is
+gone, and it says so wherever that may be more than a write that failed.
+
+First the desktop app keeps them a second time, in the folder
+`Mended` beside `IndexedDB` in its data folder (`%APPDATA%\Moose` on Windows,
+`~/Library/Application Support/Moose` on a Mac, `~/.config/Moose` on Linux).
+Only the logs, the list of tables and tables that Chromium may write over are
+written again. The other tables and the large files get a second name there, which takes no room at first. As Moose replaces
+tables later, the old ones stay on the disk for as long as the copy does. So the
+copy can come to take as much as all that was stored when it was made.
+On a disk where files can't have a second name, or that has no room even for
+that, only the logs and the list of tables are kept, unless the list is changed
+too or something isn't understood: then everything is copied.
+Then each file ends after the last write that is whole, and opens. Zeros that a
+power cut left at its end go too, and count as something lost, unless the next
+log goes on exactly where they begin. Nothing
+behind a broken write is taken, even where it looks whole: some of what lies
+there was chosen by whoever sent it, such as a picture, and could be made to look
+like a stored write.
+
+Where something that was stored went that way, or may have, the app goes back to
+how things were before the damage, and says so until somebody has read it.
+Messages since then are fetched from the server again where they can be. If
+somebody was blocked or unblocked just then, or the PIN, password or passkey of
+this device was changed, that has to be done again. A device that is locked says
+that it went back, as an earlier PIN or password may open it then. In one case
+the app may not notice: where an earlier part of the same file, once deleted,
+was still on the disk in the place of what was lost, it can look like a write
+that failed.
+
+There is no other way that the app tries, now or later. Where the account can't
+be read afterwards, the app says so and the copy still has what was cut.
+
+Where the account can't be read, as where a fault of the disk or a cleaning
+program took the file it is in, the first page says that it can't be opened here
+and offers to try again. A file that another program holds, such as a virus
+scanner, is tried for some seconds first. Only where the person chooses to sign in
+again instead is the rest deleted; a copy stays, and nothing of it is put back
+over the new account. An account that somebody signed out of here, or that was
+shut out from elsewhere, is never put back, and is deleted again where the
+damage itself brings it back. If the account's keys were changed since, this
+device deletes what it keeps, and the copy of it too, as any other device with the old
+keys does, and the new password or the recovery key opens the account.
+
+Two things look the same to the app as what a full disk leaves, and are mended
+too, with the copy kept: a disk that copied part of such a file over a place
+just before or behind it, and an app whose first write after a start left
+nothing at all. A list of tables that is damaged before its end, and a file that
+is missing, has another size than was written or lacks its end, are left as they
+are, and the copy is made before they are opened. The app doesn't read the
+tables (`.ldb`) through at each start, as that takes a second for each 500 MB
+even once they are in memory. So a byte that changed inside one shows only once
+Chromium reads it, and then there may be no copy. Without room for the copy
+the app first deletes older copies from before the account was last read. If that
+isn't enough nothing is opened, and the app says how much to free, unless the
+person wants it opened all the same: then everything may be lost. Where something else still
+uses the files the app opens nothing either, and asks the person.
+
+After a run that met a full disk the app keeps such a copy even where it finds
+no damage, as Chromium may still delete everything. It does so only where 100 MB
+stay free, and at most once a week. There are never more than two copies: a new
+one stays beside the oldest from before the account was last read, or else beside
+the one before it.
+
+The copy goes by itself once 30 days went by since the account was read here
+again, messages included. The app counts these days from the time its server says, or
+from the computer's clock where it hasn't heard from the server since. It looks
+at each start and every few hours while it is open, and counts at most ten days
+from one look to the next. So a clock that is set wrong once, or set right again,
+ends that time at most ten days early, and a copy stays longer where the app is
+opened less than every ten days. A clock that jumps ahead over and over can end
+it sooner still, as long as the server isn't heard from.
+
+Until then the copy stays, however old it is. On a computer where nobody opens
+an account any more, or where the device is never unlocked, that is for good. To
+delete it by hand, quit Moose and delete the folder `Mended` in its data folder.
+In `Mending` beside it the app only notes what it still has to say or to delete.
+
+What is in the copy is sealed as the storage was when it was made: a PIN,
+password or passkey set on this device later doesn't protect it, and neither
+does turning remote wipe on. Where there is a copy, the settings of this
+device's lock say so and offer to delete it.
+
+Signing out on this device deletes the copies at once, and so does a change of
+the account's keys, on this device or another. The first page and the settings
+can delete them too. A copy can hold old keys and messages deleted since. Time
+Machine leaves it out on a Mac, and so do programs that know the mark
+`CACHEDIR.TAG`; Windows has no such mark, so leave the folder `Mended` out of
+backups there yourself. A copy that couldn't be deleted is tried again at each
+start, and the app says so.
+
+To try again from it, quit Moose, put a copy of `Mended` somewhere safe, and
+move the folders named after the server out of `IndexedDB`: one ends in
+`.indexeddb.leveldb`, and there may be one ending in `.indexeddb.blob`. `Mended`
+has a folder of the first name, too (those with a number behind it are from
+later full disks). Copy the folders inside that one into `IndexedDB`. That works
+only for a copy of everything. One with a file named `part` in it has only the
+logs and the list of tables (see above), and doesn't open by itself: what was cut
+is in there for somebody who knows LevelDB. Moose
+mends them again at its next start, so this helps after an update of Moose, or
+once somebody who knows LevelDB has looked at them.
+
+Who can open a copy depends on how the device was protected when it was made.
+Without a PIN, password or passkey, and without the system's key storage, anybody
+who gets the folder can open it on any computer. With the system's key storage it
+opens only for the same user of the same system, and with a lock only with what
+opened the device then.
+
+While the disk is full nothing is sent or received, and what somebody writes
+then is gone once they close the app: it asks them to copy it first. The
+desktop app warns when less than 1 GB is free, and the
 Android app stops before it comes to that. Only when more than 4 GB are written
 while Android has put the app to sleep can its data still go.
 
@@ -1079,7 +1182,7 @@ To install or update to a particular release
 rather than the newest, name where it is:
 
 ```sh
-sudo MOOSE_RELEASE=https://github.com/commvnist/Moose/releases/download/v0.9.0 moose update
+sudo MOOSE_RELEASE=https://github.com/commvnist/Moose/releases/download/v0.17.2 moose update
 ```
 
 It must be signed like any other, and no older than what has run. New versions
@@ -1100,11 +1203,10 @@ are kept as a hash and with the day, not as addresses. A key for that hash is
 in a file beside members' files (`.places-key.part`), which backups leave out:
 from the database or a backup alone nobody can work out the addresses. Someone
 with the whole disk has the key too, and can find the IPv4 ones by trying them
-all. Backups made by 0.13 or earlier, as the one an update to 0.14 takes
-first, hold hashes made without that key, so they still tell the addresses
-until they are deleted. A server put back on another machine has a new key, and learns
-the places again as people sign in there. So does one that went back to 0.13,
-which can't read them.
+all. Backups made by 0.13 or earlier hold hashes made without that key, so
+they still tell the addresses until they are deleted. A server put back on
+another machine has a new key, and learns the places again as people sign in
+there.
 
 Of each sign-in the server keeps when it was made and on which day (UTC) it
 was last used, not at what time. One that wasn't used for 180 days is
@@ -1114,7 +1216,7 @@ It also keeps, readable, whose answers and invites each account takes: its
 friends, and for 44 days those it asked. Only by that can it refuse them from
 strangers while the person's apps are closed. For a week it keeps whose device
 sent each change to a channel's encryption, which happens as people and devices
-come and go, for its log, and for the apps of members who may remove others.
+come and go, for its log, and for the apps of everybody who reads the channel.
 Moose names nobody to them, as that can point at the wrong person. Backups
 hold what the server held when they were taken: up to 4 weeks of it here
 (`MOOSE_BACKUP_WEEKS`), and as long as you keep the copies you make.
@@ -1128,10 +1230,7 @@ Turning it off again deletes every address it kept, the next time the server
 starts.
 
 An app checks that its server gave it the newest copy of the account's saved
-lists, such as friends and blocked people. It can't check what an older app
-saved: where someone still has a device on version 0.9 and joins a community
-on it, and the server then keeps that change back, their newer devices don't
-notice. Updating the older device ends that.
+lists, such as friends and blocked people.
 
 ### Suspending or deleting an account
 
@@ -1177,8 +1276,8 @@ To take the person out of your community, remove or ban them there as well.
 Do so above all with someone who was a member before they made this server
 their home: they take part under a key of their own, made for this server.
 Suspending or deleting the account covers the key they showed when they moved
-here, but no other they may have here, nor any from before version 0.9.0,
-which didn't note it.
+here, but no other they may have here, nor the one of somebody who moved here
+before version 0.9.0, which didn't note it.
 
 `sudo moose accounts delete ada` asks first, and can't be undone. It deletes
 the account's ways to sign in, its saved lists and what waited for it. Nobody
@@ -1259,7 +1358,7 @@ community's channels it isn't told who sent the message (README.md, "Who
 wrote a message"). So that nobody can wake others without end that way, each
 member may send some 30 such messages an hour without their name; the app
 sends any more signed in. The server wakes nobody for a mention that comes
-with neither, as from apps before 0.9.
+with neither.
 
 A device that is connected gets messages directly and isn't woken. When one
 vanishes without closing its connection, as a phone that is switched off or
@@ -1446,6 +1545,12 @@ They take turns bringing the database up to date. If you also run a Valkey
 of your own, turn off its saving and its log of slow commands (`--save ""
 --appendonly no --slowlog-log-slower-than -1`): it holds how many megabytes
 of files each person sent lately, which is meant to be on no disk.
+
+If you run the database yourself, the server lets go of one that stops
+answering within about a minute. With a pooler such as PgBouncer between them,
+the server sees only the pooler: set there how long a query may take
+(`query_timeout`) and that it looks after its own connections
+(`tcp_keepalive`), or requests wait for a database that hangs behind it.
 
 Each open app or browser tab keeps a connection, and each connection holds
 an open file in the server process. As it starts, the server raises its

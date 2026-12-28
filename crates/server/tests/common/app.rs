@@ -29,6 +29,11 @@ pub struct App {
     pub instead: Option<Answers>,
     /// The requests the server never gets to answer.
     pub unanswered: fn(&Request) -> bool,
+    /// What the server sends that comes late: held until [`App::let_come`].
+    pub late: fn(&Frame) -> bool,
+    /// How many of its fetches of the log were answered.
+    pub fetched: usize,
+    held: Vec<tokio_tungstenite::tungstenite::Bytes>,
 }
 
 pub fn keys_of(person: &Person, device: &SigningKey, document: Signed) -> Keys {
@@ -74,6 +79,17 @@ impl App {
             sent: Vec::new(),
             instead: None,
             unanswered: |_| false,
+            late: |_| false,
+            fetched: 0,
+            held: Vec::new(),
+        }
+    }
+
+    /// Hands its engine what was held as late, and holds nothing more.
+    pub fn let_come(&mut self) {
+        self.late = |_| false;
+        for bytes in std::mem::take(&mut self.held) {
+            self.engine.receive(&bytes, self.clock()).unwrap();
         }
     }
 
@@ -128,7 +144,15 @@ impl App {
         if let Ok(message) = tokio::time::timeout(wait, self.socket.next()).await {
             let message = message.expect("the connection stays open").unwrap();
             if let WsMessage::Binary(bytes) = message {
-                self.engine.receive(&bytes, self.clock()).unwrap();
+                let decoded = pb::ServerFrame::decode(bytes.as_ref()).unwrap();
+                if let Some(Frame::Response(r)) = &decoded.frame {
+                    self.fetched += usize::from(matches!(r.result, Some(Reply::Entries(_))));
+                }
+                if decoded.frame.as_ref().is_some_and(self.late) {
+                    self.held.push(bytes);
+                } else {
+                    self.engine.receive(&bytes, self.clock()).unwrap();
+                }
             }
         }
         let now = self.clock();

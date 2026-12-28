@@ -2,16 +2,27 @@ use super::*;
 use crate::address::Address;
 use crate::identity::{
     DocumentContent, RecoveryKey, issue_device_certificate, sign_document, sign_recovery_change,
-    sign_rotation,
+    sign_rotation, verify_document,
 };
 use crate::names::{NamesKey, NamesKeys, PLACEHOLDER};
 use moose_proto::encoding::{WireType, encode_key, encode_varint};
 
+mod carried;
+mod parted;
 mod shadows;
 
 struct Person {
     key: SigningKey,
     recovery: RecoveryKey,
+}
+
+impl Clone for Person {
+    fn clone(&self) -> Self {
+        Self {
+            key: SigningKey::from_seed(&self.key.to_seed()),
+            recovery: RecoveryKey::parse(&self.recovery.to_display()).unwrap(),
+        }
+    }
 }
 
 impl Person {
@@ -882,6 +893,34 @@ fn deleting_a_message_needs_manage_messages_in_that_channel() {
     );
 }
 
+/// The replay takes one all the same, or a log that holds one would end there.
+#[test]
+fn a_new_deletion_names_a_message_there_can_be() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    let room = log.by(&owner, channel("room", 0)).sequence;
+    let highest = i64::MAX as u64;
+    let id = |n: u64| n.to_be_bytes().to_vec();
+    for (message_id, taken) in [
+        (id(1), true),
+        (id(highest), true),
+        (id(0), false),
+        (id(highest + 1), false),
+        (id(u64::MAX), false),
+        (vec![1; 7], false),
+        (vec![1; 9], false),
+    ] {
+        let delete = PbChange::DeleteMessage(pb::DeleteMessage {
+            channel: room,
+            message_id: message_id.clone(),
+        });
+        let entry = log.next(&owner.key, delete);
+        let checked = log.state.check_new(&entry);
+        assert_eq!(checked.is_ok(), taken, "{message_id:?}: {checked:?}");
+        log.state.apply(&entry).unwrap();
+    }
+}
+
 // -- Identities -----------------------------------------------------------
 
 #[test]
@@ -1124,6 +1163,136 @@ fn a_rotation_is_posted_by_a_member_or_by_its_new_key() {
     );
     log.by(&owner, change);
     assert!(log.state.is_member(&new_key.public()));
+}
+
+// -- What binds a member key ------------------------------------------------
+
+/// `change` by `by`, whose key it binds to `commitment`.
+fn bound_by(log: &mut Log, by: &SigningKey, change: PbChange, commitment: &[u8]) -> Signed {
+    log.time += 10;
+    let (next, head) = (log.state.head_sequence + 1, Some(log.state.head_hash));
+    let commitment = commitment.to_vec();
+    sign_entry_with(by, next, head, log.time, change, None, commitment)
+}
+
+fn bind() -> PbChange {
+    PbChange::BindIdentity(pb::BindIdentity {})
+}
+
+/// Someone who takes part under a key made for this community.
+fn under_a_member_key() -> (SigningKey, Signed) {
+    let person = Person::new();
+    let of = verify_document(&person.document()).unwrap();
+    let document = crate::member::document(&person.key, person.recovery.public(), &of);
+    (person.key, document)
+}
+
+fn joins(document: &Signed, code: &[u8]) -> PbChange {
+    PbChange::Join(pb::Join {
+        invite_code: code.to_vec(),
+        identity_document: Some(document.clone()),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn the_first_commitment_of_a_member_key_binds_it_for_good_and_nothing_else_does() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    log.by(&owner, invite(b"open", 0, 0));
+    let (key, document) = under_a_member_key();
+    let me = key.public();
+    let take = |log: &mut Log, entry: Signed| {
+        log.state.apply(&entry).unwrap();
+        log.entries.push(entry);
+    };
+    // One of another length is passed over, and stops no log.
+    for wrong in [&[1; 31][..], &[1; 33], &[1]] {
+        let mut log = log.clone();
+        let entry = bound_by(&mut log, &key, joins(&document, b"open"), wrong);
+        assert!(log.state.check_new(&entry).is_err());
+        take(&mut log, entry);
+        assert!(log.state.is_member(&me) && log.state.bound.is_empty());
+        let entry = bound_by(&mut log, &key, bind(), &[2; 32]);
+        assert_eq!(log.state.check_new(&entry), Ok(()));
+        take(&mut log, entry);
+        assert_eq!(log.state.bound[&me], [2; 32]);
+    }
+    let entry = bound_by(&mut log, &key, joins(&document, b"open"), &[3; 32]);
+    assert_eq!(log.state.check_new(&entry), Ok(()));
+    take(&mut log, entry);
+    assert_eq!(log.state.bound[&me], [3; 32]);
+    let rights = log.state.rights;
+    // Another says nothing more, which a server refuses.
+    let entry = bound_by(&mut log, &key, bind(), &[4; 32]);
+    assert!(log.state.check_new(&entry).is_err());
+    take(&mut log, entry);
+    // One that comes with something else goes through.
+    let leave = bound_by(&mut log, &key, PbChange::Leave(pb::Leave {}), &[5; 32]);
+    assert_eq!(log.state.check_new(&leave), Ok(()));
+    take(&mut log, leave);
+    let entry = bound_by(&mut log, &key, joins(&document, b"open"), &[6; 32]);
+    take(&mut log, entry);
+    assert_eq!(log.state.bound[&me], [3; 32]);
+    assert!(log.state.rights >= rights);
+    // Without one, or by nobody here, it says nothing at all.
+    let entry = bound_by(&mut log, &key, bind(), &[]);
+    assert!(log.state.check_new(&entry).is_err());
+    let entry = bound_by(&mut log, &SigningKey::generate(), bind(), &[7; 32]);
+    assert!(log.state.clone().apply(&entry).is_err());
+    // An identity needs none.
+    let entry = bound_by(&mut log, &owner.key, channel("plans", 0), &[8; 32]);
+    take(&mut log, entry);
+    let replayed = Community::replay(&log.entries).unwrap();
+    assert_eq!(replayed.bound, BTreeMap::from([(me, [3; 32])]));
+}
+
+#[test]
+fn a_new_key_is_bound_by_what_it_signs_itself_and_not_by_who_posts_its_change() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    log.by(&owner, invite(b"open", 0, 0));
+    let (person, next) = (Person::new(), SigningKey::generate());
+    let of = verify_document(&person.document()).unwrap();
+    let document = |key: &SigningKey| crate::member::document(key, person.recovery.public(), &of);
+    let entry = bound_by(
+        &mut log,
+        &person.key,
+        joins(&document(&person.key), b"open"),
+        &[1; 32],
+    );
+    log.state.apply(&entry).unwrap();
+    let (other, theirs) = under_a_member_key();
+    let entry = bound_by(&mut log, &other, joins(&theirs, b"open"), &[]);
+    log.state.apply(&entry).unwrap();
+    let statement = sign_rotation(&person.recovery, person.id(), next.public(), log.time);
+    let change = rotate(statement, document(&next));
+    for (by, bound) in [(&other, None), (&next, Some([2; 32]))] {
+        let mut log = log.clone();
+        let entry = bound_by(&mut log, by, change.clone(), &[2; 32]);
+        log.state.apply(&entry).unwrap();
+        assert!(log.state.is_member(&next.public()));
+        assert_eq!(log.state.bound.get(&next.public()).copied(), bound);
+        assert_eq!(log.state.bound[&person.id()], [1; 32]);
+    }
+}
+
+#[test]
+fn a_member_timed_out_may_still_say_who_they_are() {
+    let owner = Person::new();
+    let mut log = Log::found(&owner);
+    log.by(&owner, invite(b"open", 0, 0));
+    let (key, document) = under_a_member_key();
+    log.try_key(&key, joins(&document, b"open")).unwrap();
+    let until = log.time + 1_000;
+    let held = PbChange::Timeout(pb::Timeout {
+        member: key.public().to_vec(),
+        until,
+        ..Default::default()
+    });
+    log.by(&owner, held);
+    let entry = bound_by(&mut log, &key, bind(), &[1; 32]);
+    assert_eq!(log.state.check_new(&entry), Ok(()));
 }
 
 // -- Review round 1 --------------------------------------------------------
@@ -2516,7 +2685,7 @@ fn a_lost_branch_narrows_access_here_and_widens_none() {
             .permissions
             .contains(Permissions::EMBED_LINKS)
     );
-    // The first part again doesn't follow on.
+    // The first part again says nothing new.
     assert_eq!(
         new.clone()
             .try_by(
@@ -2526,9 +2695,7 @@ fn a_lost_branch_narrows_access_here_and_widens_none() {
                 })
             )
             .unwrap_err(),
-        EntryError::WrongSequence {
-            expected: at_fork.state.head_sequence + 3
-        }
+        EntryError::Invalid("a lost branch carries what is new")
     );
     new.by(
         &bob,
@@ -2573,6 +2740,134 @@ fn a_lost_branch_narrows_access_here_and_widens_none() {
             .channel_permissions(&carol.id(), general, 0)
             .contains(Permissions::SEND_MESSAGES)
     );
+}
+
+/// What the lost side made itself, a change there may name: its author is
+/// judged by their rights here all the same.
+#[test]
+fn a_change_that_names_what_the_lost_side_made_is_judged_by_its_authors_rights() {
+    let [owner, eve, carol, dave, frank] = std::array::from_fn(|_| Person::new());
+    let mut log = Log::found(&owner);
+    for person in [&eve, &carol, &dave] {
+        let code = person.id().to_vec();
+        log.by(&owner, invite_for(&code, person));
+        log.by(person, join(person, &code));
+    }
+    let staff = Permissions::MANAGE_ROLES
+        .union(Permissions::KICK_MEMBERS)
+        .union(Permissions::BAN_MEMBERS)
+        .union(Permissions::CREATE_INVITE)
+        .union(Permissions::SEND_MESSAGES);
+    let move_role = |role, position| PbChange::MoveRole(pb::MoveRole { role, position });
+    let regular = log.by(&owner, role("Regular", Permissions::NONE)).sequence;
+    let staff = log.by(&owner, role("Staff", staff)).sequence;
+    log.by(&owner, move_role(staff, 2));
+    log.by(&owner, set_roles(&eve, &[staff]));
+    log.by(&owner, set_roles(&carol, &[regular]));
+    let general = log.by(&owner, channel("general", 0)).sequence;
+    log.by(&owner, community_copies(&["b.example"], &[]));
+    let at_fork = log.clone();
+    let made = at_fork.state.head_sequence + 1;
+    let muted = |subject| {
+        let target = pb::set_overwrite::Target::Channel(general);
+        overwrite(
+            target,
+            subject,
+            Permissions::NONE,
+            Permissions::SEND_MESSAGES,
+        )
+    };
+    let head = at_fork.state.head_sequence;
+    for by in [&owner, &eve] {
+        let sides: [Vec<(&Person, PbChange)>; 4] = [
+            vec![
+                (by, role("Guests", Permissions::NONE)),
+                (by, set_roles(&carol, &[made])),
+                (by, kick(&dave)),
+            ],
+            vec![
+                (by, role("Muted", Permissions::NONE)),
+                (by, muted(Subject::Role(made))),
+                (by, ban(&dave)),
+            ],
+            vec![
+                (by, invite_for(b"frank", &frank)),
+                (&frank, join(&frank, b"frank")),
+                (by, muted(Subject::Member(frank.id()))),
+                (by, kick(&dave)),
+            ],
+            vec![
+                (by, role("Guests", Permissions::NONE)),
+                (by, move_role(made, 2)),
+                (by, set_roles(&carol, &[made])),
+                (by, kick(&dave)),
+            ],
+        ];
+        for (nth, side) in sides.into_iter().enumerate() {
+            let most = side.len();
+            let mut old = at_fork.clone();
+            side.into_iter().for_each(|(by, change)| {
+                old.by(by, change);
+            });
+            let lost = after_fork(&old, &at_fork);
+            let mut new = at_fork.clone();
+            let reports = vec![report(&new, &owner, FAILOVER_AFTER_SECONDS)];
+            new.by(&owner, failover("b.example", 7, head, reports));
+            let time = new.time;
+            let none: Vec<Signed> = vec![];
+            assert_eq!(new.state.passed_over(&lost, time), none, "{nth}");
+            // Not once they may do it here no more, or are gone.
+            let takes = lost[most - 2..].to_vec();
+            for since in [set_roles(&eve, &[]), kick(&eve)] {
+                let mut new = new.clone();
+                new.by(&owner, since);
+                let beyond = if by.id() == eve.id() {
+                    takes.clone()
+                } else {
+                    vec![]
+                };
+                assert_eq!(new.state.passed_over(&lost, time), beyond, "{nth}");
+            }
+        }
+    }
+}
+
+/// Whoever was removed here has not even everybody's rights.
+#[test]
+fn somebody_removed_here_takes_nothing_by_what_everybody_may_do() {
+    let [owner, eve] = std::array::from_fn(|_| Person::new());
+    let mut log = Log::found(&owner);
+    log.by(&owner, invite_for(b"eve", &eve));
+    log.by(&eve, join(&eve, b"eve"));
+    let general = log.by(&owner, channel("general", 0)).sequence;
+    let all = Permissions::EVERYONE_DEFAULT.union(Permissions::MANAGE_ROLES);
+    log.by(
+        &owner,
+        PbChange::EditRole(pb::EditRole {
+            role: EVERYONE,
+            permissions: Some(all.0),
+            ..Default::default()
+        }),
+    );
+    log.by(&owner, community_copies(&["b.example"], &[]));
+    let at_fork = log.clone();
+    let mut old = log.clone();
+    old.by(
+        &eve,
+        overwrite(
+            pb::set_overwrite::Target::Channel(general),
+            Subject::Role(EVERYONE),
+            Permissions::NONE,
+            Permissions::SEND_MESSAGES,
+        ),
+    );
+    let lost = after_fork(&old, &at_fork);
+    let reports = vec![report(&log, &owner, FAILOVER_AFTER_SECONDS)];
+    let head = log.state.head_sequence;
+    log.by(&owner, failover("b.example", 7, head, reports));
+    assert!(log.state.passed_over(&lost, log.time).is_empty());
+    log.by(&owner, kick(&eve));
+    assert_eq!(log.state.passed_over(&lost, log.time), lost[..1]);
 }
 
 #[test]
@@ -2641,7 +2936,7 @@ fn a_refused_lost_branch_narrows_nothing() {
     );
     assert_eq!(new.state.head_sequence, head);
     assert!(new.state.is_member(&carol.id()));
-    assert!(new.state.lost.is_none());
+    assert!(new.state.carried.is_none());
 }
 
 fn proven_invite(code: &[u8]) -> PbChange {
@@ -2806,6 +3101,35 @@ fn wait_level_counts_ten_minutes_from_the_join_and_roles_exempt() {
     let helper = log.by(&owner, role("helper", Permissions::NONE)).sequence;
     log.by(&owner, set_roles(&alice, &[helper]));
     assert!(send(&log, joined));
+}
+
+#[test]
+fn slow_mode_holds_a_member_for_what_it_is_set_to_at_most_and_nobody_who_manages_the_channel() {
+    let (owner, alice) = (Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    let room = log.by(&owner, channel("room", 0)).sequence;
+    log.by(
+        &owner,
+        PbChange::EditChannel(pb::EditChannel {
+            channel: room,
+            slowmode_seconds: Some(60),
+            ..Default::default()
+        }),
+    );
+    log.admit(&owner, &alice);
+    let wait = |log: &Log, last| log.state.slowmode_wait(&alice.id(), room, last, 1_000_000);
+    assert_eq!(wait(&log, 1_000_000 - 20), 40);
+    assert_eq!(wait(&log, 1_000_000), 60);
+    // Stored a second, a day or a month from now, by a clock that was wrong
+    // then: it holds nobody back.
+    for later in [1, 86_400, 30 * 86_400] {
+        assert_eq!(wait(&log, 1_000_000 + later), 0);
+    }
+    let manages = role("managers", Permissions::MANAGE_CHANNELS);
+    let manages = log.by(&owner, manages).sequence;
+    log.by(&owner, set_roles(&alice, &[manages]));
+    assert!(log.state.slowmode_exempt(&alice.id(), room, 1_000_000));
+    assert_eq!(wait(&log, 1_000_000), 0);
 }
 
 #[test]
@@ -5524,4 +5848,70 @@ fn messages_sent_under_a_timer_may_be_here_until_its_length_after_it_ended() {
     assert!(!log.state.has_timed_messages(last));
     log.by(&owner, set_timer(0));
     assert!(!log.state.has_timed_messages(last));
+}
+
+/// A record from before somebody changed their keys knows them by the
+/// changes since, and by nobody else's or a made-up one.
+#[test]
+fn whoever_changed_their_keys_since_is_told_by_what_their_recovery_key_signed() {
+    let (owner, alice, eve) = (Person::new(), Person::new(), Person::new());
+    let mut log = Log::found(&owner);
+    log.admit(&owner, &alice);
+    log.admit(&owner, &eve);
+    let keys: Vec<SigningKey> = (0..3).map(|_| SigningKey::generate()).collect();
+    let change = |by: &RecoveryKey, of: &Person, old: PublicKey, new: &SigningKey| {
+        let PbChange::RotateIdentity(change) = rotate(
+            sign_rotation(by, old, new.public(), log.time),
+            of.document_by(new, 1),
+        ) else {
+            unreachable!()
+        };
+        change
+    };
+    let first = change(&alice.recovery, &alice, alice.id(), &keys[0]);
+    let second = change(&alice.recovery, &alice, keys[0].public(), &keys[1]);
+    let both = [first.clone(), second.clone()];
+    let behind = |c: &Community, key: &SigningKey, changes: &[pb::RotateIdentity]| {
+        c.member_behind(&key.public(), changes)
+    };
+    let c = &log.state;
+    assert_eq!(behind(c, &keys[0], &both[..1]), Some(alice.id()));
+    assert_eq!(behind(c, &keys[1], &both), Some(alice.id()));
+    // Not whoever the last isn't to, nor with one missing in between.
+    assert_eq!(behind(c, &keys[0], &both), None);
+    assert_eq!(behind(c, &keys[2], &both), None);
+    assert_eq!(behind(c, &keys[1], &both[1..]), None);
+    assert_eq!(behind(c, &keys[1], &[]), None);
+    // A thief of her old key has no recovery key of hers; Eve has only her own.
+    let stolen = RecoveryKey::from_seed(alice.key.to_seed());
+    let thiefs = change(&stolen, &alice, alice.id(), &keys[2]);
+    assert_eq!(behind(c, &keys[2], &[thiefs]), None);
+    let eves = change(&eve.recovery, &eve, alice.id(), &keys[2]);
+    assert_eq!(behind(c, &keys[2], &[eves]), None);
+    // Somebody banned gets in under no key.
+    let mut banned = log.clone();
+    banned.by(&owner, ban(&eve));
+    let own = change(&eve.recovery, &eve, eve.id(), &keys[2]);
+    assert_eq!(
+        behind(&log.state, &keys[2], std::slice::from_ref(&own)),
+        Some(eve.id())
+    );
+    assert_eq!(behind(&banned.state, &keys[2], &[own]), None);
+
+    // A record that holds the first already, and one whose holder took
+    // another key instead: the one it doesn't hold counts for nothing.
+    let mut after = log.clone();
+    after
+        .try_key(&keys[0], PbChange::RotateIdentity(first))
+        .unwrap();
+    assert_eq!(
+        behind(&after.state, &keys[1], &both),
+        Some(keys[0].public())
+    );
+    assert_eq!(
+        behind(&after.state, &keys[1], &both[1..]),
+        Some(keys[0].public())
+    );
+    let other = change(&alice.recovery, &alice, alice.id(), &keys[2]);
+    assert_eq!(behind(&after.state, &keys[2], &[other]), None);
 }

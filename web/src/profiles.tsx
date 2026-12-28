@@ -7,6 +7,7 @@ import type { Client } from "./client";
 import type { Screen } from "./protocol";
 import { Dialog } from "./ui/Dialog";
 import { Avatar } from "./ui/Avatar";
+import { chosenPicture, smallUrl } from "./paint";
 import {
   PROFILE_ABOUT_MAX,
   PROFILE_PICTURE_MAX,
@@ -54,10 +55,7 @@ export class Profiles {
         shown[address] = before;
         continue;
       }
-      const picture =
-        profile.picture && profile.pictureType
-          ? URL.createObjectURL(new Blob([profile.picture as Uint8Array<ArrayBuffer>], { type: profile.pictureType }))
-          : null;
+      const picture = profile.picture && smallUrl(profile.picture as Uint8Array<ArrayBuffer>);
       shown[address] = { profile, picture };
     }
     for (const [address, before] of Object.entries(this.shown)) {
@@ -102,12 +100,8 @@ const PICTURE_SIDE = 128;
 /// within the size a profile holds: WebP where the browser makes it, else
 /// JPEG, at falling quality until it fits.
 async function shrinkPicture(file: File): Promise<{ bytes: Uint8Array; type: string }> {
-  let bitmap: ImageBitmap;
-  try {
-    bitmap = await createImageBitmap(file);
-  } catch {
-    throw new Error("That file isn't a picture this browser can open.");
-  }
+  const bitmap = await chosenPicture(file);
+  if (!bitmap) throw new Error("That file isn't a picture this browser can open.");
   const side = Math.min(bitmap.width, bitmap.height);
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = Math.min(PICTURE_SIDE, side);
@@ -174,9 +168,11 @@ export function ProfileSettings({
   const mine = draft.picture;
   useEffect(() => {
     if (!mine) return;
-    const url = URL.createObjectURL(new Blob([mine.bytes as Uint8Array<ArrayBuffer>], { type: mine.type }));
+    const url = smallUrl(mine.bytes as Uint8Array<ArrayBuffer>);
     setPreview(url);
-    return () => URL.revokeObjectURL(url);
+    return () => {
+      if (url) URL.revokeObjectURL(url);
+    };
   }, [mine]);
 
   async function choose(file: File | undefined) {

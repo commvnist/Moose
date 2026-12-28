@@ -252,6 +252,24 @@ impl PeerHeader {
         })
     }
 
+    /// While this server's clock may be ahead (expiry.rs), the time a server
+    /// known here just signed says that it isn't: only one from an address
+    /// on the internet, as one on the same machine has the same clock. A
+    /// member's home that means harm can end the wait so too, but only while
+    /// this server's clock is wrong and by setting its own to match.
+    async fn tell_the_time(&self, app: &App) {
+        let clock = &app.delivery.clock;
+        let now = now_seconds();
+        if !clock.waits(now) || !crate::servers::public_address(self.ip) {
+            return;
+        }
+        let known = app.network.lists(&self.from)
+            || app.spaces.deal_with(&self.from).await.unwrap_or(false);
+        if known && let Err(e) = clock.agreed(&app.pool, now).await {
+            tracing::warn!(error = %e, "noting that another server's clock says the same failed; trying again with its next request");
+        }
+    }
+
     /// The server that signed `method`, `path` and `body` with this
     /// header (check 3).
     pub async fn verify(
@@ -289,6 +307,7 @@ impl PeerHeader {
             doors::store(app, &self.from, door).await;
         }
         app.waited.heard_of(&self.from);
+        self.tell_the_time(app).await;
         Ok(self.from.clone())
     }
 }
@@ -424,11 +443,17 @@ pub(crate) fn answer_bytes(bytes: impl Into<axum::body::Body>) -> Response {
 #[derive(Deserialize)]
 pub struct After {
     after: Option<u64>,
+    copy: Option<u64>,
 }
 
 /// `GET /v1/peer/spaces/{space}/log?after={sequence}`: up to 500 entries
 /// after `sequence` (from the founding entry without it), the head, and
-/// each signer's latest attestation. A server the log no longer names in
+/// each signer's latest attestation. To the server that a failover this copy
+/// gave way to moved the conversation to, for its space `copy`, the entries
+/// are those of that side: put back to a backup, it may be a copy of this one
+/// again, and each would send the members to the other. What this copy took in
+/// their place comes along, as in the answer to a failover. A server the log no
+/// longer names in
 /// a role, but did at `sequence`, gets the entries through the one that
 /// stopped naming it, and neither head nor attestations, so its replica
 /// sees that it is to go: as a member's home always, as a server keeping
@@ -477,9 +502,31 @@ pub async fn log(
                 head: None,
                 attestations: Vec::new(),
                 takeovers: Vec::new(),
+                undone: Vec::new(),
             }));
         }
     };
+    if let Some(copy) = after.copy
+        && let Some((from, side)) = service.gave_way_to(&peer, copy)
+    {
+        let own = i64::try_from(from.saturating_sub(first)).unwrap_or(LOG_PAGE);
+        let (mut entries, mut undone) = (Vec::new(), Vec::new());
+        if own > 0 {
+            (entries, _) = service.stored_entries(first, own.min(LOG_PAGE)).await?;
+        }
+        if own <= LOG_PAGE {
+            let taken = usize::try_from(first.saturating_sub(from)).unwrap_or(usize::MAX);
+            entries.extend(side.into_iter().skip(taken));
+            undone = undone_since(&service, from).await?;
+        }
+        return Ok(answer(pb::PeerLog {
+            entries,
+            undone,
+            head: None,
+            attestations: Vec::new(),
+            takeovers: Vec::new(),
+        }));
+    }
     let (entries, head) = service.stored_entries(first, LOG_PAGE).await?;
     let attestations = service.stored_attestations().await?;
     let takeovers = crate::takeovers::known(&app.pool, service.space()).await?;
@@ -488,9 +535,37 @@ pub async fn log(
         head,
         attestations,
         takeovers,
+        undone: Vec::new(),
     }))
 }
 
+/// All that `service` took from entry `from` on: the server it is handed to
+/// holds its members to no more than comes along.
+async fn undone_since(
+    service: &CommunityService,
+    from: u64,
+) -> Result<Vec<pb::Signed>, ServerError> {
+    let (mut undone, head) = service.stored_entries(from, UNDONE_MOST).await?;
+    let mut bytes = 0;
+    let fit = undone.iter().take_while(|entry| {
+        bytes += moose_proto::Message::encoded_len(*entry);
+        bytes <= PAGE_BYTES
+    });
+    undone.truncate(fit.count());
+    let through = from + undone.len() as u64;
+    if let Some(head) = head.filter(|head| head.sequence >= through) {
+        tracing::warn!(
+            space = service.space(),
+            handed = undone.len(),
+            left_out = head.sequence + 1 - through,
+            "a takeover is handed back to a server that was put back to before it, and what this one took meanwhile is too much for one answer: who was removed or restricted in the entries left out has to be again"
+        );
+    }
+    Ok(undone)
+}
+
+/// The most entries undone that one page of a log has.
+const UNDONE_MOST: i64 = 50_000;
 /// Bytes past which a page of commits or messages ends early.
 pub const PAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Commits in one page.
@@ -534,6 +609,17 @@ fn i(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
+/// A transaction whose queries all see one moment.
+async fn snapshot(
+    pool: &sqlx::PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 fn u(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
@@ -549,19 +635,22 @@ pub async fn groups(
 ) -> Result<Response, Failure> {
     let (_, service) = peer_and_space(&app, addr, &headers, &uri, space).await?;
     let space = i(service.space());
+    // One snapshot: a step stored in between begins a segment no group is at.
+    let mut tx = snapshot(&app.pool).await?;
     let groups: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
         "SELECT channel, epoch, head_sequence, start_epoch FROM groups WHERE space = $1 ORDER BY channel",
     )
     .bind(space)
-    .fetch_all(&app.pool)
+    .fetch_all(&mut *tx)
     .await?;
     let segments: Vec<(i64, i64, i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT channel, channel_start, group_name, group_start, ended_at_head FROM group_segments
          WHERE space = $1 ORDER BY channel, channel_start",
     )
     .bind(space)
-    .fetch_all(&app.pool)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(answer(pb::PeerGroups {
         groups: groups
             .into_iter()
@@ -695,10 +784,7 @@ pub async fn messages(
         Some(n) => n.min(MESSAGES_PAGE),
     };
     // One snapshot, so the files listed are those of the messages read.
-    let mut tx = app.pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = snapshot(&app.pool).await?;
     type Row = (
         i64,
         i64,

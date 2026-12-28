@@ -147,3 +147,10 @@ path = "fuzz_targets/requests.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "saved"
+path = "fuzz_targets/saved.rs"
+test = false
+doc = false
+bench = false

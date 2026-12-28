@@ -36,7 +36,8 @@ export function Dialog({
   title: string;
   /// A badge beside the title, for what its name alone doesn't say.
   mark?: ReactNode;
-  onClose: () => void;
+  /// None for one that can't be closed: it goes by itself.
+  onClose?: () => void;
   /// Shows an arrow before the title, which leads one step back.
   onBack?: () => void;
   children: ReactNode;
@@ -52,7 +53,8 @@ export function Dialog({
   const typed = useRef(false);
   const pressed = useRef(false);
   const from = useRef<Element | null | undefined>(undefined);
-  useBack(true, onClose);
+  const close = onClose ?? (() => {});
+  useBack(true, close);
 
   useLayoutEffect(() => {
     const dialog = ref.current!;
@@ -102,9 +104,9 @@ export function Dialog({
       onCancel={(e) => {
         if (e.target !== ref.current) return;
         e.preventDefault();
-        onClose();
+        close();
       }}
-      onClose={onClose}
+      onClose={close}
       onPointerDown={(e) => {
         pressed.current = outside(e);
       }}
@@ -113,7 +115,7 @@ export function Dialog({
         if ((e.target as Element).closest("form:not([role=search])")) typed.current = true;
       }}
       onClick={(e) => {
-        if (pressed.current && outside(e) && !typed.current) onClose();
+        if (pressed.current && outside(e) && !typed.current) close();
       }}
       // A form here isn't part of one it was opened from.
       onSubmit={(e) => e.stopPropagation()}
@@ -126,9 +128,11 @@ export function Dialog({
         )}
         <h2 id={titleId}>{title}</h2>
         {mark}
-        <button type="button" className="icon-button close" onClick={onClose} aria-label="Close" title="Close">
-          <CloseIcon size={20} />
-        </button>
+        {onClose && (
+          <button type="button" className="icon-button close" onClick={onClose} aria-label="Close" title="Close">
+            <CloseIcon size={20} />
+          </button>
+        )}
       </header>
       {surface ? (
         children

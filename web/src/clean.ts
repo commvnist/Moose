@@ -38,7 +38,8 @@ function cleanedOnce(text: string): string {
     out += c;
     last = c;
   }
-  return out.replace(/(\p{M}{4})\p{M}+/gu, "$1").replace(/ {2,}/g, " ").trim();
+  // Joiners between marks don't part them: they pile up all the same.
+  return out.replace(/((?:\p{M}[\u200C\u200D]*){4})(?:\p{M}[\u200C\u200D]*)+/gu, "$1").replace(/ {2,}/g, " ").trim();
 }
 
 /// `text`, of at most so many letters.
@@ -122,17 +123,49 @@ export function cleaned(view: View): View {
 const SCRIPTS = ["Latin", "Cyrillic", "Greek", "Armenian", "Hebrew", "Arabic", "Thai", "Devanagari", "Georgian"].map(
   (s) => new RegExp(`\\p{Script=${s}}`, "u"),
 );
+const ARABIC = SCRIPTS[5];
 // Written together in one word, so one script here.
-const EAST = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}]/u;
+const EAST = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}\u30FC]/u;
+// The mark that makes a Japanese vowel long, where it follows none: a dash.
+const DASH = /(?<![\p{Script=Hiragana}\p{Script=Katakana}\u30FC])\u30FC/u;
+
+// Latin letters that a reader takes for another one, or doesn't see are others:
+// dotless i, kra, l with a dot beside it, n after an apostrophe, long s, and t
+// and h with a stroke.
+const LATIN_LIKE = /[\u0131\u0138\u013F\u0140\u0149\u017F\u0166\u0167\u0126\u0127]/u;
+// The letters of the languages of Europe, whose marks are seen at a glance.
+const LATIN = /^[\x21-\x7e\u00DF-\u00F6\u00F8-\u017E\u0218-\u021B]*$/u;
+// And letters that only pass where their language is at home, by the ending: a
+// dot below is lost in a link's underline.
+const AT_HOME: Record<string, RegExp> = {
+  az: /[\u0131\u0259]/gu,
+  mt: /\u0127/gu,
+  tr: /\u0131/gu,
+  vn: /[\u01A1\u01B0\u1EA0-\u1EF9]/gu,
+};
+// Letters of other scripts that pass for Latin ones, as Chromium takes them,
+// beyond those that names are compared by.
+const PASSING = [/^[ագզէլհյոսւօցկպ]+$/u, /^[იოყძხჽჿ]+$/u, /^[דוחיןסװײ]+$/u, /^[ทนบพรหเแ]+$/u];
 
 /// Whether part of a host reads as what it is: letters of one script, and
-/// not all of them passing for Latin ones.
-function plainLabel(label: string): boolean {
+/// not all of them passing for Latin ones, as browsers judge it. They also
+/// know the names of the largest sites and what looks like them; this is
+/// stricter with Latin letters instead.
+function plainLabel(label: string, ending: string): boolean {
   if (/^[\x21-\x7e]*$/.test(label)) return true;
   if (/[^\p{L}\p{M}\p{N}-]/u.test(label)) return false;
   const letters = [...label].filter((c) => /\p{L}/u.test(c));
   const script = [...SCRIPTS, EAST].find((s) => letters.every((c) => s.test(c)));
-  return !!script && !(script !== SCRIPTS[0] && looks(label).some((look) => /^[\x21-\x7e]*$/.test(look)));
+  if (!script) return false;
+  if (script === SCRIPTS[0]) {
+    const others = Object.hasOwn(AT_HOME, ending) ? label.replace(AT_HOME[ending], "") : label;
+    return LATIN.test(others) && !LATIN_LIKE.test(others);
+  }
+  if (DASH.test(label)) return false;
+  // Digits of its own, or everybody's: a zero of another script is an "o".
+  for (const c of label) if (/\p{N}/u.test(c) && !/[0-9]/.test(c) && !script.test(c) && !(script === ARABIC && /[\u0660-\u0669]/u.test(c))) return false;
+  if (PASSING.some((p) => p.test(letters.join("")))) return false;
+  return !looks(label).some((look) => /^[\x21-\x7e]*$/.test(look));
 }
 
 /// A web address as it opens and as shown, or null for what isn't one. The
@@ -157,7 +190,8 @@ export function webLink(written: string): { href: string; text: string } | null 
   } catch {
     // Shown as its site is registered.
   }
-  const shown = same && host.replace(/:\d+$/, "").split(".").every(plainLabel) ? host : url.host;
+  const labels = host.replace(/:\d+$/, "").split(".");
+  const shown = same && labels.every((label) => plainLabel(label, labels.at(-1)!)) ? host : url.host;
   return { href: url.href, text: `${url.protocol}//${shown}${visible(rest)}` };
 }
 

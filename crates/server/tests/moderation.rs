@@ -137,13 +137,13 @@ async fn shared_channel(
         .unwrap()
         .expect("the group adds Alice");
     let submit = pb::SubmitCommit {
+        unreadable_at: None,
         group: 0,
         channel,
         epoch: group.epoch(),
         commit: commit.commit,
         welcome: commit.welcome.unwrap_or_default(),
         head_sequence: readers.head.sequence,
-        call: false,
         tree: commit.tree.unwrap_or_default(),
     };
     let epoch = match owner_client
@@ -171,7 +171,7 @@ fn set_key(person: &Person, signer: &SigningKey) -> Request {
 async fn slow_mode_holds_a_member_back_from_their_last_text_but_not_a_retry_or_a_key_message() {
     let (server, owner, mut owner_client) = founded().await;
     let (channel, _alice, mut alice, epoch) =
-        shared_channel(&server, &owner, &mut owner_client, 2).await;
+        shared_channel(&server, &owner, &mut owner_client, 60).await;
 
     let first = alice
         .send_text(channel, epoch, vec![1; 32], false, vec![7; 16])
@@ -197,7 +197,10 @@ async fn slow_mode_holds_a_member_back_from_their_last_text_but_not_a_retry_or_a
 
     // Past the interval she may send again, and is then held back from
     // that newer text.
-    tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
+    sqlx::query("UPDATE messages SET server_time = server_time - 61")
+        .execute(&server.pool)
+        .await
+        .unwrap();
     alice
         .send_text(channel, epoch, vec![4; 32], false, vec![])
         .await
@@ -207,6 +210,44 @@ async fn slow_mode_holds_a_member_back_from_their_last_text_but_not_a_retry_or_a
         .await
         .unwrap_err();
     assert_eq!(code(&err), ErrorCode::RateLimited);
+}
+
+/// A server's clock that was a day ahead and is right again: what was written
+/// meanwhile holds nobody back, and what was written since does, for as long
+/// as the server says.
+#[tokio::test]
+async fn slow_mode_lasts_as_long_as_it_says_after_the_servers_clock_was_ahead() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _alice, mut alice, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 60).await;
+    let stored = |by: i64| {
+        sqlx::query("UPDATE messages SET server_time = server_time + $1 WHERE NOT control")
+            .bind(by)
+            .execute(&server.pool)
+    };
+    alice
+        .send_text(channel, epoch, vec![1; 32], false, vec![1; 16])
+        .await
+        .unwrap();
+    stored(86_400).await.unwrap();
+    let second = alice
+        .send_text(channel, epoch, vec![2; 32], false, vec![2; 16])
+        .await;
+    second.expect("a text from tomorrow holds nobody back");
+    // The one of just now counts, whatever is stored for tomorrow.
+    let err = alice
+        .send_text(channel, epoch, vec![3; 32], false, vec![3; 16])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err), ErrorCode::RateLimited);
+    let wait = i64::from(err.slow_mode_seconds);
+    assert!((1..=60).contains(&wait), "{wait}");
+    // Once that has passed, she may write again.
+    stored(-wait).await.unwrap();
+    alice
+        .send_text(channel, epoch, vec![3; 32], false, vec![3; 16])
+        .await
+        .unwrap();
 }
 
 // -- Verification wait ------------------------------------------------------

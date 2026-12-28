@@ -165,7 +165,7 @@ final class Room {
     }
 
     private static File databases(Context context) {
-        return new File(context.getDataDir(), "app_webview/Default/IndexedDB");
+        return new File(Mend.profile(context), "IndexedDB");
     }
 
     /** `bytes` as Android's settings count them, rounded up: "420 MB", "1.3 GB". */

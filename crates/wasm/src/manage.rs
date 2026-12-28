@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use moose_client::{Engine, LeftOpen, Takes, Taking, WayIn};
 use moose_core::community::{Community, Subject, decode_entry, invite_named};
 use moose_core::identity::RecoveryKey;
 use moose_core::keys::PublicKey;
@@ -176,7 +177,8 @@ pub fn offer(c: &Community, action: &Value) -> Result<Change, JsError> {
 /// `{kind: "kick" | "ban", member, reason?}`, `{kind: "timeout", member,
 /// until, reason?}`, `{kind: "revokeInvite", invite}` (its id, as
 /// [`invites`] gives it), `{kind: "setNickname", member, nickname}`,
-/// `{kind: "rename", name}`, `{kind: "withdrawOffer"}` (takes back
+/// `{kind: "rename", name}`, `{kind: "closeJoining"}` (people come in by
+/// invite alone), `{kind: "withdrawOffer"}` (takes back
 /// the offer [`offer`] makes), `{kind: "takeOver", member}` (from the
 /// owner), `{kind: "leave"}`, `{kind: "setVerification", level: "none" |
 /// "wait" | "approval"}`, `{kind: "setAutomod", rules}` (see [`automod`]),
@@ -340,6 +342,10 @@ pub fn change_of(action: &Value) -> Result<Change, JsError> {
             name: Some(text(action, "name")?),
             ..Default::default()
         }),
+        "closeJoining" => Change::SetCommunity(pb::SetCommunity {
+            join_policy: Some(pb::JoinPolicy::InviteOnly as i32),
+            ..Default::default()
+        }),
         "withdrawOffer" => Change::SetCommunity(pb::SetCommunity {
             offer_to: Some(vec![]),
             ..Default::default()
@@ -441,6 +447,89 @@ pub fn bot_of(c: &Community, member: &PublicKey) -> Value {
     }
 }
 
+/// `[{id, kind, invite, webhook, by, byName, takes, why, text}]`: `kind` is "invite" (`invite`
+/// is its id in [`invites`]), "webhook" (a deleted one that is there again),
+/// "webhookAddress" (its old address works again), "joining" (anybody may
+/// join) or "taken" (a member's being here, or a right, that whoever took it
+/// away may not take here); `by` is who had closed it, hex, and `text` says it
+/// all in words. `take_again` takes any of them away: of "taken" what `takes`
+/// says, `{what, member: {id, name}, roles: [{id, name}], place: {id, name,
+/// category}, permissions, until}`, `what` being "member", "ban", "timeout",
+/// "roles" (those of the member), "role" (all of it), "permissions" (of the
+/// role) or "overwrite" (of the member or role in that place), and `member` by
+/// the key they have now; `why` is "letInAgain" or "noRight". Null where there
+/// is none. Of the kind "given" (somebody is out or without a role that they had
+/// been given back before an earlier server failed) `take_again` gives back what
+/// `gives` says, in the same shape: `what` is "ban" (it unbans them), "roles" or
+/// "member", which only an invite brings back.
+pub fn left_open(engine: &Engine) -> Vec<Value> {
+    engine.left_open().iter().map(one_left_open).collect()
+}
+
+fn one_left_open(l: &LeftOpen) -> Value {
+    let (kind, invite, webhook) = match l.way {
+        WayIn::Invite(hash) => ("invite", Some(crate::b64(&hash)), None),
+        WayIn::Webhook(id) => ("webhook", None, Some(id)),
+        WayIn::WebhookAddress(id) => ("webhookAddress", None, Some(id)),
+        WayIn::Joining => ("joining", None, None),
+        WayIn::Taken => ("taken", None, None),
+        WayIn::Given => ("given", None, None),
+    };
+    let mut one = json!({
+        "id": crate::b64(&l.id),
+        "kind": kind,
+        "invite": invite,
+        "webhook": webhook,
+        "by": hex(&l.by),
+        "byName": l.by_name,
+        "takes": l.takes.as_ref().map(taken),
+        "why": l.takes.as_ref().map(|_| if l.let_in_again { "letInAgain" } else { "noRight" }),
+        "text": l.text,
+    });
+    if let Some(gives) = &l.gives {
+        one["gives"] = taken(gives);
+    }
+    one
+}
+
+fn taken(t: &Takes) -> Value {
+    let what = match t.what {
+        Taking::Member => "member",
+        Taking::Ban => "ban",
+        Taking::Timeout => "timeout",
+        Taking::Roles => "roles",
+        Taking::Role => "role",
+        Taking::Permissions => "permissions",
+        Taking::Overwrite => "overwrite",
+    };
+    let member = t.member.as_ref();
+    let place = t.place.as_ref();
+    json!({
+        "what": what,
+        "member": member.map(|(key, name)| json!({"id": hex(key), "name": name})),
+        "roles": t.roles.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
+        "place": place.map(|(id, name, category)| json!({"id": id, "name": name, "category": category})),
+        "permissions": t.permissions.0,
+        "until": t.until,
+    })
+}
+
+/// `[{id, channel, message, ref, by}]`: `message` is its number here
+/// (decimal) and `ref` as in a message, either of them null where unknown; `by` is who had deleted it, hex, null where unknown.
+pub fn still_there(engine: &Engine) -> Vec<Value> {
+    let all = engine.still_there().into_iter();
+    all.map(|s| {
+        json!({
+            "id": crate::b64(&s.id),
+            "channel": s.channel,
+            "message": s.message.map(|id| id.to_string()),
+            "ref": s.reference.map(|of| crate::b64(&of)),
+            "by": s.by.as_ref().map(hex),
+        })
+    })
+    .collect()
+}
+
 pub fn webhooks(c: &Community) -> Vec<Value> {
     c.webhooks
         .iter()
@@ -457,14 +546,14 @@ pub fn webhooks(c: &Community) -> Vec<Value> {
         .collect()
 }
 
-/// Every invite the log holds, newest first: `[{id, maker, makerName, made,
-/// expiresAt, maxUses, state, revealing, invitee, joined: [{member, name, at}]}]`.
+/// Every invite the log holds, newest first: `[{id, maker, made,
+/// expiresAt, maxUses, state, revealing, invitee, joined: [{member, at}]}]`.
 /// `id` is its code's hash, base64url; times are Unix seconds, 0 for never;
 /// `state` is "open", or why nobody can join with it: "cancelled",
 /// "banned" (its maker is), "used" up or "expired". `revealing` marks one
 /// whose code its joins leave in the log. `joined` are those who came by
 /// it, oldest first, under the keys they have now.
-pub fn invites(c: &Community, log: &[Signed], names: &Names, now: u64) -> Vec<Value> {
+pub fn invites(c: &Community, log: &[Signed], now: u64) -> Vec<Value> {
     let mut made = HashMap::new();
     let mut joined: HashMap<_, Vec<Value>> = HashMap::new();
     for signed in log {
@@ -481,7 +570,6 @@ pub fn invites(c: &Community, log: &[Signed], names: &Names, now: u64) -> Vec<Va
                 {
                     joined.entry(invite).or_default().push(json!({
                         "member": hex(&member),
-                        "name": names.get(&entry.author).map(|n| &n.name),
                         "at": entry.created_at,
                     }));
                 }
@@ -516,7 +604,6 @@ pub fn invites(c: &Community, log: &[Signed], names: &Names, now: u64) -> Vec<Va
             json!({
                 "id": crate::b64(hash),
                 "maker": hex(&i.creator),
-                "makerName": names.get(i.creator.as_bytes().as_slice()).map(|n| &n.name),
                 "made": made.get(&i.created),
                 "expiresAt": i.expires_at,
                 "maxUses": i.max_uses,
@@ -617,72 +704,10 @@ pub fn keys_of(
     keys
 }
 
-/// What the log last called someone.
-#[derive(Default)]
-pub struct Named {
-    pub name: String,
-    pub address: String,
-    /// The address is a member key's: the name says nothing.
-    pub member_key: bool,
-    /// The nickname they had, plain or sealed under the names key.
-    pub nickname: String,
-    pub sealed_nickname: Vec<u8>,
-}
-
-/// By identity key.
-pub type Names = HashMap<Vec<u8>, Named>;
-
-/// Adds to `names` what each identity is called in `entries`, later
-/// entries winning, so members who left are still named. The log was
-/// verified as it was applied, so entries are only decoded here.
-pub fn add_names(names: &mut Names, entries: &[Signed]) {
-    for signed in entries {
-        let Some(entry) = decode_entry(&signed.body) else {
-            continue;
-        };
-        let (document, card) = match entry.change {
-            Some(Change::SetNickname(n)) => {
-                if let Some(named) = names.get_mut(&n.member) {
-                    named.nickname = n.nickname;
-                    named.sealed_nickname = n.sealed_nickname;
-                }
-                continue;
-            }
-            Some(Change::AddBot(b)) => {
-                let Some(card) = b
-                    .card
-                    .and_then(|c| pb::BotCard::decode(c.body.as_slice()).ok())
-                else {
-                    continue;
-                };
-                (card.identity_document, Some(card.name))
-            }
-            // Nobody keeps a nickname over leaving and joining again.
-            Some(Change::Join(j)) => {
-                names.remove(&entry.author);
-                (j.identity_document, None)
-            }
-            Some(Change::Found(f)) => (f.owner_document, None),
-            Some(Change::UpdateIdentity(u)) => (u.document, None),
-            Some(Change::RotateIdentity(r)) => (r.new_document, None),
-            _ => continue,
-        };
-        if let Some(d) = document.and_then(|d| pb::IdentityDocument::decode(d.body.as_slice()).ok())
-        {
-            let named = names.entry(d.identity_key).or_default();
-            named.name = card.unwrap_or(d.display_name);
-            named.member_key = moose_core::address::Address::parse(&d.address)
-                .is_ok_and(|a| moose_core::member::is_member_address(&a));
-            named.address = d.address;
-        }
-    }
-}
-
-/// The newest log entries, newest first: `[{sequence, author, authorName,
-/// time, kind, target?, targetName?}]`, `kind` the change's name and
-/// `target` the member it acts on, named by `names` (see [`names`]).
+/// The newest log entries, newest first: `[{sequence, author, time, kind,
+/// target?}]`, `kind` the change's name and `target` the member it acts on.
 /// The log was verified as it was applied, so entries are only decoded.
-pub fn audit(log: &[Signed], names: &Names) -> Vec<Value> {
+pub fn audit(log: &[Signed]) -> Vec<Value> {
     log.iter()
         .rev()
         .take(AUDIT_ENTRIES)
@@ -727,6 +752,7 @@ pub fn audit(log: &[Signed], names: &Names) -> Vec<Value> {
                 Change::RotateIdentity(_) => ("moved to a new identity key", None),
                 Change::ChangeRecovery(_) => ("changed their recovery key", None),
                 Change::UpdateIdentity(_) => ("updated their devices", None),
+                Change::BindIdentity(_) => ("got their key here tied to an account", None),
                 Change::HubMove(_) => ("moved the conversation to another server", None),
                 Change::ReplicaSet(c) if c.homes == pb::ReplicaHomes::Off as i32 => {
                     ("stopped copies on members' servers", None)
@@ -738,13 +764,11 @@ pub fn audit(log: &[Signed], names: &Names) -> Vec<Value> {
             let mut v = json!({
                 "sequence": entry.sequence,
                 "author": hex(&author),
-                "authorName": names.get(author.as_bytes().as_slice()).map(|n| &n.name),
                 "time": entry.created_at,
                 "kind": kind,
             });
             if let Some(target) = target.and_then(|t| PublicKey::from_bytes(&t).ok()) {
                 v["target"] = json!(hex(&target));
-                v["targetName"] = json!(names.get(target.as_bytes().as_slice()).map(|n| &n.name));
             }
             Some(v)
         })
@@ -786,57 +810,67 @@ mod tests {
         }))
     }
 
+    /// The page's tests show and press what stands in this file, so it has to
+    /// be what the engine gives.
     #[test]
-    fn someone_banned_keeps_the_name_and_nickname_the_log_last_gave_them() {
-        let document = |name: &str| {
-            Some(Signed {
-                body: pb::IdentityDocument {
-                    identity_key: vec![7; 32],
-                    display_name: name.into(),
-                    address: "bo@a.example".into(),
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-                ..Default::default()
-            })
+    fn what_a_failure_undid_has_the_shape_the_page_is_tested_with() {
+        let all = include_str!("../../../web/tests/data/left-open.json");
+        let all: Vec<Value> = serde_json::from_str(all).unwrap();
+        // Not every 32 bytes are a key; these stand for one in the file.
+        let (ben, cara) = (key(), key());
+        let stands = |v: &Value| {
+            let v = v.to_string();
+            let v = v.replace(&hex(&ben), &"aa".repeat(32));
+            serde_json::from_str::<Value>(&v.replace(&hex(&cara), &"cc".repeat(32))).unwrap()
         };
-        let entry = |change| Signed {
-            body: CommunityEntry {
-                author: vec![7; 32],
-                change: Some(change),
-                ..Default::default()
-            }
-            .encode_to_vec(),
+        let (who, helper) = (
+            Some((cara, "Cara".to_owned())),
+            vec![(5, "Helper".to_owned())],
+        );
+        let of = |what, member: bool, roles: bool| Takes {
+            what,
+            member: who.clone().filter(|_| member),
+            roles: if roles { helper.clone() } else { Vec::new() },
             ..Default::default()
         };
-        let join = || {
-            entry(Change::Join(pb::Join {
-                identity_document: document("Bo"),
-                ..Default::default()
-            }))
-        };
-        let mut names = Names::new();
-        let log = [
-            join(),
-            entry(Change::SetNickname(pb::SetNickname {
-                member: vec![7; 32],
-                nickname: "Captain".into(),
-                ..Default::default()
-            })),
-            entry(Change::UpdateIdentity(pb::UpdateIdentity {
-                document: document("Bob"),
-            })),
-            entry(Change::Ban(pb::Ban {
-                member: vec![7; 32],
-                ..Default::default()
-            })),
+        let ban_members = Permissions::BAN_MEMBERS;
+        let takes = [
+            Some(of(Taking::Member, true, false)),
+            Some(of(Taking::Ban, true, false)),
+            Some(Takes {
+                until: 4_070_952_000,
+                ..of(Taking::Timeout, true, false)
+            }),
+            Some(of(Taking::Roles, true, true)),
+            Some(of(Taking::Role, false, true)),
+            Some(Takes {
+                permissions: ban_members,
+                ..of(Taking::Permissions, false, true)
+            }),
+            Some(Takes {
+                permissions: ban_members,
+                place: Some((3, "plans".into(), false)),
+                ..of(Taking::Overwrite, true, false)
+            }),
+            None,
         ];
-        add_names(&mut names, &log);
-        let bo = &names[[7; 32].as_slice()];
-        assert_eq!((bo.name.as_str(), bo.nickname.as_str()), ("Bob", "Captain"));
-
-        add_names(&mut names, &[join()]);
-        assert_eq!(names[[7; 32].as_slice()].nickname, "");
+        assert_eq!(all.len(), takes.len());
+        for (i, (shown, takes)) in all.iter().zip(takes).enumerate() {
+            let open = LeftOpen {
+                id: vec![1],
+                way: match takes {
+                    Some(_) => WayIn::Taken,
+                    None => WayIn::Invite([7; 32]),
+                },
+                by: ben,
+                by_name: "Ben".into(),
+                takes,
+                gives: None,
+                let_in_again: i == 0,
+                text: shown["item"]["text"].as_str().unwrap().into(),
+            };
+            assert_eq!(stands(&one_left_open(&open)), shown["item"], "{i}");
+        }
     }
 
     #[test]

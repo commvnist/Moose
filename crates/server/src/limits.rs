@@ -211,6 +211,31 @@ impl<K: Eq + Hash + Clone> Limiter<K> {
         taken
     }
 
+    /// Takes a token from `key`'s bucket even where it has none: it has that
+    /// many fewer later, down to a whole burst.
+    pub fn owe(&self, key: &K, now: Instant) {
+        self.add(key, now, -1.0);
+    }
+
+    /// Puts a token taken from `key`'s bucket back.
+    pub fn give_back(&self, key: &K, now: Instant) {
+        self.add(key, now, 1.0);
+    }
+
+    fn add(&self, key: &K, now: Instant, amount: f64) {
+        let mut buckets = self.buckets.lock().expect("limiter lock");
+        let bucket = buckets.bucket(key, || Bucket::new(self.per_second, self.burst));
+        bucket.refill(now);
+        bucket.tokens = (bucket.tokens + amount).clamp(-bucket.burst, bucket.burst);
+    }
+
+    #[cfg(test)]
+    pub fn left(&self, key: &K, now: Instant) -> f64 {
+        self.add(key, now, 0.0);
+        let mut buckets = self.buckets.lock().expect("limiter lock");
+        buckets.get_mut(key).map_or(self.burst, |b| b.tokens)
+    }
+
     /// Takes a token from `key`'s bucket, as [`Limiter::take`], to be
     /// put back unless the returned charge is kept: for limits that count
     /// only requests that turn out to count, checked and spent at once so

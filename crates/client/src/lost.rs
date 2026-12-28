@@ -192,7 +192,7 @@ impl Engine {
             && self.community.as_ref().is_some_and(named);
         if lacks && self.names_lacked_since.is_none() {
             if self.has_read_all() {
-                self.names_lacked_since = Some(self.now_ms);
+                self.names_lacked_since = Some(self.clock_ms());
                 self.keep(Keep::Soon);
             }
         } else if !lacks {
@@ -228,7 +228,7 @@ impl Engine {
                 // It came with the welcome, or whoever let them in lacked it.
                 (now, NAMES_ASK_APART_MS.0)
             } else {
-                let named = named.saturating_mul(1000).min(now);
+                let named = self.waits_until(named.saturating_mul(1000)).min(now);
                 (now.max(named + NAMES_TOLD_MS), NAMES_ASK_APART_MS.1)
             }
         };
@@ -338,7 +338,7 @@ impl Engine {
         let first = ask.asked == 0 && ask.heard.is_empty();
         let not_from: &[PublicKey] = if first { &[] } else { &[me] };
         ask.was_asked(now);
-        self.ask_for_keyring(channel, None, not_from, true);
+        self.ask_for_keyring(channel, None, &[], not_from, true);
     }
 
     /// Another device asks for the newest names key by a message that carried
@@ -431,7 +431,8 @@ impl Engine {
     /// as `[0]`, to be sealed under that key. None once that isn't theirs to
     /// do.
     pub(crate) fn nickname_anew(&self, c: &Community) -> Option<Change> {
-        self.may_name_anew_at().filter(|&at| self.now_ms >= at)?;
+        self.may_name_anew_at()
+            .filter(|&at| self.clock_ms() >= at)?;
         let me = self.identity();
         let member = c.members.get(&me)?;
         let sealed_nickname = match member.sealed_nickname.as_slice() {
@@ -462,7 +463,7 @@ impl Engine {
     /// writes a name names one. Where it holds one by the time the change
     /// goes out, that seals the name as ever.
     pub fn change_anew(&mut self, change: Change, now_ms: u64) -> bool {
-        self.queue_change(change, now_ms, true)
+        self.queue_change(change, None, now_ms, true)
     }
 
     /// Whether `change` may name a key on top of none.
@@ -512,6 +513,7 @@ impl Engine {
             && !self.giving_back()
             && !self.log_differs()
             && self.lost_branch.is_empty()
+            && self.offered_branch.is_empty()
             && self.heads_settled()
     }
 

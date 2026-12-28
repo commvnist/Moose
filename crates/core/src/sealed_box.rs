@@ -10,7 +10,9 @@
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
-use rand_core::{OsRng, RngCore};
+use rand_core::RngCore;
+
+use crate::chance::OsRng;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -29,7 +31,9 @@ pub(crate) enum Unopened {
 }
 
 pub(crate) fn seal(label: &[u8], recipient: &[u8; KEY], plaintext: &[u8]) -> Vec<u8> {
-    let ephemeral = x25519_dalek::EphemeralSecret::random_from_rng(OsRng);
+    let ephemeral = x25519_dalek::StaticSecret::random_from_rng(OsRng);
+    let mut nonce = [0u8; NONCE];
+    OsRng.fill_bytes(&mut nonce);
     let ephemeral_public = x25519_dalek::PublicKey::from(&ephemeral);
     let shared = ephemeral.diffie_hellman(&x25519_dalek::PublicKey::from(*recipient));
     let key = derive(
@@ -38,8 +42,6 @@ pub(crate) fn seal(label: &[u8], recipient: &[u8; KEY], plaintext: &[u8]) -> Vec
         ephemeral_public.as_bytes(),
         recipient,
     );
-    let mut nonce = [0u8; NONCE];
-    OsRng.fill_bytes(&mut nonce);
     let ciphertext = XChaCha20Poly1305::new(key.as_ref().into())
         .encrypt(XNonce::from_slice(&nonce), plaintext)
         .expect("XChaCha20-Poly1305 encryption cannot fail for in-memory buffers");

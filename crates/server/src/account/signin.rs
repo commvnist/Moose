@@ -528,8 +528,6 @@ pub async fn password_request(
     .bind(WAIT_DAYS)
     .fetch_one(&mut *tx)
     .await?;
-    let session = bearer_hash(&headers)?;
-    note(&mut tx, &name, "password", &session, Some(&device), true).await?;
     // The asking one too: it may have been in other hands for a moment.
     commit_telling(&app, tx, &name, Kind::Account, &[]).await?;
     Ok(Json(PasswordRequest {
@@ -701,17 +699,10 @@ pub(crate) async fn drop_password(
     conn: &mut sqlx::PgConnection,
     name: &str,
 ) -> Result<(), ServerError> {
-    let dropped = sqlx::query("DELETE FROM password_requests WHERE name = $1")
+    sqlx::query("DELETE FROM password_requests WHERE name = $1")
         .bind(name)
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
-    if dropped > 0 {
-        sqlx::query("DELETE FROM account_notices WHERE name = $1 AND asked")
-            .bind(name)
-            .execute(conn)
-            .await?;
-    }
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -944,7 +935,7 @@ async fn password_due(app: &App, name: &str) -> Result<(), Failure> {
         let session = session.unwrap_or_default();
         // The device that asked is told as every other: somebody else may
         // have held it then.
-        note(&mut tx, name, "password", &[], Some(&device), false).await?;
+        note(&mut tx, name, "password", &[], Some(&device)).await?;
         end_unproved(&mut tx, name, &session).await?;
     }
     commit_telling(app, tx, name, Kind::Account, &[]).await?;
@@ -997,33 +988,22 @@ pub(super) async fn end_unproved(
 }
 
 /// Tells every sign-in of `name` but `session` of something done to the
-/// account by `device`. With `asked` it is only asked for yet.
+/// account by `device`.
 async fn note(
     conn: &mut sqlx::PgConnection,
     name: &str,
     kind: &str,
     session: &[u8],
     device: Option<&[u8]>,
-    asked: bool,
 ) -> Result<(), ServerError> {
     sqlx::query(
-        "DELETE FROM account_notices
-         WHERE name = $1 AND at < now() - make_interval(days => $2) AND kind <> $3",
-    )
-    .bind(name)
-    .bind(NOTICE_DAYS)
-    .bind(crate::helpers::GIVEN)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query(
-        "INSERT INTO account_notices (name, kind, session, device_key, asked)
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO account_notices (name, kind, session, device_key)
+         VALUES ($1, $2, $3, $4)",
     )
     .bind(name)
     .bind(kind)
     .bind(session)
     .bind(device)
-    .bind(asked)
     .execute(conn)
     .await?;
     Ok(())
@@ -1183,7 +1163,7 @@ pub async fn passkey_add_finish(
         .bind(&wrapped)
         .execute(&mut *tx)
         .await?;
-        note(&mut tx, &name, "passkey-added", &session, Some(&device), false).await?;
+        note(&mut tx, &name, "passkey-added", &session, Some(&device)).await?;
         commit_telling(&app, tx, &name, Kind::Account, &session).await?;
         Ok(())
     })
@@ -1250,15 +1230,7 @@ pub async fn passkey_remove(
                 .bind(wrap_item(&id))
                 .execute(&mut *tx)
                 .await?;
-            note(
-                &mut tx,
-                &name,
-                "passkey-removed",
-                &session,
-                Some(&device),
-                false,
-            )
-            .await?;
+            note(&mut tx, &name, "passkey-removed", &session, Some(&device)).await?;
         }
         commit_telling(&app, tx, &name, Kind::Account, &session).await?;
         Ok(())

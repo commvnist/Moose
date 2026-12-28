@@ -36,6 +36,8 @@ import org.junit.runner.RunWith;
 public class KeysOnPhoneTest {
     private static final String ORIGIN = "https://chat.example";
     private static final byte[] SECRET = new byte[32];
+    /** Marks the test's calls: the page counts its own from 1. */
+    private static final String ID = "900000001";
 
     static {
         for (int i = 0; i < SECRET.length; i++) SECRET[i] = (byte) (i * 7);
@@ -91,7 +93,7 @@ public class KeysOnPhoneTest {
             Log.i("Moose", "keys-test: a frame's mooseKeys: " + given);
             if (!given.equals("\"undefined\"")) {
                 for (String asked : new String[] {"keyStore", "sealKey " + secret, "openKey " + blob, "freeSpace"}) {
-                    assertEquals("{\"id\":\"1\",\"error\":\"refused\"}", call(app, frame, asked).toString());
+                    assertEquals("{\"id\":\"" + ID + "\",\"error\":\"refused\"}", call(app, frame, asked).toString());
                 }
             }
 
@@ -159,9 +161,9 @@ public class KeysOnPhoneTest {
         return activity.getBridge().getWebView();
     }
 
-    /** One call of the bridge through `window`'s object. */
+    /** One call of the bridge through `window`'s object. The page asks for things of its own meanwhile, and takes `onmessage` for them. */
     private static JSONObject call(ActivityScenario<MainActivity> app, String window, String call) throws Exception {
-        run(app, "window.said = null; " + window + ".mooseKeys.onmessage = (e) => (window.said = e.data); " + window + ".mooseKeys.postMessage('1 " + call + "')");
+        run(app, "window.said = null; " + window + ".mooseKeys.addEventListener('message', (e) => { if (JSON.parse(e.data).id === '" + ID + "') window.said = e.data; }); " + window + ".mooseKeys.postMessage('" + ID + " " + call + "')");
         for (int i = 0; i < 200; i++) {
             String said = run(app, "window.said");
             if (!said.equals("null")) return new JSONObject(new JSONArray("[" + said + "]").getString(0));

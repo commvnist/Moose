@@ -420,8 +420,8 @@ impl Community {
 
     /// Whether a text `sender` sent in `channel` at `now`, marked as a
     /// post of `webhook`, is shown as the webhook's: only when `channel` is
-    /// the webhook's and `sender` may relay it. Any other mark is the
-    /// sender's own words.
+    /// the webhook's and `sender` may relay it. A text with any other
+    /// mark isn't the sender's own words either.
     pub fn relayed(&self, channel: Id, sender: &PublicKey, webhook: Id, now: u64) -> bool {
         self.webhooks
             .get(&webhook)

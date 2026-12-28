@@ -11,13 +11,22 @@
 //! went by. Otherwise the person is told that it wasn't made
 //! ([`Event::ChangeLost`]) and decides again. One the server refuses takes
 //! along only those behind it that touch the same.
+//!
+//! What takes something from somebody ([`takes_from`]) is stopped by nothing
+//! that they did themselves meanwhile, nor by the loss of another change: or
+//! whoever is to be removed could prevent it by a new name. What somebody else
+//! decided about the same does stop it.
 
 use std::collections::BTreeMap;
 
-use moose_core::community::{Hash, entry_hash, sign_entry};
+use moose_core::community::{EVERYONE, Hash, Subject, entry_hash, sign_entry};
+use moose_core::keys::PublicKey;
+use moose_core::permissions::{Overwrite, Permissions};
 use moose_proto::v1::{self as pb, Signed, community_entry::Change, set_overwrite};
 
-use crate::{Engine, Event, Keep, Pending, change_refused, decode_entry, open_change};
+use crate::{
+    Community, Engine, Event, Keep, Pending, change_refused, decode_entry, open_change, taken_over,
+};
 
 /// How long after it was made a change still goes without asking, once a
 /// connection dropped: servers take an entry for five minutes, by their
@@ -37,11 +46,18 @@ pub(crate) struct Asked {
     /// None for what this device does by itself: it does that again where
     /// the log lacks it.
     pub(crate) made: Option<Made>,
+    /// The ref of the message a moderator's deletion is of, where the app or
+    /// this device knows it: after a failover its number may be another's.
+    pub(crate) of: Option<[u8; 16]>,
 }
 
 impl From<Change> for Asked {
     fn from(change: Change) -> Self {
-        Self { change, made: None }
+        Self {
+            change,
+            made: None,
+            of: None,
+        }
     }
 }
 
@@ -51,8 +67,8 @@ pub(crate) struct Made {
     /// Unix seconds.
     at: u64,
     /// The log's head then.
-    on: u64,
-    hash: Hash,
+    pub(crate) on: u64,
+    pub(crate) hash: Hash,
     /// There was no connection then, or it dropped since.
     dropped: bool,
     /// The entry the server refused before it is signed anew.
@@ -135,6 +151,8 @@ fn meet(a: Option<&Vec<Thing>>, b: Option<&Vec<Thing>>) -> bool {
 enum Thing {
     Community,
     Member(Vec<u8>),
+    /// What somebody is called: nobody stays for changing that.
+    Name(Vec<u8>),
     Channel(u64),
     Category(u64),
     Role(u64),
@@ -219,12 +237,20 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::RevokeInvite(i) => vec![Invite(i.code_hash.clone())],
         Change::Join(_) | Change::Leave(_) => vec![member(author)],
         // Their devices, which nobody else's change is about.
-        Change::UpdateIdentity(_) => vec![],
+        Change::UpdateIdentity(_) | Change::ChangeRecovery(_) | Change::BindIdentity(_) => {
+            vec![]
+        }
+        // By the new key.
+        Change::RotateIdentity(r) => {
+            let old = moose_core::community::key_replaced(r);
+            let old = old.map(|key| member(key.as_bytes()));
+            old.into_iter().chain([member(author)]).collect()
+        }
         Change::Kick(k) => vec![member(&k.member)],
         Change::Ban(b) => vec![member(&b.member)],
         Change::Unban(u) => vec![member(&u.member)],
         Change::Timeout(t) => vec![member(&t.member)],
-        Change::SetNickname(n) => vec![member(&n.member)],
+        Change::SetNickname(n) => vec![Name(n.member.clone())],
         Change::DeleteMessage(d) => vec![Message(d.channel, d.message_id.clone())],
         Change::EditBot(b) => vec![member(&b.bot)],
         Change::RemoveBot(b) => vec![member(&b.bot)],
@@ -232,14 +258,98 @@ fn things(change: &Change, author: &[u8]) -> Option<Vec<Thing>> {
         Change::RotateWebhook(w) => vec![Webhook(w.webhook)],
         Change::DeleteWebhook(w) => vec![Webhook(w.webhook)],
         Change::Found(_)
-        | Change::RotateIdentity(_)
-        | Change::ChangeRecovery(_)
         | Change::HubMove(_)
         | Change::ReplicaSet(_)
         | Change::LostBranch(_)
         | Change::TakeOver(_)
         | Change::AddBot(_) => return None,
     })
+}
+
+/// The one member that `change` is about.
+fn whom(change: &mut Change) -> Option<&mut Vec<u8>> {
+    Some(match change {
+        Change::Kick(k) => &mut k.member,
+        Change::Ban(b) => &mut b.member,
+        Change::Timeout(t) => &mut t.member,
+        Change::SetMemberRoles(s) => &mut s.member,
+        Change::SetNickname(n) => &mut n.member,
+        Change::SetOverwrite(o) => match o.subject.as_mut()? {
+            set_overwrite::Subject::Member(m) => m,
+            set_overwrite::Subject::Role(_) => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// Whom a change takes something from.
+enum Whom {
+    Member(PublicKey),
+    /// Whoever has the role.
+    Role(u64),
+    /// Who uses an invite: nobody can open one again.
+    Anybody,
+}
+
+impl Whom {
+    /// Whether `author` is one of them, by any key they had. `left`: who went
+    /// since the change was made.
+    fn is(&self, c: &Community, left: &[PublicKey], author: &PublicKey) -> bool {
+        let now = c.key_here(author, c);
+        match self {
+            Whom::Member(member) => author == member || now.as_ref() == Some(member),
+            Whom::Anybody => true,
+            // Who went lost it by that, and may be in again.
+            Whom::Role(role) => now.is_none_or(|key| match *role {
+                _ if left.contains(&key) => true,
+                EVERYONE => !c.base_permissions(&key).contains(Permissions::MANAGE_ROLES),
+                role => c.members[&key].roles.contains(&role),
+            }),
+        }
+    }
+}
+
+/// Whom `change` takes something from that they have in `c`, if it does.
+fn takes_from(c: &Community, change: &Change) -> Option<Whom> {
+    let member = |key: &[u8]| PublicKey::from_bytes(key).ok().map(Whom::Member);
+    match change {
+        Change::Kick(k) => member(&k.member),
+        Change::Ban(b) => member(&b.member),
+        Change::Timeout(t) => member(&t.member),
+        Change::EditBot(b) => member(&b.bot),
+        Change::RemoveBot(b) => member(&b.bot),
+        Change::RevokeInvite(_) => Some(Whom::Anybody),
+        Change::DeleteRole(r) => Some(Whom::Role(r.role)),
+        Change::EditRole(r) => {
+            let less = Permissions::from_bits(r.permissions?);
+            let role = c.roles.get(&r.role)?;
+            (!role.permissions.minus(less).is_empty()).then_some(Whom::Role(r.role))
+        }
+        Change::SetMemberRoles(s) => {
+            let key = PublicKey::from_bytes(&s.member).ok()?;
+            let mut held = c.members.get(&key)?.roles.iter();
+            held.any(|role| !s.roles.contains(role))
+                .then_some(Whom::Member(key))
+        }
+        Change::SetOverwrite(o) => {
+            let (subject, whom) = match o.subject.as_ref()? {
+                set_overwrite::Subject::Role(r) => (Subject::Role(*r), Whom::Role(*r)),
+                set_overwrite::Subject::Member(m) => {
+                    let key = PublicKey::from_bytes(m).ok()?;
+                    (Subject::Member(key), Whom::Member(key))
+                }
+            };
+            let set = match o.target.as_ref()? {
+                set_overwrite::Target::Channel(id) => c.overwrites_of(c.channels.get(id)?),
+                set_overwrite::Target::Category(id) => &c.categories.get(id)?.overwrites,
+            };
+            let Overwrite { allow, deny } = set.get(&subject).copied().unwrap_or_default();
+            let allowed = allow.minus(Permissions::from_bits(o.allow));
+            let denied = Permissions::from_bits(o.deny).minus(deny);
+            (!allowed.is_empty() || !denied.is_empty()).then_some(whom)
+        }
+        _ => None,
+    }
 }
 
 /// `change`, as a sentence names it.
@@ -285,6 +395,7 @@ impl Engine {
                 | Change::Leave(_)
                 | Change::RotateIdentity(_)
                 | Change::UpdateIdentity(_)
+                | Change::BindIdentity(_)
                 | Change::LostBranch(_) => true,
                 Change::CreateInvite(_) => c.is_conversation(),
                 // A community's first names key.
@@ -298,7 +409,9 @@ impl Engine {
             dropped: !self.signed_in,
             refused: None,
         });
-        Asked { change, made }
+        let of = taken_over::deleted_by(&change);
+        let of = of.and_then(|(channel, id)| self.reference_at(channel, id, &self.here()));
+        Asked { change, made, of }
     }
 
     /// The person's change sent and not answered.
@@ -318,6 +431,45 @@ impl Engine {
             asked: asked.clone(),
             refused: false,
         })
+    }
+
+    /// Takes the person's deletions as a moderator that wait, made before
+    /// entry `before` or all: they name messages by numbers of the hub then.
+    pub(crate) fn take_waiting_deletions(
+        &mut self,
+        before: Option<u64>,
+    ) -> Vec<(u64, u64, Option<[u8; 16]>)> {
+        let of = |asked: &Asked| {
+            let old = |made: &Made| before.is_none_or(|before| made.on < before);
+            let deletion = taken_over::deleted_by(&asked.change);
+            let deletion = deletion.filter(|_| asked.made.as_ref().is_none_or(old));
+            deletion.map(|(channel, id)| (channel, id, asked.of))
+        };
+        let mut taken = Vec::new();
+        if let Some(sent) = &self.unanswered
+            && !self.is_in_the_log(&sent.entry)
+            && let Some(deletion) = of(&sent.asked)
+        {
+            taken.push(deletion);
+            self.unanswered = None;
+        }
+        // One on its way was signed before the log named this hub, which so
+        // refuses it.
+        if let Some(deletion) = self.submitted.as_ref().and_then(of) {
+            taken.push(deletion);
+            self.submitted = None;
+            (self.submitting, self.retried, self.races) = (false, false, 0);
+            self.requests
+                .retain(|_, (p, _)| !matches!(p, Pending::Submit(_)));
+            self.queue
+                .retain(|(_, p, _)| !matches!(p, Pending::Submit(_)));
+        }
+        self.changes.retain(|asked| {
+            let deletion = of(asked);
+            taken.extend(deletion);
+            deletion.is_none()
+        });
+        taken
     }
 
     /// The connection dropped: what waits goes on only for so long.
@@ -385,7 +537,9 @@ impl Engine {
     ) {
         let sent_at = decode_entry(entry).map_or(self.now, |e| e.created_at);
         if anew
-            && let Some(asked) = asked.as_ref().filter(|a| a.made.is_some())
+            && let Some(asked) = asked
+                .as_ref()
+                .filter(|a| a.made.is_some() || matches!(a.change, Change::UpdateIdentity(_)))
             && self.now.abs_diff(sent_at) > SENT_JUST_NOW_SECONDS
         {
             self.signs_anew(entry, asked.clone());
@@ -462,6 +616,15 @@ impl Engine {
             return;
         }
         let as_seen = |made: &Made| made.on == head && made.hash == c.head_hash;
+        // Whom one is about may have other keys by now.
+        for asked in &mut self.changes {
+            if let Some(whom) = whom(&mut asked.change)
+                && let Ok(key) = PublicKey::from_bytes(whom)
+                && let Some(now) = c.key_here(&key, c)
+            {
+                *whom = now.to_vec();
+            }
+        }
         let goes = |a: &Asked| a.made.as_ref().is_none_or(as_seen) && self.still_meant(a);
         if self.changes.iter().all(goes) {
             return;
@@ -490,12 +653,24 @@ impl Engine {
         let came: Vec<bool> = (self.changes.iter())
             .map(|a| a.made.as_ref().is_some_and(refused))
             .collect();
-        let since: Vec<(u64, Option<Vec<Thing>>)> = since
+        let mut gone = Vec::new();
+        let since: Vec<(u64, Option<PublicKey>, Option<Vec<Thing>>)> = since
             .map(|(n, entry)| (n as u64, entry))
             .filter(|(n, _)| !self.changes_landed.contains(n))
             .map(|(n, entry)| {
-                let about = decode_entry(entry).and_then(|e| things(e.change.as_ref()?, &e.author));
-                (n, about)
+                let entry = decode_entry(entry);
+                let by = { entry.as_ref() }.and_then(|e| {
+                    let by = PublicKey::from_bytes(&e.author).ok()?;
+                    match e.change {
+                        // It holds what others decided.
+                        Some(Change::LostBranch(_)) => return None,
+                        Some(Change::Leave(_)) => gone.push(c.key_here(&by, c).unwrap_or(by)),
+                        _ => {}
+                    }
+                    Some(by)
+                });
+                let about = entry.and_then(|e| things(e.change.as_ref()?, &e.author));
+                (n, by, about)
             })
             .collect();
         let me = self.identity();
@@ -511,10 +686,15 @@ impl Engine {
             let about = things(change, me.as_bytes());
             let replaced = hashes.get(&made.on).copied().flatten() != Some(made.hash);
             let deletes = matches!(change, Change::DeleteMessage(_));
+            let from = takes_from(c, change);
+            let own = |by: &Option<PublicKey>| {
+                let by = by.as_ref().zip(from.as_ref());
+                by.is_some_and(|(by, from)| from.is(c, &gone, by))
+            };
             let touched = since
                 .iter()
-                .filter(|(n, _)| *n > made.on)
-                .any(|(_, theirs)| match (deletes, theirs) {
+                .filter(|(n, by, _)| *n > made.on && !own(by))
+                .any(|(_, _, theirs)| match (deletes, theirs) {
                     // What nobody can tell says nothing of a message.
                     (true, None) => false,
                     _ => meet(about.as_ref(), theirs.as_ref()),
@@ -537,7 +717,8 @@ impl Engine {
                 left.push_back(asked.clone());
                 continue;
             }
-            if lost.things.iter().any(|l| meet(l.as_ref(), about.as_ref())) {
+            let relied = |l: &Option<Vec<Thing>>| meet(l.as_ref(), about.as_ref());
+            if from.is_none() && lost.things.iter().any(relied) {
                 lost.add(change, about, "");
                 continue;
             }
@@ -545,7 +726,7 @@ impl Engine {
                 &self.keys.identity,
                 after.head_sequence + 1,
                 Some(after.head_hash),
-                self.now,
+                self.next_time(&after),
                 change.clone(),
             );
             let taken = after.check_new(&anew);
@@ -566,9 +747,11 @@ impl Engine {
 
     fn with_what_relied_on(&mut self, mut lost: Lost) -> Lost {
         let me = self.identity();
+        let c = self.community.as_ref();
         self.changes.retain(|asked| {
             let about = things(&asked.change, me.as_bytes());
             let alone = asked.made.is_none()
+                || c.is_some_and(|c| takes_from(c, &asked.change).is_some())
                 || matches!(asked.change, Change::DeleteMessage(_))
                 || !lost.things.iter().any(|l| meet(l.as_ref(), about.as_ref()));
             if !alone {
@@ -600,7 +783,7 @@ impl Engine {
         let sent = sent.map(|u| (Some(u.entry), u.asked, u.refused));
         let queued = self.changes.iter().map(|a| (None, a.clone(), false));
         let all = sent.into_iter().chain(queued);
-        all.filter_map(|(entry, Asked { change, made }, refused)| {
+        all.filter_map(|(entry, Asked { change, made, of }, refused)| {
             let made = made?;
             Some(pb::UnansweredChange {
                 entry,
@@ -612,6 +795,7 @@ impl Engine {
                 made_at: made.at,
                 made_on: made.on,
                 made_on_hash: made.hash.to_vec(),
+                message_ref: of.map_or_else(Vec::new, |of| of.to_vec()),
             })
         })
         .collect()
@@ -635,6 +819,7 @@ impl Engine {
             let asked = Asked {
                 change,
                 made: Some(made),
+                of: saved.message_ref.as_slice().try_into().ok(),
             };
             match saved.entry {
                 Some(entry) if open_change(&entry).is_some() => {
@@ -654,8 +839,6 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use moose_core::keys::SigningKey;
-    use moose_core::permissions::Permissions;
-
     use moose_proto::Message as _;
     use moose_proto::v1::ErrorCode;
 
@@ -747,10 +930,17 @@ mod tests {
             member: member.public().to_vec(),
             ..Default::default()
         });
+        let renamed = Change::SetNickname(pb::SetNickname {
+            member: member.public().to_vec(),
+            nickname: "Somebody else".into(),
+            ..Default::default()
+        });
         let channel = Read::owned().channel;
         for (mine, theirs, made) in [
             (slow(channel, 5), slow(channel, 9), false),
-            (slow(channel, 5), kick, true),
+            (slow(channel, 5), kick.clone(), true),
+            // Nobody gets out of a removal by another name.
+            (kick, renamed, true),
         ] {
             let mut r = Read::owned();
             r.admit(&member);
@@ -765,6 +955,285 @@ mod tests {
             assert_eq!(again.is_some(), made, "{mine:?}");
             assert_ne!(again.as_ref(), Some(&sent));
             assert_eq!(told.is_some(), !made, "{mine:?}");
+        }
+    }
+
+    /// Whatever takes something from somebody goes though they did all they
+    /// can to themselves, and to the place, while it waited: it is held
+    /// against their new keys, and nobody is told that it was lost.
+    #[test]
+    fn nobody_gets_out_of_what_is_taken_from_them_by_what_they_do_meanwhile() {
+        use moose_core::identity::{DocumentContent, RecoveryKey, sign_document, sign_rotation};
+        use set_overwrite::{Subject as Whose, Target};
+        const SEND: Permissions = Permissions::SEND_MESSAGES;
+        let recovery = RecoveryKey::generate();
+        let document = |key: &SigningKey, version| {
+            let content = DocumentContent {
+                recovery: recovery.public(),
+                address: moose_core::address::Address::parse("cara@home.example").unwrap(),
+                display_name: "Cara".into(),
+                devices: vec![],
+                revoked: vec![],
+                version,
+            };
+            Some(sign_document(key, &content))
+        };
+        let invite = |code: &[u8]| {
+            Change::CreateInvite(pb::CreateInvite {
+                code_hash: moose_core::community::invite_code_hash(code).to_vec(),
+                ..Default::default()
+            })
+        };
+        let role = |name: &str, may: Permissions| {
+            Change::CreateRole(pb::CreateRole {
+                name: name.into(),
+                permissions: may.0,
+                ..Default::default()
+            })
+        };
+        let kinds = [
+            "kick",
+            "ban",
+            "timeout",
+            "roles",
+            "rights here",
+            "rights here by role",
+            "a role's rights",
+            "the role",
+            "an invite",
+            "a bot",
+            "a device",
+        ];
+        let mut lost = Vec::new();
+        for kind in kinds {
+            for leaves in [false, true] {
+                // Leaving takes the roles, and rights named for them alone.
+                if leaves && matches!(kind, "roles" | "rights here") {
+                    continue;
+                }
+                let mut r = Read::owned();
+                let (owner, cara, bot) = (
+                    r.owner_key(),
+                    SigningKey::generate(),
+                    SigningKey::generate(),
+                );
+                let (channel, me) = (r.channel, cara.public().to_vec());
+                let manages = Permissions::MANAGE_ROLES
+                    | Permissions::MANAGE_CHANNELS
+                    | Permissions::MANAGE_SERVER
+                    | Permissions::CREATE_INVITE
+                    | SEND;
+                // Each new role goes below those there are.
+                r.write(&owner, role("keepers", manages), None);
+                let keepers = r.log().head_sequence;
+                r.write(&owner, role("lowest", SEND), None);
+                let lowest = r.log().head_sequence;
+                r.write(&owner, invite(b"cara"), None);
+                let joins = |version| {
+                    Change::Join(pb::Join {
+                        invite_code: b"cara".to_vec(),
+                        identity_document: document(&cara, version),
+                        ..Default::default()
+                    })
+                };
+                r.write(&cara, joins(1), None);
+                let roles = |roles: &[u64]| {
+                    Change::SetMemberRoles(pb::SetMemberRoles {
+                        member: me.clone(),
+                        roles: roles.to_vec(),
+                    })
+                };
+                let set = |subject, allow: Permissions, deny: Permissions| {
+                    Change::SetOverwrite(pb::SetOverwrite {
+                        target: Some(Target::Channel(channel)),
+                        subject: Some(subject),
+                        allow: allow.0,
+                        deny: deny.0,
+                    })
+                };
+                r.write(&owner, roles(&[lowest, keepers]), None);
+                r.write(&cara, invite(b"hers"), None);
+                let card = moose_core::community::sign_card(
+                    &bot,
+                    document(&bot, 1).unwrap(),
+                    "Weather",
+                    [7; 32],
+                    &[],
+                );
+                let adds = Change::AddBot(pb::AddBot {
+                    card: Some(card),
+                    grants: vec![],
+                });
+                r.write(&owner, adds, None);
+                r.requests();
+                let none = Permissions::NONE;
+                let mine = match kind {
+                    "kick" => Change::Kick(pb::Kick {
+                        member: me.clone(),
+                        ..Default::default()
+                    }),
+                    "ban" => Change::Ban(pb::Ban {
+                        member: me.clone(),
+                        ..Default::default()
+                    }),
+                    "timeout" => Change::Timeout(pb::Timeout {
+                        member: me.clone(),
+                        until: r.e.now + 9_999,
+                        ..Default::default()
+                    }),
+                    "roles" => roles(&[lowest]),
+                    "rights here" => set(Whose::Member(me.clone()), none, SEND),
+                    "rights here by role" => set(Whose::Role(keepers), none, SEND),
+                    "a role's rights" => Change::EditRole(pb::EditRole {
+                        role: keepers,
+                        permissions: Some(SEND.0),
+                        ..Default::default()
+                    }),
+                    "the role" => Change::DeleteRole(pb::DeleteRole { role: keepers }),
+                    "an invite" => Change::RevokeInvite(pb::RevokeInvite {
+                        code_hash: moose_core::community::invite_code_hash(b"hers").to_vec(),
+                    }),
+                    "a bot" => Change::RemoveBot(pb::RemoveBot {
+                        bot: bot.public().to_vec(),
+                    }),
+                    _ => {
+                        let document = Some(crate::names_keys::two_devices(&r.e, 2));
+                        Change::UpdateIdentity(pb::UpdateIdentity { document })
+                    }
+                };
+                let now = r.e.now_ms;
+                if let Change::UpdateIdentity(u) = &mine {
+                    r.e.set_document(u.document.clone().unwrap(), now);
+                } else {
+                    assert!(r.e.change(mine.clone(), now), "{kind}");
+                }
+                assert!(submitted(&mut r).is_some(), "{kind}");
+                r.e.disconnected();
+                r.write(&cara, slow(channel, 9), None);
+                let named = Change::SetNickname(pb::SetNickname {
+                    member: me.clone(),
+                    nickname: "Somebody else".into(),
+                    ..Default::default()
+                });
+                r.write(&cara, named, None);
+                r.write(&cara, role("mine", SEND), None);
+                let own = Whose::Member(me.clone());
+                r.write(&cara, set(own, none, Permissions::ATTACH_FILES), None);
+                r.write(&cara, roles(&[keepers]), None);
+                if leaves {
+                    r.write(&cara, Change::Leave(pb::Leave::default()), None);
+                    r.write(&cara, joins(1), None);
+                }
+                let new = SigningKey::generate();
+                let at = r.log().head_time;
+                let moves = Change::RotateIdentity(pb::RotateIdentity {
+                    statement: Some(sign_rotation(&recovery, cara.public(), new.public(), at)),
+                    new_document: document(&new, 2),
+                });
+                r.write(&new, moves, None);
+                let (again, told) = back(&mut r);
+                let (Some(again), None) = (again, told) else {
+                    lost.push((kind, leaves));
+                    continue;
+                };
+                let mut change = open_change(&again).unwrap();
+                r.log().check_new(&again).unwrap();
+                if let Some(whom) = whom(&mut change) {
+                    assert_eq!(*whom, new.public().to_vec(), "{kind}");
+                }
+            }
+        }
+        assert_eq!(lost, [], "what, and whether they left and came back");
+    }
+
+    /// What somebody else decided meanwhile about the same person or role
+    /// stands: whoever made the waiting change is told, and decides again.
+    #[test]
+    fn what_another_decided_meanwhile_stops_what_waited() {
+        let (cara, dana) = (SigningKey::generate(), SigningKey::generate());
+        let me = cara.public().to_vec();
+        let kick = || {
+            Change::Kick(pb::Kick {
+                member: me.clone(),
+                ..Default::default()
+            })
+        };
+        let kinds = [
+            "removed and let in again",
+            "unbanned",
+            "given the role anew",
+            "the role changed",
+        ];
+        for kind in kinds {
+            let mut r = Read::owned();
+            let owner = r.owner_key();
+            let role = |name: &str, may: Permissions| {
+                Change::CreateRole(pb::CreateRole {
+                    name: name.into(),
+                    permissions: may.0,
+                    ..Default::default()
+                })
+            };
+            let of = |who: &SigningKey, roles: &[u64]| {
+                Change::SetMemberRoles(pb::SetMemberRoles {
+                    member: who.public().to_vec(),
+                    roles: roles.to_vec(),
+                })
+            };
+            let edit = |role, may: Permissions| {
+                Change::EditRole(pb::EditRole {
+                    role,
+                    permissions: Some(may.0),
+                    ..Default::default()
+                })
+            };
+            let ban = Change::Ban(pb::Ban {
+                member: me.clone(),
+                ..Default::default()
+            });
+            let unban = Change::Unban(pb::Unban { member: me.clone() });
+            let (send, attach) = (Permissions::SEND_MESSAGES, Permissions::ATTACH_FILES);
+            r.write(&owner, role("admins", Permissions::ADMINISTRATOR), None);
+            let admins = r.log().head_sequence;
+            r.write(&owner, role("low", send | attach), None);
+            let low = r.log().head_sequence;
+            for who in [&cara, &dana] {
+                r.admit(who);
+            }
+            r.write(&owner, of(&dana, &[admins]), None);
+            r.write(&owner, of(&cara, &[low]), None);
+            r.requests();
+            let (mine, theirs) = match kind {
+                "removed and let in again" => (kick(), vec![kick()]),
+                "unbanned" => (ban.clone(), vec![ban, unban]),
+                "given the role anew" => (of(&cara, &[]), vec![of(&cara, &[]), of(&cara, &[low])]),
+                _ => (edit(low, send), vec![edit(low, attach)]),
+            };
+            let now = r.e.now_ms;
+            assert!(r.e.change(mine, now), "{kind}");
+            assert!(submitted(&mut r).is_some());
+            r.e.disconnected();
+            for change in theirs {
+                r.write(&dana, change, None);
+            }
+            if !r.log().is_member(&cara.public()) {
+                // By an invite made after that.
+                let code = Change::CreateInvite(pb::CreateInvite {
+                    code_hash: moose_core::community::invite_code_hash(&me).to_vec(),
+                    ..Default::default()
+                });
+                let code = match r.log().invites.is_empty() {
+                    true => Some(code),
+                    false => None,
+                };
+                if let Some(code) = code {
+                    r.write(&dana, code, None);
+                }
+                r.join(&cara);
+            }
+            let (again, told) = back(&mut r);
+            assert_eq!(again, None, "{kind}");
+            assert!(told.is_some_and(|t| t.contains(CHANGED)), "{kind}");
         }
     }
 
@@ -1354,15 +1823,14 @@ mod tests {
         r.admit(&friend);
         r.requests();
         let (now, channel) = (r.e.now_ms, r.channel);
-        let kept_out = Change::SetOverwrite(pb::SetOverwrite {
+        let let_in = Change::SetOverwrite(pb::SetOverwrite {
             target: Some(set_overwrite::Target::Channel(channel)),
             subject: Some(set_overwrite::Subject::Member(friend.public().to_vec())),
-            deny: Permissions::VIEW_CHANNEL.0,
+            allow: Permissions::VIEW_CHANNEL.0,
             ..Default::default()
         });
-        let named = Change::SetNickname(pb::SetNickname {
+        let banned = Change::Ban(pb::Ban {
             member: friend.public().to_vec(),
-            nickname: "Away".into(),
             ..Default::default()
         });
         let deletion = Change::DeleteMessage(pb::DeleteMessage {
@@ -1375,20 +1843,20 @@ mod tests {
             ..Default::default()
         });
         assert!(r.e.change(slow(channel, 5), now));
-        assert!(r.e.change(kept_out, now));
-        // Nobody touched the friend themselves.
-        assert!(r.e.change(named, now));
+        assert!(r.e.change(let_in, now));
+        // What takes something away relies on nothing.
+        assert!(r.e.change(banned, now));
         assert!(r.e.change(timeout, now));
         assert!(r.e.change(deletion.clone(), now));
         assert!(submitted(&mut r).is_some());
         r.e.disconnected();
         r.write(&owner, slow(channel, 9), None);
         let (sent, told) = back(&mut r);
-        let told = told.expect("three are lost");
-        let all = "your change to a channel, your change to who may do what and a nickname.";
+        let told = told.expect("two are lost");
+        let all = "your change to a channel and your change to who may do what.";
         assert!(told.contains(all), "{told}");
         let sent = sent.and_then(|s| open_change(&s));
-        assert!(matches!(sent, Some(Change::Timeout(_))), "{sent:?}");
+        assert!(matches!(sent, Some(Change::Ban(_))), "{sent:?}");
         r.e.disconnected();
         r.e.set_time(r.e.now_ms + 8 * 3_600_000);
         let (sent, told) = back(&mut r);

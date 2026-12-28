@@ -5,7 +5,7 @@
 // only if the member's permissions allow it, so these screens offer what
 // the member can do but enforce nothing themselves.
 
-import { useEffect, useId, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { time } from "./dates";
 import { Client } from "./client";
 import { Access } from "./Access";
@@ -14,15 +14,18 @@ import { noTimerHere, TimerChoice } from "./Disappearing";
 import { CopyLink, Invites } from "./Invites";
 import { RolePlace } from "./RolePlace";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
-import { isUnread } from "./names";
+import { checkedAs, doubtOf, isDoubted, isUnread } from "./names";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
 import { P, PERMISSIONS } from "./permissions";
+import { SLOWMODES } from "./slowmode";
 import { Add } from "./ui/Add";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { MoveTo, useMove } from "./ui/MoveTo";
+import { useNamed } from "./memberGroups";
+import { LongList } from "./ui/LongList";
 import { SectionEnd, SettingsSurface, type Section } from "./ui/SettingsSurface";
 import { Notice, say, Told, wordsOf } from "./ui/Notice";
 import { useLists, useWebhookLinks } from "./webhookLinks";
@@ -43,7 +46,7 @@ import type {
   Verification,
   View,
 } from "./protocol";
-import { nameInList } from "./unnamed";
+import { nameInList, nameOf, nameOfBan } from "./unnamed";
 
 export type Community = NonNullable<View["community"]>;
 
@@ -391,26 +394,6 @@ export function CategorySettings({
   );
 }
 
-/// Slow mode's choices; the log takes up to 6 hours.
-const SLOWMODES: [string, number][] = [
-  ["Off", 0],
-  ["5 seconds", 5],
-  ["10 seconds", 10],
-  ["30 seconds", 30],
-  ["1 minute", 60],
-  ["5 minutes", 300],
-  ["15 minutes", 900],
-  ["1 hour", 3600],
-  ["6 hours", 21600],
-];
-
-/// A slow mode's interval in words.
-export function slowmodeText(seconds: number): string {
-  const listed = SLOWMODES.find(([, s]) => s === seconds);
-  if (listed) return listed[0];
-  return seconds < 60 ? `${seconds} seconds` : `${Math.round(seconds / 60)} minutes`;
-}
-
 export function ChannelSettings({
   client,
   screen,
@@ -623,8 +606,9 @@ function Overview({
   const form = useId();
   const manages = can(community.permissions, P.manageServer);
   const offered = community.members.find((m) => m.id === community.offeredTo);
-  const others = community.members.filter((m) => !m.owner && !m.bot && !m.former);
-  const moderators = others.filter((m) => moderates(community, m)).length;
+  const members = useNamed(community.members);
+  const others = useMemo(() => members.filter((m) => !m.owner && !m.bot && !m.former), [members]);
+  const moderators = useMemo(() => others.filter((m) => moderates(community, m)).length, [others, community.roles]);
   const owns = community.members.some((m) => m.owner && m.id === screen.view?.me);
   const away = awayLately(community);
   return (
@@ -683,7 +667,7 @@ function Overview({
             name="Leave community"
             about={
               offered
-                ? `You can leave once ${offered.nickname || offered.name} has taken it over from you.`
+                ? `You can leave once ${nameOf(offered)} has taken it over from you.`
                 : "You own it. To leave, first hand it over to someone: choose them in the member list."
             }
           />
@@ -1140,7 +1124,8 @@ function Roles({ client, screen, community }: { client: Client; screen: Screen; 
 
 /// A role's colour; grey until one is chosen.
 function colorOf(color: number): string {
-  return color ? `#${color.toString(16).padStart(6, "0")}` : "#99aab5";
+  // Whatever number a role came with: a colour has 24 bits.
+  return color & 0xffffff ? `#${(color & 0xffffff).toString(16).padStart(6, "0")}` : "#99aab5";
 }
 
 function RoleEditor({ client, screen, community, role, quiet }: { client: Client; screen: Screen; community: Community; role: Role; quiet: boolean }) {
@@ -1258,33 +1243,38 @@ function RoleEditor({ client, screen, community, role, quiet }: { client: Client
   );
 }
 
+type Ban = Community["bans"][number];
+const banInWords = (b: Ban) => `${nameOfBan(b)}${b.name ? ` ${b.id.slice(0, 8)}` : ""}${b.reason ? ` — ${b.reason}` : ""}`;
+
 function Bans({ client, screen, community }: { client: Client; screen: Screen; community: Community }) {
   const [cleaning, setCleaning] = useState<{ id: string; name: string } | null>(null);
-  const named = (b: Community["bans"][number]) => b.name ?? b.id.slice(0, 8);
+  const row = useCallback(
+    (b: Ban) => (
+      <>
+        <span>
+          <strong>{b.name || "Someone"}</strong> {doubtOf(b) && `(${doubtOf(b)}) `}
+          <code className="muted" title={b.id}>{b.id.slice(0, 8)}</code>
+          {b.reason && <span className="muted"> — {b.reason}</span>}
+        </span>
+        <span className="row">
+          <button onClick={() => setCleaning({ id: b.id, name: nameOfBan(b) })} aria-label={`Clean up after ${nameOfBan(b)}`}>
+            Clean up…
+          </button>
+          <button onClick={() => void act(client, { kind: "unban", member: b.id })} aria-label={`Unban ${nameOfBan(b)}`}>
+            Unban
+          </button>
+        </span>
+      </>
+    ),
+    [client],
+  );
   return (
     <div className="stack">
       <Told fresh notice={screen.notice} failures={screen.failures} />
       {community.bans.length === 0 ? (
         <p className="muted">Nobody is banned.</p>
       ) : (
-        <ul className="plain">
-          {community.bans.map((b) => (
-            <li key={b.id} className="row spread">
-              <span>
-                <strong>{b.name ?? "Someone"}</strong> <code className="muted" title={b.id}>{b.id.slice(0, 8)}</code>
-                {b.reason && <span className="muted"> — {b.reason}</span>}
-              </span>
-              <span className="row">
-                <button onClick={() => setCleaning({ id: b.id, name: named(b) })} aria-label={`Clean up after ${named(b)}`}>
-                  Clean up…
-                </button>
-                <button onClick={() => void act(client, { kind: "unban", member: b.id })} aria-label={`Unban ${named(b)}`}>
-                  Unban
-                </button>
-              </span>
-            </li>
-          ))}
-        </ul>
+        <LongList items={community.bans} row={row} words={banInWords} search="Search banned people" height={4} className="row spread" />
       )}
       {cleaning && (
         <RemoveDialog client={client} screen={screen} community={community} member={cleaning} name={cleaning.name} onClose={() => setCleaning(null)} />
@@ -1668,7 +1658,7 @@ function HandOverDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const me = screen.view?.me;
-  const name = member.nickname || member.name;
+  const name = nameOf(member);
   const alone = community.channels.filter((c) => c.viewers?.length === 1 && c.viewers[0] === me);
   const names = alone.map((c) => `${c.kind === "text" ? "#" : ""}${c.name}`).join(", ");
   const holds = screen.recoveryState === "plain";
@@ -1690,6 +1680,18 @@ function HandOverDialog({
   return (
     <Dialog title={`Hand over ${community.name} to ${name}?`} onClose={onClose} start="dialog">
       <form className="stack" onSubmit={submit}>
+        {member.keysChanged === "unconfirmed" && (
+          <p className="muted">
+            Their name isn't confirmed yet. Whoever takes the offer gets the community, so ask them another way first, such as in person or on a
+            call.
+          </p>
+        )}
+        {member.keysChanged && member.keysChanged !== "unconfirmed" && (
+          <Notice kind="warning" still>
+            It isn't certain who has this member's keys now. Whoever has them gets the community: make sure of it another way first, such as in
+            person or on a call.
+          </Notice>
+        )}
         <p>
           {name} becomes its owner once they accept. Until then you can take the offer back; after that, only {name}{" "}
           can give it back to you.
@@ -1722,7 +1724,7 @@ function HandOverDialog({
 
 /// Asks whoever the owner offers the community to whether they take it.
 export async function takeOver(client: Client, community: Community, owner: Member) {
-  const name = owner.nickname || owner.name;
+  const name = nameOf(owner);
   const yes = await ask({
     title: `Take over ${community.name} from ${name}?`,
     about: `You can then do everything here, and ${name} can't any more. To leave, you first hand it over to someone else. If you're away for a week, everyone is asked before they write in private channels, unless two moderators were here.`,
@@ -1770,13 +1772,14 @@ export function MemberCard({
   const mayNick = self ? can(p, P.changeNickname) : can(p, P.manageNicknames);
   const [held, setHeld] = useLocal(member.roles, screen.failures);
   const [verifying, setVerifying] = useState(false);
-  const name = member.nickname || member.name;
+  const name = nameOf(member);
   // What is compared is the key they have everywhere, not the one made for
   // this community, which stands for them until their profile comes.
   const { identity } = member;
   const known = !member.memberKey || identity !== member.id;
   const keyChange = screen.contacts.changed.find((c) => c.identity === identity);
-  const verified = screen.contacts.verified.includes(identity);
+  const doubted = isDoubted(member);
+  const verified = screen.contacts.verified.includes(checkedAs(member));
 
   function setRole(role: number, on: boolean) {
     const roles = on ? [...held, role] : held.filter((r) => r !== role);
@@ -1790,19 +1793,49 @@ export function MemberCard({
         {profile}
         <p className="muted">
           {member.address} · {STATE_NAMES[useStateOf(member, me)]}
-          <VerifiedBadge identity={identity} contacts={screen.contacts} />
+          <VerifiedBadge identity={checkedAs(member)} contacts={screen.contacts} />
         </p>
         {keyChange && <KeyChangeNotice client={client} change={keyChange} />}
+        {member.keysChanged === "unread" && (
+          <Notice kind="warning" still>
+            This member's keys changed. They were called {member.name} before, and nothing this device has read since says who has the new keys.
+            Don't take it for certain that it's the same person.
+          </Notice>
+        )}
+        {member.keysChanged === "unconfirmed" && (
+          <p className="muted">
+            Nothing confirms this name yet. That comes by itself once their app has tied it to their key here and this device has read something they
+            wrote with it.
+          </p>
+        )}
+        {member.keysChanged === "checking" && <p className="muted">Asking their server whether they changed their keys…</p>}
+        {member.keysChanged === "doubted" && (
+          <Notice kind="warning" still>
+            Somebody else may be using this member's key, or they changed their own: don't rely on what is written here as them.{" "}
+            {known ? "Compare the number with them" : "Ask them"}, in person or on a call. It ends when they change their keys or, where that leaves
+            their key here as it is, when they leave and join again with a new invite.
+          </Notice>
+        )}
+        {(member.keysChanged === "unconfirmed" || doubted) && screen.blocked.people.length > 0 && !screen.blocked.keys.includes(member.id) && (
+          <p className="muted">
+            If you think this is somebody you blocked, block them here as well. Blocking somebody finds them here by itself only once it's certain who
+            they are.
+          </p>
+        )}
         {!self && first}
         {!self && (
           <Setting
             name="Encryption"
             about={
-              !known
-                ? "You can verify them once they have written here and this device has read it."
-                : verified
-                  ? `You made sure it's really ${name} you're writing to.`
-                  : `Make sure it's really ${name} you're writing to.`
+              doubted && !known
+                ? "You can verify them once it's certain who they are."
+                : !known && member.keysChanged === "unconfirmed"
+                  ? "You can verify them once their name is confirmed."
+                  : !known
+                    ? "You can verify them once this device has read something they wrote here and their name is confirmed."
+                    : verified
+                      ? `You made sure it's really ${member.nickname || member.name} you're writing to.`
+                      : `Make sure it's really ${member.nickname || member.name} you're writing to.`
             }
             mark={verified && <VerifiedBadge identity={identity} contacts={screen.contacts} />}
           >
@@ -1815,7 +1848,7 @@ export function MemberCard({
         )}
         {!self && between}
         {verifying && (
-          <VerifyDialog client={client} identity={identity} name={name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
+          <VerifyDialog client={client} identity={identity} name={member.nickname || member.name} contacts={screen.contacts} onClose={() => setVerifying(false)} />
         )}
         {timedOut && <Notice kind="warning" still>Timed out until {time(member.timeoutUntil)}</Notice>}
         {member.unverified && (

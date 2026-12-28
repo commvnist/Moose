@@ -520,13 +520,16 @@ async fn a_new_password_from_a_signed_in_device_counts_after_three_days() {
     assert_eq!(asked.status, 200, "{:?}", asked.body);
     let days = asked.body["due"].as_i64().unwrap() - asked.body["at"].as_i64().unwrap();
     assert_eq!(days, 3 * 86_400);
-    // Every other device hears, one of 0.15.2 as of a changed password.
+    // Every other device hears, and none of a changed password: also not by
+    // what 0.17.2 wrote for one that waits.
+    a.sql(
+        "INSERT INTO account_notices (name, kind, session, asked)
+         VALUES ('owner', 'password', '\\x01', true)",
+    )
+    .await;
     let told = http.get_as("/v1/account/notices", &a.laptop).await.body;
     assert_eq!(told["request"]["device_key"], json!(key(&a.phone_key)));
-    let changed = notices(http, &a.laptop, "password").await;
-    assert_eq!(changed.len(), 1);
-    assert_eq!(changed[0]["asked"], true);
-    assert!(notices(http, &a.phone, "password").await.is_empty());
+    assert!(notices(http, &a.laptop, "password").await.is_empty());
 
     let due = async || {
         let _ = password_login(http, "owner", "no").await;
@@ -554,7 +557,6 @@ async fn a_new_password_from_a_signed_in_device_counts_after_three_days() {
     assert_eq!((a.me(&a.phone).await, a.me(&a.laptop).await), (200, 200));
     let changed = notices(http, &a.laptop, "password").await;
     assert_eq!(changed.len(), 1);
-    assert_eq!(changed[0]["asked"], Value::Null);
     // Somebody else may have held the phone as it asked.
     assert_eq!(notices(http, &a.phone, "password").await.len(), 1);
     let wrapped: Vec<u8> = a
@@ -614,8 +616,6 @@ async fn whoever_has_a_way_in_drops_a_password_that_waits() {
             }
         }
         assert!(!a.waits().await, "{way}");
-        let left = "SELECT count(*) FROM account_notices WHERE asked";
-        assert_eq!(a.read::<i64>(left).await, 0, "{way}");
     }
 }
 
@@ -1059,8 +1059,6 @@ async fn what_the_version_before_did_counts_for_a_password_that_waits() {
         }
         a.server = a.server.restart_with(|_| {}).await;
         assert_eq!(a.waits().await, waits, "{done:?}");
-        let told = notices(&a.http, &a.laptop, "password").await.len();
-        assert_eq!(told, usize::from(waits), "{done:?}");
     }
 
     for table in ["removed_devices", "signed_out_devices"] {

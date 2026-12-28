@@ -136,7 +136,7 @@ pub enum CopiedFile {
 /// doesn't know it delete the row.
 macro_rules! lacked {
     () => {
-        "removed AND message IS NOT NULL AND NOT doomed"
+        "removed AND message > 0 AND NOT doomed"
     };
 }
 pub(crate) use lacked;
@@ -633,11 +633,12 @@ impl Media {
         .await
         .map_err(ServerError::from)?;
         if attached.len() != blobs.len() {
-            return Err(ApiError::new(
+            let mut missing = ApiError::new(
                 ErrorCode::NotFound,
                 "A file didn't finish uploading. Attach it again.",
-            )
-            .into());
+            );
+            missing.files_missing = true;
+            return Err(missing.into());
         }
         Ok(attached.iter().map(|size| *size as u64).sum())
     }
@@ -809,7 +810,7 @@ impl Media {
         if let Some(space) = space {
             let named: Option<Vec<u8>> = sqlx::query_scalar(
                 "SELECT id FROM blobs WHERE id IN ($1, $3) AND space = $4 AND read_hash = $2
-                   AND complete AND NOT doomed AND message IS NOT NULL",
+                   AND complete AND NOT doomed AND message > 0",
             )
             .bind(id)
             .bind(read_hash.as_slice())
@@ -825,7 +826,7 @@ impl Media {
             "SELECT b.space = 0 OR coalesce(s.landed, false)
              FROM blobs b LEFT JOIN spaces s ON s.id = b.space
              WHERE b.id = $1 AND b.read_hash = $2
-               AND b.complete AND NOT b.doomed AND b.message IS NOT NULL",
+               AND b.complete AND NOT b.doomed AND b.message > 0",
         )
         .bind(id)
         .bind(read_hash.as_slice())
@@ -844,7 +845,7 @@ impl Media {
             "SELECT b.id, s.landed FROM spaces s, LATERAL (
                  SELECT id FROM blobs
                  WHERE id = substr(sha256($3 || int8send(s.id) || $1), 1, 16) AND read_hash = $2
-                   AND complete AND NOT doomed AND message IS NOT NULL OFFSET 0) b
+                   AND complete AND NOT doomed AND message > 0 OFFSET 0) b
              WHERE s.moved_from IS NOT NULL ORDER BY s.landed DESC LIMIT 1",
         )
         .bind(id)
@@ -927,7 +928,7 @@ impl Media {
         let not_found = || status(StatusCode::NOT_FOUND, "That file isn't available.");
         let kept: Result<Option<(Vec<u8>, bool)>, _> = sqlx::query_as(
             "SELECT id, complete FROM blobs WHERE id IN ($1, $3) AND space = $2
-               AND (complete OR removed) AND NOT doomed AND message IS NOT NULL",
+               AND (complete OR removed) AND NOT doomed AND message > 0",
         )
         .bind(id.as_slice())
         .bind(i(space))

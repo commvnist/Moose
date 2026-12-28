@@ -4,7 +4,7 @@
 
 import { test, expect } from "@playwright/test";
 import type { ChatMessage } from "../src/protocol";
-import { pinned, repliesOf, replyCount, takesNaming } from "../src/threads";
+import { pinned, repliesOf, repliesSaid, replyCounts, takesNaming } from "../src/threads";
 import { Listing } from "../src/log/listing";
 import { watchConsole } from "./console";
 
@@ -33,8 +33,31 @@ test("a reply shows under its root only while the root's hash is the one the rep
   const swapped = message(1, { text: "another", hash: "other" });
   const after = [swapped, reply, message(3)];
   expect(repliesOf(swapped, after)).toEqual([]);
-  expect(replyCount(swapped, after)).toBe(0);
+  expect(replyCounts(after).has(1)).toBe(false);
   expect(channel(after)).toEqual([1, 3]);
+});
+
+test("a thread stays under its message where another took its number", () => {
+  const [other, root] = [message(3, { hash: "k3" }), message(3.5, { hash: "h3" })];
+  const list = [other, root, message(4, { thread: { id: 3, hash: "h3" } })];
+  expect(repliesOf(root, list).map((m) => m.id)).toEqual([4]);
+  expect(replyCounts(list).has(3)).toBe(false);
+});
+
+test("a thread's replies are counted by what is here, never by reactions and edits its server counts too", () => {
+  const thread = { id: 1, hash: "h1" };
+  const counted = (replies: number, lastReply: number) => message(1, { replies, lastReply, lastReplyAt: 50 });
+  const at = (id: number, more: object) => message(id, { serverTime: id * 10, ...more });
+  const here = [at(2, { thread }), at(3, { thread }), at(4, { reaction: { target: 2, emoji: "x", custom: null, remove: false } }), at(5, { edit: { target: 3, text: "y" } } as object)];
+  const said = (list: ReturnType<typeof message>[]) => repliesSaid(replyCounts(list).get(1), "Has replies");
+  expect(said([message(1)])).toBe("");
+  expect(said([message(1), at(2, { thread })])).toBe("1 reply");
+  // Two replies, a reaction and an edit are the four it counts.
+  expect(said([counted(4, 5), ...here])).toBe("2 replies");
+  expect(said([counted(3, 5), at(2, { thread })])).toBe("1+ replies");
+  expect(said([counted(3, 5)])).toBe("Has replies");
+  // What came after it counted stands for none that it did.
+  expect(said([counted(3, 2), at(2, { thread }), at(3, { thread }), at(4, { thread })])).toBe("3+ replies");
 });
 
 test("a pin shows its message only while the hash matches", () => {

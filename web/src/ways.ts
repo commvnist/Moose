@@ -8,8 +8,10 @@
 //
 // A door is never logged, and no error's text holds one.
 
+import { mayOpen, mayStore, saysFull, tore } from "./disk";
 import { behindDoor, isDoor, originOf, serverName, splitDoor } from "./links";
 import { MOST_REFUSED, QUIET_MS } from "./refusal";
+import { begun, turnOn } from "./turns";
 
 /// What is kept of a server: its door, and whether it is private, so that
 /// links to it need the door.
@@ -103,32 +105,40 @@ const DB = "moose-door";
 /// How long the browser may take over it.
 const KEPT_MS = 5_000;
 
-function kept<T>(act: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
+function kept<T>(mode: IDBTransactionMode, act: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
   return new Promise((resolve) => {
     // Nothing is asked of this server before this is known.
     setTimeout(() => resolve(null), KEPT_MS);
-    let open: IDBOpenDBRequest;
-    try {
-      open = indexedDB.open(DB, 1);
-    } catch {
-      return resolve(null);
-    }
-    open.onupgradeneeded = () => open.result.createObjectStore("ways");
-    // Without storage, as in some private windows, the browser's cookie does.
-    open.onerror = () => resolve(null);
-    open.onsuccess = () => {
-      const tx = open.result.transaction("ways", "readwrite");
-      const asked = act(tx.objectStore("ways"));
-      tx.oncomplete = () => resolve(asked.result);
-      tx.onerror = tx.onabort = () => resolve(null);
-      open.result.onversionchange = () => open.result.close();
-      void Promise.resolve().then(() => open.result.close());
+    const open = () => {
+      const opening = indexedDB.open(DB, 1);
+      opening.onupgradeneeded = () => opening.result.createObjectStore("ways");
+      // Without storage, as in some private windows, the browser's cookie does.
+      opening.onerror = () => resolve(null);
+      opening.onsuccess = () => {
+        const db = opening.result;
+        db.onversionchange = () => db.close();
+        turnOn(DB)
+          .then((turn) => {
+            const tx = begun(turn, () => db.transaction("ways", mode), () => resolve(null));
+            const asked = act(tx.objectStore("ways"));
+            tx.oncomplete = () => resolve(asked.result);
+            tx.onerror = tx.onabort = () => {
+              if (saysFull(tx.error)) tore();
+              resolve(null);
+            };
+          })
+          .catch(() => resolve(null))
+          .finally(() => db.close());
+      };
     };
+    (mode === "readonly" ? mayOpen() : mayStore())
+      .then(open)
+      .catch(() => resolve(null));
   });
 }
 
 const own = location.host;
-const loaded = kept<KeptWay | undefined>((ways) => ways.get(own)).then((way) => way && takeKept(own, way));
+const loaded = kept<KeptWay | undefined>("readonly", (ways) => ways.get(own)).then((way) => way && takeKept(own, way));
 
 function takeKept(host: string, way: Partial<KeptWay>) {
   const w = wayTo(host);
@@ -147,7 +157,7 @@ export function otherWays(): Record<string, KeptWay> {
 
 async function keep(host: string) {
   const { door, hidden } = wayTo(host);
-  if (host === own && door) await kept((ways) => ways.put({ door, hidden } satisfies KeptWay, own));
+  if (host === own && door) await kept("readwrite", (ways) => ways.put({ door, hidden } satisfies KeptWay, own));
   home.changed(host);
 }
 
@@ -266,7 +276,7 @@ export async function offer(host: string, door: string) {
   w.askedAt = w.lookedAt = 0;
   w.shutOut = false;
   // Kept at once where there is none to lose, so that a reload has it.
-  if (!w.door && host === own) await kept((ways) => ways.put({ door, hidden: false } satisfies KeptWay, own));
+  if (!w.door && host === own) await kept("readwrite", (ways) => ways.put({ door, hidden: false } satisfies KeptWay, own));
 }
 
 /// Takes a door the account's list or a friend has for `host`: older than

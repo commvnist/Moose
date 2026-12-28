@@ -7,6 +7,7 @@
 //! with. To look at one again:
 //!   MOOSE_CHAOS_SEED=7 MOOSE_CHAOS_MARK=... MOOSE_CHAOS_STORY="say:1:2:3:0 ..." cargo test --test chaos told_again -- --ignored --nocapture
 //! Many seeds: MOOSE_CHAOS_SEEDS=1..200 cargo test --test chaos many_seeds -- --ignored --nocapture
+//! With MOOSE_CHAOS_TRACE=1, all that each device asks and is told is printed.
 //! The mark says which story it was: with it a repeat runs only if the seed
 //! still tells the same.
 //!
@@ -21,6 +22,8 @@ mod breaker;
 mod clock;
 #[path = "chaos/device.rs"]
 mod device;
+#[path = "chaos/follow.rs"]
+mod follow;
 #[path = "chaos/host.rs"]
 mod host;
 #[path = "chaos/restore.rs"]
@@ -117,6 +120,8 @@ async fn told(seed: u64, steps: &[Step]) -> Ended {
     if wrong.is_empty() {
         wrong.extend(world.idle().await);
     }
+    // What was found as things happened, since the check.
+    wrong.append(&mut world.wrong);
     let lines = log.text();
     let bad = lines
         .lines()
@@ -156,7 +161,6 @@ fn explained(line: &str) -> bool {
         "PoolTimedOut",
         "PoolClosed",
         "clock went more",
-        "the hub refused a relayed",
     ]
     .iter()
     .any(|part| line.contains(part))
@@ -201,7 +205,7 @@ async fn shortened(seed: u64, steps: Vec<Step>, what: &str) -> Vec<Step> {
 
 /// What a failure is about, without who and which.
 fn kind(wrong: &str) -> String {
-    const KINDS: [&str; 17] = [
+    const KINDS: [&str; 20] = [
         "twice",
         "locked out",
         "otherwise than",
@@ -218,6 +222,9 @@ fn kind(wrong: &str) -> String {
         "isn't signed in",
         "the server logs",
         "lacks changes",
+        "lacks keys",
+        "lacks names",
+        "to be woken",
         " shows ",
     ];
     KINDS
@@ -360,6 +367,12 @@ async fn a_hundred_conversations_outlive_a_split() {
 async fn people_go_on_with_a_server_put_back_to_a_backup() {
     let _turn = TURN.lock().await;
     clock_moves();
+    // Somebody uses a right there that they lost since the backup.
+    let foul = seeds("1..21").map(|seed| {
+        let (kind, leaves) = (seed / 2 % restore::FOUL.len() as u64, seed % 2);
+        let steps = format!("talk:0:0:1:60000 foul:{kind}:{leaves}:{seed}:1000");
+        (seed, story::read(&steps))
+    });
     // A copy of the disk that is older than many texts in one channel: unless
     // the owner's word for it counts, nobody reads anybody afterwards.
     let unsaid = "talk:0:0:1:60000 backup:0:0:0:500 burst:0:0:0:3000 burst:1:0:0:3000 \
@@ -379,7 +392,12 @@ async fn people_go_on_with_a_server_put_back_to_a_backup() {
         steps.extend(story::draw(seed + 2000, 4));
         (seed, steps)
     });
-    all_hold(std::iter::once((1, story::read(unsaid))).chain(drawn)).await;
+    all_hold(
+        std::iter::once((1, story::read(unsaid)))
+            .chain(foul)
+            .chain(drawn),
+    )
+    .await;
 }
 
 /// Members with a changed app, one and two, break a channel's encryption or

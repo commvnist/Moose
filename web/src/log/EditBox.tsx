@@ -2,6 +2,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Shown } from "../rich";
+import { saying } from "../drafts";
 import { useMentions } from "../mentions";
 import { useLinkPreviews } from "../previews";
 import type { LinkPreview } from "../protocol";
@@ -9,15 +10,19 @@ import { FormEnd } from "../ui/FormEnd";
 import { Notice, say } from "../ui/Notice";
 import { useMentionOptions } from "./writing";
 import { MentionPicker } from "./MentionPicker";
+import { tooLong, TooLong } from "./TooLong";
 
 /// Opens with the edit that wasn't taken, where there is one, and why, or with
-/// `left`, what was in it when its channel was left.
+/// `left`, what was in it when its channel was left. `began`: what the message
+/// said as that was begun (drafts.ts `saying`); one that says something else by
+/// now shows it, as saving replaces it.
 /// `asked`: the person opened it; `onDone`: the edit was taken; `onTyped`: what
 /// is in the field, null while that is what the message says.
 export function EditBox({
   shown,
   asked,
   left,
+  began,
   onTyped,
   onSave,
   onDone,
@@ -26,7 +31,8 @@ export function EditBox({
   shown: Shown;
   asked: boolean;
   left: string | undefined;
-  onTyped: (text: string | null) => void;
+  began: number | undefined;
+  onTyped: (text: string | null, began: number) => void;
   onSave: (text: string, previews: LinkPreview[]) => Promise<void>;
   onDone: () => void;
   onCancel: () => void;
@@ -34,6 +40,7 @@ export function EditBox({
   const { unsaved } = shown.message;
   const options = useMentionOptions();
   const [draft, setDraft] = useState("");
+  const [from] = useState(() => (left === undefined ? undefined : began) ?? saying(shown.text));
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const mentions = useMentions(draft, setDraft, options);
@@ -60,11 +67,12 @@ export function EditBox({
     // Not before the message's words are in it.
     if (!placed.current) return;
     const text = mentions.sent(draft.trim());
-    onTyped(text && text !== shown.text.trim() ? text : null);
+    onTyped(text && text !== shown.text.trim() ? text : null, from);
   }, [draft]);
+  const over = tooLong(draft);
   const save = () => {
     const text = draft.trim();
-    if (!text || saving) return;
+    if (!text || saving || over > 0) return;
     setSaving(true);
     setProblem(null);
     onSave(mentions.sent(text), previewsFor(text))
@@ -79,9 +87,11 @@ export function EditBox({
       })
       .finally(() => setSaving(false));
   };
+  const changed = !saving && saying(shown.text) !== from && shown.text.trim() !== mentions.sent(draft.trim());
   return (
     <form
       className="edit-box"
+      data-kept
       onSubmit={(e) => {
         e.preventDefault();
         save();
@@ -99,7 +109,7 @@ export function EditBox({
         onSelect={(e) => mentions.track(e.currentTarget)}
         onKeyDown={(e) => {
           if (mentions.onKey(e)) return;
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+          if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             save();
           } else if (e.key === "Escape") {
@@ -109,16 +119,23 @@ export function EditBox({
           }
         }}
         rows={1}
-        maxLength={4000}
+        aria-invalid={over > 0 || undefined}
         aria-label="Edit your message"
         aria-autocomplete="list"
         aria-controls={mentions.open ? "edit-mentions" : undefined}
         aria-activedescendant={mentions.open ? `edit-mention-${mentions.index}` : undefined}
       />
+      {changed && (
+        <Notice kind="warning">
+          This message was changed since you began. Saving replaces what it says now:{" "}
+          <span className="says-now" dir="auto">{mentions.named(shown.text)}</span>
+        </Notice>
+      )}
+      <TooLong by={over} />
       {problem && <Notice kind="error">{problem}</Notice>}
       <div className="row-end">
         <span className="muted edit-keys">Enter saves, Esc cancels</span>
-        <FormEnd action="Save" disabled={!draft.trim() || saving} onCancel={onCancel} />
+        <FormEnd action="Save" disabled={!draft.trim() || saving || over > 0} onCancel={onCancel} />
       </div>
     </form>
   );

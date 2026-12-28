@@ -279,10 +279,12 @@ pub async fn post(
                     SELECT 1 FROM inbox_contacts c WHERE c.name = $1 AND c.identity = i.sender
                     AND (c.until IS NULL OR c.until > now()))),
                 count(*)
-         FROM inbox_items i WHERE i.recipient = $1 AND NOT i.deleted",
+         FROM inbox_items i WHERE i.recipient = $1 AND NOT i.deleted
+           AND i.received_at >= now() - make_interval(days => $3)",
     )
     .bind(&name)
     .bind(sender.as_bytes().as_slice())
+    .bind(KEEP_DAYS)
     .fetch_one(&mut *tx)
     .await?;
     if from_sender >= WAITING_PER_SENDER {

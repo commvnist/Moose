@@ -11,7 +11,8 @@ export default defineConfig({
   testDir: "tests",
   testMatch: "*.spec.ts",
   timeout: 120_000,
-  workers: 1,
+  // move.spec.ts: a test at a time on each of its disks.
+  workers: (process.env.MOOSE_SMALL_DISK ?? "").split(":").length,
   reporter: "list",
   webServer: [
     {

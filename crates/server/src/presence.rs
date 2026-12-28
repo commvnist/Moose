@@ -184,6 +184,12 @@ impl Drop for Connected {
     }
 }
 
+/// Whether `identity` is connected to this process, and members may know.
+fn is_shown_here(app: &App, identity: &PublicKey) -> bool {
+    let all = app.presence.lock().expect("presence lock");
+    all.get(identity).is_some_and(Here::shown)
+}
+
 /// Tells the members, connected to this process, of the community and of
 /// every conversation that `identity` belongs to that it came online or
 /// went offline, but where it appears offline. The community's members
@@ -191,6 +197,13 @@ impl Drop for Connected {
 pub(crate) async fn announce(app: &App, identity: PublicKey, online: bool) {
     let hides = status::hides(app, &identity).await;
     for space in status::hosted(app, &identity).await {
+        app.events.room().await;
+        // Meanwhile it may have come or gone again, which is told by itself:
+        // this, told later, would be what members go on seeing. What Valkey
+        // announces comes one after the other.
+        if app.bus.is_none() && is_shown_here(app, &identity) != online {
+            return;
+        }
         tell(app, &space, identity, online, hides, false).await;
     }
 }

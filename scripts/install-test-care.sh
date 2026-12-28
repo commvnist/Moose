@@ -616,9 +616,12 @@ says_clock 'jumped by 8 days on 19 Dec 2026 at 05:00 UTC, or the server was off 
 check "doctor tells of a clock that jumped, and what to do" "(PATH='$WORK/stand-in:$PATH'; doctor_says ' ! .*clock jumped by 8 days') && grep -q 'timedatectl set-ntp true' '$WORK/out'"
 says_clock ok
 check "and says nothing of one that didn't" "(PATH='$WORK/stand-in:$PATH'; doctor_says 'The database answers') && ! grep -q 'server.s clock' '$WORK/out'"
+says_indexes() { printf '#!/bin/sh\ncase "$*" in *" moosed status") echo "version: 99.7.0"; echo "database: ok"; echo "indexes: %s"; exit ;; esac\nexec "%s" "$@"\n' "$1" "$docker" > "$WORK/stand-in/docker"; }
+says_indexes '1 not built yet: the disk had too little room, or the database stopped meanwhile'
+check "doctor tells of an index that waits to be built" "(PATH='$WORK/stand-in:$PATH'; doctor_says ' ! .*indexes of its database: 1 not built')"
 # And what it says itself, where the server under test has that line.
 if grep -q '"clock"' crates/server/src/health.rs; then
-    docker exec moose-postgres-1 psql -U moose -qc "INSERT INTO server_settings (name, value) SELECT 'expiry_clock', convert_to(json_build_object('at', n, 'held_since', NULL, 'rest', json_build_object('by', 691200, 'on', n, 'ran', 0))::text, 'UTF8') FROM (SELECT extract(epoch FROM now())::bigint AS n) AS t ON CONFLICT (name) DO UPDATE SET value = excluded.value"
+    docker exec moose-postgres-1 psql -U moose -qc "INSERT INTO server_settings (name, value) SELECT 'expiry_clock', convert_to(json_build_object('at', n, 'rest', json_build_object('by', 691200, 'on', n, 'ran', 0))::text, 'UTF8') FROM (SELECT extract(epoch FROM now())::bigint AS n) AS t ON CONFLICT (name) DO UPDATE SET value = excluded.value"
     check "it tells of what the server itself says of a jump" "doctor_says ' ! The server.s clock jumped by 8 days on .* UTC'"
 fi
 
@@ -637,4 +640,4 @@ check "a power cut brings back no readable backup that was encrypted" none_reada
 does_here uninstall
 check "uninstall takes away what runs at night, each minute and at a start" "! ls /etc/cron.d/moose-* /etc/systemd/system/moose-* 2>/dev/null | grep ."
 
-ends_well care 110 111
+ends_well care 111 112

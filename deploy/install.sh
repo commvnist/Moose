@@ -541,8 +541,8 @@ free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4
 # nothing, and nothing else would say so.
 name_unknown_settings() { # name_unknown_settings <the folder .env is in>
     local known name plain meant k
-    # A version from before private mode doesn't name its settings, which wait.
-    known="$({ grep -ho '\${MOOSE_[A-Z0-9_]*' "$1"/*.yaml | cut -c 3-; printf 'MOOSE_%s\n' DOOR DOOR_BEFORE DOOR_UNDONE PRIVATE BACKUP_TIME BACKUP_WEEKS UPDATE_DAYS; } | sort -u)"
+    # Those that only this script reads.
+    known="$({ grep -ho '\${MOOSE_[A-Z0-9_]*' "$1"/*.yaml | cut -c 3-; printf 'MOOSE_%s\n' DOOR_UNDONE BACKUP_TIME BACKUP_WEEKS UPDATE_DAYS; } | sort -u)"
     sed -n 's/^\(MOOSE_[A-Za-z0-9_]*\)=.*/\1/p' "$1/.env" | sort -u | while read -r name; do
         ! printf '%s\n' "$known" | grep -qx "$name" || continue
         plain="$(printf '%s' "$name" | tr -d _ | tr '[:lower:]' '[:upper:]')"
@@ -570,7 +570,6 @@ check_settings() {
 check_door() { # check_door <the folder .env is in>
     local before
     check_shared "$1"
-    knows_door "$1" || return 0
     is_door "$(setting MOOSE_DOOR "$1/.env")" || fail "MOOSE_DOOR in .env isn't 32 characters of 0-9 and a-f. It is the secret in this server's links, so put back what it was$([ ! -f "$GOOD/.env" ] || printf '; %s has it as it last worked' "$GOOD/.env"). $SAFE"
     before="$(setting MOOSE_DOOR_BEFORE "$1/.env")"
     [ -z "$before" ] || is_door "$before" || fail "MOOSE_DOOR_BEFORE in .env isn't 32 characters of 0-9 and a-f. Put back what it was, or take the line out. $SAFE"
@@ -594,10 +593,8 @@ say_unshared() {
     say "   sudo $MOOSE set MOOSE_CALLS_ON_443=yes"
 }
 
-# Whether the version whose files a folder has knows private mode.
-knows_door() { grep -qs MOOSE_DOOR "$1/Caddyfile"; } # knows_door <folder>
 # Whether strangers get an empty page from what a folder has.
-hides() { knows_door "$1" && [ "$(setting MOOSE_PRIVATE "$1/.env")" = true ]; } # hides <folder>
+hides() { [ "$(setting MOOSE_PRIVATE "$1/.env")" = true ]; } # hides <folder>
 
 # ---- Addresses and ports ----
 
@@ -820,12 +817,8 @@ say_https() { # say_https <domain>: what https_now or wait_https found
 
 # Everything is put in next/ first, and checked there.
 
-# Whether an image is of a release: one this script loaded, or named as
-# releases before 0.9.0 were to be published.
-is_release_image() {
-    case "$1" in moose-release:* | ghcr.io/commvnist/moose | ghcr.io/commvnist/moose[:@]*) return 0 ;; esac
-    return 1
-}
+# Whether an image is of a release: one this script loaded.
+is_release_image() { case "$1" in moose-release:*) ;; *) return 1 ;; esac; }
 
 # Stops unless it's plain what the server is to run: the signed releases, or
 # what its owner built, which nothing here can check, so they have to name it.
@@ -941,12 +934,8 @@ refuse_older() { # refuse_older <the newest version that ran here, or nothing if
 # release ("an unknown version") don't count.
 newest_of() { grep -x '[0-9][0-9.]*' | sort -V | tail -n 1; }
 
-# What files say a version is, a line each: 0.8.1 ended its own without a
-# newline. One that isn't there says nothing.
-versions_in() { # versions_in <file>...
-    local f
-    for f in "$@"; do [ ! -f "$f" ] || { cat "$f"; echo; }; done
-}
+# What files say a version is, a line each. One that isn't there says nothing.
+versions_in() { cat "$@" 2>/dev/null || :; } # versions_in <file>...
 
 size_of() { sed -n "s/^size \([0-9][0-9]*\) $1\$/\1/p" "$NEXT/RELEASE" 2>/dev/null || :; } # size_of <file of the release>: in bytes
 
@@ -958,7 +947,7 @@ fetch() { # fetch <name>
         cp "$SOURCE/$1" "$NEXT/$1.new" 2>/dev/null || fail "Couldn't copy $1 from $SOURCE to $NEXT. $SAFE"
     else
         sum="$(awk -v f="$1" 'substr($0, 65) == "  " f { print $1 }' "$NEXT/SHA256SUMS")"
-        [ -n "$sum" ] || fail "The release at $FROM has no $1, so it can't be installed this way, as those before 0.9.0 can't. If a newer one is on its way, run this again later. $SAFE"
+        [ -n "$sum" ] || fail "The release at $FROM has no $1, so it can't be installed this way. If a newer one is on its way, run this again later. $SAFE"
         size="$(size_of "$1")"
         download "$1" "$NEXT/$1.new" "${size:-1000000}"
         [ "$(sha256sum < "$NEXT/$1.new" | cut -d ' ' -f 1)" = "$sum" ] || not_the_signed "$1"
@@ -996,11 +985,10 @@ get_newest() { # get_newest [<the newest version that ran here>]
 }
 
 # Has that script go on, if it isn't the one that runs. It is told 2: what
-# next/ has of a release is checked. A script from before 0.9.0 says 1, and
-# checked nothing.
+# next/ has of a release is checked.
 is_handed_over() { [ "${MOOSE_HANDED_OVER:-}" = 2 ]; }
 hand_over() { # hand_over <command> [<argument>...]
-    [ "${MOOSE_HANDED_OVER:-}" = 1 ] || ! cmp -s "$NEXT/install.sh" "$0" || return 0
+    ! cmp -s "$NEXT/install.sh" "$0" || return 0
     [ -z "$IMAGE" ] || export MOOSE_IMAGE="$IMAGE"
     if [ -n "$BACKUP_KEY" ]; then
         # Through a pipe: others can read an argument, and a file stays on
@@ -1082,8 +1070,8 @@ renew_age() {
 }
 
 # Gets age if it isn't there or doesn't run: from the server image on this
-# machine, or else, as a server held at a version before 0.10.0 or a new
-# machine has none with it, from the signed release this script is part of.
+# machine, or else, as a new machine has none, from the signed release this
+# script is part of.
 ensure_age() {
     ! age_works || return 0
     doing "Getting age, which encrypts backups and opens them"
@@ -1734,7 +1722,6 @@ go_back() { # go_back <domain>
 keep_door() {
     local made is before
     KEPT=""
-    knows_door "$GOOD" || return 0
     made="$(setting MOOSE_DOOR)" is="$(setting MOOSE_DOOR "$GOOD/.env")" before="$(setting MOOSE_DOOR_BEFORE "$GOOD/.env")"
     is_door "$made" && is_door "$is" && [ "$made" != "$is" ] && [ "$(setting MOOSE_DOOR_BEFORE)" = "$is" ] || return 0
     case "$before" in
@@ -2016,19 +2003,14 @@ recover() {
 # undid it may be the nightly backup, which nobody watches, so each command says
 # it until the owner decides.
 say_shown() {
-    local hide
     [ -f "$DIR/.shown" ] || return 0
     if hides "$DIR"; then rm -f "${DIR:?}/.shown" 2>/dev/null || :; return 0; fi
-    hide="private on"
-    # A version from before private mode, which a rollback brought: the next
-    # one hides it by itself.
-    knows_door "$DIR" || hide="update --newest"
-    warn "STRANGERS CAN SEE THIS SERVER. The change that was to hide it was cut off half way ($(cat "$DIR/.shown" 2>/dev/null)) and is undone. To hide it: sudo $MOOSE $hide. To leave it so: sudo $MOOSE private off"
+    warn "STRANGERS CAN SEE THIS SERVER. The change that was to hide it was cut off half way ($(cat "$DIR/.shown" 2>/dev/null)) and is undone. To hide it: sudo $MOOSE private on. To leave it so: sudo $MOOSE private off"
 }
 
 # Whoever made another link because one got out may take that one for ended. So
 # each command says that it isn't, until the links are changed again.
-is_undone() { knows_door "$DIR" && [ "$(setting MOOSE_DOOR_UNDONE)" = true ] && [ -n "$(setting MOOSE_DOOR_BEFORE)" ]; }
+is_undone() { [ "$(setting MOOSE_DOOR_UNDONE)" = true ] && [ -n "$(setting MOOSE_DOOR_BEFORE)" ]; }
 undone_link() {
     printf '%s' "The new link was undone. The link from before is still the one that counts, and both work. If that one got out: sudo $MOOSE private new-link, which makes the new one count and shuts nobody out, and once your people have opened the app: sudo $MOOSE private forget-old. If it didn't, forget-old alone ends the new one."
 }
@@ -2537,7 +2519,6 @@ open_backup() { # open_backup <the backup's folder>
         [ -z "$KEY_FILE" ] || fail "You named a key, but $1 isn't encrypted, so it isn't a backup that this key was made for. If it is the one you mean, give the command without --key-file. $SAFE"
         SETTINGS="$(cat "$1/.env")"
     fi
-    [ -n "$(backup_setting MOOSE_DOMAIN)" ] || fail "The backup $1 is from 0.7.0 or earlier, or its .env was changed: it doesn't name its server as MOOSE_DOMAIN. This version can't read such a backup. $SAFE"
     is_domain "$(backup_setting MOOSE_DOMAIN)" || fail "What the backup $1 has as MOOSE_DOMAIN isn't a domain name. $SAFE"
     ! is_encrypted "$1" || return 0
     if has_key; then
@@ -3008,9 +2989,7 @@ update() { # update [--newest] [--releases]
             : > "$NEXT/.newest"
         fi
         if is_held; then refuse_while_held; else
-            # A script from before 0.9.0 takes an update after a rollback no
-            # further than --newest says.
-            choose_software "$(setting MOOSE_IMAGE "$NEXT/.env")" "$MOOSE update ${MOOSE_HANDED_OVER:+--newest }--releases"
+            choose_software "$(setting MOOSE_IMAGE "$NEXT/.env")" "$MOOSE update --releases"
             doing "Fetching the newest version"
             if [ -n "$nightly" ]; then get_waited; else
             # Asked again, as Docker may have been too busy to tell when the
@@ -3126,14 +3105,13 @@ prepare_version() { # prepare_version <backup>
 
 need_key_file() { [ "$1" -gt 1 ] || fail "--key-file takes the name of the file with the backup's key after it (- to read the key from standard input). Nothing was changed."; }
 
-rollback() { # rollback [<backup>] [--with-data] [--yes] [--visible] [--key-file <file>]
-    local from with_data yes visible domain was shown
-    from="" with_data="" yes="" visible="" shown=""
+rollback() { # rollback [<backup>] [--with-data] [--yes] [--key-file <file>]
+    local from with_data yes domain was
+    from="" with_data="" yes=""
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --with-data) with_data=1 ;;
             --yes) yes=1 ;;
-            --visible) visible=1 ;;
             --key-file) need_key_file "$#"; KEY_FILE="$2"; shift ;;
             *) from="$(basename "$1")" ;;
         esac
@@ -3153,10 +3131,8 @@ rollback() { # rollback [<backup>] [--with-data] [--yes] [--visible] [--key-file
     fi
     backups | grep -qxF "$from" || no_such_backup "$from"
     was="$(cat "$GOOD/version")"
-    if hides "$DIR" && ! knows_door "$DIR/backups/$from"; then
-        [ -n "$visible" ] || fail "$(cat "$DIR/backups/$from/version" 2>/dev/null || echo "That version") has no private mode: strangers would see this server, and webhooks and bots on addresses with its secret would stop. To go back all the same: sudo $MOOSE rollback $from${with_data:+ --with-data} --visible. $SAFE"
-        shown=1
-    fi
+    # As backups from before private mode are.
+    ! hides "$DIR" || grep -qs MOOSE_DOOR "$DIR/backups/$from/Caddyfile" || fail "The version of the backup $from has no private mode, so strangers would see this server. To go back to it all the same, first: sudo $MOOSE private off. $SAFE"
     if [ -n "$with_data" ]; then
         # The settings stay those of now: only its key and database are used.
         check_plain "$DIR/backups/$from"
@@ -3182,10 +3158,6 @@ rollback() { # rollback [<backup>] [--with-data] [--yes] [--visible] [--key-file
     [ -z "$with_data" ] || say_restored "$DIR/backups/$from"
     say ""
     say "Your server runs $TO again, and stays on it until you run: sudo $MOOSE update --newest"
-    [ -z "$shown" ] || say "Until then strangers can see it, and a link with its secret in it only opens the
-front page. Webhooks and bots on addresses with the secret stop until then.
-After it the server is private again: a device that signed in meanwhile needs
-the link then (sudo $MOOSE private link)."
 }
 
 no_such_backup() {
@@ -4171,7 +4143,6 @@ restore() { # restore [latest|<name>|<folder>] [--yes] [--key-file <file>] [--sk
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --yes) yes=1 ;;
-            --visible) ;; # as rollback takes it; a restore needs no such word
             --key-file) need_key_file "$#"; KEY_FILE="$2"; shift ;;
             --skip-dns-check) SKIP_DNS_CHECK=1 ;;
             --releases) to_releases=1 ;;
@@ -4452,7 +4423,7 @@ restore_new() { # restore_new <folder>
     if [ -n "$keeps" ]; then
         take_held "$1" "$(sed -n 3p "$held")"
     fi
-    if ! knows_door "$NEXT" || [ "$(backup_setting MOOSE_PRIVATE)" != true ]; then
+    if [ "$(backup_setting MOOSE_PRIVATE)" != true ]; then
         say "The server won't be private, so strangers will see it. You can hide it once"
         say "this is done: sudo $MOOSE private on"
         say ""
@@ -4783,11 +4754,7 @@ private() { # private [on | off | link | new-link [--now] | forget-old] [--yes] 
     read_tls
     domain="$(setting MOOSE_DOMAIN)" half="" were="$(private_settings)"
     SAFE="Nothing was changed."
-    if [ "$what" = off ] && [ -f "$DIR/.shown" ]; then
-        rm -f "${DIR:?}/.shown"
-        if ! knows_door "$DIR"; then ok "Strangers go on seeing $domain until its next update, which hides it again"; return; fi
-    fi
-    knows_door "$DIR" || fail "This server runs $(cat "$GOOD/version" 2>/dev/null || echo "a version"), which has no private mode. To update it: sudo $MOOSE update$([ ! -f "$DIR/.held" ] || printf ' --newest'). $SAFE"
+    [ "$what" != off ] || rm -f "${DIR:?}/.shown"
     case "$what" in
         '')
             if hides "$DIR"; then
@@ -4948,7 +4915,6 @@ change_private() { # change_private <what to call it> <name> <value>...
     # nightly backup, say.
     begin ${half:+3600}
     [ -n "$half" ] || untouched
-    knows_door "$DIR" || fail "The server went back to a version without private mode meanwhile, so this stops here."
     [ "$(private_settings)" = "$were" ] || fail "Private mode or its links were changed meanwhile, so this stops here. Run it again to go on from there.${half:+ To see the link: sudo $MOOSE private link}"
     keep_domain "$domain"
     need_database
@@ -5217,7 +5183,7 @@ look_at_server() {
     elif [ -n "$out" ]; then attention "It runs version $value, and $out" "To go over to it: sudo $MOOSE update. What is new: $RELEASES"
     elif [ -n "$newest" ] && [ "$(($(date +%s) - $(seconds_of "$(told asked)")))" -lt 259200 ]; then ok "It runs version $value, the newest there was on $(day_of "$(told asked)")"
     else ok "It runs version $value. To see if there's a newer one: sudo $MOOSE update"; fi
-    for name in database conversations valkey calls servers clock; do
+    for name in database conversations valkey calls servers clock indexes; do
         value="$(printf '%s\n' "$said" | sed -n "s/^$name: //p")"
         case "$name/$value" in
             database/ok*) ok "The database answers: ${value#ok, }" ;;
@@ -5233,6 +5199,7 @@ look_at_server() {
                 attention "Other servers yours works with: $value" \
                     "Which, and what to ask their owners: sudo $MOOSE logs | grep 'changed its key'" ;;
             clock/jumped*) attention "The server's clock $value" "If this machine was off for so long and its time is right (to see it: date), there is nothing to do. If not, to have it set itself: sudo timedatectl set-ntp true" ;;
+            indexes/[1-9]*) attention "The server is slower than it could be: indexes of its database: $value" "To have them built: sudo $MOOSE stop, then sudo $MOOSE start. If the disk is nearly full, free some space first." ;;
             valkey/failed*) ! is_healthy "$(container valkey)" || wrong "The server processes can't reach each other: $value" "See: sudo $MOOSE logs valkey" ;;
         esac
     done
@@ -5279,10 +5246,6 @@ look_at_https() { # look_at_https <domain>
 }
 
 look_at_private() { # look_at_private <domain>
-    if ! knows_door "$DIR"; then
-        [ "$(setting MOOSE_PRIVATE)" != true ] || attention "Strangers can see this server: the version it stays on has no private mode" "It is private again with: sudo $MOOSE update --newest"
-        return
-    fi
     if hides "$DIR" && [ "$HTTPS" != no ]; then
         if stranger_sees "$1"; then wrong "Private mode is on, but a stranger can see this server" "To put its rules in use again: sudo $MOOSE start. If another program answers at https://$1, such as a proxy of yours, only it can hide the server."
         else ok "Private mode is on: strangers get an empty page"; fi

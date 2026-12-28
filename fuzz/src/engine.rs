@@ -589,7 +589,7 @@ impl Run {
             epoch,
             envelope: envelope(place, &key, &signed(who, place, &key, bytes)),
             server_time: if self.far {
-                u64::MAX
+                moose_proto::MAX_NUMBER
             } else {
                 self.world.now / 1000
             },
@@ -788,6 +788,7 @@ fn answers(request: &Request, answer: &Answer) -> bool {
             | (Request::GetCommits(_), Answer::Commits(_))
             | (Request::GetWelcome(_), Answer::Welcome(_))
             | (Request::ClaimCommit(_), Answer::CommitLease(_))
+            | (Request::SendCallKeys(_), Answer::CallKeysSent(_))
             | (Request::GetSegments(_), Answer::Segments(_))
             | (Request::GetGroups(_), Answer::Groups(_))
             | (Request::SendMessage(_), Answer::MessageAccepted(_))
@@ -808,6 +809,43 @@ fn answers(request: &Request, answer: &Answer) -> bool {
             | (Request::SetStatus(_), Answer::StatusKept(_))
             | (Request::GetStatuses(_), Answer::Statuses(_))
     )
+}
+
+/// Hands `load` what a member's app saved, by `which`: in a community or a
+/// conversation, in its groups or before it was in any. The engine it gives
+/// goes on with a server and saves again.
+pub fn settled_by(which: u8, load: impl FnOnce(&[u8]) -> Option<Engine>) {
+    let log = if which & 1 == 0 { COMMUNITY } else { GROUP };
+    kept(log, |kept| {
+        let whole = if which & 2 == 0 {
+            &kept.whole
+        } else {
+            &kept.fresh
+        };
+        let Some(engine) = load(whole) else { return };
+        let mut world = World {
+            hub: kept.hub.clone(),
+            sides: vec![Side::new(1, engine)],
+            now: kept.now,
+            set: 0,
+        };
+        world.connect(0);
+        for _ in 0..3 {
+            world.settle(60);
+            world.later(20_000);
+        }
+        let now = world.now;
+        let engine = &mut world.sides[0].engine;
+        if engine.is_member() {
+            reached("a member");
+        }
+        let texts = |e: &Engine| e.queued().len();
+        let mut again =
+            Engine::restore(&engine.snapshot(), HOME).expect("what was saved is restored");
+        assert_eq!(texts(engine), texts(&again), "a text is lost");
+        settles(engine, now);
+        settles(&mut again, now);
+    });
 }
 
 pub fn engine(data: &[u8]) {
@@ -836,7 +874,7 @@ pub fn engine(data: &[u8]) {
             reached("told a message that goes");
         }
         if let Told::Message(message) = event
-            && message.server_time == u64::MAX
+            && message.server_time == moose_proto::MAX_NUMBER
         {
             reached("told a message of a far-off clock");
         }

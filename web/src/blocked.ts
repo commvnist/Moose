@@ -16,17 +16,19 @@ export function blockedKeys(list: BlockedEntry[]): Set<string> {
 }
 
 /// Adds to entries of `list` the keys `members` link to one blocked: the
-/// identity behind a blocked member key, or the member key of a blocked
-/// identity. Answers the entries that gained one, whole.
-export function learnKeys(list: BlockedEntry[], members: { id: string; identity: string }[]): BlockedEntry[] {
+/// identity behind a blocked member key, the member key of a blocked identity,
+/// and those its log says one had before (`earlier`), so that who changes keys
+/// stays blocked. Answers the entries that gained one, whole.
+export function learnKeys(list: BlockedEntry[], members: { id: string; identity: string; earlier?: string[] }[]): BlockedEntry[] {
   const learnt = new Map<string, BlockedEntry>();
-  for (const { id, identity } of members) {
-    if (id === identity) continue;
+  for (const { id, identity, earlier = [] } of members) {
+    const theirs = new Set([id, identity, ...earlier]);
+    if (theirs.size === 1) continue;
     for (const before of list) {
       const e = learnt.get(before.identity) ?? before;
       const keys = keysOfBlocked(e);
-      const missing = keys.includes(id) ? (keys.includes(identity) ? null : identity) : keys.includes(identity) ? id : null;
-      if (missing) learnt.set(e.identity, { ...e, also: [...(e.also ?? []), missing] });
+      const missing = [...theirs].filter((key) => !keys.includes(key));
+      if (missing.length > 0 && missing.length < theirs.size) learnt.set(e.identity, { ...e, also: [...(e.also ?? []), ...missing] });
     }
   }
   return [...learnt.values()];

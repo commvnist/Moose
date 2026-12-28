@@ -22,7 +22,7 @@ pub struct CommandSecret(x25519_dalek::StaticSecret);
 impl CommandSecret {
     pub fn generate() -> Self {
         Self(x25519_dalek::StaticSecret::random_from_rng(
-            rand_core::OsRng,
+            crate::chance::OsRng,
         ))
     }
 

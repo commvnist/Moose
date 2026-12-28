@@ -27,17 +27,22 @@ message PeerRequest {
   uint64 time = 6;        // Unix seconds
 }
 
-// GET /v1/peer/spaces/{space}/log?after={sequence}: entries after
+// GET /v1/peer/spaces/{space}/log?after={sequence}&copy={id}: entries after
 // `sequence` (from the founding entry without it), up to 500, in order;
 // the head now; and the latest attestation of each member that signed one.
 // A server the log named as a member's home at `sequence` but names no
 // longer gets the entries through the one that stopped naming it, with
 // neither head nor attestations, so its replica sees that it is to go.
+// To the server that a failover this copy gave way to moved the
+// conversation to, for its space `copy`, the entries are those of that
+// side, and `undone` what this copy took in their place: put back to a
+// backup, that server may be this one's replica again, and lack both.
 message PeerLog {
   repeated Signed entries = 1;
   Head head = 2;
   repeated AttestationEvent attestations = 3;
   repeated Takeover takeovers = 4;  // as Ready.takeovers
+  repeated Signed undone = 5;
 }
 
 // GET /v1/peer/spaces/{space}/groups: every text channel group of the
@@ -244,6 +249,10 @@ message PeerReplica {
 // nothing; where the old hub refused the failover (`superseded.refused`,
 // the move `entry`), a replica that took the failover or follows its
 // sender is deleted, and other copies are left as they are.
+//
+// With a move by hand as `entry`, to the server that move left, which may have
+// been put back to a backup from before it: taken only as the next entry of its
+// own log. `superseded` isn't set then, and the answer says nothing.
 message PeerFailover {
   string from_domain = 1;
   uint64 from_space = 2;

@@ -183,6 +183,7 @@ pub fn check_lengths(entry: &CommunityEntry, body_bytes: usize) -> Result<(), En
         | C::Timeout(_)
         | C::DeleteMessage(_)
         | C::UpdateIdentity(_)
+        | C::BindIdentity(_)
         | C::ReplicaSet(_)
         | C::LostBranch(_)
         | C::TakeOver(_)

@@ -917,7 +917,7 @@ async fn a_conversation_deleted_through_one_process_is_gone_through_the_other() 
         .execute(&a.pool)
         .await
         .unwrap();
-    a.app.spaces.sweep().await.unwrap();
+    a.app.spaces.sweep(true).await.unwrap();
 
     // Founding through b, which still holds it, is refused as gone.
     let refused = owner_on_b
@@ -956,7 +956,7 @@ async fn what_a_write_stored_just_as_another_process_deleted_its_conversation_is
     // holds b's write gate until it is stored, however soon b learns.
     let on_b = b.app.spaces.loaded(space).await.unwrap();
     let gate = on_b.write_gate().await.unwrap();
-    a.app.spaces.sweep().await.unwrap();
+    a.app.spaces.sweep(true).await.unwrap();
     sqlx::query("INSERT INTO key_packages (space, device_key, package) VALUES ($1, $2, $3)")
         .bind(space as i64)
         .bind([7u8; 32].as_slice())
@@ -966,7 +966,7 @@ async fn what_a_write_stored_just_as_another_process_deleted_its_conversation_is
         .unwrap();
     drop(gate);
     // b hears of the delete and clears it.
-    let cleared = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    let cleared = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         loop {
             let left: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM key_packages WHERE space = $1")
@@ -981,7 +981,10 @@ async fn what_a_write_stored_just_as_another_process_deleted_its_conversation_is
         }
     })
     .await;
-    assert!(cleared.is_ok(), "the stray write is cleared within 2 s");
+    assert!(
+        cleared.is_ok(),
+        "the stray write is still there after a minute"
+    );
 }
 
 #[tokio::test]

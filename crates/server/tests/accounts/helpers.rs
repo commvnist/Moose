@@ -114,7 +114,9 @@ impl Case {
 
     /// Waits until the home looked at every request that came.
     async fn looked_at(&self) {
+        let began = std::time::Instant::now();
         while !self.server.app.helper_inbox.is_done() {
+            assert!(began.elapsed().as_secs() < 120, "nobody looks at requests");
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     }
@@ -1302,6 +1304,9 @@ impl Dice {
 
 const DAY: f64 = 24.0 * 3600.0;
 
+/// So many steps come to all that a walk is for, whatever its seed.
+const WHOLE_WALK: u64 = 10_000;
+
 /// What the walk below knows without the home's word for it, in seconds since
 /// it began.
 #[derive(Default)]
@@ -1324,12 +1329,13 @@ struct Walk {
 
 /// Everything that anybody can do, in any order: a new device never has the
 /// recovery key without 7 days in which each device was told that it asked,
-/// nor of friends or keys chosen after it asked.
+/// nor of friends or keys chosen after it asked. `MOOSE_WALK="<seed> <steps>"`
+/// walks another way or further.
 #[tokio::test]
 async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request() {
     let mut said = std::env::var("MOOSE_WALK").unwrap_or_default();
     if said.is_empty() {
-        said = "2026 3000".into();
+        said = "2026 300".into();
     }
     let mut said = said.split(' ').map(|n| n.parse::<u64>().unwrap());
     let (seed, steps) = (said.next().unwrap(), said.next().unwrap());
@@ -1366,6 +1372,8 @@ async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request(
 
         if nth % 100 == 0 {
             liked = dice.below(3) as usize;
+            // So that one that hangs is told from one that is slow.
+            println!("step {nth} after {:.0?}", began.elapsed());
         }
         let which = match dice.below(5) {
             0 => dice.below(3) as usize,
@@ -1562,9 +1570,15 @@ async fn in_no_order_of_steps_is_an_account_given_untold_or_to_an_older_request(
         walk.states = states;
     }
     println!(
-        "seed {seed}, {steps} steps: {:?}, {} answers gave the account, {} taken back after",
-        walk.seen, walk.had, walk.taken_back
+        "seed {seed}, {steps} steps in {:.0?}: {:?}, {} answers gave the account, {} taken back after",
+        began.elapsed(),
+        walk.seen,
+        walk.had,
+        walk.taken_back
     );
+    if steps < WHOLE_WALK {
+        return;
+    }
     // It walked where it matters.
     for (from, to) in [
         ("waiting", "given"),

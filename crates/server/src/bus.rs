@@ -108,10 +108,21 @@ const IN_USE: u8 = b'a';
 const REVOKED_QUEUE: usize = 256;
 const HEADER: usize = 1 + 16 + 8;
 
+/// How many events all who ask for room ([`Events::room`]) may send together
+/// after one waited, and how often that one waits a millisecond at most: a
+/// client that reads nothing holds nobody up for longer. Counted, as on a busy
+/// machine that time can pass without the connections having had a turn.
+const SENT_AT_ONCE: usize = 64;
+const TURNS_FOR_ROOM: usize = 20;
+
 /// Where this process's events go: to its own connections and, when it
 /// shares the community with other processes, to theirs.
 pub struct Events {
     local: broadcast::Sender<Arc<Outgoing>>,
+    /// Events a connection here may fall behind by before it closes.
+    capacity: usize,
+    /// How many may be sent before [`Events::room`] waits again.
+    free: tokio::sync::Mutex<usize>,
     /// Whom the last event went to, by its space, whether devices were named
     /// and how many: for as long as one of them waits.
     audiences: Mutex<HashMap<(u64, bool, usize), Audienced>>,
@@ -126,6 +137,11 @@ pub struct Events {
     /// Identities connected to this process that members aren't told of yet
     /// (presence.rs).
     withheld: std::sync::RwLock<std::collections::HashSet<PublicKey>>,
+    /// The webhooks of the spaces loaded in this process, by their tokens.
+    pub(crate) webhooks: crate::webhooks::ByToken,
+    /// Whether conversations here are about to be told how far message numbers
+    /// have gone (`moves::note_soon`).
+    pub(crate) noting: std::sync::atomic::AtomicBool,
     /// Bumped when connections must reconnect to catch up.
     resets: watch::Sender<u64>,
     /// Counts the entries taken in here that may change who is in a space,
@@ -249,11 +265,15 @@ impl Events {
         let (rejoined, _) = broadcast::channel(REVOKED_QUEUE);
         Self {
             local,
+            capacity,
+            free: Default::default(),
             audiences: Mutex::default(),
             waiting: Arc::default(),
             group_mode: std::sync::OnceLock::new(),
             connected: std::sync::Mutex::new(std::collections::HashMap::new()),
             withheld: std::sync::RwLock::default(),
+            webhooks: crate::webhooks::ByToken::default(),
+            noting: Default::default(),
             resets,
             memberships: std::sync::atomic::AtomicU64::new(0),
             revoked,
@@ -385,6 +405,28 @@ impl Events {
         }
         // No receiver is no one to tell.
         let _ = self.local.send(out);
+    }
+
+    /// For whoever sends one event for each of many spaces, before each: waits
+    /// while so many are on their way that connections here would fall behind
+    /// and close. All who send so wait in one line and share what is free, as
+    /// after a restart, when many people in many spaces come at once.
+    pub(crate) async fn room(&self) {
+        let mut free = self.free.lock().await;
+        if self.local.len() < self.capacity / 2 {
+            return;
+        }
+        if *free > 0 {
+            *free -= 1;
+            return;
+        }
+        for _ in 0..TURNS_FOR_ROOM {
+            if self.local.len() <= self.capacity / 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        *free = SENT_AT_ONCE;
     }
 
     /// Has `out` name its audience in the memory an earlier event does that
@@ -541,6 +583,16 @@ impl Shared {
 }
 
 fn encode_event(out: &Outgoing) -> Vec<u8> {
+    if !out.each.is_empty() {
+        let mut body = vec![2];
+        body.extend_from_slice(&out.space.to_be_bytes());
+        for (device, frame) in &out.each {
+            body.extend_from_slice(device.as_bytes());
+            body.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            body.extend_from_slice(frame);
+        }
+        return body;
+    }
     let (kind, keys) = match &out.audience {
         Audience::Members(keys) => (0u8, keys),
         Audience::Devices(keys) => (1u8, keys),
@@ -557,6 +609,19 @@ fn encode_event(out: &Outgoing) -> Vec<u8> {
 
 fn decode_event(body: &[u8]) -> Option<Arc<Outgoing>> {
     let (&kind, rest) = body.split_first()?;
+    if kind == 2 {
+        let (space, mut rest) = rest.split_first_chunk::<8>()?;
+        let mut each = std::collections::BTreeMap::new();
+        while !rest.is_empty() {
+            let (device, after) = rest.split_first_chunk::<32>()?;
+            let (length, after) = after.split_first_chunk::<4>()?;
+            let (frame, after) = after.split_at_checked(u32::from_be_bytes(*length) as usize)?;
+            let frame = axum::body::Bytes::copy_from_slice(frame);
+            each.insert(PublicKey::from_bytes(device).ok()?, frame);
+            rest = after;
+        }
+        return Some(Outgoing::of_each(u64::from_be_bytes(*space), each));
+    }
     let count = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
     let rest = &rest[4..];
     let keys_len = count.checked_mul(32)?;
@@ -581,6 +646,7 @@ fn decode_event(body: &[u8]) -> Option<Arc<Outgoing>> {
         event,
         audience,
         frame: axum::body::Bytes::copy_from_slice(frame),
+        each: Default::default(),
         weighed: Default::default(),
     }))
 }

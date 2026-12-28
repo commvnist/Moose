@@ -51,6 +51,11 @@ fn weight(out: &Outgoing) -> usize {
     let keys = out.audience.keys();
     size_of::<Outgoing>()
         + 2 * out.frame.len()
+        + (out
+            .each
+            .values()
+            .map(|frame| frame.len() + size_of::<PublicKey>()))
+        .sum::<usize>()
         + keys.len() * size_of::<PublicKey>() / Arc::strong_count(keys)
 }
 
@@ -86,7 +91,7 @@ impl Hearing {
     /// dropped before it is done.
     pub async fn next(&mut self) -> Result<Arc<Outgoing>, RecvError> {
         if let Some(out) = self.kept.pop_front() {
-            self.bytes -= out.frame.len();
+            self.bytes -= out.frame_for(&self.device).len();
             self.waiting.fetch_sub(POINTER, Relaxed);
             if self.kept.is_empty() {
                 // Its room goes too: most never need it again.
@@ -137,7 +142,7 @@ impl Hearing {
             of.fetch_add(bytes, Relaxed);
             Part { bytes, of }
         });
-        self.bytes += out.frame.len();
+        self.bytes += out.frame_for(&self.device).len();
         let in_all = self.waiting.fetch_add(POINTER, Relaxed);
         if self.kept.len() == self.kept.capacity() {
             // Not twice as much each time: thousands may keep thousands.

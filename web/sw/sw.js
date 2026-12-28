@@ -262,6 +262,18 @@ self.addEventListener("push", (event) => {
   event.waitUntil(showPush(event));
 });
 
+const AGENT = self.navigator?.userAgent ?? "";
+/// Whether the browser lets a push show nothing while the app is looked at.
+/// Safari doesn't: it ends the subscription after three of them.
+const FORGIVES = !/AppleWebKit\//.test(AGENT) || /Chrom(e|ium)\/|Android/.test(AGENT);
+
+/// Counts as having shown something: unheard, and put away at once.
+async function showNothing() {
+  const tag = "moose-open";
+  await self.registration.showNotification("Something new arrived", { body: "It's in Moose, which is open.", tag, icon: "/icon-192.png", silent: true, data: null });
+  for (const shown of await self.registration.getNotifications({ tag })) shown.close();
+}
+
 async function showPush(event) {
   /** @type {{ t?: string, k?: string }} */
   let wake = {};
@@ -272,8 +284,15 @@ async function showPush(event) {
   }
   const windows = await self.clients.matchAll({ type: "window" });
   // The app is open and looked at: it shows what arrived itself.
-  if (windows.some((w) => w.visibilityState === "visible" && w.focused)) return;
-  const where = typeof wake.t === "string" ? await placeOf(wake.t) : null;
+  if (windows.some((w) => w.visibilityState === "visible" && w.focused)) return FORGIVES ? undefined : showNothing();
+  // Opened after a full disk, before the app has mended what that did, the
+  // table would take the messages with it (src/disk.ts).
+  const broken = await caches
+    .has("disk")
+    .then(async (marked) => marked && !(await caches.match("/well", { cacheName: "disk" })))
+    .catch(() => false);
+  const kept = broken ? async () => null : placeOf;
+  const where = typeof wake.t === "string" ? await kept(wake.t) : null;
   const ofAccount = {
     account: "Your password was changed",
     "sign-in": "New sign-in to your account",
@@ -290,9 +309,9 @@ async function showPush(event) {
     });
     return;
   }
-  const quiet = await placeOf("quiet");
+  const quiet = await kept("quiet");
   // The person has notifications say only that something came.
-  const plain = await placeOf("plain");
+  const plain = broken || (await kept("plain"));
   const title = plain ? "Something new arrived" : wake.k === "mention" ? "You were mentioned" : "New message";
   // Locked, with message text off, the app keeps no name here.
   const body = where?.name && !plain ? `In ${where.name}` : "Open Moose to read it.";
@@ -304,7 +323,8 @@ async function showPush(event) {
     badge: "/badge.png",
     // Muted for a time: listed, as a push must show something, but unheard.
     // So is everything while the account is at Do not disturb.
-    silent: where?.until > Date.now() || quiet?.until === 0 || quiet?.until > Date.now(),
+    // While the table can't be read, nobody can say whether it is.
+    silent: broken || where?.until > Date.now() || quiet?.until === 0 || quiet?.until > Date.now(),
     data: where ? { place: where.place, conversation: where.conversation } : null,
   });
 }

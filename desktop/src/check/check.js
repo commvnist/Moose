@@ -88,7 +88,7 @@ function told(/** @type {Outcome} */ found) {
         verdict(
           "open",
           "This can't be told",
-          `${found.host} doesn't run a release this app can compare. It may be older than 0.10.0, its owner may have built it themselves, or somebody changed it. Only its owner can say which.`,
+          `${found.host} doesn't run a release this app can compare. It may be an old one, its owner may have built it themselves, or somebody changed it. Only its owner can say which.`,
         ),
         LIMIT,
       ];

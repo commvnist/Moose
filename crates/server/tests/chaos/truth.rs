@@ -9,7 +9,7 @@ use moose_core::permissions::Permissions;
 use moose_proto::v1::{self as pb, content::Kind};
 
 use super::clock;
-use super::device::{Reference, Seat};
+use super::device::{Device, Reference, Row, Seat};
 use super::world::World;
 
 /// How many of a channel's newest messages an app reads by itself.
@@ -27,6 +27,58 @@ struct Sight {
 struct Face {
     text: String,
     reactions: BTreeSet<(PublicKey, String)>,
+}
+
+/// The community alone: what it was before a failover stays as it was then,
+/// and nobody is shown it.
+fn alone(community: &Community) -> Community {
+    let mut c = community.clone();
+    (c.failover_base, c.carried) = (None, None);
+    c
+}
+
+/// Whether it lacks a name of something it shows.
+pub fn unnamed(seat: &Seat) -> bool {
+    let shown = seat.engine.shown_community();
+    shown.is_some_and(|c| format!("{:?}", alone(&c)).contains("\"…\""))
+}
+
+/// The text channels `who` sees.
+fn sees(community: &Community, who: &PublicKey, now_s: u64) -> BTreeSet<u64> {
+    let texts = community
+        .channels
+        .iter()
+        .filter(|(_, c)| c.kind == ChannelKind::Text);
+    texts
+        .map(|(id, _)| *id)
+        .filter(|id| {
+            community
+                .channel_permissions(who, *id, now_s)
+                .contains(Permissions::VIEW_CHANNEL)
+        })
+        .collect()
+}
+
+/// Keys of names travel in messages: who shares no channel with anyone who
+/// has them is told none. That nobody has them excuses nobody, unless those
+/// who had them lost all their devices (`names_lost`): whoever manages the
+/// community then names everything anew.
+fn may_lack_names(
+    community: &Community,
+    seats: &[(usize, PublicKey, &Seat)],
+    me: &PublicKey,
+    now_s: u64,
+    names_lost: bool,
+) -> bool {
+    let mine = sees(community, me, now_s);
+    let mut named = seats
+        .iter()
+        .filter(|(_, _, s)| s.is_member() && !unnamed(s))
+        .peekable();
+    if named.peek().is_none() {
+        return names_lost;
+    }
+    named.all(|(_, who, _)| sees(community, who, now_s).is_disjoint(&mine))
 }
 
 fn faces(
@@ -109,13 +161,20 @@ impl World {
         self.run(120_000).await;
         self.leap = 10_000;
         self.tell_rooms();
+        let places: Vec<usize> = (0..self.places.len()).collect();
         for _ in 0..10 {
             self.run(60_000).await;
-            if !self.devices.iter().any(|d| {
+            self.go_on_with(&places, true).await;
+            // Who was let back in just now is minutes from trying again.
+            let coming = |s: &Seat| s.place.is_some() && s.is_on_its_way();
+            let waits = self.devices.iter().any(|d| {
                 d.seats
                     .iter()
-                    .any(|s| self.counts(s) && s.waits().is_some())
-            }) {
+                    .any(|s| self.counts(s) && (s.waits().is_some() || coming(s)))
+            });
+            // Nor does anyone follow a takeover before the server it was
+            // taken from is told.
+            if !waits && !self.takeovers_untold().await {
                 break;
             }
         }
@@ -129,11 +188,20 @@ impl World {
             self.run(300_000).await;
         }
         let minutes = (clock::now_ms() - from) / 60_000;
+        let lacking = self.lacking();
         if minutes > 0 {
             self.tell(format!(
-                "keys came after {minutes} minutes; lacking still: {:?}",
-                self.lacking()
+                "keys came after {minutes} minutes; lacking still: {lacking:?}"
             ));
+        }
+        self.wrong.extend(lacking);
+        // Some answers are held back for seconds.
+        for _ in 0..30 {
+            let asked = |d: &Device| d.lines.iter().any(|l| !l.unanswered.is_empty());
+            if !self.devices.iter().any(asked) {
+                break;
+            }
+            self.run(1_000).await;
         }
     }
 
@@ -142,21 +210,69 @@ impl World {
         seat.place.is_none_or(|p| !self.places[p].gone)
     }
 
-    /// The devices that lack a name of something they see, or keys of older
+    /// Which devices lack a name of something they see, or keys of older
     /// messages.
-    fn lacking(&self) -> Vec<&str> {
-        let unnamed = |s: &Seat| {
-            s.engine
-                .shown_community()
-                .is_some_and(|c| format!("{c:?}").contains("\"…\""))
-        };
-        let lacks =
-            |s: &Seat| self.counts(s) && s.is_member() && (!s.lacks.is_empty() || unnamed(s));
-        self.devices
-            .iter()
-            .filter(|d| d.seats.iter().any(lacks))
-            .map(|d| d.name.as_str())
-            .collect()
+    fn lacking(&self) -> Vec<String> {
+        let now_s = clock::now_ms() / 1000;
+        let mut out = Vec::new();
+        for d in &self.devices {
+            for s in &d.seats {
+                let Some(place) = s.place.filter(|_| self.counts(s) && s.is_member()) else {
+                    continue;
+                };
+                // Where somebody lost all their devices and nobody else who
+                // may read a channel holds them, they are gone, and it is
+                // said.
+                let lost_all = self.lost_all.contains(&place);
+                let held = |channel: &&u64| {
+                    !lost_all
+                        || self.sight(place).is_none_or(|sight| {
+                            self.seats(place, &sight.now).iter().any(|(_, who, other)| {
+                                // One who came later lacks nothing of what was
+                                // before, and has none of it.
+                                let more = |((c, r), row): (&(u64, Reference), &Row)| {
+                                    c == *channel
+                                        && !s.rows.contains_key(&(*c, *r))
+                                        && !self.lost.contains(&(place, *c, row.id))
+                                };
+                                other.number != s.number
+                                    && other.is_member()
+                                    && !other.lacks.contains(channel)
+                                    && other.rows.iter().any(more)
+                                    && (sight.now)
+                                        .channel_permissions(who, **channel, now_s)
+                                        .contains(
+                                            Permissions::VIEW_CHANNEL
+                                                | Permissions::READ_MESSAGE_HISTORY,
+                                        )
+                            })
+                        })
+                };
+                let lacks: Vec<_> = s.lacks.iter().filter(held).collect();
+                if !lacks.is_empty() {
+                    out.push(format!(
+                        "{} still lacks keys of older messages in {place} {lacks:?}",
+                        d.name
+                    ));
+                }
+                let me = self.people[d.person].identity.public();
+                if unnamed(s)
+                    && self.sight(place).is_none_or(|sight| {
+                        let seats = self.seats(place, &sight.now);
+                        !may_lack_names(
+                            &sight.now,
+                            &seats,
+                            &me,
+                            now_s,
+                            self.names_lost.contains(&place),
+                        )
+                    })
+                {
+                    out.push(format!("{} still lacks names in {place}", d.name));
+                }
+            }
+        }
+        out
     }
 
     /// Where each conversation is, by the longest log anyone has of it.
@@ -225,6 +341,7 @@ impl World {
             }
         }
         self.check_lost(&mut wrong);
+        self.check_not_for(&mut wrong);
         for place in 0..self.places.len() {
             if let Some(sight) = self.sight(place) {
                 self.check_place(place, &sight, &mut wrong).await;
@@ -252,39 +369,7 @@ impl World {
         let seats = self.seats(place, &sight.now);
         let named = |d: usize| &self.devices[d].name;
         // One view of the community, by everyone.
-        let whole = |c: &Community| {
-            let mut c = c.clone();
-            c.failover_base = None;
-            c.lost = None;
-            format!("{c:?}")
-        };
-        // Keys of names travel in messages: who shares no channel with anyone
-        // who has them is shown none.
-        let channels = |me: &PublicKey| -> BTreeSet<u64> {
-            let sees = |c: &u64| {
-                sight
-                    .now
-                    .channel_permissions(me, *c, now_s)
-                    .contains(Permissions::VIEW_CHANNEL)
-            };
-            let texts = sight
-                .now
-                .channels
-                .iter()
-                .filter(|(_, c)| c.kind == ChannelKind::Text);
-            texts.map(|(id, _)| *id).filter(sees).collect()
-        };
-        let unnamed = |s: &Seat| {
-            s.engine
-                .shown_community()
-                .is_some_and(|c| format!("{c:?}").contains("\"…\""))
-        };
-        let told_by = |me: &PublicKey| {
-            let mine = channels(me);
-            seats.iter().any(|(_, who, s)| {
-                s.is_member() && !unnamed(s) && !channels(who).is_disjoint(&mine)
-            })
-        };
+        let whole = |c: &Community| format!("{:?}", alone(c));
         let views = |named: bool| -> Vec<(usize, Option<String>)> {
             let view = |s: &Seat| {
                 if named {
@@ -304,7 +389,14 @@ impl World {
             .position(|(_, _, s)| s.is_member() && !unnamed(s))
             .unwrap_or(0);
         for (i, (d, me, seat)) in seats.iter().enumerate() {
-            let theirs = if unnamed(seat) && !told_by(me) {
+            let theirs = if unnamed(seat)
+                && may_lack_names(
+                    &sight.now,
+                    &seats,
+                    me,
+                    now_s,
+                    self.names_lost.contains(&place),
+                ) {
                 &sealed
             } else {
                 &shown
@@ -389,6 +481,8 @@ impl World {
                 let what = self.words(place, reference);
                 match faces.get(id) {
                     None if face.is_none() => {}
+                    // Only who saw it at the server that failed shows it.
+                    None if !kept.contains(&(*id as i64)) && self.slept_through(place, reference) => {}
                     None => wrong.push(format!("{} doesn't show {id} ({what}) in {place} {channel}, which {} does", self.devices[*d].name, self.devices[*by].name)),
                     Some((other, _, theirs)) if other != reference || theirs != face => wrong.push(format!(
                         "{} shows {id} ({what}) in {place} {channel} as {theirs:?}, {} as {face:?}",
@@ -437,10 +531,15 @@ impl World {
         for s in self.devices.iter_mut().flat_map(|d| &mut d.seats) {
             for (place, channel, root) in &roots {
                 if s.place == Some(*place) && s.engine.has_newest(*channel) {
-                    s.engine.load_thread(*channel, *root);
+                    s.engine.load_thread(*channel, *root, 0);
                 }
             }
         }
+    }
+
+    fn slept_through(&self, place: usize, reference: &Reference) -> bool {
+        let mut sent = self.sent.iter();
+        sent.any(|s| s.place == place && s.reference == *reference && s.slept_through)
     }
 
     fn words(&self, place: usize, reference: &Reference) -> String {
@@ -584,32 +683,29 @@ impl World {
                 wrong.extend(still);
             }
         }
-        // The devices of one call derive the same keys.
+        // The devices of one call hear each other.
         self.tell_rooms();
         self.run(30_000).await;
-        let mut calls: BTreeMap<(usize, u64), Vec<(String, Option<_>)>> = BTreeMap::new();
+        let mut calls: BTreeMap<(usize, u64), Vec<_>> = BTreeMap::new();
         for d in &self.devices {
             for s in d.seats.iter().filter(|s| s.is_member() && self.counts(s)) {
                 for channel in &s.calls {
-                    let keys = s.keys.get(channel).cloned();
+                    let ring = s.keys.get(channel).cloned().unwrap_or_default();
                     calls
                         .entry((s.place.unwrap(), *channel))
                         .or_default()
-                        .push((d.name.clone(), keys));
+                        .push((d.name.clone(), s.engine.device_key(), ring));
                 }
             }
         }
         for (call, devices) in calls {
-            if devices.iter().any(|(_, keys)| {
-                keys != &devices[0].1 || keys.as_ref().is_none_or(|(_, k)| k.len() != devices.len())
-            }) {
-                let said: Vec<_> = devices
-                    .iter()
-                    .map(|(n, k)| (n, k.as_ref().map(|(epoch, k)| (*epoch, k.len()))))
-                    .collect();
-                wrong.push(format!(
-                    "the devices in call {call:?} hold other keys: {said:?}"
-                ));
+            for (from, who, sends) in &devices {
+                for (to, _, ring) in devices.iter().filter(|(_, d, _)| d != who) {
+                    let heard = |(slot, key)| ring.opens.get(&(*who, slot)) == Some(&key);
+                    if !sends.sends_by.is_some_and(heard) {
+                        wrong.push(format!("{to} can't hear {from} in the call {call:?}"));
+                    }
+                }
             }
         }
         wrong
@@ -629,8 +725,13 @@ impl World {
         let refused: Vec<_> = self.devices.iter().map(|d| d.refused.clone()).collect();
         self.run(600_000).await;
         for (d, before) in self.devices.iter().zip(refused) {
-            for (what, n) in &d.refused {
-                let more = n - before.get(what).copied().unwrap_or(0);
+            for (of @ (space, what), n) in &d.refused {
+                let more = n - before.get(of).copied().unwrap_or(0);
+                // A conversation that a restore broke may go on asking.
+                let broken = |s: &Seat| s.space == *space && !self.counts(s);
+                if d.seats.iter().any(broken) {
+                    continue;
+                }
                 // Being told nothing is what keeps a connection open.
                 if more > 5 && !what.starts_with("GetHead") {
                     wrong.push(format!(
@@ -646,7 +747,7 @@ impl World {
                 .map(|(name, n)| (*name, n - before.get(name).copied().unwrap_or(0)))
                 .filter(|(_, n)| *n > 0)
                 .collect();
-            // A call's group is made anew every few minutes.
+            // A call's keys are made anew every few minutes.
             let calls = d.seats.iter().map(|s| s.calls.len()).sum::<usize>();
             if more.values().sum::<u64>() > 40 + 10 * d.seats.len() as u64 + 100 * calls as u64 {
                 wrong.push(format!(

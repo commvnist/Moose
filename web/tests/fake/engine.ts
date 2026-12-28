@@ -14,6 +14,7 @@ interface Text {
   queuedAt?: number;
   disappearsAfter?: number;
   targetTime?: number;
+  attachments?: unknown[];
 }
 
 /// What one engine takes of a frame. A test sends a list of these down a
@@ -22,8 +23,12 @@ export interface Part {
   space: string;
   /// What it tells the app.
   events?: unknown[];
-  /// This text is refused: no longer queued, and told as failed.
+  /// This text is refused: no longer queued, and told as failed; with `wait`,
+  /// for slow mode alone, for so many seconds, or with `missing` as its files
+  /// aren't at the server.
   refuse?: string;
+  wait?: number;
+  missing?: boolean;
   /// The server has this text: no longer queued.
   takes?: string;
   /// The engine breaks off as it takes this, or as it is asked what to show
@@ -36,6 +41,14 @@ export interface Part {
   hubClears?: boolean;
   /// What it has posted sealed, with no session.
   posts?: number;
+  /// Another server took over: these channels are to be settled.
+  anew?: number[];
+  /// What a takeover left open, by id.
+  left?: string[];
+  /// What its server, gone back to an older state, lacks.
+  wentOn?: Record<string, unknown>;
+  /// How far the copy of a channel went; null where that isn't known.
+  through?: [number, number | null];
   /// What its community is besides.
   community?: Record<string, unknown>;
 }
@@ -103,7 +116,7 @@ class Engine {
   }
 
   snapshot() {
-    return bytes({ space: this.space, texts: this.texts });
+    return bytes({ space: this.space, texts: this.texts, unsettled: this.unsettled, era: this.era, leftOpen: this.leftOpen });
   }
   queue_again(text: Uint8Array) {
     const its = textIn(text);
@@ -128,7 +141,7 @@ class Engine {
   }
   queued() {
     return JSON.stringify(
-      this.texts.filter((t) => !t.edits && !t.deletes).map((t) => ({ ...t, queuedAt: 1, thread: null, title: "", attachments: [], replyTo: null, targetRef: null, emoji: [], previews: [] })),
+      this.texts.filter((t) => !t.edits && !t.deletes).map((t) => ({ ...t, queuedAt: t.queuedAt ?? 1, thread: null, title: "", attachments: t.attachments ?? [], replyTo: null, targetRef: null, emoji: [], previews: [] })),
     );
   }
   former() {
@@ -142,6 +155,25 @@ class Engine {
   heardAgain: [number, number][] = [];
   hear_deletions_again(channel: number, after: number) {
     this.heardAgain.push([channel, after]);
+  }
+  /// What failovers left unsettled: the channels, and how many there were.
+  /// `anew` in what it is given begins one of these channels, `through` tells
+  /// how far the copy went. Both are in its snapshot.
+  unsettled: Record<number, number | null> = {};
+  era = 0;
+  /// Counted where the worker can read it.
+  settles: number[] = [];
+  unsettled_channels() {
+    return JSON.stringify(Object.keys(this.unsettled).map(Number));
+  }
+  times_read_anew() {
+    return this.era;
+  }
+  copied_through_kept(channel: number) {
+    if (this.unsettled[channel] == null) return;
+    this.settles.push(channel);
+    delete this.unsettled[channel];
+    this.keep = "soon";
   }
   deletions_queued() {
     return JSON.stringify(this.texts.flatMap((t) => (t.deletes ? [[t.channel, t.deletes]] : [])));
@@ -173,6 +205,21 @@ class Engine {
   set_sealed_sending() {}
   set_profile_key() {}
   set_member_profile() {}
+  settle_doubt(member: string, held: string, other: string, newer: boolean) {
+    const members = (this.community.members ?? []) as { id: string; identity: string; keysChanged?: string | null; doubt?: { held: { key: string }; seen: { key: string }[] } | null; was?: string[] }[];
+    const them = members.find((m) => m.id === member);
+    // It was judged against somebody who counts no more.
+    if (them?.doubt?.held.key !== held) return false;
+    const as = newer ? them.doubt.seen.find((s) => s.key === other) : undefined;
+    const left = them.doubt.seen.filter((s) => s.key !== other);
+    if (left.length === them.doubt.seen.length) return false;
+    const raw = atob(other.replaceAll("-", "+").replaceAll("_", "/"));
+    const key = [...raw].map((c) => c.charCodeAt(0).toString(16).padStart(2, "0")).join("");
+    const still = left.length > 0;
+    Object.assign(them, { keysChanged: still ? "doubted" : null, doubt: still ? { ...them.doubt, held: as ?? them.doubt.held, seen: left } : null, ...(newer ? { was: [them.identity], identity: key } : { was: [key] }) });
+    this.events.push({ type: "changed" });
+    return true;
+  }
   /// The channel said to be open last, and how often the machine's state was
   /// asked for.
   open: number | null = null;
@@ -214,19 +261,27 @@ class Engine {
   open_space() {}
   tick() {}
   read_at() {}
+  /// The keys it had, and those handed to it.
   epoch_keys() {
-    return "{}";
+    return `{"of":"${this.space}"}`;
   }
-  inherit_keys() {}
+  inherit_keys(keys: string) {
+    ((globalThis as { inherited?: string[] }).inherited ??= []).push(keys);
+  }
   names_keys() {
-    return "[]";
+    return `["${this.space}"]`;
   }
-  inherit_names_keys() {}
+  inherit_names_keys(keys: string) {
+    this.inherit_keys(keys);
+  }
+  root_hash() {
+    return `root ${this.space}`;
+  }
   relay_through() {}
   /// The threads asked for, by their first message, each time.
   threads: number[] = [];
-  load_thread(_channel: number, root: number) {
-    this.threads.push(root);
+  load_thread(_channel: number, root: number, before: number) {
+    if (before === 0) this.threads.push(root);
   }
   /// The messages asked for by id, each time.
   asked: number[][] = [];
@@ -238,13 +293,16 @@ class Engine {
   create_upload(_channel: number, sealed: number) {
     this.roomAsked.push(sealed);
     const handle = this.roomAsked.length;
-    this.events.push({ type: "uploadReady", handle, blob: b64(new Uint8Array(16).fill(7)), token: "t" });
+    // Each its own where a test keeps what is uploaded (`files`).
+    const blob = (globalThis as { files?: unknown }).files ? crypto.getRandomValues(new Uint8Array(16)) : new Uint8Array(16).fill(7);
+    this.events.push({ type: "uploadReady", handle, blob: b64(blob), token: "t", attachSecret: "YQ" });
     return handle;
   }
   /// Counted where the worker can read it.
-  remove_upload() {
-    const g = globalThis as { givenUp?: number };
+  remove_upload(blob: string) {
+    const g = globalThis as { givenUp?: number; files?: { remove(blob: string): void } };
     g.givenUp = (g.givenUp ?? 0) + 1;
+    g.files?.remove(blob);
   }
   join_call() {
     this.out.push(bytes({ joins: this.space }));
@@ -271,9 +329,36 @@ class Engine {
   view_pending() {
     return false;
   }
+  /// What a takeover left open, as the view names it.
+  leftOpen: { id: string }[] = [];
+  let_be(id: string) {
+    this.leftOpen = this.leftOpen.filter((l) => l.id !== id);
+    this.events.push({ type: "changed" });
+    this.keep = "state";
+  }
+  /// One named "refused" the community doesn't take, one named "asked" is on its
+  /// way there, and what one named "invite" is about only an invite brings back.
+  take_again(id: string) {
+    if (id === "asked" || id === "invite") return id === "asked";
+    if (id === "refused") this.events.push({ type: "failed", message: "You may not do that here." });
+    if (id === "refused" || !this.leftOpen.some((l) => l.id === id)) return false;
+    this.let_be(id);
+    return true;
+  }
+  /// What a server that went back lacks, as the view names it, until the
+  /// person goes on.
+  wentOn: { id?: string } | null = null;
+  go_on(id: string) {
+    if (!this.wentOn || this.wentOn.id !== id) return false;
+    this.wentOn = null;
+    this.events.push({ type: "changed" });
+    this.keep = "state";
+    return true;
+  }
   awaits_much() {
     return false;
   }
+  call_room_unseen() {}
   /// It wakes for nothing.
   next_wakeup(): number | undefined {
     return undefined;
@@ -288,9 +373,18 @@ class Engine {
     kept.push(this.space);
     this.out.push(bytes("keep open"));
   }
+  /// Seconds, by channel, where the worker can read them (`slowFor`), or since
+  /// when they count and how many, for the engine's own sum. Its own time stands
+  /// still where it is given none.
+  slow_wait(channel: number, now?: number) {
+    this.slowNow ??= Date.now();
+    const slow = (globalThis as { slowFor?: Record<number, number | { last: number; seconds: number }> }).slowFor?.[channel] ?? 0;
+    return typeof slow === "number" ? slow : Math.max(0, slow.last + slow.seconds - Math.floor((now ?? this.slowNow) / 1000));
+  }
+  private slowNow?: number;
   send_content(channel: number, json: string) {
-    const { kind, target, targetRef, disappearsAfter, targetTime, text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json);
-    const made = { ref: sendId, sendId, text, channel, disappearsAfter, targetTime, queuedAt: (globalThis as { queuedAt?: number }).queuedAt, ...(kind === "edit" ? { edits: { target, targetRef } } : {}) };
+    const { kind, target, targetRef, disappearsAfter, targetTime, attachments, text = "", sendId = b64(crypto.getRandomValues(new Uint8Array(16))) } = JSON.parse(json);
+    const made = { ref: sendId, sendId, text, ...(attachments?.length ? { attachments } : {}), channel, disappearsAfter, targetTime, queuedAt: (globalThis as { queuedAt?: number }).queuedAt, ...(kind === "edit" ? { edits: { target, targetRef } } : {}) };
     this.texts.push(made);
     this.fresh.push(kept(made));
     this.keep = "queued";
@@ -311,8 +405,22 @@ class Engine {
     const { maxFile = this.server.maxFile, hubClears = this.server.hubClears } = part;
     this.server = { maxFile, hubClears };
     Object.assign(this.community, part.community);
+    if (part.anew) {
+      this.era = Math.max(this.era + 1, Math.floor(Date.now() / 1000));
+      for (const channel of part.anew) this.unsettled[channel] = null;
+      this.events.push({ type: "readAnew" });
+    }
+    if (part.through) {
+      const [channel, id] = part.through;
+      // Said once where nobody can tell.
+      if (id === null) delete this.unsettled[channel];
+      else this.unsettled[channel] = id;
+      this.events.push({ type: "copiedThrough", channel, id, refused: false });
+    }
     if (part.posts) this.sealed.push({ id: part.posts, frame: bytes("sealed") });
-    if (part.maxFile || part.community) this.events.push({ type: "changed" });
+    if (part.left) this.leftOpen = part.left.map((id) => ({ id }));
+    if (part.wentOn) this.wentOn = part.wentOn;
+    if (part.maxFile || part.community || part.left || part.wentOn) this.events.push({ type: "changed" });
     this.events.push(...(part.events ?? []));
     const done = (was: Text[]) => this.fresh.push(...was.map((t) => kept(t, true)));
     done(this.texts.filter((t) => t.text === part.takes));
@@ -321,7 +429,7 @@ class Engine {
     if (refused) {
       this.texts = this.texts.filter((t) => t.ref !== refused.ref);
       done([refused]);
-      this.events.push({ type: "failed", channel: refused.channel, message: "Refused.", unsent: refused });
+      this.events.push({ type: "failed", channel: refused.channel, message: "Refused.", unsent: { ...refused, ...(part.wait ? { wait: part.wait } : {}), ...(part.missing ? { filesMissing: true } : {}) } });
     }
     this.keep = "soon";
   }
@@ -344,18 +452,17 @@ class Engine {
     const none = { channels: [], categories: [], members: [], roles: [], bans: [], invited: [], replicaServers: [], automod: [], webhooks: [] };
     // Those a test has its person out of (`outOf`, by space).
     const member = !(globalThis as { outOf?: string[] }).outOf?.includes(this.space);
-    return JSON.stringify({ me: "me", member, removed: false, reading: false, ...this.clock, ...this.server, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none, ...this.community } });
+    return JSON.stringify({ me: "me", member, removed: false, reading: false, ...this.clock, ...this.server, leftOpen: this.leftOpen, wentOn: this.wentOn, community: { name: "", messageTimer: 0, root: `root ${this.space}`, permissions: "0", ...none, ...this.community } });
   }
 }
 
 /// The engine as the worker calls it. A call `Engine` doesn't have fails
 /// where it is made, so a test meets the gap rather than what an answer of
 /// nothing breaks later; one that broke answers no call.
-function session(space: string): Session {
-  const engine = new Engine(space);
+function session(space: string, engine = new Engine(space)): Session {
   return new Proxy(engine, {
     get(_, name) {
-      if (name === "texts" || name === "heardAgain" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
+      if (name === "texts" || name === "heardAgain" || name === "settles" || name === "idles" || name === "asked" || name === "threads" || name === "roomAsked" || name === "open" || name === "hostAsked" || name === "hostWishes") return engine[name];
       const call = (engine as unknown as Record<PropertyKey, unknown>)[name];
       return (...args: unknown[]) => {
         if (engine.broken) throw new Error("recursive use of an object detected");
@@ -375,10 +482,17 @@ export class Session {
     return session(space);
   }
   static restore(snapshot: Uint8Array) {
-    const kept = read<{ space: string; texts: Text[] }>(snapshot);
-    const made = session(kept.space);
-    for (const t of kept.texts) (made as unknown as Engine).texts.push(t);
-    return made;
+    const kept = read<{ space: string; texts: Text[]; unsettled?: Engine["unsettled"]; era?: number; leftOpen?: { id: string }[] }>(snapshot);
+    const engine = new Engine(kept.space);
+    engine.texts.push(...kept.texts);
+    engine.era = kept.era ?? 0;
+    engine.leftOpen = kept.leftOpen ?? [];
+    // What is still to be settled is told again.
+    engine.unsettled = kept.unsettled ?? {};
+    const channels = Object.entries(engine.unsettled);
+    if (channels.length > 0) engine.events.push({ type: "readAnew" });
+    for (const [channel, id] of channels) if (id !== null) engine.events.push({ type: "copiedThrough", channel: Number(channel), id, refused: false });
+    return session(kept.space, engine);
   }
 }
 
@@ -427,6 +541,19 @@ export const attachment_sealed_len = (size: number) => size + 16 * Math.max(1, M
 export const attachment_fetch_len = (size: number) => size + 16 * Math.max(1, Math.ceil(size / CHUNK));
 export const member_identity = () => JSON.stringify({ document: "", profile: "BB" });
 export const public_key_of = () => "device";
+export const without_device = () => "AA";
+/// A PIN's secret says the PIN, and is as quickly had.
+export const lock_pin_cost = () => [8, 1, 1];
+export const lock_pin_secret = (pin: string, salt: Uint8Array) => {
+  const secret = new Uint8Array(32).fill(7);
+  [...new TextEncoder().encode(pin), ...salt].forEach((byte, n) => (secret[n % 32] = (31 * secret[n % 32] + byte) % 256));
+  return secret;
+};
+/// Where a test has this device show its key (`proves`).
+export const session_proof = () => {
+  if (!(globalThis as { proves?: boolean }).proves) throw new Error("this test shows no key");
+  return "proof";
+};
 /// One with a "?" in it is mistyped.
 export const recovery_public = (key: string) => {
   if (key.includes("?")) throw new Error("not a recovery key");
@@ -473,6 +600,10 @@ export class PasswordRegistration {
 }
 export const recovery_order = () => "an order";
 export const wrap_for_password = () => "AAAA";
+export const wrap_for_passkey = () => "AAAA";
+export const user_name = (typed: string) => typed.toLowerCase();
+export const vault_key = () => "a vault key";
+export const new_identity = () => JSON.stringify({ identitySeed: "seed", deviceSeed: "seed", recovery: "my key", document: "", certificate: "c" });
 export const new_recovery_key = () => "key fresh";
 /// The document "BQ" is the one with a new recovery key.
 export const with_recovery = () => "BQ";
@@ -484,4 +615,12 @@ export const recovery_account_read = (key: string, said: string) => {
   const { by, forged, ...account } = readAgain(said);
   if (forged) throw new Error("nobody said so");
   return JSON.stringify(by === key ? account : null);
+};
+
+/// Whether `statement` proves a change of keys: those a test says of do.
+export const rotated_away = (_document: string, statement: string) => ((globalThis as { proven?: string[] }).proven ?? []).includes(statement);
+/// What a test has two keys be to each other (`compares`), else two people's.
+export const compare_keys = (held: string, seen: string, statements: string, none: string) => {
+  const { compares } = globalThis as { compares?: (...said: unknown[]) => unknown };
+  return JSON.stringify(compares?.(...[held, seen, statements, none].map((said) => JSON.parse(said))) ?? { is: "differs" });
 };

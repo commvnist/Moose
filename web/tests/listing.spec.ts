@@ -8,7 +8,7 @@ import { Layout } from "../src/log/layout";
 import { Listing } from "../src/log/listing";
 import { foldBlocked, keepSame } from "../src/log/rows";
 import type { ChatMessage, Span } from "../src/protocol";
-import { fold, type Shown } from "../src/rich";
+import { fold, numberOf, type Shown } from "../src/rich";
 import { Places } from "../src/sorted";
 import { repliesOf, replyCounts } from "../src/threads";
 import { watchConsole } from "./console";
@@ -45,19 +45,20 @@ const rootOf = (s: Stands, shown: Shown[]) => shown.find((x) => x.message.id ===
 /// Everything gone through, with nothing kept. What one message shows is
 /// worked out by the same `shownOf` either way, so a fault in that goes
 /// unseen here: rich.spec.ts and blocked.spec.ts hold it to fixed examples.
-function whole(s: Stands) {
+function whole(s: Stands, breaks: readonly number[]) {
   const ids = new Set(s.pages.map((m) => m.id));
   const all = [...s.pages, ...s.loaded.filter((m) => !ids.has(m.id))].sort((a, b) => a.id - b.id);
   const shown = fold(all, s.me, s.online, s.blocked);
   const root = rootOf(s, shown);
   const here = root ? [root, ...repliesOf(root, all)] : s.threaded ? s.pages.filter((m) => !m.thread) : all;
   const listedIds = new Set(here.map((m) => m.id));
-  const span = root ? null : s.span;
+  const { span } = s;
   const gap = span?.gap;
-  const listed = shown.filter(({ message: m }) => listedIds.has(m.id) && (!span || (m.id >= span.from && (!gap || m.id <= gap.after || m.id >= gap.before))));
-  const rows = foldBlocked(listed.map(rowOf(s.online)), hides(s), (above, below, at) => (!!root && at === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before));
-  const moved = new Map(all.map((m) => [m.id, Math.max(m.serverTime, m.lastReplyAt ?? 0, repliesOf(m, all).at(-1)?.serverTime ?? 0)]));
-  return { all, shown, listed, rows, counts: replyCounts(all), moved };
+  const listed = shown.filter(({ message: m }) => listedIds.has(m.id) && (m.id === root?.id || !span || (m.id >= span.from && (!gap || m.id <= gap.after || m.id >= gap.before))));
+  const rows = foldBlocked(listed.map(rowOf(s.online)), hides(s), (above, below, at) => (listed[0]?.message.id === root?.id && at === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before) || breaks.some((b) => above.id < b && below.id >= b));
+  const counts = replyCounts(all);
+  const moved = new Map(all.map((m) => [m.id, Math.max(m.serverTime, counts.get(m.id)?.more ? (m.lastReplyAt ?? 0) : 0, repliesOf(m, all).at(-1)?.serverTime ?? 0)]));
+  return { all, shown, listed, rows, counts, moved };
 }
 
 /// A number below `n`, the same ones for the same seed (mulberry32).
@@ -85,11 +86,13 @@ function happenings(seed: number) {
     const of = near(s.pages.filter((x) => x.id < id));
     // Now and then a server's lie: another message under the id named.
     const ref = of && (roll(12) ? of.ref : "another");
+    // As its sender knew it.
+    const target = of && numberOf(of);
     const what = roll(12);
-    if (of && what < 3) Object.assign(m, { reaction: { target: of.id, emoji: pick(["👍", "🎉"])!, remove: roll(3) === 0 }, targetRef: ref });
-    else if (of && what < 5) Object.assign(m, { edit: { target: of.id }, targetRef: ref, sender: roll(5) ? of.sender : m.sender, ...(roll(6) ? {} : { held: "a rule" }) });
-    else if (of && what < 7) Object.assign(m, { replyTo: of.id, targetRef: ref });
-    if (of && s.threaded && roll(4) === 0) m.thread = of.thread ?? { id: of.id, hash: roll(10) ? of.hash! : "another" };
+    if (of && what < 3) Object.assign(m, { reaction: { target, emoji: pick(["👍", "🎉"])!, remove: roll(3) === 0 }, targetRef: ref });
+    else if (of && what < 5) Object.assign(m, { edit: { target }, targetRef: ref, sender: roll(5) ? of.sender : m.sender, ...(roll(6) ? {} : { held: "a rule" }) });
+    else if (of && what < 7) Object.assign(m, { replyTo: target, targetRef: ref });
+    if (of && s.threaded && roll(4) === 0) m.thread = of.thread ?? { id: target!, hash: roll(10) ? of.hash! : "another" };
     if (roll(20) === 0) m.webhook = 7;
     if (roll(20) === 0) m.call = "ended" as ChatMessage["call"];
     if (roll(15) === 0) m.unsaved = { text: "unsaved", why: "" };
@@ -137,7 +140,7 @@ function happenings(seed: number) {
       const m = plain(s);
       return change(s, m, { saving: m?.saving ? undefined : { text: "changed", emoji: [], previews: [] } } as unknown as Partial<ChatMessage>);
     }],
-    [2, "the server counts replies", (s) => change(s, plain(s), { replies: roll(4), lastReplyAt: next * 40 })],
+    [2, "the server counts replies", (s) => change(s, plain(s), { replies: roll(4), lastReplyAt: next * 40, lastReply: next })],
     [2, "a message is given its hash, or a mention", (s) => {
       const m = plain(s);
       return change(s, m, roll(2) ? { hash: m?.hash ? undefined : `h${m?.id}` } : { mention: true });
@@ -187,9 +190,19 @@ function happenings(seed: number) {
     [4, "one arrives in a thread, whose first message counts it", (s) => {
       const root = plain(s);
       if (!root || root.thread || !root.hash) return s;
-      const told = arrive(change(s, root, { replies: (root.replies ?? 0) + 1, lastReplyAt: next * 40 }), 1);
+      const told = arrive(change(s, root, { replies: (root.replies ?? 0) + 1, lastReplyAt: next * 40, lastReply: next }), 1);
       const m = told.pages.at(-1)!;
-      return change(told, m, { thread: { id: root.id, hash: root.hash } });
+      return change(told, m, { thread: { id: numberOf(root), hash: root.hash } });
+    }],
+    [3, "another server gives a message's number to another", (s) => {
+      const m = near(s.pages);
+      if (!m || !Number.isInteger(m.id) || kept.has(m.id + 0.5)) return s;
+      const beside = { ...m, id: m.id + 0.5 };
+      kept.set(beside.id, beside);
+      const other = { ...made({ ...s, pages: s.pages.filter((x) => x.id < m.id) }, m.id), ref: `s${m.id}`, hash: `i${m.id}` };
+      kept.set(m.id, other);
+      const at = s.pages.indexOf(m);
+      return { ...s, pages: s.pages.toSpliced(at, 1, other, beside), loaded: s.loaded.filter((x) => x.id !== m.id) };
     }],
     [1, "nothing changes", (s) => ({ ...s, pages: [...s.pages] })],
   ];
@@ -206,18 +219,20 @@ for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
     let hidden = hides(s);
     let before = listing.shown([], [], ME, true, s.blocked);
     let counts = listing.folding.counts;
-    let told = new Map<number, number>();
+    let told: ReturnType<typeof replyCounts> = new Map();
     for (let step = 0; step < 1500; step++) {
       const [, name, act] = happens();
       const was = s;
       s = act(s);
       if (s.blocked !== was.blocked || s.unhidden !== was.unhidden) hidden = hides(s);
-      const right = whole(s);
+      // Where a thread's replies may be missing.
+      const breaks = step % 3 ? [] : [7, 11].flatMap((n) => s.pages[(step * n) % s.pages.length]?.id ?? []);
+      const right = whole(s, breaks);
       const shown = listing.shown(s.pages, s.loaded, s.me, s.online, s.blocked);
       const root = rootOf(s, shown);
-      const span = root ? null : s.span;
+      const { span } = s;
       const listed = listing.listed(shown, root, s.threaded, span);
-      const rows = listing.rows(listed, [s.online], rowOf(s.online), hidden, span?.gap ?? null, !!root);
+      const rows = listing.rows(listed, [s.online], rowOf(s.online), hidden, span?.gap ?? null, !!root && listed[0]?.message.id === root.id, breaks);
       const at = `step ${step}: ${name}`;
       // Told in full only where they differ: that takes long.
       for (const [part, is, should] of [["known", listing.all, right.all], ["shown", shown, right.shown], ["listed", listed, right.listed], ["rows", rows, right.rows]] as const) {
@@ -225,8 +240,8 @@ for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
       }
       for (const m of right.all) {
         const { folding } = listing;
-        const is = [folding.counts.get(m.id) ?? 0, folding.wroteIn(m.id), m.thread ? 0 : folding.lastActivity(m)];
-        const should = [right.counts.get(m.id) ?? 0, right.all.some((r) => r.thread?.id === m.id && r.sender === s.me), m.thread ? 0 : right.moved.get(m.id)];
+        const is = [folding.counts.get(m.id) ?? 0, folding.wroteIn(m), m.thread ? 0 : folding.lastActivity(m)];
+        const should = [right.counts.get(m.id) ?? 0, right.all.some((r) => r.thread?.id === numberOf(m) && r.sender === s.me), m.thread ? 0 : right.moved.get(m.id)];
         if (!isDeepStrictEqual(is, should)) expect(is, `${at}, message ${m.id}`).toEqual(should);
       }
       // A message that shows as it did is the object it was, and so is the
@@ -270,7 +285,7 @@ test("a list that isn't by id shows as going through all of it does", () => {
   const show = (list: ChatMessage[]) => listing.listed(listing.shown(list, [], ME, true, new Set()), null, true, null);
   const list = [message(1), message(3), message(2, { replyTo: 1, targetRef: "r1" }), message(4, { thread: { id: 1, hash: "h1" } })];
   expect(show(list)).toEqual(fold(list, ME, true).filter((x) => !x.message.thread));
-  expect(listing.folding.counts.get(1)).toBe(1);
+  expect(listing.folding.counts.get(1)).toEqual({ count: 1, more: false });
   const more = [...list, message(5, { edit: { target: 1 }, targetRef: "r1" })];
   expect(show(more)).toEqual(fold(more, ME, true).filter((x) => !x.message.thread));
   // In order again.
@@ -291,7 +306,7 @@ test("a message that arrives has only those looked at that it touches, however m
     const nobody: ReadonlySet<string> = new Set();
     const shows = () => false;
     let pages = Array.from({ length: held }, (_, i) => message(i + 1, i % 10 === 9 ? { reaction: { target: i, emoji: "👍", remove: false }, targetRef: `r${i}` } : {}));
-    const show = () => listing.rows(listing.listed(listing.shown(pages, NONE, ME, true, nobody), null, true, null), [], row, shows, null, false);
+    const show = () => listing.rows(listing.listed(listing.shown(pages, NONE, ME, true, nobody), null, true, null), [], row, shows, null, false, []);
     show();
     // Last, one in a thread whose first message the server counts it on.
     const of = [{}, { reaction: { target: 8, emoji: "🎉", remove: false }, targetRef: "r8" }, { edit: { target: 5 }, targetRef: "r5", sender: PEOPLE[1] }, { replyTo: 3, targetRef: "r3" }, { thread: { id: 7, hash: "h7" } }, { thread: { id: 9, hash: "h9" } }];
@@ -326,9 +341,9 @@ for (const seed of [1, 2, 3]) {
       else if (what === 6) keys = [...keys.slice(0, i), ...keys.slice(i + 1 + roll(3))];
       else if (what === 7) keys = [...fresh(roll(120)), ...keys];
       else if (what === 8) keys = [...keys.slice(roll(40))];
-      const hole = keys.length > 3 && roll(3) === 0 ? { index: 1 + roll(keys.length - 1), height: 500 } : null;
+      const holes = keys.length > 3 ? [1, 1 + roll(keys.length - 1)].filter(() => roll(3) === 0).map((index, i) => ({ index, height: 500 + i })) : [];
       places.take(keys);
-      layout.set(keys, 300, hole, new Map());
+      layout.set(keys, 300, holes, new Map());
       for (const key of [...heights.keys()]) if (!keys.includes(key)) heights.delete(key);
       for (let n = roll(6); n > 0 && keys.length > 0; n--) {
         const key = keys[roll(2) ? keys.length - 1 - roll(Math.min(5, keys.length)) : roll(keys.length)];
@@ -348,7 +363,7 @@ for (const seed of [1, 2, 3]) {
       const first = keys.length > 0 ? layout.top(0) : 0;
       let top = first;
       for (let n = 0; n < keys.length; n++) {
-        if (hole?.index === n) top += hole.height;
+        for (const hole of holes) if (hole.index === n) top += hole.height;
         if (Math.abs(layout.top(n) - top) > 0.001) expect(layout.top(n), `step ${step}, row ${n}`).toBeCloseTo(top, 2);
         top += each[n];
       }

@@ -3,6 +3,7 @@
 // can turn them off (and the ring apart from them) in Settings.
 
 import { localSettings } from "./localSettings";
+import { SOUNDS } from "./storageNames";
 
 export type Sound =
   | "messageIn"
@@ -25,7 +26,7 @@ export interface SoundSettings {
 
 const DEFAULTS: SoundSettings = { effects: true, ring: true };
 
-const store = localSettings<SoundSettings>("moose.sounds", (saved) => {
+const store = localSettings<SoundSettings>(SOUNDS, (saved) => {
   const s = (saved ?? {}) as Partial<Record<keyof SoundSettings, unknown>>;
   return {
     effects: typeof s.effects === "boolean" ? s.effects : DEFAULTS.effects,
@@ -40,11 +41,12 @@ export const useSoundSettings = store.use;
 let context: AudioContext | null = null;
 
 /// One context for every sound, made at the first. A browser that hasn't yet
-/// heard from the person here may keep it silent; nothing waits on it.
+/// heard from the person here may keep it silent, and Safari one that a phone
+/// call interrupted; nothing waits on it.
 function audio(): AudioContext | null {
   if (typeof AudioContext === "undefined") return null;
   context ??= new AudioContext();
-  if (context.state === "suspended") void context.resume().catch(() => undefined);
+  if (context.state !== "running") void context.resume().catch(() => undefined);
   return context;
 }
 

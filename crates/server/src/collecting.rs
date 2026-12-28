@@ -41,6 +41,11 @@
 //! - after the minute anyone can take the place of a lost change, where
 //!   nobody who knew of it came.
 //!
+//! An app that comes only after the wait finds another change in the place of
+//! its own. It doesn't follow by itself where a removal, a ban or a right
+//! taken away is missing then, but asks its person (moose-client `split`), and
+//! what is missing is made again after that.
+//!
 //! Where nobody comes back who knew the conversation, the wait ends
 //! [`NOBODY_CAME`] after the restore: people in touch open an app within a
 //! day, and longer would keep a server closed whose members are gone. With

@@ -403,25 +403,6 @@ test("a line that is another account's is given up, and the phone gets a new one
   expect((await calls(page)).filter(([call]) => call === "off")).toHaveLength(ended);
 });
 
-test("a server from before the app's own line gets another app's address, or says which to install", async ({ page }) => {
-  await open(page, off, own);
-  await page.workers()[0].evaluate(() => void Object.assign(self, { takes: "no" }));
-  const dialog = await settings(page);
-  await page.evaluate(() => {
-    const { phone, moosePush } = globalThis as unknown as { phone: Phone; moosePush: { postMessage(text: string): void } };
-    const post = moosePush.postMessage.bind(moosePush);
-    moosePush.postMessage = (text) => {
-      if (text.includes(` register `) && text.endsWith(btoa("other"))) phone.register = { error: "none" };
-      post(text);
-    };
-  });
-  await dialog.getByRole("checkbox", { name: /Show notifications/ }).check();
-  await expect(dialog.getByText("To be notified while Moose is closed, install the app ntfy", { exact: false })).toBeVisible();
-  const made = await calls(page);
-  expect(made).toContainEqual(["register", KEY, "1", "other"]);
-  expect(made.filter(([call]) => call === "listens")).toEqual([]);
-});
-
 test("another app on the phone can be chosen, and the own line again", async ({ page }) => {
   await open(page, { ...off, on: true, push: { on: true } }, { ...own, others: true });
   const dialog = await settings(page);

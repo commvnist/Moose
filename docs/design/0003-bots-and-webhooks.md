@@ -87,7 +87,7 @@ message Command { bytes bot = 1; bytes sealed = 2; } // sealed: CommandBody, sea
 message CommandBody { string name = 1; string args = 2; uint64 channel = 3; bytes sender = 4; }
 ```
 
-A bot accepts a command only if `CommandBody.channel` and `.sender` equal the outer message's channel and authenticated sender. Apps show a `WebhookMark` message as the webhook's name with a "Webhook" badge and "relayed by <member>" when the mark names a live webhook of that channel and the sender is an allowed relayer; otherwise as an ordinary message of its sender.
+A bot accepts a command only if `CommandBody.channel` and `.sender` equal the outer message's channel and authenticated sender. Apps show a `WebhookMark` message as the webhook's name with a "Webhook" badge and "relayed by <member>" when the mark names a live webhook of that channel and the sender is an allowed relayer. With any other mark it is never shown as its sender's own words, but as a post of a webhook that was removed, "relayed by <member>".
 
 **Gateway** (`gateway.proto`):
 
@@ -121,7 +121,6 @@ Failures without an attacker:
 - No relayer online: posts wait (R9), then expire after 24 h; the webhook settings show the waiting count (the sweep logs how many expired).
 - Two relayers race: the claim and the delete-in-transaction give one message per post; a send after the post is gone stores nothing.
 - Bot runner restarts mid-send: the engine's send id makes the retry one message; a relayed post uses a send id derived from the post id.
-- Older apps meet a new entry kind: they refuse the entry and stop replay at it, as for any unknown kind. First release with bots; release notes say to update apps.
 
 Threats (STRIDE):
 - *Spoofing* a bot: `AddBot` requires the bot-signed card; an admin pasting a card from someone else adds that someone's key, which only reads the granted channels (the admin's choice). Spoofing a webhook label: only an allowed relayer's message shows the label, and the relayer is shown.

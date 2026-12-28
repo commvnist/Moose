@@ -8,8 +8,8 @@ import { watchConsole } from "./console";
 
 watchConsole();
 
-const me = { device: "d1", me: true, joining: false, leaving: false } as CallParticipant;
-const other = { device: "d2", me: false, joining: false, leaving: false } as CallParticipant;
+const me = { device: "d1", me: true, joining: false } as CallParticipant;
+const other = { device: "d2", me: false, joining: false } as CallParticipant;
 const state = (s: Partial<CallState>) =>
   ({ muted: false, deafened: false, status: "connected", settling: false, participants: [me], ...s }) as CallState;
 
@@ -31,7 +31,7 @@ test("a rejoin plays no one leaving or joining; real changes still do", () => {
       inCall,
       // Dropped: the rejoin's first state shows no one yet.
       state({ status: "reconnecting", settling: true, participants: [] }),
-      // Rejoined; the other device isn't in the new call's group yet.
+      // Rejoined; the other device isn't known in the new call yet.
       state({ settling: true, participants: [me, { ...other, joining: true }] }),
       // The group's first keys came: the other is back.
       inCall,

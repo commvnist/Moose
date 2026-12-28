@@ -115,6 +115,7 @@ fn vouch(attester: &Person, root: &[u8], sequence: u64, entry: &Signed) -> pb::R
         .identity
         .sign(Purpose::Vouch, attestation.encode_to_vec());
     pb::Relay {
+        replaced: vec![],
         attester: attester.id().to_vec(),
         attestation: Some(attestation),
     }
@@ -410,7 +411,7 @@ async fn setting_up_and_moderating_a_large_community_meets_no_limit() {
     let subject = pb::set_overwrite::Subject::Member(moderator.id().to_vec());
     let moderates = allow(channel, subject, Permissions::MANAGE_MESSAGES);
     writer.write(&owner, moderates).await.unwrap();
-    for id in 0..500u64 {
+    for id in 1..=500u64 {
         let delete = Change::DeleteMessage(pb::DeleteMessage {
             channel,
             message_id: id.to_be_bytes().to_vec(),

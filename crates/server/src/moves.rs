@@ -122,9 +122,13 @@ macro_rules! vouched {
 const MOVE_EVERY_DAYS: i32 = 7;
 /// The longest log a conversation copied here may have.
 const MAX_ENTRIES: u64 = 100_000;
-/// The most bytes of log a copier holds while it reads it: at
-/// `COPIES_AT_ONCE` copies, a quarter of a GiB per process.
+/// The most bytes of log a conversation copied here may have, which its
+/// copier holds while it first reads it: at `COPIES_AT_ONCE` copies, a quarter
+/// of a GiB per process.
 const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
+/// Entries of a stored log read at once, 16 KiB each at most: a log is
+/// replayed page by page, so that several at once hold little.
+pub(crate) const REPLAY_PAGE: i64 = 500;
 /// The most groups and segments a conversation copied here may have: one
 /// segment for each time a channel moved to another group.
 const MAX_GROUP_ROWS: usize = 200_000;
@@ -1421,9 +1425,8 @@ async fn insert(
     loop {
         // Not the one at its hub: a server set up anew, or put back to before
         // it had the conversation, would come to serve it under the number it
-        // had there, and apps would take it for never having been away. Below
-        // 2^53, as a browser rounds what is above: a link would lead nowhere.
-        let id = (u64::from_be_bytes(crate::random_bytes::<8>()) >> 11).max(1);
+        // had there, and apps would take it for never having been away.
+        let id = crate::spaces::new_number();
         let mut tx = app.pool.begin().await.map_err(ServerError::from)?;
         let inserted: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
             "INSERT INTO spaces (id, creator, kind, landed, moved_from, moved_space, moved_root, progress_at, copier, replica, moved_grant)
@@ -1985,6 +1988,8 @@ async fn give_up(app: &Arc<App>, source: &Source, refusal: Option<&'static str>)
 /// was last answered for (since it was asked for, if never). Its account may
 /// have a few such copies (`MAX_VOUCHED`).
 async fn keep(app: &App, source: &Source, named: bool) {
+    // By a clock set ahead by mistake it would be dropped far too early.
+    let named = named || !app.delivery.clock.is_sure(crate::gateway::now_seconds());
     // Whether it is still within its time; no row if it is no longer
     // this copier's.
     let kept: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
@@ -2027,6 +2032,8 @@ async fn keep(app: &App, source: &Source, named: bool) {
 struct Held {
     /// Bytes stored: log entries, commits, messages and files.
     bytes: u64,
+    /// Those of its log among them.
+    log: u64,
     messages: u64,
 }
 
@@ -2054,6 +2061,10 @@ pub(crate) struct Copied {
     /// Whether a failover came to be known that its messages weren't compared
     /// after yet ([`drop_lost`]).
     pub uncompared: bool,
+    /// Whether the hub it follows wasn't asked for its log yet: it may know of
+    /// a failover whose entry came from the hub before, which told nothing else
+    /// of it.
+    pub unasked: bool,
     /// How far such a failover's hub had copied, once they were.
     pub went_back_to: Option<u64>,
 }
@@ -2072,12 +2083,29 @@ impl Copied {
                 self.state.head_sequence + 1
             ))
         })?;
-        self.held = self.charge(self.held, max_bytes, signed.encoded_len() as u64, 0)?;
+        let bytes = signed.encoded_len() as u64;
+        let mut held = self.held;
+        held.log = held.log.saturating_add(bytes);
+        self.held = self.charge(held, max_bytes, bytes, 0)?;
         Ok(applied)
     }
 
+    /// Its newest message is `newest` now and the last step of its groups
+    /// `steps`, since it went back to what a failover's hub had, `through`.
+    fn went_back(&mut self, newest: u64, steps: Vec<(u64, Option<u64>)>, through: u64) {
+        self.messages_after = newest;
+        for (group, last) in steps {
+            match last {
+                Some(last) => self.commits_after.insert(group, last),
+                None => self.commits_after.remove(&group),
+            };
+        }
+        let before = self.went_back_to.unwrap_or(u64::MAX);
+        self.went_back_to = Some(before.min(through));
+    }
+
     /// A copy that holds `state` and is to land at `here`.
-    #[cfg(feature = "fuzzing")]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn of(state: Community, here: Hub) -> Self {
         Copied {
             state,
@@ -2090,6 +2118,7 @@ impl Copied {
             lacks: false,
             broken: false,
             uncompared: false,
+            unasked: true,
             went_back_to: None,
         }
     }
@@ -2108,11 +2137,13 @@ impl Copied {
     ) -> Result<Held, Copying> {
         let held = Held {
             bytes: held.bytes.saturating_add(bytes),
+            log: held.log,
             messages: held.messages.saturating_add(messages),
         };
         let named = self.named();
         let factor = if named { 2 } else { 1 };
         if held.bytes > max_bytes.saturating_mul(factor)
+            || held.log > MAX_LOG_BYTES as u64 * factor
             || held.messages > MAX_MESSAGES * factor
             || self.state.head_sequence >= MAX_ENTRIES * factor
         {
@@ -2384,58 +2415,89 @@ pub(crate) async fn fetch_lacked(
 /// `through`: `None` where it holds no entry yet; `Corrupt` where an entry
 /// doesn't decode or replay, since every entry was checked before it was
 /// stored.
-async fn replay(app: &App, id: u64, through: i64) -> Result<Option<Community>, ServerError> {
+pub(crate) async fn replay(
+    app: &App,
+    id: u64,
+    through: i64,
+) -> Result<Option<Community>, ServerError> {
     match replay_prefix(app, id, through).await? {
-        Some((_, Some(broken))) => Err(broken),
-        Some((state, None)) => Ok(Some(state)),
+        Some(Replayed {
+            broken: Some(e), ..
+        }) => Err(e),
+        Some(replayed) => Ok(Some(replayed.state)),
         None => Ok(None),
     }
 }
 
+/// What a stored log says, as far as it replays.
+struct Replayed {
+    state: Community,
+    /// Why it goes no further, if it doesn't.
+    broken: Option<ServerError>,
+}
+
 /// As [`replay`], as far as the log replays, and why it does no further. A
 /// long log takes seconds: on a thread of its own, not one that serves.
-async fn replay_prefix(
-    app: &App,
-    id: u64,
-    through: i64,
-) -> Result<Option<(Community, Option<ServerError>)>, ServerError> {
-    let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT entry FROM governance_log WHERE space = $1 AND sequence <= $2 ORDER BY sequence",
-    )
-    .bind(i(id))
-    .bind(through)
-    .fetch_all(&app.pool)
-    .await?;
-    let replayed = tokio::task::spawn_blocking(move || {
-        let corrupt = |e: String| ServerError::Corrupt(format!("copied space {id}: {e}"));
-        let mut entries = rows
-            .iter()
-            .map(|b| Signed::decode(b.as_slice()).map_err(|e| corrupt(e.to_string())));
-        let Some(first) = entries.next() else {
-            return Ok(None);
-        };
-        let (mut state, _) = Community::found(&first?).map_err(|e| corrupt(e.to_string()))?;
-        for entry in entries {
-            let applied = entry.and_then(|entry| {
-                let after = state.head_sequence;
-                let applied = state.apply(&entry).map(drop);
-                applied.map_err(|e| corrupt(format!("after entry {after}: {e}")))
-            });
-            if let Err(e) = applied {
-                return Ok(Some((state, Some(e))));
-            }
+async fn replay_prefix(app: &App, id: u64, through: i64) -> Result<Option<Replayed>, ServerError> {
+    let mut replayed = None;
+    let mut after = -1;
+    loop {
+        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT sequence, entry FROM governance_log
+             WHERE space = $1 AND sequence > $2 AND sequence <= $3 ORDER BY sequence LIMIT $4",
+        )
+        .bind(i(id))
+        .bind(after)
+        .bind(through)
+        .bind(REPLAY_PAGE)
+        .fetch_all(&app.pool)
+        .await?;
+        let last = (rows.len() as i64) < REPLAY_PAGE;
+        after = rows.last().map_or(after, |(sequence, _)| *sequence);
+        replayed = tokio::task::spawn_blocking(move || replay_page(id, replayed, rows))
+            .await
+            .map_err(|e| ServerError::Corrupt(format!("replaying space {id} stopped: {e}")))??;
+        if last || replayed.as_ref().is_none_or(|r| r.broken.is_some()) {
+            return Ok(replayed);
         }
-        Ok(Some((state, None)))
-    });
-    replayed
-        .await
-        .map_err(|e| ServerError::Corrupt(format!("replaying space {id} stopped: {e}")))?
+    }
+}
+
+/// Goes on with `replayed`, what the log of copied space `id` said so far, by
+/// its next entries.
+fn replay_page(
+    id: u64,
+    mut replayed: Option<Replayed>,
+    rows: Vec<(i64, Vec<u8>)>,
+) -> Result<Option<Replayed>, ServerError> {
+    let corrupt = |e: String| ServerError::Corrupt(format!("copied space {id}: {e}"));
+    for (_, entry) in rows {
+        let entry = Signed::decode(entry.as_slice()).map_err(|e| corrupt(e.to_string()));
+        let Some(Replayed { state, broken }) = &mut replayed else {
+            let (state, _) = Community::found(&entry?).map_err(|e| corrupt(e.to_string()))?;
+            replayed = Some(Replayed {
+                state,
+                broken: None,
+            });
+            continue;
+        };
+        let applied = entry.and_then(|entry| {
+            let after = state.head_sequence;
+            let applied = state.apply(&entry);
+            applied.map_err(|e| corrupt(format!("after entry {after}: {e}")))
+        });
+        if let Err(e) = applied {
+            *broken = Some(e);
+            break;
+        }
+    }
+    Ok(replayed)
 }
 
 /// Replays what a copy stored so far: of a replica whose log is broken, as
 /// far as it replays, since its hub holds the rest.
 pub(crate) async fn load(app: &App, id: u64) -> Result<Copied, Copying> {
-    let Some((state, broken)) = replay_prefix(app, id, i64::MAX).await? else {
+    let Some(Replayed { state, broken }) = replay_prefix(app, id, i64::MAX).await? else {
         return Err(Copying::Refused("the copy holds no log".into()));
     };
     if let Some(e) = broken.as_ref() {
@@ -2450,20 +2512,30 @@ pub(crate) async fn load(app: &App, id: u64) -> Result<Copied, Copying> {
         tracing::warn!(error = %e, space = id, "the log of a conversation's copy here is broken; it is read from its hub again from there on");
     }
     let messages_after: Option<i64> =
-        sqlx::query_scalar("SELECT max(id) FROM messages WHERE space = $1")
+        sqlx::query_scalar("SELECT max(id) FROM messages WHERE space = $1 AND id > 0")
             .bind(i(id))
             .fetch_one(&app.pool)
             .await?;
     let commits: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT channel, max(epoch) FROM group_commits WHERE space = $1 GROUP BY channel",
+        "SELECT g.channel, least(max(c.epoch), g.epoch - 1)
+         FROM groups g JOIN group_commits c USING (space, channel)
+         WHERE space = $1 AND g.epoch > 0 GROUP BY g.channel, g.epoch",
     )
     .bind(i(id))
     .fetch_all(&app.pool)
     .await?;
-    let (bytes, messages, started, complete, uncompared, lacks): (i64, i64, i64, bool, bool, bool) =
-        sqlx::query_as(concat!(
-        "SELECT ((SELECT coalesce(sum(length(entry)), 0) FROM governance_log WHERE space = s.id)
-              + (SELECT coalesce(sum(length(commit) + coalesce(length(welcome), 0)
+    let (log, others, messages, started, complete, uncompared, lacks): (
+        i64,
+        i64,
+        i64,
+        i64,
+        bool,
+        bool,
+        bool,
+    ) = sqlx::query_as(concat!(
+        "SELECT (SELECT coalesce(sum(length(entry)), 0) FROM governance_log
+                 WHERE space = s.id AND sequence <= $2)::bigint,
+                ((SELECT coalesce(sum(length(commit) + coalesce(length(welcome), 0)
                    + coalesce(length(tree), 0)), 0) FROM group_commits WHERE space = s.id)
               + (SELECT coalesce(sum(length(envelope)), 0) FROM messages WHERE space = s.id)
               + (SELECT coalesce(sum(size), 0) FROM blobs WHERE space = s.id))::bigint,
@@ -2475,15 +2547,18 @@ pub(crate) async fn load(app: &App, id: u64) -> Result<Copied, Copying> {
         ")
          FROM spaces s WHERE id = $1",
     ))
-        .bind(i(id))
-        .fetch_one(&app.pool)
-        .await?;
+    .bind(i(id))
+    // What doesn't replay is read again, and counts then.
+    .bind(i(state.head_sequence))
+    .fetch_one(&app.pool)
+    .await?;
     Ok(Copied {
         state,
         messages_after: messages_after.map_or(0, u),
         commits_after: commits.into_iter().map(|(g, e)| (u(g), u(e))).collect(),
         held: Held {
-            bytes: u(bytes),
+            bytes: u(log) + u(others),
+            log: u(log),
             messages: u(messages),
         },
         started: std::time::UNIX_EPOCH + Duration::from_secs(u(started)),
@@ -2495,6 +2570,7 @@ pub(crate) async fn load(app: &App, id: u64) -> Result<Copied, Copying> {
         lacks,
         broken: broken.is_some(),
         uncompared,
+        unasked: true,
         went_back_to: None,
     })
 }
@@ -2553,7 +2629,7 @@ pub(crate) async fn pass_log(
     let max_bytes = app.config.move_max_bytes;
     loop {
         let path = format!(
-            "{}?after={}",
+            "{}?after={}&copy={id}",
             source.path("log"),
             copied.state.head_sequence
         );
@@ -2568,6 +2644,7 @@ pub(crate) async fn pass_log(
             if copied.uncompared {
                 drop_lost(app, source, copied).await?;
             }
+            copied.unasked = false;
             return Ok(());
         }
         // Taken in once the page is stored: a page refused half way, or a
@@ -2584,18 +2661,30 @@ pub(crate) async fn pass_log(
                 channel,
                 message_id,
             } = &applied.effect
-                && let Ok(message) = <[u8; 8]>::try_from(message_id.as_slice())
             {
-                crate::delivery::delete_message(
-                    &mut tx,
-                    i(id),
-                    i(*channel),
-                    i(u64::from_be_bytes(message)),
-                )
-                .await?;
+                crate::delivery::delete_message(&mut tx, i(id), *channel, message_id).await?;
             }
         }
+        if !page.undone.is_empty() && next.named() {
+            // Its members are held to it once this copy lands.
+            let undone = pb::LostBranch {
+                entries: page.undone,
+            };
+            sqlx::query("UPDATE spaces SET lost_side = $2 WHERE id = $1")
+                .bind(i(id))
+                .bind(undone.encode_to_vec())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
+        let back = page.entries.last().and_then(crate::failover::failover_move);
+        if back.is_some() && next.named() && !copied.named() {
+            tracing::warn!(
+                space = id,
+                from = %source.from,
+                "this server had taken a conversation over and was put back to before that; the server it took it from handed the takeover back, and it goes on here"
+            );
+        }
         *copied = next;
     }
 }
@@ -2651,6 +2740,28 @@ pub(crate) fn keep_known(groups: &mut pb::PeerGroups, head: u64) {
         .retain(|s| s.channel <= head && name(s.group_name));
 }
 
+/// No step of a group past this is taken from another server. Steps are
+/// counted on from there: by what a group had in others before, by one for
+/// each change, by 2^20 for each it lacks some and by 2^20 for each minute
+/// since 2026 for each restore. The sum of any two up to here, and of 2^42
+/// such minutes, is still a number the database holds.
+const MAX_STEP: u64 = 1 << 61;
+
+/// Whether every step and entry `groups` names is one to go on from.
+fn steps_in_bounds(groups: &pb::PeerGroups) -> bool {
+    let groups_are = groups.groups.iter().all(|g| {
+        [g.epoch, g.start_epoch, g.head_sequence]
+            .iter()
+            .all(|n| *n <= MAX_STEP)
+    });
+    groups_are
+        && groups.segments.iter().all(|s| {
+            [s.channel_start, s.group_start, s.ended_at_head]
+                .iter()
+                .all(|n| *n <= MAX_STEP)
+        })
+}
+
 /// Takes the groups as the old hub holds them now, and their commits
 /// since the last pass.
 pub(crate) async fn pass_groups(
@@ -2667,6 +2778,11 @@ pub(crate) async fn pass_groups(
             "it lists more than {MAX_GROUP_ROWS} groups and segments"
         )));
     }
+    if !steps_in_bounds(&groups) {
+        return Err(Copying::Refused(
+            "it names a step of a group past what any server gives".into(),
+        ));
+    }
     // A channel's id is the entry that made it: only those of the log, read
     // again if it grew meanwhile. A group is named by a channel, or by one
     // past the highest of them and their groups.
@@ -2676,6 +2792,73 @@ pub(crate) async fn pass_groups(
     }
     let head = copied.state.head_sequence;
     keep_known(&mut groups, head);
+    // Each group's commits since the last pass, before the step it is at: were
+    // the hub gone in between, the group would wait here for steps nobody has.
+    for g in &groups.groups {
+        if steps_of(&copied.commits_after, g.name) >= g.epoch {
+            // Nothing new since the last pass.
+            continue;
+        }
+        let mut tx = begin_write(app, source).await?;
+        sqlx::query(
+            "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch)
+             VALUES ($1, $2, 0, 0, 0) ON CONFLICT DO NOTHING",
+        )
+        .bind(i(id))
+        .bind(i(g.name))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        loop {
+            let after = copied.commits_after.get(&g.name);
+            let path = match after {
+                Some(a) => format!("{}?group={}&after={a}", source.path("events"), g.name),
+                None => format!("{}?group={}", source.path("events"), g.name),
+            };
+            let page: pb::PeerCommits = pull_held(app, source, copied, &path).await?;
+            let Some(last) = page.commits.last().map(|c| c.epoch) else {
+                break;
+            };
+            if !steps_go_on(&page, after.copied()) {
+                return Err(Copying::Refused(format!(
+                    "the steps of group {} don't go on from the last one taken",
+                    g.name
+                )));
+            }
+            let mut held = copied.held;
+            let mut tx = begin_write(app, source).await?;
+            let now = crate::gateway::now_seconds();
+            // One ordered since the groups were listed comes with the next pass.
+            for c in page.commits.iter().filter(|c| c.epoch < g.epoch) {
+                let stored = sqlx::query(
+                    "INSERT INTO group_commits (space, channel, epoch, commit, welcome, tree, head_sequence, created_at)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8))
+                     ON CONFLICT (space, channel, epoch) DO NOTHING",
+                )
+                .bind(i(id))
+                .bind(i(g.name))
+                .bind(i(c.epoch))
+                .bind(&c.commit)
+                .bind(c.has_welcome.then_some(&c.welcome))
+                .bind(c.has_tree.then_some(&c.tree))
+                .bind(i(c.head_sequence))
+                .bind(c.created_at.min(now) as f64)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                if stored > 0 {
+                    let bytes = c.commit.len() + c.welcome.len() + c.tree.len();
+                    held = copied.charge(held, max_bytes, bytes as u64 + ROW_BYTES, 0)?;
+                }
+            }
+            tx.commit().await?;
+            copied.held = held;
+            copied.commits_after.insert(g.name, last.min(g.epoch - 1));
+            if last + 1 >= g.epoch {
+                break;
+            }
+        }
+    }
     let mut tx = begin_write(app, source).await?;
     let names: Vec<i64> = groups.groups.iter().map(|g| i(g.name)).collect();
     // A group gone there goes here, with its commits.
@@ -2745,69 +2928,98 @@ pub(crate) async fn pass_groups(
     let held = copied.charge(copied.held, max_bytes, written * ROW_BYTES, 0)?;
     tx.commit().await?;
     copied.held = held;
-    copied
-        .commits_after
-        .retain(|g, _| groups.groups.iter().any(|x| x.name == *g));
-    // Each group's commits since the last pass.
-    for g in &groups.groups {
-        if copied
-            .commits_after
-            .get(&g.name)
-            .is_some_and(|&e| e >= g.epoch)
-        {
-            // Nothing new since the last pass.
-            continue;
-        }
-        loop {
-            let after = copied.commits_after.get(&g.name);
-            let path = match after {
-                Some(a) => format!("{}?group={}&after={a}", source.path("events"), g.name),
-                None => format!("{}?group={}", source.path("events"), g.name),
-            };
-            let page: pb::PeerCommits = pull_held(app, source, copied, &path).await?;
-            let Some(last) = page.commits.last().map(|c| c.epoch) else {
-                if after.is_none() {
-                    // It has no commits: none before its epoch either.
-                    copied.commits_after.insert(g.name, g.epoch);
-                }
-                break;
-            };
-            if !steps_go_on(&page, after.copied()) {
-                return Err(Copying::Refused(format!(
-                    "the steps of group {} don't go on from the last one taken",
-                    g.name
-                )));
-            }
-            let mut held = copied.held;
-            let mut tx = begin_write(app, source).await?;
-            let now = crate::gateway::now_seconds();
-            for c in &page.commits {
-                let stored = sqlx::query(
-                    "INSERT INTO group_commits (space, channel, epoch, commit, welcome, tree, head_sequence, created_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8))
-                     ON CONFLICT (space, channel, epoch) DO NOTHING",
-                )
-                .bind(i(id))
-                .bind(i(g.name))
-                .bind(i(c.epoch))
-                .bind(&c.commit)
-                .bind(c.has_welcome.then_some(&c.welcome))
-                .bind(c.has_tree.then_some(&c.tree))
-                .bind(i(c.head_sequence))
-                .bind(c.created_at.min(now) as f64)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-                if stored > 0 {
-                    let bytes = c.commit.len() + c.welcome.len() + c.tree.len();
-                    held = copied.charge(held, max_bytes, bytes as u64 + ROW_BYTES, 0)?;
-                }
-            }
-            tx.commit().await?;
-            copied.held = held;
-            copied.commits_after.insert(g.name, last);
-        }
+    let steps = groups.groups.iter();
+    copied.commits_after = steps
+        .filter_map(|g| Some((g.name, g.epoch.checked_sub(1)?)))
+        .collect();
+    Ok(())
+}
+
+/// How many steps of `group` were taken, by the last of each group's `after`.
+pub(crate) fn steps_of(after: &HashMap<u64, u64>, group: u64) -> u64 {
+    after.get(&group).map_or(0, |last| last + 1)
+}
+
+/// A group this much further than the last step stored, and than where it last
+/// began again, was moved on before, by a restore ([`crate::db`]) or by
+/// [`settle_steps`]; one less far lacks steps.
+const STEPS_LACKING: i64 = 1 << 19;
+
+/// Where `space` lacks steps that a group of it took, as it becomes the
+/// conversation's hub: its copier stopped before it had them all, or before
+/// the group got to where they are. A device still on its way there would
+/// wait for steps nobody has. So the group goes on as far ahead as after a
+/// restore, for apps to take it for lost, keep its keys and start it again: no
+/// step is given twice, and what was sent under those that are lost stays
+/// readable to whoever has their keys. Whether any group was moved on.
+pub async fn settle_steps(tx: &mut sqlx::PgConnection, space: i64) -> Result<bool, sqlx::Error> {
+    // Another process may order a step now: seen by what follows.
+    sqlx::query("SELECT 1 FROM groups WHERE space = $1 FOR UPDATE")
+        .bind(space)
+        .execute(&mut *tx)
+        .await?;
+    // Whoever took these is ahead of the group: were others to take different
+    // ones up to there, neither would notice.
+    let mut groups: Vec<i64> = sqlx::query_scalar(
+        "DELETE FROM group_commits c USING groups g
+         WHERE g.space = $1 AND c.space = g.space AND c.channel = g.channel AND c.epoch >= g.epoch
+         RETURNING c.channel",
+    )
+    .bind(space)
+    .fetch_all(&mut *tx)
+    .await?;
+    type Lacking = (i64, Option<i64>, Option<Vec<u8>>);
+    let lacking: Vec<Lacking> = sqlx::query_as(
+        "SELECT g.channel, held.next, l.entry
+         FROM groups g
+         CROSS JOIN LATERAL (
+             SELECT max(epoch) + 1 AS next FROM group_commits c
+             WHERE c.space = g.space AND c.channel = g.channel) held
+         LEFT JOIN governance_log l ON l.space = g.space AND l.sequence = g.head_sequence
+         WHERE g.space = $1 AND coalesce(held.next, 0) < g.epoch
+           AND g.epoch - greatest(held.next, g.start_epoch) < $2",
+    )
+    .bind(space)
+    .bind(STEPS_LACKING)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Where none is held, they may all have gone by their age. Not where the
+    // change they were made after is younger than that.
+    let kept = moose_core::encryption::COMMITS_KEPT_DAYS * 86_400;
+    let since = crate::gateway::now_seconds().saturating_sub(kept);
+    let lacks = |(_, held, entry): &Lacking| {
+        held.is_some()
+            || entry
+                .as_ref()
+                .and_then(|entry| Signed::decode(&entry[..]).ok())
+                .and_then(|entry| pb::CommunityEntry::decode(&entry.body[..]).ok())
+                .is_some_and(|entry| entry.created_at > since)
+    };
+    groups.extend(lacking.iter().filter(|g| lacks(g)).map(|g| g.0));
+    if groups.is_empty() {
+        return Ok(false);
     }
+    start_again(tx, space, &groups).await?;
+    Ok(true)
+}
+
+/// Moves `groups` of `space` on so far that apps start them again. One past
+/// what is taken from another server ([`MAX_STEP`]) stays where it is.
+async fn start_again(
+    tx: &mut sqlx::PgConnection,
+    space: i64,
+    groups: &[i64],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE groups SET epoch = epoch + $3
+         WHERE space = $1 AND channel = ANY($2) AND epoch <= $4",
+    )
+    .bind(space)
+    .bind(groups)
+    .bind(i(crate::delivery::EPOCHS_APART))
+    .bind(i(2 * MAX_STEP))
+    .execute(tx)
+    .await?;
     Ok(())
 }
 
@@ -2820,7 +3032,7 @@ fn steps_go_on(page: &pb::PeerCommits, after: Option<u64>) -> bool {
         && steps
             .first()
             .is_some_and(|c| after.is_none_or(|after| c.epoch > after))
-        && steps.last().is_some_and(|c| i64::try_from(c.epoch).is_ok())
+        && steps.last().is_some_and(|c| c.epoch <= MAX_STEP)
 }
 
 /// Takes the messages after the highest id copied, with the files they
@@ -2895,7 +3107,7 @@ async fn store_messages(
     let mut held = copied.held;
     let mut tx = begin_write(app, source).await?;
     check_page(page, after)?;
-    let ceiling = id_ceiling(&mut tx).await?;
+    let ceiling = copy_ceiling(&mut tx).await?;
     if page.through > ceiling {
         return Err(Copying::Refused(format!(
             "message id {} is past {ceiling}, the highest this server takes from another",
@@ -2906,10 +3118,14 @@ async fn store_messages(
     // Messages whose time was over before they came: only their places are
     // kept, for the sweep here to clear like any.
     let mut over: HashSet<u64> = HashSet::new();
+    let any_aside = crate::aside::any(&mut tx, i(source.id)).await?;
     for m in &page.messages {
+        // Later than now by more than two clocks may differ, it would stay
+        // past every time set for it, and hold up whatever goes by the newest.
+        let server_time = m.server_time.min(now + peer::SIGNED_WITHIN);
         let ordinary = !m.control && !m.pins && m.deletes.is_empty();
         let expires_at =
-            crate::expiry::expires_at(m.server_time, m.disappears_after).filter(|_| ordinary);
+            crate::expiry::expires_at(server_time, m.disappears_after).filter(|_| ordinary);
         let mut envelope = m.envelope.as_slice();
         let mut deleted_hash = (m.deleted_hash.len() == 32).then(|| m.deleted_hash.clone());
         if app.delivery.clock.over(expires_at, now) {
@@ -2946,6 +3162,18 @@ async fn store_messages(
         // its sender: the first keeps it, and both are stored. So are two
         // of one device, if a hub sends them.
         let sent = (!m.send_id.is_empty()).then_some(send_id);
+        let met = crate::aside::Met {
+            id: i(m.id),
+            channel: i(m.channel),
+            thread: i(m.thread),
+            sender: sender_device,
+            send_id: sent.as_deref(),
+            envelope,
+            deleted: deleted_hash.as_deref(),
+        };
+        if any_aside {
+            crate::aside::met(&mut tx, i(source.id), &met).await?;
+        }
         let kept: Option<bool> = sqlx::query_scalar(
             "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins,
                                    delete_tag, deletes, deleted_hash, expires_at)
@@ -2962,7 +3190,7 @@ async fn store_messages(
         .bind(sender_device)
         .bind(i(m.epoch))
         .bind(envelope)
-        .bind(i(m.server_time))
+        .bind(i(server_time))
         .bind(m.control)
         .bind(&sent)
         .bind(i(m.thread))
@@ -3060,7 +3288,7 @@ async fn sent_again(
 ) -> Result<(), sqlx::Error> {
     let before: Vec<i64> = sqlx::query_scalar(
         "SELECT m.id FROM messages m JOIN messages n ON n.space = m.space AND n.id = $4
-         WHERE m.space = $1 AND m.sender_device = $2 AND m.send_id = $3 AND m.id < $4
+         WHERE m.space = $1 AND m.sender_device = $2 AND m.send_id = $3 AND m.id > 0 AND m.id < $4
            AND m.deleted_hash IS NULL AND m.server_time >= n.server_time - $5",
     )
     .bind(i(space))
@@ -3111,18 +3339,21 @@ async fn forget_messages(
 /// would go on from steps nobody took. What the new hub lacks, its senders'
 /// apps send it again; the old hub, once back, still has it.
 ///
-/// Only what the new hub answered that it doesn't have, and nothing from
-/// longer than [`LOST_WITHIN`] before the newest message copied.
+/// Only what the new hub answered that it doesn't have. Messages are set
+/// aside, in case it says so wrongly ([`crate::aside`]); of the groups' steps,
+/// only those from no longer than [`LOST_WITHIN`] before the newest message
+/// copied go.
 async fn drop_lost(app: &App, source: &Source, copied: &mut Copied) -> Result<(), Copying> {
     let taken: Vec<(i64, i64, i64)> = sqlx::query_as(
-        "SELECT entry, copied, first FROM takeovers WHERE space = $1 AND NOT compared ORDER BY entry",
+        "SELECT entry, copied, first FROM takeovers
+         WHERE space = $1 AND NOT compared ORDER BY entry",
     )
     .bind(i(source.id))
     .fetch_all(&app.pool)
     .await?;
     for (entry, through, first) in taken {
         let since: Option<i64> = sqlx::query_scalar(
-            "SELECT server_time FROM messages WHERE space = $1 AND id < $2 AND channel <> 0
+            "SELECT server_time FROM messages WHERE space = $1 AND id > 0 AND id < $2 AND channel <> 0
              ORDER BY id DESC LIMIT 1",
         )
         .bind(i(source.id))
@@ -3130,19 +3361,18 @@ async fn drop_lost(app: &App, source: &Source, copied: &mut Copied) -> Result<()
         .fetch_optional(&app.pool)
         .await?;
         let since = since.unwrap_or(0) - LOST_WITHIN;
-        let held: Vec<(i64, bool)> = sqlx::query_as(
-            "SELECT id, server_time >= $4 OR channel = 0 FROM messages
-             WHERE space = $1 AND id > $2 AND id < $3",
-        )
-        .bind(i(source.id))
-        .bind(through)
-        .bind(first)
-        .bind(since)
-        .fetch_all(&app.pool)
-        .await?;
-        let mut lost: HashMap<i64, bool> = held.into_iter().collect();
+        // Past `first` too: the hub before may have been further on than the
+        // new one knew, which then began below ids this copy has.
+        let held: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM messages WHERE space = $1 AND id > $2")
+                .bind(i(source.id))
+                .bind(through)
+                .fetch_all(&app.pool)
+                .await?;
+        let newest = held.iter().max().copied().map_or(0, u);
+        let mut lost: HashSet<i64> = held.into_iter().collect();
         let mut after = u(through);
-        while !lost.is_empty() && after < u(first) - 1 {
+        while !lost.is_empty() && after < newest {
             let path = format!("{}?after={after}", source.path("message-ids"));
             let page: pb::PeerMessageIds = pull_held(app, source, copied, &path).await?;
             if page.through <= after {
@@ -3159,6 +3389,9 @@ async fn drop_lost(app: &App, source: &Source, copied: &mut Copied) -> Result<()
             after = page.through;
         }
         let other = other_steps(app, source, copied, since).await?;
+        let lost: Vec<i64> = lost.into_iter().collect();
+        let mut tx = begin_write(app, source).await?;
+        crate::aside::put(&mut tx, i(source.id), &lost, since).await?;
         // All its hub had up to here was checked to be in this copy, by the
         // hub before unless there is something of this one's already, and is
         // at this one too: so it held that, whatever it says.
@@ -3169,23 +3402,10 @@ async fn drop_lost(app: &App, source: &Source, copied: &mut Copied) -> Result<()
         )
         .bind(i(source.id))
         .bind(first)
-        .fetch_optional(&app.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        let shown = shown.map(|all| lost.keys().fold(all, |all, id| all.min(id - 1)));
-        let recent = lost.into_iter().filter(|(_, recent)| *recent);
-        let lost: Vec<i64> = recent.map(|(id, _)| id).collect();
-        let mut tx = begin_write(app, source).await?;
-        forget_messages(&mut tx, source.id, &lost).await?;
-        for (group, epoch) in &other {
-            sqlx::query(
-                "DELETE FROM group_commits WHERE space = $1 AND channel = $2 AND epoch >= $3",
-            )
-            .bind(i(source.id))
-            .bind(i(*group))
-            .bind(i(*epoch))
-            .execute(&mut *tx)
-            .await?;
-        }
+        let shown = shown.map(|all| lost.iter().fold(all, |all, id| all.min(id - 1)));
+        let steps = drop_steps(&mut tx, source, &other).await?;
         sqlx::query(
             "UPDATE takeovers SET compared = true, copied = greatest(copied, $3),
                     trust = CASE WHEN $3 IS NULL THEN trust ELSE greatest(trust, 1) END
@@ -3196,27 +3416,22 @@ async fn drop_lost(app: &App, source: &Source, copied: &mut Copied) -> Result<()
         .bind(shown)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE spaces SET replica_checked = least(replica_checked, $2) WHERE id = $1")
-            .bind(i(source.id))
-            .bind(through)
-            .execute(&mut *tx)
-            .await?;
+        // The hub before gave those, so nobody who goes on from here may.
+        sqlx::query(
+            "UPDATE spaces SET replica_checked = least(replica_checked, $2),
+                    given_through = greatest(given_through, $3)
+             WHERE id = $1",
+        )
+        .bind(i(source.id))
+        .bind(through)
+        .bind(lost.iter().max())
+        .execute(&mut *tx)
+        .await?;
         let newest: Option<i64> =
-            sqlx::query_scalar("SELECT max(id) FROM messages WHERE space = $1")
+            sqlx::query_scalar("SELECT max(id) FROM messages WHERE space = $1 AND id > 0")
                 .bind(i(source.id))
                 .fetch_one(&mut *tx)
                 .await?;
-        let mut steps = Vec::new();
-        for (group, _) in &other {
-            let last: Option<i64> = sqlx::query_scalar(
-                "SELECT max(epoch) FROM group_commits WHERE space = $1 AND channel = $2",
-            )
-            .bind(i(source.id))
-            .bind(i(*group))
-            .fetch_one(&mut *tx)
-            .await?;
-            steps.push((*group, last));
-        }
         tx.commit().await?;
         if !lost.is_empty() || !other.is_empty() {
             tracing::info!(
@@ -3226,18 +3441,40 @@ async fn drop_lost(app: &App, source: &Source, copied: &mut Copied) -> Result<()
                 "a copy let go of what its conversation's new hub never got"
             );
         }
-        copied.messages_after = newest.map_or(0, u);
-        for (group, last) in steps {
-            match last {
-                Some(last) => copied.commits_after.insert(group, u(last)),
-                None => copied.commits_after.remove(&group),
-            };
-        }
-        let before = copied.went_back_to.unwrap_or(u64::MAX);
-        copied.went_back_to = Some(before.min(u(through)));
+        copied.went_back(newest.map_or(0, u), steps, u(through));
     }
     copied.uncompared = false;
     Ok(())
+}
+
+/// Deletes the steps `other` ([`other_steps`]) of the copy's groups; the last
+/// one left of each.
+async fn drop_steps(
+    tx: &mut sqlx::PgConnection,
+    source: &Source,
+    other: &[(u64, u64)],
+) -> Result<Vec<(u64, Option<u64>)>, sqlx::Error> {
+    let mut steps = Vec::new();
+    for (group, epoch) in other {
+        sqlx::query("DELETE FROM group_commits WHERE space = $1 AND channel = $2 AND epoch >= $3")
+            .bind(i(source.id))
+            .bind(i(*group))
+            .bind(i(*epoch))
+            .execute(&mut *tx)
+            .await?;
+        // Should this server become the hub before it has the others, apps
+        // start the group again.
+        start_again(tx, i(source.id), &[i(*group)]).await?;
+        let last: Option<i64> = sqlx::query_scalar(
+            "SELECT max(epoch) FROM group_commits WHERE space = $1 AND channel = $2",
+        )
+        .bind(i(source.id))
+        .bind(i(*group))
+        .fetch_one(&mut *tx)
+        .await?;
+        steps.push((*group, last.map(u)));
+    }
+    Ok(steps)
 }
 
 /// From which step on the copy's commits of each group, of those stored since
@@ -3726,11 +3963,10 @@ async fn store_attestations(
 ) -> Result<bool, Copying> {
     let id = source.id;
     let mut tx = begin_write(app, source).await?;
-    if let Some(why) = crate::takeovers::cannot_be(&page.takeovers, id_ceiling(&mut tx).await?) {
-        return Err(Copying::Refused(why));
-    }
+    let ceiling = copy_ceiling(&mut tx).await?;
+    let told = crate::takeovers::believable(&page.takeovers, ceiling);
     let here = app.config.domain.to_string();
-    let news = crate::takeovers::keep_told(&mut tx, id, &page.takeovers, &here).await?;
+    let news = crate::takeovers::keep_told(&mut tx, id, &told, &here).await?;
     sqlx::query("DELETE FROM attestations WHERE space = $1")
         .bind(i(id))
         .execute(&mut *tx)
@@ -3787,6 +4023,11 @@ pub(crate) async fn land(
         return Err(Copying::Stopped);
     }
     crate::community::store_replica_servers(&mut tx, id, &state.replica_servers).await?;
+    crate::takeovers::vouch(&mut tx, id, true).await?;
+    // The hub before may never have had them.
+    crate::aside::bring_back(&mut tx, i(id)).await?;
+    settle_steps(&mut tx, i(id)).await?;
+    // From here on every message sent to this server waits for the end.
     let numbered = if end {
         advance_message_ids(&mut tx, id).await
     } else {
@@ -3801,12 +4042,22 @@ pub(crate) async fn land(
             MessageIds::Server(e) => Copying::Server(e),
         });
     }
-    crate::takeovers::vouch(&mut tx, id, true).await?;
+    // It took the move, but may be put back to a backup from before it.
+    sqlx::query(
+        "INSERT INTO failover_notices (space, domain, by_move)
+         SELECT id, moved_from, true FROM spaces WHERE id = $1 AND moved_from IS NOT NULL
+         ON CONFLICT (space, domain) DO UPDATE
+         SET by_move = true, created_at = now(), next_at = now(), tries = 0",
+    )
+    .bind(i(id))
+    .execute(&mut *tx)
+    .await?;
     if let Err(lost) = tx.commit().await
         && !stamp.settled(&app.pool).await
     {
         return Err(lost.into());
     }
+    note_soon(&app.pool, &app.events);
     // Stored as landed, it is no copier's to try again: a process serving it
     // as a copy goes on refusing writes until it has read that itself.
     while let Err(e) = app.spaces.land(id).await {
@@ -3816,6 +4067,27 @@ pub(crate) async fn land(
         tracing::warn!(error = %e, space = id, "a conversation that moved here couldn't be read back to open it; trying again in 2 seconds");
         tokio::time::sleep(POLL).await;
     }
+    // Read by itself where this fails, as another process does.
+    if let Err(e) = keep_undone(app, id).await {
+        tracing::warn!(error = %e, space = id, "what a conversation's old hub undid couldn't be read yet");
+    }
+    Ok(())
+}
+
+/// Holds the members of `id` to what its old hub had to undo, and offers it to
+/// them, where it came with the log ([`pass_log`]).
+async fn keep_undone(app: &App, id: u64) -> Result<(), ServerError> {
+    let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT lost_side FROM spaces WHERE id = $1")
+        .bind(i(id))
+        .fetch_optional(&app.pool)
+        .await?
+        .flatten();
+    let undone = stored.and_then(|side| pb::LostBranch::decode(side.as_slice()).ok());
+    if let Some(undone) = undone
+        && let Some(service) = app.spaces.get(id).await?
+    {
+        service.keep_lost_side(undone.entries).await?;
+    }
     Ok(())
 }
 
@@ -3824,32 +4096,65 @@ pub(crate) async fn land(
 /// (half of 2^53) short of where ids stop being exact as numbers in
 /// browsers, room for this server's own messages.
 pub(crate) const MAX_MESSAGE_ID: u64 = 1 << 52;
-/// How far past the ids this server has given out one copy may move its
-/// message id sequence: more than any server's own messages reach, so a
-/// copy from a busy server still lands.
-const MAX_ID_JUMP: u64 = 1 << 32;
+/// The ceiling for message ids rises by so many each second, on all servers
+/// alike: far faster than any gives them out, and for 136 years until
+/// [`MAX_MESSAGE_ID`].
+const IDS_A_SECOND: u64 = 1 << 20;
+/// Beside the years, what is given past a ceiling: nothing there comes near.
+const _: () = assert!(MAX_MESSAGE_ID / IDS_A_SECOND > 130 * 31_557_600);
+/// How far past that a copy may land: 17 minutes of it, for clocks that
+/// differ and for a hub at the ceiling that moves its own ids on. Servers
+/// whose clocks differ by more than five minutes copy nothing from each other
+/// anyway ([`peer::SIGNED_WITHIN`]).
+const LANDS_WITHIN: u64 = 1 << 30;
+/// How far past it a copy may hold ids, an hour of it: whatever lands on a
+/// server, the others go on copying from it.
+const COPIES_WITHIN: u64 = 1 << 32;
 
-/// The highest message id a copy may hold here now: `MAX_ID_JUMP` past
-/// the last id this server gave out, and at most `MAX_MESSAGE_ID`.
-///
-/// Read plainly, the sequence may show up to 32 more than was given
-/// ([`LAST_ID_GIVEN`]), which is nothing to a bound of this size.
+/// The highest message id with which a copy lands here now. It goes by the
+/// clock, not by what this server gave: a hub that lies can lift whoever takes
+/// its conversations over up to the ceiling, but as that is the same for all,
+/// everybody still copies that server's other conversations. Counted from each
+/// server's own ids, two such landings lifted one past what the others take.
 async fn id_ceiling(tx: &mut sqlx::PgConnection) -> Result<u64, ServerError> {
-    let last: i64 = sqlx::query_scalar("SELECT last_value FROM messages_id_seq")
-        .fetch_one(&mut *tx)
-        .await?;
-    Ok(u(last).saturating_add(MAX_ID_JUMP).min(MAX_MESSAGE_ID))
+    Ok(by_clock(tx, LANDS_WITHIN).await?)
+}
+
+/// By a clock that says a time before this version was made, as after a power
+/// cut where the machine keeps none, the ceiling is the one of that day:
+/// lower, it would refuse what other servers gave rightly.
+async fn by_clock(tx: &mut sqlx::PgConnection, further: u64) -> Result<u64, sqlx::Error> {
+    let seconds: i64 = sqlx::query_scalar(concat!(
+        "SELECT floor(extract(epoch FROM greatest(now(), ",
+        crate::expiry::made_on!(),
+        ") - TIMESTAMPTZ '2026-01-01 00:00:00+00'))::bigint",
+    ))
+    .fetch_one(tx)
+    .await?;
+    let now = u(seconds).saturating_mul(IDS_A_SECOND);
+    Ok(now.saturating_add(further).min(MAX_MESSAGE_ID))
+}
+
+/// The highest message id a copy may hold here now.
+pub(crate) async fn copy_ceiling(tx: &mut sqlx::PgConnection) -> Result<u64, ServerError> {
+    Ok(by_clock(tx, COPIES_WITHIN).await?)
 }
 
 /// What a failover leaves free after the last message id known of the hub
 /// that is gone, and up to as much again at random: more than it gives in any
 /// time a copy lags. Random, so that where two servers take the same
 /// conversation over, neither gives the other's ids to other messages; the
-/// loser's requests still wait in apps. 128 failovers in a row fit into
-/// [`MAX_ID_JUMP`], 2^27 into [`MAX_MESSAGE_ID`]. A restore leaves twice the
+/// loser's requests still wait in apps. 2^27 failovers in a row fit into
+/// [`MAX_MESSAGE_ID`]. A restore leaves twice the
 /// most of it (deploy/after-restore.sql), so that what a failover gave since
-/// the backup is behind it too.
+/// the backup is behind it too. A server's numbers may move on further than
+/// this in a conversation where nobody writes meanwhile, by a restore or as
+/// another lands: [`note_given`] has its copies hear of that.
 pub const FAILOVER_GAP: u64 = 1 << 24;
+
+/// What a failover leaves free where the server's own numbers are past
+/// [`FAILOVER_GAP`] already, and up to as much again.
+const FAILOVER_HOP: u64 = 1 << 16;
 
 /// Why a copy's message ids couldn't be made this server's.
 #[derive(Debug, thiserror::Error)]
@@ -3884,7 +4189,7 @@ async fn given_there(tx: &mut sqlx::PgConnection, space: u64) -> Result<Given, s
     let (stored, known, heard): (Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
         "SELECT m.id, greatest(m.id, s.replica_checked, s.given_through, t.own - 1),
                 greatest(s.hub_through, t.heard - 1)
-         FROM (SELECT max(id) AS id FROM messages WHERE space = $1) m
+         FROM (SELECT max(id) AS id FROM messages WHERE space = $1 AND id > 0) m
          LEFT JOIN spaces s ON s.id = $1
          LEFT JOIN (SELECT max(first) FILTER (WHERE trust = 2) AS own, max(first) AS heard
                     FROM takeovers WHERE space = $1) t ON true",
@@ -3924,7 +4229,11 @@ pub async fn advance_message_ids(
     if given.through == 0 {
         return Ok(());
     }
-    give_past(tx, given.known, given.through).await?;
+    // Where it has to move at all, not right behind them: the hub before may
+    // have moved on to the same number for this conversation's sake, and given
+    // the next ones in another that is taken over here.
+    let further = given.through.saturating_add(random() % FAILOVER_HOP);
+    give_past(tx, given.known, given.through, further, 0).await?;
     if given.through > given.stored {
         mark_given(tx, space, given.through).await?;
     }
@@ -3937,16 +4246,36 @@ pub async fn advance_message_ids(
 ///
 /// The gap counts from the copy, not from where the ids here are, so that a
 /// hub that takes over many conversations at once leaves one gap for all.
+/// Past that already, it leaves [`FAILOVER_HOP`]: two servers can be at the
+/// same id, where a conversation moved from one to the other, and the hub
+/// before gave the next ones.
 pub async fn leave_gap(tx: &mut sqlx::PgConnection, space: u64) -> Result<u64, MessageIds> {
     let given = given_there(tx, space).await?;
-    let mut random = [0; 8];
-    getrandom::getrandom(&mut random).expect("the operating system's random source");
-    let gap = FAILOVER_GAP + u64::from_le_bytes(random) % FAILOVER_GAP;
+    let gap = FAILOVER_GAP + random() % FAILOVER_GAP;
     let to = given.through.saturating_add(gap);
     let to = to.min(MAX_MESSAGE_ID).max(given.through);
-    let last = give_past(tx, given.known, to).await?;
+    let hop = FAILOVER_HOP + random() % FAILOVER_HOP;
+    let last = give_past(tx, given.known, to, to, hop).await?;
     mark_given(tx, space, last).await?;
     Ok(last + 1)
+}
+
+/// Where numbers begin that no hub before gave in `space`, up to all known and
+/// as far again as a failover leaves free: for what comes back beside others of
+/// the same number.
+pub(crate) async fn unused_there(
+    tx: &mut sqlx::PgConnection,
+    space: u64,
+) -> Result<u64, sqlx::Error> {
+    let given = given_there(tx, space).await?;
+    let gap = FAILOVER_GAP + random() % FAILOVER_GAP;
+    Ok(given.through.saturating_add(gap))
+}
+
+fn random() -> u64 {
+    let mut bytes = [0; 8];
+    getrandom::getrandom(&mut bytes).expect("the operating system's random source");
+    u64::from_le_bytes(bytes)
 }
 
 /// Keeps among `space`'s messages that ids up to `through` are given: the
@@ -3970,10 +4299,16 @@ async fn mark_given(
     Ok(())
 }
 
-/// Moves the sequence to `to` where it is before it, for a conversation known
-/// to have ids up to `known`. Returns the last id given then, or one before
-/// it.
-async fn give_past(tx: &mut sqlx::PgConnection, known: u64, to: u64) -> Result<u64, MessageIds> {
+/// Moves the sequence to `to` where it is before `least`, or else by `hop`,
+/// for a conversation known to have ids up to `known`. Returns the last id given
+/// then, or one before it.
+async fn give_past(
+    tx: &mut sqlx::PgConnection,
+    known: u64,
+    least: u64,
+    to: u64,
+    hop: u64,
+) -> Result<u64, MessageIds> {
     // One landing at a time: each only looks at the sequence at first, and
     // two that have looked would wait for each other to move it.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('advance_message_ids'))")
@@ -3982,8 +4317,12 @@ async fn give_past(tx: &mut sqlx::PgConnection, known: u64, to: u64) -> Result<u
     let given: Option<i64> = sqlx::query_scalar(LAST_ID_GIVEN)
         .fetch_one(&mut *tx)
         .await?;
-    if let Some(given) = given.map(u).filter(|given| *given >= to) {
-        return Ok(given);
+    let mut to = to;
+    if let Some(given) = given.map(u).filter(|given| *given >= least) {
+        if hop == 0 {
+            return Ok(given);
+        }
+        to = given.saturating_add(hop);
     }
     let ceiling = id_ceiling(tx).await?;
     if known > ceiling {
@@ -4008,6 +4347,82 @@ async fn give_past(tx: &mut sqlx::PgConnection, known: u64, to: u64) -> Result<u
     .fetch_one(&mut *tx)
     .await?;
     Ok(u(last))
+}
+
+/// How far the server's numbers may be past the newest message of a
+/// conversation here before its copies are told: well within what they leave
+/// free when they take it over ([`FAILOVER_GAP`]).
+const NOTED_AFTER: i64 = 1 << 22;
+
+/// The conversations here that aren't copies, this server's own community
+/// (space 0) among them, and that another server asked for lately: only what
+/// has a copy needs to tell one.
+const COPIED: &str = "SELECT id FROM spaces s
+         WHERE landed AND EXISTS (SELECT 1 FROM peer_contact p WHERE p.space = s.id)
+     UNION SELECT 0 WHERE EXISTS (SELECT 1 FROM governance_log WHERE space = 0)
+                      AND EXISTS (SELECT 1 FROM founding_contact WHERE space = 0)";
+
+/// How long after one landing its numbers are told, so that all that land in
+/// one go are told of once.
+const NOTED_WITHIN: Duration = Duration::from_secs(2);
+
+/// Keeps in every conversation that this server is the hub of and others copy
+/// how far its numbers have gone, where that is far past the newest message
+/// there ([`mark_given`]): the next one it gives there will be past that, and a
+/// copy that takes the conversation over must know, or it goes on below ids
+/// which other copies and apps have. Copies hear of it as of any new message.
+/// Run hourly, soon after a landing that moves the numbers on ([`note_soon`]),
+/// and by the first start after a restore (db.rs).
+pub async fn note_given(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
+    let behind: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT s.id FROM ({COPIED}) s
+         WHERE coalesce((SELECT max(id) FROM messages WHERE space = s.id), 0)
+             < coalesce(({LAST_ID_GIVEN}), 0) - $1"
+    )))
+    .bind(NOTED_AFTER)
+    .fetch_all(pool)
+    .await?;
+    // So many at once hold no row for long.
+    for spaces in behind.chunks(1_000) {
+        let mut tx = pool.begin().await?;
+        // One of its own, so that it is nobody's.
+        let last: i64 = sqlx::query_scalar("SELECT nextval('messages_id_seq')")
+            .fetch_one(&mut *tx)
+            .await?;
+        for sql in [
+            "INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, deleted_hash)
+             SELECT s, $2, 0, '', 0, '', 0, sha256('') FROM unnest($1::bigint[]) s
+             ON CONFLICT DO NOTHING",
+            // The place before it has said what it could.
+            "DELETE FROM messages WHERE space = ANY($1) AND channel = 0 AND id < $2
+               AND deleted_hash IS NOT NULL AND send_id IS NULL",
+        ] {
+            sqlx::query(sql)
+                .bind(spaces)
+                .bind(last)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// Runs [`note_given`] shortly, once for all that asks for it until then. A
+/// server that stops before does it within its first hour.
+pub(crate) fn note_soon(pool: &sqlx::PgPool, events: &Arc<crate::bus::Events>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    if events.noting.swap(true, SeqCst) {
+        return;
+    }
+    let (pool, events) = (pool.clone(), events.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(NOTED_WITHIN).await;
+        events.noting.store(false, SeqCst);
+        if let Err(e) = note_given(&pool).await {
+            tracing::warn!(error = %e, "noting how far message numbers have gone failed; retrying in an hour");
+        }
+    });
 }
 
 /// Answers asking again for `source`'s copy with `reason` for `seconds`:
@@ -4470,6 +4885,50 @@ pub async fn check_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A log that grew while it was followed is one this server can read back.
+    #[test]
+    fn a_log_past_what_a_copy_may_have_is_refused_entry_by_entry() {
+        let owner = moose_core::keys::SigningKey::generate();
+        let sign = |sequence, before, change| {
+            moose_core::community::sign_entry(&owner, sequence, before, 1_750_000_000, change)
+        };
+        let content = moose_core::identity::DocumentContent {
+            recovery: moose_core::identity::RecoveryKey::generate().public(),
+            address: moose_core::address::Address::parse("someone@a.example").unwrap(),
+            display_name: "Someone".into(),
+            devices: vec![],
+            revoked: vec![],
+            version: 1,
+        };
+        let founding = sign(
+            0,
+            None,
+            pb::community_entry::Change::Found(pb::Found {
+                name: "Friends".into(),
+                owner_document: Some(moose_core::identity::sign_document(&owner, &content)),
+                ..Default::default()
+            }),
+        );
+        let (state, _) = Community::found(&founding).unwrap();
+        let change = pb::community_entry::Change::CreateChannel(pb::CreateChannel {
+            name: "general".into(),
+            ..Default::default()
+        });
+        let entry = sign(1, Some(community::entry_hash(&founding)), change);
+        let here = Hub {
+            domain: Host::parse("b.example").unwrap(),
+            space: 7,
+        };
+        let bytes = entry.encoded_len() as u64;
+        for (held, fits) in [(bytes, true), (bytes - 1, false)] {
+            let mut copied = Copied::of(state.clone(), here.clone());
+            copied.held.log = MAX_LOG_BYTES as u64 - held;
+            let taken = copied.take(&entry, u64::MAX);
+            let refused = matches!(taken, Err(Copying::TooLarge(_)));
+            assert_eq!((taken.is_ok(), refused), (fits, !fits));
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn one_hub_s_landings_leave_turns_to_another_s_and_wait_briefly_for_files() {

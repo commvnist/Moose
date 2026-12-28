@@ -46,7 +46,8 @@ impl Unanswered {
         let options = options.ssl_mode(sqlx::postgres::PgSslMode::Disable);
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(20)
-            .acquire_timeout(Duration::from_secs(1))
+            // As the server's own.
+            .acquire_timeout(Duration::from_secs(5))
             .connect_with(options)
             .await
             .unwrap();
@@ -108,7 +109,8 @@ pub async fn ways() -> Vec<(Lost, Unanswered)> {
     let mut ways = Vec::new();
     for lost in [
         Lost::Answer(Duration::ZERO),
-        Lost::Answer(Duration::from_secs(3)),
+        // Longer than anyone waits for a connection.
+        Lost::Answer(Duration::from_secs(8)),
         Lost::Commit(Duration::from_secs(3)),
     ] {
         let database = fresh_database().await;
@@ -127,12 +129,12 @@ pub async fn founded_on(pool: PgPool) -> (TestServer, Person, Client) {
     (server, owner, client)
 }
 
-/// The first event `pick` takes, which has to come within 20 seconds.
+/// The first event `pick` takes, which has to come within a minute.
 pub async fn told<T>(
     client: &mut Client,
     pick: impl Fn(pb::event::Event) -> Option<T>,
     of: &str,
 ) -> T {
-    let told = tokio::time::timeout(Duration::from_secs(20), client.event_where(pick)).await;
+    let told = tokio::time::timeout(Duration::from_secs(60), client.event_where(pick)).await;
     told.unwrap_or_else(|_| panic!("never told of {of}"))
 }

@@ -1,14 +1,16 @@
 // The audit log: who did what, to what, why and for how long.
 
-import { Fragment, useEffect, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { Client } from "./client";
 import { full, iso, time } from "./dates";
+import { useNamed } from "./memberGroups";
 import { RemoveDialog } from "./Moderate";
 import { P, PERMISSIONS } from "./permissions";
 import { Notice } from "./ui/Notice";
+import { PersonChoice } from "./ui/PersonChoice";
 import { can, memberWith, type Community } from "./Manage";
 import type { AuditKind, AuditLine, AuditPage, AuditPart, Screen } from "./protocol";
-import { nameInList, NameInList } from "./unnamed";
+import { nameInList, NameInList, nameOfBan } from "./unnamed";
 
 const PAGE = 50;
 
@@ -63,6 +65,11 @@ export function Audit({ client, screen, community }: { client: Client; screen: S
     };
   }, [client, community, person, kind, limit]);
 
+  const members = useNamed(community.members);
+  const people = useMemo(
+    () => [...members.map((m) => ({ id: m.id, name: nameInList(m) })), ...community.bans.map((b) => ({ id: b.id, name: `${nameOfBan(b)} (banned)` }))],
+    [members, community.bans],
+  );
   const who = (id: string, name: string | null) => {
     const m = memberWith(community, id);
     return (
@@ -110,25 +117,16 @@ export function Audit({ client, screen, community }: { client: Client; screen: S
   return (
     <div className="stack">
       <div className="field-pair">
-        <label>
-          <span>Person</span>
-          <select
-            value={person}
-            onChange={(e) => {
-              setPerson(e.target.value);
-              setLimit(PAGE);
-            }}
-          >
-            <option value="">Everyone</option>
-            {[...community.members.map((m) => ({ id: m.id, name: nameInList(m) })), ...community.bans.map((b) => ({ id: b.id, name: `${b.name ?? "Someone"} (banned)` }))]
-              .sort((a, b) => a.name.localeCompare(b.name))
-              .map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.name}
-                </option>
-              ))}
-          </select>
-        </label>
+        <PersonChoice
+          label="Person"
+          people={people}
+          value={person}
+          onChange={(id) => {
+            setPerson(id);
+            setLimit(PAGE);
+          }}
+          none={<option value="">Everyone</option>}
+        />
         <label>
           <span>What</span>
           <select

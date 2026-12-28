@@ -5,7 +5,7 @@
 //! back, and takes its groups for lost, so that the slot's group is
 //! started again ([`Engine::outside`]).
 
-use moose_core::community::{Hash, entry_hash, sign_vouch};
+use moose_core::community::{Hash, entry_hash, key_replaced, sign_vouch};
 use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
 use crate::sealed::random_below;
@@ -19,10 +19,14 @@ use crate::{
 const GIVE_BACK_SPREAD_MS: u64 = 3_000;
 /// The waits after answers in a row that put a change off (the server
 /// failing, or still collecting changes).
-const GIVE_BACK_WAITS_MS: [u64; 6] = [1_000, 2_000, 5_000, 15_000, 30_000, 60_000];
+const GIVE_BACK_WAITS_MS: [u64; 10] = [
+    1_000, 2_000, 5_000, 15_000, 30_000, 60_000, 60_000, 60_000, 60_000, 300_000,
+];
 /// The waits between looks whether another member's app gave this member's
 /// join back.
-const JOIN_WAITS_MS: [u64; 4] = [5_000, 10_000, 30_000, 60_000];
+const JOIN_WAITS_MS: [u64; 8] = [
+    5_000, 10_000, 30_000, 60_000, 60_000, 60_000, 60_000, 300_000,
+];
 /// A server moves the steps of its groups on by more than this after a
 /// restore. No device falls this far behind by being away.
 const STEPS_JUMPED: u64 = 1 << 19;
@@ -38,9 +42,17 @@ pub enum Restored {
     /// The server doesn't know this member joined: another member's app has
     /// to give the join back, as nobody vouches for their own.
     JoinLost,
+    /// The same, or it knows them by the keys they had before: this app hands
+    /// in the change of them again.
+    KeysLost,
+    /// It knows them by keys that took the place of theirs, restored or not:
+    /// by their own doing on another device, or that of whoever has a recovery
+    /// key they replaced after the backup. Which of these it is, this app
+    /// can't tell where the server says no more to somebody who is no member.
+    Replaced,
     /// The server has taken other changes than this log holds. Nothing is
     /// given back or started here, as following the server could undo a
-    /// removal.
+    /// removal: the person decides ([`Engine::went_on`]).
     Differs,
 }
 
@@ -55,6 +67,20 @@ pub(crate) struct Restoring {
     /// How often it was looked for.
     join_looks: usize,
     differs: bool,
+    /// Other keys took the place of this member's there.
+    pub(crate) replaced: bool,
+    /// The server's log, being read back to where it parts from this one,
+    /// and whether it was on this connection.
+    pub(crate) split: Option<crate::split::Split>,
+    pub(crate) split_looked: bool,
+    /// When it is asked for again, as it couldn't be had.
+    pub(crate) split_at: Option<u64>,
+    /// It was, and can't be followed.
+    pub(crate) unreadable: bool,
+    /// The server's log where it went on without this one's last changes,
+    /// and without which of them the person goes on with it.
+    pub(crate) parted: Option<crate::lacking::Parted>,
+    pub(crate) agreed: Option<crate::lacking::Agreed>,
     /// The slots whose group the server lost, until a group holds this
     /// device there again.
     lost: BTreeSet<Id>,
@@ -81,6 +107,10 @@ impl Restoring {
     pub(crate) fn disconnected(&mut self) {
         self.giving = None;
         self.join_at = None;
+        self.split = None;
+        self.split_looked = false;
+        self.split_at = None;
+        self.unreadable = false;
     }
 }
 
@@ -90,15 +120,19 @@ impl Engine {
     pub(crate) fn compare_heads(&mut self, head: Option<&pb::Head>) {
         self.restoring.disconnected();
         self.restoring.differs = false;
+        self.restoring.parted = None;
+        self.compare_logs(head);
+        if !self.restoring.differs {
+            self.restoring.agreed = None;
+        }
+    }
+
+    fn compare_logs(&mut self, head: Option<&pb::Head>) {
         let (Some(c), Some(head)) = (&self.community, head) else {
             return;
         };
-        // A replica lags by design, and a hub the log names elsewhere is
-        // followed there.
-        if self.is_reading()
-            || self.moved_away().is_some()
-            || head.root_hash != c.root_hash.to_vec()
-        {
+        // A hub the log names elsewhere is followed there.
+        if self.moved_away().is_some() || head.root_hash != c.root_hash.to_vec() {
             return;
         }
         let ours = usize::try_from(head.sequence)
@@ -107,8 +141,15 @@ impl Engine {
         let Some(ours) = ours else {
             return;
         };
-        if entry_hash(ours).as_slice() != head.hash.as_slice() {
+        let same = entry_hash(ours).as_slice() == head.hash.as_slice();
+        // A replica lags by design.
+        if self.is_reading() {
+            if !same {
+                self.look_for_split();
+            }
+        } else if !same {
             self.restoring.differs = true;
+            self.look_for_split();
         } else if head.sequence < c.head_sequence {
             self.restoring.giving = Some(Giving {
                 next: head.sequence + 1,
@@ -120,19 +161,34 @@ impl Engine {
         }
     }
 
-    /// Whether the server went back to before this member joined, rather
-    /// than them being removed since. Looks again later then.
+    /// Whether the server went back to before this member joined, or knows
+    /// them by the key they had then, rather than them being removed since.
+    /// Gives it the changes all the same: what a member it knows wrote it
+    /// takes from anybody, and more once it knows who this is. Looks again
+    /// later where it went on without them.
     pub(crate) fn join_lost(&mut self) -> bool {
         let me = self.identity();
-        let lost = self.restoring.giving.is_some()
+        let lost = (self.restoring.giving.is_some() || self.restoring.differs)
             && self.community.as_ref().is_some_and(|c| c.is_member(&me));
         if lost {
-            self.restoring.giving = None;
-            let wait = JOIN_WAITS_MS[self.restoring.join_looks.min(JOIN_WAITS_MS.len() - 1)];
-            self.restoring.join_looks += 1;
-            self.restoring.join_at = Some(self.now_ms + wait);
+            self.member = false;
+            if self.restoring.giving.is_some() {
+                self.restoring.join_looks += 1;
+            } else {
+                self.join_still_lost();
+            }
         }
         lost
+    }
+
+    /// This member was removed: the server takes nothing back from them, and
+    /// their join isn't what it lacks. Nor is there anything to go on with.
+    pub(crate) fn restores_no_more(&mut self) {
+        (self.restoring.giving, self.restoring.join_at) = (None, None);
+        self.restoring.join_looks = 0;
+        self.restoring.differs = false;
+        (self.restoring.split, self.restoring.split_at) = (None, None);
+        (self.restoring.parted, self.restoring.agreed) = (None, None);
     }
 
     /// Looks whether the server knows this member's join by now.
@@ -151,19 +207,75 @@ impl Engine {
 
     /// The server still refuses this member.
     pub(crate) fn join_still_lost(&mut self) {
+        if let Some(giving) = &mut self.restoring.giving {
+            // Nor did another's app give it back: it may be taken by now.
+            giving.left = false;
+            return self.give_back_next();
+        }
         let wait = JOIN_WAITS_MS[self.restoring.join_looks.min(JOIN_WAITS_MS.len() - 1)];
         self.restoring.join_looks += 1;
         self.restoring.join_at = Some(self.now_ms + wait);
     }
 
+    /// The change by which this member got the key they have.
+    fn own_key_change(&self) -> Option<pb::RotateIdentity> {
+        let me = self.identity();
+        let entries = self.log.iter().rev().filter_map(decode_entry);
+        let changes = entries.filter_map(|entry| match entry.change {
+            Some(Change::RotateIdentity(change)) => Some(change),
+            _ => None,
+        });
+        { changes }.find(|change| {
+            let named = change.new_document.as_ref();
+            let named = named.and_then(|d| moose_core::identity::verify_document(d).ok());
+            named.is_some_and(|d| d.identity_key == me)
+        })
+    }
+
+    /// The server went on where it knows this member by the key they had
+    /// before: their recovery key said that it is another now, and that says
+    /// it again. Nobody but them can put it into a log that went on.
+    fn asks_where_to_give_own_keys(&mut self) -> bool {
+        let gives = self.restoring.differs && self.own_key_change().is_some();
+        if gives {
+            let head = Request::GetHead(pb::GetHead::default());
+            self.request(Pending::OwnKeysHead, head);
+        }
+        gives
+    }
+
+    pub(crate) fn give_own_keys(&mut self, head: &pb::Head) {
+        let previous = head.hash.as_slice().try_into().ok();
+        let (Some(change), Some(previous)) = (self.own_key_change(), previous) else {
+            return self.look_for_join();
+        };
+        let entry = moose_core::community::sign_entry(
+            &self.keys.identity,
+            head.sequence + 1,
+            Some(previous),
+            self.now,
+            Change::RotateIdentity(change),
+        );
+        self.request(
+            Pending::OwnKeys,
+            Request::SubmitEntry(pb::SubmitEntry {
+                entry: Some(entry),
+                claim_token: String::new(),
+                relay: None,
+                key_packages: None,
+            }),
+        );
+    }
+
     /// The server knows this member again.
     pub(crate) fn join_found(&mut self, e: pb::Entries) {
         self.restoring.join_looks = 0;
+        self.restoring.replaced = false;
         self.compare_heads(e.head.as_ref());
         self.member = true;
         self.events.push(Event::SignedIn { member: true });
         self.ask_names();
-        self.ask_posts();
+        self.posts_wait_for_log = true;
         self.entries(e);
     }
 
@@ -179,15 +291,23 @@ impl Engine {
         self.restoring.differs
     }
 
+    /// What a restore of the server means here now.
+    pub fn restored(&self) -> Restored {
+        self.restoring.told
+    }
+
     pub(crate) fn found_to_differ(&mut self) {
         self.restoring.differs = true;
         self.restoring.giving = None;
+        self.look_for_split();
         self.tell_restored();
     }
 
     pub(crate) fn restoring_wakeup(&self) -> Option<u64> {
         let giving = self.restoring.giving.as_ref().and_then(|g| g.at);
-        giving.into_iter().chain(self.restoring.join_at).min()
+        let split = self.restoring.split.as_ref().and_then(|s| s.tell_at);
+        let waits = giving.into_iter().chain(self.restoring.join_at);
+        waits.chain(split).chain(self.restoring.split_at).min()
     }
 
     pub(crate) fn restoring_tick(&mut self) {
@@ -197,7 +317,19 @@ impl Engine {
         }
         if self.restoring.join_at.is_some_and(|at| now >= at) {
             self.restoring.join_at = None;
-            self.look_for_join();
+            if !self.asks_where_to_give_own_keys() {
+                self.look_for_join();
+            }
+        }
+        if self.restoring.split_at.is_some_and(|at| now >= at) {
+            self.restoring.split_at = None;
+            self.look_for_split();
+        }
+        if let Some(split) = &mut self.restoring.split
+            && split.tell_at.is_some_and(|at| now >= at)
+        {
+            split.tell_at = None;
+            self.tell_restored();
         }
         let due = |g: &Giving| g.at.is_some_and(|at| now >= at);
         if self.restoring.giving.as_ref().is_some_and(due) {
@@ -214,7 +346,7 @@ impl Engine {
         };
         giving.at = None;
         if giving.left {
-            return self.fetch_entries();
+            return self.look_at_log();
         }
         let sequence = giving.next;
         let next = usize::try_from(sequence)
@@ -223,7 +355,7 @@ impl Engine {
             .and_then(|s| self.log.get(s));
         let (Some(entry), Some(community)) = (next.cloned(), &self.community) else {
             self.restoring.giving = None;
-            return self.fetch_entries();
+            return self.look_at_log();
         };
         let hash: Hash = entry_hash(&entry);
         let vouch = sign_vouch(&self.keys.identity, community, sequence, hash, self.now);
@@ -235,10 +367,44 @@ impl Engine {
                 relay: Some(pb::Relay {
                     attester: self.keys.identity.public().to_vec(),
                     attestation: Some(vouch),
+                    replaced: self.own_keys_replaced(sequence),
                 }),
                 key_packages: None,
             }),
         );
+    }
+
+    /// The changes of this member's keys from entry `from` on, oldest first,
+    /// by which a server whose log ends before them knows who this is.
+    fn own_keys_replaced(&self, from: u64) -> Vec<pb::RotateIdentity> {
+        let from = usize::try_from(from).unwrap_or(usize::MAX);
+        let mut key = self.identity();
+        let mut replaced = Vec::new();
+        for entry in self.log.iter().skip(from).rev().filter_map(decode_entry) {
+            let Some(Change::RotateIdentity(change)) = entry.change else {
+                continue;
+            };
+            let named = change.new_document.as_ref();
+            let named = named.and_then(|d| moose_core::identity::verify_document(d).ok());
+            if named.is_some_and(|d| d.identity_key == key)
+                && let Some(old) = key_replaced(&change)
+            {
+                key = old;
+                replaced.push(change);
+            }
+        }
+        replaced.reverse();
+        replaced
+    }
+
+    /// Asks where the server's log ends by now: as a member, or whether it
+    /// knows this one by now.
+    fn look_at_log(&mut self) {
+        if self.member {
+            self.fetch_entries();
+        } else {
+            self.look_for_join();
+        }
     }
 
     pub(crate) fn given_back(&mut self) {
@@ -256,10 +422,11 @@ impl Engine {
         match code {
             // Another member's app gave it back first, or the server took
             // another change there: its log says which.
-            ErrorCode::StaleHead => self.fetch_entries(),
+            ErrorCode::StaleHead if self.member => self.fetch_entries(),
             // Says nothing of the server's log: this member may be no
             // member there yet, or may not vouch for this entry.
-            ErrorCode::EntryRefused
+            ErrorCode::StaleHead
+            | ErrorCode::EntryRefused
             | ErrorCode::NotPermitted
             | ErrorCode::NotAMember
             | ErrorCode::BadSignature
@@ -408,15 +575,28 @@ impl Engine {
         // nothing says which slots there are.
         if self.naming.is_none() {
             let mut lost = std::mem::take(&mut self.restoring.lost);
-            lost.retain(|&slot| self.slot_channels(slot).iter().any(|&c| self.can_read(c)));
+            lost.retain(|&slot| {
+                self.slot_channels(slot)
+                    .iter()
+                    .any(|&c| self.reads_texts(c))
+            });
             self.restoring.lost = lost;
         }
         let out = !self.member && !self.removed;
         let r = &self.restoring;
-        let state = if r.differs {
-            Restored::Differs
+        let looks = !out && r.split.as_ref().is_some_and(|s| s.tell_at.is_some());
+        let state = if r.differs && looks {
+            // Told once it is known which side counts, or that takes long.
+            r.told
+        } else if !self.member && r.replaced {
+            Restored::Replaced
         } else if out && (r.join_at.is_some() || r.join_looks > 0) {
-            Restored::JoinLost
+            match self.own_key_change() {
+                Some(_) => Restored::KeysLost,
+                None => Restored::JoinLost,
+            }
+        } else if r.differs {
+            Restored::Differs
         } else if r.giving.is_some() || !r.lost.is_empty() {
             Restored::SettingUp
         } else {
@@ -493,6 +673,83 @@ mod tests {
         };
         assert!(r.e.give_way(side));
         assert!(r.e.slots.values().all(|s| s.out_at.is_none()));
+    }
+
+    /// Whether this device hears it while changes are given back, or as it
+    /// connects.
+    #[test]
+    fn who_was_removed_gives_nothing_back_and_asks_no_more() {
+        let r = crate::names_keys::Read::owned();
+        let length = r.e.log.len() as u64;
+        for connects in [false, true] {
+            let mut e = engine();
+            (e.log, e.community) = (r.e.log.clone(), Some(r.log().clone()));
+            (e.member, e.signed_in) = (true, true);
+            let refused = || pb::Error {
+                code: ErrorCode::NotAMember.into(),
+                ..Default::default()
+            };
+            if connects {
+                let ready = pb::Ready {
+                    head: Some(pb::Head {
+                        sequence: 0,
+                        hash: entry_hash(&e.log[0]).to_vec(),
+                        root_hash: r.log().root_hash.to_vec(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                (e.member, e.intent) = (false, crate::Intent::SignIn);
+                e.ready(ready);
+            } else {
+                e.restoring.giving = Some(Giving {
+                    next: 1,
+                    end: length,
+                    at: None,
+                    put_off: 0,
+                    left: true,
+                });
+                e.failed(Pending::Entries, refused()).unwrap();
+            }
+            assert!(e.removed && !e.member, "{connects}");
+            assert!(!e.giving_back());
+            assert_eq!(e.restoring_wakeup(), None, "{connects}");
+        }
+    }
+
+    /// Its log goes to members only: asked for every minute, it would be
+    /// refused for as long as the app is open.
+    #[test]
+    fn a_log_that_is_kept_from_this_member_is_not_asked_for_again() {
+        for code in [ErrorCode::NotAMember, ErrorCode::Banned] {
+            for (member, removed) in [(true, false), (false, false), (false, true)] {
+                let r = crate::names_keys::Read::owned();
+                let mut e = engine();
+                (e.log, e.community) = (r.e.log.clone(), Some(r.log().clone()));
+                (e.member, e.removed, e.signed_in) = (member, removed, true);
+                e.restoring.differs = true;
+                assert!(e.look_for_split());
+                let refused = || pb::Error {
+                    code: code.into(),
+                    ..Default::default()
+                };
+                e.failed(Pending::Split, refused()).unwrap();
+                let case = format!("{code:?} {member} {removed}");
+                // A member's own log says whether they still are one.
+                assert_eq!(e.fetching_entries, member, "{case}");
+                assert!(e.restoring.split.is_none(), "{case}");
+                assert_eq!(e.restoring_wakeup(), None, "{case}");
+                // Any other failure passes.
+                (e.member, e.restoring.split_looked) = (member, false);
+                assert!(e.look_for_split());
+                let failure = pb::Error {
+                    code: ErrorCode::Internal.into(),
+                    ..Default::default()
+                };
+                e.failed(Pending::Split, failure).unwrap();
+                assert!(e.restoring_wakeup().is_some(), "{case}");
+            }
+        }
     }
 
     #[test]

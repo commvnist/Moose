@@ -4,8 +4,12 @@ import { apply, tell } from "./changes";
 import { cleaners } from "./cleaning";
 import type { CallEvent, Draft, Envelope, Profile, Push, ReplyEnvelope, Request, Screen } from "./protocol";
 import { NO_PART, NOT_LOADED, NOT_WHOLE, type Given } from "./given";
+import { forgetHadAccount } from "./keep";
 import { replaced } from "./offline";
+import { ANEW, ANEW_NOW, RELOADED } from "./storageNames";
+import type { Leaves } from "./store";
 import { readCommon } from "./password";
+import { leavingHere } from "./leaving";
 import { askKeyStore, inPhoneApp } from "./system";
 import { quietly, say } from "./ui/Notice";
 import engineUrl from "./wasm/moose_wasm_bg.wasm?url";
@@ -45,7 +49,33 @@ function reloadOnce(): boolean {
   location.reload();
   return true;
 }
-const RELOADED = "moose.reloaded";
+
+/// How long another worker may take to store what this one can't, and how soon
+/// after the last time the page starts anew for that at the earliest: a disk
+/// that is full over and over isn't to have it do so each time.
+const STORE_FOR_MS = 40_000;
+const ANEW_AGAIN_MS = 300_000;
+/// For that it waits until nothing was written for this long, and how often it
+/// has all stored again where something was written meanwhile. After that it
+/// is left for the next time.
+const PAUSE_MS = 1_000;
+const PAUSE_FOR_MS = 15_000;
+const STORED_MOST = 5;
+const NOT_NOW = "a call began meanwhile, or something is written that no draft keeps";
+/// Fields that hold a choice or a search, which nobody misses.
+const NO_WORDS: ReadonlySet<string> = new Set(["checkbox", "radio", "range", "color", "search"]);
+/// What a person writes: these requests hand it to the worker.
+const WRITES: ReadonlySet<Request["op"]> = new Set(["keepDrafts", "send", "edit"]);
+/// Whether this page was loaded as `Client.anew` had it, told once.
+export const cameAnew = (() => {
+  try {
+    const is = sessionStorage.getItem(ANEW_NOW) !== null;
+    sessionStorage.removeItem(ANEW_NOW);
+    return is;
+  } catch {
+    return false;
+  }
+})();
 const opened = () => {
   try {
     sessionStorage.removeItem(RELOADED);
@@ -65,28 +95,129 @@ export class Client {
   private waiting = new Map<number, { answer: (reply: ReplyEnvelope["reply"]) => void; again: Envelope | null }>();
   private listeners = new Set<(screen: Screen) => void>();
   private callListeners = new Set<(where: string, event: CallEvent) => void>();
-  private removedListeners = new Set<(keysChanged: boolean) => void>();
+  private removedListeners = new Set<(keysChanged: boolean, copy: boolean) => void>();
+  /// What is said of an account that left and isn't deleted yet.
+  private leaving: { says: string | null; stay: boolean } = { says: null, stay: false };
+  private leavingListeners = new Set<() => void>();
   /// The newest screen, for components that read it outside the tree.
   private last: Screen | null = null;
   private profileListeners = new Set<(profiles: Record<string, Profile>) => void>();
   /// How far the start is with messages a repair had saved; null before any.
   private puttingBack: number | null = null;
+  /// The app still looks at what is stored here, before it is opened.
+  private checking = false;
   private puttingListeners = new Set<() => void>();
   private noticeListeners = new Set<(notice: Notice) => void>();
   private emojiListeners = new Set<(used: string[]) => void>();
   private draftListeners = new Set<(drafts: Record<string, Draft>) => void>();
   private clean = cleaners((id, answer) => quietly(this.request({ op: "cleanAnswer", id, answer })), CANT.message);
 
+  /// How often something was written on this page, in whatever field, and when
+  /// last.
+  private written = { times: 0, at: -Infinity };
+  private wrote = () => (this.written = { times: this.written.times + 1, at: performance.now() });
+  /// What stood in a field before anybody wrote in it.
+  private stood = new WeakMap<EventTarget, string>();
+  private entered = ({ target }: Event) => {
+    if ((target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement) && !this.fields.has(target)) this.stood.set(target, target.value);
+  };
+  private typed = ({ target }: Event) => {
+    this.wrote();
+    if (target instanceof HTMLTextAreaElement || (target instanceof HTMLInputElement && !NO_WORDS.has(target.type))) this.fields.add(target);
+  };
+  /// The fields somebody wrote in. What is in them is nowhere else, but for
+  /// those in a `data-kept`, whose words are with the drafts or saved.
+  private fields = new Set<HTMLInputElement | HTMLTextAreaElement>();
+  private isWriting(): boolean {
+    for (const field of this.fields) {
+      if (!field.isConnected) this.fields.delete(field);
+      else if (field.value.trim() && field.value !== this.stood.get(field) && !field.closest("[data-kept]")) return true;
+    }
+    return false;
+  }
+
   constructor() {
+    globalThis.document?.addEventListener("focusin", this.entered, true);
+    globalThis.document?.addEventListener("input", this.typed, true);
     this.start();
   }
 
-  private start() {
+  private made(): Worker {
     // Named as in given.ts: the build takes nothing but plain text here.
-    this.worker = inPhoneApp
+    const worker = inPhoneApp
       ? new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: "given" })
       : new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
-    if (inPhoneApp) void this.give(this.worker);
+    if (inPhoneApp) void this.give(worker);
+    return worker;
+  }
+
+  /// Asked before the page starts anew by itself: false while it may not. What
+  /// is typed is to be with the worker then.
+  mayStartAnew: () => boolean = () => true;
+  private startingAnew = false;
+  private mayLeavePage = () => !this.isWriting() && this.mayStartAnew();
+
+  /// Has a second worker store what this one no longer can, and then loads the
+  /// page anew. Where that fails all stays as it is, and the worker asks again.
+  private async anew() {
+    const last = () => {
+      try {
+        return Number(sessionStorage.getItem(ANEW));
+      } catch {
+        return Date.now();
+      }
+    };
+    const before = last();
+    const ago = Date.now() - before;
+    // One still to come is from before the clock was set back.
+    if (this.startingAnew || (ago >= 0 && ago < ANEW_AGAIN_MS) || !this.mayLeavePage()) return;
+    this.startingAnew = true;
+    try {
+      for (let times = 1; ; times++) {
+        const until = performance.now() + PAUSE_FOR_MS;
+        while (performance.now() - this.written.at < PAUSE_MS && performance.now() < until) await new Promise((done) => setTimeout(done, PAUSE_MS / 10));
+        if (!this.mayLeavePage()) throw new Error(NOT_NOW);
+        const at = this.written.times;
+        await this.storedByAnother();
+        if (!this.mayLeavePage()) throw new Error(NOT_NOW);
+        // What came since is only here.
+        if (this.written.times === at) break;
+        if (times === STORED_MOST) throw new Error("something was written all the while");
+      }
+      sessionStorage.setItem(ANEW, String(Date.now()));
+      sessionStorage.setItem(ANEW_NOW, "1");
+      location.reload();
+    } catch (error) {
+      // Another tab changed the lock or the keys: nothing here can be stored.
+      if (error instanceof WorkerError && error.code === "STALE" && this.mayLeavePage()) return location.reload();
+      console.warn("moose: what isn't stored couldn't be by another worker:", error);
+      this.startingAnew = false;
+    }
+  }
+
+  private async storedByAnother() {
+    let other: Worker | null = null;
+    try {
+      // Straight from one to the other: it holds the account.
+      const { port1, port2 } = new MessageChannel();
+      const stored = new Promise<Leaves>((resolve, reject) => {
+        setTimeout(() => reject(new Error("it took too long")), STORE_FOR_MS);
+        other = this.made();
+        other.onerror = () => reject(new Error("the second worker didn't load"));
+        other.onmessage = ({ data }: MessageEvent<ReplyEnvelope | Push>) => {
+          if ("reply" in data) data.reply.ok ? resolve(data.reply.value as Leaves) : reject(new WorkerError(data.reply.message, data.reply.code));
+        };
+        other.postMessage({ id: 0, request: { op: "saveFor", from: port2 } } satisfies Envelope, [port2]);
+      });
+      stored.catch(() => undefined);
+      if (await this.request<boolean>({ op: "handOver", to: port1 }, [port1])) await this.request({ op: "savedBy", marks: await stored });
+    } finally {
+      (other as Worker | null)?.terminate();
+    }
+  }
+
+  private start() {
+    this.worker = this.made();
     this.worker.onmessage = (event: MessageEvent<ReplyEnvelope | Push>) => {
       this.heard = true;
       const data = event.data;
@@ -95,18 +226,27 @@ export class Client {
           for (const listener of this.callListeners) listener(data.where, data.event);
         } else if (data.type === "reload") {
           location.reload();
+        } else if (data.type === "anew") {
+          void this.anew();
         } else if (data.type === "making") {
           sayMaking("making");
         } else if (data.type === "puttingBack") {
           this.puttingBack = data.part;
           for (const listener of this.puttingListeners) listener();
+        } else if (data.type === "checking") {
+          this.checking = data.is;
+          for (const listener of this.puttingListeners) listener();
         } else if (data.type === "system") {
           const { id, call, bytes } = data;
-          quietly(askKeyStore(call, bytes).then((answer) => this.request({ op: "systemAnswer", id, answer })));
+          quietly((call.startsWith("leaving") ? Promise.resolve(leavingHere(call)) : askKeyStore(call, bytes)).then((answer) => this.request({ op: "systemAnswer", id, answer })));
         } else if (data.type === "clean") {
           this.clean(data);
         } else if (data.type === "removed") {
-          for (const listener of this.removedListeners) listener(data.keysChanged);
+          for (const listener of this.removedListeners) listener(data.keysChanged, data.copy);
+        } else if (data.type === "leaving") {
+          this.leaves(data.says, !!data.stay);
+        } else if (data.type === "left") {
+          forgetHadAccount();
         } else if (data.type === "profiles") {
           for (const listener of this.profileListeners) listener(data.profiles);
         } else if (data.type === "emoji") {
@@ -204,12 +344,14 @@ export class Client {
       this.failed = 0;
       this.heard = false;
       this.last = null;
+      this.leaves(null, false);
       this.start();
     }
   }
 
   /// Sends `request`, handing the worker `transfer` (a message port).
   request<T = unknown>(request: Request, transfer: Transferable[] = []): Promise<T> {
+    if (WRITES.has(request.op)) this.wrote();
     const envelope: Envelope = { id: this.next++, request, on: this.last?.host };
     return new Promise<T>((resolve, reject) => {
       const answer = (reply: ReplyEnvelope["reply"]) => {
@@ -240,7 +382,7 @@ export class Client {
       this.puttingListeners.add(listener);
       return () => void this.puttingListeners.delete(listener);
     },
-    part: () => this.puttingBack,
+    part: () => (this.checking ? ("checking" as const) : this.puttingBack),
   };
 
   onNotice(listener: (notice: Notice) => void): () => void {
@@ -258,7 +400,21 @@ export class Client {
     return () => this.emojiListeners.delete(listener);
   }
 
-  onRemoved(listener: (keysChanged: boolean) => void): () => void {
+  readonly whileLeaving = {
+    subscribe: (listener: () => void) => {
+      this.leavingListeners.add(listener);
+      return () => void this.leavingListeners.delete(listener);
+    },
+    says: () => this.leaving.says,
+    stay: () => this.leaving.stay,
+  };
+
+  private leaves(says: string | null, stay: boolean) {
+    this.leaving = { says, stay };
+    for (const listener of this.leavingListeners) listener();
+  }
+
+  onRemoved(listener: (keysChanged: boolean, copy: boolean) => void): () => void {
     this.removedListeners.add(listener);
     return () => this.removedListeners.delete(listener);
   }

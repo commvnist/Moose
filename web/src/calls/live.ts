@@ -54,7 +54,7 @@ export const useRings = (where: string) =>
   );
 
 /// How many are in the call.
-export const useCount = (): number => useCall((v) => v.call?.participants.filter((p) => !p.leaving).length ?? 0);
+export const useCount = (): number => useCall((v) => v.call?.participants.length ?? 0);
 
 /// Who is in the call, by device, in the order they came.
 export const useDevices = (): string[] => useCall((v) => v.call?.participants.map((p) => p.device) ?? [], sameList);
@@ -101,9 +101,10 @@ calls.subscribe(() => {
   if (!call) return;
   if (names.where !== call.where) names = { where: call.where, known: {}, asked: new Set() };
   const of = names;
-  const unknown = call.participants.filter((p) => p.identity && !of.known[p.identity] && !of.asked.has(p.identity));
+  const shown = call.participants.map((p) => p.identity);
+  const unknown = shown.filter((identity) => identity !== null).filter((identity) => !of.known[identity] && !of.asked.has(identity));
   if (unknown.length === 0) return;
-  for (const p of unknown) of.asked.add(p.identity!);
+  for (const identity of unknown) of.asked.add(identity);
   client.request<Record<string, Named>>({ op: "callNames", where: call.where }).then(
     (known) => {
       of.known = known;
@@ -113,9 +114,8 @@ calls.subscribe(() => {
   );
 });
 
-/// Who `person` is: null while they are still joining or not yet known.
-export function useNamed(person: CallParticipant | undefined): Named | null {
-  const identity = person?.identity;
+/// The names of everybody known so far, by identity.
+export function useNames(): Record<string, Named> {
   return useSyncExternalStore(
     (reader) => {
       readers.add(reader);
@@ -123,6 +123,12 @@ export function useNamed(person: CallParticipant | undefined): Named | null {
         readers.delete(reader);
       };
     },
-    () => (identity ? (names.known[identity] ?? null) : null),
+    () => names.known,
   );
+}
+
+/// Who `person` is: null while they are still joining or not yet known.
+export function useNamed(person: CallParticipant | undefined): Named | null {
+  const known = useNames();
+  return person?.identity ? (known[person.identity] ?? null) : null;
 }

@@ -13,7 +13,7 @@
 # one after another.
 set -eu
 cd "$(dirname "$0")/.."
-all="install backups private links cut-off cut-off-on full-disk go-back releases first-release care copies"
+all="install backups private links cut-off cut-off-on full-disk by-hand releases care copies"
 for part in "$@"; do
     case " $all " in *" $part "*) ;; *) echo "There's no part $part, only: $all" >&2; exit 1 ;; esac
 done

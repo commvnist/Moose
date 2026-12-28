@@ -609,6 +609,17 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   align-items: center;
   flex-wrap: wrap;
   border-bottom: 1px solid var(--line);
+  /* On a small screen with large text it scrolls: the messages and the field
+     below keep their room. */
+  max-height: 25dvh;
+  overflow-y: auto;
+}
+
+/* A phone on its side. */
+@media (max-height: 24em) {
+  .banner {
+    max-height: 33dvh;
+  }
 }
 
 /* The text takes the room beside the buttons, which wrap under it only
@@ -626,6 +637,13 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
 
 .banner .row button {
   min-width: 6rem;
+}
+
+.left-words {
+  display: block;
+  width: 100%;
+  margin-top: var(--space-4);
+  resize: none;
 }
 
 .recovery-key {
@@ -945,13 +963,18 @@ button:where(.link, .icon-button, .channel, .member, .reaction, .emoji-choice, .
   padding: var(--space-8);
 }
 
-/* Those far from the screen: a name each, and one box in which the browser
-   looks for all of them. */
-.member-run.far {
+/* The part of a long list far from the screen: some words for each row, and
+   one box in which the browser looks for all of them. */
+.run.far {
   contain: layout paint style;
 }
 
-.member-run.far .member {
+/* A gap would stand between the parts alone. */
+.long-list .run > * {
+  padding-block: var(--space-8);
+}
+
+.run.far .member {
   display: block;
   /* Its name where it stands beside the picture. */
   padding-left: calc(var(--space-8) + var(--space-32) + var(--space-8));
@@ -1283,6 +1306,7 @@ button.primary.danger {
 .dialog legend,
 .setting strong,
 .toggle strong,
+.dialog .new-password > label,
 .add-friend > label {
   font-size: var(--text-sm);
   line-height: var(--line-sm);
@@ -2176,7 +2200,8 @@ blockquote.reported button.link {
   gap: var(--space-12);
 }
 
-.links > li + li {
+.links > li + li,
+.links .run > * {
   padding-top: var(--space-12);
   border-top: 1px solid var(--line);
 }
@@ -2435,6 +2460,7 @@ button.link.start {
   display: block;
   width: min(14rem, 100%);
   margin: 0 auto;
+  aspect-ratio: 1;
   image-rendering: pixelated;
   border-radius: var(--corner-8);
 }
@@ -2447,6 +2473,17 @@ button.link.start {
 .copy-row input {
   flex: 1;
   min-width: 0;
+}
+
+/* The field a new password is chosen in, with what is said of it. */
+.new-password {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.new-password button {
+  flex: none;
 }
 
 .link-code {
@@ -2525,13 +2562,43 @@ button.link.start {
   margin-left: var(--space-2);
 }
 
+/* As tall as every post would be, with those near the screen in it
+   (log/Posts.tsx). The room between them is in each, so that its height is
+   all it takes up. */
 .posts {
+  flex: none;
   list-style: none;
   margin: 0;
   padding: 0;
+  position: relative;
+}
+
+.posts > li {
+  position: absolute;
+  inset-inline: 0;
+  padding-bottom: var(--space-8);
+  contain: layout style;
+}
+
+.posts.whole > li {
+  position: static;
+}
+
+.posts-end {
+  flex: none;
   display: flex;
-  flex-direction: column;
-  gap: var(--space-8);
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-8) var(--space-12);
+  padding: var(--space-12);
+  text-align: center;
+}
+
+.posts .post-new {
+  margin-inline-end: var(--space-8);
+  color: var(--danger);
+  font-weight: var(--strong);
 }
 
 .posts .post {
@@ -2785,6 +2852,10 @@ img.avatar {
 
 .member-status.mark {
   display: block;
+}
+
+.member-status.doubt {
+  color: var(--warning);
 }
 
 /* Dimmed with the name already. */
@@ -3089,6 +3160,49 @@ kbd {
 
 .shell:has(> .app > .conversation > .composer[data-writing="low"]) > .banner {
   display: none;
+}
+
+/* What somebody has to know before they write on stands there in short. */
+.while-writing {
+  display: none;
+}
+
+.conversation:has(> .composer[data-writing="low"]) > .while-writing {
+  display: block;
+  flex: none;
+  margin: 0 var(--space-16) var(--space-4);
+  color: var(--danger);
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
+  font-weight: var(--strong);
+}
+
+/* The servers and the conversation's buttons make that room meanwhile, for all
+   of the field and its button. The way back stays. */
+@media (max-width: 37.5em) and (max-height: 27.5em) {
+  .shell:has(> .app > .conversation > .while-writing ~ .composer[data-writing="low"]) {
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .shell:has(> .app > .conversation > .while-writing ~ .composer[data-writing="low"]) > .rail,
+  .conversation:has(> .while-writing ~ .composer[data-writing="low"]) > .channel-header > .channel-tools {
+    display: none;
+  }
+
+  /* What was said of a message scrolls, where even that isn't enough. */
+  .conversation:has(> .while-writing ~ .composer[data-writing="low"]) > .notice {
+    flex-shrink: 1;
+    overflow-y: auto;
+  }
+}
+
+/* On the smallest phone with the largest text nothing is left for it: the
+   words are in the field yet, and the line says why. */
+@media (max-width: 37.5em) and (max-height: 20em) {
+  .conversation:has(> .while-writing ~ .composer[data-writing="low"]) > .notice {
+    margin-block: 0;
+    padding-block: 0;
+  }
 }
 
 /* Where one pane fills the screen, two at once leave the messages no room:

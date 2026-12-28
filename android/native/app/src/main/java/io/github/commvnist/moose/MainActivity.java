@@ -54,6 +54,8 @@ public class MainActivity extends BridgeActivity {
         Intent asked = savedInstanceState == null ? getIntent() : unfinished(savedInstanceState.getString(UNFINISHED));
         WebViewActivity.beforeStart(this, asked);
         RoomWatch.beforeStart(this, asked);
+        Mend.beforeStart(this);
+        RoomWatch.endWithoutRoom(this, asked);
         Themes.beforeStart(this);
         super.onCreate(savedInstanceState);
         Themes.afterWebView(this);

@@ -3,7 +3,7 @@ use moose_proto::v1::member_status::State;
 use moose_proto::v1::{self as pb};
 
 use super::{Seeds, input};
-use crate::people::{people, unsigned};
+use crate::people::{binding, people, unsigned};
 use crate::seals::{
     FILE, HELPERS, ITEM, KINDS, LINK, LOCK, MEMBER_RECOVERY, NAME, PROFILE, SEALED, SIZES, STATUS,
     STEPS, VAULT_RECOVERY, padded,
@@ -40,7 +40,12 @@ pub fn sealed() -> Seeds {
         binding: Some(unsigned(&pb::MemberBinding {
             identity_key: people()[0].id(),
             member_key: people()[1].id(),
+            ..Default::default()
         })),
+    };
+    let short = pb::MemberProfile {
+        identity_document: None,
+        binding: Some(unsigned(&binding(0, 1))),
     };
     let sizes = [1000, moose_core::attachment::padme(1000)].map(u64::to_le_bytes);
     let lock = [&8u32.to_le_bytes()[..], &[1, 0, 0, 0, 1, 0, 0, 0], &[7; 16]].concat();
@@ -60,7 +65,8 @@ pub fn sealed() -> Seeds {
             one(STEPS + 2 * KINDS, preview.encode_to_vec()),
         ),
         ("name too long", one(NAME, name("a")[..4].to_vec())),
-        ("profile", one(PROFILE, profile.encode_to_vec())),
+        ("profile", one(PROFILE, short.encode_to_vec())),
+        ("whole profile", one(PROFILE, profile.encode_to_vec())),
         ("vault item", one(ITEM, b"{}".to_vec())),
         ("vault key", one(VAULT_RECOVERY, vec![1; 32])),
         ("member key", one(MEMBER_RECOVERY, vec![1; 32])),

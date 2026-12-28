@@ -149,6 +149,8 @@ test("a file that couldn't be saved whole is told of, and nothing is deleted for
       (session.defaultSession as unknown as NodeJS.EventEmitter).emit("will-download", {}, item);
       item.emit("done", {}, state);
     }
+    while (told.length < 2) await new Promise((later) => setTimeout(later, 20));
+    // Nothing more.
     await new Promise((later) => setTimeout(later, 500));
     return told;
   }, there);
@@ -416,8 +418,8 @@ for (const where of ["as it looks for room for an update", "in the middle of an 
       app.quit = (globalThis as unknown as { quit: () => void }).quit;
     }, { never, relaunched, copies: where.includes("copy") });
     await restart();
-    await new Promise((later) => setTimeout(later, 1_000));
-    if (where.includes("copy")) expect(readFileSync(`${own}.new`, "utf8")).toBe("half");
+    if (where.includes("copy")) await expect.poll(() => existsSync(`${own}.new`) && readFileSync(`${own}.new`, "utf8")).toBe("half");
+    else await new Promise((later) => setTimeout(later, 1_000));
     const closed = app.waitForEvent("close");
     const since = Date.now();
     await app.evaluate(({ app }, link) => {
@@ -523,7 +525,8 @@ for (const [when, more, arg] of [
     const env = { ...process.env, XDG_CONFIG_HOME: dir } as Record<string, string>;
     const cwd = path.resolve(import.meta.dirname, "..");
     const starting = electron.launch({ args: [...args, ".", arg], cwd, env });
-    await new Promise((later) => setTimeout(later, 1500));
+    // The first has the app by then, and still starts.
+    await expect.poll(() => readdirSync(path.join(dir, "Moose")).includes("SingletonLock"), { timeout: 30_000 }).toBe(true);
     spawnSync(path.join(cwd, "node_modules/electron/dist/electron"), ["--no-sandbox", "."], { cwd, env, timeout: 10_000 });
     const app = await starting;
     await app.firstWindow();
@@ -583,6 +586,24 @@ test("a version that can't say that it runs ends all the same, without a word on
   const tried = mkdtempSync(path.join(tmpdir(), "moose-try-"));
   mkdirSync(path.join(tried, "ran"));
   expect(run(home(), [".", `--try=${tried}`]).status).toBe(1);
+});
+
+test("what the page asks for again comes from the server, however long it may be kept", async () => {
+  let asked = 0;
+  const kept = createServer((request, response) => {
+    if (request.url !== "/.well-known/moose/server") return response.writeHead(404).end();
+    response.writeHead(200, { "cache-control": "max-age=3600" }).end(String(++asked));
+  });
+  await new Promise<void>((done) => kept.listen(0, done));
+  const { app, page } = await launch(home({ servers: [`http://localhost:${(kept.address() as { port: number }).port}`] }));
+  const ask = () => page.evaluate(() => fetch("/.well-known/moose/server", { cache: "no-store" }).then((r) => r.text()));
+  try {
+    const first = Number(await ask());
+    expect(Number(await ask())).toBeGreaterThan(first);
+  } finally {
+    await app.close();
+    kept.close();
+  }
 });
 
 test("a download the page gives up or leaves lets its connection go", async () => {

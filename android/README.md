@@ -59,13 +59,13 @@ Chromium version is known only once it runs in the app.
 The app signs in with a password (OPAQUE: the server never learns it), or from
 Android 14 on with a passkey that the person's passkey app keeps
 (`PasskeyBridge.java`, over Android's own calls). Such an app gives one only
-where the server names Moose in `/.well-known/assetlinks.json`, as servers do
-from 0.16 on: this app, and the certificate releases are signed with. So a debug
-build offers none, and neither does the app with a private server, whose file
-nobody can read without its link. A page can ask for its own server's passkeys
-only. Whether a passkey needs the finger or takes the phone's PIN is up to the
-passkey app. Where the app offers none, "Use your
-passkey in the browser" signs it in with one there.
+where the server names Moose in `/.well-known/assetlinks.json`, as servers do:
+this app, and the certificate releases are signed with. So a debug build offers
+none, and neither does the app with a private server, whose file nobody can
+read without its link. A page can ask for its own server's passkeys only.
+Whether a passkey needs the finger or takes the phone's PIN is up to the
+passkey app. Where the app offers none, "Use your passkey in the browser" signs
+it in with one there.
 
 Room on the phone: the WebView deletes what its pages stored when the phone
 has less free than 2 GB, or a tenth of a smaller disk, unless little is stored
@@ -84,6 +84,21 @@ with that process looking each minute; and before it has a server. An invite
 the person was at is opened again.
 `RoomOnPhoneTest` finds on an emulator whether a WebView still keeps to that
 rule; it fills the disk, so it runs only when asked for, as the file says.
+A disk that fills up all at once may cut off what the WebView is just writing,
+and the WebView deletes such databases when it opens them the second time
+after. So the app mends their files before it makes its first WebView
+(`Mend.java`), as the desktop app does: both are tested on `mend-cases.txt` and
+`mend-lives.txt` in `desktop/tests`. It ends each log after its last whole
+write, and the page says so where more went than a write that failed. Unlike the
+desktop app it keeps no copy, as nobody could open one on a phone. So it cuts
+only what two whole readings found alike. The second finds what is written
+meanwhile, not what the disk gave wrong once, as Android keeps what it has read
+and gives the same again. It notes what is to be said before the cut, and opens
+as it is what it doesn't understand. A read that fails or comes short is no
+damage: then nothing opens, unless the person wants it to. The page opens no
+database before `mendStart` is answered, however long that takes (`mayOpen` in
+`web/src/disk.ts`). `MendOnPhoneTest` shows on an emulator that a WebView opens
+and keeps what was mended; it takes three runs, as the file says.
 
 A name typed at a server's invite or sign-in is there again then
 (`web/src/typedName.ts`); a password is never kept.
@@ -186,7 +201,7 @@ data, which it asks before it writes that anew under another key.
 
 ## Install and update
 
-From version 0.9 on, each [release](https://github.com/commvnist/Moose/releases/latest)
+Each [release](https://github.com/commvnist/Moose/releases/latest)
 has the app as `moose-android.apk`. All of them are signed with one key, so a
 newer one installs over an older one and keeps your account. The SHA-256 of
 that key's certificate, to compare with what `apksigner verify --print-certs
@@ -210,9 +225,9 @@ keys and the messages kept on the phone.** So before you uninstall it:
    Settings › Privacy and security. You sign in again with the password; messages that no
    other device keeps are gone.
 
-An app that closes as soon as it opens, as builds of 0.8.1 do, can't link a
-device or show the recovery key any more: you need your password, or another
-device that is still signed in.
+An app that closes as soon as it opens can't link a device or show the recovery
+key any more: you need your password, or another device that is still signed
+in.
 
 Then uninstall the old app, install the release, sign in, and remove the
 phone's old entry under Settings › Privacy and security.

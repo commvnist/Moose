@@ -15,8 +15,9 @@ const SET_COMMUNITY: u32 = 11;
 /// The fields added to the log since 0.9.2: the change they are in, or
 /// none for the entry's own, and their number. One added later belongs
 /// here from the release that first knows it.
-const LATER: [(Option<u32>, u32); 2] = [
+const LATER: [(Option<u32>, u32); 3] = [
     (None, 90),                // names_key
+    (None, 91),                // identity_commitment
     (Some(SET_COMMUNITY), 24), // message_timer_seconds
 ];
 /// A number no field has.

@@ -139,8 +139,8 @@ What differs is said whatever else goes wrong. A page the server answers with
 an error of its own (while it starts, say) is told as that, and an answer that
 breaks off as "couldn't be checked"; a server can cause both on purpose. A
 service that stands between the server and its visitors and rewrites pages
-shows as a change. A server older than 0.10.0, or one its owner built, can't
-be told from a changed one, and the app says so. The server sees your IP
+shows as a change. A server older than those releases, or one its owner
+built, can't be told from a changed one, and the app says so. The server sees your IP
 address, as when you open its website; `github.com` isn't told which server
 you check. No other address is told anything: a server's headers can ask a
 browser to report how requests went (`NEL`, `Report-To`), which Electron can't
@@ -166,7 +166,7 @@ Windows Hello may work and is untested.
 
 ## Install and update
 
-From version 0.9 on, each [release](https://github.com/commvnist/Moose/releases/latest)
+Each [release](https://github.com/commvnist/Moose/releases/latest)
 has the app for Windows (`moose-windows-x64.exe`) and Linux
 (`moose-linux-x64.AppImage` for any distribution, `moose-linux-amd64.deb` for
 Debian and Ubuntu). Installing a newer one over an older one, or putting the
@@ -258,8 +258,10 @@ MOOSE_TEST_DATABASE_URL=postgres://… npm test
 
 `npm test` checks which addresses run as the app, then drives the app with
 Playwright against a real server on a fresh database. Chromium won't run
-its sandbox as root; run the tests as an ordinary user (on Linux without a
-display, under `xvfb-run`). The test of a real keyring needs `gnome-keyring`
+its sandbox as root; run the tests as an ordinary user. On Linux without a
+display, `npm run test:xvfb` runs them on a virtual one, which mustn't start
+anew each time the last app closes: the next one would find none for a moment.
+The test of a real keyring needs `gnome-keyring`
 and `dbus-daemon`, and is skipped without them. `move.spec.ts`,
 which moves a device under the key store on a disk that is short of room, runs
 only when `MOOSE_SMALL_DISK` names one to empty and fill; the file says how. The website check's tests

@@ -1,0 +1,99 @@
+# Logs of LevelDB as a full disk, a power cut or a worn disk leaves them, and
+# what mending them comes to: mend-cases.test.js here and the Android app's
+# MendTest.java read this, and both have to come to the same.
+#
+# name | how the log is made | how the list of tables is | the log's SHA-256,
+# its start | how many logs are mended, whether all is whole then or a damage
+# left, and whether the page is told that something stored went, or may have
+# ("back") | bytes left of the log | and of the list. Several logs, from the
+# oldest, are parted by //: 000007.log, 000008.log and so on; the SHA-256 is of all
+# of them in a row. Nothing behind a broken write is ever taken.
+#
+# writes: number:changes:bytes of each, as LevelDB numbers them and lays them
+# behind what is there. list: a list of tables that names one and the log, and
+# then a record of each size. cut: only so many bytes stay. drop: those from the
+# first to the second go. fill: those become the third. copy: to, from and how
+# many. turn: a bit of a byte. zeros: so many at the end. holds: a write, and
+# from which byte of it on it holds these others, whole, as a picture may that
+# somebody sent. fails: a write of which only so many bytes got there; writes right
+# behind it are by the same writer, which takes the part that failed for written.
+healthy | writes 1:1:13 2:1:100000 3:1:14 4:1:32750 5:1:15 6:1:40000 7:1:200 | list | 97cd6bbe9b168e0e | 0 whole | 173076 | 40
+nothing stored yet | writes | list | e3b0c44298fc1c14 | 0 whole | 0 | 40
+cut in the last write | writes 1:1:13 2:1:100000 3:1:14 4:1:32750 5:1:15 6:1:40000 7:1:200; cut 172990 | list | ecc2398ab501041e | 1 whole | 172869 | 40
+cut within a record's head | writes 1:1:13 2:1:100000 3:1:14; cut 100047 | list | a22ceddd2f873bc2 | 1 whole | 20 | 40
+cut one byte into a write's second block | writes 1:3:500 4:1:40000; cut 32769 | list | ddd3fb4587dc7c67 | 1 whole | 507 | 40
+cut in a write's second block | writes 1:1:13 2:1:100000 3:1:14 4:1:32750; cut 70000 | list | 9ffe0d6a8042a9ba | 1 whole | 20 | 40
+cut where one ends | writes 1:1:13 2:1:500 3:1:600; cut 527 | list | 46f24aca712c4d27 | 0 whole | 527 | 40
+the first write cut | writes 1:1:5000; cut 4000 | list | 4cbdcf3869665565 | 1 whole | 0 | 40
+one write more behind the cut one | writes 1:1:13 2:1:100000 3:1:14; cut 90000; writes 3:1:300 | list | afde82cf204a6285 | 1 whole back | 20 | 40
+a long write more behind the cut one | writes 1:1:13 2:1:100000 3:1:14; cut 90000; writes 3:1:300 4:1:90000 5:1:20 | list | eef16509090e2560 | 1 whole back | 20 | 40
+the start of a write behind the cut one, and past its end | writes 1:1:13 2:1:5000; cut 3000; writes 3:1:7000; cut 9000 | list | 648e52f47143976c | 1 whole back | 20 | 40
+cut where a block had no room for its number | writes 1:4:32752 5:2:8770; cut 39540 | list | 3504c571d3e416dc | 1 whole | 32759 | 40
+the start of a write within what the cut one was to take | writes 1:1:13 2:1:9000; cut 3000; writes 3:1:7000; cut 8000 | list | 5a8f6f32954b25e7 | 1 whole | 20 | 40
+a cut one whose head begins with a zero | writes 1:1:454 2:1:2044; cut 2327 | list | bb48d4b5f33a90a3 | 1 whole | 461 | 40
+the last write damaged at its end, all of it there | writes 1:1:4674 2:1:1569; fill 6183 6257 0 | list | f2a8c3a001b08733 | 1 whole back | 4681 | 40
+a bit turned in the only write | writes 1:2:27; turn 8 0 | list | a3e2890ec8270466 | 1 whole back | 0 | 40
+a bit turned with whole writes behind it | writes 1:1:13 2:1:100000 3:1:14 4:1:32750 5:1:15 6:1:40000 7:1:200; turn 50000 3 | list | 7ac04be775c1b1fe | 1 whole back | 20 | 40
+a bit turned in a length | writes 1:1:13 2:1:500 3:1:600 4:1:700; turn 24 0 | list | ee8bd32214a45a14 | 1 whole back | 20 | 40
+a bit turned in the last write | writes 1:1:3000 2:1:200; turn 3100 0 | list | 746d0d6fb84f208f | 1 whole back | 3007 | 40
+zeros to the end after the power went | writes 1:1:13 2:1:5000; zeros 9000 | list | f4d7b373c5cda835 | 1 whole back | 5027 | 40
+a few zeros at the end | writes 1:1:13 2:1:5000; zeros 3 | list | ce0245dbe9d51dee | 1 whole back | 5027 | 40
+zeros that fill a block up, some of them | writes 1:1:32756; zeros 3 | list | 420eb02f20e92e73 | 0 whole | 32766 | 40
+zeros behind a block that is filled up | writes 1:1:32756; zeros 12 | list | 08e6c11a00020263 | 1 whole back | 32763 | 40
+zeros at the end of the list of tables | writes 1:1:13 2:1:500 | list 60 80; zeros 9000 | 46f24aca712c4d27 | 1 whole | 527 | 200
+a list of tables of zeros | writes 1:1:13 2:1:500 | list 60; fill 0 107 0 | 46f24aca712c4d27 | 0 left | 527 | 110
+a list of tables of zeros alone | writes 1:1:13 2:1:500 | list; fill 0 40 0 | 46f24aca712c4d27 | 0 left | 527 | 40
+zeros to the block's end, then a write cut | writes 1:1:13; zeros 32748; writes 2:1:5000; cut 36000 | list | e5886c9672d1d782 | 1 whole back | 20 | 40
+zeros in the place of what was stored | writes 1:1:13 2:1:20000 3:1:20000 4:1:500; fill 20 15000 0 | list | 4c69d96ea7e63ddc | 1 whole back | 20 | 40
+other bytes in the place of what was stored | writes 1:1:13 2:1:100000 3:1:14 4:1:32750 5:1:15 6:1:40000 7:1:200; fill 50000 53000 167 | list | c4c4f9a63143fd79 | 1 whole back | 20 | 40
+bytes of the same log in the place of others | writes 1:1:13 2:1:9000 3:1:700 4:1:9000 5:1:9000 6:1:500; copy 4096 9200 4096 | list | 799f70c6670ac1ca | 1 whole back | 20 | 40
+many whole writes behind a broken one | writes 1:3:500 4:1:40000; cut 20000; writes 5:1:300 6:1:300 7:1:300 8:1:300 9:1:300 | list | 848b0a2f25b293b4 | 1 whole back | 507 | 40
+the list of tables cut too | writes 1:1:13 2:1:100000 3:1:14; cut 60000 | list 60 80; cut 150 | 1dc7da23ecca27ad | 2 whole | 20 | 110
+the list alone cut | writes 1:1:13 2:1:500 | list 60 80; cut 150 | 46f24aca712c4d27 | 1 whole | 527 | 110
+the list damaged before its end | writes 1:1:13 2:1:100000 3:1:14; cut 60000 | list 60 80 90; drop 70 75 | 1dc7da23ecca27ad | 0 left | 60000 | 295
+a write that left nothing, others behind it | writes 1:1:300 2:1:90000; cut 32768; writes 3:1:70000 4:1:20 | list | 960bd975739c390b | 1 whole back | 307 | 40
+a write that left nothing within a block | writes 1:1:300 2:1:2000 3:1:60000 4:1:13; drop 307 2314 | list | b85478425d949237 | 1 whole back | 307 | 40
+stored on behind the cut one | writes 1:3:500 4:1:40000 5:2:900 7:4:50000; cut 41500; writes 7:0:12 7:5:70000 12:1:30 | list | c53ba5204b9e2b78 | 1 whole back | 41428 | 40
+stored on behind one cut in its second block | writes 1:3:500 4:1:40000 5:2:900 7:4:50000; cut 70000; writes 7:5:70000 | list | 4bffb5ef1055bb85 | 1 whole back | 41428 | 40
+stored on behind a cut one, and cut again | writes 1:3:500 4:1:40000 5:2:900 7:4:50000; cut 44000; writes 7:5:7000 12:3:9000; cut 55000 | list | b3ffdf06c891734b | 1 whole back | 41428 | 40
+stored on behind two cut ones, by an app started anew | writes 1:3:500 4:1:40000 5:2:900 7:4:50000; cut 44000; writes 7:5:7000 12:3:9000; cut 55000; writes 7:1:60 8:1:80 | list | 5273d0f031b413ad | 1 whole back | 41428 | 40
+written behind the cut one with another number | writes 1:3:500 4:1:40000 5:2:900 7:4:20000; cut 44000; writes 11:1:40000 12:1:50 | list | 5ba3f9ca68647197 | 1 whole back | 41428 | 40
+a bit turned, and the numbers go on | writes 1:3:500 4:1:40000 5:2:900 7:4:20000 11:0:12 11:2:9000; turn 50000 2 | list | de57eead4aef0177 | 1 whole back | 41428 | 40
+the first one broken, others behind it | writes 1:3:500; cut 300; writes 4:1:40000 5:1:50 | list | be2d95e9abae81c4 | 1 whole back | 0 | 40
+two cut off one behind the other, the second at the end of a block | writes 1:3:500 4:1:40000 5:2:900 7:4:50000; cut 43000; writes 11:2:50000; cut 65536 | list | 5f36986fcc7a1360 | 1 whole | 41428 | 40
+stored on behind several broken ones | writes 1:3:500 4:1:40000 5:2:900 7:4:50000; cut 43000; writes 11:2:50000; cut 60000; writes 7:1:30000 8:2:700 | list | fcd186aaf966ea6b | 1 whole back | 41428 | 40
+the first one broken, and its number goes on behind it | writes 1:3:500; cut 300; writes 1:1:40000 2:1:50 | list | 2b0c56e30b2c767b | 1 whole back | 0 | 40
+one that came later lies over the broken one | writes 1:3:500 4:1:40000 5:2:900 7:4:20000; cut 44000; writes 11:1:12000; cut 50000 | list | 58d3c26a2bec1c5f | 1 whole | 41428 | 40
+two apps stored on behind the cut one, the last only one write | writes 1:3:500 4:1:40000 5:4:20000; cut 41300; writes 5:1:900 6:1:50 5:2:800 | list | 45d373c9059c014f | 1 whole back | 40521 | 40
+two apps stored the very same behind the cut one | writes 1:3:500 4:1:40000 5:4:20000; cut 41300; writes 5:1:900 6:1:50 5:1:900 | list | 4dbc1b498984c3f4 | 1 whole back | 40521 | 40
+a small write behind a big one cut in its last part | writes 1:3:500 4:1:9000 5:4:26000; cut 35000; writes 9:1:300 | list | 12464facd80ef614 | 1 whole back | 9514 | 40
+the same, by an app started anew | writes 1:3:500 4:1:9000 5:4:26000; cut 35000; writes 5:1:300 6:1:60000 | list | a1774db0997a1313 | 1 whole back | 9514 | 40
+zeros where it begins, in the only block | writes 1:1:3000 2:1:5000 3:1:700; fill 0 4096 0 | list | 834a00263c683905 | 1 whole back | 0 | 40
+zeros from within a write to the end | writes 1:1:300 2:1:5000 3:1:7000; fill 6000 12321 0 | list | 17a73a4a8a6bfebf | 1 whole back | 5314 | 40
+zeros in the place of a whole block | writes 1:1:32761 2:1:32761 3:1:32761; fill 32768 65536 0 | list | 9403295912798810 | 1 whole back | 32768 | 40
+a whole write at the start of a failed one | writes 1:3:500 4:1:9000; holds 5:1:40000 12 5:1:600; cut 40000 | list | cf389c338964e1af | 1 whole back | 9514 | 40
+a whole write in the middle of a failed one | writes 1:3:500 4:1:9000; holds 5:1:40000 4000 5:1:600; cut 40000 | list | 643be5f1494a7e81 | 1 whole back | 9514 | 40
+a whole write with the next number in a failed one | writes 1:3:500 4:1:9000; holds 5:1:40000 4000 6:1:600; cut 40000 | list | 399ff4836ea32065 | 1 whole back | 9514 | 40
+two whole writes in the middle of a failed one | writes 1:3:500 4:1:9000; holds 5:1:40000 4000 5:1:600 6:1:600; cut 40000 | list | 4120a5a4682ac62f | 1 whole back | 9514 | 40
+a whole write across a block's border in a failed one | writes 1:3:500 4:1:9000; holds 5:1:40000 22900 5:1:600; cut 40000 | list | febc0334f7197298 | 1 whole | 9514 | 40
+a whole write at the end of a failed one | writes 1:3:500 4:1:9000; holds 5:1:40020 39393 5:1:600; cut 49540 | list | 3cbc10a189c56f4d | 1 whole back | 9514 | 40
+two whole writes at the end of a failed one, and a stored one behind it | writes 1:3:500 4:1:9000; holds 5:1:40020 38786 5:1:600 6:1:600; cut 49540; writes 5:1:300 | list | fa34faf594ade1c8 | 1 whole back | 9514 | 40
+a whole write at the start of a failed one, and stored ones behind it | writes 1:3:500 4:1:9000; holds 5:1:40000 12 5:1:600; cut 40000; writes 6:1:300 7:1:40000 | list | c2505448100a5049 | 1 whole back | 9514 | 40
+a whole write in the middle of a failed one, and a stored one behind it | writes 1:3:500 4:1:9000; holds 5:1:40000 4000 5:1:600; cut 40000; writes 6:1:300 | list | aaa64d8d88895c74 | 1 whole back | 9514 | 40
+a whole write across a block's border in a failed one, and a stored one behind it | writes 1:3:500 4:1:9000; holds 5:1:40000 22900 5:1:600; cut 40000; writes 5:1:300 | list | 81431544cf9e1c9a | 1 whole back | 9514 | 40
+heads alone of writes that failed | writes 1:3:500 4:1:9000; writes 5:4:20000; cut 9521; writes 9:4:20000; cut 9528; writes 13:4:20000; cut 9535 | list | 275fe3c41e489031 | 1 whole | 9514 | 40
+zeros at the end of a log, and the next goes on exactly | writes 1:1:13 2:1:500; zeros 9000 // writes 3:1:300 4:1:50 | list | 3767b02d459860e7 | 1 whole | 527 // 364 | 40
+zeros at the end of a log, and the next begins one higher | writes 1:1:13 2:1:500; zeros 9000 // writes 4:1:300 5:1:50 | list | 044110cfcb4455a6 | 2 whole back | 527 // 0 | 40
+zeros at the end of a log, and the next begins one lower | writes 1:1:13 2:1:500; zeros 9000 // writes 2:1:300 3:1:50 | list | 7ea83a27d2e18315 | 2 whole back | 527 // 0 | 40
+zeros at the end of a log, and the next is empty | writes 1:1:13 2:1:500; zeros 9000 // writes | list | 14f1acee6df0465b | 1 whole back | 527 // 0 | 40
+zeros at the end of a log, and the next is cut in its first write | writes 1:1:13 2:1:500; zeros 9000 // writes 3:1:300; cut 200 | list | 3cc55cba3a9f8609 | 2 whole back | 527 // 0 | 40
+zeros at the end of a log, and the next is cut in its second write | writes 1:1:13 2:1:500; zeros 9000 // writes 3:1:300 4:1:500; cut 400 | list | d921bffa1c1afd5f | 2 whole | 527 // 307 | 40
+three logs that go on exactly, two of them with zeros at the end | writes 1:1:13 2:1:500; zeros 9000 // writes 3:1:300 4:1:50; zeros 5 // writes 5:1:40000 | list | 58b5054d39b7b8d6 | 2 whole | 527 // 364 // 40014 | 40
+three logs, the second of which ends in zeros and isn't followed | writes 1:1:13 2:1:500; zeros 9000 // writes 3:1:300 4:1:50; zeros 5 // writes 7:1:40000 | list | a3ce8fd60c17ab47 | 3 whole back | 527 // 364 // 0 | 40
+three logs, the first of which isn't followed | writes 1:1:13 2:1:500; zeros 9000 // writes 4:1:300 5:1:50 // writes 6:1:40 | list | fabee3c0c7860f6f | 3 whole back | 527 // 0 // 0 | 40
+a log of zeros alone before another | writes; zeros 900 // writes 1:1:13 | list | 6ad851ab289173a1 | 2 whole back | 0 // 0 | 40
+zeros within a log, and the next goes on exactly | writes 1:1:13 2:1:500; fill 100 527 0 // writes 3:1:300 | list | c34db94a0a4856a0 | 2 whole back | 20 // 0 | 40
+a write cut off, and the next log goes on | writes 1:1:13 2:1:500 3:1:700; cut 900 // writes 3:1:300 4:1:50 | list | 0066940295dcd69b | 1 whole | 527 // 364 | 40
+a writer that goes on behind its failed write | writes 1:3:500; fails 4:1:9000 3000; writes 5:1:300 6:2:40000 | list | dd49afaf76469d35 | 1 whole back | 507 | 40
+the same, where its write failed in a second block | writes 1:3:500; fails 4:1:60000 40000; writes 5:1:300 6:2:40000 | list | 12b076e8ed86f81a | 1 whole back | 507 | 40
+two of its writes failed | writes 1:3:500; fails 4:1:9000 3000; fails 5:1:600 5; writes 6:2:4000 | list | e371d230bbebaae2 | 1 whole back | 507 | 40

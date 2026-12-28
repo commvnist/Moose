@@ -8,6 +8,11 @@ import { FIREFOX, saidIn } from "./engine";
 /// What a test may see, by its title, each with why.
 const EXPECTED: { test: RegExp; seen: RegExp; why: string }[] = [
   {
+    test: /^a page whose release is gone is loaded again once/,
+    seen: /^shown Something went wrong.*A part of the app didn't load/,
+    why: "the page says so once loading it again didn't help",
+  },
+  {
     test: /says so where its page can't read the engine/,
     seen: /^shown Something went wrong/,
     why: "the test keeps the engine from the page, and the app says so",

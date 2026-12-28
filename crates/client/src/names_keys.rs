@@ -1,7 +1,9 @@
 //! Tests of names keys named after the log's first: when an engine names
 //! one, whom it tells and what it waits for.
 
-use moose_core::community::{invite_code_hash, open_entry, sign_naming_entry};
+use std::collections::BTreeSet;
+
+use moose_core::community::{invite_code_hash, open_entry, sign_entry_with};
 use moose_core::encryption::Head;
 
 use super::*;
@@ -14,19 +16,28 @@ const T0: u64 = 1_750_000_000;
 pub(crate) struct Read {
     pub(crate) e: Engine,
     owner: SigningKey,
-    first: NamesKey,
+    pub(crate) first: NamesKey,
     pub(crate) channel: Id,
 }
 
 impl Read {
     pub(crate) fn owned() -> Self {
-        let e = engine();
+        Self::owned_with(&moose_core::identity::RecoveryKey::generate())
+    }
+
+    pub(crate) fn owned_with(recovery: &moose_core::identity::RecoveryKey) -> Self {
+        let e = crate::tests::engine_of(recovery);
         let owner = SigningKey::from_seed(&e.keys.identity.to_seed());
         Self::of(e, owner)
     }
 
     pub(crate) fn joined() -> Self {
-        let mut read = Self::of(engine(), SigningKey::generate());
+        Self::member(engine())
+    }
+
+    /// `e`'s own member came in by an entry that binds their key to nobody.
+    pub(crate) fn member(e: Engine) -> Self {
+        let mut read = Self::of(e, SigningKey::generate());
         let me = SigningKey::from_seed(&read.e.keys.identity.to_seed());
         read.admit(&me);
         read.e.member = true;
@@ -86,7 +97,15 @@ impl Read {
     ) -> Signed {
         let c = self.log();
         let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-        sign_naming_entry(author, next, head, self.e.now.max(T0), change, step)
+        sign_entry_with(
+            author,
+            next,
+            head,
+            self.e.now.max(T0),
+            change,
+            step,
+            Vec::new(),
+        )
     }
 
     pub(crate) fn write(
@@ -161,7 +180,7 @@ impl Read {
                 request_id,
                 result: Some(reply),
             })),
-            ..Default::default()
+            space: self.e.space,
         };
         let now = self.e.now_ms;
         self.e.receive(&frame.encode_to_vec(), now).unwrap();
@@ -193,6 +212,9 @@ impl Read {
         }
         let group = self.e.device.create_group(channel, 0, head).unwrap();
         (slot.group, slot.busy, slot.again) = (Some(group), true, false);
+        // What went before it is done with.
+        let sends = |p: &Pending| matches!(p, Pending::Send { .. });
+        self.e.requests.retain(|_, (p, _)| !sends(p));
         self.e.tell_in(channel);
         self.e.send_next(channel).unwrap();
         self.e.pump();
@@ -221,18 +243,22 @@ impl Read {
 
 /// The document `e`'s own identity has, or one for another.
 pub(crate) fn document_for(e: &Engine, identity: &SigningKey) -> Signed {
-    use moose_core::address::Address;
-    use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
     if e.identity() == identity.public() {
         return e.keys.document.clone();
     }
+    document_of(identity, 1)
+}
+
+pub(crate) fn document_of(identity: &SigningKey, version: u64) -> Signed {
+    use moose_core::address::Address;
+    use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
     let content = DocumentContent {
         recovery: RecoveryKey::generate().public(),
         address: Address::parse("someone@home.example").unwrap(),
         display_name: "Someone".into(),
         devices: vec![],
         revoked: vec![],
-        version: 1,
+        version,
     };
     sign_document(identity, &content)
 }
@@ -345,6 +371,7 @@ fn history(r: &mut Read, rows: &[(u64, bool)], filters: bool) -> usize {
             let answer = pb::Messages {
                 messages: messages.collect(),
                 control_apart: filters && g.control != 0,
+                ..Default::default()
             };
             let frame = pb::ServerFrame {
                 frame: Some(Frame::Response(pb::Response {
@@ -434,7 +461,7 @@ fn a_device_with_an_unusable_key_package_is_not_asked_for_one_at_every_turn() {
         asked
     };
     assert_eq!([turn(&mut r), turn(&mut r), turn(&mut r)], [1, 0, 0]);
-    let later = r.e.now_ms + UNCLAIMABLE_WAIT_MS;
+    let later = r.e.now_ms + UNCLAIMABLE_WAITS_MS[0];
     r.e.set_time(later);
     r.e.slots.get_mut(&r.channel).unwrap().lease = Some(head.sequence);
     assert_eq!([turn(&mut r), turn(&mut r)], [1, 0]);
@@ -1394,7 +1421,7 @@ fn keys_that_parted_are_joined_where_the_first_is_gone() {
 }
 
 /// The document of `e`'s identity, with another device beside its own.
-fn two_devices(e: &Engine, version: u64) -> Signed {
+pub(crate) fn two_devices(e: &Engine, version: u64) -> Signed {
     use moose_core::identity::issue_device_certificate;
     use moose_core::keys::Purpose;
     let phone = SigningKey::generate().public();
@@ -1416,43 +1443,153 @@ fn a_page_of_history_must_come_before_names_are_given_up() {
     assert!(r.e.names_lost());
 }
 
-/// Whoever comes later never holds the log's first key: who they are goes
-/// under the new one, until the first turns up.
-#[test]
-fn who_a_member_is_goes_under_the_new_key_where_the_first_is_gone() {
-    let mut r = lost();
-    let change = rename(&r, "lobby");
-    let now = r.e.now_ms;
-    assert!(r.e.change(change, now));
-    r.e.pump();
-    let entry = r.submitted().pop().expect("it is submitted");
-    let step = open_entry(&entry).unwrap().0.names_key.unwrap();
-    assert_eq!(step.older, []);
-    r.answer(
-        |p| matches!(p, Pending::Submit(_)),
-        Reply::EntryAccepted(pb::EntryAccepted::default()),
-    );
-    let newest = r.e.names_key().expect("its own");
-    assert_eq!(r.names(), ["lobby".to_owned()].into());
+/// `who`'s profile behind `member`, by a document of `version`.
+fn profile_of(who: &SigningKey, version: u64, member: &PublicKey) -> Vec<u8> {
+    let document = document_of(who, version);
+    let document = moose_core::identity::verify_document(&document).unwrap();
+    moose_core::member::profile(who, &document, member)
+}
 
-    r.e.own_profile = vec![5; 300];
-    let carried = |r: &mut Read, text: &str| {
-        r.e.slots.get_mut(&r.channel).unwrap().busy = true;
-        r.e.send_text(r.channel, text, now);
-        let head = r.log().head_sequence;
-        let (_, opened) = r.send_queued(head).expect("a message");
-        r.accept(r.e.now_ms + text.len() as u64, T0);
-        (opened.profile, opened.newest_names_key)
+/// Who `text`, sent and taken as `id`, says stands behind its sender, whose
+/// profile `changes` while it is on its way.
+fn says(r: &mut Read, id: u64, text: Queued, changes: Option<Vec<u8>>) -> Option<PublicKey> {
+    r.e.slots.entry(r.channel).or_default().busy = true;
+    let ch = r.e.channels.entry(r.channel).or_default();
+    ch.outbox.push_back(Outgoing::Text(text));
+    let head = r.log().head_sequence;
+    let (_, opened) = r.send_queued(head).expect("a message");
+    if let Some(changes) = changes {
+        r.e.set_member_profile(changes);
+    }
+    r.accept(id, T0);
+    let me = r.e.identity();
+    let behind = moose_core::member::open_profile(&opened.profile, &me);
+    behind.ok().map(|p| p.identity_key)
+}
+
+#[test]
+fn a_change_of_keys_while_a_text_is_on_its_way_goes_with_the_next() {
+    let mut r = Read::joined();
+    let me = r.e.identity();
+    let people = [SigningKey::generate(), SigningKey::generate()];
+    r.e.set_member_profile(profile_of(&people[0], 1, &me));
+    let next = profile_of(&people[1], 1, &me);
+    let first = says(&mut r, 1, Queued::text("a"), Some(next));
+    assert_eq!(first, Some(people[0].public()));
+    let second = says(&mut r, 2, Queued::text("b"), None);
+    assert_eq!(second, Some(people[1].public()));
+}
+
+/// An app that was closed reads some of a member's texts, not all: whichever
+/// it is, it tells who they are.
+#[test]
+fn every_text_of_a_member_tells_who_they_are() {
+    let mut r = Read::joined();
+    let me = r.e.identity();
+    let who = SigningKey::generate();
+    r.e.set_member_profile(profile_of(&who, 1, &me));
+    let timed = || {
+        let mut text = Queued::text("timed");
+        text.lasting = Lasting::text(86_400);
+        text
     };
-    let (profile, key) = carried(&mut r, "a");
-    let opens = |key: &NamesKey, sealed: &[u8]| names::open(key, names::Field::Profile, sealed);
-    assert_eq!(key, Some(newest));
-    assert_eq!(opens(&newest, &profile), Some(vec![5; 300]));
-    // Once the first is there, again under that, which every release opens.
-    let first = r.first;
-    r.e.offer_names_key(first);
-    let (profile, _) = carried(&mut r, "bc");
-    assert_eq!(opens(&first, &profile), Some(vec![5; 300]));
+    let reply = || {
+        let thread = ThreadRef {
+            id: 1,
+            hash: [1; 32],
+        };
+        let content = Queued::text("a reply").content;
+        Queued::placed(content, Some(thread))
+    };
+    let texts = [timed(), reply(), Queued::text("a"), Queued::text("b")];
+    for (id, text) in (1..).zip(texts) {
+        assert_eq!(says(&mut r, id, text, None), Some(who.public()), "{id}");
+    }
+}
+
+/// The server sees a text's size: it is the same whether or not its sender
+/// has a profile to tell.
+#[test]
+fn a_text_is_as_long_from_a_member_with_a_profile_as_from_one_without() {
+    // How long a text of so many letters is, the tokens it asks for before it
+    // is sealed, and those it takes.
+    let size = |with_profile: bool, letters: usize| {
+        let mut r = Read::joined();
+        if with_profile {
+            let key = SigningKey::from_seed(&r.e.keys.identity.to_seed());
+            r.e.set_member_profile(crate::behind::tests::says(&SigningKey::generate(), 1, &key));
+            r.e.set_profile_key(vec![7; 32]);
+        }
+        let head = r.log().head_sequence;
+        r.e.slots.entry(r.channel).or_default().busy = true;
+        let text = Queued::text(&"a".repeat(letters));
+        let reckoned = r.e.sealed_bytes(&text.content);
+        let ch = r.e.channels.entry(r.channel).or_default();
+        ch.outbox.push_back(Outgoing::Text(text));
+        let (sent, _) = r.send_queued(head).expect("a message");
+        let size = sent.envelope.len();
+        let tokens = moose_core::tokens::tokens_for_message;
+        (size, tokens(reckoned), tokens(size))
+    };
+    for letters in [1, 100, 200, 500, 906, 1_155, 1_500, 3_000] {
+        assert_eq!(size(true, letters), size(false, letters), "{letters}");
+    }
+    // The first length that takes two tokens, and that it asks two for: a text
+    // that asked for too few would go signed in; one that asks for more than
+    // it takes keeps them.
+    let first = |two: fn((usize, usize, usize)) -> bool| {
+        let (mut one, mut more) = (0, 1_500);
+        while one + 1 < more {
+            let between = (one + more) / 2;
+            if two(size(true, between)) {
+                more = between;
+            } else {
+                one = between;
+            }
+        }
+        more
+    };
+    let (asks, takes) = (first(|s| s.1 == 2), first(|s| s.2 == 2));
+    assert!(asks <= takes && takes < asks + 200, "{asks} {takes}");
+}
+
+/// What 0.17.2 saved and wrote: the profile holds the whole document, sealed
+/// under the names key in a text.
+#[test]
+fn who_a_member_is_is_read_from_what_was_there_before_every_text_told_it() {
+    let mut r = Read::joined();
+    let member = SigningKey::generate().public();
+    let people = [SigningKey::generate(), SigningKey::generate()];
+    let old = |who: &SigningKey| {
+        let binding = pb::MemberBinding {
+            identity_key: who.public().to_vec(),
+            member_key: member.to_vec(),
+            ..Default::default()
+        };
+        let purpose = moose_core::keys::Purpose::MemberBinding;
+        pb::MemberProfile {
+            identity_document: Some(document_of(who, 7)),
+            binding: Some(who.sign(purpose, binding.encode_to_vec())),
+        }
+        .encode_to_vec()
+    };
+    let saved = old(&people[0]);
+    let sealed = names::seal(&r.first, names::Field::Profile, &saved);
+    let now = Some(people[0].public());
+    let is = |e: &Engine| e.member_profile(&member).map(|p| p.identity_key);
+    let written = crate::behind::Written {
+        server_time: 1,
+        head: None,
+    };
+    r.e.offer_profile(&member, &[], &sealed, &written);
+    assert!(is(&r.e).is_none() && r.e.unconfirmed(&member));
+
+    let state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
+    assert_eq!(state.member_profiles, [saved]);
+    let mut e = crate::behind::tests::from_before(&r.e);
+    assert!(is(&e) == now && !e.doubted(&member));
+    e.offer_profile(&member, &profile_of(&people[1], 1, &member), &[], &written);
+    assert!(is(&e).is_none() && e.doubted(&member));
 }
 
 #[test]

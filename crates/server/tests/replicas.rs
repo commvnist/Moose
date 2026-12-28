@@ -534,7 +534,11 @@ async fn a_move_to_a_home_keeping_a_replica_lands_the_replica() {
     .await;
     at_b_bob.open_space(id).await.unwrap();
     let entry = at_b_bob.entry(&chat.bob.identity, invite(b"at b")).await;
-    at_b_bob.submit(entry).await.unwrap();
+    // The process hears of the landing just after the database has it.
+    while let Err(e) = at_b_bob.submit(entry.clone()).await {
+        assert_eq!(code(&e), ErrorCode::SpaceMoving);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(stored(b, id).await, stored(a, chat.space).await);
 }
 
@@ -933,6 +937,47 @@ async fn a_copy_deletes_what_the_senders_secret_shows_and_nothing_on_its_hubs_wo
     assert_eq!(left, [kept, deletion]);
 }
 
+/// A hub may hold what this server takes no more.
+#[tokio::test]
+async fn a_log_whose_deletions_name_no_message_deletes_nothing_in_a_copy() {
+    let all = servers(&[A, B]).await;
+    let (a, b) = (&all[0], &all[1]);
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    for text in [b"one", b"two"] {
+        store_message(a, chat.space, chat.channel, text).await;
+    }
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+
+    let head = chat.at_a_alice.head().await;
+    let (mut sequence, mut before) = (head.sequence, head.hash);
+    for named in [0, 1 << 63, u64::MAX] {
+        sequence += 1;
+        let deletion = Change::DeleteMessage(pb::DeleteMessage {
+            channel: chat.channel,
+            message_id: named.to_be_bytes().to_vec(),
+        });
+        let previous = Some(before.try_into().unwrap());
+        let entry = sign_entry(&chat.alice.identity, sequence, previous, now(), deletion);
+        before = entry_hash(&entry).to_vec();
+        sqlx::query(
+            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(chat.space as i64)
+        .bind(sequence as i64)
+        .bind(&before)
+        .bind(entry.encode_to_vec())
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    }
+    let hub = a.app.spaces.get(chat.space).await.unwrap().unwrap();
+    assert!(hub.catch_up().await.is_ok());
+    until_stored_through(b, id, sequence).await;
+    let left: Vec<Vec<u8>> = (stored(b, id).await.into_iter()).map(|(.., m)| m).collect();
+    assert_eq!(left, [b"one", b"two"]);
+}
+
 /// A hub that answers again after a long outage and then fails once is
 /// asked again after the short wait, not the one built up while it was
 /// away.
@@ -992,6 +1037,170 @@ fn nickname(person: &Person, nickname: &str) -> Change {
         nickname: nickname.into(),
         ..Default::default()
     })
+}
+
+/// A log is read back in pages, at its hub and at a copy: one that ends with a
+/// page, and one that goes on after it.
+#[tokio::test]
+async fn a_long_log_is_read_back_whole() {
+    let mut all = servers(&[A, B]).await;
+    let (mut b, mut a) = (all.pop().unwrap(), all.pop().unwrap());
+    let mut chat = conversation(&a, pb::SpaceKind::Group).await;
+    let mut bob = at_home(&b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut bob, A, chat.space, &chat.root).await;
+    let mut entry = chat
+        .at_a_alice
+        .entry(&chat.alice.identity, nickname(&chat.alice, "Al"))
+        .await;
+    let mut from = chat.at_a_alice.head().await.sequence + 1;
+    until_stored_through(&b, id, from - 1).await;
+    for (messages, head) in [(1, 499), (2, 1_000)] {
+        let mut more = Vec::new();
+        for sequence in from..=head {
+            let name = nickname(&chat.alice, &format!("Al {sequence}"));
+            let next = sign_entry(
+                &chat.alice.identity,
+                sequence + 1,
+                Some(entry_hash(&entry)),
+                now(),
+                name,
+            );
+            more.push((sequence, std::mem::replace(&mut entry, next)));
+        }
+        from = head + 1;
+        let store = async |pool: &sqlx::PgPool, space: u64| {
+            for (sequence, entry) in &more {
+                sqlx::query(
+                    "INSERT INTO governance_log (space, sequence, hash, entry)
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(space as i64)
+                .bind(*sequence as i64)
+                .bind(entry_hash(entry).as_slice())
+                .bind(entry.encode_to_vec())
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+            // The process before may have held the replica.
+            sqlx::query("UPDATE spaces SET progress_at = NULL")
+                .execute(pool)
+                .await
+                .unwrap();
+        };
+        // b is down until its hub is back, or it would pull what is stored here.
+        let mut hub = None;
+        b = b
+            .restart_after(async |pool| {
+                store(pool, id).await;
+                let a = a
+                    .restart_after(async |pool| store(pool, chat.space).await)
+                    .await;
+                a.app.spaces.get(chat.space).await.unwrap().unwrap();
+                // b has all of it: what its hub lacks would show if it asked.
+                sqlx::query(
+                    "DELETE FROM governance_log
+                     WHERE space = $1 AND sequence > 500 AND sequence < 1000",
+                )
+                .bind(chat.space as i64)
+                .execute(&a.pool)
+                .await
+                .unwrap();
+                hub = Some(a);
+            })
+            .await;
+        a = hub.unwrap();
+        let began = Instant::now();
+        store_message(&a, chat.space, chat.channel, b"since").await;
+        until("the message", || async {
+            stored(&b, id).await.len() == messages
+        })
+        .await;
+        println!("the message after {:?}", began.elapsed());
+        let document = chat.alice.document_at("alice@a.example", 1);
+        let (mut alice, _) = Client::login_with(&a, &chat.alice, document).await;
+        alice.open_space(chat.space).await.unwrap();
+        let document = chat.bob.document_at("bob@b.example", 1);
+        let (mut bob, _) = Client::login_with(&b, &chat.bob, document).await;
+        bob.open_space(id).await.unwrap();
+        assert_eq!(alice.head().await.sequence, head);
+        assert_eq!(bob.head().await.sequence, head);
+    }
+}
+
+/// A process takes in more than a page of entries another one stored.
+#[tokio::test]
+async fn a_long_log_another_process_stored_is_taken_in_whole() {
+    let all = servers(&[A]).await;
+    let a = &all[0];
+    let mut chat = conversation(a, pb::SpaceKind::Group).await;
+    let service = a.app.spaces.get(chat.space).await.unwrap().unwrap();
+    let mut head = chat.at_a_alice.head().await;
+    for _ in 0..1_201 {
+        let next = sign_entry(
+            &chat.alice.identity,
+            head.sequence + 1,
+            Some(head.hash.try_into().unwrap()),
+            now(),
+            nickname(&chat.alice, &format!("Al {}", head.sequence)),
+        );
+        head = pb::Head {
+            sequence: head.sequence + 1,
+            hash: entry_hash(&next).to_vec(),
+            ..head
+        };
+        sqlx::query(
+            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(chat.space as i64)
+        .bind(head.sequence as i64)
+        .bind(head.hash.as_slice())
+        .bind(next.encode_to_vec())
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    }
+    service.sync().await.unwrap();
+    // Not asked of Alice's app: it reads nothing, and is closed for that.
+    let taken = service.head().await.unwrap();
+    assert_eq!(taken.sequence, head.sequence);
+}
+
+/// Whether its hub answers is stored as this process knows it, whatever
+/// another that had the copy before writes late.
+#[tokio::test]
+async fn a_late_word_that_a_hub_is_gone_or_back_is_put_right() {
+    let mut all = servers(&[A, B]).await;
+    let chat = conversation(&all[0], pb::SpaceKind::Group).await;
+    let mut bob = at_home(&all[1], &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut bob, A, chat.space, &chat.root).await;
+    let pool = all[1].pool.clone();
+    let gone = async || {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT hub_unreachable_since IS NOT NULL FROM spaces WHERE id = $1",
+        )
+        .bind(id as i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let write = async |sql: &'static str| {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    };
+    // The first answer is in.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!gone().await);
+    write("UPDATE spaces SET hub_unreachable_since = now()").await;
+    until("the hub counting as there", || async { !gone().await }).await;
+    stop(&mut all[0]);
+    until("the hub counting as gone", || async { gone().await }).await;
+    write("UPDATE spaces SET hub_unreachable_since = NULL").await;
+    until("the hub counting as gone again", || async { gone().await }).await;
+    // Nor does one write at all that no longer has the copy.
+    let hub = Host::parse(A).unwrap();
+    let other = [7; 16];
+    moose_server::failover::note_reachable(&all[1].app, other, &hub, &[(id, None)], true).await;
+    assert!(gone().await);
 }
 
 /// A write of the log that failed leaves the replica where it was: it takes
@@ -1254,14 +1463,14 @@ async fn a_damaged_replica_still_served_is_kept_however_long_its_hub_is_silent()
     again.open_space(id).await.unwrap();
 
     // Of days another process counted, this one's hourly look leaves none.
-    b.app.spaces.sweep().await.unwrap();
+    b.app.spaces.sweep(true).await.unwrap();
     assert_eq!(days(b.pool.clone()).await, None);
 
     let b = b
         .restart_with(|c| c.recount_every = Duration::from_secs(1))
         .await;
     silent(b.pool.clone()).await;
-    b.app.spaces.sweep().await.unwrap();
+    b.app.spaces.sweep(true).await.unwrap();
     until("the copy nobody serves deleted", || async {
         sequences(&b, id).await.is_empty()
     })
@@ -1474,4 +1683,74 @@ async fn a_replica_lands_where_its_conversation_moved_though_the_old_hub_is_gone
     let highest = here.pop().unwrap().0;
     assert_eq!(here, stored(a, chat.space).await);
     assert!(store_message(&b, id, chat.channel, b"new").await > highest);
+}
+
+/// A hub may be gone at any moment, and its copy goes on from what it has
+/// then: a group at a step nobody can read would stand still for good.
+#[tokio::test]
+async fn a_copy_s_groups_are_at_the_last_step_it_holds_at_any_moment() {
+    let to_a = Recorder::start().await;
+    let (all, _cut) = servers_linking_with(&[A, B], &[], |i, _, c| {
+        if i == 1 {
+            to_a.between(c, A);
+        }
+    })
+    .await;
+    let (a, b) = (&all[0], &all[1]);
+    let chat = conversation(a, pb::SpaceKind::Direct).await;
+    store_step(a, &chat, 0).await;
+    store_step(a, &chat, 1).await;
+    let mut at_b_bob = at_home(b, &chat.bob, "bob@b.example").await;
+    let id = until_kept(&mut at_b_bob, A, chat.space, &chat.root).await;
+    until("the steps to be copied", || async {
+        steps(b, id).await == (2, 1)
+    })
+    .await;
+
+    // Nobody writes: its hub is asked only whether anything is new.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    to_a.forget();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let asked = to_a.paths();
+    assert!(asked.iter().any(|p| p.ends_with("/heads")), "{asked:?}");
+    let groups = |p: &&String| p.ends_with("/groups") || p.ends_with("/events");
+    let more: Vec<_> = asked.iter().filter(groups).collect();
+    assert!(more.is_empty(), "{more:?}");
+
+    // The hub is gone once it named the next step.
+    to_a.change(|path, body| match path.contains("/events") {
+        true => vec![0xff; 8],
+        false => body,
+    });
+    to_a.forget();
+    store_step(a, &chat, 2).await;
+    until("the step to be asked for", || async {
+        to_a.paths().iter().any(|p| p.ends_with("/events"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(steps(b, id).await, (2, 1));
+
+    // Or a step is ordered once its groups were listed.
+    let listed = Arc::new(AtomicUsize::new(0));
+    let listing = listed.clone();
+    to_a.change(move |path, body| {
+        if !path.ends_with("/groups") {
+            return body;
+        }
+        let mut groups = <pb::PeerGroups as moose_proto::Message>::decode(&body[..]).unwrap();
+        groups.groups[0].epoch -= 1;
+        listing.fetch_add(1, Ordering::Relaxed);
+        moose_proto::Message::encode_to_vec(&groups)
+    });
+    until("the groups to be listed", || async {
+        listed.load(Ordering::Relaxed) > 1
+    })
+    .await;
+    assert_eq!(steps(b, id).await, (2, 1));
+    to_a.change(|_, body| body);
+    until("the last step to be copied", || async {
+        steps(b, id).await == (3, 2)
+    })
+    .await;
 }

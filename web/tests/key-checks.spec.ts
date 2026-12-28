@@ -165,6 +165,34 @@ test("a friend from before is compared as soon as anything names their key", asy
   expect(at.open()).toHaveLength(1);
 });
 
+test("what a member's texts leave out of their recovery key's changes is asked of their home before anything is told", async () => {
+  const { at, checks } = device();
+  const { changes: _, ...said } = held("K", "R2");
+  // As the engine follows a change of recovery key, where it is given it.
+  const moved = { ...held("K", "R2"), changes: ["R>R2"] };
+  const hooks = (checks as unknown as { hooks: { compare: typeof compare } }).hooks;
+  hooks.compare = (a, b, ...rest) => (b.changes?.includes(`${a.recovery}>${b.recovery}`) ? { is: "same" } : compare(a, b, ...rest));
+  const next = { ...said, key: "K2" };
+  at.statements.set("K", "K>K2:R");
+  at.down = true;
+  await checks.claims([claim("K2", { held: next })]);
+  expect(at.open()).toEqual([]);
+  at.down = false;
+  at.now += 2 * HOUR;
+  at.answers.set("ada@a.example", { ...moved, key: "K2" });
+  await checks.claims([claim("K2", { held: next })]);
+  expect(at.kept).toEqual([]);
+  // The document of a third key says nothing of these two: that is no answer,
+  // and is told of as one that stays out.
+  at.answers.set("ada@a.example", { ...moved, key: "K3" });
+  const other = claim("X", { held: { key: "X", recovery: "R2" } });
+  await checks.claims([other]);
+  expect(at.open()).toEqual([]);
+  at.now += 3 * DAY + HOUR;
+  await checks.again();
+  expect(at.open()).toMatchObject([{ seen: { key: "X" } }]);
+});
+
 test("what a home says takes the place of what a member says, and never the other way round", async () => {
   const { at, checks } = device();
   await checks.claims([claim("X")]);

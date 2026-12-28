@@ -92,6 +92,38 @@ async fn an_address_is_told_once_of_what_lasts_and_nothing_of_the_server() {
 }
 
 #[tokio::test]
+async fn an_address_is_told_of_a_clock_that_went_days_ahead() {
+    for (hours, told) in [(8 * 24, true), (10, false)] {
+        let (at, mut heard) = address(200, String::new()).await;
+        let pool = fresh_database().await;
+        let then = moose_server::gateway::now_seconds() - hours * 3600;
+        let kept = format!(r#"{{"at":{then}}}"#);
+        moose_server::db::set_setting(&pool, moose_server::expiry::CLOCK, kept.as_bytes())
+            .await
+            .unwrap();
+        let server = TestServer::start_configured(pool, |c| {
+            c.push_any_endpoint = true;
+            c.notice_url = Some(at.parse().unwrap());
+        })
+        .await;
+        look(&server).await;
+        sqlx::query("UPDATE host_troubles SET since = since - interval '11 minutes'")
+            .execute(&server.pool)
+            .await
+            .unwrap();
+        look(&server).await;
+        let mut said = Vec::new();
+        while let Ok(one) = heard.try_recv() {
+            said.push(one);
+        }
+        let of_it = said
+            .iter()
+            .any(|s| s.contains("The clock of your Moose server"));
+        assert_eq!(of_it, told, "{hours} hours: {said:?}");
+    }
+}
+
+#[tokio::test]
 async fn an_address_is_told_when_new_versions_stay_away_though_they_should_install_themselves() {
     let folder = media_dir();
     std::fs::create_dir_all(&folder).unwrap();

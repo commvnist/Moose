@@ -56,10 +56,15 @@ export interface LogHandle {
 }
 
 export interface Missing {
-  /// Messages not held before the first row, and in the hole before the row
-  /// at `index`.
+  /// Messages not held before the first row.
   above: number;
-  hole: { index: number; count: number } | null;
+  /// Older ones may come, nobody knows how many.
+  older?: boolean;
+  /// The row that older ones come before: those above it stay at the top.
+  first: number;
+  /// Messages not held between rows, before the row at each `index`. The one
+  /// before `first` has older ones, any other what was let go of.
+  holes: { index: number; count: number }[];
   /// Held messages per row: some, as reactions, are no row of their own.
   perRow: number;
 }
@@ -148,11 +153,13 @@ export function Log({
     /// A row to give focus once it is drawn.
     focus: null as string | null,
     tops: new Map<string, number>(),
+    /// How far down in its row each message begins, under a day's name, say.
+    insets: new Map<string, number>(),
   }).current;
 
   /// The room one message that isn't held is given.
   const roomEach = () =>
-    Math.min(layout.mean() / Math.max(missing.perRow, 1), TALLEST / Math.max(missing.above + (missing.hole?.count ?? 0), 1));
+    Math.min(layout.mean() / Math.max(missing.perRow, 1), TALLEST / Math.max(missing.holes.reduce((all, h) => all + h.count, missing.above), 1));
   const perMessage = roomEach();
   const pixels = useRef({ each: perMessage });
   // Taken anew only at rest, so the list's height doesn't breathe as rows
@@ -161,8 +168,10 @@ export function Log({
     if (at.keys.at(-1) !== keys.at(-1) && at.near) at.following = true;
   }
   if (at.to < at.from || at.following) pixels.current.each = perMessage;
-  const hole: Hole | null = missing.hole ? { index: missing.hole.index, height: missing.hole.count * pixels.current.each } : null;
-  layout.set(keys, missing.above * pixels.current.each, hole, at.tops);
+  const holesNow = (): Hole[] => missing.holes.map(({ index, count }) => ({ index, height: count * pixels.current.each }));
+  const holes = holesNow();
+  layout.set(keys, missing.above * pixels.current.each, holes, at.tops);
+  const hang = () => layout.hang(at.top, at.from, at.to, missing.first, at.top + at.height, at.insets.get(keys[missing.first - 1]));
   if (at.keys !== keys) {
     // The rows drawn, by where they are in the list now.
     const still = at.to < at.from ? [] : at.keys.slice(at.from, at.to + 1).filter((k) => layout.has(k));
@@ -226,10 +235,12 @@ export function Log({
       while (left > 0 && (ahead() || behind())) left -= 1;
       if (left > 0) at.filling = false;
     }
-    // Never across the hole: what lies on the far side isn't next to it.
-    if (hole && from < hole.index && to >= hole.index) {
-      if (need.from >= hole.index) from = hole.index;
-      else to = hole.index - 1;
+    // Never across what was let go of: what lies on the far side isn't next to
+    // it.
+    for (const { index } of holes) {
+      if (index === missing.first || from >= index || to < index) continue;
+      if (need.from >= index) from = index;
+      else to = index - 1;
     }
     at.from = from;
     at.to = to;
@@ -243,11 +254,15 @@ export function Log({
     if (!el || !rows || !space.current) return;
     const box = rows.getBoundingClientRect();
     const drawn: { key: string; offset: number; height: number }[] = [];
+    const insets = new Map<string, number>();
     for (const child of rows.children as HTMLCollectionOf<HTMLElement>) {
       const key = child.dataset.key;
       if (!key) continue;
       const r = child.getBoundingClientRect();
       drawn.push({ key, offset: r.top - box.top, height: r.height });
+      let main = child.firstElementChild;
+      while (main?.hasAttribute("data-before")) main = main.nextElementSibling;
+      if (main) insets.set(key, main.getBoundingClientRect().top - r.top);
     }
     let pending = false;
     let anchor = layout.anchored();
@@ -263,6 +278,10 @@ export function Log({
       }
     }
     for (const d of drawn) layout.measured(d.key, d.height);
+    // The message stays, whatever came or went above it in its row.
+    const [was, now] = anchor ? [at.insets.get(anchor.key), insets.get(anchor.key)] : [];
+    if (was !== undefined && now !== undefined && was !== now) layout.put(anchor!.key, anchor!.top + was - now);
+    at.insets = insets;
     if (anchor && held) {
       // Only where no room is left above, or there is some above the very
       // first row, is the scroll position moved, by as much as the rows.
@@ -307,7 +326,7 @@ export function Log({
         at.near = total - view - at.top < NEAR_END;
         at.following = total - view - at.top < AT_END;
         at.goal = null;
-        layout.hang(at.top, at.from, at.to);
+        hang();
         pending = true;
       } else if (at.following || total - view - at.top < AT_END) {
         // Also where what went below leaves the reader at the newest.
@@ -318,13 +337,13 @@ export function Log({
       }
       if (pending) el.scrollTop = at.put = at.top;
       // The anchor may have gone, or something grown above it.
-      layout.hang(at.top, at.from, at.to);
+      hang();
     } else {
       at.total = keys.length > 0 ? layout.total() + FOOT : 0;
       space.current.style.height = at.total > 0 ? `${at.total}px` : "";
       at.tops = new Map();
     }
-  }, [layout, at, keys, missing.above]);
+  }, [layout, at, keys, missing]);
 
   /// Whether the rows drawn cover the screen.
   const covered = useCallback(() => {
@@ -372,10 +391,14 @@ export function Log({
     const near = ASK * at.height;
     const lies = layout.missing();
     const drawn = { from: at.from, to: at.to };
-    if (missing.above > 0 && at.top - Math.max(lies.above, 0) < near) onAsk("above", drawn);
-    if (lies.hole && hole) {
-      if (at.to < hole.index && lies.hole.top - (at.top + at.height) < near) onAsk("below", drawn);
-      else if (at.from >= hole.index && at.top - lies.hole.bottom < near) onAsk("over", drawn);
+    // Where what is listed begins, under what stands at the top.
+    const begins = missing.first === 0 ? lies.above : missing.first < keys.length ? layout.top(missing.first) : layout.total();
+    const some = missing.above > 0 || lies.holes.some((h) => h.index === missing.first) || missing.older;
+    if (some && at.top - Math.max(begins, 0) < near && begins - at.top - at.height < near) onAsk("above", drawn);
+    for (const hole of lies.holes) {
+      if (hole.index === missing.first) continue;
+      if (at.to < hole.index && hole.top - (at.top + at.height) < near) onAsk("below", drawn);
+      else if (at.from >= hole.index && at.top - hole.bottom < near) onAsk("over", drawn);
     }
   }
 
@@ -401,8 +424,8 @@ export function Log({
     if (fresh > 0) at.cost += (Math.min((performance.now() - began) / fresh, BUDGET) - at.cost) / 8;
   }
 
-  const latest = useRef({ plan, more, ask, place, covered, away, far, settle, drawn });
-  latest.current = { plan, more, ask, place, covered, away, far, settle, drawn };
+  const latest = useRef({ plan, more, ask, place, covered, away, far, settle, drawn, hang });
+  latest.current = { plan, more, ask, place, covered, away, far, settle, drawn, hang };
 
   /// At rest: what the guesses got wrong is put right, rows and scroll
   /// position moving as one.
@@ -410,7 +433,7 @@ export function Log({
     const el = scroller.current;
     if (!el || at.touching) return;
     pixels.current.each = roomEach();
-    layout.set(keys, missing.above * pixels.current.each, hole && { ...hole, height: missing.hole!.count * pixels.current.each }, at.tops);
+    layout.set(keys, missing.above * pixels.current.each, holesNow(), at.tops);
     if (at.to < at.from) return;
     const by = Math.round(layout.drift());
     if (at.following || by === 0) return;
@@ -422,20 +445,27 @@ export function Log({
 
   /// The reader went past what is held: the messages there are shown.
   async function far() {
-    if (at.far || at.to >= at.from) return;
+    if (at.far) return;
     const lies = layout.missing();
     const each = pixels.current.each;
+    // With only what stands at the top in view, the oldest are wanted under it.
+    const under = at.to >= at.from;
+    if (under && (missing.first === 0 || layout.span(at.top, at.top + at.height).to >= missing.first)) return;
     let rank: number | null = null;
     if (at.top < lies.above) rank = at.top / each;
-    else if (lies.hole && at.top >= lies.hole.top - at.height && at.top < lies.hole.bottom) {
-      rank = missing.above + (missing.hole!.index * missing.perRow) + (at.top - lies.hole.top) / each;
+    let before = missing.above;
+    for (const [i, hole] of lies.holes.entries()) {
+      if (rank === null && at.top + (under ? at.height : 0) >= hole.top - (under ? 0 : at.height) && at.top < hole.bottom) {
+        rank = before + Math.max(hole.index - missing.first, 0) * missing.perRow + (at.top - hole.top) / each;
+      }
+      before += missing.holes[i].count;
     }
     if (rank === null) return;
     at.far = true;
     const top = at.top;
     const key = await onFar(Math.max(0, Math.round(rank))).catch(() => null);
     at.far = false;
-    if (key !== null) at.land = { key, top: top + MARGIN };
+    if (key !== null && !under) at.land = { key, top: top + MARGIN };
     draw();
   }
 
@@ -461,7 +491,7 @@ export function Log({
       at.direction = by < 0 ? -1 : 1;
       const left = el.scrollHeight - top - el.clientHeight;
       at.near = left < NEAR_END;
-      layout.hang(top, at.from, at.to);
+      latest.current.hang();
       const { from, to } = at;
       at.following = false;
       // What the screen needs now, at once. The rest is drawn in a frame
@@ -591,8 +621,9 @@ export function Log({
     if (last >= 0 && i > last + 1) {
       const room = layout.top(i) - layout.top(last) - layout.height(last);
       rows.push(<div key={`room-${keys[i]}`} className="log-room" style={{ height: room }} />);
-    } else if (last >= 0 && hole?.index === i) {
-      rows.push(<div key={`room-${keys[i]}`} className="log-room" style={{ height: hole.height }} />);
+    } else if (last >= 0) {
+      const height = holes.reduce((all, h) => all + (h.index === i ? h.height : 0), 0);
+      if (height > 0) rows.push(<div key={`room-${keys[i]}`} className="log-room" style={{ height }} />);
     }
     rows.push(row(i));
     last = i;

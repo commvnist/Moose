@@ -15,7 +15,10 @@ use tokio::sync::watch;
 use super::clock;
 use crate::common::{self, TestServer};
 use moose_core::address::Host as Domain;
+use moose_core::community::Community;
 use moose_core::encryption::GroupMode;
+use moose_proto::Message as _;
+use moose_proto::v1::Signed;
 
 /// How long an answer counts as on its way: what takes longer waits for
 /// something to happen.
@@ -224,6 +227,28 @@ impl Host {
             .collect()
     }
 
+    pub async fn has_untold(&self) -> bool {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.failover_notices WHERE back_at IS NULL AND NOT by_move)",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    pub async fn holds_both(&self, space: u64, one: u64, other: u64) -> bool {
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM public.messages WHERE space = $1 AND id IN ($2, $3)",
+        )
+        .bind(space as i64)
+        .bind(one as i64)
+        .bind(other as i64)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        held == 2
+    }
+
     pub async fn last_number(&self) -> i64 {
         sqlx::query_scalar("SELECT last_value FROM public.messages_id_seq")
             .fetch_one(&self.pool)
@@ -240,6 +265,19 @@ impl Host {
                 .await
                 .unwrap();
         last.unwrap_or(0) as u64
+    }
+
+    /// The server's record of a conversation.
+    pub async fn community(&self, space: u64) -> Option<Community> {
+        let log: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT entry FROM public.governance_log WHERE space = $1 ORDER BY sequence",
+        )
+        .bind(space as i64)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap();
+        let log = log.iter().map(|e| Signed::decode(e.as_slice()).unwrap());
+        Community::replay(&log.collect::<Vec<_>>()).ok()
     }
 
     /// As the owner says it while the server is stopped: `moose restore`,

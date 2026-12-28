@@ -26,6 +26,7 @@ use moose_core::wait;
 use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Row as _};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{MutexGuard, Semaphore, SemaphorePermit};
@@ -66,6 +67,12 @@ const COMMIT_DAYS: i32 = moose_core::encryption::COMMITS_KEPT_DAYS as i32;
 const DELETED_SENDS_DAYS: i32 = crate::account::signin::RETURN_DAYS;
 /// How long a device holds the change a group needs (`ClaimCommit`).
 pub const COMMIT_LEASE_SECONDS: u64 = 60;
+/// The same to start a group of so many devices again, where that counts
+/// ([`Delivery::complain`]): nobody else changes it meanwhile, so no longer
+/// than an app needs for each device's keys and the upload.
+fn start_lease_seconds(devices: usize) -> u64 {
+    (15 + devices as u64 / 100).min(COMMIT_LEASE_SECONDS)
+}
 /// Bytes a member may submit for storing (commits and messages) at once,
 /// refilled at this much an hour.
 pub const STORE_BUDGET_BYTES: f64 = 64.0 * 1024.0 * 1024.0;
@@ -87,6 +94,9 @@ const CLAIMS_FORGOTTEN_EVERY: Duration = Duration::from_secs(5);
 /// together can still take all 10 an hour. Counted in each process apart.
 pub const ONE_TIME_CLAIMS_PER_CLAIMER: f64 = 4.0;
 pub const ONE_TIME_CLAIMS_PER_DEVICE: f64 = 10.0;
+/// How often readers are told at once that a device whose packages were of no
+/// use has some again, refilled at this many an hour.
+const USABLE_AGAIN: f64 = 4.0;
 /// How often a device may ask at once to be added anew to a group, refilled at
 /// this many an hour, and all of a member's devices together: each time,
 /// somebody's app makes a commit that every reader fetches. One change can keep
@@ -120,6 +130,31 @@ pub const FOLLOWING_EVERY: f64 = 5.0;
 /// it hears of it could be faster than all of them.
 pub const NEW_GROUP_STANDS: f64 = 3.0;
 
+/// In a larger group what counts is each change that others couldn't read
+/// ([`Delivery::complain`]): against its sender, as a fault, and against
+/// whoever complains of it by starting another group, or asking to be added
+/// anew. So many of each at once, and how many seconds until one more. One of
+/// the two did wrong, and nobody can tell here which; so what it costs the
+/// one who did is bounded whoever's word is false.
+pub const COMPLAINTS_AT_ONCE: f64 = 3.0;
+pub const COMPLAINT_EVERY: f64 = 3600.0;
+/// So many more faults may stand against a member whose changes follow an
+/// entry: false complaints of others mustn't keep who was removed in a group.
+/// No more than that is counted.
+pub const FAULTS_FOLLOWING: f64 = 1.0;
+/// How long nobody else may have followed an entry before one past that does.
+pub const LEFT_UNFOLLOWED: f64 = 60.0;
+/// The same where the entry takes a device away, which reads on until then.
+/// Longer than the last of those named takes to have its turn (31 s): before
+/// that it would be a change free of cost for whoever doesn't wait for theirs.
+pub const LEFT_UNREMOVED: f64 = 40.0;
+/// Key packages one member may claim at once in requests for many
+/// ([`Delivery::claim_key_packages`]), and each second: as many as one by one.
+pub const CLAIMS_AT_ONCE: f64 = 6000.0;
+pub const CLAIMS_A_SECOND: f64 = 15.0;
+/// And in one such request.
+pub const CLAIMS_IN_ONE: usize = 500;
+
 /// Whether changes to the group are counted ([`Delivery::pace_commit`]).
 fn is_paced(community: &CommunityService, group: u64) -> bool {
     let readers = community.group(group).map(|g| g.readers.counted());
@@ -130,15 +165,6 @@ fn is_paced(community: &CommunityService, group: u64) -> bool {
 /// changes that follow an entry; how long ago it was counted, and how long the
 /// group they started has stood, if it stands.
 type Paced = (Vec<u8>, f64, f64, f64, Option<f64>);
-
-/// Whether the session's member may remove members of the space.
-async fn removes_members(community: &CommunityService, session: &Session) -> bool {
-    let removes = Permissions::KICK_MEMBERS.union(Permissions::BAN_MEMBERS);
-    let may = |c: &moose_core::community::Community| {
-        c.base_permissions(&session.identity).intersects(removes)
-    };
-    community.inspect(may).await.unwrap_or(false)
-}
 
 /// Whether what `commit` makes of a group at `head` follows the log: the
 /// readers changed since, by an entry of somebody else's too. Such a change
@@ -155,13 +181,13 @@ async fn follows_log(
     if community.group(group).is_none_or(|g| g.newest <= head) {
         return Ok(false);
     }
+    let changed = community.changed_since(group, head, commit.head_sequence);
+    let changed: Vec<i64> = changed.iter().map(|(at, _)| i(*at)).collect();
     let since: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT entry FROM governance_log WHERE space = $1 AND sequence > $2 AND sequence <= $3
-         ORDER BY sequence DESC LIMIT 100",
+        "SELECT entry FROM governance_log WHERE space = $1 AND sequence = ANY($2)",
     )
     .bind(sp(community))
-    .bind(i(head))
-    .bind(i(commit.head_sequence))
+    .bind(changed)
     .fetch_all(tx)
     .await?;
     use moose_proto::Message as _;
@@ -171,6 +197,34 @@ async fn follows_log(
         Some(entry.author)
     };
     Ok((since.iter().filter_map(author)).any(|who| who != session.identity.as_bytes()))
+}
+
+/// The entries `commit` follows that changed who reads the group since `head`.
+async fn unfollowed(
+    community: &CommunityService,
+    group: u64,
+    head: u64,
+    commit: &pb::SubmitCommit,
+    tx: &mut sqlx::PgConnection,
+) -> Result<Option<Unfollowed>, ServerError> {
+    let newest = community.group(group).map_or(0, |g| g.newest);
+    if newest <= head || commit.head_sequence < newest {
+        return Ok(None);
+    }
+    let changed = community.changed_since(group, head, commit.head_sequence);
+    let taking = changed.iter().find(|(_, takes)| *takes);
+    let Some(&(first, takes)) = taking.or(changed.first()) else {
+        return Ok(None);
+    };
+    let since: Option<f64> = sqlx::query_scalar(
+        "SELECT extract(epoch FROM now() - appended_at)::float8 FROM governance_log
+         WHERE space = $1 AND sequence = $2",
+    )
+    .bind(sp(community))
+    .bind(i(first))
+    .fetch_optional(tx)
+    .await?;
+    Ok(since.map(|since| Unfollowed { takes, since }))
 }
 
 /// Spaces whose commits and messages are stored at once. Each holds one of
@@ -185,7 +239,6 @@ enum Row {
         id: i64,
     },
     Commit {
-        kind: Kind,
         space: i64,
         group: i64,
         epoch: i64,
@@ -215,17 +268,15 @@ impl Row {
                 .await
             }
             Self::Commit {
-                kind,
                 space,
                 group,
                 epoch,
                 hash,
             } => {
-                sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "SELECT EXISTS (SELECT 1 FROM {} WHERE space = $1 AND channel = $2
+                sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM group_commits WHERE space = $1 AND channel = $2
                          AND epoch = $3 AND sha256(commit) = $4)",
-                    kind.commits()
-                )))
+                )
                 .bind(space)
                 .bind(group)
                 .bind(epoch)
@@ -300,14 +351,24 @@ pub struct Delivery {
     storing: Semaphore,
     /// Bytes (commits and messages) each member may still store.
     stored_bytes: Limiter<PublicKey>,
+    /// What members' devices tell others about their keys in a call
+    /// ([`Delivery::pass_call_keys`]): each to one device, all to one, and in all.
+    call_keys_of: Limiter<(PublicKey, PublicKey)>,
+    call_keys_to: Limiter<(PublicKey, PublicKey)>,
+    call_keys: Limiter<PublicKey>,
     /// One-time key packages claimed per claiming identity and device, and
-    /// per device (each also per kind: call packages or not).
-    one_time_by_claimer: Limiter<(PublicKey, PublicKey, bool)>,
-    one_time_by_device: Limiter<(PublicKey, bool)>,
+    /// per device.
+    one_time_by_claimer: Limiter<(PublicKey, PublicKey)>,
+    one_time_by_device: Limiter<PublicKey>,
+    /// How often it was news that a device has packages of use again, by
+    /// space.
+    usable_again: Limiter<(u64, PublicKey)>,
     /// Asks of each device, and of each member, to be added anew, by space
     /// and group.
     add_anew_asks: Limiter<(u64, u64, PublicKey)>,
     add_anew_asks_by_member: Limiter<(u64, u64, PublicKey)>,
+    /// Key packages claimed many at once.
+    claims_of_many: Limiter<PublicKey>,
     /// Messages each bot may still send.
     bot_sends: Limiter<PublicKey>,
     /// Bytes of control messages members stored while timed out.
@@ -330,6 +391,46 @@ fn stale_epoch(epoch: u64) -> ApiError {
     )
 }
 
+/// A change that isn't ordered now, but may be in `seconds`.
+fn not_yet(seconds: f64) -> Failure {
+    let mut refused = ApiError::new(
+        ErrorCode::RateLimited,
+        "This channel's encryption was changed a lot just now. The app will try again.",
+    );
+    refused.wait_ms = (seconds.max(0.0) * 1000.0).ceil() as u32;
+    refused.into()
+}
+
+/// The entries that changed who reads a group since the change it stands at.
+struct Unfollowed {
+    /// One of them took a device away.
+    takes: bool,
+    /// How long ago the first of those was stored, in seconds; or of all, if
+    /// none does.
+    since: f64,
+}
+
+/// The claim to start a large group again that is in force, or was.
+struct Claim {
+    device: Vec<u8>,
+    /// Taking it was counted as a complaint.
+    complains: bool,
+    /// How much longer it holds, in seconds.
+    left: f64,
+}
+
+/// What pays for a complaint ([`Delivery::complain`]).
+#[derive(Clone, Copy)]
+enum Paid {
+    Nothing,
+    /// The claim to start the group, where that was counted as one itself.
+    ByClaim {
+        complains: bool,
+    },
+    /// Nothing: whoever asks to be added anew.
+    Asks,
+}
+
 fn group_behind() -> ApiError {
     ApiError::new(
         ErrorCode::GroupBehind,
@@ -345,15 +446,37 @@ fn not_found(what: &str) -> ApiError {
     ApiError::new(ErrorCode::NotFound, format!("No {what} is available."))
 }
 
+/// Whether message `m`, deleted here, may be one sent again after a failover of
+/// the last half year, which a copy that hasn't read it yet has, or has set
+/// aside, under the id the hub before gave it (aside.rs): its place stays that
+/// long, as [`DELETED_SENDS_DAYS`] has it, for its send id tells such a copy
+/// that it is gone.
+macro_rules! may_be_aside {
+    () => {
+        "(m.send_id IS NOT NULL AND EXISTS (
+             SELECT 1 FROM takeovers k
+             WHERE k.space = m.space AND k.first <= m.id AND k.at > now() - interval '180 days'))"
+    };
+}
+const _: () = assert!(DELETED_SENDS_DAYS == 180);
+
 /// Deletes message `id` of `channel` in `space`, and the replies in the
 /// thread it roots: what a DeleteMessage entry deletes, live or replayed.
-/// The space's newest message stays, emptied, as [`clear_deleted`] has it.
+/// Those whose places stay, as [`clear_deleted`] has it, are in no channel any
+/// more: nobody replies to them, and a copy knows that a moderator deleted them.
+/// An entry that names no message deletes nothing: messages in no thread have
+/// thread 0, and what is in no channel, channel 0.
 pub(crate) async fn delete_message(
     conn: &mut sqlx::PgConnection,
     space: i64,
-    channel: i64,
-    id: i64,
+    channel: u64,
+    message_id: &[u8],
 ) -> Result<(), sqlx::Error> {
+    let channel = i64::try_from(channel).unwrap_or(0);
+    let Some(id) = moose_core::community::message_number(message_id).filter(|_| channel > 0) else {
+        return Ok(());
+    };
+    crate::aside::delete_thread(&mut *conn, space, channel, id).await?;
     // Locking the root first makes a reply being stored under it (which
     // holds it FOR SHARE) commit before the DELETE, whose statement then
     // sees it; a reply after that finds no root.
@@ -363,26 +486,31 @@ pub(crate) async fn delete_message(
         .bind(id)
         .execute(&mut *conn)
         .await?;
-    sqlx::query(
-        "WITH newest AS (SELECT max(id) AS id FROM messages WHERE space = $1),
-         kept AS (
-             UPDATE messages SET deleted_hash = coalesce(deleted_hash, sha256(envelope)), envelope = ''
+    sqlx::query(concat!(
+        "WITH stays AS MATERIALIZED (
+             SELECT id FROM messages m
              WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)
-               AND id = (SELECT id FROM newest)
+               AND (id = (SELECT max(id) FROM messages WHERE space = $1) OR ",
+        may_be_aside!(),
+        ")),
+         kept AS (
+             UPDATE messages SET deleted_hash = coalesce(deleted_hash, sha256(envelope)), envelope = '',
+                    channel = 0
+             WHERE space = $1 AND id IN (SELECT id FROM stays)
              RETURNING id, send_id, delete_tag, server_time),
          files AS (
-             UPDATE blobs SET message = NULL WHERE space = $1 AND message = (SELECT id FROM kept)),
+             UPDATE blobs SET message = NULL WHERE space = $1 AND message IN (SELECT id FROM kept)),
          reported AS (
-             DELETE FROM reports WHERE space = $1 AND message = (SELECT id FROM kept)),
+             DELETE FROM reports WHERE space = $1 AND message IN (SELECT id FROM kept)),
          gone AS (
              DELETE FROM messages WHERE space = $1 AND channel = $2 AND (id = $3 OR thread = $3)
-               AND id <> (SELECT id FROM newest)
+               AND id NOT IN (SELECT id FROM stays)
              RETURNING id, send_id, delete_tag, server_time)
          INSERT INTO deleted_sends (space, mark, message, server_time)
          SELECT $1, sha256(int8send($2) || send_id || coalesce(delete_tag, '')), id, server_time
          FROM (SELECT * FROM gone UNION ALL SELECT * FROM kept) WHERE send_id IS NOT NULL
-         ON CONFLICT DO NOTHING",
-    )
+         ON CONFLICT DO NOTHING"
+    ))
     .bind(space)
     .bind(channel)
     .bind(id)
@@ -397,8 +525,9 @@ pub(crate) async fn delete_message(
 /// asker's, signed in). Only that message goes: the replies in a thread it
 /// roots are others'. A message the server knows the sending device of is
 /// deleted by that device's member alone, secret or not. Refused, in words
-/// for them, when one isn't shown to be the sender's, or a failover lost all
-/// of them ([`crate::takeovers::lost`]): one of some is gone like any other.
+/// for them, when one isn't shown to be the sender's. One a failover lost
+/// ([`crate::takeovers::lost`]) goes where it was sent again or a copy set it
+/// aside, which its tag shows, and doesn't come if it is sent again yet.
 pub(crate) async fn delete_own(
     conn: &mut sqlx::PgConnection,
     space: i64,
@@ -408,10 +537,84 @@ pub(crate) async fn delete_own(
 ) -> Result<Gone, Failure> {
     let mut gone = Gone::default();
     let (named, mut lost) = (deletions.len(), 0);
+    let db = |e: sqlx::Error| Failure::from(ServerError::from(e));
     // In one order, so two at once wait for each other rather than lock up.
-    let mut deletions: Vec<&pb::Deletion> = deletions.iter().collect();
+    // No message is 0, which `clear_deleted` takes for all of them: another
+    // server may pass it on.
+    let mut deletions: Vec<&pb::Deletion> = deletions.iter().filter(|d| d.id != 0).collect();
     deletions.sort_by_key(|d| d.id);
-    for d in deletions {
+    let deletions: Vec<(&pb::Deletion, [u8; 32])> = (deletions.into_iter())
+        .map(|d| (d, moose_core::deletion::tag(&d.secret)))
+        .collect();
+    let ids: Vec<i64> = deletions.iter().map(|(d, _)| i(d.id)).collect();
+    let not_here = crate::takeovers::lost(&mut *conn, space, &ids).await?;
+    let (ids, tags): (Vec<i64>, Vec<Vec<u8>>) = (deletions.iter())
+        .filter(|(d, _)| not_here.contains(&i(d.id)))
+        .map(|(d, tag)| (i(d.id), tag.to_vec()))
+        .unzip();
+    // Where each was sent again, by its number. A tag is its sender's to
+    // choose, so one on very many messages is looked for no further.
+    let again: HashMap<i64, i64> = match ids.is_empty() {
+        true => HashMap::new(),
+        false => sqlx::query_as(
+            "SELECT n.id, min(m.id)
+             FROM (SELECT id, tag, coalesce((SELECT min(first) FROM takeovers
+                       WHERE space = $1 AND copied < l.id AND first > l.id), 0) AS since
+                   FROM unnest($3::bigint[], $4::bytea[]) AS l (id, tag)) n
+             CROSS JOIN LATERAL (
+                 SELECT id, space, channel, control OR pins OR deletes IS NOT NULL AS other
+                 FROM messages WHERE delete_tag = n.tag LIMIT 1000) m
+             WHERE m.space = $1 AND m.channel = $2 AND m.id >= n.since AND NOT m.other
+             GROUP BY n.id",
+        )
+        .bind(space)
+        .bind(channel)
+        .bind(&ids)
+        .bind(&tags)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db)?
+        .into_iter()
+        .collect(),
+    };
+    // Those nobody sent again don't come if they are yet.
+    let (gone_ids, gone_tags): (Vec<i64>, Vec<Vec<u8>>) = (ids.into_iter().zip(tags))
+        .filter(|(id, _)| !again.contains_key(id))
+        .unzip();
+    let aside = match own {
+        Own::Copy => deletions.iter().map(|(_, tag)| tag.to_vec()).collect(),
+        _ => gone_tags.clone(),
+    };
+    crate::aside::delete_own(&mut *conn, space, &aside)
+        .await
+        .map_err(db)?;
+    if !gone_ids.is_empty() {
+        sqlx::query(concat!(
+            "INSERT INTO deleted_sends (space, mark, message, server_time)
+             SELECT $1, ",
+            crate::aside::lost_mark!("$2::bigint", "n.tag"),
+            ", n.id, $5 FROM unnest($3::bigint[], $4::bytea[]) AS n (id, tag)
+             ON CONFLICT DO NOTHING"
+        ))
+        .bind(space)
+        .bind(channel)
+        .bind(&gone_ids)
+        .bind(&gone_tags)
+        .bind(i(crate::gateway::now_seconds()))
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
+    }
+    for (d, tag) in deletions {
+        let mut id = i(d.id);
+        if not_here.contains(&id) {
+            gone.ids.push(d.id);
+            let Some(again) = again.get(&id) else {
+                lost += 1;
+                continue;
+            };
+            id = *again;
+        }
         // Locked first, as in `delete_message`: a reply being stored under
         // it is then seen below.
         type Found = (Vec<u8>, Option<Vec<u8>>, bool, i64, Option<i64>);
@@ -423,24 +626,15 @@ pub(crate) async fn delete_own(
         )
         .bind(space)
         .bind(channel)
-        .bind(i(d.id))
+        .bind(id)
         .fetch_optional(&mut *conn)
         .await
         .map_err(ServerError::from)?;
         let times = found.as_ref().map(|(.., stored, goes)| (*stored, *goes));
         match found {
-            None if !matches!(own, Own::Copy)
-                && crate::takeovers::lost(&mut *conn, space, i(d.id))
-                    .await
-                    .map_err(ServerError::from)? =>
-            {
-                lost += 1;
-                gone.ids.push(d.id);
-                continue;
-            }
             None | Some((_, _, true, ..)) => {}
-            Some((device, Some(tag), ..)) => {
-                let shown = tag == moose_core::deletion::tag(&d.secret);
+            Some((device, Some(stored), ..)) => {
+                let shown = stored == tag;
                 match own {
                     Own::Copy if !shown => continue,
                     _ if !shown => return Err(not_yours().into()),
@@ -465,19 +659,19 @@ pub(crate) async fn delete_own(
                 Own::Devices { .. } => return Err(not_yours().into()),
             },
         }
-        gone.ids.push(d.id);
+        gone.ids.push(u(id));
         gone.now += sqlx::query(
             "UPDATE messages SET deleted_hash = sha256(envelope)
              WHERE space = $1 AND channel = $2 AND id = $3 AND deleted_hash IS NULL AND deletes IS NULL",
         )
         .bind(space)
         .bind(channel)
-        .bind(i(d.id))
+        .bind(id)
         .execute(&mut *conn)
         .await
         .map_err(ServerError::from)?
         .rows_affected();
-        mark_deleted(&mut *conn, space, &[i(d.id)])
+        mark_deleted(&mut *conn, space, &[id])
             .await
             .map_err(ServerError::from)?;
         let files: Vec<Vec<u8>> = sqlx::query_scalar(
@@ -485,11 +679,11 @@ pub(crate) async fn delete_own(
              WHERE space = $1 AND message = $2 AND uploader = '' AND token_expires <> 0",
         )
         .bind(space)
-        .bind(i(d.id))
+        .bind(id)
         .fetch_all(&mut *conn)
         .await
         .map_err(ServerError::from)?;
-        clear_deleted(&mut *conn, space, i(d.id))
+        clear_deleted(&mut *conn, space, id)
             .await
             .map_err(ServerError::from)?;
         // All but those an open report keeps.
@@ -509,9 +703,7 @@ pub(crate) async fn delete_own(
             });
         }
     }
-    if lost > 0 && lost == named {
-        return Err(crate::takeovers::was_lost().into());
-    }
+    gone.lost = lost > 0 && lost == named;
     Ok(gone)
 }
 
@@ -524,7 +716,7 @@ pub(crate) async fn mark_deleted(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO deleted_sends (space, mark, message, server_time)
-         SELECT space, sha256(int8send(channel) || send_id || coalesce(delete_tag, '')), id, server_time
+         SELECT space, sha256(int8send(abs(channel)) || send_id || coalesce(delete_tag, '')), abs(id), server_time
          FROM messages
          WHERE space = $1 AND id = ANY($2) AND deleted_hash IS NOT NULL AND send_id IS NOT NULL
          ON CONFLICT DO NOTHING",
@@ -674,12 +866,14 @@ async fn deleted_before(
     let Some(sealed) = stored_send_id(&[], m) else {
         return Ok(None);
     };
-    let found: Option<(i64, i64)> = sqlx::query_as(
+    let found: Option<(i64, i64)> = sqlx::query_as(concat!(
         "SELECT message, server_time FROM deleted_sends
          WHERE space = $1
-           AND mark IN (sha256(int8send($2) || $3 || $4), sha256(int8send($2) || $5 || $4))
-         LIMIT 1",
-    )
+           AND mark IN (sha256(int8send($2) || $3 || $4), sha256(int8send($2) || $5 || $4), ",
+        crate::aside::lost_mark!("$2", "nullif($4, '')"),
+        ")
+         LIMIT 1"
+    ))
     .bind(space)
     .bind(i(m.channel))
     .bind(m.send_id.as_slice())
@@ -727,6 +921,9 @@ pub(crate) struct Gone {
     pub ids: Vec<u64>,
     /// How many this very deletion took away.
     pub now: u64,
+    /// Whether a failover lost all of them: nothing is here to take away, but
+    /// copies may hold some, so the deletion is kept for them.
+    pub lost: bool,
     /// The files of the asker's own that went with them, where the file no
     /// longer named them.
     pub files: Vec<crate::shares::Freed>,
@@ -772,7 +969,9 @@ fn not_yours() -> ApiError {
 /// the space's newest: wherever the space moves, ids go on from there, and
 /// none is given twice. Closed reports of such a message go first: they
 /// would list it with nothing left to show. A reply being stored holds its
-/// root, so they are held first: what is deleted next sees that reply.
+/// root, so they are held first: what is deleted next sees that reply. For
+/// long after a failover the place of one sent since stays too
+/// (`may_be_aside`).
 pub(crate) async fn clear_deleted(
     conn: &mut sqlx::PgConnection,
     space: i64,
@@ -794,8 +993,10 @@ pub(crate) async fn clear_deleted(
          WHERE m.space = $1 AND ($2 = 0 OR m.id = $2) AND m.deleted_hash IS NOT NULL
            AND NOT HELD
            AND m.id <> (SELECT max(id) FROM messages WHERE space = $1)
-           AND NOT EXISTS (SELECT 1 FROM messages t WHERE t.space = m.space AND t.channel = m.channel
-                           AND t.thread = m.id AND t.thread <> 0
+           AND NOT ASIDE
+           AND NOT EXISTS (SELECT 1 FROM messages t
+                           WHERE t.space = m.space AND t.channel IN (m.channel, -m.channel)
+                           AND t.thread = abs(m.id) AND t.thread <> 0
                            AND t.deletes IS NULL AND t.deleted_hash IS NULL
                            OFFSET 0)",
         "WITH cleared AS (
@@ -806,6 +1007,7 @@ pub(crate) async fn clear_deleted(
          UPDATE blobs SET message = NULL WHERE space = $1 AND message IN (SELECT id FROM cleared)",
     ] {
         let sql = sql.replace("HELD", crate::reports::HELD);
+        let sql = sql.replace("ASIDE", may_be_aside!());
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(space)
             .bind(id)
@@ -838,6 +1040,9 @@ where
     Ok(())
 }
 
+/// Messages looked through for one page of [`Delivery::last_answered`].
+const LOOKED_THROUGH: i64 = 2_000;
+
 /// A page size asked for: 0 asks for the most, 100.
 fn page_limit(asked: u32) -> u32 {
     if asked == 0 {
@@ -862,45 +1067,6 @@ fn u(v: i64) -> u64 {
 
 /// A stored commit's welcome and the tree beside it.
 type WelcomeRow = (Option<Vec<u8>>, Option<Vec<u8>>);
-
-/// Which of a channel's groups a request is about: its channel group,
-/// whose devices read and send messages, or its call group, whose devices
-/// are in the call. Each has its own tables and its own right to commit.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Channel,
-    Call,
-}
-
-impl Kind {
-    fn of(call: bool) -> Self {
-        if call { Kind::Call } else { Kind::Channel }
-    }
-
-    // The table names below are the only text these requests build into
-    // SQL; nothing a client sends is.
-    fn groups(self) -> &'static str {
-        match self {
-            Kind::Channel => "groups",
-            Kind::Call => "call_groups",
-        }
-    }
-
-    fn commits(self) -> &'static str {
-        match self {
-            Kind::Channel => "group_commits",
-            Kind::Call => "call_commits",
-        }
-    }
-
-    /// The channel and start epoch a group id of this kind names.
-    fn parse(self, id: &[u8]) -> Option<(u64, u64)> {
-        match self {
-            Kind::Channel => moose_core::encryption::parse_group_id(id),
-            Kind::Call => moose_core::encryption::parse_call_group_id(id),
-        }
-    }
-}
 
 /// The group of text channels a request names: `group` when set (it must
 /// stand now), else `channel`'s group; None when there is none.
@@ -932,7 +1098,7 @@ async fn current_segment(
 /// channels went on in other groups while groups were formed the other way,
 /// or were counted differently, so that they see it was lost and start it
 /// again: as far as a restored server's.
-const EPOCHS_APART: u64 = 1 << 20;
+pub(crate) const EPOCHS_APART: u64 = 1 << 20;
 
 /// Where `group` stands: its epoch, the head it was committed under and the
 /// epoch it started at. With one group per channel, a device counts a
@@ -1040,6 +1206,13 @@ async fn left_behind(
     .await?)
 }
 
+/// How much one device may tell another about its keys in a call, and all of a
+/// member's devices one other and all others: at once, and then each second. An
+/// honest app needs less (docs/design/0014-call-keys.md, "Limits").
+const CALL_KEYS_OF_ONE: (f64, f64) = (20.0, 2.0);
+const CALL_KEYS_TO_ONE: (f64, f64) = (80.0, 4.0);
+const CALL_KEYS_TO_ALL: (f64, f64) = (2_000.0, 200.0);
+
 impl Delivery {
     pub fn new(
         pool: PgPool,
@@ -1053,6 +1226,9 @@ impl Delivery {
             shares,
             storing: Semaphore::new(STORED_AT_ONCE),
             stored_bytes: Limiter::new(STORE_BUDGET_BYTES / 3600.0, STORE_BUDGET_BYTES),
+            call_keys_of: Limiter::new(CALL_KEYS_OF_ONE.1, CALL_KEYS_OF_ONE.0),
+            call_keys_to: Limiter::new(CALL_KEYS_TO_ONE.1, CALL_KEYS_TO_ONE.0),
+            call_keys: Limiter::new(CALL_KEYS_TO_ALL.1, CALL_KEYS_TO_ALL.0),
             one_time_by_claimer: Limiter::new(
                 ONE_TIME_CLAIMS_PER_CLAIMER / 3600.0,
                 ONE_TIME_CLAIMS_PER_CLAIMER,
@@ -1061,6 +1237,8 @@ impl Delivery {
                 ONE_TIME_CLAIMS_PER_DEVICE / 3600.0,
                 ONE_TIME_CLAIMS_PER_DEVICE,
             ),
+            claims_of_many: Limiter::new(CLAIMS_A_SECOND, CLAIMS_AT_ONCE),
+            usable_again: Limiter::new(USABLE_AGAIN / 3600.0, USABLE_AGAIN),
             add_anew_asks: Limiter::new(ADD_ANEW_ASKS / 3600.0, ADD_ANEW_ASKS),
             add_anew_asks_by_member: Limiter::new(
                 ADD_ANEW_ASKS_PER_MEMBER / 3600.0,
@@ -1088,16 +1266,13 @@ impl Delivery {
         (order, place)
     }
 
-    /// Stores this device's key packages ([`store_key_packages`]). Call
-    /// packages (`call`) replace all the device's earlier call packages:
-    /// their secrets live only as long as the app that made them.
+    /// Stores this device's key packages ([`store_key_packages`]).
     pub async fn publish_key_packages(
         &self,
         community: &CommunityService,
         session: &Session,
         packages: &[Vec<u8>],
         last_resort: &[u8],
-        call: bool,
     ) -> Result<(), Failure> {
         let _gate = community.write_gate().await?;
         if !community.is_member(&session.identity).await {
@@ -1105,38 +1280,40 @@ impl Delivery {
         }
         check_key_packages(packages, last_resort)?;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        let had: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort AND NOT call)",
+        let had: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT package FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort",
         )
         .bind(session.device.as_bytes().as_slice())
         .bind(sp(community))
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
-        if call {
-            sqlx::query("DELETE FROM key_packages WHERE space = $2 AND device_key = $1 AND call")
-                .bind(session.device.as_bytes().as_slice())
-                .bind(sp(community))
-                .execute(&mut *tx)
-                .await
-                .map_err(ServerError::from)?;
-        }
         store_key_packages(
             &mut tx,
             community.space(),
             &session.device,
             packages,
             last_resort,
-            call,
         )
         .await
         .map_err(ServerError::from)?;
-        // Only a device's first last-resort package is news, since claims
-        // never remove it: announcing every publish, or one after its
-        // other packages were claimed, would let any member make every
-        // reader ask again at will. Call packages only serve calls, which
-        // add devices as they join.
-        if call || had || last_resort.is_empty() {
+        // News is only a last-resort package where the device had none, as
+        // claims never remove it, or where nobody could add it by that one,
+        // which ran out while it was away: announcing every publish, or one
+        // after its other packages were claimed, would let any member make
+        // every reader ask again at will.
+        let news = !last_resort.is_empty()
+            && had.is_none_or(|had| {
+                use moose_core::encryption::key_package_adds;
+                let key = (community.space(), session.device);
+                !key_package_adds(&had)
+                    && key_package_adds(last_resort)
+                    && self
+                        .usable_again
+                        .take(&key, std::time::Instant::now())
+                        .is_ok()
+            });
+        if !news {
             tx.commit().await.map_err(ServerError::from)?;
             return Ok(());
         }
@@ -1152,9 +1329,8 @@ impl Delivery {
         Ok(())
     }
 
-    /// Takes the oldest key package of a member's device (of its call
-    /// packages, with `call`), removing it, or else its last-resort
-    /// package, which is kept: claiming every package never stops a
+    /// Takes the oldest key package of a member's device, removing it, or
+    /// else its last-resort package, which is kept: claiming every package never stops a
     /// device from being added. Past the claimer's or the device's share
     /// of one-time packages, the last-resort package.
     pub async fn claim_key_package(
@@ -1162,7 +1338,6 @@ impl Delivery {
         community: &CommunityService,
         session: &Session,
         device: &PublicKey,
-        call: bool,
     ) -> Result<pb::KeyPackage, Failure> {
         if !community.is_member(&session.identity).await {
             return Err(ApiError::not_a_member().into());
@@ -1171,8 +1346,7 @@ impl Delivery {
             return Err(not_found("key package for that device").into());
         }
         let key = device.as_bytes().as_slice();
-        let by_claimer = (session.identity, *device, call);
-        let by_device = (*device, call);
+        let by_claimer = (session.identity, *device);
         let now = std::time::Instant::now();
         // Both shares are spent before looking, so claims made together
         // can't all pass one check; they come back unless a one-time
@@ -1182,7 +1356,7 @@ impl Delivery {
             .charge(&by_claimer, now)
             .ok()
             .and_then(|claimer| {
-                let device = self.one_time_by_device.charge(&by_device, now).ok()?;
+                let device = self.one_time_by_device.charge(device, now).ok()?;
                 Some((claimer, device))
             });
         // Handing a package out and keeping its reference land together,
@@ -1194,12 +1368,11 @@ impl Delivery {
             package = sqlx::query_scalar(
                 "DELETE FROM key_packages WHERE id =
                    (SELECT id FROM key_packages WHERE space = $2 AND device_key = $1 AND NOT last_resort
-                    AND call = $3 ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+                    ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
                  RETURNING package",
             )
             .bind(key)
             .bind(sp(community))
-            .bind(call)
             .fetch_optional(&mut *tx)
             .await
             .map_err(ServerError::from)?;
@@ -1207,32 +1380,35 @@ impl Delivery {
         }
         if package.is_none() {
             package = sqlx::query_scalar(
-                "SELECT package FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort AND call = $3",
+                "SELECT package FROM key_packages WHERE space = $2 AND device_key = $1 AND last_resort",
             )
             .bind(key)
             .bind(sp(community))
-            .bind(call)
             .fetch_optional(&mut *tx)
             .await
             .map_err(ServerError::from)?;
         }
         let package =
             package.ok_or_else(|| Failure::from(not_found("key package for that device")))?;
+        // One that begins only now is refused by those whose clocks are
+        // behind. It stays here until then.
+        if moose_core::encryption::addable_from(&package).is_some() {
+            return Err(not_found("key package for that device").into());
+        }
         // Kept so this device is later given only its own welcome entries.
         // A package that names no reference (bytes no member could add)
         // keeps none, and the device finds no welcome for it. Only the day
         // is noted, which is all that forgetting it goes by.
         if let Some(reference) = moose_core::encryption::key_package_ref(&package) {
             sqlx::query(
-                "INSERT INTO claimed_key_packages (space, device_key, reference, claimed_at, call)
-                 VALUES ($1, $2, $3, date_trunc('day', now(), 'UTC'), $4)
+                "INSERT INTO claimed_key_packages (space, device_key, reference, claimed_at)
+                 VALUES ($1, $2, $3, date_trunc('day', now(), 'UTC'))
                  ON CONFLICT (space, device_key, reference) DO UPDATE
-                 SET claimed_at = EXCLUDED.claimed_at, call = claimed_key_packages.call AND EXCLUDED.call",
+                 SET claimed_at = EXCLUDED.claimed_at",
             )
             .bind(sp(community))
             .bind(key)
             .bind(reference)
-            .bind(call)
             .execute(&mut *tx)
             .await
             .map_err(ServerError::from)?;
@@ -1245,10 +1421,132 @@ impl Delivery {
         Ok(pb::KeyPackage { package })
     }
 
+    /// [`Delivery::claim_key_package`] for many devices at once, for a
+    /// channel's group: an empty package where a device has none to give.
+    pub async fn claim_key_packages(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        devices: &[Vec<u8>],
+    ) -> Result<pb::KeyPackages, Failure> {
+        let read = |d: &Vec<u8>| PublicKey::from_bytes(d).ok();
+        let keys: Option<Vec<PublicKey>> = devices.iter().map(read).collect();
+        let Some(keys) = keys.filter(|k| (1..=CLAIMS_IN_ONE).contains(&k.len())) else {
+            return Err(ApiError::malformed().into());
+        };
+        if !community.is_member(&session.identity).await {
+            return Err(ApiError::not_a_member().into());
+        }
+        let now = std::time::Instant::now();
+        self.claims_of_many
+            .take_amount(&session.identity, now, keys.len() as f64)
+            .map_err(|wait| {
+                ApiError::new(
+                    ErrorCode::RateLimited,
+                    format!("Slow down. Try again {}.", wait::after(wait)),
+                )
+            })?;
+        // In one order for all, so that no two wait for each other.
+        let asked: std::collections::BTreeSet<PublicKey> = keys.iter().copied().collect();
+        let mut of_members = Vec::new();
+        for device in asked {
+            if community.is_member_device(&device).await {
+                of_members.push(device);
+            }
+        }
+        // As for one: spent before looking, and given back unless used.
+        let mut shares: std::collections::BTreeMap<PublicKey, _> = Default::default();
+        for device in &of_members {
+            let by_claimer = (session.identity, *device);
+            let claimer = self.one_time_by_claimer.charge(&by_claimer, now).ok();
+            let share = claimer.and_then(|claimer| {
+                let all = self.one_time_by_device.charge(device, now);
+                Some((claimer, all.ok()?))
+            });
+            if let Some(share) = share {
+                shares.insert(*device, share);
+            }
+        }
+        let bytes = |d: &PublicKey| d.as_bytes().to_vec();
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        let once: Vec<(Vec<u8>, i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT d, k.id, k.package FROM unnest($1::bytea[]) AS d,
+                 LATERAL (SELECT id, package FROM key_packages
+                          WHERE space = $2 AND device_key = d AND NOT last_resort
+                          ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) AS k",
+        )
+        .bind(shares.keys().map(bytes).collect::<Vec<_>>())
+        .bind(sp(community))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        let taken: std::collections::BTreeSet<Vec<u8>> =
+            once.iter().map(|(d, ..)| d.clone()).collect();
+        let others: Vec<Vec<u8>> = of_members.iter().map(bytes).collect();
+        let last: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT device_key, package FROM key_packages
+             WHERE space = $2 AND device_key = ANY($1) AND last_resort",
+        )
+        .bind(
+            others
+                .iter()
+                .filter(|d| !taken.contains(*d))
+                .collect::<Vec<_>>(),
+        )
+        .bind(sp(community))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        // One that begins only now stays here until then, as for one.
+        let good = |package: &[u8]| moose_core::encryption::addable_from(package).is_none();
+        let used: Vec<i64> = (once.iter())
+            .filter(|(.., package)| good(package))
+            .map(|(_, id, _)| *id)
+            .collect();
+        sqlx::query("DELETE FROM key_packages WHERE id = ANY($1)")
+            .bind(&used)
+            .execute(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
+        let given: std::collections::BTreeMap<Vec<u8>, Vec<u8>> = (once.into_iter())
+            .map(|(device, _, package)| (device, package))
+            .chain(last)
+            .filter(|(_, package)| good(package))
+            .collect();
+        let named = given.iter().filter_map(|(device, package)| {
+            Some((device, moose_core::encryption::key_package_ref(package)?))
+        });
+        let (of, references): (Vec<_>, Vec<_>) = named.unzip();
+        sqlx::query(
+            "INSERT INTO claimed_key_packages (space, device_key, reference, claimed_at)
+             SELECT $1, d, r, date_trunc('day', now(), 'UTC')
+             FROM unnest($2::bytea[], $3::bytea[]) AS n (d, r)
+             ON CONFLICT (space, device_key, reference) DO UPDATE
+             SET claimed_at = EXCLUDED.claimed_at",
+        )
+        .bind(sp(community))
+        .bind(of)
+        .bind(references)
+        .execute(&mut *tx)
+        .await
+        .map_err(ServerError::from)?;
+        tx.commit().await.map_err(ServerError::from)?;
+        for (device, (claimer, all)) in shares {
+            let device = bytes(&device);
+            if taken.contains(&device) && given.contains_key(&device) {
+                claimer.keep();
+                all.keep();
+            }
+        }
+        let package = |d: &Vec<u8>| given.get(d).cloned().unwrap_or_default();
+        Ok(pb::KeyPackages {
+            packages: devices.iter().map(package).collect(),
+        })
+    }
+
     /// Orders a commit: accepted only at the group's current epoch, made
     /// under a log head no older than the group's and no newer than the
-    /// log's, by a device that may read the channel and send there (for a
-    /// channel group) or join its call (for a call group).
+    /// log's, by a device that may read the channel and send there.
     pub async fn submit_commit(
         &self,
         community: &CommunityService,
@@ -1257,7 +1555,7 @@ impl Delivery {
         now: u64,
     ) -> Result<pb::CommitAccepted, Failure> {
         let result = self.order_commit(community, session, c, now).await;
-        if result.is_err() && !c.call {
+        if result.is_err() {
             // A refused commit ends its sender's lease on the change now, so
             // the next device need not wait the lease out. It has had its
             // turn: it waits as one whose lease lapsed does (`claim_commit`).
@@ -1297,14 +1595,6 @@ impl Delivery {
         follows: bool,
         tx: &mut sqlx::PgConnection,
     ) -> Result<(), Failure> {
-        let refused = |seconds: f64| {
-            let mut refused = ApiError::new(
-                ErrorCode::RateLimited,
-                "This channel's encryption was changed a lot just now. The app will try again.",
-            );
-            refused.wait_ms = (seconds * 1000.0).ceil() as u32;
-            Failure::from(refused)
-        };
         // The group's row is locked, so nobody counts beside this.
         let rows: Vec<Paced> = sqlx::query_as(
             "SELECT identity, extract(epoch FROM full_at - now)::float8,
@@ -1349,7 +1639,7 @@ impl Delivery {
             // Its start itself is counted by now.
             let used = (left(*full, *age) - every_of).max(0.0) / (most_of * every_of);
             if follows || used <= mine / (most * every) {
-                return Err(refused(stands));
+                return Err(not_yet(stands));
             }
         }
         let all = most * every;
@@ -1361,7 +1651,7 @@ impl Delivery {
         };
         if mine > all {
             let sooner = if follows { over } else { f64::MAX };
-            return Err(refused(sooner.min(mine - all)));
+            return Err(not_yet(sooner.min(mine - all)));
         }
         sqlx::query(
             "INSERT INTO commit_pace AS p
@@ -1372,7 +1662,9 @@ impl Delivery {
              ON CONFLICT (space, group_name, identity) DO UPDATE SET full_at = EXCLUDED.full_at,
                  following_full_at = EXCLUDED.following_full_at, counted_at = EXCLUDED.counted_at,
                  started = coalesce(EXCLUDED.started, p.started),
-                 started_at = coalesce(EXCLUDED.started_at, p.started_at)",
+                 started_at = coalesce(EXCLUDED.started_at, p.started_at),
+                 faults_full_at = CASE WHEN p.counted_at <= EXCLUDED.counted_at THEN p.faults_full_at END,
+                 complaints_full_at = CASE WHEN p.counted_at <= EXCLUDED.counted_at THEN p.complaints_full_at END",
         )
         .bind(sp(community))
         .bind(i(group))
@@ -1383,6 +1675,245 @@ impl Delivery {
         .execute(&mut *tx)
         .await
         .map_err(ServerError::from)?;
+        Ok(())
+    }
+
+    /// The faults and the complaints that stand against `who` in a large
+    /// group, each in seconds until none do. What was counted later than now
+    /// is from before the clock was set back, and over.
+    async fn standing(
+        &self,
+        community: &CommunityService,
+        group: u64,
+        who: &[u8],
+        tx: &mut sqlx::PgConnection,
+    ) -> Result<(f64, f64), ServerError> {
+        let held: Option<(f64, f64)> = sqlx::query_as(
+            "SELECT coalesce(greatest(extract(epoch FROM faults_full_at - now), 0), 0)::float8,
+                    coalesce(greatest(extract(epoch FROM complaints_full_at - now), 0), 0)::float8
+             FROM commit_pace, clock_timestamp() AS now
+             WHERE space = $1 AND group_name = $2 AND identity = $3 AND counted_at <= now",
+        )
+        .bind(sp(community))
+        .bind(i(group))
+        .bind(who)
+        .fetch_optional(tx)
+        .await?;
+        Ok(held.unwrap_or_default())
+    }
+
+    /// Counts so many seconds more (or less) of each.
+    async fn count_against(
+        &self,
+        community: &CommunityService,
+        group: u64,
+        who: &[u8],
+        (faults, complaints): (f64, f64),
+        tx: &mut sqlx::PgConnection,
+    ) -> Result<(), ServerError> {
+        let (had_faults, had_complaints) = self.standing(community, group, who, tx).await?;
+        let most = (COMPLAINTS_AT_ONCE + FAULTS_FOLLOWING) * COMPLAINT_EVERY;
+        sqlx::query(
+            "INSERT INTO commit_pace AS p (space, group_name, identity, full_at, following_full_at,
+                 counted_at, faults_full_at, complaints_full_at)
+             SELECT $1, $2, $3, now, now, now, now + make_interval(secs => $4),
+                    now + make_interval(secs => $5)
+             FROM clock_timestamp() AS now
+             ON CONFLICT (space, group_name, identity) DO UPDATE SET counted_at = EXCLUDED.counted_at,
+                 full_at = CASE WHEN p.counted_at <= EXCLUDED.counted_at THEN p.full_at ELSE EXCLUDED.full_at END,
+                 following_full_at = CASE WHEN p.counted_at <= EXCLUDED.counted_at
+                     THEN p.following_full_at ELSE EXCLUDED.following_full_at END,
+                 faults_full_at = EXCLUDED.faults_full_at,
+                 complaints_full_at = EXCLUDED.complaints_full_at",
+        )
+        .bind(sp(community))
+        .bind(i(group))
+        .bind(who)
+        .bind((had_faults + faults).clamp(0.0, most))
+        .bind((had_complaints + complaints).max(0.0))
+        .execute(tx)
+        .await?;
+        Ok(())
+    }
+
+    /// `who` starts a large group in another's place, or asks to be added
+    /// anew to it, for the change at `unreadable_at`. Naming one that nobody
+    /// named yet counts against whoever sent it and always against `who` too:
+    /// that they may start a group for an earlier one pays for no other.
+    /// Whoever `asks` may start a group for the one they named, should nobody
+    /// add them. Says how many seconds are missing where they complained too
+    /// often.
+    async fn complain(
+        &self,
+        community: &CommunityService,
+        group: u64,
+        who: &PublicKey,
+        paid: Paid,
+        unreadable_at: Option<u64>,
+        tx: &mut sqlx::PgConnection,
+    ) -> Result<Result<(), f64>, ServerError> {
+        let me = who.as_bytes().as_slice();
+        let named: Option<Vec<u8>> = match unreadable_at {
+            None => None,
+            Some(at) => {
+                sqlx::query_scalar(
+                    "SELECT identity FROM commit_senders
+                     WHERE space = $1 AND group_name = $2 AND epoch = $3 AND NOT complained_of
+                         AND identity <> $4",
+                )
+                .bind(sp(community))
+                .bind(i(group))
+                .bind(i(at))
+                .bind(me)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+        };
+        let costs = match paid {
+            Paid::Asks => named.is_some(),
+            Paid::ByClaim { .. } => false,
+            Paid::Nothing => !self.start_paid(community, group, me, true, tx).await?,
+        };
+        if costs {
+            let (_, complaints) = self.standing(community, group, me, tx).await?;
+            let over = complaints - (COMPLAINTS_AT_ONCE - 1.0) * COMPLAINT_EVERY;
+            if over > 0.0 {
+                return Ok(Err(over));
+            }
+            self.count_against(community, group, me, (0.0, COMPLAINT_EVERY), tx)
+                .await?;
+        }
+        let counts = costs || matches!(paid, Paid::ByClaim { complains: true });
+        if let (Some(at), Some(sender)) = (unreadable_at, named.filter(|_| counts)) {
+            sqlx::query(
+                "UPDATE commit_senders SET complained_of = true, start_by = $4
+                 WHERE space = $1 AND group_name = $2 AND epoch = $3",
+            )
+            .bind(sp(community))
+            .bind(i(group))
+            .bind(i(at))
+            .bind(matches!(paid, Paid::Asks).then_some(me))
+            .execute(&mut *tx)
+            .await?;
+            self.count_against(community, group, &sender, (COMPLAINT_EVERY, 0.0), tx)
+                .await?;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Whether `who` may start another group in the place of the one that
+    /// stands for what they asked to be added anew for; if they do so now
+    /// (`uses`), not a second time.
+    async fn start_paid(
+        &self,
+        community: &CommunityService,
+        group: u64,
+        who: &[u8],
+        uses: bool,
+        tx: &mut sqlx::PgConnection,
+    ) -> Result<bool, ServerError> {
+        let found: Vec<bool> = sqlx::query_scalar(
+            "UPDATE commit_senders SET start_by = CASE WHEN $4 THEN NULL ELSE start_by END
+             WHERE space = $1 AND group_name = $2 AND start_by = $3
+                 AND epoch >= (SELECT start_epoch FROM groups WHERE space = $1 AND channel = $2)
+             RETURNING true",
+        )
+        .bind(sp(community))
+        .bind(i(group))
+        .bind(who)
+        .bind(uses)
+        .fetch_all(tx)
+        .await?;
+        Ok(!found.is_empty())
+    }
+
+    /// The counted claim to start `group` again that was taken last.
+    async fn start_claimed(
+        &self,
+        community: &CommunityService,
+        group: u64,
+        tx: &mut sqlx::PgConnection,
+    ) -> Result<Option<Claim>, ServerError> {
+        let claimed: Option<(Vec<u8>, i64, bool)> = sqlx::query_as(
+            "SELECT device_key, expires_at, complains FROM commit_leases
+             WHERE space = $1 AND group_name = $2 AND counted",
+        )
+        .bind(sp(community))
+        .bind(i(group))
+        .fetch_optional(tx)
+        .await?;
+        let now = crate::gateway::now_seconds() as f64;
+        Ok(claimed.map(|(device, until, complains)| Claim {
+            device,
+            complains,
+            left: until as f64 - now,
+        }))
+    }
+
+    /// Whether a change to a large group may be ordered: one that
+    /// `starts` another counts as a complaint; any other only where others
+    /// said they couldn't read those before.
+    async fn weigh_commit(
+        &self,
+        community: &CommunityService,
+        session: &Session,
+        (group, head): (u64, u64),
+        starts: bool,
+        c: &pb::SubmitCommit,
+        tx: &mut sqlx::PgConnection,
+    ) -> Result<(), Failure> {
+        let claim = self.start_claimed(community, group, tx).await?;
+        let mine = |c: &Claim| c.device == session.device.as_bytes();
+        let another = claim.as_ref().filter(|c| c.left > 0.0 && !mine(c));
+        if starts {
+            let paid = match claim.as_ref().filter(|c| mine(c)) {
+                Some(claim) => Paid::ByClaim {
+                    complains: claim.complains,
+                },
+                None => Paid::Nothing,
+            };
+            let who = &session.identity;
+            self.complain(community, group, who, paid, c.unreadable_at, tx)
+                .await?
+                .map_err(not_yet)?;
+            // Whoever was about to start one has no use for the claim now.
+            let holder = another.and_then(|c| PublicKey::from_bytes(&c.device).ok());
+            let holder = holder.and_then(|device| {
+                let readers = community.group(group)?.readers;
+                readers.devices.get(&device).copied()
+            });
+            if let Some(holder) = holder {
+                let less = (0.0, -COMPLAINT_EVERY);
+                self.count_against(community, group, holder.as_bytes(), less, tx)
+                    .await?;
+            }
+            return Ok(());
+        }
+        let me = session.identity.as_bytes().as_slice();
+        let since = unfollowed(community, group, head, c, tx).await?;
+        let (faults, _) = self.standing(community, group, me, tx).await?;
+        let most = |n: f64| (COMPLAINTS_AT_ONCE - 1.0 + n) * COMPLAINT_EVERY;
+        let left = since.as_ref().map(|s| match s.takes {
+            true => LEFT_UNREMOVED - s.since,
+            false => LEFT_UNFOLLOWED - s.since,
+        });
+        if let Some(claim) = another {
+            let removes = since.as_ref().is_some_and(|s| s.takes);
+            // It ends what somebody is making for everybody, which counts.
+            if removes && faults <= most(FAULTS_FOLLOWING) {
+                self.count_against(community, group, me, (COMPLAINT_EVERY, 0.0), tx)
+                    .await?;
+                return Ok(());
+            }
+            return Err(not_yet(claim.left));
+        }
+        let over = match left {
+            None => faults - most(0.0),
+            Some(left) => (faults - most(FAULTS_FOLLOWING)).min(left),
+        };
+        if over > 0.0 {
+            return Err(not_yet(over));
+        }
         Ok(())
     }
 
@@ -1402,8 +1933,8 @@ impl Delivery {
         // Instead of one noted before the server went back to an older backup.
         sqlx::query(
             "INSERT INTO commit_senders (space, group_name, epoch, identity) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (space, group_name, epoch)
-             DO UPDATE SET identity = EXCLUDED.identity, sent_at = EXCLUDED.sent_at",
+             ON CONFLICT (space, group_name, epoch) DO UPDATE SET identity = EXCLUDED.identity,
+                 sent_at = EXCLUDED.sent_at, complained_of = false, start_by = NULL",
         )
         .bind(sp(community))
         .bind(i(group))
@@ -1476,41 +2007,29 @@ impl Delivery {
         };
         let (frame_group, frame_epoch) =
             moose_core::encryption::commit_frame(&c.commit).ok_or_else(wrong_frame)?;
-        let kind = Kind::of(c.call);
-        let (frame_name, frame_start) = kind.parse(&frame_group).ok_or_else(wrong_frame)?;
+        let (frame_name, frame_start) =
+            moose_core::encryption::parse_group_id(&frame_group).ok_or_else(wrong_frame)?;
         if frame_start.checked_add(frame_epoch) != Some(c.epoch) {
             return Err(wrong_frame());
         }
         community.catch_up().await?;
-        // A channel group's commit names the group, which must hold the
-        // channel its sender sends in now; a call group is its channel's.
-        let group = match kind {
-            Kind::Call => c.channel,
-            Kind::Channel => {
-                let Some(group) = named_group(community, c.channel, c.group) else {
-                    return Err(wrong_frame());
-                };
-                if community.group_of(c.channel) != Some(group) {
-                    return Err(ApiError::new(
-                        ErrorCode::StaleHead,
-                        "That channel's encryption moved to another group. The app will catch up and try again.",
-                    )
-                    .into());
-                }
-                group
-            }
+        // It names the group, which must hold the channel its sender sends in now.
+        let Some(group) = named_group(community, c.channel, c.group) else {
+            return Err(wrong_frame());
         };
+        if community.group_of(c.channel) != Some(group) {
+            return Err(ApiError::new(
+                ErrorCode::StaleHead,
+                "That channel's encryption moved to another group. The app will catch up and try again.",
+            )
+            .into());
+        }
         if frame_name != group {
             return Err(wrong_frame());
         }
         // A member who may not send (timed out, or read-only) can't move
-        // the channel's group either; one who may not join the call can't
-        // move its group.
-        let permitted = match kind {
-            Kind::Channel => self.may_send(community, session, c.channel, now).await,
-            Kind::Call => may_join_call(community, session, c.channel, now).await,
-        };
-        if !permitted {
+        // the channel's group either.
+        if !self.may_send(community, session, c.channel, now).await {
             return Err(ApiError::not_permitted().into());
         }
         let log_head = community.head().await.map_or(0, |h| h.sequence);
@@ -1523,19 +2042,7 @@ impl Delivery {
         }
         let _turn = self.turn(community).await;
         let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        let row = match kind {
-            Kind::Channel => group_state(community, &mut tx, group, "FOR UPDATE").await?,
-            Kind::Call => sqlx::query_as::<_, (i64, i64, i64)>(
-                "SELECT epoch, head_sequence, start_epoch FROM call_groups
-                 WHERE space = $2 AND channel = $1 FOR UPDATE",
-            )
-            .bind(i(group))
-            .bind(sp(community))
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(ServerError::from)?
-            .map(|(e, h, s)| (u(e), u(h), u(s))),
-        };
+        let row = group_state(community, &mut tx, group, "FOR UPDATE").await?;
         let (epoch, head, start) = row.unwrap_or_default();
         if c.epoch != epoch {
             return Err(stale_epoch(epoch).into());
@@ -1555,29 +2062,26 @@ impl Delivery {
             )
             .into());
         }
-        if kind == Kind::Channel && is_paced(community, group) {
+        if is_paced(community, group) {
             let follows =
                 !replaces && follows_log(community, session, group, head, c, &mut tx).await?;
             let starts = (start, replaces.then_some(frame_start));
             self.pace_commit(community, session, group, starts, follows, &mut tx)
                 .await?;
+        } else if head > 0 {
+            // At 0 no group stands that this would take the place of.
+            self.weigh_commit(community, session, (group, head), replaces, c, &mut tx)
+                .await?;
         }
         // Charged only once the commit will be stored, so commits that lose
         // a race, or come too soon, cost nothing.
         self.charge(session, c.commit.len() + c.welcome.len() + c.tree.len())?;
-        // A call group's row also says when it last moved, so a call read
-        // as ended before this commit never ends the group it carries.
-        let moved = match kind {
-            Kind::Channel => "",
-            Kind::Call => ", updated_at = clock_timestamp()",
-        };
-        let stamp: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO {groups} (space, channel, epoch, head_sequence, start_epoch) VALUES ($5, $1, $2, $3, $4)
+        let stamp: String = sqlx::query_scalar(
+            "INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($5, $1, $2, $3, $4)
              ON CONFLICT (space, channel) DO UPDATE SET epoch = EXCLUDED.epoch,
-                 head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch{moved}
+                 head_sequence = EXCLUDED.head_sequence, start_epoch = EXCLUDED.start_epoch
              RETURNING pg_current_xact_id()::text",
-            groups = kind.groups()
-        )))
+        )
         .bind(i(group))
         .bind(i(epoch + 1))
         .bind(i(c.head_sequence))
@@ -1588,10 +2092,9 @@ impl Delivery {
         .map_err(ServerError::from)?;
         let welcome = (!c.welcome.is_empty()).then_some(c.welcome.as_slice());
         let tree = welcome.and((!c.tree.is_empty()).then_some(c.tree.as_slice()));
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO {} (space, channel, epoch, commit, welcome, head_sequence, tree) VALUES ($6, $1, $2, $3, $4, $5, $7)",
-            kind.commits()
-        )))
+        sqlx::query(
+            "INSERT INTO group_commits (space, channel, epoch, commit, welcome, head_sequence, tree) VALUES ($6, $1, $2, $3, $4, $5, $7)",
+        )
         .bind(i(group))
         .bind(i(epoch))
         .bind(&c.commit)
@@ -1613,51 +2116,42 @@ impl Delivery {
                 ServerError::from(e).into()
             }
         })?;
-        if kind == Kind::Channel {
-            self.note_sender(
-                community,
-                session,
-                (group, epoch),
-                replaces.then_some(start),
-                &mut tx,
-            )
-            .await?;
-            self.record_segments(
-                community,
-                &mut tx,
-                group,
-                epoch,
-                start,
-                frame_start,
-                c.head_sequence,
-            )
-            .await?;
-            // The change it carried is done: whoever held it, holds it no more.
-            sqlx::query("DELETE FROM commit_leases WHERE space = $1 AND group_name = $2")
-                .bind(sp(community))
-                .bind(i(group))
-                .execute(&mut *tx)
-                .await
-                .map_err(ServerError::from)?;
-        }
+        self.note_sender(
+            community,
+            session,
+            (group, epoch),
+            replaces.then_some(start),
+            &mut tx,
+        )
+        .await?;
+        self.record_segments(
+            community,
+            &mut tx,
+            group,
+            epoch,
+            start,
+            frame_start,
+            c.head_sequence,
+        )
+        .await?;
+        // The change it carried is done: whoever held it, holds it no more.
+        sqlx::query("DELETE FROM commit_leases WHERE space = $1 AND group_name = $2")
+            .bind(sp(community))
+            .bind(i(group))
+            .execute(&mut *tx)
+            .await
+            .map_err(ServerError::from)?;
         let committed = tx.commit().await;
         let event = pb::CommitOrdered {
             channel: c.channel,
             epoch,
             head_sequence: c.head_sequence,
             has_welcome: welcome.is_some(),
-            call: c.call,
-            group: if kind == Kind::Channel { group } else { 0 },
+            group,
         };
-        let readers = match kind {
-            Kind::Channel => community.group(group).map(|g| g.readers),
-            Kind::Call => community.readers(c.channel),
-        };
+        let readers = community.group(group).map(|g| g.readers);
         let mut told = None;
-        if let Some(mut readers) = readers {
-            if kind == Kind::Call {
-                readers = call_audience(community, readers, c.channel, now).await;
-            }
+        if let Some(readers) = readers {
             told = Some(Outgoing::to_readers(
                 community.space(),
                 &readers,
@@ -1665,7 +2159,6 @@ impl Delivery {
             ));
         }
         let there = Row::Commit {
-            kind,
             space: sp(community),
             group: i(group),
             epoch: i(epoch),
@@ -1674,9 +2167,7 @@ impl Delivery {
         let (events, service) = (self.events.clone(), community.handle());
         let head = c.head_sequence;
         let tell = async move {
-            if kind == Kind::Channel
-                && let Some(service) = service
-            {
+            if let Some(service) = service {
                 service.committed(group, head);
             }
             if let Some(told) = told {
@@ -1803,6 +2294,18 @@ impl Delivery {
                     format!("Slow down. Try again {}.", wait::after(wait)),
                 )
             })?;
+        if let Some(at) = a.unreadable_at
+            && !is_paced(community, a.group)
+        {
+            let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+            group_state(community, &mut tx, a.group, "FOR UPDATE").await?;
+            // Past their own complaints they ask all the same, of nobody.
+            let who = &session.identity;
+            let _ = self
+                .complain(community, a.group, who, Paid::Asks, Some(at), &mut tx)
+                .await?;
+            tx.commit().await.map_err(ServerError::from)?;
+        }
         community
             .announce_to_add_anew(a.group, &session.device)
             .await;
@@ -1843,9 +2346,11 @@ impl Delivery {
             .into());
         }
         let restarts = c.restart_at != 0;
-        let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
-        let committed = group_state(community, &mut conn, c.group, "").await?;
-        drop(conn);
+        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
+        // In a large group it counts as what it is for ([`Delivery::complain`]).
+        let counts = restarts && !is_paced(community, c.group);
+        let lock = if counts { "FOR UPDATE" } else { "" };
+        let committed = group_state(community, &mut tx, c.group, lock).await?;
         if restarts {
             let epoch = committed.map_or(0, |(epoch, _, _)| epoch);
             if epoch != c.restart_at {
@@ -1859,19 +2364,49 @@ impl Delivery {
             )
             .into());
         }
-        let expires_at = now + COMMIT_LEASE_SECONDS;
+        let counts = counts && committed.is_some_and(|(_, head, _)| head > 0);
+        let lasts = match counts {
+            true => start_lease_seconds(view.readers.devices.len()),
+            false => COMMIT_LEASE_SECONDS,
+        };
+        let expires_at = now + lasts;
+        let me = session.identity.as_bytes().as_slice();
+        // They may start one for a change they named before.
+        let paid = counts
+            && self
+                .start_paid(community, c.group, me, false, &mut tx)
+                .await?;
+        if counts {
+            let (_, complaints) = self.standing(community, c.group, me, &mut tx).await?;
+            let held = self.start_claimed(community, c.group, &mut tx).await?;
+            let mine = |c: Claim| c.left > 0.0 && c.device == session.device.as_bytes();
+            if complaints > (COMPLAINTS_AT_ONCE - 1.0) * COMPLAINT_EVERY
+                && !held.is_some_and(mine)
+                && !paid
+            {
+                // Somebody else's to start.
+                return Ok(pb::CommitLease {
+                    expires_at: now + COMMIT_LEASE_SECONDS,
+                    other: true,
+                });
+            }
+        }
         // Taken when none is held or the holder's lapsed. The holder asking
         // again keeps its lease as it is, and one whose lease lapsed waits
         // out one more lease while other devices take their turn: so no
-        // device can hold a change for good.
+        // device can hold a change for good. A counted one takes the place of
+        // one that costs nothing.
         let taken: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO commit_leases (space, group_name, head_sequence, device_key, expires_at)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO commit_leases (space, group_name, head_sequence, device_key, expires_at,
+                 counted, complains)
+             VALUES ($1, $2, $3, $4, $5, $8, $9)
              ON CONFLICT (space, group_name) DO UPDATE SET head_sequence = EXCLUDED.head_sequence,
-                 device_key = EXCLUDED.device_key, expires_at = EXCLUDED.expires_at
-             WHERE commit_leases.expires_at <= $6
-                 AND (commit_leases.device_key <> EXCLUDED.device_key
-                      OR commit_leases.expires_at <= $6 - $7)
+                 device_key = EXCLUDED.device_key, expires_at = EXCLUDED.expires_at,
+                 counted = EXCLUDED.counted, complains = EXCLUDED.complains
+             WHERE (EXCLUDED.counted AND NOT commit_leases.counted)
+                 OR (commit_leases.expires_at <= $6
+                     AND (commit_leases.device_key <> EXCLUDED.device_key
+                          OR commit_leases.expires_at <= $6 - $7))
              RETURNING expires_at",
         )
         .bind(sp(community))
@@ -1881,9 +2416,19 @@ impl Delivery {
         .bind(i(expires_at))
         .bind(i(now))
         .bind(i(COMMIT_LEASE_SECONDS))
-        .fetch_optional(&self.pool)
+        .bind(counts)
+        .bind(counts && !paid)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
+        if taken.is_some()
+            && counts
+            && !(self.start_paid(community, c.group, me, true, &mut tx)).await?
+        {
+            self.count_against(community, c.group, me, (0.0, COMPLAINT_EVERY), &mut tx)
+                .await?;
+        }
+        tx.commit().await.map_err(ServerError::from)?;
         if taken.is_some() {
             return Ok(pb::CommitLease {
                 expires_at,
@@ -2001,24 +2546,34 @@ impl Delivery {
         community: &CommunityService,
         session: &Session,
         g: &pb::GetCommits,
-        now: u64,
     ) -> Result<pb::Commits, Failure> {
-        let kind = Kind::of(g.call);
-        let (group, channel) = self
-            .fetch_target(community, session, kind, g.channel, g.group, now)
-            .await?;
+        let (group, channel) = fetch_target(community, session, g.channel, g.group)?;
         let limit = page_limit(g.limit);
+        // Read before the commits, and none taken from after it: a commit
+        // ordered in between would else be missing from a page that names the
+        // step behind it, as if the group had been given up.
+        let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
+        let mut state = group_state(community, &mut conn, group, "").await?;
+        drop(conn);
+        // Left behind, unless another process stored the entry that moved a
+        // channel on and this one hasn't heard yet.
+        if matches!(state, Some((_, 0, _))) && community.shares_groups() {
+            community.hear_others().await?;
+            let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
+            state = group_state(community, &mut conn, group, "").await?;
+        }
         // The page is chosen by size before any commit is read, so a reply
         // never holds more than its 4 MiB (or its one commit) in memory.
-        let sizes: Vec<(i64, i32)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT epoch, octet_length(commit) FROM {}
-             WHERE space = $4 AND channel = $1 AND epoch >= $2 ORDER BY epoch LIMIT $3",
-            kind.commits()
-        )))
+        let sizes: Vec<(i64, i32)> = sqlx::query_as(
+            "SELECT epoch, octet_length(commit) FROM group_commits
+             WHERE space = $4 AND channel = $1 AND epoch >= $2 AND epoch < $5
+             ORDER BY epoch LIMIT $3",
+        )
         .bind(i(group))
         .bind(i(g.from_epoch))
         .bind(i64::from(limit))
         .bind(sp(community))
+        .bind(state.map_or(i64::MAX, |(epoch, ..)| i(epoch)))
         .fetch_all(&self.pool)
         .await
         .map_err(ServerError::from)?;
@@ -2032,11 +2587,10 @@ impl Delivery {
             last = Some(*epoch);
         }
         let rows = match (sizes.first(), last) {
-            (Some(&(first, _)), Some(last)) => sqlx::query(sqlx::AssertSqlSafe(format!(
-                "SELECT epoch, commit, welcome IS NOT NULL, head_sequence FROM {}
+            (Some(&(first, _)), Some(last)) => sqlx::query(
+                "SELECT epoch, commit, welcome IS NOT NULL, head_sequence FROM group_commits
                  WHERE space = $4 AND channel = $1 AND epoch BETWEEN $2 AND $3 ORDER BY epoch",
-                kind.commits()
-            )))
+            )
             .bind(i(group))
             .bind(first)
             .bind(last)
@@ -2046,52 +2600,23 @@ impl Delivery {
             .map_err(ServerError::from)?,
             _ => Vec::new(),
         };
-        let state = match kind {
-            Kind::Channel => {
-                let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
-                let state = group_state(community, &mut conn, group, "").await?;
-                drop(conn);
-                match state {
-                    // Left behind, unless another process stored the entry
-                    // that moved a channel on and this one hasn't heard yet.
-                    Some((_, 0, _)) if community.shares_groups() => {
-                        community.hear_others().await?;
-                        let mut conn = self.pool.acquire().await.map_err(ServerError::from)?;
-                        group_state(community, &mut conn, group, "").await?
-                    }
-                    state => state,
-                }
-            }
-            Kind::Call => sqlx::query_as::<_, (i64, i64, i64)>(
-                "SELECT epoch, head_sequence, start_epoch FROM call_groups
-                 WHERE space = $2 AND channel = $1",
+        let (epoch, head_sequence, start) = state.unwrap_or_default();
+        let mut senders = match (rows.first(), rows.last()) {
+            // Told to all who may read there, as only those a change breaks
+            // the group for know that it did.
+            (Some(first), Some(last)) => sqlx::query_as::<_, (i64, Vec<u8>)>(
+                "SELECT epoch, identity FROM commit_senders
+                     WHERE space = $1 AND group_name = $2 AND epoch BETWEEN $3 AND $4",
             )
-            .bind(i(group))
             .bind(sp(community))
-            .fetch_optional(&self.pool)
+            .bind(i(group))
+            .bind(first.get::<i64, _>(0))
+            .bind(last.get::<i64, _>(0))
+            .fetch_all(&self.pool)
             .await
             .map_err(ServerError::from)?
-            .map(|(e, h, s)| (u(e), u(h), u(s))),
-        };
-        let (epoch, head_sequence, start) = state.unwrap_or_default();
-        let mut senders = match (kind, rows.first(), rows.last()) {
-            (Kind::Channel, Some(first), Some(last))
-                if removes_members(community, session).await =>
-            {
-                sqlx::query_as::<_, (i64, Vec<u8>)>(
-                    "SELECT epoch, identity FROM commit_senders
-                     WHERE space = $1 AND group_name = $2 AND epoch BETWEEN $3 AND $4",
-                )
-                .bind(sp(community))
-                .bind(i(group))
-                .bind(first.get::<i64, _>(0))
-                .bind(last.get::<i64, _>(0))
-                .fetch_all(&self.pool)
-                .await
-                .map_err(ServerError::from)?
-                .into_iter()
-                .collect()
-            }
+            .into_iter()
+            .collect(),
             _ => std::collections::BTreeMap::new(),
         };
         let commits = rows
@@ -2102,8 +2627,7 @@ impl Delivery {
                 commit: r.get(1),
                 head_sequence: u(r.get(3)),
                 has_welcome: r.get(2),
-                call: g.call,
-                group: if kind == Kind::Channel { group } else { 0 },
+                group,
                 sent_by: senders.remove(&r.get(0)).unwrap_or_default(),
             })
             .collect();
@@ -2111,12 +2635,8 @@ impl Delivery {
             commits,
             epoch,
             head_sequence,
-            newest_change: match kind {
-                Kind::Channel => community.group(group).map_or(0, |v| v.newest),
-                Kind::Call => 0,
-            },
+            newest_change: community.group(group).map_or(0, |v| v.newest),
             start,
-            paced: kind == Kind::Channel && is_paced(community, group),
         })
     }
 
@@ -2127,16 +2647,11 @@ impl Delivery {
         community: &CommunityService,
         session: &Session,
         w: &pb::GetWelcome,
-        now: u64,
     ) -> Result<pb::Welcome, Failure> {
-        let kind = Kind::of(w.call);
-        let (group, _) = self
-            .fetch_target(community, session, kind, w.channel, w.group, now)
-            .await?;
-        let row: Option<WelcomeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT welcome, tree FROM {} WHERE space = $3 AND channel = $1 AND epoch = $2",
-            kind.commits()
-        )))
+        let (group, _) = fetch_target(community, session, w.channel, w.group)?;
+        let row: Option<WelcomeRow> = sqlx::query_as(
+            "SELECT welcome, tree FROM group_commits WHERE space = $3 AND channel = $1 AND epoch = $2",
+        )
         .bind(i(group))
         .bind(i(w.epoch))
         .bind(sp(community))
@@ -2237,38 +2752,71 @@ impl Delivery {
                 .contains(Permissions::SEND_MESSAGES)
     }
 
-    /// The group a fetch names, and a channel of it, if the asker may read
-    /// its commits: a reader of its channels for a group of text channels,
-    /// one who may join the call for a call group.
-    async fn fetch_target(
+    /// Passes what `session`'s device tells others in a call about its keys on to
+    /// each it names that may be in the call. Names those that it didn't, as the
+    /// member sent them, or all, as much as one member may for now.
+    pub async fn pass_call_keys(
         &self,
         community: &CommunityService,
         session: &Session,
-        kind: Kind,
-        channel: u64,
-        group: u64,
+        sent: &pb::SendCallKeys,
         now: u64,
-    ) -> Result<(u64, u64), Failure> {
-        let refused = || Failure::from(ApiError::not_permitted());
-        match kind {
-            Kind::Channel => {
-                let group = named_group(community, channel, group).ok_or_else(refused)?;
-                let view = community.group(group).ok_or_else(refused)?;
-                if !view.readers.devices.contains_key(&session.device) {
-                    return Err(refused());
-                }
-                let channel = if view.channels.contains(&channel) {
-                    channel
-                } else {
-                    *view.channels.first().ok_or_else(refused)?
-                };
-                Ok((group, channel))
+    ) -> Result<pb::CallKeysSent, Failure> {
+        let mut messages = std::collections::BTreeMap::new();
+        for one in &sent.to {
+            let device = PublicKey::from_bytes(&one.device).map_err(|_| ApiError::malformed())?;
+            let fits = (1..=moose_core::call_keys::MESSAGE_MOST).contains(&one.message.len());
+            if !fits || messages.insert(device, &one.message).is_some() {
+                return Err(ApiError::malformed().into());
             }
-            Kind::Call if may_join_call(community, session, channel, now).await => {
-                Ok((channel, channel))
-            }
-            Kind::Call => Err(refused()),
         }
+        if messages.len() > moose_core::call_keys::REQUEST_MOST {
+            return Err(ApiError::malformed().into());
+        }
+        if !may_join_call(community, session, sent.channel, now).await {
+            return Err(ApiError::not_permitted().into());
+        }
+        let readers = community.readers(sent.channel);
+        let readers = readers.map_or_else(Default::default, |r| r.devices);
+        messages.retain(|device, _| *device != session.device && readers.contains_key(device));
+        let members = messages.keys().map(|device| readers[device]);
+        let members: std::collections::BTreeSet<PublicKey> = members.collect();
+        let mut allowed = std::collections::BTreeSet::new();
+        for member in members {
+            let may = community.channel_permissions(&member, sent.channel, now);
+            if crate::calls::entitled(may.await) {
+                allowed.insert(member);
+            }
+        }
+        messages.retain(|device, _| allowed.contains(&readers[device]));
+        let (at, member) = (std::time::Instant::now(), session.identity);
+        let (mut later, mut wait) = (vec![], 0);
+        let mut each = std::collections::BTreeMap::new();
+        for (device, message) in messages {
+            // By device first: what one sends too much takes nothing from the others.
+            let taken = (self.call_keys_of.take(&(session.device, device), at))
+                .and_then(|()| self.call_keys_to.take(&(member, device), at))
+                .and_then(|()| self.call_keys.take(&member, at));
+            if let Err(seconds) = taken {
+                later.push(device.to_vec());
+                wait = wait.max(seconds);
+                continue;
+            }
+            let event = pb::event::Event::CallKeys(pb::CallKeysFrom {
+                channel: sent.channel,
+                identity: session.identity.to_vec(),
+                device: session.device.to_vec(),
+                message: message.clone(),
+            });
+            each.insert(device, event);
+        }
+        if !each.is_empty() {
+            self.events.send(Outgoing::to_each(community.space(), each));
+        }
+        Ok(pb::CallKeysSent {
+            later,
+            wait_ms: u32::try_from(wait.saturating_mul(1000)).unwrap_or(u32::MAX),
+        })
     }
 
     /// Stores and forwards a sealed message at the group's current epoch.
@@ -2660,7 +3208,7 @@ impl Delivery {
                 Relay::Refused => return Err(ApiError::not_permitted().into()),
             }
         }
-        let mut freed = Vec::new();
+        let (mut freed, mut lost) = (Vec::new(), false);
         let deleted = if m.deletes.is_empty() {
             Vec::new()
         } else {
@@ -2685,7 +3233,10 @@ impl Delivery {
                 Sender::Sealed(_) => Own::Sealed,
             };
             let gone = delete_own(&mut tx, sp(community), i(m.channel), &m.deletes, own).await?;
-            if gone.now == 0 {
+            lost = gone.lost;
+            // One of what a failover lost shows as little as a control
+            // message, for which reading is enough too.
+            if gone.now == 0 && !lost {
                 match (sender, &paid) {
                     (Sender::Signed(session), _) => {
                         if !self.may_send(community, session, m.channel, now).await {
@@ -2796,7 +3347,7 @@ impl Delivery {
         }
         match (sender, &paid) {
             (Sender::Signed(session), _) => {
-                if m.control && community.timed_out(&session.identity, now).await {
+                if (m.control || lost) && community.timed_out(&session.identity, now).await {
                     self.charge_timed_out(session, m.envelope.len())?;
                 }
                 self.charge(session, m.envelope.len())?;
@@ -2820,6 +3371,7 @@ impl Delivery {
             pins: m.pins,
             replies: 0,
             last_reply_at: 0,
+            last_reply: 0,
             deletion: !m.deletes.is_empty(),
             deleted_hash: Vec::new(),
         };
@@ -2844,6 +3396,9 @@ impl Delivery {
         let committed = tx.commit().await;
         self.once_stored(committed, Stamp::given(stamp), there, after.told())
             .await?;
+        if lost {
+            return Err(crate::takeovers::was_lost().into());
+        }
         let accepted = pb::MessageAccepted {
             id: u(id),
             server_time: now,
@@ -2952,6 +3507,26 @@ impl Delivery {
                 .filter(|id| !left.contains(id))
                 .map(u)
                 .collect();
+            // Refused the first time too, though it was stored.
+            let tags = m.deletes.iter();
+            let tags: Vec<Vec<u8>> = tags
+                .map(|d| moose_core::deletion::tag(&d.secret).to_vec())
+                .collect();
+            let lost: i64 = sqlx::query_scalar(concat!(
+                "SELECT count(*) FROM unnest($3::bytea[]) AS t(tag)
+                 WHERE EXISTS (SELECT 1 FROM deleted_sends WHERE space = $1 AND mark = ",
+                crate::aside::lost_mark!("$2::bigint", "t.tag"),
+                ")"
+            ))
+            .bind(sp(community))
+            .bind(i(m.channel))
+            .bind(&tags)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(ServerError::from)?;
+            if lost == tags.len() as i64 {
+                return Err(crate::takeovers::was_lost().into());
+            }
         }
         Ok(Some(pb::MessageAccepted {
             id: u(row.get(0)),
@@ -2964,7 +3539,7 @@ impl Delivery {
     /// thread, its pin lists, or the ids asked for, as `h` says; or its
     /// deletions, in any thread, after `after`, oldest first. Each
     /// carries the count and newest time of the replies in the thread it
-    /// roots.
+    /// roots. By activity, a page is found first ([`Self::last_answered`]).
     pub async fn history(
         &self,
         community: &CommunityService,
@@ -2978,7 +3553,19 @@ impl Delivery {
             return Err(ApiError::not_permitted().into());
         }
         let before = if h.before == 0 { i64::MAX } else { i(h.before) };
-        let ids: Vec<i64> = h.ids.iter().map(|&id| i(id)).collect();
+        let mut ids: Vec<i64> = h.ids.iter().map(|&id| i(id)).collect();
+        let mut next = 0;
+        if h.by_activity {
+            (ids, next) = self
+                .last_answered(community, i(h.channel), before, page_limit(h.limit))
+                .await?;
+            if ids.is_empty() {
+                return Ok(pb::Messages {
+                    next,
+                    ..Default::default()
+                });
+            }
+        }
         // One plain filter per mode, so each reads its own index: the ids
         // asked for (`before` ignored), the deletions, the pin lists, one thread (`thread
         // <> 0` lets the planner read the partial index), or the channel.
@@ -2992,10 +3579,11 @@ impl Delivery {
                     "SELECT m.id, m.sender_device, m.epoch,
                             CASE WHEN m.deleted_hash IS NULL THEN m.envelope ELSE '' END,
                             m.server_time, m.control, m.thread, m.pins, r.replies, r.last_reply_at,
-                            m.deletes IS NOT NULL, m.deleted_hash
+                            m.deletes IS NOT NULL, m.deleted_hash, r.last_reply
                      FROM messages m
                      LEFT JOIN LATERAL (
-                         SELECT count(*) AS replies, max(t.server_time) AS last_reply_at
+                         SELECT count(*) AS replies, max(t.server_time) AS last_reply_at,
+                                max(t.id) AS last_reply
                          FROM messages t
                          WHERE t.space = m.space AND t.channel = m.channel
                            AND t.thread = m.id AND t.thread <> 0
@@ -3025,7 +3613,12 @@ impl Delivery {
         }
         let mut control_apart = false;
         let before = if h.deletions { i(h.after) } else { before };
-        let query = if h.deletions {
+        let query = if h.by_activity {
+            history_sql!(
+                "m.id = ANY($5) AND m.thread = 0
+                 ORDER BY greatest(m.id, r.last_reply) DESC"
+            )
+        } else if h.deletions {
             // Ascending, so a device reads on from where it left off.
             history_sql!("m.deletes IS NOT NULL AND m.id > $2 ORDER BY m.id")
         } else if !ids.is_empty() {
@@ -3069,10 +3662,68 @@ impl Delivery {
                     last_reply_at: r.get::<Option<i64>, _>(9).map_or(0, u),
                     deletion: r.get(10),
                     deleted_hash: r.get::<Option<Vec<u8>>, _>(11).unwrap_or_default(),
+                    last_reply: r.get::<Option<i64>, _>(12).map_or(0, u),
                 })
                 .collect(),
             control_apart,
+            next,
         })
+    }
+
+    /// The messages outside threads that were last answered, or sent where
+    /// they weren't, before message `before`: up to `count`, the latest
+    /// first, and where to go on (0: nowhere). It looks through
+    /// [`LOOKED_THROUGH`] messages at most: a long thread lies between the
+    /// posts, whose later replies stand for all before them.
+    async fn last_answered(
+        &self,
+        community: &CommunityService,
+        channel: i64,
+        before: i64,
+        count: u32,
+    ) -> Result<(Vec<i64>, u64), Failure> {
+        let rows = sqlx::query(
+            "WITH seen AS (
+                 SELECT id, CASE WHEN thread <> 0 THEN thread ELSE id END AS root,
+                        NOT control AND NOT pins AND deletes IS NULL AND deleted_hash IS NULL AS counts
+                 FROM messages
+                 WHERE space = $1 AND channel = $2 AND id < $3
+                 ORDER BY id DESC LIMIT $4
+             )
+             SELECT s.id, s.root FROM seen s
+             WHERE s.counts AND NOT EXISTS (
+                 SELECT 1 FROM messages n
+                 WHERE n.space = $1 AND n.channel = $2 AND n.thread = s.root AND n.thread <> 0
+                   AND n.id > s.id AND n.deletes IS NULL AND n.deleted_hash IS NULL)
+             UNION ALL
+             SELECT min(id), NULL FROM seen HAVING count(*) = $4
+             ORDER BY 1 DESC LIMIT $5",
+        )
+        .bind(sp(community))
+        .bind(channel)
+        .bind(before)
+        .bind(LOOKED_THROUGH)
+        .bind(i64::from(count) + 1)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(ServerError::from)?;
+        let found: Vec<(i64, i64)> = rows
+            .iter()
+            .filter_map(|r| Some((r.get(0), r.get::<Option<i64>, _>(1)?)))
+            .collect();
+        let page = found.len().min(count as usize);
+        let next = if found.len() > page {
+            found[page - 1].0
+        } else {
+            // The end of what was looked through, where there may be more.
+            rows.iter()
+                .find(|r| r.get::<Option<i64>, _>(1).is_none())
+                .map_or(0, |r| r.get(0))
+        };
+        Ok((
+            found[..page].iter().map(|(_, root)| *root).collect(),
+            u(next),
+        ))
     }
 
     /// Lets one reader claim the answer to a keyring request.
@@ -3138,11 +3789,9 @@ impl Delivery {
         .execute(&self.pool)
         .await?;
         sqlx::query(
-            // By the day they were claimed on, so one more than the commits;
-            // those for calls, where the call's end took none (calls.rs,
-            // `end_call_group`), once that day and the next are over.
+            // By the day they were claimed on, so one more than the commits.
             "DELETE FROM claimed_key_packages
-             WHERE claimed_at < now() - make_interval(days => CASE WHEN call THEN 2 ELSE $1 + 1 END)",
+             WHERE claimed_at < now() - make_interval(days => $1 + 1)",
         )
         .bind(COMMIT_DAYS)
         .execute(&self.pool)
@@ -3153,14 +3802,6 @@ impl Delivery {
         .bind(DELETED_SENDS_DAYS)
         .execute(&self.pool)
         .await?;
-        // A call's commits go when it ends; these are of calls never read
-        // as ended (LiveKit down for a month).
-        sqlx::query(
-            "DELETE FROM call_commits WHERE created_at < now() - make_interval(days => $1)",
-        )
-        .bind(COMMIT_DAYS)
-        .execute(&self.pool)
-        .await?;
         Ok(())
     }
 
@@ -3169,8 +3810,9 @@ impl Delivery {
     /// key packages of devices no member lists.
     pub async fn expire(&self, community: &CommunityService) -> Result<(), ServerError> {
         let now = crate::gateway::now_seconds();
-        // Set ahead by mistake, the clock would have all of them gone.
-        let sure = self.clock.is_sure(now);
+        // Set ahead by mistake, the clock would have all of them gone. A
+        // community's own limit is counted on as disappearing messages are.
+        let (likely, sure) = (self.clock.is_likely(now), self.clock.is_sure(now));
         // Once an hour, not once for each conversation too.
         if sure && !community.is_conversation() {
             self.expire_by_age().await?;
@@ -3188,7 +3830,7 @@ impl Delivery {
         // works before it is used and after, and thousands of conversations
         // take their turn here.
         let mut conn = self.pool.acquire().await?;
-        if sure && days > 0 {
+        if likely && days > 0 {
             let cutoff = now.saturating_sub(u64::from(days) * 86_400);
             keep_newest(&mut conn, sp(community), "m.server_time < $2", i(cutoff)).await?;
             // A thread's root stays while a reply in it is within
@@ -3199,10 +3841,20 @@ impl Delivery {
                  AND NOT (m.thread = 0 AND EXISTS (
                      SELECT 1 FROM messages r
                      WHERE r.space = m.space AND r.channel = m.channel
-                       AND r.thread = m.id AND r.thread <> 0 AND r.server_time >= $1))",
+                       AND r.thread = abs(m.id) AND r.thread <> 0 AND r.server_time >= $1))",
             )
             .bind(i(cutoff))
             .bind(sp(community))
+            .execute(&mut *conn)
+            .await?;
+        }
+        if sure {
+            sqlx::query(
+                "DELETE FROM messages WHERE space = $1 AND id < 0
+                   AND aside_at < now() - make_interval(days => $2)",
+            )
+            .bind(sp(community))
+            .bind(crate::aside::KEPT_DAYS)
             .execute(&mut *conn)
             .await?;
         }
@@ -3220,7 +3872,8 @@ impl Delivery {
         if !gone.is_empty() {
             keep_newest(&mut conn, sp(community), "m.channel = ANY($2)", &gone).await?;
             for delete in [
-                "DELETE FROM messages WHERE space = $2 AND channel = ANY($1)
+                "DELETE FROM messages
+                 WHERE space = $2 AND (channel = ANY($1) OR (id < 0 AND -channel = ANY($1)))
                    AND id <> (SELECT max(id) FROM messages WHERE space = $2)",
                 "DELETE FROM group_segments WHERE space = $2 AND channel = ANY($1)",
             ] {
@@ -3266,7 +3919,8 @@ impl Delivery {
             .await?;
         for delete in [
             "DELETE FROM commit_pace
-             WHERE space = $1 AND greatest(full_at, following_full_at) < now()",
+             WHERE space = $1
+                 AND greatest(full_at, following_full_at, faults_full_at, complaints_full_at) < now()",
             "DELETE FROM commit_senders WHERE space = $1 AND sent_at < now() - interval '7 days'",
         ] {
             sqlx::query(delete)
@@ -3274,14 +3928,6 @@ impl Delivery {
                 .execute(&mut *conn)
                 .await?;
         }
-        sqlx::query(
-            "DELETE FROM call_groups WHERE space = $3 AND channel <> ALL($1) AND channel <= $2",
-        )
-        .bind(&channels)
-        .bind(i(head))
-        .bind(sp(community))
-        .execute(&mut *conn)
-        .await?;
         // Under the community's read lock, so a device whose member joins
         // meanwhile keeps the packages it publishes. A device publishes once
         // a connection: one still connected connects again, so that it does
@@ -3296,8 +3942,8 @@ impl Delivery {
                     "WITH swept AS
                        (DELETE FROM key_packages WHERE space = $2
                           AND device_key NOT IN (SELECT unnest($1))
-                        RETURNING package, last_resort AND NOT call AS names_owner)
-                     SELECT package FROM swept WHERE names_owner",
+                        RETURNING package, last_resort)
+                     SELECT package FROM swept WHERE last_resort",
                 )
                 .bind(devices)
                 .bind(sp(community))
@@ -3371,15 +4017,17 @@ async fn slow_mode(
     let last: Option<i64> = sqlx::query_scalar(
         // A text older than the interval holds nobody back. Without that
         // bound, PostgreSQL may read every message of the channel to find
-        // the last text of a member who wrote long ago or never.
+        // the last text of a member who wrote long ago or never. One stored
+        // later than now, before a clock was set back, would hide a later one.
         "SELECT max(server_time) FROM messages
          WHERE space = $1 AND channel = $2 AND sender_device = ANY($3)
-           AND NOT control AND NOT pins AND server_time > $4",
+           AND NOT control AND NOT pins AND server_time > $4 AND server_time <= $5",
     )
     .bind(sp(community))
     .bind(i(channel))
     .bind(&devices)
     .bind(i(now.saturating_sub(interval)))
+    .bind(i(now))
     .fetch_one(&mut **tx)
     .await
     .map_err(ServerError::from)?;
@@ -3388,14 +4036,15 @@ async fn slow_mode(
     };
     let wait = community.slowmode_wait(member, channel, u(last), now).await;
     if wait > 0 {
-        return Err(ApiError::new(
+        let mut refused = ApiError::new(
             ErrorCode::RateLimited,
             format!(
                 "Slow mode is on here. You can send again {}.",
                 wait::after(wait)
             ),
-        )
-        .into());
+        );
+        refused.slow_mode_seconds = u32::try_from(wait).unwrap_or(u32::MAX);
+        return Err(refused.into());
     }
     Ok(())
 }
@@ -3419,6 +4068,16 @@ pub fn check_key_packages(packages: &[Vec<u8>], last_resort: &[u8]) -> Result<()
     Ok(())
 }
 
+/// The keys of other devices' last-resort packages ($1 is this one, $2 the
+/// space) that are among $3, by their hashes. Written out as in the indexes of
+/// migration 0410, which it goes by.
+pub const PACKAGES_WITH_KEYS: &str =
+    "SELECT sha256(substring(package from 11 for 1216)), sha256(substring(package from 1229 for 1216))
+    FROM key_packages
+    WHERE space = $2 AND last_resort AND device_key <> $1
+      AND (sha256(substring(package from 11 for 1216)) = ANY($3)
+           OR sha256(substring(package from 1229 for 1216)) = ANY($3))";
+
 /// Stores `device`'s key packages, checked by [`check_key_packages`], in
 /// `tx`, keeping its newest 100. A last-resort package starts a new set: it
 /// replaces the one before, and the packages kept beside that one go. An
@@ -3431,53 +4090,80 @@ pub async fn store_key_packages(
     device: &PublicKey,
     packages: &[Vec<u8>],
     last_resort: &[u8],
-    call: bool,
 ) -> Result<(), sqlx::Error> {
     let device = device.as_bytes().as_slice();
     let space = i(space);
+    // Whoever changes a group adds no two devices with the same key. Everybody
+    // may see a last-resort package, so one with its keys, under another
+    // device's name, would keep its device out of groups: it isn't kept.
+    let keys = |package: &[u8]| {
+        let keys = moose_core::encryption::key_package_keys(package);
+        keys.map(|keys| keys.map(|key| Sha256::digest(key).to_vec()))
+    };
+    let all = packages.iter().map(Vec::as_slice).chain([last_resort]);
+    let hashes: Vec<Vec<u8>> = all.filter_map(keys).flatten().collect();
+    let taken: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(PACKAGES_WITH_KEYS)
+        .bind(device)
+        .bind(space)
+        .bind(&hashes)
+        .fetch_all(&mut **tx)
+        .await?;
+    let copied = |package: &[u8]| {
+        !taken.is_empty()
+            && keys(package).is_some_and(|keys| {
+                let held = |key| taken.iter().any(|(init, leaf)| init == key || leaf == key);
+                keys.iter().any(held)
+            })
+    };
+    if !taken.is_empty() {
+        tracing::warn!(
+            space,
+            "kept no key packages of a device that have another device's keys"
+        );
+    }
+    let packages = packages.iter().filter(|p| !copied(p));
+    let last_resort = if copied(last_resort) {
+        &[]
+    } else {
+        last_resort
+    };
     if !last_resort.is_empty() {
         sqlx::query(
-            "DELETE FROM key_packages WHERE space = $2 AND device_key = $1 AND NOT last_resort AND call = $3",
+            "DELETE FROM key_packages WHERE space = $2 AND device_key = $1 AND NOT last_resort",
         )
         .bind(device)
         .bind(space)
-        .bind(call)
         .execute(&mut **tx)
         .await?;
     }
     for package in packages {
-        sqlx::query(
-            "INSERT INTO key_packages (space, device_key, package, call) VALUES ($3, $1, $2, $4)",
-        )
-        .bind(device)
-        .bind(package)
-        .bind(space)
-        .bind(call)
-        .execute(&mut **tx)
-        .await?;
+        sqlx::query("INSERT INTO key_packages (space, device_key, package) VALUES ($3, $1, $2)")
+            .bind(device)
+            .bind(package)
+            .bind(space)
+            .execute(&mut **tx)
+            .await?;
     }
     if !last_resort.is_empty() {
         sqlx::query(
-            "INSERT INTO key_packages (space, device_key, package, last_resort, call) VALUES ($3, $1, $2, true, $4)
+            "INSERT INTO key_packages (space, device_key, package, last_resort) VALUES ($3, $1, $2, true)
              ON CONFLICT (space, device_key, call) WHERE last_resort DO UPDATE SET package = EXCLUDED.package",
         )
         .bind(device)
         .bind(last_resort)
         .bind(space)
-        .bind(call)
         .execute(&mut **tx)
         .await?;
     }
     sqlx::query(
-        "DELETE FROM key_packages WHERE space = $3 AND device_key = $1 AND NOT last_resort AND call = $4
+        "DELETE FROM key_packages WHERE space = $3 AND device_key = $1 AND NOT last_resort
            AND id NOT IN
            (SELECT id FROM key_packages WHERE space = $3 AND device_key = $1 AND NOT last_resort
-            AND call = $4 ORDER BY id DESC LIMIT $2)",
+            ORDER BY id DESC LIMIT $2)",
     )
     .bind(device)
     .bind(MAX_KEY_PACKAGES)
     .bind(space)
-    .bind(call)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -3493,7 +4179,7 @@ pub async fn key_packages_held(
 ) -> (Vec<u8>, u32) {
     let held: Result<(Option<Vec<u8>>, i64), _> = sqlx::query_as(
         "SELECT (array_agg(package) FILTER (WHERE last_resort))[1], count(*) FILTER (WHERE NOT last_resort)
-         FROM key_packages WHERE space = $1 AND device_key = $2 AND NOT call",
+         FROM key_packages WHERE space = $1 AND device_key = $2",
     )
     .bind(i(space))
     .bind(device.as_bytes().as_slice())
@@ -3530,21 +4216,23 @@ async fn may_join_call(
         )
 }
 
-/// The channel's readers whose member may join its call: who hears of a
-/// call group's commits.
-async fn call_audience(
+/// The group a fetch names, and a channel of it, if the asker reads its
+/// channels.
+fn fetch_target(
     community: &CommunityService,
-    mut readers: moose_core::encryption::Readers,
+    session: &Session,
     channel: u64,
-    now: u64,
-) -> moose_core::encryption::Readers {
-    let mut allowed = std::collections::BTreeMap::new();
-    for identity in readers.devices.values() {
-        if !allowed.contains_key(identity) {
-            let permissions = community.channel_permissions(identity, channel, now).await;
-            allowed.insert(*identity, crate::calls::entitled(permissions));
-        }
+    group: u64,
+) -> Result<(u64, u64), Failure> {
+    let refused = || Failure::from(ApiError::not_permitted());
+    let group = named_group(community, channel, group).ok_or_else(refused)?;
+    let view = community.group(group).ok_or_else(refused)?;
+    if !view.readers.devices.contains_key(&session.device) {
+        return Err(refused());
     }
-    readers.devices.retain(|_, identity| allowed[identity]);
-    readers
+    let channel = match view.channels.contains(&channel) {
+        true => channel,
+        false => *view.channels.first().ok_or_else(refused)?,
+    };
+    Ok((group, channel))
 }

@@ -7,6 +7,7 @@ import { finishOffline, startOffline } from "./offline";
 import { client } from "./session";
 import { Questions } from "./ui/ask";
 import { Sayings } from "./ui/Notice";
+import { watchComposing } from "./ui/composing";
 import { watchFocus } from "./ui/focus";
 import { watchPresses } from "./ui/presses";
 import { watchWriting } from "./ui/writing";
@@ -30,6 +31,7 @@ function UpdatePrompt() {
 }
 
 finishOffline(client);
+watchComposing();
 watchWriting();
 watchFocus();
 watchPresses();

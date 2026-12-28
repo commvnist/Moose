@@ -13,7 +13,7 @@ peers_image
 (export MOOSE_IMAGE=moose:test-next; does_here update --newest) || exit 1
 unset MOOSE_IMAGE
 note_door
-backs_up_as_092
+backs_up_readable
 gets_key
 other_key="$key"
 # Made anew, as the server starts.
@@ -84,8 +84,8 @@ who_is_really_out
 
 watches_door
 # Two of one day long ago, of which the nightly backup would keep the newer.
-cp -a "$WORK/by-092" "$WORK/stack/backups/20260103T000000Z"
-cp -a "$WORK/by-092" "$WORK/stack/backups/20260103T010000Z"
+cp -a "$WORK/readable" "$WORK/stack/backups/20260103T000000Z"
+cp -a "$WORK/readable" "$WORK/stack/backups/20260103T010000Z"
 kept="$(ls "$WORK/stack/backups")"
 sleep 1
 # shellcheck disable=SC2086 # its options
@@ -150,15 +150,15 @@ echo on > "$WORK/usb/.auto-update"
 check "a private server is private on a new machine, and its link is said" "[ ! -e '$WORK/usb/.env' ] && stranger_gets_nothing && by_door '$door' && grep -qx '    https://$DOMAIN/$door/' '$WORK/outv'"
 check "the empty page's time is the one it had there" "[ \"\$(stat -c %Y '$WORK/new/page/index.html')\" = '${page_time%% *}' ]"
 check "it goes on installing new versions at night" "[ \"\$(cat '$WORK/new/.auto-update')\" = on ]"
-check "its data is there, and its backups go on being encrypted" "[ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = findme-092 ] && cmp -s '$WORK/recipient2' '$WORK/new/backup-recipient'"
+check "its data is there, and its backups go on being encrypted" "[ \"\$(docker exec moose-postgres-1 psql -U moose -Atqc \"SELECT convert_from(value, 'UTF8') FROM server_settings WHERE name = 'note'\")\" = findme-readable ] && cmp -s '$WORK/recipient2' '$WORK/new/backup-recipient'"
 until_out "server: friend.example.net ok"
 # What this server noted of the other is from the backup: only its next hello
 # brings that one the link.
 check "the device and the other server get in by the link that came back" "device_opens '$door' && says_out 'devices: 0' && until_friend_has '$door' && friend_gets_in"
 check "it says how to end a link that was ended after the backup" "grep -q 'you ended .*works again' '$WORK/outv' && grep -q 'sudo .* private new-link --now\$' '$WORK/outv' && ! grep -q 'private forget-old' '$WORK/outv'"
 gone
-# One made while two links worked. --visible changes nothing.
-(export MOOSE_IMAGE=moose:test-next; new_here deploy/install.sh restore "$WORK/usb-both" --visible --key-file "$WORK/keyfile2") || { hide "$WORK/outv"; exit 1; }
+# One made while two links worked.
+(export MOOSE_IMAGE=moose:test-next; new_here deploy/install.sh restore "$WORK/usb-both" --key-file "$WORK/keyfile2") || { hide "$WORK/outv"; exit 1; }
 who_is_really_out
 check "where two links came back, it says how to end the older" "stranger_gets_nothing && by_door '$door' && by_door '$door2' && grep -q 'you ended .*works again' '$WORK/outv' && grep -q 'sudo .* private forget-old\$' '$WORK/outv' && ! grep -q 'new-link --now' '$WORK/outv'"
 until_out "server: friend.example.net ok"

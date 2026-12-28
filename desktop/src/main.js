@@ -40,6 +40,7 @@ import { autostartEntry, LOGIN_ARG, refreshedEntry } from "./login.js";
 import { inLocksPlace, mayWrite } from "./lock.js";
 import { isAppOrigin, isAppPage, isMovePage, linkFromAppLink, mayMove, mayNavigate, pageOf } from "./setup/routes.js";
 import { freeSpace } from "./space.js";
+import { ANY, dropOld, keepSpare, keptOf, mendDatabases, nameOf, refused, tellMended, toldOf } from "./mend.js";
 import { inSight, LEAST, sizeOn } from "./size.js";
 import { patiently } from "./patience.js";
 import { accelerator, mayCaptureScreen, mayCheck, mayRequest, pageOrigin } from "./permissions.js";
@@ -612,7 +613,9 @@ async function serveApp(/** @type {Electron.Session} */ ses) {
       const file = isAppPage(url) || isMovePage(url) ? web.get("/index.html") : web.get(url.pathname);
       if (file) return respond(file, appHeaders(url));
     }
-    return patiently((asked, more) => ses.fetch(asked, { ...more, bypassCustomProtocolHandlers: true }), request);
+    // Electron doesn't say how the page wants an answer from before to be
+    // used, which would be one from hours ago to "is the server there?".
+    return patiently((asked, more) => ses.fetch(asked, { ...more, cache: "no-store", bypassCustomProtocolHandlers: true }), request);
   };
   ses.protocol.handle("https", handle);
   ses.protocol.handle("http", handle);
@@ -778,6 +781,109 @@ ipcMain.handle("moose:key-store", forPage(async () => ({ kind: await keys.kind()
 ipcMain.handle("moose:seal-key", forPage(keys.seal));
 ipcMain.handle("moose:open-key", forPage(keys.open));
 ipcMain.handle("moose:free-space", forPage(() => freeSpace(statfs, app.getPath("userData"))));
+
+/// What a full disk left of the pages' databases, mended (mend.js): one after
+/// the other, as each looks at the same files. Each server's page is told of
+/// its own only.
+let mending = Promise.resolve(/** @type {Awaited<ReturnType<typeof mendDatabases>>} */ (new Map()));
+const NOTHING = { mended: 0, whole: true };
+const mend = (only = /** @type {string | undefined} */ (undefined), keeps = false) =>
+  (mending = mending.then(async (before) => {
+    const said = await mendDatabases(app.getPath("userData"), { anyway, only, keeps });
+    for (const [name, is] of said) if (!("error" in is) && is.whole) anyway.delete(name);
+    // Nothing is stored for it, whatever is known of the others.
+    if (only && !said.has(only)) before.set(only, NOTHING);
+    return new Map([...before, ...said]);
+  }));
+/**
+ * `work` once all before it is done, and before anything after it: it is about
+ * the same files.
+ * @template T
+ * @param {() => Promise<T>} work
+ * @returns {Promise<T>}
+ */
+const inTurn = (work) => {
+  const said = mending.then(work);
+  mending = Promise.all([mending, said.catch(() => undefined)]).then(([before]) => before);
+  return said;
+};
+/// Those the person has opened though they couldn't be mended, until they are
+/// whole again.
+const anyway = /** @type {Set<string>} */ (new Set());
+/// How often an app left open looks for copies that nobody needs any more.
+const OLD_MS = 6 * 60 * 60_000;
+setInterval(() => {
+  mending = mending.then(async (said) => {
+    await dropOld(app.getPath("userData")).catch(() => undefined);
+    return said;
+  });
+}, OLD_MS).unref();
+/// How long the app's start waits for that, with nothing on the screen yet.
+const MEND_MS = 10_000;
+/// The databases whose page has had the answer from the app's start. A page
+/// loaded anew may come after a disk that filled up since.
+const mendingTold = /** @type {Set<string>} */ (new Set());
+const SIGN = /^[\w-]{1,64}$/;
+/// "start": what came of it as the app started. "again": after a full disk,
+/// with nothing open. "keep": as either, but a full disk was met since they
+/// were last opened well, so that also what is whole is kept a second time.
+/// "anyway": the person's word that they are to be opened all the same. "kept": whether there is a copy. The others are what became
+/// of the account (`tellMended`), "leaves" and "gone" with the mark of its sign-in, "time" with the server's (ms) behind it, "told" with that of the loss they read of.
+ipcMain.handle(
+  "moose:mend",
+  forPage(async (origin, value) => {
+    const [when, time] = String(value).split(" ");
+    const name = nameOf(origin);
+    const its = (/** @type {Awaited<typeof mending>} */ said) => said.get(name) ?? said.get(ANY) ?? NOTHING;
+    const profile = app.getPath("userData");
+    /** With what is to be said since an earlier run, and the copy that has what went. */
+    const withCopy = async (/** @type {ReturnType<typeof its>} */ is) => {
+      if ("error" in is) return is;
+      try {
+        const told = await toldOf(profile, origin);
+        return { ...is, ...told, ...(told.back && (await keptOf(profile, origin).catch(() => null))) };
+      } catch (error) {
+        // What is noted of it can't be read just now, and nothing may be opened without.
+        return anyway.has(name) ? is : refused(error);
+      }
+    };
+    const before = its(await mending);
+    if (when === "over" || when === "told" || when === "lost" || when === "new" || when === "leaves" || when === "stays" || when === "gone" || when === "drop" || when === "time") {
+      let kept;
+      try {
+        kept = await inTurn(() => tellMended(profile, origin, when, when === "told" ? { back: Number(time) } : when === "leaves" || when === "gone" ? { sign: SIGN.test(time ?? "") ? time : undefined } : { home: Number(time) }));
+      } catch (error) {
+        return refused(error);
+      }
+      if (kept && (when === "gone" || when === "drop")) void copyLeft(kept);
+      return { mended: 0, ...(kept ? { kept, ...(when === "lost" || when === "new" ? await keptOf(profile, origin) : {}) } : {}) };
+    }
+    if (when === "kept") return inTurn(() => keptOf(profile, origin)).then((is) => ({ mended: 0, ...is }), refused);
+    if (when === "anyway") {
+      anyway.add(name);
+      return { mended: 0 };
+    }
+    const keeps = when === "keep";
+    if ((when !== "start" && !keeps) || mendingTold.has(name) || "error" in before) return withCopy(its(await mend(name, keeps)));
+    mendingTold.add(name);
+    if (keeps) {
+      const is = its(await mend(name, true));
+      return withCopy("error" in is ? is : { mended: before.mended + is.mended, whole: before.whole && is.whole });
+    }
+    return withCopy(before);
+  }),
+);
+
+/// Says that a second copy of what was stored here couldn't be deleted, which
+/// opens the account whoever has it.
+async function copyLeft(/** @type {string} */ folder) {
+  await dialog.showMessageBox({
+    type: "warning",
+    buttons: ["OK"],
+    message: `A copy of what ${APP} stored here is still there`,
+    detail: `Something else has it open, or the system doesn't let ${APP} delete it. ${APP} tries again each time it starts. To be sure that nobody can use it, delete this folder yourself:\n\n${folder}`,
+  });
+}
 
 /// The page's word that somebody is signed in there, and its way back to the
 /// setup page, where the person goes on or doesn't (web/src/appServers.ts).
@@ -1354,6 +1460,9 @@ else if (mayStart()) {
       // package.json's `productName` by now, which stays as it was so that an
       // update finds both. What people see from here on is the app's name.
       app.setName(APP);
+      // Before anything of the page's opens them.
+      await Promise.race([mend(), new Promise((resolve) => setTimeout(resolve, MEND_MS))]);
+      void inTurn(() => keepSpare(app.getPath("userData"))).catch(() => undefined);
       await serveApp(session.defaultSession);
       // Previews are fetched by Node, apart from the app's session, so no
       // site sees the app's cookies or keeps any of its own.

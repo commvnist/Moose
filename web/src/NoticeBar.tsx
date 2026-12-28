@@ -2,7 +2,7 @@
 // there and on the Privacy and security page.
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { canWait, notices, useShownNotice, type NoticeAction, type NoticeItem } from "./notices";
+import { canWait, notices, useShownNotice, useStandingNotices, type NoticeAction, type NoticeItem } from "./notices";
 import { say } from "./ui/Notice";
 
 /// The buttons of `item`, and the dialog one of them opened. `over`: over the
@@ -40,6 +40,17 @@ export function NoticeDialogs() {
   const [open, setOpen] = useState<{ dialog: (close: () => void) => ReactNode } | null>(null);
   openDialog = (dialog) => setOpen({ dialog });
   return open?.dialog(() => setOpen(null)) ?? null;
+}
+
+/// What the first of the notices that can't wait says in short, for where the
+/// open keyboard leaves no room for it (styles.css shows it only there).
+export function NoticeWhileWriting() {
+  const short = useStandingNotices().find((item) => item.short)?.short;
+  return short ? (
+    <p className="while-writing" role="status">
+      {short}
+    </p>
+  ) : null;
 }
 
 export function NoticeBar() {

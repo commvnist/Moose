@@ -5,6 +5,8 @@
 // page doesn't run. So it is told what the
 // places are called that a push can name.
 
+import { mayOpen } from "./disk";
+
 interface MoosePush {
   postMessage(message: string): void;
   onmessage: ((event: { data: string }) => void) | null;
@@ -30,7 +32,7 @@ export interface PhoneState {
 /// own line where nothing was chosen yet.
 export type PushWay = "" | "own" | "other";
 /// What an address of the app's own line begins with.
-export const LINE = "moose-line:";
+const LINE = "moose-line:";
 
 /// What the home is to send pushes to, or why there is nothing:
 ///   none    no app on the phone delivers them
@@ -103,7 +105,8 @@ function tell(to: MoosePush, call: string, ...values: string[]) {
 const flag = (on: boolean) => (on ? "1" : "0");
 
 /// The places in the service worker's table. Opened as store.ts opens it.
-function namedPlaces(): Promise<NamedPlace[]> {
+async function namedPlaces(): Promise<NamedPlace[]> {
+  await mayOpen();
   return new Promise((resolve, reject) => {
     const open = indexedDB.open("moose-push", 1);
     open.onupgradeneeded = () => open.result.createObjectStore("names", { keyPath: "id" });

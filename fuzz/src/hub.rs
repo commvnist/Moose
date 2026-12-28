@@ -9,8 +9,7 @@ use moose_core::community::{
     invite_code_hash,
 };
 use moose_core::encryption::{
-    Assignment, GroupMode, ReaderTracker, commit_frame, key_package_ref, parse_call_group_id,
-    parse_group_id,
+    Assignment, GroupMode, ReaderTracker, commit_frame, key_package_ref, parse_group_id,
 };
 use moose_core::keys::PublicKey;
 use moose_proto::Message;
@@ -45,10 +44,10 @@ pub struct Hub {
     pub log: Option<Log>,
     tracker: ReaderTracker,
     assignment: Assignment,
-    /// By whether they are a call's, and their names.
-    groups: BTreeMap<(bool, u64), Ordered>,
+    /// By their names.
+    groups: BTreeMap<u64, Ordered>,
     segments: Vec<pb::Segment>,
-    packages: BTreeMap<(bool, Vec<u8>), Packages>,
+    packages: BTreeMap<Vec<u8>, Packages>,
     pub messages: Vec<pb::StoredMessage>,
     /// By the device a copy is for.
     pub reports: Vec<(Vec<u8>, pb::Report)>,
@@ -159,10 +158,8 @@ impl Hub {
         }
     }
 
-    fn group(&self, call: bool, channel: u64, group: u64) -> Option<u64> {
-        if call {
-            Some(channel)
-        } else if group != 0 {
+    fn group(&self, channel: u64, group: u64) -> Option<u64> {
+        if group != 0 {
             Some(group)
         } else {
             self.assignment.group_of(channel)
@@ -182,7 +179,7 @@ impl Hub {
     }
 
     fn ready(&self, who: &Person) -> pb::Ready {
-        let own = self.packages.get(&(false, who.device.public().to_vec()));
+        let own = self.packages.get(who.device.public().as_bytes().as_slice());
         let own = own.cloned().unwrap_or_default();
         pb::Ready {
             session: vec![1; 8],
@@ -252,7 +249,7 @@ impl Hub {
                 done()
             }
             Request::ClaimKeyPackage(c) => {
-                let held = self.packages.get_mut(&(c.call, c.device_key));
+                let held = self.packages.get_mut(&c.device_key);
                 let package = held.and_then(|held| {
                     let next = (!held.each.is_empty()).then(|| held.each.remove(0));
                     next.or_else(|| Some(held.last_resort.clone()).filter(|p| !p.is_empty()))
@@ -268,18 +265,30 @@ impl Hub {
                 }
                 Err(code) => refused(code),
             },
-            Request::GetCommits(g) => match self.group(g.call, g.channel, g.group) {
-                Some(group) => self.commits(g.call, group, g.from_epoch),
+            Request::GetCommits(g) => match self.group(g.channel, g.group) {
+                Some(group) => self.commits(group, g.from_epoch),
                 None => not_found(),
             },
             Request::GetWelcome(g) => {
-                let group = self.group(g.call, g.channel, g.group);
-                let held = group.and_then(|group| self.groups.get(&(g.call, group)));
+                let group = self.group(g.channel, g.group);
+                let held = group.and_then(|group| self.groups.get(&group));
                 let commit = held.and_then(|held| {
                     let mut commits = held.commits.iter();
                     commits.find(|(c, _)| c.epoch == g.epoch && c.has_welcome)
                 });
                 commit.map_or_else(not_found, |(_, welcome)| Answer::Welcome(welcome.clone()))
+            }
+            Request::SendCallKeys(s) => {
+                // Everybody hears it, also whom it isn't for.
+                events.extend(s.to.into_iter().map(|to| {
+                    Event::CallKeys(pb::CallKeysFrom {
+                        channel: s.channel,
+                        identity: who.id(),
+                        device: who.device.public().to_vec(),
+                        message: to.message,
+                    })
+                }));
+                Answer::CallKeysSent(pb::CallKeysSent::default())
             }
             Request::ClaimCommit(_) => Answer::CommitLease(pb::CommitLease {
                 expires_at: now + 60,
@@ -364,6 +373,7 @@ impl Hub {
                 Answer::Messages(pb::Messages {
                     messages,
                     control_apart: g.control() != pb::ControlRows::With,
+                    next: 0,
                 })
             }
             Request::GetAttestations(_) => Answer::Attestations(Default::default()),
@@ -470,9 +480,9 @@ impl Hub {
     }
 
     fn publish(&mut self, who: &Person, p: pb::PublishKeyPackages) {
-        let held = self.packages.entry((p.call, who.device.public().to_vec()));
+        let held = self.packages.entry(who.device.public().to_vec());
         let held = held.or_default();
-        if p.call || !p.last_resort.is_empty() {
+        if !p.last_resort.is_empty() {
             *held = Packages {
                 each: p.packages,
                 last_resort: p.last_resort,
@@ -515,8 +525,8 @@ impl Hub {
         id
     }
 
-    fn commits(&self, call: bool, group: u64, from: u64) -> Answer {
-        let held = self.groups.get(&(call, group)).cloned().unwrap_or_default();
+    fn commits(&self, group: u64, from: u64) -> Answer {
+        let held = self.groups.get(&group).cloned().unwrap_or_default();
         let commits = held.commits.into_iter().map(|(commit, _)| commit);
         Answer::Commits(pb::Commits {
             commits: commits.filter(|c| c.epoch >= from).take(100).collect(),
@@ -524,25 +534,18 @@ impl Hub {
             head_sequence: held.head,
             newest_change: self.assignment.group(group).map_or(0, |g| g.newest),
             start: held.start,
-            // As servers up to 0.17.1, which have apps claim a group first.
-            ..Default::default()
         })
     }
 
     /// Orders a commit as the server does: the first at each epoch.
     fn order(&mut self, c: pb::SubmitCommit) -> Result<(pb::CommitAccepted, Event), ErrorCode> {
         let (frame, frame_epoch) = commit_frame(&c.commit).ok_or(ErrorCode::Malformed)?;
-        let named = if c.call {
-            parse_call_group_id(&frame)
-        } else {
-            parse_group_id(&frame)
-        };
-        let (name, start) = named.ok_or(ErrorCode::Malformed)?;
-        let group = self.group(c.call, c.channel, 0);
+        let (name, start) = parse_group_id(&frame).ok_or(ErrorCode::Malformed)?;
+        let group = self.group(c.channel, 0);
         if group != Some(name) || start + frame_epoch != c.epoch {
             return Err(ErrorCode::Malformed);
         }
-        let held = self.groups.entry((c.call, name)).or_default();
+        let held = self.groups.entry(name).or_default();
         let replaces = start != held.start;
         if c.epoch != held.epoch || replaces && frame_epoch != 0 {
             return Err(ErrorCode::StaleEpoch);
@@ -552,14 +555,13 @@ impl Hub {
         }
         let has_welcome = !c.welcome.is_empty();
         (held.epoch, held.head, held.start) = (c.epoch + 1, c.head_sequence, start);
-        let group = if c.call { 0 } else { self.named(name) };
+        let group = self.named(name);
         let commit = pb::GroupCommit {
             channel: c.channel,
             epoch: c.epoch,
             commit: c.commit,
             head_sequence: c.head_sequence,
             has_welcome,
-            call: c.call,
             group,
             ..Default::default()
         };
@@ -567,17 +569,14 @@ impl Hub {
             welcome: c.welcome,
             tree: c.tree,
         };
-        let held = self.groups.get_mut(&(c.call, name)).expect("made above");
+        let held = self.groups.get_mut(&name).expect("made above");
         held.commits.push((commit, welcome));
-        if !c.call {
-            self.start_segments(name, c.epoch, replaces || c.epoch == 0, c.head_sequence);
-        }
+        self.start_segments(name, c.epoch, replaces || c.epoch == 0, c.head_sequence);
         let ordered = Event::Commit(pb::CommitOrdered {
             channel: c.channel,
             epoch: c.epoch,
             head_sequence: c.head_sequence,
             has_welcome,
-            call: c.call,
             group,
         });
         Ok((pb::CommitAccepted { epoch: c.epoch + 1 }, ordered))
@@ -600,7 +599,7 @@ impl Hub {
                     let (left, ended) = if s.group == group {
                         (epoch, head)
                     } else {
-                        let old = self.groups.get(&(false, s.group));
+                        let old = self.groups.get(&s.group);
                         (old.map_or(0, |g| g.epoch), placed)
                     };
                     s.ended_at_head = ended;

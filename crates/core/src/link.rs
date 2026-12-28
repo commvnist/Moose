@@ -14,7 +14,7 @@
 //! Each message after the first is sealed to the other side's one-time key,
 //! with a label of its own.
 
-use rand_core::OsRng;
+use crate::chance::OsRng;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zeroize::Zeroizing;

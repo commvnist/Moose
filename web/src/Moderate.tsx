@@ -11,6 +11,7 @@ import { Dialog } from "./ui/Dialog";
 import { Notice, Told, say } from "./ui/Notice";
 import { DAY, HOUR, WEEK } from "./removal";
 import type { Invite, Member, RecentMessages, Removal, Removed, Screen } from "./protocol";
+import { nameOf } from "./unnamed";
 
 /// Says who reads a reason.
 const READ_BY = "Optional. Shown in the audit log, to those who can open it.";
@@ -175,13 +176,11 @@ export function RemoveDialog({
   const open = left.invites.filter((i) => i.state === "open" && !i.invitee);
   const made = left.invites.filter((i) => i.maker === id && !i.invitee && (i.state === "open" || i.state === "banned"));
   const cameBy = open.filter((i) => i.maker !== id && i.joined.some((j) => j.member === id));
+  const names = new Map(community.members.map((m) => [m.id, nameOf(m)]));
   const brought = left.invites
     .filter((i) => i.maker === id)
     .flatMap((i) => i.joined)
-    .flatMap((j) => {
-      const m = community.members.find((x) => x.id === j.member);
-      return m && m.id !== id ? [m.nickname || m.name] : [];
-    });
+    .flatMap((j) => (j.member !== id && names.get(j.member)) || []);
   const others = cameBy.reduce((n, i) => n + i.joined.length - 1, 0);
   const webhooks = community.webhooks.filter((w) => w.maker === id);
   const leaves = made.length > 0 || cameBy.length > 0 || webhooks.length > 0 || left.recent.week > 0;

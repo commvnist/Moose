@@ -93,7 +93,8 @@ export class Rows<E extends { shown: Shown }> {
   );
 
   /// `by`: what `entry` goes by. `rooted`: the first stands apart from the
-  /// rest, as a thread's root does.
+  /// rest, as a thread's root does. Right before each of messages `breaks` some
+  /// may be missing.
   take(
     list: readonly Shown[],
     by: readonly unknown[],
@@ -101,12 +102,17 @@ export class Rows<E extends { shown: Shown }> {
     hidden: (m: ChatMessage) => boolean,
     gap: { after: number; before: number } | null,
     rooted: boolean,
+    breaks: readonly number[],
   ): (E & { blocked?: number[] })[] {
     return this.made.take(
       list,
-      [...by, hidden, gap?.after, gap?.before, rooted],
+      [...by, hidden, gap?.after, gap?.before, rooted, breaks.join()],
       (part, at) =>
-        foldBlocked(part.map(entry), hidden, (above, below, i) => (rooted && at + i === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before)),
+        foldBlocked(
+          part.map(entry),
+          hidden,
+          (above, below, i) => (rooted && at + i === 1) || (!!gap && above.id <= gap.after && below.id >= gap.before) || breaks.some((b) => above.id < b && below.id >= b),
+        ),
       (at, now) => {
         // A run of hidden ones is one row, made whole; the root and the one
         // after it go by their places.

@@ -15,16 +15,17 @@ import {
   SmilePlusIcon,
   ThreadIcon,
 } from "../icons";
-import { bare, clock, full, iso, time } from "../dates";
+import { bare, before, clock, full, iso, time } from "../dates";
 import { onlyEmoji } from "../markdown";
 import { mentionsShown, withMentions } from "../mentions";
 import { DeleteButton } from "../Deleting";
 import { TimerMark } from "../Disappearing";
 import { EmojiPicker } from "../EmojiPicker";
 import { emojiMap, Markdown, Previews, Reactions, RepliedTo } from "../MessageParts";
+import { Queued } from "./Queued";
 import type { ChatMessage, CustomEmoji, LinkPreview, PendingMessage } from "../protocol";
 import type { Shown } from "../rich";
-import { leftEdit } from "../drafts";
+import { leftBegan, leftEdit } from "../drafts";
 import { Avatar } from "../ui/Avatar";
 import { CopyButton, useCopy } from "../ui/Copy";
 import { EditBox } from "./EditBox";
@@ -50,7 +51,7 @@ export interface RowActions {
   /// `byItself`: the person closed nothing, so the focus stays with the log.
   stopEdit(key: string, byItself?: boolean): void;
   /// What is in the row's editor, null while that is what the message says.
-  typed(key: string, text: string | null, message: ChatMessage): void;
+  typed(key: string, text: string | null, message: ChatMessage, began: number): void;
   /// Gives up an edit that wasn't taken.
   dropEdit(m: ChatMessage): void;
   saveEdit(m: Shown, text: string, previews: LinkPreview[]): Promise<void>;
@@ -66,10 +67,15 @@ export interface RowActions {
   /// Sends a message that failed again, or forgets it.
   retry(key: string): void;
   discard(key: string): void;
+  /// Puts one that waits back in the field, or sends its files as they are.
+  takeBack(key: string): void;
+  asIs(key: string, files: string[]): void;
   /// Keeps the row's tools while a menu of theirs is open.
   hold(key: string | null): void;
   /// Shows the row's tools and goes to them.
   tools(key: string): void;
+  /// More of its text is about to show, or less.
+  turn?(key: string, more: boolean): void;
 }
 
 export interface RowProps {
@@ -106,7 +112,8 @@ export interface RowProps {
   where: string;
   may: number;
   /// Replies in the thread it roots, shown as a link that opens it.
-  replies: number;
+  /// How many replies its thread has, in words; empty for none.
+  replies: string;
   pinned: boolean;
   /// A moderator had deleted it, and it is there again: what `keep` takes,
   /// and that moderator's name where known.
@@ -124,6 +131,9 @@ export interface RowProps {
   /// Its editor stands open with an edit that wasn't taken.
   reopened?: boolean;
   state?: State;
+  /// What it waits for, where its state is "queued".
+  waits?: PendingMessage["waits"];
+  online: boolean;
   /// Its edit is on its way, and how that stands.
   saving?: Going;
   actions: RowActions;
@@ -137,8 +147,9 @@ const EDITED: Record<Going, string> = {
   held: "(edited, waiting: read the notice below)",
 };
 /// "held": until the person answers the notice over what they type;
-/// "asking": until the server says who in charge was seen, which it is slow to.
-export type State = Going | "asking" | Failure;
+/// "asking": until the server says who in charge was seen, which it is slow to;
+/// "queued": here, for what `PendingMessage.waits` says.
+export type State = Going | "asking" | "queued" | Failure;
 
 /// How a message that wasn't sent stands: one "lost" hasn't got its files at
 /// hand any more, one "unsure" may have arrived all the same.
@@ -192,7 +203,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
   if (tools) classes.push("active");
   if (state) classes.push("pending");
   if (failure) classes.push("failed");
-  const label = state === "waiting" ? "Waiting for a connection" : state === "held" ? "Waiting: read the notice below" : state === "asking" ? ASKING : "Sending";
+  const label = state === "waiting" ? "Waiting for a connection" : state === "held" ? "Waiting: read the notice below" : state === "asking" ? ASKING : state === "queued" ? "Not sent yet" : "Sending";
   const when = state ? (
     failure ? null : (
       <span className="sending muted" role="img" aria-label={label} title={label}>
@@ -258,8 +269,9 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
             <EditBox
               shown={shown}
               asked={editing}
-              left={leftEdit(where, message)}
-              onTyped={(text) => actions.typed(k, text, message)}
+              left={leftEdit(where, message, shown.text)}
+              began={leftBegan(where, message)}
+              onTyped={(text, began) => actions.typed(k, text, message, began)}
               onSave={(text, previews) => actions.saveEdit(shown, text, previews)}
               onDone={() => actions.stopEdit(k)}
               onCancel={() => {
@@ -286,16 +298,29 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
               )}
               {!hidden && shown.text && (
                 <div className={onlyEmoji(shown.text, emoji) ? "text jumbo" : "text"} dir="auto">
-                  <Markdown text={shown.text} emoji={emoji} mentions={mentions} />
-                  {shown.edited && (
-                    <small className="muted edited">
-                      {" "}
-                      {props.saving ? EDITED[props.saving] : "(edited)"}
-                    </small>
-                  )}
+                  <Markdown
+                    text={shown.text}
+                    emoji={emoji}
+                    mentions={mentions}
+                    message={`${where}|${message.channel}|${k}`}
+                    onTurn={(more) => actions.turn?.(k, more)}
+                    after={
+                      shown.edited && (
+                        <small className="muted edited">
+                          {" "}
+                          {props.saving ? EDITED[props.saving] : "(edited)"}
+                        </small>
+                      )
+                    }
+                  />
                 </div>
               )}
             </>
+          )}
+          {message.firstSentAt && !line && !open && (
+            <p className="muted sent-again" title={`First written ${full(message.firstSentAt)}, as its sender's app says. The server had failed, and the one that took over didn't have it.`}>
+              Sent again, first written {before(message.firstSentAt, message.serverTime)}
+            </p>
           )}
           {props.commandFor && <p className="muted command-used">Used a command for {props.commandFor}</p>}
           {!hidden &&
@@ -306,6 +331,7 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
                 <Attached
                   key={index}
                   file={a}
+                  from={message.sender}
                   at={state ? null : { where, channel: message.channel, message: message.id, index }}
                   onOpen={actions.openPicture}
                 />
@@ -337,15 +363,18 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
             </div>
           </div>
         )}
-        {replies > 0 && Boolean(may & MAY.thread) && (
+        {replies && Boolean(may & MAY.thread) && (
           <button type="button" tabIndex={-1} className="link replies" onClick={() => actions.openThread(message.id)}>
-            {replies === 1 ? "1 reply" : `${replies} replies`}
+            {replies}
           </button>
         )}
         {failure && (
           <NotSent how={failure} text={withMentions(shown.text, mentions)} tabIndex={-1} onRemove={() => actions.discard(k)} onRetry={() => actions.retry(k)} />
         )}
         {state === "asking" && <Asking tabIndex={-1} onRemove={() => actions.discard(k)} />}
+        {state === "queued" && props.waits && (
+          <Queued waits={props.waits} online={props.online} tabIndex={-1} onTakeBack={() => actions.takeBack(k)} onAsIs={(files) => actions.asIs(k, files)} />
+        )}
       </div>
       {!state && !open && may !== 0 && may !== MAY.person && (
         tools ? (

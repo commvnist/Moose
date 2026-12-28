@@ -2,6 +2,7 @@
 // device. Loaded before the app draws, so nothing changes under the eye.
 
 import { localSettings } from "./localSettings";
+import { APPEARANCE } from "./storageNames";
 
 /// The Android app's own windows and what is behind the system's bars
 /// follow the page (Themes.java); the desktop app looks by itself.
@@ -12,7 +13,7 @@ const SIZES = ["small", "normal", "large", "largest"] as const;
 export type Theme = (typeof THEMES)[number];
 export type TextSize = (typeof SIZES)[number];
 
-const store = localSettings<{ theme: Theme; text: TextSize }>("moose.appearance", (saved) => {
+const store = localSettings<{ theme: Theme; text: TextSize }>(APPEARANCE, (saved) => {
   const s = (saved ?? {}) as { theme?: Theme; text?: TextSize };
   return {
     theme: THEMES.includes(s.theme!) ? s.theme! : "system",

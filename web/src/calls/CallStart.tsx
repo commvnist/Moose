@@ -5,6 +5,7 @@ import { createContext, memo, useContext } from "react";
 import type { CallPlace } from "../callState";
 import { PhoneIcon, PhoneMissedIcon, PhoneOffIcon, SpeakerIcon } from "../icons";
 import type { CallNote, Channel, ConversationCall, Member } from "../protocol";
+import { shownName } from "../names";
 import { NameHere } from "../NamesAnew";
 import { Avatar } from "../ui/Avatar";
 import { CallPeople } from "./CallPerson";
@@ -50,8 +51,8 @@ export function CallButton({ place, where, channel, call }: { place: CallPlace |
 }
 
 /// A voice channel: joins its call, and lists who is in it. While this
-/// device is in the call, the list is the call's group, which says who
-/// can hear; otherwise it is the server's word.
+/// device is in the call, the list is LiveKit's, who may hear it;
+/// otherwise it is the server's word.
 export function VoiceChannel({ channel, host, members }: { channel: Channel; host: string; members: Map<string, Member> }) {
   const here = useHere(host, channel.id);
   return (
@@ -82,7 +83,7 @@ export function VoiceChannel({ channel, host, members }: { channel: Channel; hos
           <ul className="voice-people" aria-label={`In ${channel.name}`}>
             {channel.voice.map((p) => {
               const member = members.get(p.identity);
-              const name = member ? member.nickname || member.name : "Someone";
+              const name = member ? shownName(member) : "Someone";
               return (
                 <li key={p.device}>
                   <Avatar name={name} of={member?.address} size="small" />

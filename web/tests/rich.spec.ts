@@ -32,6 +32,18 @@ test("an edit counts only from the message's own sender and only for the message
   expect(fold(list.slice(0, 3), ALICE, true)[0]).toMatchObject({ text: "helo", edited: false });
 });
 
+test("an edit and a reaction stay with their message where another took its number", () => {
+  const list = [
+    message(3, BOB, "new three", { ref: "n3" }),
+    message(3.5, ALICE, "three", { ref: "r3" }),
+    message(4, ALICE, "three, edited", { edit: { target: 3 }, targetRef: "r3" }),
+    message(5, BOB, "", { reaction: { target: 3, emoji: "👍", remove: false }, targetRef: "r3" }),
+  ];
+  const [other, its] = fold(list, ALICE, true);
+  expect(other).toMatchObject({ text: "new three", edited: false, reactions: [] });
+  expect(its).toMatchObject({ text: "three, edited", edited: true, reactions: [{ emoji: "👍", who: [BOB] }] });
+});
+
 test("reactions count per member until taken back, and one naming another message's ref counts nowhere", () => {
   const react = (id: number, sender: string, emoji: string, remove = false, targetRef = "r1") =>
     message(id, sender, "", { reaction: { target: 1, emoji, remove }, targetRef });

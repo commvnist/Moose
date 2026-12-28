@@ -65,18 +65,16 @@ export class SignIns {
     return last;
   }
 
-  /// This device's order `order`; null from a home up to 0.15.2, which takes
-  /// none and asks for none.
-  async order(order: string, subject = "", wrapped = ""): Promise<Ordered | null> {
+  /// This device's order `order`.
+  async order(order: string, subject = "", wrapped = ""): Promise<Ordered> {
     const response = await this.hands.post("/v1/account/challenge", {});
-    if (response.status === 404 || response.status === 405) return null;
     if (!response.ok) throw new Error(`the home's challenge answered ${response.status}`);
     const { ceremony, challenge } = (await response.json()) as { ceremony: string; challenge: string };
     return { ceremony, signature: this.hands.sign(order, subject, wrapped, challenge) };
   }
 
   /// What is kept of the sign-in with `token`: one not seen before was made
-  /// just now, or with an app up to 0.15.2, which kept nothing of it.
+  /// just now.
   private kept(token: string): SignInKept {
     const kept = this.hands.now()?.kept;
     return kept?.token === token ? kept : { token, at: Date.now(), renewed: Date.now() };
@@ -132,7 +130,7 @@ export class SignIns {
       }
       const ordered = await this.order("renew");
       const now = this.hands.now();
-      if (!ordered || now?.token !== token) return null;
+      if (now?.token !== token) return null;
       const response = await this.hands.post("/v1/account/session/renew", { device_key: now.device, ...ordered });
       if (response.status === 401) {
         this.refused = { token, at: Date.now() };

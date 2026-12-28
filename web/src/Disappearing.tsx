@@ -30,11 +30,7 @@ export function timerText(seconds: number): string {
 
 export const DISAPPEARED = "This message disappeared.";
 
-type Place = { view: View | null; connection: string };
-
-/// Whether the server is known to keep messages that disappear: one from
-/// before 0.10. While it can't be reached it hasn't said.
-const keepsThem = ({ view, connection }: Place) => connection === "online" && !!view && !view.reading && !view.hubClears;
+type Place = { view: View | null };
 
 /// Above the message box, while messages written there disappear.
 export function TimerLine({ place }: { place: Place }) {
@@ -45,11 +41,7 @@ export function TimerLine({ place }: { place: Place }) {
       {seconds > 0 && (
         <p className="timer-line muted">
           <HourglassIcon size={16} aria-hidden="true" />
-          <span>
-            {keepsThem(place)
-              ? `Messages disappear from the apps after ${timerText(seconds)}, but this server keeps them until it is updated.`
-              : `Messages disappear ${timerText(seconds)} after they are sent.`}
-          </span>
+          <span>{`Messages disappear ${timerText(seconds)} after they are sent.`}</span>
         </p>
       )}
     </div>
@@ -119,19 +111,15 @@ export function TimerChoice({
   );
 }
 
-const OLD_SERVER = "This server has to be updated first.";
-
 /// Why the person can't set it in a community, or null.
 export function noTimerHere(place: Place): string | null {
-  if (!place.view?.community?.mayChangeTimer) return "Only people who may manage this community can change this.";
-  return keepsThem(place) ? OLD_SERVER : null;
+  return place.view?.community?.mayChangeTimer ? null : "Only people who may manage this community can change this.";
 }
 
 /// The same in a conversation.
 function noTimerIn(c: ConversationScreen): string | null {
   const community = c.view?.community;
   if (!community || !c.view!.member || c.gone || c.replaced || c.joining || c.blocked || c.reading !== null) return "This can't be changed right now.";
-  if (keepsThem(c)) return OLD_SERVER;
   if (community.mayChangeTimer) return null;
   if (c.kind === "group") return "Only the group's owner can change this.";
   return `${c.name} has to update Moose before either of you can change this.`;

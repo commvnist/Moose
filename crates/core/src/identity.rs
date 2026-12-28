@@ -91,7 +91,7 @@ const RECOVERY_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 impl RecoveryKey {
     pub fn generate() -> Self {
         let mut seed = Zeroizing::new([0u8; 32]);
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, seed.as_mut());
+        rand_core::RngCore::fill_bytes(&mut crate::chance::OsRng, seed.as_mut());
         Self { seed }
     }
 
@@ -259,7 +259,7 @@ pub struct Recovery {
 }
 
 impl Recovery {
-    fn parse(public: Option<&RecoveryPublic>) -> Result<Self, IdentityError> {
+    pub(crate) fn parse(public: Option<&RecoveryPublic>) -> Result<Self, IdentityError> {
         let public = public.ok_or(IdentityError::Malformed)?;
         let seal_key: [u8; 32] = public
             .seal_key

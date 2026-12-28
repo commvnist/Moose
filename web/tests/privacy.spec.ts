@@ -10,6 +10,7 @@ import { STRICT_CHOICES, strictOf } from "../src/strict";
 import { watchConsole } from "./console";
 import { NAMED } from "./engine";
 import { baseScreen } from "./fake/screen";
+import { inDesktopApp } from "./desktopApp";
 
 watchConsole();
 test.use(NAMED);
@@ -275,9 +276,7 @@ test("the most serious notice shows alone over the app, and all of them on the p
 });
 
 test("a question about the account doesn't wait behind the disk, the server or a missing password", async ({ page }) => {
-  await page.addInitScript(() => {
-    (globalThis as unknown as { mooseDesktop: unknown }).mooseDesktop = { onMuteKey: () => () => {}, setMuteKey: async () => true, freeSpace: async () => ({ bytes: 1e8 }) };
-  });
+  await inDesktopApp(page, () => ({ freeSpace: async () => ({ bytes: 1e8 }) }));
   const at = { ...home([me], null), noPassword: true } as unknown as NonNullable<Screen["home"]>;
   await open(page, { home: at });
   // Both stand: the more urgent one over the app, the other on the page.

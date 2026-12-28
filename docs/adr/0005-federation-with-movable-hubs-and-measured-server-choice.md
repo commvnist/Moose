@@ -54,7 +54,7 @@ Chosen by the owner: option 2, **hub and replicas with measured placement**, del
 * Good, because servers trust each other for nothing but availability: a hostile peer can only withhold or delay what it serves, as a hostile host can today.
 * Bad, because metadata spreads. Each replica sees the space's signed log in full (its name, channels, roles, nicknames and membership) and message timing and sizes, as the host alone sees today. A member's home learns which spaces that member is in, which it does not today. Admins see where copies are kept; a space can turn replicas on other homes off, at the cost of driver 1.
 * Bad, because the server gains a second protocol to defend: signed server-to-server requests, replication and relay. That is about as much code as the delivery module.
-* Bad, because a failover during a partition can make a member see their message marked "resending" once, and a forked group be replaced.
+* Bad, because a failover during a partition can make a member see their message sent again once, below newer ones and with the time it was first written, and a forked group be replaced.
 * Bad, because a hub move copies the whole history to the new hub if it is not yet a replica, which for a large community is minutes of transfer.
 * Reversing it: the hub-move and replica entries enter every space's signed log, and servers with peers depend on the server key. Going back to one host per space means freezing each space on its current hub and ignoring those entries. That is a forward change, possible but disruptive.
 

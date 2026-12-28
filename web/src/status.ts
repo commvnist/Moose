@@ -63,8 +63,6 @@ export interface OwnStatus {
   old: string[];
   /// Where someone blocked is, so it isn't shown there, or is `anyway`.
   withheld: { place: string; name: string; anyway: boolean }[];
-  /// The home is too old to hold back notifications of closed devices.
-  homeOld: boolean;
 }
 
 /// Whether nothing may notify or sound now.

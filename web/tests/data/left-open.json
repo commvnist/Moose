@@ -1,0 +1,221 @@
+[
+  {
+    "buttons": [
+      "Remove Cara",
+      "Keep Cara"
+    ],
+    "item": {
+      "id": "AQ",
+      "kind": "taken",
+      "invite": null,
+      "webhook": null,
+      "by": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "byName": "Ben",
+      "text": "Ben removed Cara just before the old server failed, but Cara was let in again since.",
+      "why": "letInAgain",
+      "takes": {
+        "what": "member",
+        "member": {
+          "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "name": "Cara"
+        },
+        "roles": [],
+        "place": null,
+        "permissions": 0,
+        "until": 0
+      }
+    }
+  },
+  {
+    "buttons": [
+      "Ban Cara",
+      "Keep Cara"
+    ],
+    "item": {
+      "id": "AQ",
+      "kind": "taken",
+      "invite": null,
+      "webhook": null,
+      "by": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "byName": "Ben",
+      "text": "Ben banned Cara just before the old server failed, but no longer had the right to.",
+      "why": "noRight",
+      "takes": {
+        "what": "ban",
+        "member": {
+          "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "name": "Cara"
+        },
+        "roles": [],
+        "place": null,
+        "permissions": 0,
+        "until": 0
+      }
+    }
+  },
+  {
+    "buttons": [
+      "Time out Cara",
+      "Leave as it is"
+    ],
+    "item": {
+      "id": "AQ",
+      "kind": "taken",
+      "invite": null,
+      "webhook": null,
+      "by": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "byName": "Ben",
+      "text": "Ben timed Cara out.",
+      "why": "noRight",
+      "takes": {
+        "what": "timeout",
+        "member": {
+          "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "name": "Cara"
+        },
+        "roles": [],
+        "place": null,
+        "permissions": 0,
+        "until": 4070952000
+      }
+    }
+  },
+  {
+    "buttons": [
+      "Take the role Helper from Cara",
+      "Leave as it is"
+    ],
+    "item": {
+      "id": "AQ",
+      "kind": "taken",
+      "invite": null,
+      "webhook": null,
+      "by": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "byName": "Ben",
+      "text": "Ben took a role from Cara.",
+      "why": "noRight",
+      "takes": {
+        "what": "roles",
+        "member": {
+          "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "name": "Cara"
+        },
+        "roles": [
+          {
+            "id": 5,
+            "name": "Helper"
+          }
+        ],
+        "place": null,
+        "permissions": 0,
+        "until": 0
+      }
+    }
+  },
+  {
+    "buttons": [
+      "Delete the role Helper",
+      "Leave as it is"
+    ],
+    "item": {
+      "id": "AQ",
+      "kind": "taken",
+      "invite": null,
+      "webhook": null,
+      "by": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "byName": "Ben",
+      "text": "Ben deleted a role.",
+      "why": "noRight",
+      "takes": {
+        "what": "role",
+        "member": null,
+        "roles": [
+          {
+            "id": 5,
+            "name": "Helper"
+          }
+        ],
+        "place": null,
+        "permissions": 0,
+        "until": 0
+      }
+    }
+  },
+  {
+    "buttons": [
+      "Take “Ban members” from the role Helper",
+      "Leave as it is"
+    ],
+    "item": {
+      "id": "AQ",
+      "kind": "taken",
+      "invite": null,
+      "webhook": null,
+      "by": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "byName": "Ben",
+      "text": "Ben took a right from a role.",
+      "why": "noRight",
+      "takes": {
+        "what": "permissions",
+        "member": null,
+        "roles": [
+          {
+            "id": 5,
+            "name": "Helper"
+          }
+        ],
+        "place": null,
+        "permissions": 512,
+        "until": 0
+      }
+    }
+  },
+  {
+    "buttons": [
+      "Take “Ban members” from Cara in #plans",
+      "Leave as it is"
+    ],
+    "item": {
+      "id": "AQ",
+      "kind": "taken",
+      "invite": null,
+      "webhook": null,
+      "by": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "byName": "Ben",
+      "text": "Ben took a right in a channel.",
+      "why": "noRight",
+      "takes": {
+        "what": "overwrite",
+        "member": {
+          "id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "name": "Cara"
+        },
+        "roles": [],
+        "place": {
+          "id": 3,
+          "name": "plans",
+          "category": false
+        },
+        "permissions": 512,
+        "until": 0
+      }
+    }
+  },
+  {
+    "buttons": [
+      "Cancel link",
+      "Leave it open"
+    ],
+    "item": {
+      "id": "AQ",
+      "kind": "invite",
+      "invite": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc",
+      "webhook": null,
+      "by": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "byName": "Ben",
+      "text": "Ben had cancelled a link.",
+      "why": null,
+      "takes": null
+    }
+  }
+]

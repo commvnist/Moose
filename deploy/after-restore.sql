@@ -13,9 +13,13 @@ BEGIN;
 DO $$
 DECLARE
     once TEXT;
-    -- More than twice what a server that takes a conversation over leaves
-    -- free (`FAILOVER_GAP` in moves.rs, up to 2^25).
-    further CONSTANT BIGINT := 1 << 26;
+    -- When the backup was made, in Unix seconds, or null: as `moose restore`
+    -- says, else as its newest message does.
+    newest BIGINT := nullif(current_setting('moose.backup_made', true), '')::bigint;
+    since DOUBLE PRECISION;
+    further BIGINT;
+    -- Whether each conversation notes here how far numbers went.
+    noted CONSTANT BOOLEAN := to_regclass('takeovers') IS NOT NULL;
     -- Whether the database is known to lack what was written after the
     -- backup: `moose restore` and `moose restored yes` say so. A server
     -- that only finds its database in a new place can't know: moving it to
@@ -26,12 +30,28 @@ DECLARE
                      FROM server_settings WHERE name = 'restored'), false);
 BEGIN
     -- Past every message written since the backup, also where this server took
-    -- a conversation over meanwhile, and no further: a conversation can move
-    -- to another server only while its ids are at most 2^32 ahead of that
-    -- server's, so this leaves room for about 60 restores. Where
-    -- `moose restore` replaces a database in use, it names that one's last
-    -- number, which is past the backup's when a backup is put back twice, or a
-    -- restore is taken back.
+    -- a conversation over meanwhile: at least twice what that leaves free
+    -- (`FAILOVER_GAP` in moves.rs, up to 2^25). Past what it gave after an
+    -- earlier restore of the same backup too: so it goes further the longer
+    -- ago the backup is, by 1024 for each second of the first 24 days and 64
+    -- for each after, more than any server takes. Where `moose restore`
+    -- replaces a database in use, it names that one's last number as well.
+    -- A message dated later than now says nothing: a server up to 0.17.2 stored
+    -- whatever another one gave it.
+    -- Of two restores of one backup the second must go further than the first,
+    -- or apps that read on from the highest number they know miss what is
+    -- written then. That holds wherever the clock is right the second time.
+    -- Where it is behind the backup, or nothing says when that was made, how
+    -- far goes by chance, short of what a right clock gives: two such restores
+    -- most likely stay apart, but the second may go less far. So `moose restore`
+    -- refuses to run with such a clock.
+    IF newest IS NULL AND to_regclass('messages') IS NOT NULL THEN
+        EXECUTE 'SELECT max(server_time) FROM messages WHERE server_time <= extract(epoch FROM now())' INTO newest;
+    END IF;
+    since := greatest(0, coalesce(extract(epoch FROM now()) - newest, 0));
+    further := (1 << 26)
+        + CASE WHEN since > 0 THEN 1 << 26 ELSE floor(random() * (1 << 26)) END
+        + floor(least(since, 1 << 21) * 1024 + least(greatest(since - (1 << 21), 0), 1 << 28) * 64);
     IF to_regclass('messages_id_seq') IS NOT NULL THEN
         PERFORM setval('messages_id_seq', greatest(
             nextval('messages_id_seq'),
@@ -41,8 +61,9 @@ BEGIN
     -- The same for each conversation, for whoever goes on from here: where it
     -- lives here, the place of a deleted message, in no channel, says how far
     -- numbers were given. A copy may be taken over here again, with the same
-    -- numbers left free as before the restore.
-    IF to_regclass('takeovers') IS NOT NULL THEN
+    -- numbers left free as before the restore. Here, not at the server's start:
+    -- after `moose rollback --with-data` one starts that doesn't do it.
+    IF noted THEN
         INSERT INTO messages (space, id, channel, sender_device, epoch, envelope, server_time, deleted_hash)
             SELECT s.id, (SELECT last_value FROM messages_id_seq), 0, '', 0, '', 0, sha256('')
             FROM (SELECT id FROM spaces WHERE landed
@@ -71,18 +92,22 @@ BEGIN
 
     -- That the database was restored: when, from a backup of when (where
     -- `moose restore` says so), and that the steps of the encryption
-    -- groups (groups.epoch, call_groups.epoch) haven't been moved on yet.
+    -- groups (groups.epoch) haven't been moved on yet.
     -- This must not move them: the apps of a server older than 0.7.0 can't
     -- tell that it lost their group, and would stop sending. 0.7.0 and later
     -- move them at their next start (db.rs, `MOVE_STEPS`) and say so here,
     -- but only where the database went back: each device then has to get into
-    -- each group again. Otherwise `moose doctor` asks.
+    -- each group again. Otherwise `moose doctor` asks. How far
+    -- numbers went is noted then too (db.rs, `NOTE_NUMBERS`) where the
+    -- database lacks the tables for that until the server has started.
     INSERT INTO server_settings (name, value)
         SELECT 'restored', convert_to(json_build_object(
             'at', floor(extract(epoch FROM now())),
             'backup', nullif(current_setting('moose.backup_made', true), '')::bigint,
             'went_back', went_back,
-            'steps_moved', false)::text, 'UTF8')
+            'steps_moved', false,
+            'leap', further,
+            'numbers_noted', noted)::text, 'UTF8')
         ON CONFLICT (name) DO UPDATE SET value = excluded.value;
 
     -- The numbers PostgreSQL gave this installation, this database and this

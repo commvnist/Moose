@@ -429,7 +429,7 @@ test("a friend elsewhere answers someone on a private server, hears of its new l
   const tablet = await another.newPage();
   await tablet.goto(`${open.origin}/`);
   await tablet.getByLabel("Your name here").fill("eve");
-  await tablet.getByLabel("Password").fill("correct horse battery");
+  await tablet.getByRole("textbox", { name: "Password" }).fill("correct horse battery");
   await tablet.getByRole("button", { name: "Sign in", exact: true }).click();
   await toHome(tablet);
   await chats(tablet).getByRole("button", { name: /^Ada/ }).first().click({ timeout: 60_000 });
@@ -717,7 +717,7 @@ test("an account moves its home from a private server to another one, signs in a
     const page = await (await browserOf(browser)).newPage();
     await page.goto(link);
     await page.getByLabel("Your name here").fill("ada");
-    await page.getByLabel("Password").fill(password);
+    await page.getByRole("textbox", { name: "Password" }).fill(password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(rail(page, /^Day birds/)).toBeVisible({ timeout: 60_000 });
     return page;
@@ -960,47 +960,12 @@ test("the Android app's own line brings its pushes at once through Caddy, also o
   const other = await (await browserOf(browser)).newPage();
   await other.goto(`${hidden.origin}/${FIRST}/`);
   await other.getByLabel("Your name here").fill("ada");
-  await other.getByLabel("Password").fill("correct horse battery");
+  await other.getByRole("textbox", { name: "Password" }).fill("correct horse battery");
   const from = Date.now();
   await other.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect.poll(() => listening.got.text, { timeout: 30_000 }).toMatch(/^id: \S+\ndata: \S+\n\n/m);
   expect(listening.got.at - from).toBeLessThan(15_000);
   listening.stop();
-});
-
-test("a friend whose app is 0.15.2 and someone on a private server write each other", async ({ browser }) => {
-  test.skip(!CHROMIUM, ONE_ADDRESS);
-  test.skip(!process.env.E2E_OLD_APP, "needs the web app of 0.15.2");
-  test.setTimeout(240_000);
-  hidden = await anew(hidden);
-  open = await anew(open);
-  told.length = 0;
-  const olds = await browser.newContext({ serviceWorkers: "block", ignoreHTTPSErrors: true });
-  const types: Record<string, string> = { html: "text/html", js: "text/javascript", css: "text/css", wasm: "application/wasm", svg: "image/svg+xml" };
-  await olds.route(
-    (url) => url.origin === open.origin && !/^\/(v1|healthz|\.well-known|livekit)/.test(url.pathname),
-    (route) => {
-      const asked = new URL(route.request().url()).pathname;
-      const file = /\.\w+$/.test(asked) ? asked : "/index.html";
-      return route.fulfill({ body: readFileSync(`${process.env.E2E_OLD_APP}${file}`), contentType: types[file.split(".").at(-1)!] ?? "application/octet-stream" });
-    },
-  );
-  const [ada, eve] = [await (await browserOf(browser)).newPage(), await olds.newPage()];
-  await found(eve, await open.run({ door: THIRD, private: false }), "Day birds", "Eve");
-  // Friends from before the server was private.
-  await found(ada, await hidden.run({ door: FIRST, private: false }), "Night owls", "Ada");
-  await befriend(ada, eve, "eve@open.localhost", "Ada");
-  await direct([ada, "Ada"], [eve, "Eve"], "before the wall");
-  await direct([eve, "Eve"], [ada, "Ada"], "and back");
-  await hidden.run({ door: FIRST, private: true });
-  await direct([ada, "Ada"], [eve, "Eve"], "from behind it");
-  await direct([eve, "Eve"], [ada, "Ada"], "still heard");
-  await ada.reload();
-  await eve.reload();
-  await toHome(eve);
-  await chats(eve).getByRole("button", { name: /^Ada/ }).first().click({ timeout: 60_000 });
-  await direct([eve, "Eve"], [ada, "Ada"], "after both began anew");
-  expect(told).toEqual([]);
 });
 
 test("a call goes through the web's port where a network lets out nothing else", async () => {

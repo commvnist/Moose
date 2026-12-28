@@ -13,12 +13,12 @@ const server = createServer((request, response) => {
   request.on("data", (part) => {
     one.bytes += part.length;
     // A connection that is slow to take it.
-    if (request.url === "/v1/media/slow-line") request.pause(), setTimeout(() => request.resume(), 20);
+    if (request.url === "/v1/media/slow-line") request.pause(), setTimeout(() => request.resume(), 60);
   });
   response.on("close", () => (one.closed = !response.writableEnded));
   if (request.url === "/slow-answer") {
     response.writeHead(200).write("a");
-    setTimeout(() => response.end("b"), 400);
+    setTimeout(() => response.end("b"), limits.answer + 200);
   } else if (request.url === "/early") response.end("early");
   else if (!request.url?.startsWith("/never")) request.on("end", () => response.end("ok"));
 });
@@ -26,13 +26,14 @@ let at = "";
 before(() => new Promise((ready) => server.listen(0, "127.0.0.1", () => ((at = `http://127.0.0.1:${/** @type {any} */ (server.address()).port}`), ready(undefined)))));
 after(() => (server.closeAllConnections(), server.close()));
 
-const limits = { answer: 150, byte: 1 / 100_000 };
-const ask = (/** @type {string} */ path, /** @type {any} */ init = {}) => patiently((request, more) => fetch(request, more), new Request(at + path, init), limits);
+/** Long enough for a busy computer to begin an answer. */
+const limits = { answer: 1_000, byte: 1 / 100_000 };
+const ask = (/** @type {string} */ path, /** @type {any} */ init = {}, answer = limits.answer) => patiently((request, more) => fetch(request, more), new Request(at + path, init), { ...limits, answer });
 /** A body whose parts come slowly. */
 const slowly = (parts = 5) =>
   new ReadableStream({
     async pull(to) {
-      await new Promise((later) => setTimeout(later, 80));
+      await new Promise((later) => setTimeout(later, 250));
       if (parts-- > 0) to.enqueue(new Uint8Array(1000));
       else to.close();
     },
@@ -42,7 +43,7 @@ const wait = (/** @type {number} */ ms) => new Promise((later) => setTimeout(lat
 test("a request that is never answered is given up, and its connection let go", async () => {
   await assert.rejects(ask("/never"), { name: "AbortError" });
   await assert.rejects(ask("/never-sent", { method: "POST", body: "hello" }), { name: "AbortError" });
-  await wait(50);
+  while (!seen["/never"].closed || !seen["/never-sent"].closed) await wait(20);
   assert.deepEqual([seen["/never"].closed, seen["/never-sent"].closed, seen["/never-sent"].bytes], [true, true, 5]);
 });
 
@@ -58,7 +59,7 @@ test("what is sent and what is answered take as long as they need", async () => 
   assert.equal(await slow.text(), "ok");
   assert.ok(Date.now() - took > limits.answer, `${Date.now() - took} ms`);
   const early = await ask("/early", { method: "PUT", body: slowly(), duplex: "half" });
-  await wait(700);
+  await wait(limits.answer + 200);
   assert.equal(await early.text(), "early");
 });
 

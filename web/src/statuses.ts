@@ -4,7 +4,7 @@
 // account shares (status.ts).
 
 import type { View } from "./protocol";
-import { chosenIn, fits, isAnyway, isDnd, oneLine, type Choice, type Chosen, type OwnStatus, type StatusEntry } from "./status";
+import { chosenIn, fits, isAnyway, oneLine, type Choice, type Chosen, type OwnStatus, type StatusEntry } from "./status";
 import type { Session } from "./wasm/moose_wasm.js";
 
 /// A place with an engine: a community, a conversation, or a connection that
@@ -68,14 +68,13 @@ export class Statuses {
   private settling = false;
   /// What the home was last known to hold; undefined: not known.
   private home: string | undefined;
-  private homeOld = false;
   private telling: Promise<void> = Promise.resolve();
   private tellAgain: ReturnType<typeof setTimeout> | undefined;
   /// What the service worker was left goes by this.
   private covered: string | undefined;
   /// The home answered, or a quiet time was chosen here. Until then what an
-  /// earlier run left the service worker stays: at an old home nothing else
-  /// keeps the device quiet.
+  /// earlier run left the service worker stays: another device may have ended
+  /// the one kept here.
   private mayCover = false;
   private dropping = false;
   /// This device is unused.
@@ -122,7 +121,6 @@ export class Statuses {
   /// taken in.
   read(began: number) {
     this.readAt = Math.max(this.readAt, began);
-    if (this.homeOld) this.home = undefined;
     this.tellHome();
     this.dropLine();
     this.settle();
@@ -194,16 +192,16 @@ export class Statuses {
 
   /// Leaves the service worker how long to be quiet: while pushes may still
   /// be on their way, as the home holds back the rest and hears when another
-  /// device ends it; to the end where the home is too old. `again`: from now.
+  /// device ends it. `again`: from now.
   private cover(again = false) {
     const { choice, until } = this.now();
     const dnd = choice === "dnd";
     if (dnd && !this.mayCover) return;
-    const covered = dnd ? `${until} ${this.homeOld}` : "none";
+    const covered = dnd ? String(until) : "none";
     if (covered === this.covered && !(again && dnd)) return;
     this.covered = covered;
     const soon = Date.now() + ON_ITS_WAY_MS;
-    const quiet = !dnd ? null : this.homeOld ? (until ?? 0) : Math.min(until ?? soon, soon);
+    const quiet = dnd ? Math.min(until ?? soon, soon) : null;
     this.hands.keepQuiet(quiet).catch(() => (this.covered = undefined));
   }
 
@@ -310,7 +308,7 @@ export class Statuses {
       const held = quiet && !past ? String(quiet.until ?? 0) : "none";
       if (wanted === held) {
         this.home = held;
-        if (choice === "dnd") this.answered(false);
+        if (choice === "dnd") this.answered();
         return;
       }
     }
@@ -318,19 +316,15 @@ export class Statuses {
       choice === "dnd"
         ? await this.hands.account("PUT", "/v1/account/quiet", { until: until === null ? null : seconds(until) })
         : await this.hands.account("DELETE", "/v1/account/quiet");
-    const old = told.status === 404 || told.status === 405;
-    if (!told.ok && !old) return;
+    if (!told.ok) return;
     this.home = wanted;
-    this.answered(old);
+    this.answered();
   }
 
-  /// The home said whether it holds back pushes: one that is `old` doesn't.
-  private answered(old: boolean) {
+  /// The home has what was chosen.
+  private answered() {
     this.mayCover = true;
-    const changed = old !== this.homeOld;
-    this.homeOld = old;
     this.cover(true);
-    if (changed) this.hands.changed();
   }
 
   // -- For the page ----------------------------------------------------------------------
@@ -346,10 +340,8 @@ export class Statuses {
       ownText,
       old: [],
       withheld: [],
-      homeOld: false,
     };
     const says = own.line !== null || choice === "away" || choice === "dnd";
-    own.homeOld = this.homeOld && isDnd(own);
     if (!says && choice !== "offline") return own;
     const list = this.hands.list();
     const hosts = new Set<string>();

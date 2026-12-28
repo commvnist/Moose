@@ -13,7 +13,7 @@
 //! token without having seen it unblinded, and two tokens it issued look
 //! alike.
 
-use rand_core::OsRng;
+use crate::chance::OsRng;
 use voprf::{BlindedElement, EvaluationElement, Group, PoprfClient, PoprfServer, Proof};
 use zeroize::Zeroizing;
 
@@ -57,12 +57,6 @@ impl Class {
     /// channel: it names channel 0.
     pub fn is_for_space(self) -> bool {
         matches!(self, Class::Upload | Class::Mention)
-    }
-
-    /// Whether servers have issued this class only since 0.14. One from
-    /// before refuses a whole request that asks for it.
-    pub fn is_for_mentions(self) -> bool {
-        matches!(self, Class::Mention | Class::MentionAll)
     }
 
     pub fn to_u32(self) -> u32 {

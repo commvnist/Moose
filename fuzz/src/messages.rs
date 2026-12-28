@@ -65,6 +65,7 @@ pub fn envelope((channel, epoch): (u64, u64), key: &[u8; 32], plain: &[u8]) -> V
         group_id,
         epoch,
         nonce: NONCE.to_vec(),
+        key_mark: moose_core::encryption::key_mark(key, &NONCE).to_vec(),
     }
     .encode_to_vec()
 }
@@ -251,6 +252,7 @@ fn opened(who: &Person, kind: pb::content::Kind) -> Opened {
         names_key: None,
         newest_names_key: None,
         profile: vec![],
+        sealed_profile: vec![],
         token_key: None,
         disappears_after: 0,
     }

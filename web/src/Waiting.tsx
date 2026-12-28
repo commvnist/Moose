@@ -1,17 +1,42 @@
 // Who waits to be let in, where a community approves its new members.
 
+import { useCallback, useMemo, useRef } from "react";
 import { time } from "./dates";
 import { act, type Community } from "./Manage";
+import { useNamed } from "./memberGroups";
 import { client } from "./session";
 import { Dialog } from "./ui/Dialog";
+import { LongList } from "./ui/LongList";
 import { Told } from "./ui/Notice";
 import type { Member, Screen } from "./protocol";
 import { nameInList, NameInList } from "./unnamed";
 
 /// Those a moderator must still approve, who waited longest first.
-export function waitingIn(community: Community): Member[] {
-  if (community.verification !== "approval") return [];
-  return community.members.filter((m) => m.unverified && !m.bot).sort((a, b) => a.joinedAt - b.joinedAt);
+export function waitingIn(verification: Community["verification"], members: Member[]): Member[] {
+  if (verification !== "approval") return [];
+  return members.filter((m) => m.unverified && !m.bot).sort((a, b) => a.joinedAt - b.joinedAt);
+}
+
+const about = (m: Member) => `${!m.memberKey && m.address ? `${m.address} · ` : ""}joined ${time(m.joinedAt)}`;
+const inWords = (m: Member) => `${nameInList(m)}, ${about(m)}`;
+
+function Waits({ member: m, onOpen }: { member: Member; onOpen: () => void }) {
+  const name = nameInList(m);
+  return (
+    <>
+      <span>
+        <button type="button" className="link start" aria-label={`Open profile of ${name}`} onClick={onOpen}>
+          <strong dir="auto">
+            <NameInList of={m} />
+          </strong>
+        </button>
+        <small className="muted line">{about(m)}</small>
+      </span>
+      <button aria-label={`Approve ${name}`} onClick={() => void act(client, { kind: "approve", member: m.id })}>
+        Approve
+      </button>
+    </>
+  );
 }
 
 export function WaitingDialog({
@@ -25,7 +50,12 @@ export function WaitingDialog({
   onMember: (id: string) => void;
   onClose: () => void;
 }) {
-  const waiting = waitingIn(community);
+  const members = useNamed(community.members);
+  const waiting = useMemo(() => waitingIn(community.verification, members), [community.verification, members]);
+  // The rows stay as they are while the app around them changes.
+  const open = useRef(onMember);
+  open.current = onMember;
+  const row = useCallback((m: Member) => <Waits member={m} onOpen={() => open.current(m.id)} />, []);
   return (
     <Dialog title="New members" onClose={onClose}>
       <div className="stack">
@@ -36,28 +66,7 @@ export function WaitingDialog({
         </p>
         <Told fresh notice={screen.notice} failures={screen.failures} />
         {waiting.length > 0 && (
-          <ul className="plain">
-            {waiting.map((m) => {
-              const name = nameInList(m);
-              return (
-                <li key={m.id} className="row spread">
-                  <span>
-                    <button type="button" className="link start" aria-label={`Open profile of ${name}`} onClick={() => onMember(m.id)}>
-                      <strong dir="auto">
-                        <NameInList of={m} />
-                      </strong>
-                    </button>
-                    <small className="muted line">
-                      {!m.memberKey && m.address && `${m.address} · `}joined {time(m.joinedAt)}
-                    </small>
-                  </span>
-                  <button aria-label={`Approve ${name}`} onClick={() => void act(client, { kind: "approve", member: m.id })}>
-                    Approve
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
+          <LongList items={waiting} row={row} words={inWords} search="Search new members" height={5} className="row spread" />
         )}
       </div>
     </Dialog>

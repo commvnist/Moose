@@ -19,7 +19,7 @@ const eve = "03".repeat(32);
 const channel = (id: number, name: string, kind: "text" | "voice" = "text"): Channel => ({
   ...{ id, name, topic: "", kind, forum: false, category: null, position: id },
   ...{ canView: true, canSend: true, canMentionEveryone: true, canAttach: true, canManageMessages: true, canConnect: true, canSpeak: true, canVideo: true, canShareScreen: true },
-  ...{ slowmode: 0, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
+  ...{ slowmode: 0, slowmodeExempt: true, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
 });
 const member = (id: string, name: string): Member => ({
   ...{ id, identity: id, memberKey: false, name, address: `${name.toLowerCase()}@here.example`, nickname: "", owner: false, roles: [] },

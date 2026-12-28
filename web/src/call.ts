@@ -1,9 +1,9 @@
 // The page's side of a call: LiveKit's room, which needs WebRTC and so
-// can't run in the worker, fed with the frame keys the worker's engine
-// derives from the call's MLS group.
+// can't run in the worker, fed with the frame keys the worker's engine makes
+// and is given (docs/design/0014-call-keys.md).
 //
-// Each member's frames are encrypted under its own key, set per device in
-// LiveKit's keyring at slot `epoch mod 16`; see callKeys.ts for when.
+// Each device's frames are encrypted under its own key, which the engine puts
+// into LiveKit's keyring (callKeys.ts).
 
 import type {
   AudioCaptureOptions,
@@ -19,22 +19,24 @@ import type {
   Track,
   VideoPreset,
 } from "livekit-client";
-import { KeySchedule, SLOTS, type Keyring } from "./callKeys";
+import { keepAwake } from "./awake";
+import { KeyQueue, SLOTS, type Keyring } from "./callKeys";
 import { mayPlay } from "./callMedia";
+import type { Opens } from "./callOpens";
 import { OFFLINE_LIMIT_MS, REJOIN_DELAYS_MS, RejoinTries, rejoins, waitToRejoin } from "./callReconnect";
 import { isSilenced, onPersonVolumes, personVolume, Playback } from "./callVolume";
 import { askNoOthers } from "./callAddresses";
 import { alsoByWeb, webPort } from "./callWeb";
-import { allOpen, Saving, SAVING_AFTER_MS } from "./callSaving";
 import { type Hush, sendEvenly } from "./callSound";
 import { CallStore, type CallEnd, type CallPlace, type CallState, type CallStats, type Quality } from "./callState";
 import type { Client } from "./client";
+import { fetched } from "./fetched";
 import { LevelMeter } from "./micLevel";
 import { NoiseFilter } from "./noise";
-import { loadFailed, replaced } from "./offline";
-import type { CallEvent } from "./protocol";
+import { replaced } from "./offline";
+import type { CallEvent, CallPerson } from "./protocol";
 import { quietly } from "./ui/Notice";
-import { AUDIO_BITRATE, onDevice, onVoiceSettings, TALK_RELEASE_MS, voiceSettings, type ScreenQuality, type VoiceSettings } from "./voice";
+import { AUDIO_BITRATE, onDevice, onVoiceSettings, TALK_RELEASE_MS, voiceSettings, type AudioQuality, type ScreenQuality, type VoiceSettings } from "./voice";
 
 /// Each screen sharing choice (voice.ts): its size and frame rate, the
 /// bitrate it is sent at, and whether the encoder keeps detail (text
@@ -110,6 +112,9 @@ const MEASURE_MS = 200;
 /// ask each other whether they are there.
 const COUNT_MS = 500;
 const NOTHING_MS = 2_500;
+/// After how long without one LiveKit is made to connect again, where the
+/// network carries: it would notice only after some twelve seconds itself.
+const STUCK_MS = 5_000;
 /// A participant shows as speaking this long after the last loud sample,
 /// so the sign doesn't flicker between words.
 export const SPEAKING_HOLD_MS = 800;
@@ -152,9 +157,6 @@ function validFrom(token: string): number {
 /// again, before that is said or no longer said.
 const WEAK_MS = 6_000;
 
-/// How long after connecting a call may still be setting up its group.
-const JOINING_MS = 5_000;
-
 const NO_MICROPHONE = "Your microphone isn't available.";
 const TAKEN = "Your device has turned your microphone off, perhaps for another app. Others can't hear you.";
 /// How long the microphone may be taken before the person is told: as it
@@ -180,29 +182,26 @@ type LiveKit = typeof import("livekit-client");
 /// it is most of the app's script, and most visits make no call. The
 /// service worker keeps it once the app has been quiet for a while, so a
 /// call waits on it only on a first visit.
-let livekit: Promise<LiveKit> | null = null;
-/// How the microphone is sent in the call under way.
-let saving: Saving | null = null;
+const livekit = fetched(() => import("livekit-client"));
+let prepared = false;
+/// A sound packet leaves each so many milliseconds while data is saved: half as
+/// many as usual, since what is sent around each weighs more than the sound.
+const SAVING_PTIME = 40;
+/// The quality the microphone was last published at.
+let sentAt: AudioQuality | null = null;
 /// The web's port, by which it goes where nothing else gets through.
 let byWeb: number | null = null;
 
-function loadLiveKit(): Promise<LiveKit> {
-  livekit ??= import("livekit-client").then(
-    (lk) => {
-      // Below this it writes the call server's whole address to the console.
-      lk.setLogLevel("warn");
-      sendEvenly(() => saving?.ptime ?? null);
-      alsoByWeb(() => byWeb);
-      askNoOthers();
-      return lk;
-    },
-    (e: unknown) => {
-      // Fetched again by the next call.
-      livekit = null;
-      throw e;
-    },
-  );
-  return livekit;
+async function loadLiveKit(): Promise<LiveKit> {
+  const lk = await livekit();
+  if (prepared) return lk;
+  prepared = true;
+  // Below this it writes the call server's whole address to the console.
+  lk.setLogLevel("warn");
+  sendEvenly(() => (sentAt === "low" ? SAVING_PTIME : null));
+  alsoByWeb(() => byWeb);
+  askNoOthers();
+  return lk;
 }
 
 type FrameKeys = InstanceType<LiveKit["BaseKeyProvider"]> & Keyring;
@@ -210,8 +209,9 @@ type FrameKeys = InstanceType<LiveKit["BaseKeyProvider"]> & Keyring;
 function frameKeys(lk: LiveKit): FrameKeys {
   class Provider extends lk.BaseKeyProvider implements Keyring {
     constructor() {
-      // No ratcheting: keys come only from the call's group.
-      super({ sharedKey: false, ratchetWindowSize: 0, keyringSize: SLOTS });
+      // No ratcheting: keys come only from the engine. And none counts as wrong
+      // after some frames it doesn't open: the call server could send those.
+      super({ sharedKey: false, ratchetWindowSize: 0, keyringSize: SLOTS, failureTolerance: -1 });
     }
 
     async put(device: string, slot: number, key: Uint8Array) {
@@ -288,13 +288,17 @@ interface Live {
   /// Encrypts and decrypts the call's packets (callWorker.ts).
   worker: Worker | null;
   provider: FrameKeys;
-  keys: KeySchedule;
+  keys: KeyQueue;
+  /// The other devices in the room, and whose each was that ever was, by the
+  /// engine's word.
+  people: Map<string, CallPerson>;
+  whose: Map<string, string>;
+  /// This account's identity.
+  self: string | null;
   meters: Map<string, Meter>;
   screenSounds: Map<string, ScreenSound>;
   /// Connected, so there is something to publish the microphone to.
   joined: boolean;
-  /// When it first connected, in ms.
-  joinedAt: number;
   /// Since when the connection has been other than what `state.weak` says.
   weakSince: number | null;
   /// Since when the system has kept the microphone silent.
@@ -314,10 +318,6 @@ interface Live {
   /// The microphone as captured, held here so it can be silenced while
   /// LiveKit is still publishing it, or publishing it again.
   captured: LocalAudioTrack | null;
-  /// How the microphone is sent, once there is a room.
-  saving: Saving | null;
-  /// Waits to save data again.
-  savingTimer: ReturnType<typeof setTimeout> | null;
   /// The noise filter failed here: the microphone goes without it until
   /// the setting changes or the call is joined again.
   unfiltered: boolean;
@@ -345,6 +345,12 @@ interface Live {
   /// How many packets had come over its connection when that was last seen,
   /// and since when none has; null where the browser doesn't count them.
   came: { packets: number; since: number; seen: number } | null;
+  /// What the engine was last asked as the connection was back, until it is
+  /// answered.
+  asked: Promise<unknown> | null;
+  /// The server answered since the call's connection seems gone, so the
+  /// network carries.
+  reaches: boolean;
   /// Joined again by itself, and not yet said to be back.
   returning: boolean;
   /// Set while this call is an automatic rejoin not yet connected.
@@ -370,8 +376,6 @@ interface Live {
   sessions: Map<string, string>;
   /// Who was in it then.
   told: string | null;
-  /// Every device that has been in LiveKit's room since this one joined.
-  met: Set<string>;
 }
 
 /// How large a picture is shown, in pixels of the screen; null while it
@@ -432,7 +436,7 @@ export class Calls {
     for (const [kind, from, to] of switches) {
       if (from !== to) await this.inTurn(live, () => this.use(live, room, kind, to));
     }
-    if (now.quality !== was.quality) await this.suit(live, 0);
+    if (now.quality !== was.quality) this.suit(live);
     if (now.screen !== was.screen) await this.reshare(live);
   }
 
@@ -530,64 +534,26 @@ export class Calls {
     }
   }
 
-  /// Whether data is to be saved on the microphone now (callSaving.ts).
-  private saves(live: Live): boolean {
-    return !!live.room && voiceSettings().quality === "low" && allOpen(live.room);
-  }
-
-  /// Sends the microphone as the setting and the others' apps now have it:
-  /// with more data at once, with less after `wait` ms.
-  private async suit(live: Live, wait: number) {
-    const { saving } = live;
-    if (!saving) return;
-    const saves = this.saves(live);
-    if (live.savingTimer && !saves) clearTimeout(live.savingTimer);
-    if (!saves) {
-      live.savingTimer = null;
-      if (saving.on) saving.stop();
-      return this.bitrate(live);
-    }
-    if (saving.on || live.savingTimer) return;
-    live.savingTimer = setTimeout(() => {
-      live.savingTimer = null;
-      // Published anew, as how often packets leave is settled there.
-      void this.microphone(live, async (room) => {
-        const { captured } = live;
-        const published = room.localParticipant.getTrackPublication(live.lk.Track.Source.Microphone)?.track;
-        if (!captured || published !== captured || saving.on || !this.saves(live)) return;
-        try {
-          await room.localParticipant.unpublishTrack(captured, false);
-          await this.publish(live, room, captured);
-        } catch (e) {
-          console.error("the microphone couldn't be published anew", e);
-        }
-      }).then(() => this.syncMicrophone(live));
-    }, wait);
+  /// Sends the microphone at the quality now chosen. It is published anew, as
+  /// how often packets leave, and how large they are at least, is settled there.
+  private suit(live: Live) {
+    void this.microphone(live, async (room) => {
+      const { captured } = live;
+      const published = room.localParticipant.getTrackPublication(live.lk.Track.Source.Microphone)?.track;
+      if (!captured || published !== captured || sentAt === voiceSettings().quality) return;
+      try {
+        await room.localParticipant.unpublishTrack(captured, false);
+        await this.publish(live, room, captured);
+      } catch (e) {
+        console.error("the microphone couldn't be published anew", e);
+      }
+    }).then(() => this.syncMicrophone(live));
   }
 
   /// Publishes `track`, the microphone.
   private async publish(live: Live, room: Room, track: LocalAudioTrack) {
-    const bitrate = () => live.saving!.bitrate(voiceSettings().quality);
-    live.saving!.publish(this.saves(live));
-    const asked = bitrate();
-    await room.localParticipant.publishTrack(track, { source: live.lk.Track.Source.Microphone, audioPreset: { maxBitrate: asked } });
-    // Someone came, or the setting changed, meanwhile.
-    if (bitrate() !== asked) await this.bitrate(live);
-  }
-
-  /// Sends the microphone at the bitrate it is to have from now on.
-  private async bitrate(live: Live) {
-    const publication = live.room?.localParticipant.getTrackPublication(live.lk.Track.Source.Microphone);
-    const sender = publication?.track?.sender;
-    if (!publication || !sender || !live.saving) return;
-    const maxBitrate = live.saving.bitrate(voiceSettings().quality);
-    // For when LiveKit publishes it again by itself.
-    publication.options = { ...publication.options, audioPreset: { maxBitrate } };
-    const parameters = sender.getParameters();
-    const encoding = parameters.encodings?.[0];
-    if (!encoding) return;
-    encoding.maxBitrate = maxBitrate;
-    await sender.setParameters(parameters).catch((e: unknown) => console.error("the voice bitrate couldn't be changed", e));
+    sentAt = voiceSettings().quality;
+    await room.localParticipant.publishTrack(track, { source: live.lk.Track.Source.Microphone, audioPreset: { maxBitrate: AUDIO_BITRATE[sentAt] } });
   }
 
   /// Plays `context` (boosted voices) on the chosen speaker, where the
@@ -616,9 +582,8 @@ export class Calls {
 
   /// Joins the call at `place`, leaving any other first. What is pressed
   /// shows at once; the rest follows. Call from a click: audio playback
-  /// needs the person's gesture. `first` is done before the server is
-  /// asked; if it fails, what the last call ended with stands again.
-  async join(place: CallPlace, rejoin: Rejoin | null = null, first?: () => Promise<unknown>) {
+  /// needs the person's gesture.
+  async join(place: CallPlace, rejoin: Rejoin | null = null) {
     const { where, channel, title, canSpeak, canVideo, canShareScreen } = place;
     const attempt = ++this.joins;
     const calls = place.kind !== "community" && !place.underWay && !place.test;
@@ -630,6 +595,7 @@ export class Calls {
       status: rejoin ? "reconnecting" : "connecting",
       calling: rejoin ? rejoin.calling : calls ? "calling" : null,
       rejoin: rejoin ? { attempt: rejoin.attempt, of: REJOIN_DELAYS_MS.length } : null,
+      unanswered: false,
       settling: true,
       rejoined: rejoin !== null,
       notice: null,
@@ -653,23 +619,12 @@ export class Calls {
     };
     this.starting = state;
     const before = rejoin ? null : this.missed();
-    const { ended } = this;
     const left = this.end(null);
     this.ended = null;
     this.error = null;
     this.changed();
     before?.();
     await left;
-    try {
-      await first?.();
-    } catch (e) {
-      if (attempt === this.joins) {
-        this.starting = null;
-        this.ended = ended;
-        this.changed();
-      }
-      throw e;
-    }
     if (attempt !== this.joins) return;
     let lk: LiveKit;
     try {
@@ -680,7 +635,6 @@ export class Calls {
       const gone = await replaced();
       if (attempt !== this.joins) return;
       if (gone) return location.reload();
-      loadFailed();
       console.error("the call library couldn't be loaded", e);
       this.starting = null;
       this.ended = { place, how: "failed", text: "Calls couldn't load. Check your connection, then try again." };
@@ -695,18 +649,16 @@ export class Calls {
       room: null,
       worker: null,
       provider,
-      keys: new KeySchedule(
-        provider,
-        () => live.room?.localParticipant.identity ?? null,
-        (error) => {
-          console.error("a call key couldn't be set or overwritten; leaving the call", error);
-          if (this.live === live) void this.end({ how: "dropped", text: "This device couldn't update the call's encryption keys." });
-        },
-      ),
+      keys: new KeyQueue(provider, (error) => {
+        console.error("a call key couldn't be set or overwritten; leaving the call", error);
+        if (this.live === live) void this.end({ how: "dropped", text: "This device couldn't update the call's encryption keys." });
+      }),
+      people: new Map(),
+      whose: new Map(),
+      self: null,
       meters: new Map(),
       screenSounds: new Map(),
       joined: false,
-      joinedAt: 0,
       weakSince: null,
       takenSince: null,
       taken: false,
@@ -714,8 +666,6 @@ export class Calls {
       microphone: Promise.resolve(),
       devices: Promise.resolve(),
       captured: null,
-      saving: null,
-      savingTimer: null,
       unfiltered: false,
       meterTimer: null,
       measuring: false,
@@ -733,6 +683,8 @@ export class Calls {
       startsCamera: null,
       quiet: false,
       came: null,
+      asked: null,
+      reaches: false,
       returning: rejoin !== null,
       rejoin,
       tries: new RejoinTries(rejoin?.attempt ?? 0),
@@ -745,7 +697,6 @@ export class Calls {
       sessions: new Map(),
       told: null,
       speaker: undefined,
-      met: new Set(),
     };
     this.live = live;
     this.starting = null;
@@ -790,11 +741,11 @@ export class Calls {
         this.changed();
       }
     };
-    live.ringTimer = setTimeout(over, Math.max(0, live.ringsUntil - Date.now()));
+    live.ringTimer = setTimeout(over, Math.min(Math.max(0, live.ringsUntil - Date.now()), RING_MS + ANSWER_MS));
   }
 
-  /// Someone else is in LiveKit's room, if not yet in the call's group:
-  /// they have answered. LiveKit names each by their identity.
+  /// Someone else is in LiveKit's room, whether or not they hear anything
+  /// yet: they have answered. LiveKit names each by their identity.
   private arriving(live: Live): boolean {
     const me = live.room?.localParticipant.name;
     return [...(live.room?.remoteParticipants.values() ?? [])].some((p) => !p.name || p.name !== me);
@@ -1089,6 +1040,7 @@ export class Calls {
   private audioContext(live: Live): AudioContext {
     if (!live.context) {
       live.context = new AudioContext({ latencyHint: "interactive" });
+      keepAwake(live.context);
       void this.speakerFor(live.context, voiceSettings().speaker);
     }
     return live.context;
@@ -1305,7 +1257,6 @@ export class Calls {
     if (live.noticeTimer) clearTimeout(live.noticeTimer);
     if (live.ringTimer) clearTimeout(live.ringTimer);
     if (live.answerTimer) clearTimeout(live.answerTimer);
-    if (live.savingTimer) clearTimeout(live.savingTimer);
     for (const { playback } of live.meters.values()) playback.stop();
     for (const { element } of live.screenSounds.values()) element.remove();
     this.stopOwnLevel(live);
@@ -1324,10 +1275,13 @@ export class Calls {
         await this.connect(live, event.url, event.token);
         break;
       case "callKeys":
-        void live.keys.keys(event).then(() => this.roster(live));
+        void live.keys.put(event.puts);
         break;
-      case "callUnentitled":
-        void live.keys.unentitledDevices(event.devices).then(() => this.roster(live));
+      case "callPeople":
+        live.self = event.me;
+        live.people = new Map(event.people.map((p) => [p.device, p]));
+        for (const { device, identity } of event.people) if (identity) live.whose.set(device, identity);
+        this.roster(live);
         break;
       case "callLeft":
         await this.end({ how: live.state.status === "connecting" ? "failed" : "removed", text: event.message }, true);
@@ -1345,9 +1299,14 @@ export class Calls {
     const { microphone, camera, speaker } = voiceSettings();
     const worker = new Worker(new URL("./callWorker.ts", import.meta.url), { type: "module" });
     live.worker = worker;
+    worker.addEventListener("message", ({ data }: MessageEvent<Opens | { kind: "" }>) => {
+      if (data.kind !== "opens" || this.live !== live) return;
+      const { where, channel } = live.state;
+      quietly(this.client.request({ op: "callBlind", where, channel, device: data.device, blind: !data.opens }));
+    });
     // The owner's test is to find the call server's own ports shut.
     byWeb = live.state.place.test ? null : webPort(url);
-    live.saving = saving = new Saving((form) => worker.postMessage(form));
+    sentAt = null;
     const room = new Room({
       audioCaptureDefaults: microphoneOptions(microphone ?? undefined),
       ...(camera ? { videoCaptureDefaults: { deviceId: camera } } : {}),
@@ -1371,7 +1330,6 @@ export class Calls {
     const report = () => {
       if (this.live !== live) return;
       this.tellSoon(live);
-      void this.suit(live, SAVING_AFTER_MS);
       this.roster(live);
     };
     room
@@ -1424,9 +1382,8 @@ export class Calls {
       .on(RoomEvent.Reconnected, () => {
         if (this.live !== live) return;
         live.state.status = "connected";
-        this.notice(live, "Reconnected.");
+        this.tellRoom(live, true, "Reconnected.");
         this.changed();
-        this.tellRoom(live, true);
         // LiveKit says nothing if it couldn't publish the microphone again.
         void this.syncMicrophone(live).then(() => this.changed());
       })
@@ -1453,7 +1410,6 @@ export class Calls {
     }
     live.state.status = "connected";
     live.joined = true;
-    live.joinedAt = Date.now();
     live.tries.connected();
     if (live.rejoin) {
       live.state.cameraStopped = live.rejoin.showing.camera && live.state.canVideo;
@@ -1470,7 +1426,7 @@ export class Calls {
     }
     this.ring(live);
     this.changed();
-    await live.keys.connected();
+    live.keys.connected();
     report();
     await this.syncMicrophone(live, `${NO_MICROPHONE} You can still listen.`);
     // Left while the browser asked for the microphone.
@@ -1482,7 +1438,8 @@ export class Calls {
   /// Tells the engine who is in the room. LiveKit takes everyone out of it as
   /// it connects anew, and says only then that it does: nobody left, so the
   /// engine hears who is in it once the connection is `back`.
-  private tellRoom(live: Live, back = false) {
+  /// `word`: said once the server answered.
+  private tellRoom(live: Live, back = false, word?: string) {
     const { room } = live;
     if (this.live !== live || !room || live.state.status === "reconnecting") return;
     const me = room.localParticipant.identity;
@@ -1494,13 +1451,27 @@ export class Calls {
       // Not heard: the same list is worth telling again.
       asked.catch(() => (live.told = null));
       quietly(asked);
+      if (back) this.awaits(live, asked, word);
     };
     const others = [...room.remoteParticipants.keys()];
     const stayed = others.filter((device) => !this.anew(live, device));
     live.sessions = new Map([...room.remoteParticipants].map(([device, { sid }]) => [device, sid]));
-    // Whoever left and came back unseen has lost the call's group with it.
+    // Whoever left and came back unseen has no keys any more.
     if (stayed.length < others.length) tell(stayed, false);
     tell(others, back);
+  }
+
+  /// Shows the call as connected again once `asked` is answered.
+  private awaits(live: Live, asked: Promise<unknown>, word?: string) {
+    live.asked = asked;
+    live.state.unanswered = true;
+    const answered = () => {
+      if (this.live !== live || live.asked !== asked) return;
+      live.state.unanswered = false;
+      if (word) this.notice(live, word);
+      this.changed();
+    };
+    asked.then(answered, answered);
   }
 
   /// Tells it once LiveKit has said all it has to say now.
@@ -1515,8 +1486,7 @@ export class Calls {
     return was !== undefined && was !== live.room?.remoteParticipants.get(device)?.sid;
   }
 
-  /// The call is back once it has both its connection and its keys:
-  /// until then no one in it can hear anyone.
+  /// The call is back once it has its connection and knows who is in it.
   private returned(live: Live) {
     if (!live.returning || live.state.status !== "connected" || live.state.settling) return;
     live.returning = false;
@@ -1548,6 +1518,13 @@ export class Calls {
     if (this.live !== live || live.state.status !== "connected") return;
     live.drops++;
     live.state.status = "reconnecting";
+    live.state.unanswered = false;
+    live.asked = null;
+    live.reaches = false;
+    const { drops } = live;
+    const looks = this.client.request({ op: "callUnseen", where: live.state.where, channel: live.state.channel });
+    looks.then(() => (live.reaches = live.drops === drops), () => {});
+    quietly(looks);
     this.changed();
   }
 
@@ -1664,13 +1641,16 @@ export class Calls {
     if (gone && live.state.status === "connected") {
       live.quiet = true;
       this.reconnecting(live);
+    } else if (live.quiet && nothing && live.reaches && now - live.came!.since >= STUCK_MS && room?.state === "connected") {
+      live.reaches = false;
+      quietly(room.simulateScenario("signal-reconnect"));
     } else if (live.quiet && !gone) {
       live.quiet = false;
       // Else LiveKit is at it by now, and says when it is done.
       if (room?.state !== "connected" || live.state.status !== "reconnecting") return;
       live.state.status = "connected";
-      this.changed();
       this.tellRoom(live, true);
+      this.changed();
       void this.syncMicrophone(live).then(() => this.changed());
     }
   }
@@ -1684,7 +1664,7 @@ export class Calls {
     if (poor === (state.weak !== null)) live.weakSince = null;
     else live.weakSince ??= now;
     const over = live.weakSince !== null && now - live.weakSince >= WEAK_MS;
-    const saves = !!room && state.canSpeak && !state.muted && voiceSettings().quality !== "low" && allOpen(room);
+    const saves = !!room && state.canSpeak && !state.muted && voiceSettings().quality !== "low";
     const weak = (state.weak !== null) !== over ? (saves ? "saves" : "plain") : null;
     if (weak === state.weak) return false;
     state.weak = weak;
@@ -1815,17 +1795,18 @@ export class Calls {
     meter.duration = duration;
   }
 
-  /// The call's group says who is in the call; LiveKit's room adds who
-  /// is still joining.
+  /// LiveKit's room says who is in the call, and the engine whose device each
+  /// is.
   private roster(live: Live) {
     const room = live.room;
     const me = room?.localParticipant.identity ?? null;
     const inRoom = new Set(room ? [room.localParticipant.identity, ...room.remoteParticipants.keys()] : []);
-    for (const device of inRoom) live.met.add(device);
     // LiveKit may take one session for another without a word.
     if ([...inRoom].some((device) => device !== me && this.anew(live, device))) this.tellSoon(live);
     const was = new Map(live.state.participants.map((p) => [p.device, p]));
-    const devices = new Set([...live.keys.current.keys(), ...inRoom]);
+    // As it connects anew LiveKit takes everyone out of its room: they are still
+    // there.
+    const devices = live.state.status === "reconnecting" ? new Set([...was.keys(), ...inRoom]) : inRoom;
     const publishing = room
       ? [room.localParticipant, ...room.remoteParticipants.values()].filter((p) => p.trackPublications.size > 0)
       : [];
@@ -1834,25 +1815,22 @@ export class Calls {
       live.state.camera = room.localParticipant.isCameraEnabled;
       live.state.sharing = room.localParticipant.isScreenShareEnabled;
     }
-    if (live.keys.current.size > 0) {
+    if (live.self !== null) {
       live.state.settling = false;
       this.returned(live);
-    } else if (live.joined && !live.state.settling) {
-      // Out of the call's group, as after a long sleep: until it is let in
-      // again nobody hears it, nor it them.
-      live.state.settling = true;
-      // As people join at once, their groups may replace one another first.
-      if (Date.now() - live.joinedAt > JOINING_MS) live.state.rejoined = live.returning = true;
     }
     const microphone = live.lk.Track.Source.Microphone;
     live.state.participants = [...devices].map((device) => {
       const sender: Participant | undefined = device === me ? room?.localParticipant : room?.remoteParticipants.get(device);
       const voice = sender?.getTrackPublication(microphone);
+      const person = live.people.get(device);
       return {
         device,
-        identity: live.keys.current.get(device)?.identity ?? null,
-        joining: !live.keys.current.has(device),
-        leaving: live.state.status === "connected" && live.met.has(device) && !inRoom.has(device),
+        identity: this.whose(live, device),
+        joining: this.whose(live, device) === null,
+        unheard: person?.unheard,
+        unhearing: person?.unhearing,
+        shutOut: person?.shutOut,
         speaking: was.get(device)?.speaking ?? false,
         me: device === me,
         video: null,
@@ -1865,6 +1843,11 @@ export class Calls {
     this.gate(live);
     this.resize(live);
     this.changed();
+  }
+
+  /// The identity of the member whose `device` is, once that is known.
+  private whose(live: Live, device: string): string | null {
+    return device === live.room?.localParticipant.identity ? live.self : (live.whose.get(device) ?? null);
   }
 
   /// How large a picture is shown, so the call server sends it no larger,
@@ -1910,19 +1893,19 @@ export class Calls {
   private gate(live: Live): boolean {
     const room = live.room;
     const me = room?.localParticipant.identity ?? null;
-    const keysOf = (device: string) => ({
-      inGroup: live.keys.current.has(device),
-      unentitled: live.keys.isUnentitled(device),
-    });
+    const lets = (device: string) => {
+      const person = live.people.get(device);
+      return !!person?.identity && !person.shutOut;
+    };
     for (const [device, meter] of live.meters) {
-      meter.playable = mayPlay(device, me, { encrypted: meter.publication.isEncrypted }, keysOf(device));
-      const chosen = personVolume(live.keys.current.get(device)?.identity ?? null);
+      meter.playable = mayPlay(device, me, { encrypted: meter.publication.isEncrypted }, lets(device));
+      const chosen = personVolume(this.whose(live, device));
       meter.playback.set(!live.state.deafened && meter.playable && !chosen.muted, chosen.volume);
       this.refused(live, meter.playback.element);
     }
     for (const [device, sound] of live.screenSounds) {
-      const playable = mayPlay(device, me, { encrypted: sound.publication.isEncrypted }, keysOf(device));
-      sound.element.muted = live.state.deafened || !playable || isSilenced(live.keys.current.get(device)?.identity);
+      const playable = mayPlay(device, me, { encrypted: sound.publication.isEncrypted }, lets(device));
+      sound.element.muted = live.state.deafened || !playable || isSilenced(this.whose(live, device));
       this.refused(live, sound.element);
     }
     let changed = false;
@@ -1933,7 +1916,7 @@ export class Calls {
         const publication = sender?.getTrackPublication(source);
         if (!publication?.track || publication.isMuted) return null;
         const sent = { encrypted: publication.isEncrypted };
-        return mayPlay(p.device, me, sent, keysOf(p.device)) ? publication.track.mediaStreamTrack : null;
+        return mayPlay(p.device, me, sent, lets(p.device)) ? publication.track.mediaStreamTrack : null;
       };
       const video = shown(live.lk.Track.Source.Camera);
       const screen = shown(live.lk.Track.Source.ScreenShare);

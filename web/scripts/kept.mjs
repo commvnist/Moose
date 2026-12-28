@@ -13,14 +13,16 @@ const at = (path) => fileURLToPath(new URL(`../../${path}`, import.meta.url));
 /// these, wherever they stand. Adding a use adds its line here.
 const PROTOCOL = [
   // Signatures (crates/core/src/keys.rs).
-  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,load-card,call-ticket,ticket-presentation,peer-request,copy-grant,hub-request,network-list,reachability,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
+  ..."device-certificate,identity-document,rotation-statement,recovery-change,login-challenge,community-entry,attestation,vouch,message,inbox-item,move-proof,server-card,load-card,call-ticket,call-ask,call-setup,ticket-presentation,peer-request,copy-grant,hub-request,network-list,reachability,invite-proof,member-binding,report-key,bot-card,session-proof,notice-answer,hand-over,recovery-order,device-order,recovery-account,safety-number,device-start,device-details,member-status"
     // Vaults, recovery, messages, names, tokens, reports, bots and files.
-    .concat(",vault-wrap passkey,vault-wrap password,vault-wrap recovery,recovery sign,recovery seal,recovery account,member-device,member-recovery")
-    .concat(",epoch-key,channel-key,envelope,key-commitment,keyring,head,message ref,committer,names-key,names-key derive")
+    .concat(",vault-wrap passkey,vault-wrap password,vault-wrap recovery,recovery sign,recovery seal,recovery account,member-device,member-recovery,member-salt,identity-commitment")
+    .concat(",epoch-key,channel-key,envelope,key-commitment,key-mark,told-key,told-link,told-by,told-to,keyring,head,message ref,committer,names-key,names-key derive")
     .concat(",name community,name category,name channel,name topic,name role,name nickname,name ban-reason,name reason,name profile,name older-key,name status")
     .concat(",friend door,bot command,invite code key,report seal,report,send-token,token-key,attach-secret,delete-secret,delete-tag,sealed-send-id,control-send-id")
     // Getting an account back through friends (crates/core/src/helpers.rs).
     .concat(",helper-token,helper-share,helper-answer,helper-box,helper-pass,helper-code,helper-code-mask,helper-tie,helper-set,helper-drop,helper-request")
+    // Giving frame keys in a call (crates/core/src/call_keys.rs).
+    .concat(",call-setup\\0,call-key")
     // The web app's passkeys and device lock.
     .concat(",vault prf salt 000001,device-lock kek,device-lock auth,device-lock share,device-lock wrap,device-lock system-pin,device-lock finger,recovery-copy")
     .split(",")
@@ -51,18 +53,25 @@ const KEPT = {
   "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
   "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
-  "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`, `DUE = "due"`, `NAMES = "names"`, `ANSWERS = "answers"`, `LINKED = "linked"`, `RECOVERY_COPY = "recovery-copy"`, `NOTED = "noted"`],
-  "web/src/keep.ts": [`"moose.hadAccount"`],
+  "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`, `DUE = "due"`, `NAMES = "names"`, `ANSWERS = "answers"`, `LINKED = "linked"`, `RECOVERY_COPY = "recovery-copy"`],
+  "web/src/storageNames.ts": [
+    `HAD_ACCOUNT = "moose.hadAccount"`,
+    `APPEARANCE = "moose.appearance"`,
+    `SOUNDS = "moose.sounds"`,
+    `VOICE = "moose.voice"`,
+    `CALL_VOLUMES = "moose.callVolumes"`,
+    `PREVIEWS = "moose.previews"`,
+    `OWN_EMOJI = "moose.emoji"`,
+    `EMOJI_TONE = "moose.emoji.tone"`,
+    `NOTICES = "moose.notices"`,
+    `NOTIFY_OFFER = "moose-notify-offer"`,
+    `PASSWORD_LATER = "moose.passwordLater"`,
+    `MACHINE = "moose.machine"`,
+    `SETUP = "moose.setup"`,
+    `DATA_SEEN = "moose.dataSeen"`,
+    `ADMIN_SEEN = "moose.adminSeen"`,
+  ],
   "web/src/moveTries.ts": [`"moose-move-tries"`],
-  "web/src/voice.ts": [`"moose.voice"`],
-  "web/src/sounds.ts": [`"moose.sounds"`],
-  "web/src/emoji.ts": [`"moose.emoji"`],
-  "web/src/previews.ts": [`"moose.previews"`],
-  "web/src/callVolume.ts": [`"moose.callVolumes"`],
-  "web/src/appearance.ts": [`"moose.appearance"`],
-  "web/src/AccountNotices.tsx": [`"moose.passwordLater"`],
-  "web/src/Setup.tsx": [`"moose.setup"`, `"moose.adminSeen"`],
-  "web/src/MachineNotices.tsx": [`"moose.machine"`],
   "web/sw/sw.js": [`\`moose-\${RELEASE}\``, `startsWith("moose-")`, `"moose-push"`],
   "web/public/manifest.webmanifest": ['"id": "/"'],
   // The apps: another id is another app beside the first, without its data.

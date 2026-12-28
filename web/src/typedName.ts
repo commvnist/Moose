@@ -5,6 +5,7 @@
 // only at the invite it was typed at. A password never is kept.
 
 import { useEffect, useRef, useState } from "react";
+import { mayStore, saysFull, tore } from "./disk";
 import { inPhoneApp } from "./system";
 
 const at = () => new Promise<IDBDatabase>((done, failed) => {
@@ -15,13 +16,17 @@ const at = () => new Promise<IDBDatabase>((done, failed) => {
 });
 
 async function names(mode: IDBTransactionMode, use: (names: IDBObjectStore) => IDBRequest): Promise<unknown> {
+  await mayStore();
   const db = await at();
   try {
     return await new Promise<unknown>((done, failed) => {
       const tx = db.transaction("names", mode);
       const asked = use(tx.objectStore("names"));
       tx.oncomplete = () => done(asked.result);
-      tx.onabort = () => failed(tx.error);
+      tx.onabort = () => {
+        if (saysFull(tx.error)) tore();
+        failed(tx.error);
+      };
     });
   } finally {
     db.close();

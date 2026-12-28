@@ -7,11 +7,11 @@ import { noteAccount, notingFirst } from "./keep";
 import { clearBrowser } from "./notify";
 import { useNoPasskeys } from "./noPasskeys";
 import { passwordProblem } from "./password";
-import { PasswordHint } from "./PasswordHint";
-import { SuggestPassword } from "./SuggestPassword";
+import { NewPassword } from "./NewPassword";
 import { full } from "./dates";
 import { lockPasskeyPrf } from "./passkey";
 import type { Deleted, HomeScreen, LockState, OwnPasskeys, Screen } from "./protocol";
+import { Leaving, useOnceLeft, useStays } from "./Leaving";
 import { client } from "./session";
 import { Compared, KEY_HERE } from "./recovery";
 import { SaveRecoveryKey, showLast } from "./Setup";
@@ -29,6 +29,8 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
   const [error, setError] = useState<string | null>(null);
   /// The home couldn't be told: this device would stay on the list.
   const [untold, setUntold] = useState(false);
+  /// Signed out, but what is stored here isn't deleted yet.
+  const [out, waitForIt] = useOnceLeft(() => leave());
   const [saving, setSaving] = useState(false);
   const alone = others(home) === 0;
   const [unsent, setUnsent] = useState(0);
@@ -45,12 +47,25 @@ export function SignOut({ home, screen, onClose }: { home: HomeScreen; screen: S
       await notingFirst(() => client.request({ op: "signOutHere", anyway: untold }));
     } catch (e) {
       setUntold(e instanceof WorkerError && e.code === "STILL_LISTED");
+      if (e instanceof WorkerError && e.code === "UNDELETED") return waitForIt();
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
       return;
     }
+    await leave();
+  }
+  async function leave() {
     await clearBrowser();
     location.replace("/");
+  }
+  if (out) {
+    return (
+      <Dialog title="You're signed out">
+        <div className="stack">
+          <Leaving />
+        </div>
+      </Dialog>
+    );
   }
   return (
     <Dialog title="Sign out of this device?" onClose={onClose} start="dialog">
@@ -131,8 +146,8 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
         (e: Error) => setError(e.message),
       );
     // Out of reach, or a home that takes none here: the other ways stay.
-    client.request<OwnPasskeys | null>({ op: "passkeys" }).then(
-      (own) => setHasPasskey(!!own?.passkeys.length),
+    client.request<OwnPasskeys>({ op: "passkeys" }).then(
+      (own) => setHasPasskey(own.passkeys.length > 0),
       () => undefined,
     );
   }, []);
@@ -263,20 +278,7 @@ export function ChangePassword({ home, onChanged, onClose }: { home: HomeScreen;
             , which takes three days.
           </p>
         )}
-        <label>
-          <span>New password</span>
-          <input
-            type="password"
-            value={next}
-            onChange={(e) => setNext(e.target.value)}
-            placeholder="At least 12 characters"
-            autoComplete="new-password"
-            aria-describedby="next-password-hint"
-            disabled={busy}
-          />
-          <PasswordHint id="next-password-hint" password={next} names={needs?.names ?? []} />
-        </label>
-        <SuggestPassword password={next} names={needs?.names ?? []} disabled={busy} onSuggest={setNext} />
+        <NewPassword hint="next-password-hint" value={next} onChange={setNext} names={needs?.names ?? []} disabled={busy} />
         <p className="fine">
           {others(home) > 0 && "Your other devices stay signed in, and each is told of the change. "}
           {!first && "If someone may have used your old password, change your keys too, under Privacy and security."}
@@ -351,20 +353,7 @@ function AskPassword({ home, names, onDone, onClose }: { home: HomeScreen; names
             <input type="password" value={pin} onChange={(e) => setPin(e.target.value)} autoComplete="off" disabled={busy} autoFocus data-autofocus />
           </label>
         )}
-        <label>
-          <span>New password</span>
-          <input
-            type="password"
-            value={next}
-            onChange={(e) => setNext(e.target.value)}
-            placeholder="At least 12 characters"
-            autoComplete="new-password"
-            aria-describedby="asked-password-hint"
-            disabled={busy}
-          />
-          <PasswordHint id="asked-password-hint" password={next} names={names} />
-        </label>
-        <SuggestPassword password={next} names={names} disabled={busy} onSuggest={setNext} />
+        <NewPassword hint="asked-password-hint" value={next} onChange={setNext} names={names} disabled={busy} />
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd action="Set it in three days" busy={busy && "Asking…"} disabled={!lock || !next || (lock.pin && !pin)} onCancel={onClose} />
       </form>
@@ -538,20 +527,7 @@ export function SignInRecovery({
           disabled={busy}
         />
       </label>
-      <label>
-        <span>New password</span>
-        <input
-          type="password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          placeholder="At least 12 characters"
-          autoComplete="new-password"
-          aria-describedby="recovered-password-hint"
-          disabled={busy}
-        />
-        <PasswordHint id="recovered-password-hint" password={password} names={[name]} />
-      </label>
-      <SuggestPassword password={password} names={[name]} disabled={busy} onSuggest={setPassword} />
+      <NewPassword hint="recovered-password-hint" value={password} onChange={setPassword} names={[name]} disabled={busy} />
       {doubt && <Notice kind="warning">{doubt}</Notice>}
       {error && <Notice kind="error">{error}</Notice>}
       <button className="primary" type="submit" disabled={busy || !ready}>
@@ -570,6 +546,7 @@ export function DeleteAccount({ home, keyHere, onClose }: { home: HomeScreen; ke
   const [recovery, setRecovery] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const stays = useStays();
   /// Once deleted: the communities and groups that go on listing it.
   const [listing, setListing] = useState<string[] | null>(null);
   /// Communities that this device knows nothing of now, to be asked about.
@@ -596,11 +573,12 @@ export function DeleteAccount({ home, keyHere, onClose }: { home: HomeScreen; ke
   if (listing) {
     const done = () => location.replace("/");
     return (
-      <Dialog title="Your account is deleted" onClose={done}>
+      <Dialog title="Your account is deleted" onClose={stays ? undefined : done}>
         <div className="stack">
           <p>Your other devices delete what they kept the next time they're online.</p>
+          <Leaving />
           {listing.length > 0 && <p>These weren't left and still list you as a member: {listing.join(", ")}.</p>}
-          <FormEnd action="Done" onAction={done} />
+          <FormEnd action="Done" disabled={stays} onAction={done} />
         </div>
       </Dialog>
     );

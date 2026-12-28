@@ -7,14 +7,17 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use moose_core::community::{ChannelKind, Community, sign_entry};
 use moose_core::encryption::{self, Device, EncryptionError, Group, Head, Renew};
+use moose_core::identity::{issue_device_certificate, rotate_identity, sign_recovery_change};
 use moose_core::keys::PublicKey;
 use moose_core::permissions::Permissions;
 use moose_proto::Message as _;
 use moose_proto::v1::{
-    self as pb, Signed, client_frame::Request, response::Result as Reply, server_frame::Frame,
+    self as pb, Signed, client_frame::Request, community_entry::Change, response::Result as Reply,
+    server_frame::Frame,
 };
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+use super::world::Human;
 use crate::common::{self, Client, Person, TestServer};
 
 /// How long an answer may take before the connection counts as gone.
@@ -55,6 +58,10 @@ impl Breaker {
         self.line = ready.is_ok().then_some(line);
     }
 
+    pub fn identity(&self) -> PublicKey {
+        self.who.identity.public()
+    }
+
     pub fn close(&mut self) {
         self.line = None;
     }
@@ -81,6 +88,11 @@ impl Breaker {
             if let Some(Frame::Response(r)) = frame
                 && r.request_id == id
             {
+                if std::env::var_os("MOOSE_CHAOS_TRACE").is_some()
+                    && let Some(Reply::Error(e)) = &r.result
+                {
+                    eprintln!("{} is refused: {:?} {}", self.name, e.code(), e.message);
+                }
                 return r.result.filter(|r| !matches!(r, Reply::Error(_)));
             }
         }
@@ -146,7 +158,6 @@ impl Breaker {
         let packages = pb::PublishKeyPackages {
             packages: vec![self.device.key_package().unwrap()],
             last_resort: self.device.last_resort_key_package().unwrap(),
-            call: false,
         };
         let submit = pb::SubmitEntry {
             entry: Some(entry),
@@ -154,6 +165,44 @@ impl Breaker {
             ..Default::default()
         };
         self.ask(Request::SubmitEntry(submit)).await;
+    }
+
+    /// Moves the account of `old` to its own keys by the recovery key they
+    /// had, and then makes `new` its recovery key, as they had done.
+    pub async fn takes_the_place(
+        &mut self,
+        server: &TestServer,
+        old: &Human,
+        new: pb::RecoveryPublic,
+    ) {
+        let me = &self.who.identity;
+        let device = issue_device_certificate(me, self.who.device.public(), "Laptop", 1);
+        let now = common::now();
+        let (statement, document) =
+            rotate_identity(&old.recovery, &old.document, me, &device, now).unwrap();
+        let of = sign_recovery_change(&old.recovery, me.public(), new, now);
+        let (line, ready) = Client::login_from(server, &self.who, document.clone(), None).await;
+        self.line = ready.is_ok().then_some(line);
+        for change in [
+            Change::RotateIdentity(pb::RotateIdentity {
+                statement: Some(statement),
+                new_document: Some(document.clone()),
+            }),
+            Change::ChangeRecovery(pb::ChangeRecovery {
+                statement: Some(of),
+            }),
+        ] {
+            let Some(head) = self.head().await else {
+                return;
+            };
+            let (at, before) = (head.sequence + 1, head.hash.try_into().ok());
+            let entry = sign_entry(&self.who.identity, at, before, common::now(), change);
+            self.ask(Request::SubmitEntry(pb::SubmitEntry {
+                entry: Some(entry),
+                ..Default::default()
+            }))
+            .await;
+        }
     }
 
     async fn commits(&mut self, channel: u64, from_epoch: u64) -> Option<pb::Commits> {
@@ -290,7 +339,6 @@ impl Breaker {
         for victim in victims {
             let ask = pb::ClaimKeyPackage {
                 device_key: victim.to_vec(),
-                call: false,
             };
             if let Some(Reply::KeyPackage(p)) = self.ask(Request::ClaimKeyPackage(ask)).await {
                 self.packages.insert(*victim, p.package);

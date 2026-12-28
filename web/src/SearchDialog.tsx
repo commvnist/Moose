@@ -1,11 +1,11 @@
 // Searching the messages this device keeps: what it found, how far it
 // looked, and where else to look.
 
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
 import { iso, time } from "./dates";
 import { fileName } from "./clean";
 import type { FoundMessage, SearchReply } from "./protocol";
-import { segments, terms } from "./search";
+import { excerpt, terms } from "./search";
 import { client } from "./session";
 import { Dialog } from "./ui/Dialog";
 import { Notice } from "./ui/Notice";
@@ -82,7 +82,7 @@ export function SearchDialog({
     [client],
   );
 
-  const marked = terms(searched);
+  const marked = useMemo(() => terms(searched), [searched]);
   return (
     <Dialog title={everywhere ? "Search all your places" : `Search ${scope}`} onClose={onClose} wide>
       <form className="search" role="search" onSubmit={(e) => e.preventDefault()}>
@@ -174,13 +174,12 @@ function status(result: SearchReply | null | undefined, everywhere: boolean): st
     .join(" ");
 }
 
-/// `text` with each word that begins with one of `terms` marked.
-function Marked({ text, terms }: { text: string; terms: string[] }) {
+/// `text` around what was found, with each word that begins with one of `terms`
+/// marked.
+const Marked = memo(function Marked({ text, terms }: { text: string; terms: string[] }) {
   return (
     <span className="search-text">
-      {segments(text).map((s, i) =>
-        s.word && terms.some((t) => s.word!.startsWith(t)) ? <mark key={i}>{s.text}</mark> : <Fragment key={i}>{s.text}</Fragment>,
-      )}
+      {excerpt(text, terms).map((s, i) => (s.marked ? <mark key={i}>{s.text}</mark> : <Fragment key={i}>{s.text}</Fragment>))}
     </span>
   );
-}
+});

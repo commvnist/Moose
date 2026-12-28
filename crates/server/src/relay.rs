@@ -720,7 +720,7 @@ impl Stream {
                 event = events.next() => match event {
                     Ok(out) => {
                         if out.space == self.space
-                            && !send(framed(&out.frame)).await
+                            && !send(framed(out.frame_for(&self.session.device))).await
                         {
                             return;
                         }
@@ -1144,7 +1144,7 @@ impl Link {
                     body.extend_from_slice(&chunk);
                 }
                 let message = match refusal(&body) {
-                    Some(e) => to.error(id, &e, "the hub refused the relay"),
+                    Some(e) => to.passed_on(id, &e, "the hub refused the relay"),
                     None => relay_ended(self.space, "The conversation's server didn't answer."),
                 };
                 self.send(message, None).await;
@@ -1196,7 +1196,7 @@ impl Link {
                     };
                     let reply = match answer {
                         Ok(Ok((reply, held))) => (gateway::frame(self.space, Frame::FromHub(reply)), held),
-                        Ok(Err(Failed::Refused(e))) => (to.error(job.id, &e, "the hub refused a relayed request"), None),
+                        Ok(Err(Failed::Refused(e))) => (to.passed_on(job.id, &e, "the hub refused a relayed request"), None),
                         Ok(Err(Failed::Unreachable(e))) => {
                             tracing::info!(error = %e, "a relayed request's answer didn't come");
                             break "the conversation's server didn't answer";

@@ -8,13 +8,14 @@ import { full, sentence, when } from "./dates";
 import { localSettings } from "./localSettings";
 import { useNoPasskeys } from "./noPasskeys";
 import { useNotice } from "./notices";
-import type { HomeScreen } from "./protocol";
+import type { HomeScreen, Screen } from "./protocol";
 import { client } from "./session";
 import { ChangeKeys, openSettings, useRun } from "./Settings";
 import { ShutOut } from "./ShutOut";
 import { ChangePassword } from "./SignIn";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
+import { PASSWORD_LATER } from "./storageNames";
 import { Notice, say } from "./ui/Notice";
 
 const seen = (ids: number[]) =>
@@ -51,6 +52,52 @@ export function PasswordChanged({ home }: { home: HomeScreen }) {
   return null;
 }
 
+const DAY_MS = 24 * 3600 * 1000;
+const inOne = new Intl.ListFormat("en");
+
+/// Somebody else may be using the account's key in a community: only the person
+/// can end that. Two notices, as a change of keys doesn't reach every one.
+export function KeyTaken({ places }: { places: Screen["keyTakenIn"] }) {
+  const inThose = (stays: boolean) => inOne.format(places.filter((p) => p.stays === stays).map((p) => p.name));
+  const [changes, stays] = [inThose(false), inThose(true)];
+  const what = (where: string) => (
+    <>
+      <strong>Somebody else may be using your key in {where}.</strong> They could write there as you, and others may see that it isn't certain who you
+      are.
+    </>
+  );
+  useNotice(
+    !!changes && {
+      id: "key-taken",
+      level: "act",
+      name: "Somebody else may be using your key",
+      text: (
+        <>
+          {what(changes)} Change your keys to end it: you get a new one and keep your roles. You need your recovery key.
+        </>
+      ),
+      actions: [{ label: "Change keys…", dialog: (close) => <ChangeKeys onClose={close} /> }],
+      later: () => DAY_MS,
+    },
+  );
+  useNotice(
+    !!stays && {
+      id: "key-taken:stays",
+      level: "act",
+      name: "Somebody else may be using your key",
+      text: (
+        <>
+          {what(stays)} Changing your keys doesn't replace this one. To get a new one, leave and join again with a new invite. Your roles have to be given
+          to you again.
+        </>
+      ),
+      actions: [],
+      later: () => DAY_MS,
+    },
+  );
+  return null;
+}
+
 /// When the lists this device signed in with last changed, for someone to see
 /// whether that is all they did.
 export function ListsFrom({ at }: { at: number | null }) {
@@ -72,7 +119,7 @@ export function ListsFrom({ at }: { at: number | null }) {
 }
 
 /// When the person last put off setting a password, on this device (Unix ms).
-const putOff = localSettings<{ at: number }>("moose.passwordLater", (saved) => {
+const putOff = localSettings<{ at: number }>(PASSWORD_LATER, (saved) => {
   const at = (saved as { at?: unknown } | null)?.at;
   return { at: typeof at === "number" ? at : 0 };
 });

@@ -146,13 +146,14 @@ async fn a_member_passes_no_wrong_key_off_as_one_the_log_names() {
         nickname: "Mal".into(),
         ..Default::default()
     });
-    let entry = moose_core::community::sign_naming_entry(
+    let entry = moose_core::community::sign_entry_with(
         &mallory.identity,
         log.head_sequence + 1,
         Some(log.head_hash),
         now(),
         nickname,
         Some(step),
+        Vec::new(),
     );
     let mut log = log.clone();
     log.apply(&entry).unwrap();
@@ -354,6 +355,14 @@ async fn nobody_waits_for_tokens_that_never_come() {
     app.unanswered = |r| matches!(r, Request::GetSendTokens(_));
     app.sent.clear();
     app.say(general, "five");
+    // Its time for them runs from when it asks, which it may do only after
+    // looking for changes of the group.
+    run("it asks for tokens", [&mut app], |[app]| {
+        app.sent
+            .iter()
+            .any(|r| matches!(r, Request::GetSendTokens(_)))
+    })
+    .await;
     run_for(Duration::from_millis(300), [&mut app]).await;
     assert!(sealed(&app).is_empty(), "it waits for tokens");
     app.ahead_ms += 30_000;
@@ -378,8 +387,8 @@ async fn nobody_waits_for_tokens_that_never_come() {
         let asks = |e: &Event| matches!(e, Event::DeletionRefused { ask: true, .. });
         a.events.iter().any(asks)
     };
-    run_for(Duration::from_secs(1), [&mut app]).await;
-    assert!(asks(&app), "without waiting again");
+    run("it asks", [&mut app], |[app]| asks(app)).await;
+    assert!(app.clock() < now + 25_000, "without waiting again");
     assert_eq!(sealed(&app), [false], "and nothing was sent");
 }
 

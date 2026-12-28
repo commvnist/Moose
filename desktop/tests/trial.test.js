@@ -30,6 +30,11 @@ const alive = (/** @type {number} */ pid) => {
   }
 };
 
+/** Waits until `is`, however busy the computer. */
+const until = async (/** @type {() => boolean} */ is) => {
+  while (!is()) await new Promise((done) => setTimeout(done, 20));
+};
+
 test("one that runs says so, is started as the app was, and leaves nothing", { skip }, async () => {
   const file = version(`echo "$@" > "$0.args"; echo "$APPIMAGELAUNCHER_DISABLE" > "$0.launcher"; ${RUNS}`);
   assert.equal(await starts(file, { version: "1.1.0", dir, args: ["--no-sandbox"] }), "runs");
@@ -42,9 +47,9 @@ test("one that runs says so, is started as the app was, and leaves nothing", { s
 });
 
 test("one that ends with a fault or is another version fails, and one that says nothing is late", { skip }, async () => {
-  const how = { version: "1.1.0", dir, within: 600 };
+  const how = { version: "1.1.0", dir };
   for (const what of ["exit 1", "kill -SEGV $$", 'printf 1.0.9 > "$home/ran"', 'printf 1.0.9 > "$home/ran"; sleep 60']) assert.equal(await starts(version(what), how), "fails", what);
-  assert.equal(await starts(version("sleep 60"), how), "late");
+  assert.equal(await starts(version("sleep 60"), { ...how, within: 600 }), "late");
   const no = version("");
   writeFileSync(no, "not a program");
   assert.equal(await starts(no, how), "fails");
@@ -60,6 +65,8 @@ test("the app ends by itself where it can't say that it runs, or whoever tries i
   const its = async (/** @type {string} */ folder, /** @type {Parameters<typeof tried>[1]["ready"]} */ ready) => {
     const ended = /** @type {number[]} */ ([]);
     await tried(folder, { version: "1.1.0", ready, end: (code) => void ended.push(code), within: 100 });
+    await until(() => ended.length > 0);
+    // Nor a second time.
     await new Promise((done) => setTimeout(done, 200));
     return ended;
   };
@@ -75,12 +82,15 @@ test("a slow one is waited for, and none outlives its trial, nor what it started
   assert.equal(await starts(version(`sleep 1; ${RUNS}`), { version: "1.1.0", dir }), "runs");
   const hangs = version('sleep 60 & echo $! > "$0.child"; echo $$ > "$0.own"; wait');
   const given = new AbortController();
-  setTimeout(() => given.abort(), 500);
+  const pid = (/** @type {string} */ name) => (existsSync(`${hangs}.${name}`) ? Number(readFileSync(`${hangs}.${name}`, "utf8")) : 0);
+  const trying = starts(hangs, { version: "1.1.0", dir, ended: given.signal });
+  await until(() => pid("child") > 0 && pid("own") > 0);
+  given.abort();
+  // Not only as its minute is over.
   const since = performance.now();
-  assert.equal(await starts(hangs, { version: "1.1.0", dir, ended: given.signal }), "untried");
-  assert.ok(performance.now() - since < 5_000, "given up at once");
-  await new Promise((done) => setTimeout(done, 100));
-  for (const name of ["child", "own"]) assert.equal(alive(Number(readFileSync(`${hangs}.${name}`, "utf8"))), false, name);
+  assert.equal(await trying, "untried");
+  assert.ok(performance.now() - since < 30_000, "given up at once");
+  await until(() => !alive(pid("child")) && !alive(pid("own")));
 });
 
 test("only one that runs takes the old one's place", { skip }, async () => {

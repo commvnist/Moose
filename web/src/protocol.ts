@@ -3,6 +3,7 @@
 // system's key store keeps for this device, which only the page can obtain
 // and which it hands straight to the worker.
 
+import type { Range } from "./ranges";
 import type { Change } from "./changes";
 import type { CleanAnswer, CleanCall } from "./cleaning";
 import type { HelperEntry, HelpersRequest, HelpersScreen } from "./helpers";
@@ -67,7 +68,9 @@ export interface Handover {
 
 export type Request =
   /// `step`: the place this page's history entry names (steps.ts).
-  | { op: "init"; step?: string }
+  /// `stays`: the person's word that they didn't sign out, where the app
+  /// couldn't tell.
+  | { op: "init"; step?: string; stays?: boolean }
   /// Keeps where the person is, by that step.
   | { op: "remember"; step: string; place: Spot }
   /// Opens a locked device with its PIN or password, or its passkey's
@@ -139,10 +142,25 @@ export type Request =
   | { op: "lockCheck"; current: { pin: string } | { prf: string } }
   /// Deletes everything this device keeps: its unlock was lost.
   | { op: "eraseDevice" }
+  /// The same where the account here can't be read, at the person's word, and
+  /// opens anew: answers as `init`. The app's copy of what was damaged stays.
+  | { op: "eraseDamaged" }
+  /// After "anew": gives all that isn't stored to a worker beside this one,
+  /// which saves it for this one. False where nothing is open yet.
+  | { op: "handOver"; to: MessagePort }
+  | { op: "saveFor"; from: MessagePort }
+  /// To the first: what it gave is stored, as the other answered.
+  | { op: "savedBy"; marks: { epoch?: string; signIn?: string } }
   /// Calls: `where` as in CallEvent. `callRoom` gives LiveKit's
-  /// participants (device keys), this device's own included.
+  /// participants (device keys), this device's own included; with `back`,
+  /// after the call's connection was gone, it is done once the server
+  /// answered. `callUnseen` says that it is gone, or seems to be, and is done
+  /// once the server answers.
   | { op: "joinCall"; where: string; channel: number }
   | { op: "callRoom"; where: string; channel: number; devices: string[]; back: boolean }
+  | { op: "callUnseen"; where: string; channel: number }
+  /// Whether frames of `device` open, as callOpens.ts notices it.
+  | { op: "callBlind"; where: string; channel: number; device: string; blind: boolean }
   | { op: "leaveCall"; where: string; channel: number }
   /// Leaves a line in a conversation for its call: that this account
   /// called and no one answered, or declined the call it was rung for.
@@ -190,6 +208,13 @@ export type Request =
     }
   /// Sends a message that failed once more, or forgets it.
   | { op: "sendAgain" | "discard"; key: string; conversation?: string }
+  /// Takes back a message that waits (`PendingMessage.waits`), to go on with
+  /// it, its files without their hidden data where `clean`, as the field says:
+  /// answers those that are still at hand (`TakenBack`), which are in the
+  /// composer again.
+  | { op: "takeBack"; key: string; clean: boolean; conversation?: string }
+  /// Sends those of its files as they are whose hidden data can't be removed.
+  | { op: "sendAsIs"; key: string; files: string[] }
   /// Fetches the newest replies of the thread `root` roots in `channel`.
   | { op: "openThread"; channel: number; root: number }
   /// That thread isn't shown any more.
@@ -245,7 +270,7 @@ export type Request =
   /// `batch`: those chosen at once, so that what is too large is named together.
   /// `size`: a picture's or video's, in pixels, where the page could tell.
   /// `root`: the thread it is for, by its first message.
-  | { op: "attach"; channel: number; root?: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
+  | { op: "attach"; id?: string; channel: number; root?: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
   /// Uploads the files `ids` in the composer again, with or without their
   /// hidden data.
   | { op: "cleanUploads"; ids: string[]; clean: boolean }
@@ -270,6 +295,15 @@ export type Request =
   /// The person leaves what `leftOpen` or `stillThere` of the community on
   /// `host` names `id` as it is: this device shows it no more.
   | { op: "letBe"; host: string; id: string }
+  /// The person takes away themselves what `leftOpen` names `id` ("taken"), or
+  /// gives it back ("given").
+  /// Answers as "act".
+  | { op: "takeAgain"; host: string; id: string }
+  /// The person goes on with the state of a server that went back to an older
+  /// one (`wentOn`): `where` is a server or a conversation.
+  | { op: "goOn"; where: string; id: string }
+  /// The list of members said of `member` that their keys changed.
+  | { op: "keysShown"; member: string }
   /// Sends what waits in a channel of the shown community, and what is
   /// written there from now on, though it was opened to those
   /// `entry` stands for (`Channel.opened`).
@@ -318,9 +352,8 @@ export type Request =
   /// The notice that a move gave the account another name was read.
   | { op: "renamedRead" }
   /// The person made the change this device heard of: it follows the move,
-  /// or deletes what it kept. It says what they were asked about:
-  /// `heardMove`, or with `heard` false the move of `moved.unsure`.
-  | { op: "followMove"; heard: boolean; address: string | null; removed: boolean }
+  /// or deletes what it kept. It says what they were asked about.
+  | { op: "followMove"; address: string | null; removed: boolean }
   /// They didn't: the account keeps what it had.
   | { op: "refuseMove" }
   /// Whether this device can tell its home of a move: false once its
@@ -565,22 +598,28 @@ export type Request =
   | { op: "revokeRevealingInvites" }
   /// Adds messages this device kept of `channel` to those shown, older or
   /// newer than the ones drawn, which `around` names by id.
-  | { op: "earlier" | "later"; channel: number; conversation?: string; around: { from: number; to: number } }
+  /// This and those below go by the open `thread`, by its root's id, where
+  /// they name one.
+  | { op: "earlier" | "later"; channel: number; thread?: number; conversation?: string; around: { from: number; to: number } }
   /// Shows the kept messages of `channel` around the one `rank` places after
   /// the oldest: answers its id, or null.
-  | { op: "showAt"; channel: number; rank: number; conversation?: string }
+  | { op: "showAt"; channel: number; thread?: number; rank: number; conversation?: string }
   /// The newest message read of `channel` before it was opened, by id; null
   /// where nothing tells.
   | { op: "lastRead"; channel: number; conversation?: string }
   /// Shows only the newest messages of `channel` again.
-  | { op: "latest"; channel: number; conversation?: string }
+  | { op: "latest"; channel: number; thread?: number; conversation?: string }
+  /// The thread of `channel` that message `id` is in, or, being a forum's
+  /// post, begins: answers its root's id, null for a message in none or one
+  /// that isn't here.
+  | { op: "threadOf"; channel: number; id: number }
   /// Searches the messages this device kept of the community shown, of a
   /// conversation, or of all of them (`everywhere`): answers a
   /// `SearchReply`, or null where this device keeps no messages.
   | { op: "search"; query: string; conversation?: string; everywhere: boolean; limit: number }
   /// Shows the kept messages of `channel` around message `id`: answers
   /// whether it is now shown.
-  | { op: "showFrom"; channel: number; id: number; conversation?: string }
+  | { op: "showFrom"; channel: number; thread?: number; id: number; conversation?: string }
   | { op: "settings"; dmsAtHome: boolean }
   /** Contact verification; `identity` is the other person's hex identity
    * key. `contactCheck` answers `{ number, qr }`: the safety number both
@@ -643,7 +682,7 @@ export type Request =
   /// Has this home let the account move to `host`; false where it can't be
   /// reached.
   | { op: "moveAllow"; host: string; way: WayIn }
-  /// The account's passkeys: OwnPasskeys, or null from an older home.
+  /// The account's passkeys: OwnPasskeys.
   | { op: "passkeys" }
   | { op: "addPasskeyStart" }
   | { op: "addPasskeyFinish"; adding: string; passkey: { credential: unknown; prfOutput: string; credentialId: string }; way: WayIn }
@@ -658,7 +697,7 @@ export type Request =
   /// as typed (`Deleted`).
   | { op: "deleteAccount"; recovery: string; confirmed: string[] }
   /// Answers where the account is signed in (`SignedIn[]`), or null where
-  /// its home, of an older version, doesn't say.
+  /// this device isn't signed in to it, or it moved.
   | { op: "signIns" }
   /// Ends one that `signIns` answered.
   | { op: "endSignIn"; id: number }
@@ -699,7 +738,9 @@ export type Action =
       slowmode?: number;
     }
   | { kind: "editCategory"; category: number; name?: string; position?: number }
-  | { kind: "deleteMessage"; channel: number; id: number }
+  /// `ref`: the message's own, so that no other is deleted that has its
+  /// number since.
+  | { kind: "deleteMessage"; channel: number; id: number; ref?: string }
   | { kind: "deleteChannel"; channel: number }
   | { kind: "deleteCategory"; category: number }
   | { kind: "createRole"; name: string; color?: number; permissions?: number }
@@ -766,7 +807,8 @@ export interface AutomodRule {
 /// An invite, as the log has it.
 export interface Invite {
   id: string;
-  /// Hex; `makerName` as the log names them, once known.
+  /// Hex; `makerName` as they are called, with the word where that isn't
+  /// certain, once known.
   maker: string;
   makerName: string | null;
   /// Unix seconds.
@@ -868,17 +910,42 @@ export interface BotCard {
 }
 
 export interface LeftOpen {
-  /// For `letBe`.
+  /// For `letBe` and `takeAgain`.
   id: string;
   /// "webhook": a deleted one is there again; "webhookAddress": its old
-  /// address works again; "joining": anybody may join.
-  kind: "invite" | "webhook" | "webhookAddress" | "joining";
+  /// address works again; "joining": anybody may join; "taken": a member's
+  /// place or a right, taken away where that doesn't count at the server that
+  /// took over: whoever did it had lost the right to, say; "given": the other
+  /// way, somebody is out or without a role that they had been given back before
+  /// an earlier server failed. `text` says why.
+  kind: "invite" | "webhook" | "webhookAddress" | "joining" | "taken" | "given";
   invite: string | null;
   webhook: number | null;
-  /// Who had closed it, hex.
+  /// Who had closed it or taken it away, hex.
   by: string;
   /// The whole in words, ready to show.
   text: string;
+  /// What `takeAgain` takes; null unless "taken".
+  takes: Takes | null;
+  /// What `takeAgain` gives back, for "given" alone: "ban" lifts it, "roles" gives
+  /// them. For "member" it does nothing: only an invite brings them back.
+  gives?: Takes;
+  /// Why that doesn't count at the server that took over: who did it had lost
+  /// the right to, or the member was let in again since.
+  why: "noRight" | "letInAgain" | null;
+}
+
+export interface Takes {
+  /// "roles": those of `member`; "role": all of it; "permissions": of the role;
+  /// "overwrite": of the member or role in `place`.
+  what: "member" | "ban" | "timeout" | "roles" | "role" | "permissions" | "overwrite";
+  member: { id: string; name: string } | null;
+  roles: { id: number; name: string }[];
+  place: { id: number; name: string; category: boolean } | null;
+  /// The bits of those lost, for "permissions" and "overwrite".
+  permissions: number;
+  /// When a time-out ends (Unix seconds).
+  until: number;
 }
 
 export interface StillThere {
@@ -931,6 +998,8 @@ export interface Channel {
   canShareScreen: boolean;
   /// Seconds each member must wait between texts here (0: off).
   slowmode: number;
+  /// Whether slow mode never holds this member back here.
+  slowmodeExempt: boolean;
   /// Seconds this member must still wait to send here.
   slowWait: number;
   /// Who the server says is in the channel's call.
@@ -1020,11 +1089,9 @@ export interface TimerSet {
 export interface AuditEntry {
   sequence: number;
   author: string;
-  authorName?: string | null;
   time: number;
   kind: string;
   target?: string;
-  targetName?: string | null;
 }
 
 export interface Category {
@@ -1032,6 +1099,13 @@ export interface Category {
   name: string;
   position: number;
   overwrites: Overwrite[];
+}
+
+/// An identity as a member's text names it.
+export interface DoubtedKey {
+  key: string;
+  recovery: string;
+  address: string;
 }
 
 export interface Member {
@@ -1042,8 +1116,8 @@ export interface Member {
   /// The identity behind it, hex: `id` itself unless `memberKey`, where it
   /// is the identity the member's profile names, once one was received.
   identity: string;
-  /// The other identities that stood behind `earlier`, hex, oldest first, as
-  /// far as their profiles came: they changed their keys.
+  /// The other identities seen behind `earlier` and `id`, hex: they changed
+  /// their keys.
   was?: string[];
   /// Takes part under a member key (decision record 0006).
   memberKey: boolean;
@@ -1051,9 +1125,24 @@ export interface Member {
   name: string;
   address: string;
   nickname: string;
-  /// Their profile hasn't come, so `name` says only "someone new": the first
+  /// Their profile hasn't come, so `name` says only "someone unnamed": the first
   /// characters of their key (unnamed.tsx).
   unnamed?: string | null;
+  /// Why it isn't certain who writes as them. `unread`: their log moved them to
+  /// a new key and nothing read since says who has it, so `name` is that of the
+  /// key before, and `identity` is `id`. `doubted`: something under their key
+  /// was signed by somebody else, who may be using it; `identity` is who they
+  /// are where that is certain all the same, and `id` otherwise.
+  /// `checking`: the same, while their home is asked whether they changed their
+  /// keys, for a few seconds at most.
+  keysChanged?: "unread" | "doubted" | "checking" | "unconfirmed" | null;
+  /// Who counts under their key and the others that were named under it, whom
+  /// signed changes of keys may show to be one person (base64url). `fresh`: the
+  /// doubt arose since the app started. Nothing the page shows.
+  doubt?: { held: DoubtedKey; seen: DoubtedKey[]; fresh: boolean } | null;
+  /// `unread` was said beside their name in an earlier run of the app: only
+  /// their card says it now.
+  keysTold?: boolean;
   /// Another member's name looks like this one's, so both show their address.
   alike?: boolean;
   owner: boolean;
@@ -1075,7 +1164,7 @@ export interface Member {
 }
 
 /// What is known of someone who left a community.
-export type Former = Pick<Member, "identity" | "address" | "name" | "nickname">;
+export type Former = Pick<Member, "identity" | "address" | "name" | "nickname" | "keysChanged">;
 
 /// A conversation's text channel, as far as this account reads it: one
 /// taken out of it may view no channel, but reads what its devices kept.
@@ -1084,6 +1173,23 @@ export function conversationChannel(view: View | null): Channel | null {
 }
 
 export type RoleSees = { channel: number; permissions: number }[];
+
+/// Something taken away or decided that a server put back to an older state
+/// went on without, or that somebody did there who may not.
+export interface MissingChange {
+  text: string;
+  /// Unix seconds; 0: not known.
+  at: number;
+  /// Somebody, or a device, is in there because of it and reads along.
+  isIn: boolean;
+  /// It was done there, and by what this device knows it doesn't count.
+  undue: boolean;
+  /// Who does it again, or undoes it where it is `undue`, once this person
+  /// goes on: this app, that of `who`, the person by hand, or some of `who` if
+  /// asked.
+  again: "here" | "theirs" | "you" | "ask" | "nobody";
+  who: string[];
+}
 
 export interface View {
   me: string;
@@ -1108,6 +1214,18 @@ export interface View {
   /// Messages another moderator had deleted just before the server failed,
   /// which the one that took over still has; for those who may delete them.
   stillThere?: StillThere[];
+  /// The server was put back to an older state and went on from there, and the
+  /// person hasn't said whether to follow it: what somebody had taken away or
+  /// decided and counts there no more, how many other changes it lacks (`also`
+  /// says what some of them did), and whether its log could be read, or that
+  /// is still under way. `id` changes with what it says.
+  wentOn?: { id: string; missing: MissingChange[]; others: number; also: string[]; othersDone: number; looking: boolean; readable: boolean } | null;
+  /// It went back to before this member joined, and doesn't know them yet.
+  joinLost?: boolean;
+  /// It knows them by the keys they had before: this app says it again.
+  keysLost?: boolean;
+  /// Other keys have the place of theirs there.
+  keysReplaced?: boolean;
   community: {
     name: string;
     /// The founding entry's hash, base64url: invite links carry it.
@@ -1127,6 +1245,8 @@ export interface View {
     nameAnewAt?: number | null;
     /// Who last did, or named everything anew, and when (Unix seconds).
     namedAnew?: { by: string; at: number } | null;
+    /// Somebody else may be using this account's own member key here.
+    keyTaken?: boolean;
     /// Whether the owner or two others in charge were seen lately ("warn":
     /// not for a day, "paused": for a week), and when that was (Unix
     /// seconds). `moderators`: how many could stand in for the owner, two of
@@ -1138,7 +1258,8 @@ export interface View {
     members: Member[];
     /// Highest first; @everyone last.
     roles: Role[];
-    bans: { id: string; name?: string | null; reason: string }[];
+    /// `name` null where nothing gives one; `keysChanged` as a member's.
+    bans: { id: string; name?: string | null; keysChanged?: Member["keysChanged"]; reason: string }[];
     /// Hex identities the log holds an invite bound to.
     invited: string[];
     /// A conversation's members' home servers keep copies of it.
@@ -1170,6 +1291,9 @@ export interface ChatMessage {
   channel: number;
   sender: string;
   sentAt: number;
+  /// When it was first sent (Unix seconds, before `sentAt`), as its sender's app
+  /// says: only on one sent again because the server that took over lacked it.
+  firstSentAt?: number;
   serverTime: number;
   text: string;
   /// Files sent with it, named to `openFile` by their place here.
@@ -1190,6 +1314,10 @@ export interface ChatMessage {
   /// server time (Unix seconds), when it came in a page of history.
   replies?: number;
   lastReplyAt?: number;
+  /// The newest of them this device or the server knows of.
+  lastReply?: number;
+  /// What the worker knows of its thread beyond the list.
+  here?: ThreadHere;
   /// For one this page sent: the name it had while on its way.
   sentKey?: string;
   /// The automod rule it matches: shown hidden until asked for.
@@ -1200,6 +1328,10 @@ export interface ChatMessage {
   /// How a reply, reaction or edit names this message (base64url); kept
   /// messages from before it was kept lack it.
   ref?: string;
+  /// What it was before its server was put back and its sender's app sent it
+  /// again: its first number, what a thread named it by, and whether it was
+  /// read by then.
+  was?: { id: number; hash?: string; read?: boolean };
   /// The id of the message this one answers.
   replyTo?: number;
   /// The `ref` of the message this one replies to, reacts to or edits: it
@@ -1266,6 +1398,17 @@ export interface Badge {
   muted?: boolean;
 }
 
+/// Of a thread: the replies this device keeps (`replies`), and what its server
+/// counted: `of` up to message `upTo` (Infinity where that isn't known), edits
+/// of replies and reactions to them included, as it can't tell them apart. `all`: how many of those
+/// are here.
+export interface ThreadHere {
+  replies: number;
+  all: number;
+  of: number;
+  upTo: number;
+}
+
 /// A message as replies and pins name it: its server id and its
 /// envelope's hash, so a server can't make them name another.
 export interface ThreadRef {
@@ -1277,6 +1420,8 @@ export interface ThreadRef {
 export const MAX_PINS = 50;
 /// A forum post's title, in characters at most.
 export const MAX_TITLE = 100;
+/// The most characters of one message, as they show in its field.
+export const MAX_LENGTH = 4000;
 
 /// An emoji image a message carries: `image` is base64url bytes of
 /// `type`, one of `IMAGE_TYPES`.
@@ -1347,13 +1492,32 @@ export interface PendingMessage {
   emoji?: CustomEmoji[];
   previews?: LinkPreview[];
   failed: boolean;
-  /// It failed and the app was closed since, so its files are no longer at
-  /// hand: it is written again instead of sent again.
+  /// What it waits for here before it goes. Empty: for those of this person's
+  /// before it, where slow mode lets one go at a time.
+  waits?: {
+    /// Its files to be uploaded, in bytes.
+    files?: { sent: number; total: number };
+    /// Slow mode, until then (Unix ms).
+    until?: number;
+    /// The person: the hidden data of these files can't be removed.
+    stuck?: { id: string; name: string }[];
+  };
+  /// It failed and its files can't be had any more, as where the app was
+  /// closed before they were uploaded: it is written again instead of sent
+  /// again.
   filesGone?: true;
   /// It failed, but may have arrived, and the server couldn't tell another
   /// try from a new message: the account's keys were changed since.
   unsure?: true;
 }
+
+/// What is back in the composer of a message taken back.
+export interface TakenBack {
+  files: string[];
+}
+
+/// The code of a refusal as a message's files can't be had any more.
+export const FILES_GONE = "FILES_GONE";
 
 /// A file in the composer.
 export interface UploadChip {
@@ -1419,6 +1583,33 @@ export interface Span {
   from: number;
   before: number;
   gap: { after: number; before: number; count: number } | null;
+  /// Of a forum instead, which is listed by posts (forum.ts).
+  posts?: ForumSpan;
+}
+
+export interface ForumSpan {
+  /// The last post listed, by when it was last written in and its number;
+  /// null where all that are here are.
+  until: [time: number, id: number] | null;
+  /// How many posts are kept here, once that is known.
+  total: number | null;
+  /// What its server gave, by the numbers posts were last written in under.
+  given: readonly Range[];
+  asking: Asking;
+}
+
+/// What became of asking a server for more: it is on its way, didn't come, or
+/// much was looked at and none of it can be shown ("unopened").
+export type Asking = "asking" | "failed" | "unopened" | null;
+
+/// What the list of an open thread leaves out, and what its server gave of it:
+/// before, between and after those listed replies may be missing where it
+/// didn't (ranges.ts).
+export interface ThreadSpan extends Span {
+  channel: number;
+  root: number;
+  given: readonly Range[];
+  asking: Asking;
 }
 
 export type Out = "left" | "removed" | "banned" | "never" | "out" | "waiting";
@@ -1470,6 +1661,7 @@ export interface Screen {
   earlier: number[];
   /// What each channel's list leaves out, where someone has read back in it.
   spans: Record<number, Span>;
+  threadSpan?: ThreadSpan | null;
   inviteLink: string | null;
   /// Offer the owner who just set the server up a test call.
   callCheck: boolean;
@@ -1503,6 +1695,9 @@ export interface Screen {
   /// The communities where a key change can't replace this account's
   /// member key, as far as this device knows.
   stuckIn: string[];
+  /// The communities where somebody else may be using this account's member
+  /// key. `stays`: a key change can't replace it there.
+  keyTakenIn: { name: string; stays: boolean }[];
   /// A standing problem with the account (not the server), shown until it
   /// clears.
   warning: string | null;
@@ -1513,8 +1708,9 @@ export interface Screen {
   /// "shut", none can.
   repairable: "torn" | "shut" | null;
   /// `warning` says that nothing can be stored on this device, so the app
-  /// connects to no server for now.
-  storageFails: boolean;
+  /// connects to no server for now: as the device is full, or for something
+  /// else.
+  storageFails: "full" | "other" | null;
   /// What ends `warning`: signing in to the account on this device, or
   /// making it again at a home that doesn't have it any more.
   signIn: "again" | "anew" | null;
@@ -1592,8 +1788,8 @@ export interface NotifyState {
   /// Pushes reach this device with the app closed, or why they don't
   /// (null while unasked).
   push: { on: true } | { on: false; problem: string } | null;
-  /// Servers and conversations whose server refused this device's wake
-  /// (an older server): they send no pushes.
+  /// Servers and conversations whose server refused this device's
+  /// wake: they send no pushes.
   refused: string[];
 }
 
@@ -1908,11 +2104,9 @@ export interface HomeScreen {
   displayName: string;
   /// Where the account moved, when its address names another server than
   /// this device's home: the device stops writing there and shows how to
-  /// sign in at the new home.
-  /// Where the account moved. `untold`: its old home, this device's,
-  /// still names the old address and can't be told from here. `unsure`: no
-  /// signed-in device said so, so the person is asked.
-  moved: { address: string; host: string; untold: boolean; unsure: boolean } | null;
+  /// sign in at the new home. `untold`: its old home, this device's, still
+  /// names the old address and can't be told from here.
+  moved: { address: string; host: string; untold: boolean } | null;
   /// The password changes another device made that this one hasn't
   /// answered.
   passwordChanged: AccountChange | null;
@@ -1960,20 +2154,38 @@ export interface HomeScreen {
   notice: string | null;
 }
 
+/// `key` goes into `slot` of `device`'s keys in LiveKit's keyring.
+export interface KeyPut {
+  device: string;
+  slot: number;
+  key: string;
+}
+
+/// Another device in a call's room, with what has been so for a few seconds.
+export interface CallPerson {
+  device: string;
+  /// The member's hex identity, where the log says whose it is.
+  identity: string | null;
+  /// The log doesn't let it into the call: this device's sound doesn't go to it.
+  shutOut: boolean;
+  /// This device can't hear it.
+  unheard: boolean;
+  /// It may not hear this device: it hasn't said that it has the key.
+  unhearing: boolean;
+}
+
 /// What a call's engine says, for the page that holds LiveKit's room.
 /// `where` is the server's host for a community channel, or the
 /// conversation's key. Devices and keys are unpadded base64url; members
 /// are hex identities.
 export type CallEvent =
   | { type: "callToken"; channel: number; url: string; token: string; room: string }
-  | {
-      type: "callKeys";
-      channel: number;
-      epoch: number;
-      keys: { identity: string; device: string; keyIndex: number; key: string }[];
-      removed: string[];
-    }
-  | { type: "callUnentitled"; channel: number; devices: string[] }
+  /// Keys to put into the keyring, in this order. Of this device's own, the last
+  /// is what it sends by.
+  | { type: "callKeys"; channel: number; puts: KeyPut[] }
+  /// The other devices in the call's room: all of them, each time that changes.
+  /// `me` is this account's identity.
+  | { type: "callPeople"; channel: number; me: string; people: CallPerson[] }
   | { type: "callLeft"; channel: number; message: string }
   /// Someone declined the conversation's call; `mine`: this account, on any
   /// of its devices. `at`: when, by the server's clock (Unix ms).
@@ -1988,6 +2200,9 @@ export interface Draft {
   title?: string;
   replyTo?: Pick<ChatMessage, "id" | "sender" | "ref" | "webhook" | "webhookGone">;
   files?: number;
+  /// Of an edit under way: `saying` (drafts.ts) of what the message said as
+  /// it was begun.
+  began?: number;
   /// Not a field's, but an edit not taken yet, or not at all: the worker's
   /// own (`KeptEdit`).
   ref?: string;
@@ -2016,15 +2231,28 @@ export type Push =
   | { type: "unnotify"; place: string; message: number }
   | { type: "call"; where: string; event: CallEvent }
   /// This device was removed from its account, or the account's keys
-  /// were changed on another device, and it kept nothing.
-  | { type: "removed"; keysChanged: boolean }
+  /// were changed on another device, and it kept nothing; `copy`: but perhaps the
+  /// app's copy of damaged storage, which couldn't be deleted just then.
+  | { type: "removed"; keysChanged: boolean; copy: boolean }
+  /// An account left this device, and what is stored of it isn't deleted yet:
+  /// what to tell the person of that, null once it is. `stay`: only while the
+  /// app stays open is it gone on with.
+  | { type: "leaving"; says: string | null; stay?: boolean }
+  /// An account leaves this device, or had left it before this start: that none
+  /// is here is no loss.
+  | { type: "left" }
   /// Another tab locked this device: reload into the unlock screen.
   | { type: "reload" }
+  /// There is room again after a full disk, but this worker can't store any
+  /// more: another is to do it for it, and then the page starts anew.
+  | { type: "anew" }
   /// The server is now asked to make the account that moves here.
   | { type: "making" }
   /// The start puts messages back that a repair cut short had saved, and is
   /// that far, 0 to 1.
   | { type: "puttingBack"; part: number }
+  /// The app has yet to look at what is stored here (`is`), for a while now.
+  | { type: "checking"; is: boolean }
   /// Asks the page to call the system's key store, and answer by
   /// `systemAnswer`.
   | { type: "system"; id: number; call: KeyStoreCall; bytes?: Uint8Array }
@@ -2058,8 +2286,10 @@ export type InitReply = Opened | { locked: LockedWays };
 
 /// `kept`: what this device remembers of where the person was.
 /// `fresh`, without an account: none was ever here since the browser made this
-/// device's storage.
-export type Opened = { account: boolean; kept?: Remembered; fresh?: boolean };
+/// device's storage, or what is here went back to before a damage. `copy`: where the desktop app keeps what was stored
+/// before, which was damaged, and when that goes by itself. `damaged`: what was here couldn't
+/// be mended, and was opened all the same.
+export type Opened = { account: boolean; kept?: Remembered; fresh?: boolean; copy?: { at: string; until?: number }; damaged?: boolean };
 
 /// What the app shows: a community's channel, or Home with a conversation
 /// (null: friends).
@@ -2087,6 +2317,8 @@ export interface LockedWays {
   store?: { kind: KeyStoreKind | null; error: KeyStoreError };
   /// The system's key store keeps its key, or did when it was locked.
   kept?: true;
+  /// What is stored here went back to before a damage, and so did the lock.
+  back?: true;
 }
 
 /// How a device was opened with its account's password. `ask`: the PIN or

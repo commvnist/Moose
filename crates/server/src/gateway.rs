@@ -632,6 +632,7 @@ pub(crate) async fn announce_here_where_member(
     }
     for space in app.spaces.all().await {
         if space.is_member(&identity).await {
+            app.events.room().await;
             space.announce_here(event.clone()).await;
         }
     }
@@ -672,6 +673,11 @@ impl To {
 
     pub(crate) fn error(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
         self.reply(request_id, Reply::Error(error.to_proto(cause)))
+    }
+
+    /// As [`Self::error`], of what another server answered.
+    pub(crate) fn passed_on(self, request_id: u64, error: &ApiError, cause: &str) -> WsMessage {
+        self.reply(request_id, Reply::Error(error.passed_on(cause)))
     }
 
     pub(crate) fn failure(self, request_id: u64, failure: Failure) -> WsMessage {
@@ -767,6 +773,7 @@ pub(crate) async fn opened_ready(
         statuses: true,
         hidden: crate::status::opened(app, community, &session.identity).await,
         max_file: app.media.max_file(),
+        keys_replaced: !member && community.is_replaced(&session.identity).await,
     }
 }
 
@@ -816,6 +823,15 @@ fn not_open() -> ApiError {
     ApiError::new(
         ErrorCode::NotFound,
         "That conversation isn't open on this connection, or no longer exists.",
+    )
+}
+
+/// It may have been deleted long ago, or have begun after the backup that
+/// this server was put back to. Nothing here tells which.
+fn not_known() -> ApiError {
+    ApiError::new(
+        ErrorCode::NotFound,
+        "This server doesn't know this conversation: it was deleted, or the server was put back to a backup from before it began. What this device has of it stays here. If others go on with it on another server, ask one of them for a new invite.",
     )
 }
 
@@ -1038,6 +1054,7 @@ async fn run(
             statuses: true,
             hidden: crate::status::opened(&app, &app.community, &session.identity).await,
             max_file: app.media.max_file(),
+            keys_replaced: !member && app.community.is_replaced(&session.identity).await,
         };
         if through_door
             && member
@@ -1095,7 +1112,8 @@ async fn run(
                         let told = async {
                             while let Ok(out) = events.next().await {
                                 if opened.contains(&out.space) {
-                                    tx.send(WsMessage::Binary(out.frame.clone())).await?;
+                                    let frame = out.frame_for(&session.device).clone();
+                                    tx.send(WsMessage::Binary(frame)).await?;
                                 }
                             }
                             Ok::<_, &str>(())
@@ -1161,7 +1179,7 @@ async fn run(
                             continue;
                         }
                         Ok(Lookup::Missing) => {
-                            tx.send(to.error(request.request_id, &not_open(), "no such space")).await?;
+                            tx.send(to.error(request.request_id, &not_known(), "no such space")).await?;
                             continue;
                         }
                         Err(e @ crate::error::ServerError::SetAside(_)) => {
@@ -1254,7 +1272,7 @@ async fn run(
                     Some(Request::GetCommits(_) | Request::GetWelcome(_))
                         if community.is_member(&session.identity).await =>
                     {
-                        let open = matches!(&request.request, Some(Request::GetWelcome(w)) if w.open && !w.call);
+                        let open = matches!(&request.request, Some(Request::GetWelcome(w)) if w.open);
                         match LargeReply::reserve(&app, session.identity) {
                             Some(slot) => Some(events.during(slot.acquire(open)).await?),
                             None => {
@@ -1302,7 +1320,8 @@ async fn run(
                 match event {
                     Ok(out) => {
                         if opened.contains(&out.space) {
-                            tx.send(WsMessage::Binary(out.frame.clone())).await?;
+                            let frame = out.frame_for(&session.device).clone();
+                            tx.send(WsMessage::Binary(frame)).await?;
                         }
                     }
                     // A client that fell behind reconnects and catches up from the log.
@@ -1476,6 +1495,8 @@ pub(crate) async fn answer_relayed(
                 | Request::PublishIdentity(_)
                 | Request::PublishKeyPackages(_)
                 | Request::ClaimKeyPackage(_)
+                | Request::ClaimKeyPackages(_)
+                | Request::SendCallKeys(_)
                 | Request::SubmitCommit(_)
                 | Request::GetCommits(_)
                 | Request::SendMessage(_)
@@ -1505,8 +1526,7 @@ pub(crate) async fn answer_relayed(
             Some(Request::GetCommits(_) | Request::GetWelcome(_))
                 if community.is_member(&session.identity).await =>
             {
-                let open =
-                    matches!(&frame.request, Some(Request::GetWelcome(w)) if w.open && !w.call);
+                let open = matches!(&frame.request, Some(Request::GetWelcome(w)) if w.open);
                 let waits = app.relay_waits.take(crate::community::site(ip));
                 match LargeReply::reserve(app, session.identity) {
                     Some(slot) if waits.is_some() => slot.acquire(open).await.ok(),
@@ -1859,7 +1879,7 @@ async fn handle(
         Request::PublishKeyPackages(p) => {
             match app
                 .delivery
-                .publish_key_packages(community, session, &p.packages, &p.last_resort, p.call)
+                .publish_key_packages(community, session, &p.packages, &p.last_resort)
                 .await
             {
                 Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
@@ -1872,26 +1892,34 @@ async fn handle(
             };
             match app
                 .delivery
-                .claim_key_package(community, session, &device, c.call)
+                .claim_key_package(community, session, &device)
                 .await
             {
                 Ok(package) => to.reply(id, Reply::KeyPackage(package)),
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::SubmitCommit(c) => {
-            // A call group's commits are deleted when the call is read as
-            // ended; without LiveKit, only a call held on another server
-            // has an end to read.
-            if c.call
-                && !app.calls.available()
-                && !app
-                    .calls
-                    .held_elsewhere(app, community.space(), c.channel)
-                    .await
+        Request::ClaimKeyPackages(c) => {
+            match app
+                .delivery
+                .claim_key_packages(community, session, &c.device_keys)
+                .await
             {
-                return to.failure(id, crate::calls::Calls::unavailable().into());
+                Ok(packages) => to.reply(id, Reply::KeyPackages(packages)),
+                Err(f) => to.failure(id, f),
             }
+        }
+        Request::SendCallKeys(sent) => {
+            match app
+                .delivery
+                .pass_call_keys(community, session, &sent, now_seconds())
+                .await
+            {
+                Ok(sent) => to.reply(id, Reply::CallKeysSent(sent)),
+                Err(f) => to.failure(id, f),
+            }
+        }
+        Request::SubmitCommit(c) => {
             match app
                 .delivery
                 .submit_commit(community, session, &c, now_seconds())
@@ -1901,11 +1929,7 @@ async fn handle(
                 Err(f) => to.failure(id, f),
             }
         }
-        Request::GetCommits(g) => match app
-            .delivery
-            .commits(community, session, &g, now_seconds())
-            .await
-        {
+        Request::GetCommits(g) => match app.delivery.commits(community, session, &g).await {
             Ok(commits) => to.reply(id, Reply::Commits(commits)),
             Err(f) => to.failure(id, f),
         },
@@ -1975,11 +1999,7 @@ async fn handle(
             Ok(()) => to.reply(id, Reply::Ok(pb::Empty {})),
             Err(f) => to.failure(id, f),
         },
-        Request::GetWelcome(w) => match app
-            .delivery
-            .welcome(community, session, &w, now_seconds())
-            .await
-        {
+        Request::GetWelcome(w) => match app.delivery.welcome(community, session, &w).await {
             Ok(welcome) => to.reply(id, Reply::Welcome(welcome)),
             Err(f) => to.failure(id, f),
         },

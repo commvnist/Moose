@@ -26,7 +26,7 @@ export function showUnreadOnIcon(client: Client): () => void {
     const count = unreadCount(screen);
     if (count === shown) return;
     shown = count;
-    if (desktop?.setBadge) {
+    if (desktop) {
       void desktop.setBadge(count);
     } else if ("setAppBadge" in navigator) {
       // Refused where the app isn't installed, or badges are off: nothing to show then.

@@ -9,9 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::chance::OsRng;
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
-use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 

@@ -14,14 +14,12 @@
 //! server takes only signed in (pins, slow mode), and any text or file the
 //! wallet can't pay for, goes on the connection as before; a deletion that
 //! can't go sealed does only once the person agreed ([`Signing`]).
-//!
-//! A server from before 0.14 has no tokens for mentions, and takes a sealed
-//! upload only with a sealed text, which couldn't fall back to a signed one:
-//! there, files and mentions go signed in ([`Sealing::mentions`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use moose_core::community::{ChannelKind, Id};
+use moose_core::encryption::{MAX_CIPHERTEXT_BYTES, padded_len};
+use moose_core::member::SENDER_BYTES;
 use moose_core::permissions::Permissions;
 use moose_core::tokens::{self, Blinded, Class, Token};
 use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
@@ -64,8 +62,7 @@ const POST_RETRY_MAX_MS: u64 = 60_000;
 
 /// What a sealed deletion is paid with next: CONTROL tokens, which every
 /// reader gets; SEND tokens, as a text, where the server takes it for one
-/// (it takes nothing back, or the server is from before 0.7); or nothing,
-/// signed in.
+/// (it takes nothing back); or nothing, signed in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pay {
     Control,
@@ -182,9 +179,6 @@ pub(crate) struct Sealing {
     fetching: Option<Vec<(Id, Class, Blinded)>>,
     /// What is left of the fixed batches being fetched, a request at a time.
     left: Vec<(Id, Class, usize)>,
-    /// Whether the server has tokens for mentions, and so takes files
-    /// uploaded sealed with any text; `None` until it was asked.
-    mentions: Option<bool>,
     /// Files waiting for tokens.
     uploads: VecDeque<Upload>,
     /// The attach secret of each file uploaded sealed and not yet sent, by
@@ -334,7 +328,6 @@ impl Engine {
     pub fn seals_deletions(&self, channel: Id) -> bool {
         let s = &self.sealing;
         s.on && !s.refused
-            && self.space == 0
             && !self.relaying
             && !self.is_reading()
             && self
@@ -410,6 +403,16 @@ impl Engine {
         tokens::period(self.server_clock.at(self.now)) == tokens::period(self.now)
     }
 
+    /// How long `content` is once it is sealed, or a little longer, never less:
+    /// a text that takes more tokens than it asked for would go signed in.
+    pub(crate) fn sealed_bytes(&self, content: &pb::Content) -> usize {
+        // Keys, times, the signature and what frames them all, at most.
+        const REST: usize = 360;
+        let head = self.log.last().map_or(0, |e| e.encoded_len());
+        let whole = content.encoded_len() + head + SENDER_BYTES + REST;
+        padded_len(whole).unwrap_or(MAX_CIPHERTEXT_BYTES) + 64
+    }
+
     /// How a text of about `bytes` sealed goes out in `channel`, before it is
     /// sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
     /// it names.
@@ -424,22 +427,18 @@ impl Engine {
             return TextPlan::Signed;
         }
         let class = if files { Class::SendFiles } else { Class::Send };
-        let mention = match wake {
-            None => None,
-            Some(_) if self.sealing.mentions == Some(false) => return TextPlan::Signed,
-            Some(wake) => {
-                let all = self
-                    .community
-                    .as_ref()
-                    .is_some_and(|c| mentions::needs_all(c, wake))
-                    && self.may_name_all(channel);
-                Some(if all {
-                    (channel, Class::MentionAll)
-                } else {
-                    (0, Class::Mention)
-                })
+        let mention = wake.map(|wake| {
+            let all = self
+                .community
+                .as_ref()
+                .is_some_and(|c| mentions::needs_all(c, wake))
+                && self.may_name_all(channel);
+            if all {
+                (channel, Class::MentionAll)
+            } else {
+                (0, Class::Mention)
             }
-        };
+        });
         let texts = (channel, class, tokens::tokens_for_message(bytes));
         let names = mention.map(|(channel, class)| (channel, class, 1));
         for (channel, class, count) in [Some(texts), names].into_iter().flatten() {
@@ -508,18 +507,11 @@ impl Engine {
     pub(crate) fn start_uploads(&mut self) {
         while let Some(upload) = self.sealing.uploads.front() {
             let (channel, count) = (upload.channel, tokens::tokens_for_upload(upload.size));
-            // Whether the server takes such files with a text that has to be
-            // signed in is known by whether it has tokens for mentions.
             let tries = upload.refusals < UPLOAD_REFUSALS && self.seals_in(channel);
-            let known = match self.sealing.mentions {
-                Some(known) => Some(known),
-                None if tries => self.held_plan(0, Class::Mention, 1),
-                None => Some(false),
-            };
-            let plan = match known {
-                Some(true) if tries => self.held_plan(0, Class::Upload, count),
-                None => None,
-                Some(_) => Some(false),
+            let plan = if tries {
+                self.held_plan(0, Class::Upload, count)
+            } else {
+                Some(false)
             };
             let Some(seal) = plan else { return };
             let upload = self.sealing.uploads.pop_front().expect("seen above");
@@ -578,6 +570,20 @@ impl Engine {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn sealing_secret(&mut self, blob: &[u8], secret: Vec<u8>) {
+        self.sealing.secrets.insert(blob.to_vec(), secret);
+    }
+
+    /// Knows the attach secrets of `files` again, for a message of an earlier
+    /// run that is to be sent anew.
+    pub(crate) fn keep_secrets(&mut self, files: &[pb::Attachment], secrets: &[Vec<u8>]) {
+        for (file, secret) in files.iter().zip(secrets).filter(|(_, s)| !s.is_empty()) {
+            let known = &mut self.sealing.secrets;
+            known.insert(file.blob.clone(), secret.clone());
+        }
+    }
+
     /// A file went with a message, or was given up: its secret, if it was
     /// uploaded sealed, which is forgotten.
     pub(crate) fn secret_done(&mut self, blob: &[u8]) -> Option<Vec<u8>> {
@@ -612,22 +618,12 @@ impl Engine {
 
     /// Asks for `count` tokens of each `(channel, class)`, at most 8
     /// batches a request; one fetch at a time. Answers what is left to ask
-    /// for. Those for mentions go in a request of their own, as a server
-    /// that doesn't know them refuses the whole of it.
-    fn fetch_tokens(&mut self, batches: Vec<(Id, Class, usize)>) -> Vec<(Id, Class, usize)> {
-        let Some(&(_, first, _)) = batches.first() else {
-            return batches;
-        };
-        if self.sealing.fetching.is_some() {
+    /// for.
+    fn fetch_tokens(&mut self, mut batches: Vec<(Id, Class, usize)>) -> Vec<(Id, Class, usize)> {
+        if batches.is_empty() || self.sealing.fetching.is_some() {
             return batches;
         }
-        let alike = |&(_, class, _): &(Id, Class, usize)| {
-            class.is_for_mentions() == first.is_for_mentions()
-        };
-        let (mut batches, mut left): (Vec<_>, Vec<_>) = batches.into_iter().partition(alike);
-        if batches.len() > MAX_BATCHES {
-            left.splice(..0, batches.split_off(MAX_BATCHES));
-        }
+        let left = batches.split_off(batches.len().min(MAX_BATCHES));
         let blinded: Vec<(Id, Class, Blinded)> = batches
             .into_iter()
             .map(|(channel, class, n)| (channel, class, Blinded::new(n.min(tokens::MAX_BATCH))))
@@ -655,16 +651,9 @@ impl Engine {
     /// wherever it may use them. All whether or not it ever does, so that
     /// fetching says nothing.
     fn fixed_batches(&self) -> Vec<(Id, Class, usize)> {
-        let mentions = (self.sealing.mentions != Some(false)).then_some((
-            0,
-            Class::Mention,
-            FIXED_MENTION_BATCH,
-        ));
-        let mut batches: Vec<_> = mentions.into_iter().collect();
+        let mut batches = vec![(0, Class::Mention, FIXED_MENTION_BATCH)];
         batches.extend(self.text_batches());
-        if self.sealing.mentions == Some(true) {
-            batches.extend(self.rare_batches());
-        }
+        batches.extend(self.rare_batches());
         batches
     }
 
@@ -709,7 +698,9 @@ impl Engine {
     fn fetches_tokens(&self) -> bool {
         let sealing = &self.sealing;
         let on = sealing.on && !sealing.refused && self.signed_in && self.member;
-        on && self.space == 0 && !self.relaying && !self.is_reading()
+        on && !self.relaying
+            && !self.is_reading()
+            && (self.community.as_ref()).map_or(self.space == 0, |c| !c.is_conversation())
     }
 
     /// Schedules and makes the fixed fetches; called as time passes and
@@ -729,7 +720,7 @@ impl Engine {
         if self.sealing.hourly != Some(period) {
             // A random moment in the first minutes of the hour, or soon
             // when the hour's window has passed (a device just online).
-            let start = period * tokens::PERIOD_SECONDS * 1000;
+            let start = self.waits_until(period * tokens::PERIOD_SECONDS * 1000);
             let at = if self.now_ms < start + WINDOW_MS {
                 start + random_below(WINDOW_MS)
             } else {
@@ -832,6 +823,7 @@ impl Engine {
             return None;
         }
         let next_hour = (tokens::period(self.now) + 1) * tokens::PERIOD_SECONDS * 1000;
+        let next_hour = self.waits_until(next_hour);
         let servers_hour = (!self.in_servers_hour()).then(|| {
             let at = self.server_clock.at(self.now);
             self.now_ms + (tokens::PERIOD_SECONDS - at % tokens::PERIOD_SECONDS) * 1000
@@ -864,17 +856,6 @@ impl Engine {
         }
         self.sealing.key = Some(key);
         self.device.carry_token_key(key);
-        if self.sealing.mentions.is_none()
-            && asked.iter().any(|(_, class, _)| class.is_for_mentions())
-        {
-            self.sealing.mentions = Some(true);
-            // With what a fetch under way has left, now that they are known.
-            if self.sealing.hourly == Some(tokens::period(self.now)) {
-                let more = self.rare_batches();
-                self.sealing.left.extend(more);
-                self.sealing.fetch_at.get_or_insert(self.now_ms);
-            }
-        }
         let this_hour = answer.period == tokens::period(self.now)
             || answer.period == self.sealing.asked_in && self.of_hour_before(answer.period);
         if !this_hour && answer.period == self.sealing.asked_in {
@@ -898,7 +879,7 @@ impl Engine {
                 unpaid.push((channel, class));
                 continue;
             }
-            let info = tokens::info(0, class, channel, answer.rights, answer.period);
+            let info = tokens::info(self.space, class, channel, answer.rights, answer.period);
             match blinded.finish(&key, &info, &issued.evaluated, &issued.proof) {
                 Ok(got) => {
                     self.sealing.withheld = false;
@@ -925,11 +906,7 @@ impl Engine {
     pub(crate) fn tokens_refused(&mut self, code: ErrorCode) {
         let asked = self.sealing.fetching.take().unwrap_or_default();
         if matches!(code, ErrorCode::Malformed | ErrorCode::Unspecified) {
-            if asked.iter().any(|(_, class, _)| class.is_for_mentions()) {
-                self.sealing.mentions = Some(false);
-            } else {
-                self.sealing.refused = true;
-            }
+            self.sealing.refused = true;
         }
         self.not_paid(asked);
     }
@@ -1066,11 +1043,19 @@ impl Engine {
         self.sealing.withheld = false;
         self.sealing.fetching = None;
         self.sealing.left.clear();
-        // A server that knew them knows them still; one that didn't may
-        // have been upgraded.
-        self.sealing.mentions = self.sealing.mentions.filter(|&known| known);
         self.sealing.out.clear();
         self.sealing.signed_only.clear();
+    }
+
+    /// The community went on at another server, whose tokens and token key
+    /// are its own. Members may name the key of the one before for a while.
+    pub(crate) fn sealing_moved(&mut self) {
+        let before = std::mem::take(&mut self.sealing);
+        self.sealing.on = before.on;
+        self.sealing.told = before.told;
+        self.sealing.told.extend(before.key);
+        self.sealing.uploads = before.uploads;
+        self.device.carry_no_token_key();
     }
 
     /// Signed in on a new connection: posts that failed before say nothing
@@ -1112,7 +1097,7 @@ mod tests {
     fn answer(r: &mut Read, key: &TokenKey, period: u64, rights: u64) {
         let asked = r.e.sealing.fetching.as_ref().expect("it asked");
         let batches = asked.iter().map(|(channel, class, blinded)| {
-            let info = tokens::info(0, *class, *channel, rights, period);
+            let info = tokens::info(r.e.space, *class, *channel, rights, period);
             let issued = key.issue(&info, &blinded.blinded).unwrap();
             pb::IssuedTokens {
                 evaluated: issued.evaluated,
@@ -1361,11 +1346,7 @@ mod tests {
         assert!(r.e.sealing.fetching.is_some());
         assert_eq!(r.e.sealed_plan(ch), Some(false), "without waiting");
 
-        // Once tokens come it sends sealed, and waits for them again. Those
-        // for mentions come first, by themselves.
-        answer(&mut r, &key, hour + 1, rights);
-        assert_eq!(r.e.sealing.mentions, Some(true));
-        assert_eq!(r.e.sealed_plan(ch), None);
+        // Once tokens come it sends sealed, and waits for them again.
         answer(&mut r, &key, hour + 1, rights);
         assert_eq!(r.e.sealed_plan(ch), Some(true));
         r.e.sealing.wallet.clear();

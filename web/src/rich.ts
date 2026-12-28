@@ -2,7 +2,8 @@
 // messages of their own, and are folded into the messages they name.
 
 import type { ChatMessage, CustomEmoji, LinkPreview } from "./protocol";
-import { replyCounts } from "./threads";
+import { isEmoji } from "./status";
+import { replyCounts, type Replies } from "./threads";
 
 /// One reaction under a message: the emoji and who chose it.
 export interface Reacted {
@@ -37,20 +38,69 @@ export interface Shown {
   gone: boolean;
 }
 
+/// The number the server gave `m`. One whose number another message took, as
+/// after a failover, shows just after that one: its id is a little more.
+export const numberOf = (m: Pick<ChatMessage, "id">) => Math.floor(m.id);
+
+/// `m` with what it names, where that is `old`, naming the same message as it
+/// is now, with another number: by ref, or in a thread by hash.
+export function namingNow<M extends Pick<ChatMessage, "edit" | "reaction" | "replyTo" | "targetRef" | "thread">>(m: M, old: { id: number; ref?: string; hash?: string }, now: ChatMessage): M {
+  const names = old.ref !== undefined && m.targetRef === old.ref;
+  const inIt = !!m.thread && !!old.hash && !!now.hash && m.thread.id === old.id && m.thread.hash === old.hash;
+  const edit = names && m.edit?.target === old.id;
+  const reaction = names && m.reaction?.target === old.id;
+  const answers = names && m.replyTo === old.id;
+  if (!inIt && !edit && !reaction && !answers) return m;
+  return {
+    ...m,
+    ...(edit ? { edit: { target: now.id } } : {}),
+    ...(reaction ? { reaction: { ...m.reaction!, target: now.id } } : {}),
+    ...(answers ? { replyTo: now.id } : {}),
+    ...(inIt ? { thread: { id: now.id, hash: now.hash! } } : {}),
+  };
+}
+
+/// Whether two messages of one channel are the same one, sent again under
+/// another number after its server was put back. Their sender alone can give
+/// two the same ref, so what they say must be the same too: else words or files
+/// others have seen would go, or become others, without a word. The later one
+/// may say what the earlier was edited to (`shown`), as an edit lost with its
+/// message goes in it. What is quoted may be missing: it may have been lost.
+export function isSentAgain(a: ChatMessage, b: ChatMessage): boolean {
+  if (a.id === b.id || !a.ref || a.ref !== b.ref || a.sender !== b.sender) return false;
+  if (!Number.isInteger(a.id) || !Number.isInteger(b.id)) return false;
+  const [old, now] = a.id < b.id ? [a, b] : [b, a];
+  const carried = (m: ChatMessage) =>
+    JSON.stringify([
+      m.title ?? "",
+      !!m.thread,
+      m.webhook ?? null,
+      !!m.deleted,
+      !!m.disappearsAfter,
+      m.attachments.map(({ blob, name, type, size }) => [blob, name, type, size]),
+      !!m.edit,
+      m.reaction ? [m.reaction.emoji, m.reaction.remove, m.reaction.custom?.image ?? null] : null,
+    ]);
+  const drawn = (m: ChatMessage) => JSON.stringify([m.emoji ?? [], m.previews ?? []]);
+  // With what is left of its time: never more.
+  if (carried(old) !== carried(now) || (now.disappearsAfter ?? 0) > (old.disappearsAfter ?? 0)) return false;
+  return (old.text === now.text && drawn(old) === drawn(now)) || (old as { shown?: { text: string } }).shown?.text === now.text;
+}
+
 /// Whether `edit` changes what `target` shows: it names the target by id
 /// and by ref (so a server answering the id with another message moves
 /// nothing), came from the target's own sender, and after the target.
 /// Search keeps to the same rule (web/src/store.ts).
 export function editsMessage(
   edit: Pick<ChatMessage, "id" | "sender" | "targetRef" | "edit">,
-  target: Pick<ChatMessage, "id" | "sender" | "ref">,
+  target: Pick<ChatMessage, "id" | "sender" | "ref" | "was">,
 ): boolean {
   return (
-    edit.edit?.target === target.id &&
+    edit.edit?.target === numberOf(target) &&
     target.ref !== undefined &&
     edit.targetRef === target.ref &&
     edit.sender === target.sender &&
-    edit.id > target.id
+    edit.id > (target.was?.id ?? target.id)
   );
 }
 
@@ -61,25 +111,27 @@ export interface Around {
   me: string | undefined;
   online: boolean;
   blocked: ReadonlySet<string>;
-  /// The message `id` names, no reaction or edit.
-  message(id: number): ChatMessage | undefined;
+  /// The message `id` and `ref` name, no reaction or edit.
+  message(id: number, ref: string | undefined): ChatMessage | undefined;
   /// The newest edit that changes `of`.
   edit(of: ChatMessage): ChatMessage | undefined;
-  /// The reactions that name message `id`, oldest first.
-  reactions(id: number): readonly ChatMessage[];
+  /// The reactions that name the number of `of`, oldest first.
+  reactions(of: ChatMessage): readonly ChatMessage[];
   /// Whether message `id` has replies in its thread.
   hasReplies(id: number): boolean;
 }
 
 /// A reaction, edit or reply names its message by id and by ref, so a
 /// server that answers the id with another message moves none of them.
-const names = (ref: string | undefined, target: ChatMessage) => ref !== undefined && target.ref === ref;
+export const names = (ref: string | undefined, target: ChatMessage) => ref !== undefined && target.ref === ref;
 
 function reacted(m: ChatMessage, { me, blocked, reactions }: Around): Reacted[] {
   const on = new Map<string, { emoji: string; custom?: CustomEmoji; who: Set<string> }>();
-  for (const r of reactions(m.id)) {
+  for (const r of reactions(m)) {
     if (blocked.has(r.sender) || !names(r.targetRef, m)) continue;
     const { emoji, custom, remove } = r.reaction!;
+    // Words under someone's message are no reaction to it.
+    if (!custom && !isEmoji(emoji)) continue;
     const key = custom ? `${emoji}|${custom.image}` : emoji;
     const entry = on.get(key) ?? { emoji, custom, who: new Set<string>() };
     // Whoever reacts again comes last.
@@ -122,8 +174,7 @@ export function shownOf(m: ChatMessage, around: Around): Shown | null {
     gone: false,
   };
   if (m.replyTo !== undefined) {
-    const named = around.message(m.replyTo);
-    const target = named && names(m.targetRef, named) ? named : undefined;
+    const target = around.message(m.replyTo, m.targetRef);
     if (!target) shown.replied = null;
     else if (gone(target)) shown.replied = target.hidden ? null : target.disappeared ? "disappeared" : "deleted";
     else {
@@ -146,9 +197,12 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
   for (const m of list) if (!m.reaction && !m.edit) byId.set(m.id, m);
   const edits = new Map<number, ChatMessage>();
   const reactions = new Map<number, ChatMessage[]>();
+  const beside = list.filter((m) => !Number.isInteger(m.id));
+  const named = (id: number, ref: string | undefined) =>
+    [byId.get(id), ...beside.filter((m) => numberOf(m) === id)].find((m) => m && !m.reaction && !m.edit && names(ref, m));
   for (const m of list) {
     if (m.edit) {
-      const target = byId.get(m.edit.target);
+      const target = named(m.edit.target, m.targetRef);
       if (target && editsMessage(m, target)) edits.set(target.id, m);
     } else if (m.reaction) {
       const { target } = m.reaction;
@@ -157,12 +211,12 @@ export function fold(list: ChatMessage[], me: string | undefined, online: boolea
       else reactions.set(target, [m]);
     }
   }
-  let counts: Map<number, number> | undefined;
+  let counts: Map<number, Replies> | undefined;
   const around: Around = {
     ...{ me, online, blocked },
-    message: (id) => byId.get(id),
+    message: named,
     edit: (of) => edits.get(of.id),
-    reactions: (id) => reactions.get(id) ?? [],
+    reactions: (of) => reactions.get(numberOf(of)) ?? [],
     hasReplies: (id) => (counts ??= replyCounts(list)).has(id),
   };
   return [...byId.values()].flatMap((m) => shownOf(m, around) ?? []);

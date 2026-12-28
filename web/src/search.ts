@@ -26,6 +26,46 @@ export function segments(text: string): { text: string; word: string | null }[] 
   }));
 }
 
+/// How much of a match is shown, before the word found and in all, and how
+/// much is cut into words to find it: a match can be as long as a message
+/// gets, and hundreds are listed.
+const BEFORE = 80;
+const SHOWN = 500;
+const LOOKED_AT = 8000;
+
+/// About where in `text` a word begins with one of `terms`; its start where
+/// that can't be told without cutting all of it into words.
+function near(text: string, terms: string[]): number {
+  const low = text.toLowerCase();
+  let first = Infinity;
+  for (const t of terms) {
+    let at = low.indexOf(t);
+    while (at > 0 && /[\p{L}\p{N}]/u.test(low[at - 1])) at = low.indexOf(t, at + t.length);
+    if (at >= 0) first = Math.min(first, at);
+  }
+  // Small letters can be longer, so this may be past the end.
+  return first < Infinity && first > LOOKED_AT / 2 ? Math.min(first - LOOKED_AT / 4, text.length - LOOKED_AT) : 0;
+}
+
+/// The part of `text` around the first word that one of `terms` begins, in
+/// segments, each `marked` where one does; its beginning where none is found.
+export function excerpt(text: string, terms: string[]): { text: string; marked: boolean }[] {
+  const start = text.length > LOOKED_AT ? near(text, terms.filter(Boolean)) : 0;
+  const all = segments(text.slice(start, start + LOOKED_AT)).map((s) => ({ text: s.text, marked: s.word !== null && terms.some((t) => s.word!.startsWith(t)) }));
+  const first = Math.max(0, all.findIndex((s) => s.marked));
+  let from = first;
+  for (let before = 0; from > 0 && before < BEFORE; from--) before += all[from - 1].text.length;
+  // From the start, where that is as near.
+  if (all.slice(0, from).reduce((sum, s) => sum + s.text.length, 0) < BEFORE) from = 0;
+  const out = start + from > 0 ? [{ text: "…", marked: false }] : [];
+  let left = SHOWN;
+  let to = from;
+  // A word without end is cut as well.
+  for (; to < all.length && left > 0; left -= all[to++].text.length) out.push({ ...all[to], text: all[to].text.slice(0, left) });
+  if (left < 0 || to < all.length || start + LOOKED_AT < text.length) out.push({ text: "…", marked: false });
+  return out;
+}
+
 /// The distinct folded words of `text`.
 export function words(text: string): string[] {
   const found = new Set<string>();

@@ -79,6 +79,11 @@ final class RoomWatch {
     static void beforeStart(Activity activity, Intent asked) {
         living++;
         last.removeCallbacksAndMessages(null);
+        endWithoutRoom(activity, asked);
+    }
+
+    /** The same once more, after anything that may have taken some. */
+    static void endWithoutRoom(Activity activity, Intent asked) {
         Room room = Room.now(activity);
         if (room.within(Room.STOP)) end(activity, asked, room);
     }

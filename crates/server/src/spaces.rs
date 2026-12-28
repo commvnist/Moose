@@ -117,6 +117,13 @@ fn kind_of(stored: i16) -> Option<pb::SpaceKind> {
     pb::SpaceKind::try_from(i32::from(stored)).ok()
 }
 
+/// A new space's number, at random. Below 2^53: a refusal names the space a
+/// community moved to as a number in JSON, which browsers read exactly only
+/// up to there.
+pub(crate) fn new_number() -> u64 {
+    (u64::from_be_bytes(crate::random_bytes::<8>()) >> 11).max(1)
+}
+
 impl Spaces {
     /// Replays every stored space, but those still being moved here. One
     /// that doesn't replay is set aside: the others are served without it.
@@ -380,6 +387,29 @@ impl Spaces {
         hosted
     }
 
+    /// Loads the communities another process took in and this one hasn't
+    /// served yet; whether all here can be read.
+    pub(crate) async fn load_communities(&self) -> Result<bool, ServerError> {
+        let whole = self.set_aside.lock().expect("set aside lock").is_empty();
+        if whole && !self.events.is_shared() {
+            return Ok(true);
+        }
+        let ids: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM spaces WHERE kind = 0 AND {SERVED}"
+        )))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut all = true;
+        for id in ids {
+            match self.get(id as u64).await {
+                Ok(_) => {}
+                Err(ServerError::SetAside(_)) => all = false,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(all)
+    }
+
     /// Every space now.
     pub async fn all(&self) -> Vec<Arc<CommunityService>> {
         self.map.read().await.values().cloned().collect()
@@ -475,8 +505,8 @@ impl Spaces {
         // A random id: a conversation's number says nothing of how many
         // others this server hosts. Below 2^53, which a browser reads exactly.
         let space = loop {
-            let id = u64::from_be_bytes(crate::random_bytes::<8>()) >> 11;
-            if id != 0 && !self.map.read().await.contains_key(&id) {
+            let id = new_number();
+            if !self.map.read().await.contains_key(&id) {
                 break id;
             }
         };
@@ -509,7 +539,8 @@ impl Spaces {
     /// for it. One that fails is left to the next sweep, and holds up none of
     /// the others. Takes back the days counted towards deleting a damaged copy
     /// (`replicas`) that this process still serves.
-    pub async fn sweep(&self) -> Result<(), ServerError> {
+    /// What goes by its age stays unless the clock is `sure`.
+    pub async fn sweep(&self, sure: bool) -> Result<(), ServerError> {
         let aside = self.set_aside.lock().expect("set aside lock").clone();
         for space in aside {
             // Repaired since, or read from its hub again by another process.
@@ -543,10 +574,10 @@ impl Spaces {
         .await?;
         for service in self.all().await {
             let space = service.space();
-            if let Err(e) = service.purge_if_moved_long_ago().await {
+            if sure && let Err(e) = service.purge_if_moved_long_ago().await {
                 tracing::warn!(error = %e, space, "deleting what is left of a conversation that moved away failed; retrying in an hour");
             }
-            let unfounded = stale.contains(&(space as i64));
+            let unfounded = sure && stale.contains(&(space as i64));
             match service.delete_if_unused(unfounded).await {
                 Ok(true) => {
                     self.map.write().await.remove(&space);
@@ -570,5 +601,16 @@ impl Spaces {
         .await?;
         crate::status::sweep(&self.pool).await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_space_s_number_is_exact_in_a_browser() {
+        for _ in 0..1000 {
+            let number = super::new_number();
+            assert!(number > 0 && number < 1 << 53, "{number}");
+        }
     }
 }

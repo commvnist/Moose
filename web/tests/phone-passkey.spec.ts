@@ -74,7 +74,7 @@ test("dismissed, that is said; without a passkey there, the password is named", 
   if (process.env.E2E_SHOTS) await page.screenshot({ path: `${process.env.E2E_SHOTS}/phone-passkey-none.png` });
 });
 
-// A server of 0.15.2 answers what it doesn't know with the app's page.
+// What stands before a server may answer with a page of its own.
 for (const answer of [{ links: 404 }, { type: "text/html" }]) test(`where the server doesn't name the app (${Object.values(answer)}), no passkey is offered`, async ({ page }) => {
   await open(page, answer);
   await expect(page.getByRole("button", { name: /^sign in/i }).first()).toBeVisible();

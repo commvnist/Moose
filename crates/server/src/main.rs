@@ -257,7 +257,7 @@ async fn accounts(config: &Config) -> std::process::ExitCode {
     use std::process::ExitCode;
     let mut args = std::env::args().skip(2);
     let (what, name, option) = (args.next(), args.next(), args.next());
-    let pool = match moose_server::db::connect(&config.database_url).await {
+    let pool = match moose_server::db::open(config).await {
         Ok(pool) => pool,
         Err(e) => {
             eprintln!("moosed: the database can't be reached: {e}");

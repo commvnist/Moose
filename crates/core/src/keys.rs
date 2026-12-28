@@ -5,7 +5,9 @@
 
 use ed25519_dalek::{Signature, Signer};
 use moose_proto::v1::Signed;
-use rand_core::{OsRng, RngCore};
+use rand_core::RngCore;
+
+use crate::chance::OsRng;
 
 /// What a signature is for. Each value fixes the context string that is
 /// signed before the body.
@@ -25,6 +27,8 @@ pub enum Purpose {
     ServerCard,
     LoadCard,
     CallTicket,
+    CallAsk,
+    CallSetup,
     TicketPresentation,
     PeerRequest,
     CopyGrant,
@@ -63,6 +67,8 @@ impl Purpose {
             Purpose::ServerCard => b"moose.v1 server-card",
             Purpose::LoadCard => b"moose.v1 load-card",
             Purpose::CallTicket => b"moose.v1 call-ticket",
+            Purpose::CallAsk => b"moose.v1 call-ask",
+            Purpose::CallSetup => b"moose.v1 call-setup",
             Purpose::TicketPresentation => b"moose.v1 ticket-presentation",
             Purpose::PeerRequest => b"moose.v1 peer-request",
             Purpose::CopyGrant => b"moose.v1 copy-grant",

@@ -17,7 +17,7 @@ use tokio::sync::{Notify, mpsc};
 
 use super::breaker::Breaker;
 use super::clock;
-use super::device::{Cut, Device, Disk, Line, Net, Posted, Reference, Row, Seat};
+use super::device::{Cut, Device, Disk, IN_VAIN, Line, Net, Posted, Reference, Row, Seat};
 use super::host::Host;
 use super::restore::Backup;
 
@@ -83,6 +83,12 @@ pub struct Sent {
     pub head: u64,
     /// The person was told it couldn't be sent.
     pub refused: Option<String>,
+    /// When it was written (Unix ms).
+    at: u64,
+    /// It was lost with a server that failed, and no longer goes again by
+    /// itself: its device slept through the week in which it would have, and
+    /// told its author within minutes of being awake.
+    pub slept_through: bool,
     /// Nobody promised that it arrives (restore.rs).
     pub unpromised: bool,
 }
@@ -95,6 +101,10 @@ struct Moving {
     again_at: u64,
     until: u64,
 }
+
+/// How long a text goes again by itself after a takeover (taken_over.rs).
+const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const TOLD_WITHIN_MS: u64 = 10 * 60 * 1000;
 
 /// As worker.ts has them.
 const REPLICA_ASK_MS: u64 = 10 * 60 * 1000;
@@ -120,6 +130,8 @@ pub struct World {
     uploads: BTreeMap<(u64, u64), Upload>,
     /// What any device showed at any time.
     pub seen: BTreeSet<Reference>,
+    /// Where the join of a device to a place was sent on from.
+    sent_on: BTreeMap<(u64, usize), BTreeSet<(usize, u64)>>,
     pub told: Vec<String>,
     /// Faults of the product found as things happen.
     pub wrong: Vec<String>,
@@ -136,7 +148,29 @@ pub struct World {
     /// The messages (place, channel, number) that a server lost, or got
     /// back, as it was put back.
     pub lost: BTreeSet<(usize, u64, u64)>,
+    /// For how long everything slept so far (ms).
+    slept_ms: u64,
+    /// When each device last followed each place, less what was slept.
+    followed: BTreeMap<(u64, usize), u64>,
+    /// The places of those who lost all their devices at once, and those
+    /// where nobody else had the names' keys then.
+    pub lost_all: BTreeSet<usize>,
+    pub names_lost: BTreeSet<usize>,
+    /// Texts written by those who knew that these had been removed from the
+    /// place, while its server knew them as members: not for them.
+    pub not_for: Vec<(usize, BTreeSet<Reference>, BTreeSet<usize>)>,
     pub breakers: Vec<Breaker>,
+    /// Who came in by a way that had been closed (restore.rs).
+    pub foul_in: Option<PublicKey>,
+    /// Nobody uses a right at the server put back that they lost.
+    pub all_may: bool,
+    /// The device of whoever goes on doing there what they may not, as others
+    /// read what they did.
+    pub floods: Option<usize>,
+    /// What anybody was told was missing or done at a server put back.
+    pub shown: Vec<String>,
+    /// What somebody's recovery key became since the backup.
+    pub recovery_new: Option<moose_proto::v1::RecoveryPublic>,
 }
 
 impl World {
@@ -185,6 +219,7 @@ impl World {
             starting: BTreeMap::new(),
             written: BTreeMap::new(),
             uploads: BTreeMap::new(),
+            sent_on: BTreeMap::new(),
             seen: BTreeSet::new(),
             told: Vec::new(),
             wrong: Vec::new(),
@@ -195,7 +230,17 @@ impl World {
             copies: BTreeMap::new(),
             backups: BTreeMap::new(),
             lost: BTreeSet::new(),
+            slept_ms: 0,
+            followed: BTreeMap::new(),
+            lost_all: BTreeSet::new(),
+            names_lost: BTreeSet::new(),
+            not_for: Vec::new(),
             breakers: Vec::new(),
+            foul_in: None,
+            all_may: false,
+            floods: None,
+            shown: Vec::new(),
+            recovery_new: None,
         };
         for i in 0..people {
             world.meet(i % domains.len());
@@ -207,7 +252,7 @@ impl World {
         let at = clock::now_ms() - self.began;
         let line = format!("{:>9.1} {what}", at as f64 / 1000.0);
         if std::env::var_os("MOOSE_CHAOS_TELL").is_some() {
-            eprintln!("{line}");
+            eprintln!("@{} == {line}", clock::now_ms());
         }
         self.told.push(line);
     }
@@ -405,10 +450,21 @@ impl World {
             .filter(|s| s.engine.is_member())
             .filter_map(|s| s.place)
             .collect();
+        if device.is_none() {
+            self.lost_all.extend(&places);
+            let left = self.devices.iter().filter(|d| d.person != person);
+            let seats: Vec<&Seat> = left.flat_map(|d| &d.seats).collect();
+            let has = |place: &&usize| {
+                let mut there = seats.iter().filter(|s| s.place == Some(**place));
+                there.any(|s| s.is_member() && !super::truth::unnamed(s))
+            };
+            let lost: Vec<usize> = places.iter().filter(|p| !has(p)).copied().collect();
+            self.names_lost.extend(lost);
+        }
         let mut held = BTreeMap::new();
         for seat in device.map(|d| &self.devices[d].seats).into_iter().flatten() {
             if let Some(place) = seat.place {
-                held.insert(place, seat.engine.epoch_keys());
+                held.insert(place, seat.engine.snapshot());
             }
         }
         for d in self.devices.extract_if(.., |d| d.person == person) {
@@ -469,8 +525,9 @@ impl World {
             self.sit(at, place, intent(place));
         }
         for seat in &mut self.devices[at].seats {
-            if let Some(keys) = seat.place.and_then(|p| held.remove(&p)) {
-                seat.engine.inherit_keys(keys);
+            if let Some(kept) = seat.place.and_then(|p| held.remove(&p)) {
+                let before = Engine::restore(&kept, &self.hosts[seat.host].domain).unwrap();
+                seat.engine.takes_keys_along(&before);
                 seat.save();
             }
         }
@@ -543,14 +600,20 @@ impl World {
                 None => return,
             },
         };
+        self.sent_on.remove(&(self.devices[device].number, place));
         let d = &mut self.devices[device];
-        d.seats.retain(|s| s.place != Some(place));
+        let before: Vec<Seat> = d.seats.extract_if(.., |s| s.place == Some(place)).collect();
         // Space 0's engine is the connection's: with another one, another.
         if place == 0 {
             d.hang_up(0);
         }
         self.sit(device, place, Intent::Join { invite_code: code });
-        self.devices[device].seats.last_mut().unwrap().joined_after = self.sent.len();
+        let seat = self.devices[device].seats.last_mut().unwrap();
+        seat.joined_after = self.sent.len();
+        if let Some(before) = before.last() {
+            seat.engine.takes_keys_along(&before.engine);
+            seat.save();
+        }
     }
 
     pub fn change(&mut self, device: usize, place: usize, change: Change) -> bool {
@@ -594,6 +657,8 @@ impl World {
             device: number,
             head,
             refused: None,
+            at: clock::now_ms(),
+            slept_through: false,
             unpromised: false,
         });
         Some(reference)
@@ -855,6 +920,7 @@ impl World {
                 if self.devices.get(i).is_none_or(|d| d.number != number) {
                     break;
                 }
+                self.watch_logs(i);
             }
             if self.devices.get(i).is_some_and(|d| d.number == number) {
                 i += 1;
@@ -898,6 +964,22 @@ impl World {
         let now = clock::now_ms();
         if now >= end {
             return false;
+        }
+        // Every engine has just been given this moment.
+        for d in self.devices.iter_mut().filter(|d| !d.away) {
+            for s in &mut d.seats {
+                if s.engine.next_wakeup().is_none_or(|at| at > now) {
+                    s.woken_in_vain = 0;
+                    continue;
+                }
+                s.woken_in_vain = s.woken_in_vain.saturating_add(1);
+                if s.woken_in_vain == IN_VAIN {
+                    self.wrong.push(format!(
+                        "{} asks without end to be woken, in {:?}",
+                        d.name, s.place
+                    ));
+                }
+            }
         }
         let next = self
             .devices
@@ -948,8 +1030,20 @@ impl World {
         }
     }
 
+    /// Whether a server still has to tell another that it took over a
+    /// conversation from it.
+    pub async fn takeovers_untold(&self) -> bool {
+        for host in &self.hosts {
+            if host.has_untold().await {
+                return true;
+            }
+        }
+        false
+    }
+
     /// `by` goes by while every machine sleeps, the servers' among them.
     pub async fn sleep(&mut self, by: Duration) {
+        self.slept_ms += by.as_millis() as u64;
         let awake = Duration::from_secs(3660);
         clock::sleep_through(by.saturating_sub(awake));
         clock::pass(awake.min(by));
@@ -1132,8 +1226,15 @@ impl World {
         let s = &mut d.seats[seat];
         (s.reading, s.relayed, s.replica, s.replica_asked) = (None, false, None, 0);
         d.move_seat(seat, to, space);
+        if won && space == 0 {
+            // The app starts it anew there (web/src/worker.ts, `start`).
+            d.hang_up(to);
+        }
         d.seats[seat].save();
         self.places[place].is_at(to, space);
+        let number = self.devices[device].number;
+        let awake = clock::now_ms().saturating_sub(self.slept_ms);
+        self.followed.insert((number, place), awake);
         self.tell(format!(
             "{name} follows {place} to {domain}{}",
             if won { ", which won" } else { "" }
@@ -1176,8 +1277,12 @@ impl World {
             Event::Message(m) => {
                 let key = (m.channel, m.reference);
                 self.seen.insert(m.reference);
+                // A text the server lost with a restore, sent again as its
+                // writer never heard that it arrived, takes the place of the
+                // first in the app (web/src/worker.ts).
                 if let Some(before) = s.shown.insert(key, m.id)
                     && before != m.id
+                    && self.hosts[s.host].holds_both(s.space, before, m.id).await
                 {
                     self.wrong.push(format!(
                         "{name} shows one message twice in {place:?}, as {before} and {}: {:?}",
@@ -1205,14 +1310,39 @@ impl World {
                 unsent,
                 channel,
             } => {
-                if let Some(unsent) = unsent {
+                let mut late = String::new();
+                if let Some(unsent) = &unsent {
                     let refused = self
                         .sent
                         .iter_mut()
                         .find(|t| t.reference == unsent.reference);
                     if let Some(sent) = refused {
                         sent.refused = Some(message.clone());
+                        let followed = self.followed.get(&(number, sent.place));
+                        if message.contains("the one that took over doesn't have it")
+                            && let Some(at) = followed
+                        {
+                            let awake = now.saturating_sub(self.slept_ms).saturating_sub(*at);
+                            sent.slept_through = now - sent.at > WEEK_MS && awake < TOLD_WITHIN_MS;
+                            late = format!(", awake for {awake} ms since it followed");
+                        }
                     }
+                }
+                // Of a reaction it says no more than why: the oldest one that
+                // still waits there.
+                if unsent.is_none()
+                    && let Some(channel) = channel
+                    && message == "You're no longer a member of this community."
+                    && let Some(waited) = self.sent.iter_mut().find(|t| {
+                        t.device == number
+                            && Some(t.place) == place
+                            && t.channel == channel
+                            && t.refused.is_none()
+                            && t.text.starts_with("(reaction to ")
+                            && !self.seen.contains(&t.reference)
+                    })
+                {
+                    waited.refused = Some(message.clone());
                 }
                 // Invited before the conversation was set up, which nobody
                 // is by our apps.
@@ -1224,7 +1354,7 @@ impl World {
                     }
                 }
                 self.tell(format!(
-                    "{name} is told in {place:?} {channel:?}: {message}"
+                    "{name} is told in {place:?} {channel:?}: {message}{late}"
                 ));
             }
             Event::EditRefused { edit, message } => {
@@ -1348,14 +1478,24 @@ impl World {
                 else {
                     return;
                 };
+                let from = (s.host, s.space);
+                let mut been = self.sent_on.remove(&(number, place)).unwrap_or_default();
+                been.insert(from);
+                // As in the app (web/src/worker.ts, `sentOn`).
+                if been.contains(&(to, space)) {
+                    self.tell(format!("{name} is told that {place} is at neither server"));
+                    return;
+                }
                 self.places[place].is_at(to, space);
                 self.tell(format!("{name} joins {place} at {domain} instead"));
                 self.join(i, place);
+                self.sent_on.insert((number, place), been);
             }
             Event::UploadReady {
                 handle,
                 blob,
                 token,
+                ..
             } => {
                 let host = s.host;
                 self.upload(i, host, handle, blob, token).await;
@@ -1364,21 +1504,23 @@ impl World {
                 self.uploads.remove(&(number, handle));
                 self.tell(format!("{name} can't upload: {message}"));
             }
-            Event::CallKeys {
-                channel,
-                epoch,
-                keys,
-                ..
-            } => {
-                let mut keys: Vec<_> = keys.into_iter().map(|k| (k.device, k.key)).collect();
-                keys.sort();
-                s.keys.insert(channel, (epoch, keys));
+            Event::CallKeys { channel, puts } => {
+                let mine = s.engine.device_key();
+                let ring = s.keys.entry(channel).or_default();
+                for put in puts {
+                    if put.device == mine {
+                        ring.sends_by = Some((put.slot, put.key));
+                    } else {
+                        ring.opens.insert((put.device, put.slot), put.key);
+                    }
+                }
             }
             Event::CallToken { channel, .. } => {
                 s.calls.insert(channel);
             }
             Event::CallLeft { channel, message } => {
                 s.calls.remove(&channel);
+                s.keys.remove(&channel);
                 self.tell(format!("{name} is out of the call: {message}"));
             }
             Event::Restored(state) => {

@@ -47,9 +47,27 @@ after(() => {
   globalThis.setInterval = every;
   rmSync(dir, { recursive: true, force: true });
 });
-const settled = () => new Promise((done) => setTimeout(done, 50));
-/** Long enough for the app to see that a call has ended. */
-const calmed = () => new Promise((done) => setTimeout(done, 1_200));
+/** Once nothing is under way any more: no disk is asked, and no program about to start. */
+const settled = async () => {
+  for (let quiet = 0; quiet < 5; ) {
+    await new Promise((done) => setImmediate(done));
+    quiet = process.getActiveResourcesInfo().some((what) => /^FSReq|^ProcessWrap/.test(what)) ? 0 : quiet + 1;
+  }
+};
+/** Once the app has seen that a call has ended, for which it looks every second. */
+const calmed = async () => {
+  await settled();
+  await new Promise((done) => setTimeout(done, 1_050));
+  await settled();
+};
+/** What the installer was started with, once it has noted that. */
+const startedWith = async (/** @type {string} */ file) => {
+  for (;;) {
+    const said = existsSync(file) ? readFileSync(file, "utf8") : "";
+    if (said.endsWith("\n")) return said.trim();
+    await new Promise((done) => setTimeout(done, 20));
+  }
+};
 
 /** The app with 1.1.0 fetched and `more` kept; `offered`: whether it still is. */
 function ready(more = {}, offered = true) {
@@ -103,7 +121,7 @@ test("on Windows the installer runs in sight, and only at the start the person c
   assert.equal((await next.updates.start(() => true, () => false)).leaving, true);
   await settled();
   assert.equal(next.state.quit, true);
-  assert.equal(readFileSync(next.started, "utf8").trim(), "--updated --force-run", "with its window");
+  assert.equal(await startedWith(next.started), "--updated --force-run", "with its window");
 });
 
 test("opened at login, it asks again once somebody is there", async () => {
@@ -203,7 +221,8 @@ test("a call that begins at the last moment before the installer runs goes on", 
   await calmed();
   await settled();
   assert.deepEqual(shown.map(({ message }) => message), ["Moose 1.1.0 is ready"]);
-  assert.deepEqual([state.quit, state.held, existsSync(started)], [true, true, true]);
+  assert.deepEqual([state.quit, state.held], [true, true]);
+  await startedWith(started);
 });
 
 test("why a version asked for didn't come is said after a call, not over it", async () => {
@@ -329,15 +348,21 @@ test("what is asked for while a try by itself is about to give way is done after
   const { updates, installs, state } = ready({ offered: "1.1.0" });
   const { take } = installs;
   let tries = 0;
-  installs.take = async () => {
-    if (++tries > 1) return take();
-    await settled();
-    return null;
-  };
+  /** @type {() => void} */
+  let givesWay = () => {};
+  const asked = /** @type {Promise<void>} */ (new Promise((begun) => {
+    installs.take = async () => {
+      if (++tries > 1) return take();
+      begun();
+      await new Promise((done) => (givesWay = () => done(undefined)));
+      return null;
+    };
+  }));
   const trying = updates.start(() => true, () => false);
-  await new Promise((done) => setTimeout(done, 10));
+  await asked;
   /** @type {any} */ (updates.items()[0]).click();
   assert.deepEqual([tries, state.quit], [1, false]);
+  givesWay();
   await trying;
   await settled();
   assert.deepEqual([tries, state.quit, shown], [2, true, []]);

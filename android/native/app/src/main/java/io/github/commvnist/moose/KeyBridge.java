@@ -25,7 +25,8 @@ import java.util.regex.Pattern;
  * The page sends "&lt;id&gt; keyStore", "&lt;id&gt; sealKey &lt;base64&gt;",
  * "&lt;id&gt; openKey &lt;base64&gt;" or "&lt;id&gt; freeSpace", and gets JSON
  * with the same id. The last is the room on the disk that holds the app's
- * data, for before the page writes much of it anew.
+ * data, for before the page writes much of it anew. "mendStart" and the
+ * like are about what a full disk left of the databases (Mend).
  */
 final class KeyBridge implements WebViewCompat.WebMessageListener {
     private static final String NAME = "mooseKeys";
@@ -37,12 +38,19 @@ final class KeyBridge implements WebViewCompat.WebMessageListener {
     static final String RUN = UUID.randomUUID().toString();
     /** One at a time, so that two calls never both make a key. */
     private static final ExecutorService WORK = Executors.newSingleThreadExecutor();
-    private static final Pattern MESSAGE = Pattern.compile("([A-Za-z0-9-]{1,64}) ([A-Za-z]{1,16})(?: ([A-Za-z0-9+/=]{0,8192}))?");
+    private static final Pattern MESSAGE = Pattern.compile("([A-Za-z0-9-]{1,64}) ([A-Za-z]{1,16})(?: ([A-Za-z0-9+/=_-]{0,8192}))?");
+
+    private static final Set<String> MENDS = Set.of("mendStart", "mendAgain", "mendKeep", "mendAnyway", "mendOver", "mendLost", "mendNew", "mendStays", "mendDrop", "mendKept");
 
     /** The disk that holds the app's data. */
     interface Disk {
         /** The bytes the app may still use. Throws where the system doesn't say. */
         long free();
+
+        /** What came of mending the databases. */
+        default Mend.Came mend(String when, String origin) {
+            throw new UnsupportedOperationException();
+        }
     }
 
     private final SystemKey key;
@@ -76,7 +84,8 @@ final class KeyBridge implements WebViewCompat.WebMessageListener {
         if (message.getType() != WebMessageCompat.TYPE_STRING) return;
         String text = message.getData();
         String origin = pageOrigin(sourceOrigin.toString(), isMainFrame, view.getUrl(), appOrigins);
-        WORK.execute(() -> {
+        // A mending may take a while, and waits for no key.
+        (text != null && text.contains(" mend") ? Mend.WORK : WORK).execute(() -> {
             String answer = answer(key, disk, origin, text);
             if (answer == null) return;
             view.post(() -> {
@@ -114,6 +123,23 @@ final class KeyBridge implements WebViewCompat.WebMessageListener {
         if (origin == null) throw new SystemKey.Refusal(SystemKey.REFUSED);
         if (call.equals("keyStore") && value == null) return "\"kind\":\"android\",\"run\":\"" + RUN + "\"";
         if (call.equals("freeSpace") && value == null) return "\"bytes\":" + free(disk);
+        // With a time in ms: the server's, or that of the loss which was read.
+        boolean isTime = (call.equals("mendTime") || call.equals("mendTold")) && value != null && value.matches("[0-9]{1,15}");
+        // With the mark of a sign-in.
+        boolean isSign = (call.equals("mendLeaves") || call.equals("mendGone")) && value != null && value.matches("[A-Za-z0-9_-]{1,64}");
+        if (value == null && MENDS.contains(call) || isTime || isSign) {
+            Mend.Came came;
+            try {
+                came = disk.mend(isTime || isSign ? call + " " + value : call, origin);
+            } catch (RuntimeException | OutOfMemoryError e) {
+                // The page opens nothing until it is answered.
+                throw new SystemKey.Refusal(Mend.UNREAD);
+            }
+            if (came.error != null) throw new SystemKey.Refusal(came.error);
+            return "\"mended\":" + came.mended + ",\"whole\":" + came.whole
+                    + (came.back > 0 ? ",\"back\":" + came.back : "")
+                    + (came.out == null ? "" : came.out.isEmpty() ? ",\"out\":true" : ",\"out\":\"" + came.out + "\"");
+        }
         if (value == null) throw new SystemKey.Refusal(SystemKey.REFUSED);
         byte[] bytes;
         try {

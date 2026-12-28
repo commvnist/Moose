@@ -274,13 +274,27 @@ impl Engine {
         }
     }
 
+    /// An entry came by itself, or this device's own was taken: it may be the
+    /// one the sender is waited for, or stand in its place. While the server
+    /// is asked, only its answer tells what it lacks.
+    pub(crate) fn appended_for_catch_up(&mut self) {
+        let current = self.gossip.current.as_ref();
+        if current.is_some_and(|c| matches!(c.stage, Stage::Member { .. })) {
+            self.fetched_for_catch_up();
+        }
+    }
+
     /// The log reaches the server's head: what the server supplied settles
-    /// the catch-up, or the sender is asked for the rest.
+    /// the catch-up, also while the sender is waited for, or the sender is
+    /// asked for the rest.
     pub(crate) fn fetched_for_catch_up(&mut self) {
         let Some(current) = &self.gossip.current else {
             return;
         };
-        if !matches!(current.stage, Stage::Server | Stage::Verifying) {
+        if !matches!(
+            current.stage,
+            Stage::Server | Stage::Verifying | Stage::Member { .. }
+        ) {
             return;
         }
         let Some(community) = &self.community else {
@@ -303,6 +317,7 @@ impl Engine {
                 self.equivocated(equivocator);
                 self.next_catch_up();
             }
+            Need::Entries { .. } if matches!(current.stage, Stage::Member { .. }) => {}
             Need::Entries { after, through }
                 if current.stage == Stage::Server
                     && (self.gossip.silent.contains(&head.device)
@@ -337,6 +352,11 @@ impl Engine {
             Some(Stage::Verifying) => self.server_failed(Retry::Fetch),
             _ => {}
         }
+    }
+
+    /// Whether a message named entries this device looks for.
+    pub(crate) fn catches_up(&self) -> bool {
+        self.gossip.current.is_some()
     }
 
     fn ask_member(&mut self, after: u64, through: u64) {
@@ -460,6 +480,7 @@ impl Engine {
                 entry: Some(entry),
                 claim_token: String::new(),
                 relay: Some(pb::Relay {
+                    replaced: vec![],
                     attester: self.keys.identity.public().to_vec(),
                     attestation: Some(vouch),
                 }),
@@ -492,29 +513,30 @@ impl Engine {
     ///
     /// - whether it moves conversations and communities, where to and how
     ///   often, and whether it takes bots, are its own settings and records;
-    /// - this member's vouch counts for nothing where the entry takes them
-    ///   out or changes their key;
+    /// - this member's vouch counts for nothing where the entry gives them
+    ///   another key, which no member has yet;
     /// - it holds this member's own entries to the lengths of new ones;
     /// - once the log names another hub, it takes nothing more.
     ///
-    /// Someone else's removal by another member is never among them at the
-    /// hub: a server that refuses that is caught.
+    /// A removal by another member, this member's own too, is never among
+    /// them at the hub: a server that refuses that is caught.
     fn may_be_refused(&self, entry: &Signed) -> bool {
         let Ok((opened, author)) = open_entry(entry) else {
             return false;
         };
         let me = self.identity();
         let too_long = author == me && check_lengths(&opened, entry.body.len()).is_err();
-        let ends_vouch = || {
-            let mut after = self.community.clone();
-            let applied = after.as_mut().is_some_and(|c| c.apply(entry).is_ok());
-            applied && after.is_some_and(|c| !c.is_member(&me))
+        let ends_vouch = match &opened.change {
+            Some(Change::RotateIdentity(change)) => {
+                moose_core::community::key_replaced(change) == Some(me)
+            }
+            _ => false,
         };
         self.moved_away().is_some()
             || adds_bots(&opened)
             || matches!(opened.change, Some(Change::HubMove(_)))
             || too_long
-            || ends_vouch()
+            || ends_vouch
     }
 
     /// Whether `request` gives back an entry whose refusal is final here

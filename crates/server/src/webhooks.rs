@@ -6,12 +6,13 @@
 //! webhook and the SHA-256 of its token (moose-core `community`), so the
 //! server checks a token against its own replay of the log.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
@@ -25,7 +26,7 @@ use sqlx::{PgPool, Row};
 
 use crate::community::CommunityService;
 use crate::error::ServerError;
-use crate::gateway::now_seconds;
+use crate::gateway::{client_ip, now_seconds};
 use crate::limits::Limiter;
 use crate::{App, Outgoing, told};
 
@@ -45,6 +46,11 @@ const CLAIM_LIMIT: i64 = 20;
 /// Posts per webhook: 30 a minute, 10 at once.
 pub fn post_limits() -> Limiter<(u64, u64)> {
     Limiter::new(0.5, 10.0)
+}
+
+/// Posts that name no webhook: 60 a minute, 60 at once, from one network.
+pub fn miss_limits() -> Limiter<String> {
+    Limiter::new(1.0, 60.0)
 }
 
 /// A bot's sends: 1 a second, 10 at once.
@@ -80,15 +86,70 @@ fn limited(wait: u64) -> Response {
     response
 }
 
+/// The webhooks of communities under other numbers than 0 by the SHA-256 of
+/// their tokens, so that a post is looked up at once however many live here.
+/// Only where to look: what a webhook is now, its community says.
+#[derive(Default)]
+pub(crate) struct ByToken(Mutex<Tokens>);
+
+#[derive(Default)]
+struct Tokens {
+    spaces: HashMap<[u8; 32], BTreeSet<u64>>,
+    of: HashMap<u64, BTreeSet<[u8; 32]>>,
+}
+
+impl ByToken {
+    /// Takes in the webhooks `space` has now.
+    pub(crate) fn learn(&self, space: u64, c: &Community) {
+        if space == 0 || c.is_conversation() {
+            return;
+        }
+        let now: BTreeSet<[u8; 32]> = c.webhooks.values().map(|w| w.token_hash).collect();
+        let mut tokens = self.0.lock().expect("webhook tokens lock");
+        let Tokens { spaces, of } = &mut *tokens;
+        let before = of.remove(&space).unwrap_or_default();
+        for gone in before.difference(&now) {
+            if let Some(at) = spaces.get_mut(gone) {
+                at.remove(&space);
+                if at.is_empty() {
+                    spaces.remove(gone);
+                }
+            }
+        }
+        for new in now.difference(&before) {
+            spaces.entry(*new).or_default().insert(space);
+        }
+        if !now.is_empty() {
+            of.insert(space, now);
+        }
+    }
+
+    fn spaces(&self, hash: &[u8; 32]) -> Vec<u64> {
+        let tokens = self.0.lock().expect("webhook tokens lock");
+        let at = tokens.spaces.get(hash);
+        at.map(|at| at.iter().copied().collect())
+            .unwrap_or_default()
+    }
+}
+
 /// Whether two hashes are equal, in time that doesn't depend on where they
 /// differ.
 fn same_hash(a: &[u8; 32], b: &[u8; 32]) -> bool {
     a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
+/// That a post can't be taken now, and may be in a minute.
+fn not_now(why: &str) -> Response {
+    let mut response = status(StatusCode::SERVICE_UNAVAILABLE, why);
+    let minute = HeaderValue::from_static("60");
+    response.headers_mut().insert(header::RETRY_AFTER, minute);
+    response
+}
+
 /// `POST /v1/hooks/{webhook}/{token}`.
 pub async fn post(
     State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path((webhook, token)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
@@ -109,13 +170,49 @@ pub async fn post(
         let w = c.webhooks.get(&webhook)?;
         // One whose maker is banned takes nothing, like their invites.
         (same_hash(&w.token_hash, &hash) && !c.bans.contains_key(&w.maker))
-            .then(|| (w.channel, c.relayers(webhook, now), w.maker))
+            .then(|| (w.channel, c.relayers(webhook, now), w.maker, w.relay_bot))
     };
     let mut community = app.community.clone();
     let mut found = community.inspect(named).await.flatten();
+    let network = crate::community::site(client_ip(app.config.behind_proxy, peer, &headers));
+    let mut miss = None;
+    // Whether a community here couldn't be read, which may have it.
+    let mut unread = false;
     if found.is_none() {
         // One of another community living here, which its token tells.
-        for other in app.spaces.communities().await {
+        let mut there = app.events.webhooks.spaces(&hash);
+        if there.is_empty() {
+            // Before it is looked for in the database, which is given back
+            // where it is there.
+            match app.webhook_misses.charge(&network, Instant::now()) {
+                Ok(charge) => miss = Some(charge),
+                Err(wait) => return limited(wait),
+            }
+            match app.spaces.load_communities().await {
+                Ok(all) => unread = !all,
+                Err(e) => {
+                    tracing::error!(error = %e, "the communities living here couldn't be read");
+                    return status(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "The server had a problem.",
+                    );
+                }
+            }
+            there = app.events.webhooks.spaces(&hash);
+        }
+        for space in there {
+            let other = match app.spaces.get(space).await {
+                Ok(Some(other)) => other,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!(error = %e, space, "a webhook's community couldn't be read");
+                    unread = true;
+                    continue;
+                }
+            };
+            if other.is_deleted() || !other.is_hosted_community().await {
+                continue;
+            }
             found = other.inspect(named).await.flatten();
             if found.is_some() {
                 community = other;
@@ -123,9 +220,21 @@ pub async fn post(
             }
         }
     }
-    let Some((channel, relayers, maker)) = found else {
-        return not_found();
+    let Some((channel, relayers, maker, bot)) = found else {
+        // Charged only here: others on the same network keep posting to
+        // webhooks that are there.
+        match miss.map_or_else(|| app.webhook_misses.charge(&network, Instant::now()), Ok) {
+            Ok(charge) => charge.keep(),
+            Err(wait) => return limited(wait),
+        }
+        // It may be there: some services delete a webhook on a 404.
+        return if unread {
+            not_now("This server can't read all its communities at the moment. Try again later.")
+        } else {
+            not_found()
+        };
     };
+    drop(miss);
     let space = community.space();
     // Once the community moved, its members' apps write at its new hub,
     // so a post kept here would wait unrelayed until it expired.
@@ -153,6 +262,13 @@ pub async fn post(
         return status(
             StatusCode::BAD_REQUEST,
             "A post's text is 1 to 4,000 characters.",
+        );
+    }
+    // Bots open this server's own community alone, so the post would wait for
+    // one until it is deleted.
+    if space != 0 && bot.is_some_and(|bot| relayers.contains(&bot)) {
+        return not_now(
+            "This webhook's posts go through a bot, and bots can't pass posts on in a community that moved here. Make a new webhook that names no bot: members' apps pass its posts on.",
         );
     }
     if let Err(wait) = app.webhook_posts.take(&(space, webhook), Instant::now()) {
@@ -225,7 +341,8 @@ async fn queue(
     let stored = sqlx::query(
         "INSERT INTO webhook_posts (webhook, channel, content, received_at, space)
          SELECT $1, $2, $3, $4, $6
-         WHERE (SELECT count(*) FROM webhook_posts WHERE space = $6 AND webhook = $1) < $5",
+         WHERE (SELECT count(*) FROM webhook_posts
+                WHERE space = $6 AND webhook = $1 AND received_at > $7) < $5",
     )
     .bind(webhook as i64)
     .bind(channel as i64)
@@ -233,6 +350,8 @@ async fn queue(
     .bind(now as i64)
     .bind(MAX_WAITING)
     .bind(space as i64)
+    // Those past their day wait for nobody any more.
+    .bind(now.saturating_sub(KEEP_SECONDS) as i64)
     .execute(&mut *tx)
     .await?;
     if stored.rows_affected() == 0 {
@@ -406,7 +525,8 @@ pub async fn take(tx: &mut sqlx::PgConnection, id: u64) -> Result<(), ServerErro
 
 /// Deletes posts older than a day.
 pub async fn expire(app: &App) -> Result<(), ServerError> {
-    let cutoff = now_seconds().saturating_sub(KEEP_SECONDS) as i64;
+    let now = now_seconds();
+    let cutoff = now.saturating_sub(KEEP_SECONDS) as i64;
     let old = sqlx::query("DELETE FROM webhook_posts WHERE received_at < $1")
         .bind(cutoff)
         .execute(&app.pool)

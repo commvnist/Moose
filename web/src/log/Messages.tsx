@@ -19,27 +19,31 @@ import {
   type Ref,
 } from "react";
 import { BlockedMessages } from "../Blocking";
+import { fileName } from "../clean";
 import { day, full } from "../dates";
 import { ErrorBoundary } from "../ErrorBoundary";
 import { DeletedRow } from "../Deleting";
 import { ArrowDownIcon } from "../icons";
 import { plain } from "../markdown";
 import { mentionNames } from "../mentions";
-import { leaveEdit, leftEdit } from "../drafts";
-import type { ChatMessage, Member, Role, Span, StillThere, Webhook } from "../protocol";
+import { editsLeftIn, leaveEdit, leftEdit, writeEdit } from "../drafts";
+import type { ChatMessage, Member, PendingMessage, Role, Span, StillThere, Webhook } from "../protocol";
 import type { Counts } from "../folding";
+import { repliesSaid } from "../threads";
 import type { Shown } from "../rich";
 import { changes, Made, patched, placeOf, Places } from "../sorted";
 import { Log, type LogHandle } from "./Log";
 import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State, wasNotSent } from "./MessageRow";
 import { stillThereOf } from "../TakenOver";
 import { useToday } from "../ui/today";
+import { nameOf } from "../unnamed";
 import { dayOf, groupedWith, rowKey } from "./rows";
 
 /// A row: a message, and how it stands where it is on its way.
 export interface Entry {
   shown: Shown;
   state?: State;
+  waits?: PendingMessage["waits"];
   /// How its edit on its way stands.
   saving?: Going;
   /// Stands for these messages in a row, from people blocked: it is the
@@ -56,6 +60,97 @@ export interface MessagesHandle {
   focus(): void;
 }
 
+/// Where messages may be missing that the server has: they are being fetched,
+/// the server didn't answer, it can't be asked now, or it gave many that this
+/// device can't open.
+export type Fetching = "loading" | "failed" | "away" | "unopened";
+
+/// What a thread's list says between its messages.
+export interface ThreadNotes {
+  /// How many replies there are, in words.
+  counted: string;
+  /// Replies may be missing between the first message and those listed,
+  older: Fetching | null;
+  /// right before each of messages `breaks`,
+  breaks: readonly number[];
+  between: Fetching;
+  /// or after all of them.
+  more: Fetching | null;
+  onAgain: () => void;
+}
+
+interface FetchesProps {
+  is: Fetching;
+  what: string;
+  onAgain: () => void;
+  /// The button went while it had the focus.
+  onLeft: () => void;
+}
+
+export function Fetches({ is, what, onAgain, onLeft }: FetchesProps) {
+  // Once there, the button stays while it is tried again, and the focus on it.
+  const offered = useRef<"Try again" | "Look further back" | null>(null);
+  if (is !== "loading") offered.current = is === "failed" ? "Try again" : is === "unopened" ? "Look further back" : null;
+  return (
+    <span role={is === "loading" ? undefined : "status"}>
+      {is === "loading"
+        ? `Loading ${what}…`
+        : is === "failed"
+          ? `Couldn't load ${what}.`
+          : is === "away"
+            ? `Any ${what} load once you're connected.`
+            : `Found no ${what} so far that this device can open.`}
+      {offered.current && (
+        <>
+          {" "}
+          <Again busy={is === "loading"} onAgain={onAgain} onLeft={onLeft}>
+            {offered.current}
+          </Again>
+        </>
+      )}
+    </span>
+  );
+}
+
+function Again({ busy, onAgain, onLeft, children }: { busy: boolean; onAgain: () => void; onLeft: () => void; children: ReactNode }) {
+  const button = useRef<HTMLButtonElement>(null);
+  const left = useRef(onLeft);
+  left.current = onLeft;
+  useLayoutEffect(() => {
+    const el = button.current;
+    return () => {
+      if (el && el === document.activeElement) left.current();
+    };
+  }, []);
+  return (
+    <button ref={button} type="button" className="link" aria-disabled={busy || undefined} aria-busy={busy || undefined} onClick={() => !busy && onAgain()}>
+      {children}
+    </button>
+  );
+}
+
+/// How long it takes until something still being fetched is spoken of at the
+/// foot of a list, in milliseconds: most of it is there before.
+const SPOKEN_OF = 1000;
+
+/// The same under a list, about its end or no one place in it. The list gives
+/// way for it at its foot, as to `.jump-present`, so it lies over no message.
+export function Foot({ is, ...props }: Omit<FetchesProps, "is"> & { is: Fetching | null }) {
+  const [late, setLate] = useState(false);
+  const stuck = is === "failed" || is === "unopened";
+  useEffect(() => {
+    if (is === null || stuck) return setLate(stuck);
+    const timer = setTimeout(() => setLate(true), SPOKEN_OF);
+    return () => clearTimeout(timer);
+  }, [is, stuck]);
+  if (is === null || !(stuck || late)) return null;
+  return (
+    <div className="log-foot">
+      <Fetches is={is} {...props} />
+    </div>
+  );
+}
+
 /// What is the same for every message of the list.
 export interface Common {
   members: Map<string, Member>;
@@ -63,6 +158,7 @@ export interface Common {
   webhooks: Webhook[];
   where: string;
   me: string | undefined;
+  online: boolean;
   /// Whether messages can be written here, and so replied and reacted to.
   maySend: boolean;
   /// May delete others' messages.
@@ -90,7 +186,7 @@ export interface Common {
 
 const nameIn = (members: Map<string, Member>, id: string) => {
   const m = members.get(id);
-  return m ? m.nickname || m.name : "Someone";
+  return m ? nameOf(m) : "Someone";
 };
 
 type Relayed = Pick<ChatMessage, "webhook" | "webhookGone">;
@@ -106,7 +202,7 @@ export function webhookName(message: Relayed | undefined, webhooks: Webhook[]): 
 }
 
 /// What a message's row shows of it, whatever list it is in.
-export function rowOf({ shown, state, saving }: Entry, common: Common) {
+export function rowOf({ shown, state, waits, saving }: Entry, common: Common) {
   const message = shown.message;
   const { members, webhooks } = common;
   const sender = members.get(message.sender);
@@ -136,6 +232,8 @@ export function rowOf({ shown, state, saving }: Entry, common: Common) {
     k: rowKey(message),
     shown,
     state,
+    waits,
+    online: common.online,
     saving,
     name: hook ?? name,
     address: hook ? undefined : sender?.address,
@@ -149,7 +247,7 @@ export function rowOf({ shown, state, saving }: Entry, common: Common) {
     callMine: mine,
     where: common.where,
     may,
-    replies: common.counts?.get(message.id) ?? 0,
+    replies: repliesSaid(common.counts?.get(message.id), "See replies"),
     pinned: common.pinned?.has(message.id) ?? false,
     stillThere: again?.id,
     deletedBy: again?.by ? nameIn(members, again.by) : undefined,
@@ -211,12 +309,11 @@ export function Messages({
   onDrag,
 }: {
   ref?: Ref<MessagesHandle>;
-  /// Oldest first; with `thread`, the root and then its replies.
+  /// Oldest first; with `thread`, a root and then its replies.
   entries: Entry[];
   common: Common;
   label: string;
-  /// The number of replies, in a thread.
-  thread?: number;
+  thread?: ThreadNotes;
   /// What the list leaves out of what this device keeps.
   span: Span | null;
   /// Messages held for each row: a reaction or an edit is none of its own.
@@ -276,15 +373,23 @@ export function Messages({
     return m ? rowKey(m.shown.message) : null;
   };
 
+  /// Where more of a thread is to come from its server between those listed.
+  const parts = useMemo(() => {
+    const at = (thread?.breaks ?? []).map((b) => placeOf(arrived, b, idOf));
+    return new Set(at.filter((i) => i > 1 && i < arrived.length));
+  }, [arrived, thread?.breaks]);
+  const older = thread?.older === "loading" || (!!thread && !!span?.before && entries.length < 2);
   const missing = useMemo(() => {
+    const first = thread ? 1 : 0;
+    const before = span?.before ?? 0;
+    const holes = thread && before > 0 && entries.length > 1 ? [{ index: 1, count: before }] : [];
     const gap = span?.gap;
-    let hole = null;
     if (gap) {
       const index = placeOf(arrived, gap.before, idOf);
-      if (index > 0 && index < entries.length) hole = { index, count: gap.count };
+      if (index > first && index < entries.length) holes.push({ index, count: gap.count });
     }
-    return { above: span?.before ?? 0, hole, perRow };
-  }, [entries, arrived, span, perRow]);
+    return { above: thread ? 0 : before, older, first, holes, perRow };
+  }, [entries, arrived, span, older, !thread, perRow]);
 
   // -- Away from the newest -----------------------------------------------------
 
@@ -321,9 +426,9 @@ export function Messages({
 
   /// The open editors by row: what is written there and not yet saved, null
   /// while that is what the message says, and whether the message disappears.
-  const edits = useRef(new Map<string, { message: ChatMessage; text: string | null; timed: boolean }>());
+  const edits = useRef(new Map<string, { message: ChatMessage; text: string | null; began: number; timed: boolean }>());
   /// Opened again, as its channel was left with it open.
-  const isLeft = (m: ChatMessage) => leftEdit(common.where, m) !== undefined;
+  const isLeft = ({ message, text }: Shown) => leftEdit(common.where, message, text) !== undefined;
   const forgetEdit = (key: string) => {
     const edit = edits.current.get(key);
     if (edit) leaveEdit(common.where, edit.message, null);
@@ -345,10 +450,19 @@ export function Messages({
         log.current?.hold(key);
         actions.edit(key);
       },
-      typed: (key, text, message) => void edits.current.set(key, { message, text, timed: !!message.disappearsAfter }),
+      typed: (key, text, message, began) => {
+        edits.current.set(key, { message, text, began, timed: !!message.disappearsAfter });
+        writeEdit(common.where, message, text, began);
+      },
       stopEdit: (key) => {
         forgetEdit(key);
         actions.stopEdit(key);
+      },
+      turn: (key, more) => {
+        // It grows downwards, from where it is read. What is folded again may
+        // end far above: its beginning comes into view.
+        if (more) log.current?.hold(key);
+        else log.current?.focus(key);
       },
       tools: (key) => {
         log.current?.hold(key);
@@ -399,7 +513,10 @@ export function Messages({
       if (!isGone(key)) {
         const { message } = entries[places.indexOf(key)].shown;
         if (message.ref === edit.message.ref) {
-          edit.timed ||= !!message.disappearsAfter;
+          if (message.disappearsAfter && !edit.timed) {
+            edit.timed = true;
+            writeEdit(common.where, message, null);
+          }
           continue;
         }
         // Its number names another message now, which these words aren't for.
@@ -412,6 +529,14 @@ export function Messages({
       forgetEdit(key);
       if (edit.text !== null) onKeep(edit.timed ? null : edit.text);
     }
+    // Those left before whose message is no longer the one they were for, or
+    // says the same by now.
+    const left = entries.length > 0 ? editsLeftIn(common.where, entries[0].shown.message.channel) : [];
+    for (const id of left) {
+      const entry = entries.find(({ shown }) => shown.message.id === id);
+      if (!entry || edits.current.has(rowKey(entry.shown.message))) continue;
+      if (isGone(rowKey(entry.shown.message)) || !isLeft(entry.shown)) leaveEdit(common.where, entry.shown.message, null);
+    }
   }, [entries]);
 
   // Another message's editor closes the one before, and its words are given up.
@@ -420,15 +545,15 @@ export function Messages({
     const was = edited.current;
     edited.current = editing;
     if (was === null || was === editing || isGone(was)) return;
-    const { message } = entries[places.indexOf(was)].shown;
-    if (!message.unsaved && !isLeft(message)) edits.current.delete(was);
+    const { shown } = entries[places.indexOf(was)];
+    if (!shown.message.unsaved && !isLeft(shown)) forgetEdit(was);
   }, [editing]);
 
   // The channel is left: what is being edited waits for the person here.
   useEffect(
     () => () => {
-      for (const { message, text, timed } of edits.current.values()) {
-        leaveEdit(common.where, message, timed ? null : text);
+      for (const { message, text, began, timed } of edits.current.values()) {
+        leaveEdit(common.where, message, timed ? null : text, began);
         if (text !== null && timed) onKeep(null);
       }
     },
@@ -612,7 +737,7 @@ export function Messages({
       document.body.append(held);
       const text = held.innerText.trim();
       held.remove();
-      const files = entry.shown.message.attachments.map((f) => f.name);
+      const files = entry.shown.message.attachments.map((f) => fileName(f.name));
       const { name } = rowOf(entry, common);
       parts.push(`${name}, ${full(entry.shown.message.serverTime)}\n${[text, ...files.filter((f) => !text.includes(f))].filter(Boolean).join("\n")}`);
     });
@@ -650,38 +775,49 @@ export function Messages({
   const told = useMemo(() => new Map<Shown, ReturnType<typeof rowOf>>(), [common_]);
   const rowFor = (entry: Entry) => {
     let props = told.get(entry.shown);
-    if (!props || props.state !== entry.state || props.saving !== entry.saving) {
+    if (!props || props.state !== entry.state || props.waits !== entry.waits || props.saving !== entry.saving) {
       // Those of rows long out of view aren't kept.
       if (told.size >= MOST_TOLD) told.clear();
       told.set(entry.shown, (props = rowOf(entry, common_)));
     }
     return props;
   };
+  /// What had the focus beside a message goes: that message has it, or the last
+  /// one drawn. The list stays where it is.
+  const refocus = (key?: string) =>
+    queueMicrotask(() => {
+      if (document.activeElement !== document.body) return;
+      const row = (key !== undefined && log.current?.row(key)) || [...(log.current?.element()?.querySelectorAll("[data-key]") ?? [])].at(-1);
+      row?.querySelector<HTMLElement>(".message")?.focus({ preventScroll: true });
+    });
   const lastCall = callsOf(arrived).at(-1)?.shown.message.id;
   const row = (i: number) => {
     const entry = entries[i];
     const message = entry.shown.message;
     const above = entries[i - 1]?.shown.message;
     const blocked = entry.blocked;
-    const parted = missing.hole?.index === i;
-    const newDay = !above || parted || dayOf(above.serverTime) !== dayOf(message.serverTime);
+    const part = thread && parts.has(i) ? thread.between : null;
+    const parted = !!part || missing.holes.some((h) => h.index === i);
+    // The day of a thread's first reply stands there whatever is still to come
+    // before it.
+    const newDay = !above || parted || (!!thread && i === 1) || dayOf(above.serverTime) !== dayOf(message.serverTime);
     const isNew = message.id !== 0 && message.id === newFrom;
     const grouped = !!above && !parted && !isNew && !(thread !== undefined && i === 1) && !blocked && !entries[i - 1].blocked && groupedWith(above, entry.shown);
     const key = keys[i];
     return (
       <div key={key} data-key={key} className={grouped ? "log-row" : "log-row first"}>
-        {thread !== undefined && i === 1 && (
-          <div className="thread-divider" role="separator">
-            {thread === 1 ? "1 reply" : `${thread} replies`}
+        {part && (
+          <div className="thread-divider" data-before>
+            <Fetches is={part} what="missing replies" onAgain={thread!.onAgain} onLeft={() => refocus(key)} />
           </div>
         )}
         {newDay && (
-          <div className="day-divider" role="separator" aria-label={day(message.serverTime)}>
+          <div className="day-divider" data-before role="separator" aria-label={day(message.serverTime)}>
             <span aria-hidden="true">{day(message.serverTime)}</span>
           </div>
         )}
         {isNew && (
-          <div className="new-divider" role="separator" aria-label="New messages">
+          <div className="new-divider" data-before role="separator" aria-label="New messages">
             <span aria-hidden="true">New</span>
           </div>
         )}
@@ -703,7 +839,7 @@ export function Messages({
                 id={message.id}
                 waiting={!entry.shown.gone}
                 disappeared={message.disappeared}
-                replies={rowFor(entry).may & MAY.thread ? rowFor(entry).replies : 0}
+                replies={rowFor(entry).may & MAY.thread ? rowFor(entry).replies : ""}
                 stop={key === stop}
                 onThread={actions.openThread}
               />
@@ -716,10 +852,14 @@ export function Messages({
                 stop={key === stop}
                 tools={key === tools && ((tapped?.key === key && tapped.open) || true)}
                 editing={key === editing}
-                reopened={!!entry.shown.message.unsaved || isLeft(entry.shown.message)}
+                reopened={!!entry.shown.message.unsaved || isLeft(entry.shown)}
               />
             )}
           </ErrorBoundary>
+        )}
+        {/* Always there and of one height, so nothing below it moves. */}
+        {thread && i === 0 && (thread.older || entries.length > 1) && (
+          <div className="thread-divider">{thread.older ? <Fetches is={thread.older} what="older replies" onAgain={thread.onAgain} onLeft={() => refocus(key)} /> : thread.counted}</div>
         )}
       </div>
     );
@@ -754,6 +894,7 @@ export function Messages({
         onCopy={onCopy}
         {...onDrag}
       />
+      {thread && <Foot is={thread.more} what="more replies" onAgain={thread.onAgain} onLeft={() => refocus()} />}
       {away && (
         <div className="jump-present">
           <button type="button" onClick={toEnd}>

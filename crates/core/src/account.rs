@@ -322,7 +322,7 @@ pub struct VaultKey(Zeroizing<[u8; 32]>);
 impl VaultKey {
     pub fn generate() -> Self {
         let mut key = Zeroizing::new([0u8; 32]);
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, key.as_mut());
+        rand_core::RngCore::fill_bytes(&mut crate::chance::OsRng, key.as_mut());
         Self(key)
     }
 
@@ -424,7 +424,7 @@ fn derive(input: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
 
 pub(crate) fn seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
     let mut nonce = [0u8; NONCE];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+    rand_core::RngCore::fill_bytes(&mut crate::chance::OsRng, &mut nonce);
     let cipher = XChaCha20Poly1305::new(key.into());
     let ciphertext = cipher
         .encrypt(

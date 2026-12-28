@@ -30,32 +30,27 @@ export type Block =
 /// How deep marks may nest; deeper text is kept as written.
 const MAX_DEPTH = 6;
 
-const INLINE = new RegExp(
-  [
-    /(`+)([^`][\s\S]*?)\1(?!`)/u.source, // 1, 2: code
-    /\*\*(?=\S)([\s\S]*?\S)\*\*/u.source, // 3: bold
-    /__(?=\S)([\s\S]*?\S)__/u.source, // 4: underline
-    /~~(?=\S)([\s\S]*?\S)~~/u.source, // 5: strike
-    /\|\|(?=\S)([\s\S]*?\S)\|\|/u.source, // 6: spoiler
-    /\*(?=[^\s*])([\s\S]*?[^\s*])\*/u.source, // 7: italic
-    /(?<![\p{L}\p{N}_])_(?=[^\s_])([\s\S]*?[^\s_])_(?![\p{L}\p{N}_])/u.source, // 8: italic
-    /(https?:\/\/[^\s<>]*[^\s<>.,:;"'!?)\]}])/u.source, // 9: link
-    /:([A-Za-z0-9_]{2,32}):/u.source, // 10: custom emoji
-    /\\([\\`*_~|:#>\-[\]()])/u.source, // 11: escaped character
-  ].join("|"),
-  "u",
-);
+/// What may begin a mark.
+const BEGINS = /[`*_~|h:\\]/g;
+const LINK = /https?:\/\/[^\s<>]+/uy;
+/// What ends a sentence rather than an address.
+const NOT_LAST = ".,:;\"'!?)]}";
+const NAMED = /:([A-Za-z0-9_]{2,32}):/y;
+const ESCAPED = /\\([\\`*_~|:#>\-[\]()])/y;
+const SPACE = /\s/;
+const LETTER = /[\p{L}\p{N}_]/u;
 
 const EMOJI = /:([A-Za-z0-9_]{2,32}):/g;
 
-/// The longest text formatted: the composer's limit. Parsing takes time
-/// that grows faster than the text, so a longer one, which only a
-/// modified app sends, is shown as written.
+/// The longest text formatted: the composer's limit. A longer one, which
+/// only a modified app sends, is shown as written.
 export const MAX_FORMATTED = 4000;
 
 /// Whether `text` is nothing but custom emoji `known` holds, and spaces
 /// (at most 27), so they are shown large.
 export function onlyEmoji(text: string, known: Map<string, string>): boolean {
+  // No 27 of them are as long.
+  if (text.length > MAX_FORMATTED) return false;
   const names = [...text.matchAll(EMOJI)];
   const count = names.length + (text.match(UNICODE)?.length ?? 0);
   if (count === 0 || count > 27) return false;
@@ -74,6 +69,8 @@ export function parse(written: string): Block[] {
   if (text.length > MAX_FORMATTED) return [{ t: "p", lines: text.split("\n").map((l) => [l]) }];
   const lines = text.split("\n");
   const out: Block[] = [];
+  /// The first line from the next on that ends a code block.
+  let end = -1;
   let paragraph: string[] = [];
   const flush = () => {
     if (paragraph.length > 0) out.push({ t: "p", lines: paragraph.map((l) => inline(l, 0)) });
@@ -82,8 +79,8 @@ export function parse(written: string): Block[] {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (/^```[\w+-]{0,20}\s*$/.test(line)) {
-      const end = lines.findIndex((l, j) => j > i && l.trimEnd() === "```");
-      if (end > i) {
+      if (end <= i) for (end = i + 1; end < lines.length && lines[end].trimEnd() !== "```"; ) end++;
+      if (end < lines.length) {
         flush();
         out.push({ t: "pre", text: lines.slice(i + 1, end).join("\n") });
         i = end;
@@ -121,29 +118,97 @@ export function parse(written: string): Block[] {
   return out;
 }
 
-function inline(text: string, depth: number): Inline[] {
-  const out: Inline[] = [];
-  let rest = text;
-  while (rest) {
-    const m = depth < MAX_DEPTH ? INLINE.exec(rest) : null;
-    if (!m) {
-      out.push(rest);
-      break;
-    }
-    if (m.index > 0) out.push(rest.slice(0, m.index));
-    const inner = (s: string) => inline(s, depth + 1);
-    if (m[2] !== undefined) out.push({ t: "code", text: m[2] });
-    else if (m[3] !== undefined) out.push({ t: "strong", c: inner(m[3]) });
-    else if (m[4] !== undefined) out.push({ t: "u", c: inner(m[4]) });
-    else if (m[5] !== undefined) out.push({ t: "s", c: inner(m[5]) });
-    else if (m[6] !== undefined) out.push({ t: "spoiler", c: inner(m[6]) });
-    else if (m[7] !== undefined) out.push({ t: "em", c: inner(m[7]) });
-    else if (m[8] !== undefined) out.push({ t: "em", c: inner(m[8]) });
-    else if (m[9] !== undefined) out.push(link(m[9]));
-    else if (m[10] !== undefined) out.push({ t: "emoji", name: m[10] });
-    else out.push(m[11]);
-    rest = rest.slice(m.index + m[0].length);
+/// Finds the first place from `from` on, which only ever grows, that `test`
+/// takes, and keeps it: however often it is asked, the text is gone through
+/// once. Infinity where there is none.
+function finder(text: string, mark: string, test: (at: number) => boolean): (from: number) => number {
+  let found = -1;
+  return (from) => {
+    if (found >= from) return found;
+    for (found = text.indexOf(mark, from); found >= 0 && !test(found); ) found = text.indexOf(mark, found + 1);
+    if (found < 0) found = Infinity;
+    return found;
+  };
+}
+
+/// Where each run of backticks in `text` begins, by its length.
+function backticks(text: string): Map<number, number[]> {
+  const runs = new Map<number, number[]>();
+  for (const m of text.matchAll(/`+/g)) {
+    const same = runs.get(m[0].length);
+    if (same) same.push(m.index);
+    else runs.set(m[0].length, [m.index]);
   }
+  return runs;
+}
+
+/// The marks of one line. It goes forward through the text and never back, so
+/// the time it takes grows with the text and no faster, whatever is written.
+/// A pattern that looks for each mark's end anew can't promise that.
+function inline(text: string, depth: number): Inline[] {
+  if (!text) return [];
+  if (depth >= MAX_DEPTH) return [text];
+  const out: Inline[] = [];
+  /// Up to here it is in `out`.
+  let done = 0;
+  const put = (at: number, length: number, node: Inline) => {
+    if (at > done) out.push(text.slice(done, at));
+    out.push(node);
+    done = at + length;
+  };
+  const inner = (from: number, to: number) => inline(text.slice(from, to), depth + 1);
+  const said = (at: number) => at < text.length && !SPACE.test(text[at]);
+  const letterAt = (at: number) => LETTER.test(String.fromCodePoint(text.codePointAt(at) ?? 0));
+  const letterBefore = (at: number) => at > done && LETTER.test(/[\uDC00-\uDFFF]/.test(text[at - 1]) ? text.slice(at - 2, at) : text[at - 1]);
+
+  // Two of the same sign, around words.
+  const twice = (mark: string) => finder(text, mark, (at) => said(at - 1));
+  const pairs = { "*": ["strong", twice("**")], _: ["u", twice("__")], "~": ["s", twice("~~")], "|": ["spoiler", twice("||")] } as const;
+  const star = finder(text, "*", (at) => said(at - 1) && text[at - 1] !== "*");
+  const low = finder(text, "_", (at) => said(at - 1) && text[at - 1] !== "_" && !letterAt(at + 1));
+  let runs: Map<number, number[]> | undefined;
+
+  for (let at = 0; ; at = Math.max(done, at + 1)) {
+    BEGINS.lastIndex = at;
+    const found = BEGINS.exec(text);
+    if (!found) break;
+    at = found.index;
+    const sign = found[0];
+    if (sign === "`") {
+      let length = 1;
+      while (text[at + length] === "`") length++;
+      // A run of as many, and no other, ends it.
+      const same = (runs ??= backticks(text)).get(length) ?? [];
+      while (same.length > 0 && same[0] <= at) same.shift();
+      if (same.length > 0) put(at, same[0] + length - at, { t: "code", text: text.slice(at + length, same[0]) });
+      else at += length - 1;
+    } else if (sign === "h") {
+      LINK.lastIndex = at;
+      const m = LINK.exec(text);
+      if (!m) continue;
+      let length = m[0].length;
+      while (NOT_LAST.includes(m[0][length - 1])) length--;
+      if (length > m[0].indexOf("//") + 2) put(at, length, link(m[0].slice(0, length)));
+    } else if (sign === ":" || sign === "\\") {
+      const pattern = sign === ":" ? NAMED : ESCAPED;
+      pattern.lastIndex = at;
+      const m = pattern.exec(text);
+      if (m) put(at, m[0].length, sign === ":" ? { t: "emoji", name: m[1] } : m[1]);
+    } else {
+      const [t, close] = pairs[sign as keyof typeof pairs];
+      if (text[at + 1] === sign && said(at + 2)) {
+        const to = close(at + 3);
+        if (to < Infinity) {
+          put(at, to + 2 - at, { t, c: inner(at + 2, to) });
+          continue;
+        }
+      }
+      if ((sign !== "*" && sign !== "_") || !said(at + 1) || text[at + 1] === sign || (sign === "_" && letterBefore(at))) continue;
+      const to = (sign === "*" ? star : low)(at + 2);
+      if (to < Infinity) put(at, to + 1 - at, { t: "em", c: inner(at + 1, to) });
+    }
+  }
+  if (done < text.length) out.push(text.slice(done));
   return out;
 }
 

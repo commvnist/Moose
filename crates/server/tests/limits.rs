@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -343,16 +344,14 @@ async fn valkey_restarted(server: &TestServer) -> Vec<(String, String)> {
     held
 }
 
-/// Waits until what was sent has reached the Valkey: `sums` of them.
+/// Waits until what was sent has reached the Valkey, and counts nowhere else.
 async fn settled(server: &TestServer, who: &Person, megabytes: u64) {
-    let sent = &server.app.media.shares.sent;
-    for _ in 0..200 {
-        if sent.by(&who.id(), now_seconds()).await == megabytes * 1_000_000 {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("not {megabytes} MB sent");
+    let shares = &server.app.media.shares;
+    until("what was sent to be counted", || async {
+        shares.on_the_way(&who.id()) == 0
+            && shares.sent.by(&who.id(), now_seconds()).await == megabytes * 1_000_000
+    })
+    .await;
 }
 
 /// Of the 562 MB there for files of people who aren't members, one holds at
@@ -1562,9 +1561,18 @@ async fn slow_and_endless_servers_never_hold_up_copies_from_another() {
 /// A machine that answers for any name: how far its conversations got at
 /// once, and nothing else in time. Its address.
 async fn silent() -> SocketAddr {
+    silent_after(Duration::ZERO, Arc::default()).await
+}
+
+/// As [`silent`], saying so after `wait`, and noting the spaces it was asked
+/// about.
+async fn silent_after(wait: Duration, asked: Arc<Mutex<HashSet<String>>>) -> SocketAddr {
     use axum::extract::Query;
     use moose_proto::Message as _;
-    let heads = |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+    let heads = move |Query(q): Query<HashMap<String, String>>| async move {
+        let spaces = q["spaces"].split(',').map(str::to_owned);
+        asked.lock().unwrap().extend(spaces);
+        tokio::time::sleep(wait).await;
         let head = |s: &str| pb::PeerHead {
             space: s.parse().unwrap(),
             log_head: 1_000,
@@ -1587,7 +1595,11 @@ async fn silent() -> SocketAddr {
 /// on) at [`silent`]; and a conversation on a.example, which b.example keeps
 /// a copy of, with its id there.
 async fn with_silent(names: usize) -> (Vec<TestServer>, Conversation, u64) {
-    let at = silent().await;
+    with_names(names, silent().await).await
+}
+
+/// As [`with_silent`], what answers for those names being at `at`.
+async fn with_names(names: usize, at: SocketAddr) -> (Vec<TestServer>, Conversation, u64) {
     let all = servers_each(&["a.example", "b.example", "c.example"], |n, _, c| {
         for k in (0..names).filter(|_| n == 1) {
             let name = Host::parse(&format!("w{k}.example")).unwrap();
@@ -1664,39 +1676,52 @@ async fn many_names_of_one_machine_never_hold_up_copies_from_another() {
         })
         .await;
         let took = stored.elapsed();
-        assert!(took < Duration::from_secs(4), "a message took {took:?}");
+        // Held up, it took over 100 s; a busy machine alone takes up to 8.
+        assert!(took < Duration::from_secs(20), "a message took {took:?}");
     }
 }
 
-/// As after a start with thousands of copies: reading them back holds up
-/// none followed already.
-#[tokio::test]
-async fn thousands_of_copies_to_read_back_hold_up_no_message() {
-    let (all, good, copy) = with_silent(1).await;
-    let (a, b) = (&all[0], &all[1]);
-    let reaches = async |id: i64| {
-        until("the message reaching its copy", || async {
-            sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)",
-            )
-            .bind(copy as i64)
-            .bind(id)
-            .fetch_one(&b.pool)
-            .await
-            .unwrap()
-        })
-        .await;
-    };
-    // Followed, and not one of those to be read back.
-    reaches(message(a, &good).await).await;
-    let mut tx = b.pool.begin().await.unwrap();
+/// How many connections are open, and the most there were.
+#[derive(Default)]
+struct Open {
+    now: AtomicUsize,
+    most: AtomicUsize,
+}
+
+/// A server that takes connections and says nothing on them.
+async fn never_answers() -> (SocketAddr, Arc<Open>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let open = Arc::new(Open::default());
+    let counted = open.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let open = counted.clone();
+            let now = open.now.fetch_add(1, Ordering::SeqCst) + 1;
+            open.most.fetch_max(now, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+                open.now.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (at, open)
+}
+
+/// Has `server` keep 4,000 conversations, 1001 and on, from as many `names` as
+/// it keeps `like`, all charged to one person.
+async fn thousands_of_one_person(server: &TestServer, like: u64, names: usize) {
+    let mut tx = server.pool.begin().await.unwrap();
     sqlx::query(
         "INSERT INTO spaces (id, creator, kind, landed, replica, moved_from, moved_space,
                              moved_root, copied_at)
-         SELECT 1000 + n, creator, kind, false, true, 'w0.example', 1000 + n, moved_root, now()
+         SELECT 1000 + n, $3, kind, false, true, 'w' || n % $2 || '.example', 1000 + n,
+                moved_root, now()
          FROM spaces, generate_series(1, 4000) n WHERE id = $1",
     )
-    .bind(copy as i64)
+    .bind(like as i64)
+    .bind(names as i32)
+    .bind(Person::new().id().to_vec())
     .execute(&mut *tx)
     .await
     .unwrap();
@@ -1705,17 +1730,214 @@ async fn thousands_of_copies_to_read_back_hold_up_no_message() {
          SELECT 1000 + n, sequence, hash, entry
          FROM governance_log, generate_series(1, 4000) n WHERE space = $1",
     )
-    .bind(copy as i64)
+    .bind(like as i64)
     .execute(&mut *tx)
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let id = message(a, &good).await;
-    let stored = Instant::now();
-    reaches(id).await;
-    let took = stored.elapsed();
-    assert!(took < Duration::from_secs(4), "a message took {took:?}");
+}
+
+/// How far [`fails_one_question`] got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Got {
+    Nowhere,
+    /// The first copy is being pulled.
+    Pulling,
+    /// The other was asked about, which isn't answered yet.
+    Asked,
+    /// It is being pulled itself.
+    PullingOther,
+    /// The question failed.
+    Failed,
+}
+
+/// Where a hub is that fails one question, about a copy whose pull began
+/// after the question was put, and answers every other.
+async fn fails_one_question(
+    got: Arc<tokio::sync::watch::Sender<Got>>,
+    answered: Arc<AtomicUsize>,
+) -> SocketAddr {
+    use axum::extract::Query;
+    use axum::http::StatusCode;
+    use moose_proto::Message as _;
+    let on = |got: &tokio::sync::watch::Sender<Got>, from: Got, to: Got| {
+        got.send_if_modified(|now| {
+            let is = *now == from;
+            if is {
+                *now = to;
+            }
+            is
+        })
+    };
+    let to_heads = got.clone();
+    let told = Arc::<Mutex<HashSet<String>>>::default();
+    let heads = move |Query(q): Query<HashMap<String, String>>| async move {
+        let spaces: Vec<&str> = q["spaces"].split(',').collect();
+        // One it wasn't told of yet isn't due to be pulled.
+        let due = {
+            let mut told = told.lock().unwrap();
+            spaces.iter().all(|s| !told.insert((*s).to_owned()))
+        };
+        if due && spaces.len() == 1 && on(&to_heads, Got::Pulling, Got::Asked) {
+            let mut got = to_heads.subscribe();
+            got.wait_for(|got| *got >= Got::PullingOther).await.unwrap();
+            to_heads.send_replace(Got::Failed);
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        if *to_heads.borrow() == Got::Failed {
+            answered.fetch_add(spaces.len(), Ordering::SeqCst);
+        }
+        let head = |s: &&str| pb::PeerHead {
+            space: s.parse().unwrap(),
+            log_head: 1_000,
+            messages_through: 1_000,
+            ..Default::default()
+        };
+        let heads = spaces.iter().map(head).collect();
+        Ok(pb::PeerHeads { heads }.encode_to_vec())
+    };
+    let pull = move || async move {
+        let until = if on(&got, Got::Nowhere, Got::Pulling) {
+            Got::Asked
+        } else {
+            on(&got, Got::Asked, Got::PullingOther);
+            Got::Failed
+        };
+        got.subscribe().wait_for(|got| *got >= until).await.unwrap();
+        if until == Got::Failed {
+            // The failure is taken in before this pull ends.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        StatusCode::BAD_GATEWAY
+    };
+    let app = axum::Router::new()
+        .route("/v1/peer/heads", axum::routing::get(heads))
+        .fallback(pull);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    at
+}
+
+/// A copy counts its hub as gone only while the hub is: not for good after a
+/// question that failed while the copy was being pulled.
+#[tokio::test]
+async fn a_question_failing_while_a_copy_is_pulled_leaves_no_hub_counted_as_gone() {
+    let got = Arc::new(tokio::sync::watch::channel(Got::Nowhere).0);
+    let answered = Arc::<AtomicUsize>::default();
+    let at = fails_one_question(got.clone(), answered.clone()).await;
+    let (all, _good, copy) = with_names(1, at).await;
+    let b = &all[1];
+    for id in [1_001, 1_002] {
+        copied_from(b, 0, id, copy, None, true).await;
+    }
+    let mut reached = got.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        reached.wait_for(|got| *got == Got::Failed),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("got no further than {:?}", *got.borrow()))
+    .unwrap();
+    // Each is asked about again, more than once.
+    until("the hub answering", || async {
+        answered.load(Ordering::SeqCst) >= 6
+    })
+    .await;
+    until("no copy counting its hub as gone", || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM spaces WHERE hub_unreachable_since IS NOT NULL",
+        )
+        .fetch_one(&b.pool)
+        .await
+        .unwrap()
+            == 0
+    })
+    .await;
+}
+
+/// They are more questions than one account has places for, and each takes
+/// longer than a round.
+#[tokio::test]
+async fn a_server_is_asked_about_each_of_thousands_of_copies() {
+    let asked = Arc::<Mutex<HashSet<String>>>::default();
+    let at = silent_after(Duration::from_millis(1_200), asked.clone()).await;
+    let (all, _good, copy) = with_names(1, at).await;
+    thousands_of_one_person(&all[1], copy, 1).await;
+    let began = Instant::now();
+    until("the last of them being asked about", || async {
+        asked.lock().unwrap().len() == 4_000
+    })
+    .await;
+    println!("after {:?}", began.elapsed());
+}
+
+/// As after a start with thousands of copies of one person's, all from one
+/// server or each under a name of its own whose server is gone: they hold up
+/// none followed already, nor another's that aren't read back yet.
+#[tokio::test]
+async fn thousands_of_copies_to_read_back_hold_up_no_message() {
+    for names in [1, 4_000] {
+        println!("servers: {names}");
+        let (gone, asked) = never_answers().await;
+        let (all, good, copy) = with_names(names, gone).await;
+        let (a, b, c) = (&all[0], &all[1], &all[2]);
+        let reaches = async |copy: u64, id: i64| {
+            let stored = Instant::now();
+            until("the message reaching its copy", || async {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM messages WHERE space = $1 AND id = $2)",
+                )
+                .bind(copy as i64)
+                .bind(id)
+                .fetch_one(&b.pool)
+                .await
+                .unwrap()
+            })
+            .await;
+            stored.elapsed()
+        };
+        // Followed, and not one of those to be read back.
+        reaches(copy, message(a, &good).await).await;
+        thousands_of_one_person(b, copy, names).await;
+
+        // Several kept only now, from a server nothing here is from yet: one
+        // alone may come first by chance.
+        let mut late = Vec::new();
+        for n in 0..5 {
+            let other = conversation(c, pb::SpaceKind::Group).await;
+            // The next one's founder has the same name.
+            sqlx::query(
+                "UPDATE home_accounts SET name = $1, user_handle = $2 WHERE name = 'alice'",
+            )
+            .bind(format!("alice{n}"))
+            .bind([n as u8].as_slice())
+            .execute(&c.pool)
+            .await
+            .unwrap();
+            let mut carol = at_home(b, &other.bob, &format!("carol{n}@b.example")).await;
+            let copy = until_kept(&mut carol, "c.example", other.space, &other.root).await;
+            late.push((other, carol, copy));
+        }
+        for round in 0..5 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let took = reaches(copy, message(a, &good).await).await;
+            println!("round {round}, followed before: {took:?}");
+            assert!(took < Duration::from_secs(10), "a message took {took:?}");
+            for (other, _, copy) in &late {
+                let took = reaches(*copy, message(c, other).await).await;
+                println!("round {round}, kept only now: {took:?}");
+                // After the thousands, it took 40 s to two minutes.
+                assert!(took < Duration::from_secs(20), "a message took {took:?}");
+            }
+        }
+        // All at once they would take every thread names are looked up on,
+        // where theirs can't be.
+        let most = asked.most.load(Ordering::SeqCst);
+        println!("asked at once: {most}");
+        // 16, and some given up on that this side hasn't seen end.
+        assert!((1..=32).contains(&most), "{most} questions at once");
+    }
 }
 
 #[tokio::test]
@@ -1781,6 +2003,7 @@ async fn strangers_never_hold_the_copy_places_of_people_here() {
             head: None,
             attestations: vec![],
             takeovers: vec![],
+            undone: vec![],
         }
         .encode_to_vec()
     };
@@ -2293,7 +2516,6 @@ async fn a_call_ticket_has_another_server_asked_only_for_who_showed_who_they_are
                 device.sign(Purpose::TicketPresentation, presentation.encode_to_vec()),
             ),
             identity_document: Some(person.document(1, vec![])),
-            sealed: true,
         };
         reqwest::Client::new()
             .post(url(&server, "/v1/calls/ticket"))

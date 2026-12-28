@@ -208,7 +208,6 @@ is_private() {
     note_door
     page_time="$(stat -c '%Y %s %a' "$WORK/stack/page/index.html")"
     friend_joins
-    backs_up_as_092
     gets_key
     other_key="$key"
     compares

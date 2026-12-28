@@ -34,6 +34,7 @@ export function CopyButton({
   className,
   ariaLabel,
   tabIndex,
+  disabled,
 }: {
   copying: Copying;
   label?: string;
@@ -41,9 +42,10 @@ export function CopyButton({
   className?: string;
   ariaLabel?: string;
   tabIndex?: number;
+  disabled?: boolean;
 }) {
   return (
-    <button type="button" className={className} aria-label={ariaLabel} tabIndex={tabIndex} onClick={() => void copying.copy()}>
+    <button type="button" className={className} aria-label={ariaLabel} tabIndex={tabIndex} disabled={disabled} onClick={() => void copying.copy()}>
       {icon}
       {copying.copied ? "Copied" : label}
     </button>

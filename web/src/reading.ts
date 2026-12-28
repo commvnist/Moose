@@ -11,7 +11,8 @@
 // when that message is shown.
 
 import type { ChatMessage, Span } from "./protocol";
-import type { History, KeptMessage, Place } from "./store";
+import type { Kept, KeptMessage, Page, Place } from "./store";
+import { hereOf } from "./threads";
 
 /// Messages added at a time.
 const PAGE = 200;
@@ -34,12 +35,15 @@ export interface Around {
   to: number;
 }
 
-/// What a reading needs of the channel it belongs to.
+/// What a reading needs of the channel, or the thread, it belongs to.
 export interface Shelf {
-  history: History;
+  history: Kept;
   place: Place;
   channel: number;
-  /// The channel's messages as shown, by id, oldest first.
+  /// Of a thread: whether `m` is one of its replies. A channel's own are those
+  /// in no thread.
+  replies?(m: ChatMessage): boolean;
+  /// The messages as shown, by id, oldest first.
   list(): ChatMessage[];
   setList(list: ChatMessage[]): void;
   /// Shows a kept message.
@@ -103,23 +107,76 @@ export class Reading {
     }, undefined);
   }
 
-  /// Adds older messages.
-  up(around: Around): Promise<void> {
+  /// Adds older messages; answers whether any came, or there are none. Where
+  /// neither, more of the history was looked through for them.
+  up(around: Around): Promise<boolean> {
     return this.run(async () => {
       if (this.gap && around.from >= this.gap.before) this.toNewest();
-      const { history, place, channel } = this.shelf;
-      const { messages, more } = await history.earlier(place, channel, this.from, PAGE);
-      if (!this.shelf.live()) return;
+      const { messages, changes, more, deeper, end } = await this.earlier();
+      if (!this.shelf.live()) return true;
       if (this.before === null) await this.countBefore();
-      await this.add(messages);
+      await this.add(messages, changes);
       if (messages.length > 0) {
-        this.from = messages[0].id;
+        this.from = end ?? messages[0].id;
         this.seenFrom = Math.min(this.seenFrom, this.from);
       }
       this.before = more ? Math.max((this.before ?? 0) - messages.length, 1) : 0;
+      this.whole();
       this.cutNewer(around);
       this.tell();
+      return messages.length > 0 || !deeper;
+    }, true);
+  }
+
+  /// Everything from message `from` to message `to` was given: the list, which
+  /// began at `to` or before, begins there. That shows at once, then those of
+  /// them that are only kept.
+  reach(from: number, to: number): Promise<void> {
+    return this.run(async () => {
+      const was = this.from;
+      if (from >= was || was > to || this.gap) return;
+      this.from = from;
+      await this.countBefore();
+      if (!this.shelf.live()) return;
+      this.tell();
+      if (await this.fill(from - 1, was)) this.tell();
     }, undefined);
+  }
+
+  /// Shows those of `messages` that belong to the list.
+  put(messages: KeptMessage[]): Promise<void> {
+    return this.run(async () => {
+      const { from, gap } = this;
+      const have = this.have();
+      const next = messages.filter((m) => !have.has(m.id) && m.id >= from && (!gap || m.id <= gap.after || m.id >= gap.before));
+      if (next.length === 0) return;
+      await this.add(next);
+      this.tell();
+    }, undefined);
+  }
+
+  private have() {
+    return new Set(this.shelf.list().map((m) => m.id));
+  }
+
+  /// Shows those kept between messages `after` and `before`; answers whether
+  /// any weren't.
+  private async fill(after: number, before: number): Promise<boolean> {
+    const { history, place, channel } = this.shelf;
+    for (let came = false; ; ) {
+      const { messages, changes, more, end } = await history.later(place, channel, after, before, SCAN);
+      if (!this.shelf.live()) return false;
+      const have = this.have();
+      const next = [...messages, ...(changes ?? [])].filter((m) => !have.has(m.id));
+      await this.add(
+        next.filter((m) => messages.includes(m)),
+        next.filter((m) => !messages.includes(m)),
+      );
+      came ||= next.length > 0;
+      const last = end ?? messages.at(-1)?.id;
+      if (!more || last === undefined) return came;
+      after = last;
+    }
   }
 
   /// Adds newer messages, on this side of the hole.
@@ -128,10 +185,10 @@ export class Reading {
       const gap = this.gap;
       if (!gap) return;
       const { history, place, channel } = this.shelf;
-      const { messages, more } = await history.later(place, channel, gap.after, gap.before, PAGE);
+      const { messages, changes, more, end } = await history.later(place, channel, gap.after, gap.before, PAGE);
       if (!this.shelf.live()) return;
-      await this.add(messages);
-      const last = messages.at(-1)?.id;
+      await this.add(messages, changes);
+      const last = end ?? messages.at(-1)?.id;
       this.gap = more && last !== undefined ? { ...gap, after: last, count: Math.max(gap.count - messages.length, 1) } : null;
       this.cutOlder(around);
       this.tell();
@@ -149,6 +206,7 @@ export class Reading {
       if (id >= this.from && (!this.gap || id <= this.gap.after || id >= this.gap.before)) {
         return this.shelf.list().some((m) => m.id === id) ? id : null;
       }
+      const had = this.have();
       const older = await history.earlier(place, channel, id + 1, JUMP_BEFORE);
       if (!this.shelf.live() || older.messages.at(-1)?.id !== id) return null;
       const newest = this.gap?.before ?? this.newestFrom();
@@ -156,16 +214,17 @@ export class Reading {
       if (!this.shelf.live()) return null;
       const messages = [...older.messages, ...newer.messages];
       this.remember(this.shelf.list());
-      this.shelf.setList(this.without((m) => m.id < newest));
+      // What came while those were read may be in neither page: it stays.
+      this.shelf.setList(this.without((m) => m.id < newest && had.has(m.id)));
       this.from = messages[0].id;
       const last = messages[messages.length - 1].id;
       this.gap = newer.more ? { after: last, before: newest, count: await history.count(place, channel, newest, last) } : null;
       await this.countBefore();
       if (!this.shelf.live()) return null;
-      await this.add(messages);
+      await this.add(messages, older.changes && [...older.changes, ...(newer.changes ?? [])]);
       this.tell();
       const jump = ++this.jumps;
-      void this.scan(jump).catch((e: unknown) => console.error("moose: couldn't read what names the messages shown:", e));
+      if (!older.changes) void this.scan(jump).catch((e: unknown) => console.error("moose: couldn't read what names the messages shown:", e));
       return id;
     }, null);
   }
@@ -184,7 +243,14 @@ export class Reading {
   /// A message that arrived: what it names is remembered.
   arrived(m: ChatMessage) {
     this.remember([m]);
-    if (m.thread) this.countReplies();
+    const { replies } = this.shelf;
+    if (replies && !replies(m)) return;
+    if (!replies && m.thread) this.countReplies(rootKey(m.thread.id, m.thread.hash));
+    // In the hole: it is read with what lies there.
+    else if (this.gap && m.id > this.gap.after && m.id < this.gap.before) {
+      this.gap = { ...this.gap, count: this.gap.count + 1 };
+      this.tell();
+    }
     // One older than the list, as history comes late: shown where nothing
     // lies between, else counted with what is kept before.
     else if (m.id < this.from && this.before !== null) {
@@ -201,56 +267,97 @@ export class Reading {
     for (const ids of this.replies.values()) ids.delete(id);
   }
 
+  /// Replies in one of the channel's threads were read apart from the list.
+  knows(messages: ChatMessage[]) {
+    this.remember(messages);
+    for (const key of new Set(messages.flatMap((m) => (m.thread ? [rootKey(m.thread.id, m.thread.hash)] : [])))) this.countReplies(key);
+  }
+
+  /// Lets go of what came and lies outside the window, and of its end far from
+  /// those drawn once it is too long.
+  tidy(around: Around): Promise<void> {
+    return this.run(async () => {
+      const { from, gap } = this;
+      const had = this.shelf.list();
+      const next = this.without((m) => m.id < from || (!!gap && m.id > gap.after && m.id < gap.before));
+      if (next.length < had.length) {
+        this.remember(had);
+        this.shelf.setList(next);
+      }
+      this.cutNewer(around);
+      this.cutOlder(around);
+      if (this.shelf.list() !== had) this.tell();
+    }, undefined);
+  }
+
   /// Messages went from what is kept, or may be shown again: shows all that
   /// is kept where the list is whole, reads back where no row is left, which
   /// is how the page asks for more, and counts anew.
   refresh(): Promise<void> {
     return this.run(async () => {
       const { history, place, channel } = this.shelf;
-      if (this.from === Infinity) this.from = this.shelf.list().find((m) => !m.thread)?.id ?? Infinity;
-      if (this.gap && !this.shelf.list().some(isRow)) this.toNewest();
+      if (this.from === Infinity) this.from = this.shelf.list().find((m) => this.own(m))?.id ?? Infinity;
+      if (this.gap && !this.shelf.list().some((m) => this.row(m))) this.toNewest();
       const gap = this.gap;
-      for (const [from, before] of gap ? [[this.from, gap.after + 1], [gap.before, Infinity]] : [[this.from, Infinity]]) {
-        let after = from - 1;
-        for (let more = true; more; ) {
-          const page = await history.later(place, channel, after, before, SCAN);
-          if (!this.shelf.live()) return;
-          const have = new Set(this.shelf.list().map((m) => m.id));
-          await this.add(page.messages.filter((m) => !have.has(m.id)));
-          more = page.more && page.messages.length > 0;
-          after = page.messages.at(-1)?.id ?? after;
-        }
-      }
+      for (const [from, before] of gap ? [[this.from, gap.after + 1], [gap.before, Infinity]] : [[this.from, Infinity]]) await this.fill(from - 1, before);
+      if (!this.shelf.live()) return;
       if (gap) this.gap = { ...gap, count: await history.count(place, channel, gap.before, gap.after) };
-      const bare = () => !this.shelf.list().some(isRow);
+      const bare = () => !this.shelf.list().some((m) => this.row(m));
       if (this.before !== null || bare()) await this.countBefore();
       while (this.shelf.live() && this.before && bare()) {
-        const { messages, more } = await history.earlier(place, channel, this.from, PAGE);
+        const { messages, changes, more, end } = await this.earlier();
         if (!this.shelf.live()) return;
-        await this.add(messages);
-        if (messages.length > 0) this.from = messages[0].id;
+        await this.add(messages, changes);
+        if (messages.length > 0) this.from = end ?? messages[0].id;
         this.seenFrom = Math.min(this.seenFrom, this.from);
-        this.before = more && messages.length > 0 ? Math.max(this.before - messages.length, 1) : 0;
+        this.before = more ? Math.max(this.before - messages.length, 1) : 0;
       }
       if (this.shelf.live()) this.tell();
     }, undefined);
   }
 
   /// A thread opened beside the list: its root and replies stay, wherever
-  /// the list goes.
-  open(root: number) {
+  /// the list goes; null once it is closed.
+  open(root: number | null) {
     this.thread = root;
   }
 
   // -- Within a step ----------------------------------------------------------
 
+  /// The page before the list. One that can't be opened as a whole is passed
+  /// over.
+  private async earlier(): Promise<Page> {
+    const { history, place, channel } = this.shelf;
+    for (;;) {
+      const page = await history.earlier(place, channel, this.from, PAGE);
+      if (page.messages.length > 0 || !page.more || !this.shelf.live()) return page;
+      const passed = page.end !== undefined && page.end < this.from;
+      if (passed) this.from = page.end!;
+      if (page.deeper) return page;
+      if (!passed) return { ...page, more: false };
+    }
+  }
+
   private tell() {
     this.shelf.changed(this.span());
   }
 
+  private own(m: ChatMessage): boolean {
+    return this.shelf.replies ? this.shelf.replies(m) : !m.thread;
+  }
+
+  private row(m: ChatMessage): boolean {
+    return this.shelf.replies ? this.shelf.replies(m) : isRow(m);
+  }
+
   private async countBefore() {
     this.before = await this.shelf.history.count(this.shelf.place, this.shelf.channel, this.from);
-    const first = this.before === 0 && this.shelf.list().find((m) => !m.thread);
+    this.whole();
+  }
+
+  /// With nothing kept before the list, all that it holds belongs to it.
+  private whole() {
+    const first = this.before === 0 && this.shelf.list().find((m) => this.own(m));
     if (first && first.id < this.from) this.from = first.id;
   }
 
@@ -325,10 +432,12 @@ export class Reading {
     return list.filter((m) => stays.has(m.id) || stays.has(m.reaction?.target ?? m.edit?.target ?? -1));
   }
 
-  /// Shows `messages`, with what names them wherever it lies.
-  private async add(messages: KeptMessage[]) {
-    for (const m of messages) this.shelf.add(m);
+  /// Shows `messages`, with what names them wherever it lies: `changes`, where
+  /// that is known.
+  private async add(messages: KeptMessage[], changes: KeptMessage[] = []) {
+    for (const m of [...messages, ...changes]) this.shelf.add(m);
     this.remember(messages);
+    this.remember(changes);
     await this.addNaming(messages);
     this.countReplies();
   }
@@ -361,18 +470,30 @@ export class Reading {
     }
   }
 
-  /// Gives each root shown the number of its replies, of which some may
-  /// not be in the list.
-  private countReplies() {
-    if (this.replies.size === 0) return;
+  /// Gives each root shown, or the one named by `only`, what is kept of its
+  /// thread, of which some may not be in the list.
+  private countReplies(only?: string) {
+    if (this.replies.size === 0 || this.shelf.replies) return;
     const list = this.shelf.list();
     let next: ChatMessage[] | null = null;
     list.forEach((m, i) => {
       if (!m.hash || m.thread) return;
-      const replies = this.replies.get(rootKey(m.id, m.hash));
-      if (!replies || replies.size <= (m.replies ?? 0)) return;
+      const key = rootKey(m.id, m.hash);
+      if (only !== undefined && key !== only) return;
+      const replies = this.replies.get(key);
+      if (!replies) return;
+      const { of, upTo } = hereOf(m);
+      const upToThen = (ids: Iterable<number>) => [...ids].filter((id) => id <= upTo).length;
+      let all = upToThen(replies.keys());
+      if (all < of) for (const id of replies.keys()) all += upToThen(this.naming.get(id) ?? []);
+      const same = m.here?.replies === replies.size && m.here.all === all;
+      if (same && replies.size <= (m.replies ?? 0)) return;
       next ??= [...list];
-      next[i] = { ...m, replies: replies.size, lastReplyAt: Math.max(m.lastReplyAt ?? 0, ...replies.values()) };
+      next[i] = {
+        ...m,
+        here: { replies: replies.size, all, of, upTo },
+        ...(replies.size > (m.replies ?? 0) ? { replies: replies.size, lastReplyAt: Math.max(m.lastReplyAt ?? 0, ...replies.values()) } : {}),
+      };
     });
     if (next) this.shelf.setList(next);
   }
@@ -386,7 +507,7 @@ export class Reading {
     if (after === undefined) return;
     const until = this.seenFrom;
     for (;;) {
-      const { messages, more } = await history.later(place, channel, after, until, SCAN);
+      const { messages, more, end } = await history.later(place, channel, after, until, SCAN);
       if (!here()) return;
       this.remember(messages);
       await this.run(async () => {
@@ -398,11 +519,12 @@ export class Reading {
         if (added || this.shelf.list() !== had) this.tell();
       }, undefined);
       if (!here()) return;
-      if (!more || messages.length === 0) {
+      const last = end ?? messages.at(-1)?.id;
+      if (!more || last === undefined) {
         this.seenFrom = Math.min(this.seenFrom, this.from);
         return;
       }
-      after = messages[messages.length - 1].id;
+      after = last;
     }
   }
 }

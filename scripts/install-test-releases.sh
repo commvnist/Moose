@@ -1,6 +1,6 @@
 #!/bin/sh
 # A part of install-test.sh, on its own or among the others: signed
-# releases, a server held at one, and removing it.
+# releases, a server held at one, removing it, and a first install from one.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -42,8 +42,7 @@ verifies() { # verifies <version> <file besides those of every release>...
     ssh-keygen -Y sign -q -f "$WORK/key" -n moose-release "$WORK/files/SHA256SUMS" 2>/dev/null
     sh "$WORK/checkout/scripts/verify-release.sh" "$WORK/files" > "$WORK/outs" 2>&1
 }
-check "a release from before 0.10.0 can be checked, which had fewer files" "verifies 0.9.2 && grep -q '^Signed release of v0.9.2' '$WORK/outs'"
-check "a later one that lacks any of its files is refused" "verifies 0.10.0 moose-web.files moose-web.headers moose-age.tar.gz && ! verifies 0.10.0 moose-web.headers moose-age.tar.gz && grep -q \"doesn't list moose-web.files\" '$WORK/outs' && ! verifies 1.0.0 moose-web.files moose-web.headers && grep -q \"doesn't list moose-age\" '$WORK/outs'"
+check "a release that lacks any of its files is refused" "verifies 1.0.0 moose-web.files moose-web.headers moose-age.tar.gz && ! verifies 1.0.0 moose-web.headers moose-age.tar.gz && grep -q \"doesn't list moose-web.files\" '$WORK/outs' && ! verifies 1.0.0 moose-web.files moose-web.headers && grep -q \"doesn't list moose-age\" '$WORK/outs'"
 refused "a release for a server with an image of its owner's" "moose update --releases" "$WORK/r1"
 (script="$WORK/r1/install.sh"; does "$WORK/r1" update --releases) || exit 1
 check "a server goes over to signed releases when told to" "runs_version 99.0.0 && grep -qx MOOSE_IMAGE=moose-release:99.0.0 '$WORK/stack/.env' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
@@ -189,4 +188,19 @@ if MOOSE_DIR="$WORK/none" sh deploy/install.sh "$DOMAIN" > "$WORK/out9c" 2>&1; t
 fi
 check "an install over another server's data is refused" "grep -q \"still holds a server's data\" '$WORK/out9c'"
 
-ends_well releases 39
+# A first install from a signed release.
+clear_server
+if (script="$WORK/r1/install.sh"; signed "$WORK/bad-script" "$DOMAIN") > "$WORK/outs" 2>&1; then echo "FAIL a changed script installed"; exit 1; fi
+check "a changed release isn't installed" "grep -q \"isn't the file that was signed\" '$WORK/outs' && [ ! -e '$WORK/stack' ] && [ ! -e '$WORK/ran' ]"
+(script="$WORK/r1/install.sh"; does "$WORK/r2" "$DOMAIN") || exit 1
+check "a server is installed from a signed release" "runs_version 99.1.0 && grep -Eq 'https://$DOMAIN/claim#[a-z2-9]{32}\$' '$WORK/outs' && grep -qx 99.1.0 '$WORK/stack/.newest-ran'"
+# Its version couldn't be told when it was noted: the server is asked again.
+rm "$WORK/stack/.newest-ran" && echo 'an unknown version' > "$WORK/stack/good/version"
+does "$WORK/r2" update
+check "an update asks the server for a version that wasn't noted" "grep -q 'Newest version: 99.1.0' '$WORK/outs'"
+does "$WORK/r2" backup
+(cd "$WORK/stack" && docker compose down -v >/dev/null 2>&1)
+if signed "$WORK/old" restore "$(newest)" --yes --releases > "$WORK/outs" 2>&1; then echo "FAIL a restore took an older release"; exit 1; fi
+check "a restore refuses a release older than ran since" "grep -q '98.0.0, which is older than 99.1.0' '$WORK/outs'"
+
+ends_well releases 42

@@ -4,49 +4,94 @@
 // root only when the root's envelope hash is the one the reply names, so
 // a server that swaps ids shows no thread rather than a wrong one.
 
-import type { ChatMessage, ThreadRef } from "./protocol";
+import type { ChatMessage, ThreadHere, ThreadRef } from "./protocol";
 import { byId, placeOf } from "./sorted";
+import { numberOf } from "./rich";
 
 /// The replies shown under `root`, oldest first.
 export function repliesOf(root: ChatMessage, list: ChatMessage[]): ChatMessage[] {
   if (!root.hash) return [];
-  return list.filter((m) => m.thread?.id === root.id && m.thread.hash === root.hash && !m.deleted);
+  return list.filter((m) => m.thread?.id === numberOf(root) && m.thread.hash === root.hash && !m.deleted);
 }
 
-/// How many replies `root` has: as the server counted them in its page of
-/// history, or as many as arrived since, whichever is more.
-export function replyCount(root: ChatMessage, list: ChatMessage[]): number {
-  return Math.max(root.replies ?? 0, repliesOf(root, list).length);
+/// The replies in a thread: those this device has, and whether its server
+/// counts more than is here. What more is may be replies, or only edits and
+/// reactions, which the server can't tell from them.
+export interface Replies {
+  count: number;
+  more: boolean;
 }
 
-/// `replyCount` of every message of `list` that has any, by id.
-export function replyCounts(list: ChatMessage[]): Map<number, number> {
-  const arrived = new Map<string, number>();
+/// What the server counted of the thread of `root`, and what is known to be
+/// here of it.
+export const hereOf = (root: ChatMessage): ThreadHere => root.here ?? { replies: 0, all: 0, of: root.replies ?? 0, upTo: root.lastReply || (root.replies ? Infinity : 0) };
+
+/// `root` once its reply `m` was deleted, here and at the server.
+export function oneLess(root: ChatMessage, m: Pick<ChatMessage, "id">): Pick<ChatMessage, "replies" | "here"> {
+  const { here } = root;
+  const counted = here && m.id <= here.upTo ? 1 : 0;
+  const less = (n: number, by = 1) => Math.max(0, n - by);
+  return {
+    replies: less(root.replies ?? 0),
+    ...(here ? { here: { ...here, replies: less(here.replies), all: less(here.all, counted), of: less(here.of, counted) } } : {}),
+  };
+}
+
+/// The replies to `root`, of which `replies` are in the list; `changesOf`
+/// gives the edits of one and the reactions to it.
+export function countReplies(root: ChatMessage, replies: readonly ChatMessage[], changesOf: (reply: ChatMessage) => readonly ChatMessage[]): Replies {
+  const here = hereOf(root);
+  const count = Math.max(replies.length, here.replies);
+  let all = 0;
+  // Most have all they need without the changes.
+  for (const r of replies) if (r.id <= here.upTo) all += 1;
+  if (all < here.of) for (const r of replies) for (const c of changesOf(r)) if (c.id <= here.upTo) all += 1;
+  return { count, more: Math.max(all, here.all) < here.of };
+}
+
+/// `countReplies` of every message of `list` that has any, by id.
+export function replyCounts(list: ChatMessage[]): Map<number, Replies> {
+  const arrived = new Map<string, ChatMessage[]>();
+  const changed = new Map<number, ChatMessage[]>();
+  const note = <K>(to: Map<K, ChatMessage[]>, key: K, m: ChatMessage) => {
+    const there = to.get(key);
+    if (there) there.push(m);
+    else to.set(key, [m]);
+  };
   for (const m of list) {
-    if (!m.thread || m.deleted) continue;
-    const key = `${m.thread.id}:${m.thread.hash}`;
-    arrived.set(key, (arrived.get(key) ?? 0) + 1);
+    const target = m.edit?.target ?? m.reaction?.target;
+    if (target !== undefined) note(changed, target, m);
+    if (m.thread && !m.deleted) note(arrived, `${m.thread.id}:${m.thread.hash}`, m);
   }
-  const out = new Map<number, number>();
+  const out = new Map<number, Replies>();
   for (const m of list) {
     if (m.thread) continue;
-    const count = Math.max(m.replies ?? 0, m.hash ? (arrived.get(`${m.id}:${m.hash}`) ?? 0) : 0);
-    if (count > 0) out.set(m.id, count);
+    const replies = countReplies(m, (m.hash && arrived.get(`${numberOf(m)}:${m.hash}`)) || [], (r) => changed.get(numberOf(r)) ?? []);
+    if (replies.count > 0 || replies.more) out.set(m.id, replies);
   }
   return out;
 }
 
+/// How many replies there are, in words; `unknown` where all this device
+/// knows is that its server has some, and nothing for none.
+export function repliesSaid(r: Replies | undefined, unknown: string): string {
+  if (!r || (r.count === 0 && !r.more)) return "";
+  if (r.count === 0) return unknown;
+  if (r.more) return `${r.count}+ replies`;
+  return r.count === 1 ? "1 reply" : `${r.count} replies`;
+}
+
 /// What a reply or pin names `m` by.
 export function refOf(m: ChatMessage): ThreadRef | null {
-  return m.hash ? { id: m.id, hash: m.hash } : null;
+  return m.hash ? { id: numberOf(m), hash: m.hash } : null;
 }
 
 /// The message a pin names: shown only when its hash matches; `changed`
 /// when the message with that id isn't the one pinned.
 export function pinned(pin: ThreadRef, list: ChatMessage[]): ChatMessage | "changed" | null {
-  const m = list.find((x) => x.id === pin.id);
+  const m = list.find((x) => x.id === pin.id) ?? list.find((x) => x.was?.id === pin.id && x.was.hash === pin.hash);
   if (!m) return null;
-  return m.hash === pin.hash ? m : "changed";
+  return (m.id === pin.id ? m.hash : m.was!.hash) === pin.hash ? m : "changed";
 }
 
 /// The messages of `loaded`, fetched by id, that aren't in a channel's

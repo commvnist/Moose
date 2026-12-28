@@ -325,14 +325,22 @@ impl Engine {
                 if text.deletes.is_empty() && !self.says_nothing(channel, text))
     }
 
-    /// Puts what doesn't wait for the person before what does in `channel`'s
-    /// queue, each in its order.
+    /// Whether `next` waits for the person, or until it is known what a
+    /// failover left of the messages it may name. Asking for keys doesn't:
+    /// they tell that.
+    pub(crate) fn waits(&self, channel: Id, next: &Outgoing) -> bool {
+        let names_others = matches!(next, Outgoing::Text(_) | Outgoing::Pins(_));
+        (names_others && self.unsettled.holds(channel)) || self.waits_for_person(channel, next)
+    }
+
+    /// Puts what doesn't wait before what does in `channel`'s queue, each in
+    /// its order.
     pub(crate) fn pass_waiting(&mut self, channel: Id) {
         let Some(ch) = self.channels.get(&channel) else {
             return;
         };
         let queued = ch.outbox.iter();
-        let waits: Vec<bool> = queued.map(|o| self.waits_for_person(channel, o)).collect();
+        let waits: Vec<bool> = queued.map(|o| self.waits(channel, o)).collect();
         if waits.is_sorted() {
             return;
         }
@@ -385,6 +393,7 @@ impl Engine {
     /// again.
     pub fn send_anyway(&mut self, channel: Id, mark: u64, now_ms: u64) {
         self.set_time(now_ms);
+        self.news();
         let Some(c) = &self.community else {
             return;
         };

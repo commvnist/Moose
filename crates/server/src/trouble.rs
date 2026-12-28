@@ -35,8 +35,10 @@ const DISK_WELL: u32 = 85;
 /// Told once for each certificate: it lasts for weeks, and the one after it is
 /// trouble of its own.
 const CERTIFICATE: &str = "certificate";
+/// Over by itself, so administrators aren't told that the owner is needed.
+const CLOCK: &str = "clock";
 /// Each kind, and the sentence the address gets.
-const KINDS: [(&str, &str); 7] = [
+const KINDS: [(&str, &str); 8] = [
     (
         "backup",
         "Your Moose server has no fresh backup. To see why, type on the server: sudo moose doctor",
@@ -65,12 +67,17 @@ const KINDS: [(&str, &str); 7] = [
         "calls",
         "Calls don't work on your Moose server; messages do. To see why, type on the server: sudo moose doctor",
     ),
+    (
+        CLOCK,
+        "The clock of your Moose server went ahead by more than a day, or the server was off for so long. If the clock is wrong, put it right soon: after an hour messages that disappear are deleted too early, and after 3 days more than those. To check it, type on the server: sudo moose doctor",
+    ),
 ];
 const TEST: &str =
     "This is a test from your Moose server. When something is wrong with it, you hear of it here.";
 
-/// The kinds of trouble in `state`. `before`: those there were.
-fn kinds(state: &pb::HostState, before: &[String]) -> Vec<&'static str> {
+/// The kinds of trouble in `state`, and whether the clock went `far_ahead`.
+/// `before`: those there were.
+fn kinds(state: &pb::HostState, far_ahead: bool, before: &[String]) -> Vec<&'static str> {
     let full = if before.iter().any(|k| k == "disk") {
         DISK_WELL
     } else {
@@ -86,6 +93,7 @@ fn kinds(state: &pb::HostState, before: &[String]) -> Vec<&'static str> {
         // Where versions install themselves, a newer one is named only then.
         "late" => state.updates_at_night && !state.newer.is_empty(),
         CERTIFICATE => state.certificate_ends != 0,
+        CLOCK => far_ahead,
         _ => state.calls == "down",
     };
     let all = KINDS.iter().map(|(kind, _)| *kind);
@@ -114,7 +122,8 @@ pub async fn look(app: &App) -> Result<(), ServerError> {
     let before: Vec<String> = sqlx::query_scalar("SELECT kind FROM host_troubles")
         .fetch_all(&app.pool)
         .await?;
-    let now = kinds(&crate::host::machine(app).await, &before);
+    let far_ahead = (app.delivery.clock).is_far_ahead(crate::gateway::now_seconds());
+    let now = kinds(&crate::host::machine(app).await, far_ahead, &before);
     sqlx::query("DELETE FROM host_troubles WHERE NOT kind = ANY($1)")
         .bind(&now)
         .execute(&app.pool)
@@ -239,9 +248,10 @@ pub async fn test(config: &Config) -> Option<Result<(), String>> {
 pub(crate) async fn needs_owner(app: &App) -> pb::HostState {
     let needs = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM host_troubles
-                        WHERE since <= now() - make_interval(secs => $1))",
+                        WHERE since <= now() - make_interval(secs => $1) AND kind <> $2)",
     )
     .bind(f64::from(WEEK_SECONDS))
+    .bind(CLOCK)
     .fetch_one(&app.pool)
     .await;
     pb::HostState {

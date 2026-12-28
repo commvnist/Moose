@@ -5,14 +5,16 @@
 // Android app, the app itself does both (phonePush.ts).
 
 import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
-import { askToKeep, forgetHadAccount } from "./keep";
+import { askToKeep, forgetHadAccount, forgetsUnvisited } from "./keep";
+import { clearPage } from "./leaving";
 import { localSettings } from "./localSettings";
 import { forgetMoveTries } from "./moveTries";
 import { APP } from "./name";
 import { useNotice } from "./notices";
-import { LINE, phonePush, type PhoneState, type PhoneSubscription, type PushWay } from "./phonePush";
+import { phonePush, type PhoneState, type PhoneSubscription, type PushWay } from "./phonePush";
 import type { Client, Notice } from "./client";
 import type { NotifyState, PushTaken, Screen, ServerTab, WakeLevel } from "./protocol";
+import { NOTIFY_OFFER } from "./storageNames";
 import { inPhoneApp } from "./system";
 import { orSay, quietly, say } from "./ui/Notice";
 
@@ -365,8 +367,6 @@ async function subscribeOnPhone(client: Client, choosing: boolean, comes: boolea
     const took = await client.request<PushTaken>({ op: "pushSubscription", subscription: { endpoint, p256dh, auth }, by });
     if (now !== ended) return;
     homeBusy = took === "later";
-    // A server from before 0.16.0 sends only to other apps.
-    if (took === "no" && way === "" && endpoint.startsWith(LINE)) return await subscribeOnPhone(client, choosing, comes, "other");
     // Someone else's account has this phone's line: with another token it is its own again.
     if (took === "again" && !anew) {
       await phonePush!.off();
@@ -397,15 +397,19 @@ function phoneProblem(error: string, by: string | null | undefined): string {
   return `${by ?? "The app that delivers notifications"} didn't answer, so you aren't notified while ${APP} is closed. Open it, then come back here.`;
 }
 
+const CLEAR_MS = 3_000;
+
 /// Deletes what the page itself keeps in this browser, once this device is
 /// signed out, removed or erased: its settings, which name people and
-/// places, and the push subscription. The worker deletes the rest.
+/// places, and the push subscription. The worker deletes the rest; its note of
+/// that stays (`clearPage`).
 export async function clearBrowser() {
   try {
     forgetHadAccount();
-    localStorage.clear();
+    clearPage();
     await forgetMoveTries();
-    await unsubscribe();
+    // The person waits for it, and it may hang.
+    await Promise.race([unsubscribe(), new Promise((_, late) => setTimeout(() => late(new Error("It takes too long.")), CLEAR_MS))]);
   } catch (error) {
     console.error("moose: not everything this browser kept was cleared:", error);
   }
@@ -500,7 +504,7 @@ async function turnOn(client: Client): Promise<NotificationPermission> {
 }
 
 /// Whether the offer below was answered, or the setting used without it.
-const offer = localSettings("moose-notify-offer", (saved) => ({ over: (saved as { over?: unknown } | null)?.over === true }));
+const offer = localSettings(NOTIFY_OFFER, (saved) => ({ over: (saved as { over?: unknown } | null)?.over === true }));
 
 /// Offers notifications once, when there is a first conversation to hear
 /// from. Only a press turns them on, and any answer ends the offer.
@@ -596,7 +600,11 @@ export function NotificationSettings({ client }: { client: Client }) {
       </label>
       {!supported && (
         <p className="fine">
-          {inPhoneApp ? "This phone's Android System WebView is too old to show notifications. Update it in the app store." : "This browser can't show notifications."}
+          {inPhoneApp
+            ? "This phone's Android System WebView is too old to show notifications. Update it in the app store."
+            : forgetsUnvisited
+              ? `This page can't show notifications. On an iPhone or iPad, ${APP} on your Home Screen can.`
+              : "This browser can't show notifications."}
         </p>
       )}
       {asked && !blocked && supported && permission() === "default" && (

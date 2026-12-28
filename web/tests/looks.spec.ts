@@ -20,7 +20,7 @@ const member = (n: number, name: string, more: Partial<Member> = {}): Member => 
 const channel = (id: number, name: string, topic = ""): Channel => ({
   ...{ id, name, topic, kind: "text", forum: false, category: null, position: id },
   ...{ canView: true, canSend: true, canMentionEveryone: true, canAttach: true, canManageMessages: true, canConnect: true, canSpeak: true, canVideo: true, canShareScreen: true },
-  ...{ slowmode: 0, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
+  ...{ slowmode: 0, slowmodeExempt: true, slowWait: 0, voice: [], callStarted: null, overwrites: [], synced: true, viewers: null },
 });
 const view = (name: string, channels: Channel[], members: Member[]): View => ({
   ...{ me: who(1), member: true, removed: false, reading: false, hubClears: true, serverAhead: 0, newestSent: 0 },
@@ -129,6 +129,47 @@ test.describe("under a finger", () => {
           expect(await page.locator(".channel-header").evaluate((e) => e.getBoundingClientRect().height), `${size} at ${width}: its height`).toBe(high);
         }
     });
+
+  // What the keyboard leaves of a usual phone, and of the smallest.
+  for (const [width, height] of [[360, 380], [320, 260]] as const)
+    for (const [size, notice] of [["standard", null], ["largest", null], ["standard", "refused"], ["largest", "refused"]] as const)
+      test(`somebody who writes over the open keyboard reads that nothing is sent, beside all of the field: ${width}x${height}, ${size}${notice ? ", with a message refused" : ""}`, async ({ page }) => {
+        const warning = "This device is full. Free up about 0.1 GB on it: until then nothing is sent or received. Copy what you haven't sent before you close the app.";
+        const [banner, line, field] = [page.locator(".banner"), page.getByText("Device full: nothing is sent.", { exact: true }), page.locator(".composer textarea")];
+        await page.setViewportSize({ width, height: height + 260 });
+        const refused = notice && "Your message wasn't sent, because this device can't store it. Your words are still here.";
+        await open(page, { atHome: true, recoveryState: "plain", warning, storageFails: "full" }, { ...talk(2, "Maren Holt"), notice: refused });
+        await textSize(page, size);
+        await expect(banner).toContainText("This device is full.");
+        await expect(line).toBeHidden();
+        await field.fill("One more thing");
+        await page.setViewportSize({ width, height });
+        await expect(line).toBeVisible();
+        await expect(banner).toBeHidden();
+        const box = async (of: ReturnType<Page["locator"]>) => (await of.boundingBox())!;
+        const [says, all, text] = [await box(line), await box(page.locator(".composer")), await box(field)];
+        expect(says.height, "one line").toBeLessThan(1.5 * (await line.evaluate((e) => parseFloat(getComputedStyle(e).lineHeight))));
+        expect(says.y + says.height, "above the field").toBeLessThanOrEqual(all.y);
+        expect(all.y + all.height, "all of the field").toBeLessThanOrEqual(height);
+        expect(text.height, "a line of it").toBeGreaterThanOrEqual(36);
+        for (const each of [line, field, page.locator(".composer .send")]) await expect(each).toBeInViewport({ ratio: 1 });
+        await page.locator(".composer .send").click({ trial: true });
+        await expect(page.locator(".channel-header .back")).toBeInViewport({ ratio: 1 });
+        // The keyboard goes.
+        await page.setViewportSize({ width, height: height + 260 });
+        await expect(line).toBeHidden();
+        for (const each of [".rail", ".channel-tools"]) await expect(page.locator(each)).toBeVisible();
+        await expect(banner).toContainText("This device is full.");
+      });
+
+  test("no other notice stands over the open keyboard", async ({ page }) => {
+    await page.setViewportSize({ width: 360, height: 380 });
+    await open(page, { atHome: true, recoveryState: "plain", warning: "Your lists couldn't be read." }, talk(2, "Maren Holt"));
+    await expect(page.locator(".banner")).toBeVisible();
+    await page.locator(".composer textarea").focus();
+    await expect(page.locator(".banner")).toBeHidden();
+    await expect(page.locator(".while-writing")).toHaveCount(0);
+  });
 
   // Each at the middle of what is pressed, with the notice's height between
   // where it is and where it would go.
@@ -331,7 +372,7 @@ const busy = (): Partial<Screen> => {
   return {
     view: view("Book club", [channel(1, CHANNEL, "What we read this month, and where we meet to talk about it")], [ada, member(2, "Maren Holt"), ...bots]),
     messages: { 1: [post] },
-    pins: { 1: [1] },
+    pins: { 1: [{ id: post.id, hash: post.hash }] },
   } as unknown as Partial<Screen>;
 };
 

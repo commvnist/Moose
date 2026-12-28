@@ -7,6 +7,7 @@ import { client } from "./session";
 import { full, time } from "./dates";
 import { act, can, memberWith, type Community } from "./Manage";
 import { P } from "./permissions";
+import { nameOf } from "./unnamed";
 import { RemoveDialog, TimeoutDialog, deleting } from "./Moderate";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
@@ -88,10 +89,15 @@ function editedBy(r: Report, screen: Screen): ChatMessage | null | undefined {
   return list.find((m) => m.id === id && m.ref === ref && m.sender === r.sender && id < r.message) ?? null;
 }
 
+/// The `ref` of the message a report is about, where this device has it: its
+/// number may be another's after a failover.
+const refOf = (r: Report, screen: Screen) =>
+  [...(screen.messages[r.channel] ?? []), ...(screen.loaded[r.channel] ?? [])].find((m) => m.id === r.message && m.sender === r.sender && m.sentAt === r.sentAt)?.ref;
+
 /// Who a report is about, as they are named now, or were.
 function senderOf(r: Report, community: Community): string {
   const m = memberWith(community, r.sender);
-  return m ? m.nickname || m.name : (r.senderName ?? "Someone");
+  return m ? nameOf(m) : (r.senderName ?? "Someone");
 }
 
 /// The reports this moderator holds: those open, with what can be done
@@ -158,7 +164,7 @@ export function ReportsDialog({
                       <strong dir="auto">{senderOf(r, community)}</strong> <span dir="auto">{r.text || r.title || "(files only)"}</span>
                     </p>
                     <small className="muted">
-                      {reasonOf(r)} in #{channelOf(r)} · closed by {by ? by.nickname || by.name : (r.closedByName ?? "a moderator")},{" "}
+                      {reasonOf(r)} in #{channelOf(r)} · closed by {by ? nameOf(by) : (r.closedByName ?? "a moderator")},{" "}
                       <time title={full(r.closedAt!)}>{time(r.closedAt!)}</time>
                     </small>
                   </li>
@@ -239,8 +245,8 @@ function ReportItem({
           <button
             onClick={async () => {
               if (!(await ask(deleting(who)))) return;
-              void act(client, { kind: "deleteMessage", channel: report.channel, id: report.message });
-              if (edited) void act(client, { kind: "deleteMessage", channel: report.channel, id: edited.id });
+              void act(client, { kind: "deleteMessage", channel: report.channel, id: report.message, ref: refOf(report, screen) ?? undefined });
+              if (edited) void act(client, { kind: "deleteMessage", channel: report.channel, id: edited.id, ref: edited.ref });
             }}
           >
             Delete message

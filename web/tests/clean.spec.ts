@@ -3,6 +3,7 @@
 import { test, expect } from "@playwright/test";
 import { cleaned, fileName, looks, personName, webLink } from "../src/clean";
 import { parse } from "../src/markdown";
+import { shownName } from "../src/names";
 import type { View } from "../src/protocol";
 import { watchConsole } from "./console";
 
@@ -29,9 +30,23 @@ test("members whose names look the same are marked, and only they", () => {
   const { members } = cleaned(view as unknown as View).community!;
   expect(members.map((m) => !!m.alike)).toEqual([true, true, false]);
   // Those without a name yet show a mark of their key instead.
-  const unnamed = (mark: string, nickname = "") => ({ ...member("someone new", nickname), unnamed: mark });
+  const unnamed = (mark: string, nickname = "") => ({ ...member("someone unnamed", nickname), unnamed: mark });
   view.community.members = [unnamed("3pom62"), unnamed("k2x9qa"), unnamed("aaaaaa", "Ben"), member("Ben")];
   expect(cleaned(view as unknown as View).community!.members.map((m) => !!m.alike)).toEqual([false, false, true, true]);
+});
+
+test("the word that someone's keys changed stands outside their name, which is cleaned, cut and compared without it", () => {
+  const changed = { name: `\u202E${"x".repeat(300)}`, nickname: "", keysChanged: "unread" };
+  const members = [changed, { name: "Аna", nickname: "", keysChanged: "doubted" }, { name: "Ana", nickname: "" }];
+  const view = { community: { name: "c", channels: [], categories: [], roles: [], webhooks: [], bans: [], members } };
+  const [long, doubted, plain] = cleaned(view as unknown as View).community!.members;
+  expect(shownName(long)).toBe(`${"x".repeat(63)}… (keys changed)`);
+  expect(shownName({ ...long, keysTold: true })).toBe(long.name);
+  expect(shownName({ ...long, nickname: "Bee" })).toBe("Bee (keys changed)");
+  expect(shownName(plain)).toBe("Ana");
+  expect(members.map((m) => !!(m as { alike?: boolean }).alike)).toEqual([false, true, true]);
+  // That somebody else may be using a key is said for as long as it is so.
+  expect(shownName({ ...doubted, keysTold: true })).toBe(`${doubted.name} (may be someone else)`);
 });
 
 test("a link shows the site it opens", () => {

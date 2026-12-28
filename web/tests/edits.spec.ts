@@ -172,6 +172,27 @@ test("an edit made offline shows as on its way and goes later, and one then refu
   await expect(editing(ben)).toHaveCount(0);
   await expect(row(ada, "the squashes are in").getByText("(edited)")).toBeVisible({ timeout: 30_000 });
 
+  // One still being written is there again once the app was closed, for as long as its message is.
+  await box(ben).press("ArrowUp");
+  await expect(editing(ben)).toHaveValue("the squashes are in");
+  await editing(ben).fill("the squashes and the");
+  await ben.waitForTimeout(2_000);
+  await ben.reload();
+  await expect(editing(ben)).toHaveValue("the squashes and the", { timeout: 60_000 });
+  await ben.goto("about:blank");
+  await row(ada, "the squashes are in").hover();
+  await row(ada, "the squashes are in").getByRole("button", { name: "Delete message" }).click();
+  await ada.getByRole("alertdialog").getByRole("button", { name: "Delete" }).click();
+  await expect(row(ada, "the squashes are in")).toHaveCount(0, { timeout: 30_000 });
+  await ben.goto(ORIGIN);
+  await expect(row(ben, "bring your seeds")).toBeVisible({ timeout: 60_000 });
+  await expect(row(ben, "the squashes are in")).toHaveCount(0, { timeout: 30_000 });
+  await expect(editing(ben)).toHaveCount(0);
+  await ben.waitForTimeout(1_500);
+  await ben.reload();
+  await expect(row(ben, "bring your seeds")).toBeVisible({ timeout: 60_000 });
+  await expect(editing(ben)).toHaveCount(0);
+
   // Pressed twice before the first is through, a change is made once, and
   // nothing says that it wasn't.
   const card = ada.getByRole("dialog", { name: "Ben" });

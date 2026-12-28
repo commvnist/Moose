@@ -1,7 +1,10 @@
 // What a test needs of a browser in each engine it can run in: E2E_ENGINE
 // names Firefox or WebKit; without it the tests drive Chromium.
 
-import type { BrowserContext, ConsoleMessage, Page, Route } from "@playwright/test";
+import { test, webkit, type Browser, type BrowserContext, type ConsoleMessage, type Page, type Route } from "@playwright/test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ENGINE, PREFERENCES } from "../playwright.config";
 
 export const CHROMIUM = ENGINE === "chromium";
@@ -28,8 +31,31 @@ export const readsClipboard = async (context: BrowserContext) => {
   if (!FIREFOX) await context.grantPermissions(CHROMIUM ? ["clipboard-read", "clipboard-write"] : ["clipboard-read"]);
 };
 
-/// Only WebKit's pages say that the browser deletes what isn't visited, and
-/// before any other notice: put off here, so that a test sees those.
+/// Safari, in which every engine's page takes itself for one that deletes what
+/// isn't visited.
+export const SAFARI = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+
+/// For a test of what the browser's caches keep over a page's end: Playwright's
+/// contexts are private windows, whose caches WebKit empties with each page.
+export const lasting = test.extend({
+  context: async ({ context, browser }, use) => {
+    if (!WEBKIT) return use(context);
+    const its = await lastingContext(browser);
+    await use(its);
+    await its.close();
+  },
+});
+/// One such, for a test that needs several.
+export async function lastingContext(browser: Browser): Promise<BrowserContext> {
+  if (!WEBKIT) return browser.newContext();
+  const folder = mkdtempSync(join(tmpdir(), "lasting-"));
+  const its = await webkit.launchPersistentContext(folder);
+  its.on("close", () => rmSync(folder, { recursive: true, force: true }));
+  return its;
+}
+
+/// Only WebKit's pages say that the browser deletes what isn't visited: put
+/// off here, for a test that measures a page without a notice.
 export const putsOffWebKitsNotice = async (context: BrowserContext) => {
   if (WEBKIT)
     await context.addInitScript(() => {

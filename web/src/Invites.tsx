@@ -2,19 +2,22 @@
 // each, who came by it and how to cancel it. The links of others aren't
 // known here: the log holds only what tells a right code from a wrong one.
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Client } from "./client";
 import { dayOf, full, time } from "./dates";
 import { act, can, type Community } from "./Manage";
 import { splitDoor } from "./links";
+import { useNamed } from "./memberGroups";
 import { P } from "./permissions";
 import { listed } from "./Moderate";
 import { ask } from "./ui/ask";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
+import { LongList } from "./ui/LongList";
 import { Notice, Told } from "./ui/Notice";
 import type { Invite, Screen } from "./protocol";
+import { nameOf } from "./unnamed";
 
 /// The community's invites as they are now, newest first; null until read.
 function useInvites(client: Client, screen: Screen): Invite[] | null {
@@ -50,13 +53,16 @@ export function Invites({ client, screen, community }: { client: Client; screen:
   const shown = invites?.filter((i) => !i.invitee && (all || i.maker === me)) ?? [];
   const open = shown.filter((i) => i.state === "open");
   const closed = shown.filter((i) => i.state !== "open");
-  const row = (i: Invite) => {
-    const maker = community.members.find((m) => m.id === i.maker);
+  const members = useNamed(community.members);
+  const names = useMemo(() => new Map(members.map((m) => [m.id, nameOf(m)])), [members]);
+  const maker = useCallback((i: Invite) => (i.maker === me ? "you" : names.get(i.maker) || i.makerName || "someone who left"), [names, me]);
+  const words = (i: Invite) => (i.maker === me ? "Your link" : `Link by ${maker(i)}`);
+  const row = useCallback((i: Invite) => {
     const mine = i.maker === me;
-    const by = mine ? "you" : (maker && (maker.nickname || maker.name)) || i.makerName || "someone who left";
+    const by = maker(i);
     const uses = i.joined.length;
     return (
-      <li key={i.id} className="stack">
+      <>
         <div className="row spread">
           <span>
             <strong dir="auto">{mine ? "Your link" : `Link by ${by}`}</strong>{" "}
@@ -93,9 +99,9 @@ export function Invites({ client, screen, community }: { client: Client; screen:
           <Notice kind="warning" still>Members can read this link. Cancel it and make a new one.</Notice>
         )}
         {i.state === "open" && i.link && <CopyLink link={i.link} label={`Link by ${by}`} />}
-      </li>
+      </>
     );
-  };
+  }, [client, me, maker]);
   return (
     <div className="stack">
       <Told fresh notice={screen.notice} failures={screen.failures} />
@@ -108,7 +114,7 @@ export function Invites({ client, screen, community }: { client: Client; screen:
           <p className="muted">
             Anyone who has one of these links can join. A link can be copied only on the device that made it.
           </p>
-          <ul className="plain links">{open.map(row)}</ul>
+          <LongList items={open} row={row} words={words} search="Search links" height={5} className="stack" list="links" />
         </>
       )}
       {closed.length > 0 && (
@@ -116,7 +122,7 @@ export function Invites({ client, screen, community }: { client: Client; screen:
           <button type="button" className="link start" aria-expanded={over} onClick={() => setOver(!over)}>
             {over ? "Hide links that no longer work" : `Show links that no longer work (${closed.length})`}
           </button>
-          {over && <ul className="plain links">{closed.map(row)}</ul>}
+          {over && <LongList items={closed} row={row} words={words} search="Search links" height={4} className="stack" list="links" />}
         </>
       )}
     </div>

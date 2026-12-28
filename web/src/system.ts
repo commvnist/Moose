@@ -4,7 +4,8 @@
 // The website has none.
 
 import { useSyncExternalStore } from "react";
-import { desktop } from "./desktop";
+import { desktop, type DesktopBridge } from "./desktop";
+import { heardOfMending, setFree } from "./disk";
 import type { KeyStoreAnswer, KeyStoreCall } from "./keyStore";
 
 interface MooseKeys {
@@ -55,12 +56,37 @@ function heard({ data }: { data: string }) {
 
 async function answerOf(call: KeyStoreCall, bytes?: Uint8Array): Promise<KeyStoreAnswer> {
   if (phone) return askPhone(phone, call, bytes);
-  if (call === "freeSpace") return desktop?.freeSpace ? inTime(desktop.freeSpace()) : { error: "none" };
-  // Desktop apps up to 0.9.2 have no such calls.
-  if (!desktop?.keyStore || !desktop.sealKey || !desktop.openKey) return { error: "none" };
+  if (!desktop) return { error: "none" };
+  // Only the word: a mark behind it is as it is.
+  if (call.startsWith("mend")) return desktop.mend(call.slice(4).replace(/^\w+/, (word) => word.toLowerCase()) as Parameters<DesktopBridge["mend"]>[0]);
+  if (call === "freeSpace") return inTime(desktop.freeSpace());
   if (call === "keyStore") return desktop.keyStore();
   return call === "sealKey" ? desktop.sealKey(bytes!) : desktop.openKey(bytes!);
 }
+
+/// The person's word that what a full disk broke is to be opened though it
+/// couldn't be mended: the next start does.
+export const openAnyway = () => answerOf("mendAnyway").catch(() => undefined);
+
+/// The copy the app keeps of what was stored here after a full disk or a damage:
+/// when it was made, and when it goes by itself at the earliest, where that is
+/// known. `healthy`: nothing in it was damaged. `going`: one was to be deleted
+/// and is still there; without `made` there is no other.
+export interface DamagedCopy {
+  made?: number;
+  until?: number;
+  healthy?: boolean;
+  going?: boolean;
+}
+/// Null where there is none, "unknown" where the app can't tell just now.
+export const damagedCopy = (): Promise<DamagedCopy | "unknown" | null> =>
+  answerOf("mendKept").then(
+    ({ kept, made, until, healthy, going, error }) => (kept ? { made, until, healthy, going } : error && error !== "none" ? "unknown" : null),
+    () => "unknown",
+  );
+
+/// Deletes it, and nothing else. Answers whether it is gone.
+export const deleteCopy = () => answerOf("mendDrop").then(({ kept, error }) => !kept && !error, () => false);
 
 /// `answer`, or none where it doesn't come as soon as the phone's would:
 /// nobody is asked for anything meanwhile.
@@ -81,16 +107,26 @@ export async function askKeyStore(call: KeyStoreCall, bytes?: Uint8Array): Promi
     slow += by;
     for (const listener of listeners) listener();
   };
-  const timer = call === "freeSpace" ? undefined : setTimeout(() => count(1), SLOW_MS);
+  const timer = call === "freeSpace" || call.startsWith("mend") ? undefined : setTimeout(() => count(1), SLOW_MS);
+  let answer: KeyStoreAnswer = { error: "later" };
   try {
-    return await answerOf(call, bytes);
+    return (answer = await answerOf(call, bytes));
   } catch (error) {
     console.error("moose: the system's key store failed:", error);
-    return { error: "later" };
+    return answer;
   } finally {
+    if (call === "mendStart" || call === "mendKeep" || call === "mendAgain") heardOfMending(answer.error);
     clearTimeout(timer);
     if (counted) count(-1);
   }
+}
+
+// The page writes little by itself, but that may find the disk full too.
+if (typeof document !== "undefined") {
+  setFree(async () => {
+    const { bytes, error } = await askKeyStore("freeSpace");
+    return error === "none" ? undefined : typeof bytes === "number" && bytes >= 0 ? bytes : null;
+  });
 }
 
 /// Whether the app waits for the system's key store.

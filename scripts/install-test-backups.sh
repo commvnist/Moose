@@ -75,7 +75,7 @@ check "a restore says when a backup's files weren't kept" "grep -q \"weren't kep
 cp -a "$backup" "$WORK/plain"
 rm -rf "$WORK"/stack/backups/*Z
 
-backs_up_as_092
+backs_up_readable
 sleep 1
 moose_here backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
 hurt="$(newest)"
@@ -107,7 +107,7 @@ at_terminal backup-key
 types "Press Enter" ""
 for n in 1 2 3; do types "Paste the key back" "$bad_key"; done
 if ends; then echo "FAIL a key was set that its owner doesn't have"; exit 1; fi
-check "a key its owner can't give back isn't used" "grep -aq 'No key was set' '$WORK/screen' && [ ! -e '$WORK/stack/backup-recipient' ] && [ -e '$by_092/postgres.dump' ] && moose_here doctor | grep -q \"Backups aren't encrypted\""
+check "a key its owner can't give back isn't used" "grep -aq 'No key was set' '$WORK/screen' && [ ! -e '$WORK/stack/backup-recipient' ] && [ -e '$readable/postgres.dump' ] && moose_here doctor | grep -q \"Backups aren't encrypted\""
 at_terminal backup-key
 types "Press Enter" ""
 types "Paste the key back" "$bad_key"
@@ -116,7 +116,7 @@ types "Paste the key back" "$key"
 ends || { show_screen; echo "FAIL a key given back wasn't set"; exit 1; }
 check "the key is shown once and not when it's pasted" "[ \"\$(grep -ac '$key' '$WORK/screen')\" = 1 ]"
 key_id="$(sed -n '1s/.* //p' "$WORK/stack/backup-recipient")"
-check "a key given back is used, and the older backups are encrypted" "[ ! -e '$by_092/postgres.dump' ] && [ ! -e '$by_092/.env' ] && (cd '$by_092' && sha256sum -c --quiet SHA256SUMS) && ! ls -A '$by_092' | grep -q part && moose_here doctor | grep -q 'encrypted with the key made on .*, id $key_id'"
+check "a key given back is used, and the older backups are encrypted" "[ ! -e '$readable/postgres.dump' ] && [ ! -e '$readable/.env' ] && (cd '$readable' && sha256sum -c --quiet SHA256SUMS) && ! ls -A '$readable' | grep -q part && moose_here doctor | grep -q 'encrypted with the key made on .*, id $key_id'"
 check "a damaged one is left alone and told of" "[ -e '$hurt/postgres.dump' ] && [ ! -e '$hurt/env.age' ] && grep -aq '$(basename "$hurt") is damaged' '$WORK/screen' && moose_here doctor | grep -q '1 older backup here is still readable'"
 rm -rf "$hurt"
 
@@ -130,27 +130,27 @@ sealed="$(newest)"
 check "no readable database, settings or key show while a backup is made" "grep -qx postgres.dump.age '$WORK/names' && ! grep -qx -e postgres.dump -e .env '$WORK/names' && ! grep -q AGE-SECRET '$WORK/names'"
 db_password="$(sed -n 's/^POSTGRES_PASSWORD=//p' "$WORK/stack/.env")"
 in_the_clear() { grep -rlaF -e PGDMP -e findme -e "$DOMAIN" -e "$db_password" "$1"; }
-check "a copy of an encrypted backup tells nothing" "[ -n \"\$(in_the_clear '$WORK/by-092')\" ] && [ -s '$sealed/files.list' ] && ! in_the_clear '$sealed'"
+check "a copy of an encrypted backup tells nothing" "[ -n \"\$(in_the_clear '$WORK/readable')\" ] && [ -s '$sealed/files.list' ] && ! in_the_clear '$sealed'"
 opens() { printf '%s\n' "$key" | docker run --rm -i --network none -v "$WORK/stack/.age/age:/age:ro" -v "$sealed:/backup:ro" "$CADDY" /age -d -i - "/backup/$1"; }
 check "age alone opens it with the key" "opens postgres.dump.age | head -c 5 | grep -qx PGDMP && opens env.age | cmp -s - '$WORK/stack/.env'"
 
 # Encrypting cut off before the sums changed, and after.
-cp -a "$WORK/by-092" "$WORK/stack/backups/20260101T000000Z"
+cp -a "$WORK/readable" "$WORK/stack/backups/20260101T000000Z"
 echo cut > "$WORK/stack/backups/20260101T000000Z/postgres.dump.age"
-cp -a "$by_092" "$WORK/stack/backups/20260102T000000Z"
-cp -a "$WORK/by-092/postgres.dump" "$WORK/by-092/.env" "$WORK/stack/backups/20260102T000000Z"
+cp -a "$readable" "$WORK/stack/backups/20260102T000000Z"
+cp -a "$WORK/readable/postgres.dump" "$WORK/readable/.env" "$WORK/stack/backups/20260102T000000Z"
 moose_here restore 20260101T000000Z --yes > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; echo "FAIL a backup that wasn't wholly encrypted yet isn't put back"; exit 1; }
-check "a backup that wasn't wholly encrypted yet is still put back" "[ \"\$(of_note)\" = findme-092 ]"
+check "a backup that wasn't wholly encrypted yet is still put back" "[ \"\$(of_note)\" = findme-readable ]"
 rm -rf "$WORK"/stack/backups/2026010?T000000Z
 for n in 1 2; do # today's, or they would be deleted as old
     ago=$((n * 60)) # at a time that no backup made above has
     while cut="$WORK/stack/backups/$(date -u -d "$ago seconds ago" +%Y%m%dT%H%M%SZ)" && [ -e "$cut" ]; do ago=$((ago + 1)); done
-    cp -a "$WORK/by-092" "$cut"
-    if [ "$n" = 1 ]; then echo cut > "$cut/postgres.dump.age"; else cp -a "$by_092/." "$cut"; fi
+    cp -a "$WORK/readable" "$cut"
+    if [ "$n" = 1 ]; then echo cut > "$cut/postgres.dump.age"; else cp -a "$readable/." "$cut"; fi
     echo "$cut" > "$WORK/cut$n"
 done
 moose_here backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
-whole() { [ ! -e "$1/postgres.dump" ] && [ ! -e "$1/.env" ] && (cd "$1" && sha256sum -c --quiet SHA256SUMS) && printf '%s\n' "$key" | "$WORK/stack/.age/age" -d -i - "$1/postgres.dump.age" | cmp -s - "$WORK/by-092/postgres.dump"; }
+whole() { [ ! -e "$1/postgres.dump" ] && [ ! -e "$1/.env" ] && (cd "$1" && sha256sum -c --quiet SHA256SUMS) && printf '%s\n' "$key" | "$WORK/stack/.age/age" -d -i - "$1/postgres.dump.age" | cmp -s - "$WORK/readable/postgres.dump"; }
 check "the next backup goes on with encrypting that was cut off" "whole \"\$(cat '$WORK/cut1')\" && whole \"\$(cat '$WORK/cut2')\""
 
 # What can go wrong as one is written: never one that is short or readable.
@@ -168,7 +168,7 @@ docker="$(command -v docker)"
 printf '%s\n' '#!/bin/sh' "case \"\$*\" in *' pg_dump '*) '$docker' \"\$@\"; echo 'pg_dump: error: no room' >&2; exit 1 ;; esac" "exec '$docker' \"\$@\"" > "$WORK/stand-in/docker"
 chmod +x "$WORK/stand-in/docker"
 no_backup "a pg_dump that fails at its end" "Couldn't back up the database. pg_dump: error: no room"
-if PATH="$WORK/stand-in:$PATH" moose_here restore "$WORK/by-092" --yes > "$WORK/oute" 2>&1; then echo "FAIL a restore began that can't keep what there was"; exit 1; fi
+if PATH="$WORK/stand-in:$PATH" moose_here restore "$WORK/readable" --yes > "$WORK/oute" 2>&1; then echo "FAIL a restore began that can't keep what there was"; exit 1; fi
 check "a restore that can't back up a damaged database runs on as it was, and says where the way is" "grep -q 'self-hosting.md#if-the-database-itself-is-damaged' '$WORK/oute' && grep -q 'Your server runs again as it was' '$WORK/oute' && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 rm "$WORK/stand-in/docker"
 cp "$WORK/stack/backup-recipient" "$WORK/recipient"
@@ -177,7 +177,7 @@ no_backup "a damaged public half" "is damaged, so backups can't be encrypted"
 : > "$WORK/stack/backup-recipient"
 no_backup "an empty public half" "is damaged, so backups can't be encrypted"
 started="$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)"
-if moose_here restore "$WORK/by-092" --yes > "$WORK/oute" 2>&1; then echo "FAIL a restore began that can't keep what there was"; exit 1; fi
+if moose_here restore "$WORK/readable" --yes > "$WORK/oute" 2>&1; then echo "FAIL a restore began that can't keep what there was"; exit 1; fi
 check "nor is one put back, and the server isn't stopped for it" "grep -q 'is damaged, so backups can.t be encrypted.*Nothing was changed' '$WORK/oute' && [ \"\$(docker inspect -f '{{.State.StartedAt}}' moose-moosed-1)\" = '$started' ]"
 cp "$WORK/recipient" "$WORK/stack/backup-recipient"
 rm -r "$WORK/stack/.age"
@@ -235,17 +235,10 @@ check "a power cut at a restore's very end leaves what was restored" "[ \"\$(of_
 half_deleted
 does_here start
 check "or only a leftover, which the next command deletes" "[ \"\$(of_note)\" = findme-new ] && only_one"
-if moose_here restore "$WORK/by-092" > "$WORK/oute" 2>&1 < /dev/null; then echo "FAIL a readable backup was put back without a word"; exit 1; fi
+if moose_here restore "$WORK/readable" > "$WORK/oute" 2>&1 < /dev/null; then echo "FAIL a readable backup was put back without a word"; exit 1; fi
 check "with a key set, a backup that isn't encrypted is asked about first" "grep -q \"This backup isn't encrypted, though this server's have been since\" '$WORK/oute' && grep -q 'needs an answer typed at a terminal' '$WORK/oute'"
-moose_here restore "$WORK/by-092" --yes > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
-check "a backup of 0.9.2 is put back without a key" "[ \"\$(of_note)\" = findme-092 ]"
-
-# The script of 0.9.2 leaves the encrypted ones alone.
-kept="$(ls "$WORK/stack/backups")"
-sleep 1
-MOOSE_DIR="$WORK/stack" sh "$WORK/readable.sh" backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
-check "0.9.2's script deletes no encrypted backup" "for b in \$(echo '$kept'); do [ -s \"$WORK/stack/backups/\$b/postgres.dump.age\" ] || exit 1; done"
-rm -rf "$(newest)"
+moose_here restore "$WORK/readable" --yes > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+check "a backup from before the key is put back without a key" "[ \"\$(of_note)\" = findme-readable ]"
 
 printf '%s\n' "$key" > "$WORK/keyfile"
 moose_here backup-key check --key-file "$WORK/keyfile" > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
@@ -270,12 +263,6 @@ check "a server whose database is gone doesn't start empty" "grep -q 'would star
 rm -rf "$WORK/stack/good"
 MOOSE_DIR="$WORK/stack" sh "$WORK/stack/install.sh" "$DOMAIN" > "$WORK/outb4b" 2>&1 && { echo "FAIL a server without its database started"; exit 1; }
 check "nor does one that only its backups tell of" "grep -q 'would start empty' '$WORK/outb4b' && ! docker volume inspect moose_postgres >/dev/null 2>&1"
-# A backup from before 0.8.0 names its server by another setting.
-cp -a "$backup" "$WORK/copy-old"
-rm -f "$WORK/copy-old/SHA256SUMS"
-sed -i 's/^MOOSE_/OLDNAME_/' "$WORK/copy-old/.env"
-MOOSE_DIR="$WORK/new" sh deploy/install.sh restore "$WORK/copy-old" > "$WORK/outb4c" 2>&1 && { echo "FAIL a backup from before 0.8.0 was accepted"; exit 1; }
-check "a backup from 0.7.0 or earlier is refused in plain words" "grep -q 'is from 0.7.0 or earlier' '$WORK/outb4c' && [ ! -e '$WORK/new/.env' ] && ! docker volume inspect moose_postgres >/dev/null 2>&1"
 rm -rf "$WORK/stack"
 # A backup whose settings of private mode can't be right starts nothing.
 cp -a "$WORK/copy" "$WORK/copy-wrong"
@@ -325,4 +312,4 @@ MOOSE_IMAGE="$IMAGE" MOOSE_DIR="$WORK/new" sh "$WORK/new/install.sh" "$DOMAIN" >
 check "a restore asks nothing about private mode, but says that strangers will see the server" "grep -q 'strangers will see it' '$WORK/outb5a' && grep -q 'sudo .* private on' '$WORK/outb5a'"
 check "a new machine gets the server back" "(cd '$WORK/new' && docker compose exec -T moosed cat /var/lib/moose/media/kept) | grep -qx sealed && curl -fsSk https://$DOMAIN/healthz >/dev/null"
 
-ends_well backups 68
+ends_well backups 66

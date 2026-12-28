@@ -1,6 +1,6 @@
 // A channel somebody let people into who shouldn't see it by the community's
 // rules, which a server that keeps them refuses. What is written there
-// waits, and its call goes on without this person, until they go on anyway
+// waits, and this person's voice doesn't go to them, until they go on anyway
 // or someone who may sets who sees the channel.
 
 import { createContext } from "react";
@@ -44,8 +44,8 @@ export function OpenedWords({ channel, me, nameOf, may }: { channel: Channel; me
   const them = listed([...others.map(nameOf), ...(more > 0 ? [`${more} more`] : [])]);
   const mine = by === me;
   const author = <bdi>{mine ? "You" : nameOf(by)}</bdi>;
-  const anyway = call ? "join anyway" : "send anyway";
-  const waits = call ? "You left, so they don't hear you. " : "What you write here waits, so they don't get to read it. ";
+  const anyway = call ? "let them hear you" : "send anyway";
+  const waits = call ? "Your voice doesn't go to them. " : "What you write here waits, so they don't get to read it. ";
   if (joined && them) {
     const besides = others.filter((id) => id !== by).length + more;
     // `by` and why are known of the first alone.

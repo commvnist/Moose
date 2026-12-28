@@ -90,6 +90,11 @@
   color: var(--text);
 }
 
+.left-open .says > ul {
+  margin: var(--space-4) 0;
+  padding-inline-start: var(--space-16);
+}
+
 /* Over the composer, as wide as it. */
 .conversation > .notice,
 .friends-body > .notice {
@@ -113,15 +118,23 @@
   margin: var(--space-8) var(--space-16);
 }
 
-/* A line of the messages stays, and all of the field below them. */
-.conversation:has(> .left-open) > .log {
-  min-height: 1.25rem;
+.conversation:has(> .log) > .banner {
+  flex-shrink: 1;
+}
+
+/* Two lines of the messages stay, and all of the field below them. */
+.conversation:has(> :is(.left-open, .banner)) > .log {
+  min-height: calc(2 * var(--line-md));
 }
 
 /* A phone on its side. */
 @media (max-height: 24em) {
   .conversation > .left-open {
     margin-block: 0;
+  }
+
+  .conversation:has(> :is(.left-open, .banner)) > .log {
+    min-height: 1.25rem;
   }
 
   .left-open > .notice {
@@ -146,7 +159,7 @@
 }
 
 /* Below this it takes two lines or more. */
-@container conversation (max-width: 50rem) {
+@container conversation (max-width: 32rem) {
   .left-open .says {
     min-height: 2lh;
   }
@@ -167,6 +180,10 @@
   .conversation > .left-open {
     max-height: 33%;
     margin-inline: var(--space-4);
+  }
+
+  .left-open small > span {
+    display: none;
   }
 }
 

@@ -219,13 +219,14 @@ async fn another_device_of_whoever_named_a_key_reads_it_at_once_and_tells_the_ot
     let (key, step) = names::next_step(&owner.identity, log, &held);
     let mut change = channel("plans");
     names::seal_change(&mut change, &key, true);
-    let entry = moose_core::community::sign_naming_entry(
+    let entry = moose_core::community::sign_entry_with(
         &owner.identity,
         log.head_sequence + 1,
         Some(log.head_hash),
         now(),
         change,
         Some(step),
+        Vec::new(),
     );
     let mut raw = Client::login(&server, &owner).await.0;
     let head = raw.submit(entry).await.unwrap().sequence;
@@ -447,11 +448,11 @@ async fn told<const N: usize>(what: &str, apps: [&mut App; N], flag: impl Fn(&En
 /// Bob came before anyone wrote, by a link without the key.
 #[tokio::test]
 async fn names_are_written_anew_beside_a_friend_who_cannot_open_them_either() {
-    let (server, owner, mut before, general) = set_up(|_| ()).await;
-    let mut bob = App::joining(&server, &Person::new()).await;
-    let both = [&mut before, &mut bob];
-    run("Bob joined", both, |a| a.iter().all(|a| members(a) == 2)).await;
+    let (server, owner, before, general) = set_up(|_| ()).await;
+    // Gone before he comes, or it lets him in and tells him the names.
     drop(before);
+    let mut bob = App::joining(&server, &Person::new()).await;
+    run("Bob joined", [&mut bob], |[b]| members(b) == 2).await;
     let mut app = with_changed_keys(&server, &owner).await;
     told("in step", [&mut app, &mut bob], Engine::may_name_anew).await;
     assert!(members(&app) == 2);
@@ -662,6 +663,11 @@ async fn two_who_write_names_anew_at_once_read_each_others() {
     .await;
     write_anew(&mut app, renamed(general, "lobby"));
     write_anew(&mut bob, channel("plans"));
+    // The one that lands second does so before the first one's key is told:
+    // whoever has that by then names no other.
+    let head = app.head();
+    run("the first", [&mut app], |[a]| a.head() > head).await;
+    run("the second", [&mut bob], |[b]| shows(b, "plans")).await;
     run("both names", [&mut app, &mut bob], |[a, b]| {
         shows(a, "lobby") && shows(b, "plans") && a.head() == b.head()
     })
@@ -759,7 +765,6 @@ async fn a_key_the_log_never_names_keeps_nobody_from_writing_names_anew() {
     let packages = pb::PublishKeyPackages {
         packages: vec![own.key_package().unwrap()],
         last_resort: own.last_resort_key_package().unwrap(),
-        call: false,
     };
     let entry = raw.entry(&bob.identity, join(&bob, b"welcome")).await;
     let joins = pb::SubmitEntry {
@@ -955,13 +960,14 @@ async fn keys_that_parted_are_joined_for_whoever_comes_later() {
     for (by, mut change) in [(&owner, channel("plans")), (&bob, nickname)] {
         let (key, step) = names::next_step(&by.identity, &log, &held);
         names::seal_change(&mut change, &key, true);
-        let entry = moose_core::community::sign_naming_entry(
+        let entry = moose_core::community::sign_entry_with(
             &by.identity,
             log.head_sequence + 1,
             Some(log.head_hash),
             at,
             change,
             Some(step),
+            Vec::new(),
         );
         log.apply(&entry).unwrap();
         let mut raw = Client::login(&server, by).await.0;

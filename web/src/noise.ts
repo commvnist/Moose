@@ -4,6 +4,7 @@
 // cleaned audio, encrypted as any other.
 
 import type { AudioProcessorOptions, Track, TrackProcessor } from "livekit-client";
+import { keepAwake } from "./awake";
 import workletUrl from "./noiseWorklet.ts?worker&url";
 
 /// RNNoise works on 48 kHz audio; the browser resamples the microphone to
@@ -91,6 +92,7 @@ export class NoiseFilter implements TrackProcessor<Track.Kind.Audio, AudioProces
     this.processedTrack = out.stream.getAudioTracks()[0];
     // A context made outside a click may start suspended; the call was
     // joined from one, so resuming is allowed.
-    if (context.state === "suspended") await context.resume();
+    if (context.state !== "running") await context.resume();
+    keepAwake(context);
   }
 }

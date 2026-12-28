@@ -9,6 +9,9 @@
 // here, and all of them once somebody says to forget them, or takes an account
 // of this server off this device. Signing out at the old home can't reach them: another site's.
 
+import { mayOpen, mayStore, saysFull, tore } from "./disk";
+import { begun, turnOn } from "./turns";
+
 /// How long a try is told of. By then the person has signed in, or knows from
 /// the old home, which asks about a move it hears of and names the account.
 const KEPT_MS = 30 * 24 * 60 * 60 * 1000;
@@ -33,7 +36,8 @@ let unkept: MoveTry[] = [];
 
 /// Runs `use` on the table. Not `make`: null where there is none, which
 /// looking doesn't make.
-async function table<T>(make: boolean, use: (tries: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
+async function table<T>(make: boolean, mode: IDBTransactionMode, use: (tries: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
+  await (mode === "readonly" ? mayOpen() : mayStore());
   const db = await new Promise<IDBDatabase | null>((done, failed) => {
     const opening = indexedDB.open(DB, 1);
     let none = false;
@@ -49,11 +53,15 @@ async function table<T>(make: boolean, use: (tries: IDBObjectStore) => IDBReques
   });
   if (!db) return null;
   try {
+    const turn = await turnOn(DB);
     return await new Promise<T>((done, failed) => {
-      const tx = db.transaction(STORE, "readwrite", { durability: "strict" });
+      const tx = begun(turn, () => db.transaction(STORE, mode, { durability: "strict" }), failed);
       const asked = use(tx.objectStore(STORE));
       tx.oncomplete = () => done(asked.result);
-      tx.onabort = () => failed(tx.error);
+      tx.onabort = () => {
+        if (saysFull(tx.error)) tore();
+        failed(tx.error);
+      };
     });
   } finally {
     db.close();
@@ -63,7 +71,7 @@ async function table<T>(make: boolean, use: (tries: IDBObjectStore) => IDBReques
 /// Keeps a try that starts now. Resolves what `dropTry` takes.
 export async function noteTry(of: string, name: string, by: MoveTry["by"]): Promise<string> {
   const made: MoveTry = { id: crypto.randomUUID(), of, name, by, at: Date.now() };
-  await table(true, (tries) => tries.put(made)).catch((error: unknown) => {
+  await table(true, "readwrite", (tries) => tries.put(made)).catch((error: unknown) => {
     console.warn("moose: a try to move here isn't kept:", error);
     unkept.push(made);
   });
@@ -73,12 +81,12 @@ export async function noteTry(of: string, name: string, by: MoveTry["by"]): Prom
 /// The server refused that one.
 export async function dropTry(id: string): Promise<void> {
   unkept = unkept.filter((t) => t.id !== id);
-  await table(false, (tries) => tries.delete(id)).catch((error: unknown) => console.warn("moose: a refused try to move here is still kept:", error));
+  await table(false, "readwrite", (tries) => tries.delete(id)).catch((error: unknown) => console.warn("moose: a refused try to move here is still kept:", error));
 }
 
 /// Those kept, the last one first: all, or an account's alone.
 export async function moveTries(of?: string): Promise<MoveTry[]> {
-  const kept = await table(false, (tries) => tries.getAll() as IDBRequest<MoveTry[]>).catch((error: unknown) => {
+  const kept = await table(false, "readonly", (tries) => tries.getAll() as IDBRequest<MoveTry[]>).catch((error: unknown) => {
     console.warn("moose: the tries to move here can't be read:", error);
     return null;
   });
@@ -87,6 +95,7 @@ export async function moveTries(of?: string): Promise<MoveTry[]> {
   return [...(kept ?? []), ...unkept].filter((t) => lasts(t) && (of === undefined || t.of === of)).sort((a, b) => b.at - a.at);
 }
 
+const FORGET_MS = 3_000;
 /// All, or an account's alone.
 export async function forgetMoveTries(of?: string): Promise<void> {
   if (of !== undefined) {
@@ -97,9 +106,12 @@ export async function forgetMoveTries(of?: string): Promise<void> {
     }
   }
   unkept = [];
-  await new Promise<void>((done, failed) => {
+  const deleted = mayOpen().then(() => new Promise<void>((done, failed) => {
     const deleting = indexedDB.deleteDatabase(DB);
     deleting.onsuccess = deleting.onblocked = () => done();
     deleting.onerror = () => failed(deleting.error);
-  }).catch((error: unknown) => console.warn("moose: the tries to move here are still kept:", error));
+  }));
+  // Nobody is to wait for good for what holds it: it goes once that lets go.
+  const late = new Promise<never>((_, failed) => setTimeout(() => failed(new Error("It takes too long.")), FORGET_MS));
+  await Promise.race([deleted, late]).catch((error: unknown) => console.warn("moose: the tries to move here are still kept:", error));
 }

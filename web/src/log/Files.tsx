@@ -1,9 +1,10 @@
 // The files a message carries, in its row. Each has its whole room from the
 // start: nothing that happens to a file changes the height of its row.
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
 import { DownloadIcon, FileIcon, PlayIcon } from "../icons";
 import { fileName } from "../clean";
+import { NotPainted, useRoomToPaint, type Painted } from "../paint";
 import { UNKNOWN } from "../pictures";
 import { SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo } from "../protocol";
 import { fetchFile, openedNow, saveFile, sizeText, takeOpened, type FileRef } from "./opened";
@@ -12,26 +13,35 @@ import { fetchFile, openedNow, saveFile, sizeText, takeOpened, type FileRef } fr
 /// is only scrolled past costs nothing.
 const SETTLED = 120;
 
+/// Points of a video's picture: those of the largest screens. They are known
+/// once the video has begun to open, and may change while it plays.
+const VIDEO = 8192 * 4320;
+
 export function Attached({
-  file,
+  file: sent,
+  from,
   at,
   onOpen,
 }: {
+  /// Who sent it.
+  from: string;
   file: FileInfo;
   /// Unset for a file on its way.
   at: FileRef | null;
   /// Opens a picture over the whole window.
   onOpen: (at: FileRef) => void;
 }) {
-  if (shownInline(file.type, file.size)) return <Picture file={file} at={at} onOpen={onOpen} />;
+  const file = useMemo(() => ({ ...sent, name: fileName(sent.name) }), [sent]);
+  if (shownInline(file.type, file.size)) return <Picture file={file} from={from} at={at} onOpen={onOpen} />;
   if (at && (SOUND_TYPES.includes(file.type) || VIDEO_TYPES.includes(file.type))) return <Playable file={file} at={at} />;
-  return <FileCard file={file} at={at} />;
+  return <FileCard file={sent} at={at} />;
 }
 
-/// The picture at `at` once it is fetched, or what went wrong.
-export function useOpened(at: FileRef | null, wait = 0): { url: string | null; problem: string | null; again: () => void } {
-  const [url, setUrl] = useState(() => (at ? openedNow(at) : null));
-  const [problem, setProblem] = useState<string | null>(null);
+/// The picture at `at` once it is fetched, or what went wrong. `again` tries
+/// once more, where that can help.
+export function useOpened(at: FileRef | null, wait = 0): { painted: Painted | null; problem: string | null; again: (() => void) | null } {
+  const [painted, setPainted] = useState(() => (at ? openedNow(at) : null));
+  const [problem, setProblem] = useState<Error | null>(null);
   const [tries, setTries] = useState(0);
   useEffect(() => {
     if (!at) return;
@@ -40,12 +50,12 @@ export function useOpened(at: FileRef | null, wait = 0): { url: string | null; p
     const take = () => {
       const picture = takeOpened(at);
       release = picture.release;
-      picture.url.then(
-        (u) => live && setUrl(u),
-        (e: unknown) => live && setProblem(e instanceof Error ? e.message : String(e)),
+      picture.painted.then(
+        (p) => live && setPainted(p),
+        (e: unknown) => live && setProblem(e instanceof Error ? e : new Error(String(e))),
       );
     };
-    setUrl(openedNow(at));
+    setPainted(openedNow(at));
     setProblem(null);
     const timer = openedNow(at) || wait === 0 ? (take(), 0) : setTimeout(take, wait);
     return () => {
@@ -54,24 +64,38 @@ export function useOpened(at: FileRef | null, wait = 0): { url: string | null; p
       release();
     };
   }, [at?.where, at?.channel, at?.message, at?.index, wait, tries]);
-  return { url, problem, again: () => setTries((n) => n + 1) };
+  return { painted, problem: problem && problem.message, again: problem instanceof NotPainted ? null : () => setTries((n) => n + 1) };
 }
 
-function Picture({ file, at, onOpen }: { file: FileInfo; at: FileRef | null; onOpen: (at: FileRef) => void }) {
-  const { url, problem, again } = useOpened(at, SETTLED);
+function Picture({ file, from, at, onOpen }: { file: FileInfo; from: string; at: FileRef | null; onOpen: (at: FileRef) => void }) {
+  const { painted, problem, again } = useOpened(at, SETTLED);
   const [broken, setBroken] = useState(false);
+  const here = painted?.small ?? painted;
+  const box = useRef<HTMLElement>(null);
+  const hasRoom = useRoomToPaint(from, here && !broken ? here.points : null, box);
   const room = file.room ?? UNKNOWN;
   return (
-    <figure className="attachment picture" style={{ width: room.width, aspectRatio: `${room.width} / ${room.height}` }}>
-      {url && !broken ? (
+    <figure ref={box} className="attachment picture" style={{ width: room.width, aspectRatio: `${room.width} / ${room.height}` }}>
+      {painted && !broken && hasRoom ? (
         <button type="button" tabIndex={-1} className="picture-open" aria-label={`Open ${file.name}`} onClick={() => at && onOpen(at)}>
-          <img src={url} alt="" draggable={false} decoding="async" onError={() => setBroken(true)} />
+          <img src={here!.url} alt="" draggable={false} decoding="async" onError={() => setBroken(true)} />
         </button>
+      ) : painted && !broken ? (
+        <figcaption className="picture-failed">
+          <span className="muted">Not shown yet: the pictures around it are very large.</span>
+          <span className="row">
+            <button type="button" tabIndex={-1} aria-label={`Open ${file.name}`} onClick={() => at && onOpen(at)}>
+              Open
+            </button>
+            {at && <Download file={file} at={at} />}
+          </span>
+        </figcaption>
       ) : problem || broken ? (
         <figcaption className="picture-failed">
           <span className="muted">{broken ? "This picture can't be shown." : problem}</span>
+          {!again && <span className="file-name" title={file.name} dir="auto">{file.name}</span>}
           <span className="row">
-            {problem && (
+            {problem && again && (
               <button type="button" tabIndex={-1} onClick={again}>
                 Try again
               </button>
@@ -105,7 +129,7 @@ function useDownload(file: FileInfo, at: FileRef) {
     setBusy(true);
     setFailed(null);
     try {
-      await saveFile(await fetchFile(at), fileName(file.name));
+      await saveFile(await fetchFile(at), file.name);
     } catch (e) {
       setFailed(e instanceof Error ? e.message : String(e));
     } finally {
@@ -124,13 +148,14 @@ function Download({ file, at }: { file: FileInfo; at: FileRef }) {
   );
 }
 
-export function FileCard({ file, at }: { file: FileInfo; at: FileRef | null }) {
+export function FileCard({ file: sent, at }: { file: FileInfo; at: FileRef | null }) {
+  const file = { ...sent, name: fileName(sent.name) };
   const { busy, failed, download } = useDownload(file, at ?? { where: "", channel: 0, message: 0, index: 0 });
   return (
     <div className="attachment file">
       <FileIcon size={20} className="file-icon" />
       <div className="file-text">
-        <FileName name={fileName(file.name)} />
+        <FileName name={file.name} />
         <small className={failed ? "error" : "muted"}>{failed ?? (busy ? "Downloading…" : sizeText(file.size))}</small>
       </div>
       {at && (
@@ -154,16 +179,25 @@ export function FileCard({ file, at }: { file: FileInfo; at: FileRef | null }) {
 function Playable({ file, at }: { file: FileInfo; at: FileRef }) {
   const video = VIDEO_TYPES.includes(file.type);
   const [asked, setAsked] = useState(false);
-  const { url, problem, again } = useOpened(asked ? at : null);
+  const { painted, problem, again } = useOpened(asked ? at : null);
   const [broken, setBroken] = useState(false);
+  const [tooLarge, setTooLarge] = useState(false);
+  const measure = ({ currentTarget: v }: SyntheticEvent<HTMLVideoElement>) => {
+    if (v.videoWidth * v.videoHeight <= VIDEO) return;
+    // Nothing more of it is read.
+    v.removeAttribute("src");
+    v.load();
+    setTooLarge(true);
+    setBroken(true);
+  };
   if (!video) {
     return (
       <div className="playable">
         <FileCard file={file} at={at} />
-        {asked && url && !broken ? (
-          <audio className="sound" src={url} controls autoPlay tabIndex={-1} onError={() => setBroken(true)} aria-label={file.name} />
+        {asked && painted && !broken ? (
+          <audio className="sound" src={painted.url} controls autoPlay tabIndex={-1} onError={() => setBroken(true)} aria-label={file.name} />
         ) : (
-          <button type="button" tabIndex={-1} className="sound-play" onClick={() => (problem ? again() : setAsked(true))} disabled={(asked && !problem) || broken}>
+          <button type="button" tabIndex={-1} className="sound-play" onClick={() => (problem ? again?.() : setAsked(true))} disabled={(asked && !problem) || broken}>
             <PlayIcon size={16} />
             {broken ? "This sound can't be played here" : problem ? "Try again" : asked ? "Fetching…" : "Play"}
           </button>
@@ -175,19 +209,19 @@ function Playable({ file, at }: { file: FileInfo; at: FileRef }) {
   return (
     <div className="playable">
       <div className="attachment picture" style={{ width: room.width, aspectRatio: `${room.width} / ${room.height}` }}>
-        {asked && url && !broken ? (
-          <video src={url} controls autoPlay playsInline tabIndex={-1} onError={() => setBroken(true)} aria-label={file.name} />
+        {asked && painted && !broken ? (
+          <video src={painted.url} onLoadedMetadata={measure} onResize={measure} controls autoPlay playsInline tabIndex={-1} onError={() => setBroken(true)} aria-label={file.name} />
         ) : (
           <button
             type="button"
             tabIndex={-1}
             className="video-play"
-            onClick={() => (problem ? again() : setAsked(true))}
+            onClick={() => (problem ? again?.() : setAsked(true))}
             disabled={(asked && !problem) || broken}
             aria-label={`Play ${file.name}`}
           >
             <PlayIcon size={20} />
-            <span>{broken ? "Can't be played here" : problem ? "Try again" : asked ? "Fetching…" : `Play, ${sizeText(file.size)}`}</span>
+            <span>{tooLarge ? "Its picture is too large to play here" : broken ? "Can't be played here" : problem ? "Try again" : asked ? "Fetching…" : `Play, ${sizeText(file.size)}`}</span>
           </button>
         )}
       </div>

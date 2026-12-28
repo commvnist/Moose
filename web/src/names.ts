@@ -1,4 +1,4 @@
-import type { View } from "./protocol";
+import type { Member, View } from "./protocol";
 
 /// What a log shows for a name sealed under a key this device lacks
 /// (moose-core `names`).
@@ -57,6 +57,31 @@ export function withNames(link: string, view: View | null): string {
   if (!key || parts.length < 2 || parts.includes(key)) return link;
   return `${link}.${key}`;
 }
+
+/// What a member is called wherever they are named: with a word that their
+/// keys changed, that somebody else may be using their key or that their name
+/// isn't confirmed yet, where who writes as them isn't certain. The word stands outside the name, which
+/// is cut and compared with others' without it.
+export function shownName(m: Pick<Member, "name" | "nickname" | "keysChanged" | "keysTold">): string {
+  const name = m.nickname || m.name;
+  const word = doubtOf(m);
+  return word ? `${name} (${word})` : name;
+}
+
+/// That word; null for none.
+export function doubtOf(m: Pick<Member, "keysChanged" | "keysTold">): string | null {
+  if (m.keysChanged === "doubted") return "may be someone else";
+  // Nothing speaks against it: this one is no warning.
+  if (m.keysChanged === "unconfirmed") return "not confirmed yet";
+  return m.keysChanged === "unread" && !m.keysTold ? "keys changed" : null;
+}
+
+/// Whether somebody else may be using their key, also while that is looked into.
+export const isDoubted = ({ keysChanged }: Pick<Member, "keysChanged">): boolean => keysChanged === "doubted" || keysChanged === "checking";
+
+/// The identity of `m` as far as a check of theirs counts for what comes from
+/// them: not where somebody else may be using their key.
+export const checkedAs = (m: Pick<Member, "id" | "identity" | "keysChanged">): string => (isDoubted(m) ? m.id : m.identity);
 
 /// The name a device gave itself, for a sentence of the app's own: one line
 /// of at most 40 characters, with no quotes or marks that turn the direction

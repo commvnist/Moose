@@ -8,7 +8,7 @@ import { Setting } from "./Manage";
 import { majorityOf, sharedHome } from "./majority";
 import { useNotice } from "./notices";
 import { KeepsAsking } from "./HomeScreen";
-import { PasswordHint } from "./PasswordHint";
+import { NewPassword } from "./NewPassword";
 import type { Friend, HomeScreen, Screen } from "./protocol";
 import { laterFor } from "./savedKey";
 import { client } from "./session";
@@ -196,7 +196,6 @@ export function ChooseHelpers({ screen, home, recovery: given = "", onClose }: {
               A stolen phone that is still signed in can stop your friends from helping. It can also remove them after 7 days, if you're
               signed in nowhere else.
             </li>
-            <li>Friends whose app or server has a version before 0.16 can't help until it is updated.</li>
           </ul>
         </details>
         {ownServer && (
@@ -575,19 +574,7 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
     return (
       <form className="stack sign-in" onSubmit={(e) => void take(e)}>
         <p role="status">Your friends agreed. Choose a new password for {asking.address}. Every other device of yours is signed out.</p>
-        <label>
-          <span>New password</span>
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="At least 12 characters"
-            autoComplete="new-password"
-            aria-describedby="given-password-hint"
-            disabled={busy}
-          />
-          <PasswordHint id="given-password-hint" password={password} names={[asking.address]} />
-        </label>
+        <NewPassword hint="given-password-hint" value={password} onChange={setPassword} names={[asking.address]} disabled={busy} noSuggestion />
         {error && <Notice kind="error">{error}</Notice>}
         <button className="primary" type="submit" disabled={busy || !password}>
           {busy ? "Getting your account back…" : "Get my account back"}
@@ -715,20 +702,7 @@ function FinishBack({ home, onClose }: { home: HomeScreen; onClose: () => void }
         }}
       >
         <p>Your account gets new keys, and every other device is signed out. Choose the password you sign in with from now on.</p>
-        <label>
-          <span>Password</span>
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="At least 12 characters"
-            autoComplete="new-password"
-            aria-describedby="finish-password-hint"
-            disabled={busy}
-            data-autofocus
-          />
-          <PasswordHint id="finish-password-hint" password={password} names={[home.address]} />
-        </label>
+        <NewPassword label="Password" hint="finish-password-hint" value={password} onChange={setPassword} names={[home.address]} disabled={busy} autoFocus noSuggestion />
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd action="Finish" busy={busy && "Finishing…"} disabled={!password} onCancel={onClose} />
       </form>

@@ -2,10 +2,10 @@
 // name at the sidebar's foot and, on a phone, from your picture in the top
 // bar.
 
-import { useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { WorkerError } from "./client";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
-import { date, onDay, sentence, time, when } from "./dates";
+import { date, dayOf, onDay, sentence, time, when } from "./dates";
 import { CopyIcon, ScanQrCodeIcon, TrashIcon } from "./icons";
 import { ShortcutsList } from "./Keyboard";
 import { askToKeep, atRisk, canAsk, firefox, forgetsUnvisited } from "./keep";
@@ -21,8 +21,7 @@ import { NotificationSettings, unsubscribe } from "./notify";
 import { useWayIn } from "./WayIn";
 import { Cancelled, NoPrf, lockPasskeyPrf, lockSalt, makeLockPasskey, makePasskey, passkeysLikely } from "./passkey";
 import { passwordProblem } from "./password";
-import { PasswordHint } from "./PasswordHint";
-import { SuggestPassword } from "./SuggestPassword";
+import { NewPassword } from "./NewPassword";
 import { phoneMove } from "./phoneMove";
 import { phonePasskey } from "./phonePasskey";
 import { FingerprintLock } from "./phoneSettings";
@@ -30,7 +29,7 @@ import { PrivacySettings, type Part } from "./Privacy";
 import { ProfileSettings } from "./profiles";
 import type { HomeScreen, KeyStoreState, LockState, Request, Screen, ServerTab, SignedIn, SystemState } from "./protocol";
 import { client, profiles } from "./session";
-import { inApp, inPhoneApp } from "./system";
+import { damagedCopy, deleteCopy, inApp, inPhoneApp, type DamagedCopy } from "./system";
 import { StatusRow } from "./Status";
 import { useStrict } from "./Stricter";
 import { play, setSoundSettings, useSoundSettings } from "./sounds";
@@ -521,20 +520,7 @@ export function ChangeKeys({ onChanged, onClose }: { onChanged?: () => void; onC
         <Compared client={client} recovery={recovery} value={compared} disabled={busy} onChange={setCompared} />
         {needs?.password && (
           <>
-            <label>
-              <span>New password</span>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="At least 12 characters"
-                autoComplete="new-password"
-                aria-describedby="changed-password-hint"
-                disabled={busy}
-              />
-              <PasswordHint id="changed-password-hint" password={password} names={needs.names} />
-            </label>
-            <SuggestPassword password={password} names={needs.names} disabled={busy} onSuggest={setPassword} />
+            <NewPassword hint="changed-password-hint" value={password} onChange={setPassword} names={needs.names} disabled={busy} />
           </>
         )}
         {error && (
@@ -942,6 +928,84 @@ const COPY_OPENS_NOTHING = {
   now: "A copy of the app's files can't be opened without it.",
 };
 
+/// How soon the app is asked again whether there is a copy, where it couldn't
+/// tell.
+const COPY_AGAIN_MS = 3_000;
+
+/// The copy the app keeps of what was stored here, which no lock set since
+/// protects; null where there is none, or none is known of. `none`: there is
+/// none for certain, so that only then a lock is said to protect everything.
+export function useDamagedCopy() {
+  const [is, setIs] = useState<Awaited<ReturnType<typeof damagedCopy>>>("unknown");
+  const look = useCallback(() => damagedCopy().then(setIs), []);
+  useEffect(() => void look(), [look]);
+  useEffect(() => {
+    if (is !== "unknown") return;
+    const again = setInterval(() => void look(), COPY_AGAIN_MS);
+    return () => clearInterval(again);
+  }, [is, look]);
+  const copy = is === "unknown" ? null : is;
+  const none = is === null;
+  const remove = async () => {
+    const gone = await deleteCopy();
+    await look();
+    say(gone ? "The copy is deleted." : `The copy couldn't be deleted yet. ${APP} tries again each time it starts.`);
+  };
+  /// Asks first.
+  const offer = async () => {
+    const yes = await ask({
+      title: "Delete the copy?",
+      about: "Messages that were only on this device may be in it. Nobody can bring them back then.",
+      act: "Delete",
+      keep: "Keep it",
+    });
+    if (yes) await remove();
+  };
+  return { copy, none, remove, offer };
+}
+type Damaged = ReturnType<typeof useDamagedCopy>;
+
+/// Of which there is a copy, and why.
+function madeAfter({ made, healthy, going }: DamagedCopy): string {
+  const is = made ? `${APP} made a copy of what was stored here after ${healthy ? "this device was full" : "a damage"}, on ${dayOf(made / 1000)}.` : "";
+  const left = going ? `${made ? "Another" : `A copy ${APP} made of what was stored here`} was to be deleted and is still there. ${APP} tries again each time it starts.` : "";
+  return [is, left].filter(Boolean).join(" ");
+}
+
+/// In a form that changes how this device opens: that the copy isn't changed
+/// with it, and whether it is to go once that is stored.
+export function CopyToo({ copy, goes, busy, onGoes }: { copy: DamagedCopy; goes: boolean; busy: boolean; onGoes: (goes: boolean) => void }) {
+  return (
+    <>
+      <p className="muted">{madeAfter(copy)} What you set here doesn't protect that copy: it opens as this device did then.</p>
+      <label className="toggle">
+        <input type="checkbox" checked={goes} disabled={busy} onChange={(e) => onGoes(e.target.checked)} />
+        <span>
+          <strong>Delete that copy too</strong>
+          <small className="muted">Once this is saved. Messages that were only on this device may be in it, and nobody can bring them back then.</small>
+        </span>
+      </label>
+    </>
+  );
+}
+
+/// The same outside of it.
+function CopyHere({ damaged: { copy, offer } }: { damaged: Damaged }) {
+  if (!copy) return null;
+  return (
+    <Setting
+      name="Copy of what was stored here"
+      about={`${madeAfter(copy)} It opens as this device did then: a lock set or changed since doesn't protect it.${
+        copy.made ? ` It is deleted ${copy.until ? `after ${dayOf(copy.until / 1000)}` : "once your account has been open here for 30 days"}.` : ""
+      }`}
+    >
+      <button type="button" aria-label="Delete the copy of what was stored here…" onClick={() => void offer()}>
+        Delete…
+      </button>
+    </Setting>
+  );
+}
+
 /// What is true of any lock at first, for who wants to know.
 function Traces() {
   return (
@@ -972,11 +1036,12 @@ function Unfinished({ short }: { short: number | null }) {
 /// How a device opens whose key the system's key store keeps: with nothing
 /// asked, or its own PIN or password each time; and the ways left where the
 /// store is lost.
-function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: KeyStoreKind | null; onChanged: () => Promise<void> }) {
+function KeptDevice({ state, kind: told, damaged, onChanged }: { state: LockState; kind: KeyStoreKind | null; damaged: Damaged; onChanged: () => Promise<void> }) {
   const [mode, setMode] = useState<"set" | "ask" | "unask" | "remote" | "stop" | null>(null);
   const [current, setCurrent] = useState("");
   const [pin, setPin] = useState("");
   const [again, setAgain] = useState("");
+  const [goes, setGoes] = useState(false);
   const { busy, error, run } = useRun();
   const kind = told ?? likelyStore();
   const keeper = kind ? KEEPER[kind] : "your system";
@@ -987,14 +1052,19 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
     setCurrent("");
     setPin("");
     setAgain("");
+    setGoes(false);
   };
-  const send = (request: Request) =>
+  /// `then`: once it is stored.
+  const send = (request: Request, then?: () => unknown) =>
     run(async () => {
       await client.request(request);
+      if (goes) await damaged.remove();
       await onChanged();
       close();
+      void then?.();
     });
   const news = mode === "set" || mode === "ask";
+  const protects = news || (mode === "remote" && !state.remote);
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const proof = state.asks ? { current: { pin: current } } : {};
@@ -1035,6 +1105,7 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
       {news && (
         <NewPinFields name={state.pin ? `New ${field}` : upper(field)} {...{ pin, again, busy }} onPin={setPin} onAgain={setAgain} />
       )}
+      {protects && damaged.copy && <CopyToo copy={damaged.copy} goes={goes} busy={busy} onGoes={setGoes} />}
       {error && <Notice kind="error">{error}</Notice>}
       <FormEnd
         action={
@@ -1071,9 +1142,10 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
           : state.asks
             ? `What's stored here opens only with your PIN, and only while ${keeper} has its part of the key`
             : `${upper(keeper)} keeps the key to what's stored here`}
-        {alone && state.account ? " or your account password" : ""}.{state.short === undefined && ` ${COPY_OPENS_NOTHING.now}`}
+        {alone && state.account ? " or your account password" : ""}.{state.short === undefined && damaged.none && ` ${COPY_OPENS_NOTHING.now}`}
       </p>
       {state.short === undefined && <Traces />}
+      <CopyHere damaged={damaged} />
       <Setting
         name={state.asks ? `If you forget your ${own}` : `If ${keeper} can't open it`}
         about={
@@ -1101,7 +1173,7 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
           disabled={busy}
           onChange={() => {
             if (state.asks) setMode("unask");
-            else if (state.pin) void send({ op: "systemSet", pin: "keep", asks: true });
+            else if (state.pin) void send({ op: "systemSet", pin: "keep", asks: true }, () => damaged.copy && damaged.offer());
             else setMode("ask");
           }}
         />
@@ -1134,7 +1206,7 @@ function KeptDevice({ state, kind: told, onChanged }: { state: LockState; kind: 
 
 /// Why the system's key store doesn't keep this device's key yet, and what
 /// the person can do about it.
-function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; locked: boolean; onChanged: () => Promise<void> }) {
+function KeyStoreOffer({ system, locked, copied, onChanged }: { system: SystemState; locked: boolean; copied: boolean; onChanged: () => Promise<void> }) {
   const [asking, setAsking] = useState(false);
   const [typed, setTyped] = useState("");
   const { busy, error, run } = useRun();
@@ -1168,6 +1240,7 @@ function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; loc
       </form>
     );
   }
+  const then = copied ? "" : ` ${COPY_OPENS_NOTHING.then}`;
   const about: Record<Exclude<KeyStoreState, "used">, string> = {
     waits: `${upper(storage)} starts after you quit the app and open it again.`,
     none:
@@ -1182,8 +1255,8 @@ function KeyStoreOffer({ system, locked, onChanged }: { system: SystemState; loc
         ? `${upper(storage)} can't start yet: the app couldn't tell how much room this device has left. Update the app, or quit it and open it again.`
         : `${freeUp(system.short)} on this device to use ${storage}, then quit the app and open it again.`,
     signedOut: "Sign in to finish protecting what's stored here.",
-    password: `Enter your account password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
-    own: `Enter your device password once, and ${keeper} keeps the key to what's stored here. ${COPY_OPENS_NOTHING.then}`,
+    password: `Enter your account password once, and ${keeper} keeps the key to what's stored here.${then}`,
+    own: `Enter your device password once, and ${keeper} keeps the key to what's stored here.${then}`,
     noPassword: `Set a device password to use ${storage}. Your account has no password that could open this device otherwise.`,
   };
   if (state === "used") return null;
@@ -1255,6 +1328,8 @@ export function DeviceLock() {
   const [byPasskey, setByPasskey] = useState(false);
   // In the apps, how the system's key store and this device stand.
   const [system, setSystem] = useState<SystemState | null>(null);
+  const damaged = useDamagedCopy();
+  const [goes, setGoes] = useState(false);
   const read = async () => {
     if (inApp) setSystem(await client.request<SystemState | null>({ op: "systemState" }).catch(() => null));
     await client.request<LockState>({ op: "lockState" }).then(setState, () => setState(null));
@@ -1274,7 +1349,7 @@ export function DeviceLock() {
     return (
       <>
         {heading}
-        <KeptDevice state={state} kind={system.kind} onChanged={changed} />
+        <KeptDevice state={state} kind={system.kind} damaged={damaged} onChanged={changed} />
       </>
     );
   }
@@ -1291,7 +1366,9 @@ export function DeviceLock() {
     setAgain("");
     setError(null);
     setByPasskey(false);
+    setGoes(false);
   };
+  const protects = mode === "pin" || mode === "passkey" || mode === "removePasskey" || (mode === "remote" && !state.remote);
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (mode === "pin" && pin !== again) {
@@ -1325,6 +1402,7 @@ export function DeviceLock() {
         passkey,
         ...(mode === "remote" ? { remote: !state.remote } : {}),
       });
+      if (goes) await damaged.remove();
       await read();
       dispatchEvent(new Event(LOCK_CHANGED));
       close();
@@ -1377,6 +1455,7 @@ export function DeviceLock() {
       {mode === "pin" && (
         <NewPinFields name={state.pin ? "New PIN or password" : "PIN or password"} {...{ pin, again, busy }} onPin={setPin} onAgain={setAgain} />
       )}
+      {protects && damaged.copy && <CopyToo copy={damaged.copy} goes={goes} busy={busy} onGoes={setGoes} />}
       {error && (
         <Notice kind="error">{error}</Notice>
       )}
@@ -1416,7 +1495,8 @@ export function DeviceLock() {
   return (
     <>
       {heading}
-      {system && !mode && <KeyStoreOffer system={system} locked={locked} onChanged={read} />}
+      {system && !mode && <KeyStoreOffer system={system} locked={locked} copied={!damaged.none} onChanged={read} />}
+      {!mode && <CopyHere damaged={damaged} />}
       {form ??
         (locked ? (
           <>
@@ -1465,8 +1545,8 @@ export function DeviceLock() {
         ) : (
           <>
             <p className="muted">
-              Ask for a PIN, a password or a passkey each time the app opens. A copy of this device's files then can't
-              be opened without it.
+              Ask for a PIN, a password or a passkey each time the app opens.
+              {damaged.none && " A copy of this device's files then can't be opened without it."}
             </p>
             <Traces />
             {offered && (

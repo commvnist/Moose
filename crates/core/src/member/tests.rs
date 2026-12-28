@@ -66,18 +66,112 @@ fn every_device_derives_the_same_member_document_naming_nothing_of_the_identity(
 #[test]
 fn a_profile_shows_its_identity_only_for_the_member_key_it_names() {
     let laptop = SigningKey::generate();
-    let (identity, signed, ana) = identity_with(&[&laptop], &[]);
+    let (identity, _, ana) = identity_with(&[&laptop], &[]);
     let member = MemberKeys::generate();
-    let profile = profile(&identity, &signed, &member.key.public());
-    assert_eq!(open_profile(&profile, &member.key.public()).unwrap(), ana);
+    let key = member.key.public();
+    let profile = profile(&identity, &ana, &key);
+    assert_eq!(open_profile(&profile, &key).unwrap(), Profile::from(&ana));
     // Copied beside another member key, it names a key no one else holds.
     let other = MemberKeys::generate();
     assert!(open_profile(&profile, &other.key.public()).is_err());
-    // A binding signed by another identity is refused.
+    // One signed by another identity, or altered, is refused.
     let mallory = SigningKey::generate();
-    let forged = super::profile(&mallory, &signed, &member.key.public());
-    assert!(open_profile(&forged, &member.key.public()).is_err());
+    let forged = |sign: &dyn Fn(MemberBinding) -> Signed| {
+        let mut made = MemberProfile::decode(profile.as_slice()).unwrap();
+        let signed = made.binding.take().unwrap();
+        made.binding = Some(sign(MemberBinding::decode(signed.body.as_slice()).unwrap()));
+        open_profile(&made.encode_to_vec(), &key).is_ok()
+    };
+    let by =
+        |who: &SigningKey, b: MemberBinding| who.sign(Purpose::MemberBinding, b.encode_to_vec());
+    assert!(forged(&|b| by(&identity, b)));
+    assert!(!forged(&|b| by(&mallory, b)));
+    let signature = by(&identity, MemberBinding::default()).signature;
+    assert!(!forged(&|b| Signed {
+        body: b.encode_to_vec(),
+        signature: signature.clone(),
+    }));
     assert!(open_profile(b"not a profile", &member.key.public()).is_err());
+}
+
+/// Texts from before 0.18 stay in the history of a community, and what an
+/// app of then saved is read once.
+#[test]
+fn a_profile_that_holds_the_whole_document_is_still_read() {
+    let (identity, document, ana) = identity_with(&[&SigningKey::generate()], &[]);
+    let key = MemberKeys::generate().key.public();
+    let old = |by: &SigningKey| {
+        let binding = MemberBinding {
+            identity_key: by.public().to_vec(),
+            member_key: key.to_vec(),
+            ..Default::default()
+        };
+        MemberProfile {
+            identity_document: Some(document.clone()),
+            binding: Some(by.sign(Purpose::MemberBinding, binding.encode_to_vec())),
+        }
+        .encode_to_vec()
+    };
+    let read = open_profile(&old(&identity), &key).unwrap();
+    assert_eq!(read, Profile::from(&ana));
+    assert!(open_profile(&old(&SigningKey::generate()), &key).is_err());
+}
+
+/// It goes with every text, so it must not grow with an account.
+#[test]
+fn a_profile_is_as_short_for_many_devices_as_for_one() {
+    let size = |devices: usize| {
+        let devices: Vec<_> = (0..devices).map(|_| SigningKey::generate()).collect();
+        let devices: Vec<_> = devices.iter().collect();
+        let (identity, _, ana) = identity_with(&devices, &devices[1..]);
+        profile(&identity, &ana, &MemberKeys::generate().key.public()).len()
+    };
+    assert_eq!(size(1), size(20));
+    assert!(size(1) < 300, "{}", size(1));
+}
+
+/// The room every message has for who its sender is holds the longest name,
+/// address and certificate there can be.
+#[test]
+fn the_longest_profile_and_certificate_fit_the_room_of_a_message() {
+    let (identity, recovery) = (SigningKey::generate(), RecoveryKey::generate());
+    let host = [vec!["a".repeat(63); 3], vec!["b".repeat(61)]].concat();
+    let host = format!("{}:65535", host.join("."));
+    let content = DocumentContent {
+        recovery: recovery.public(),
+        address: Address::parse(&format!("{}@{host}", "n".repeat(32))).unwrap(),
+        display_name: "😀".repeat(MAX_NAME + 1),
+        devices: vec![],
+        revoked: vec![],
+        version: u64::MAX,
+    };
+    let document = verify_document(&sign_document(&identity, &content)).unwrap();
+    let member = MemberKeys::generate().key;
+    let key = member.public();
+    let profile = bound_profile(&identity, &document, &member);
+    let device = SigningKey::generate().public();
+    let lists = Some(vec![1; 48]);
+    let certificate = crate::identity::issue_own_certificate(
+        &identity,
+        device,
+        "Firefox on Windows",
+        u64::from(u32::MAX),
+        lists,
+    );
+    // And a text's profile key, each with the lengths before it.
+    let beside = certificate.encoded_len() + 3 + 34 + 2;
+    let room = in_room(&profile, beside);
+    assert_eq!(room.len() + beside, SENDER_BYTES);
+    // No more room than that takes.
+    let spare = SENDER_BYTES - beside - profile.len() - 2;
+    assert!(spare <= 8, "{spare}");
+    assert_eq!(out_of_room(&room), profile);
+    let shown = open_profile(out_of_room(&room), &key).unwrap();
+    assert_eq!(shown.display_name.chars().count(), MAX_NAME);
+    // Nobody's, and one that breaks off.
+    assert_eq!(in_room(&[], beside).len() + beside, SENDER_BYTES);
+    assert!(out_of_room(&in_room(&[], beside)).is_empty());
+    assert!(out_of_room(&[]).is_empty() && out_of_room(&room[..60]).is_empty());
 }
 
 #[test]
@@ -104,4 +198,57 @@ fn member_addresses_are_m_and_sixteen_base32_characters_at_member_invalid() {
     );
     assert_eq!(base32(&[0xff; 5]), "77777777");
     assert_eq!(base32(b"f"), "my");
+}
+
+/// What a member key's log entry holds, by hand: HKDF-SHA-256 and SHA-256 over
+/// the same bytes made these.
+#[test]
+fn a_member_keys_salt_and_commitment_are_these() {
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let (member, identity) = (
+        SigningKey::from_seed(&[7; 32]),
+        SigningKey::from_seed(&[9; 32]),
+    );
+    let salt = salt(&member);
+    assert_eq!(
+        hex(&salt),
+        "faeb8da3476ea8fae1ea3b09f8f8b0bec53a793672b2634e9d3ed97ca0a1674a"
+    );
+    assert_eq!(
+        hex(&commitment(&salt, &member.public(), &identity.public())),
+        "56503250c26a2e45a44c06e1d63bcd1fed6c9522291e3405f3d58109a6c40806"
+    );
+}
+
+#[test]
+fn a_commitment_opens_to_one_identity_behind_one_member_key_whatever_else_of_them_changes() {
+    let laptop = SigningKey::generate();
+    let (identity, _, ana) = identity_with(&[&laptop], &[]);
+    let member = MemberKeys::generate().key;
+    let key = member.public();
+    let bound = commitment(&salt(&member), &key, &identity.public());
+    let shown = |who: &SigningKey, document: &Document, member: &SigningKey| {
+        open_profile(&bound_profile(who, document, member), &member.public()).unwrap()
+    };
+    assert_eq!(shown(&identity, &ana, &member).salt, Some(salt(&member)));
+    assert!(shown(&identity, &ana, &member).opens(&bound, &key));
+    // At another home, by another name, with other devices and recovery key.
+    let elsewhere = DocumentContent {
+        recovery: RecoveryKey::generate().public(),
+        address: Address::parse("anna@there.example").unwrap(),
+        display_name: "Anna".into(),
+        devices: vec![],
+        revoked: vec![],
+        version: 9,
+    };
+    let moved = verify_document(&sign_document(&identity, &elsewhere)).unwrap();
+    assert!(shown(&identity, &moved, &member).opens(&bound, &key));
+    // Somebody else, or the same person in another community.
+    let (other, _, eve) = identity_with(&[&laptop], &[]);
+    assert!(!shown(&other, &eve, &member).opens(&bound, &key));
+    let there = MemberKeys::generate().key;
+    assert!(!shown(&identity, &ana, &there).opens(&bound, &there.public()));
+    // One that brings no salt, as before 0.18.
+    let before = open_profile(&profile(&identity, &ana, &key), &key).unwrap();
+    assert!(before.salt.is_none() && !before.opens(&bound, &key));
 }

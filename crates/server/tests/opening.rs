@@ -7,6 +7,7 @@
 mod app;
 mod common;
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use app::*;
@@ -43,7 +44,7 @@ fn view(channel: u64, allow: bool) -> Change {
 async fn with_plans() -> Plans {
     let (server, owner, mut owner_app, general) = set_up(|c| {
         c.group_mode = GroupMode::PerChannel;
-        // No LiveKit answers: a call's group needs only the settings.
+        // No LiveKit answers: a call's keys need only the settings.
         c.livekit = Some(moose_server::config::LiveKitConfig {
             public_url: "ws://127.0.0.1:9".into(),
             api_url: "http://127.0.0.1:9".into(),
@@ -137,6 +138,7 @@ async fn opening_a_channel_unseen_is_refused_and_passed_on_stops_no_one() {
     let community = bob_app.engine.community().unwrap();
     let hash = entry_hash(&opening);
     let relay = pb::Relay {
+        replaced: vec![],
         attester: bob.id().to_vec(),
         attestation: Some(sign_vouch(&bob.identity, community, head + 1, hash, now())),
     };
@@ -263,22 +265,23 @@ async fn what_waited_goes_on_once_the_owner_sets_who_sees_the_channel() {
     assert!(!p.mallory_app.heard("secret") && !p.bob_app.heard("secret"));
 }
 
-/// The keys `app` was given last for the call in `channel`, by whose they are.
-fn frame_keys(app: &App, channel: u64) -> Vec<(PublicKey, [u8; 16])> {
-    let given = app.events.iter().rev().find_map(|e| match e {
-        Event::CallKeys {
-            channel: c, keys, ..
-        } if *c == channel => Some(keys.iter().map(|k| (k.device, k.key)).collect()),
+/// The frame keys that `app` was given for the call in `channel`: its own, or
+/// those of others.
+fn frame_keys(app: &App, channel: u64, own: bool) -> BTreeSet<[u8; 16]> {
+    let me = app.engine.device_key();
+    let given = app.events.iter().filter_map(|e| match e {
+        Event::CallKeys { channel: c, puts } if *c == channel => Some(puts),
         _ => None,
     });
-    given.unwrap_or_default()
+    let of_whom = given.flatten().filter(|put| (put.device == me) == own);
+    of_whom.map(|put| put.key).collect()
 }
 
-/// The owner is alone in a call as somebody comes into it whom the server let
-/// in: they never have the key the owner speaks with, and the owner's app
-/// leaves within seconds.
+/// The owner is in a call as somebody comes into it whom the server let in:
+/// they never have a key the owner speaks with, which the owner's app says, and
+/// the call goes on. Once the owner lets them in, they hear each other.
 #[tokio::test]
-async fn a_call_is_left_once_somebody_a_server_let_in_joins_it() {
+async fn somebody_a_server_let_into_a_call_hears_nothing_until_the_owner_lets_them() {
     if !HOLDS_OPENED {
         return;
     }
@@ -306,28 +309,113 @@ async fn a_call_is_left_once_somebody_a_server_let_in_joins_it() {
     let (me, them) = (owner.engine.device_key(), mallory.engine.device_key());
     owner.engine.join_call(talks, "", owner.clock());
     owner.engine.call_room(talks, &[me], owner.clock());
-    run_for(Duration::from_secs(1), [&mut *owner, &mut *mallory]).await;
-    let mine = |app: &App| {
-        let mut keys = frame_keys(app, talks).into_iter();
-        keys.find(|(d, _)| *d == me).map(|(_, key)| key)
-    };
-    let spoken_with = mine(owner).unwrap();
+    run("the owner's key", [&mut *owner, &mut *mallory], |apps| {
+        !frame_keys(apps[0], talks, true).is_empty()
+    })
+    .await;
 
     mallory.engine.join_call(talks, "", mallory.clock());
     mallory
         .engine
         .call_room(talks, &[me, them], mallory.clock());
     owner.engine.call_room(talks, &[me, them], owner.clock());
-    let left = |app: &App| {
-        let left = |e: &Event| matches!(e, Event::CallLeft { channel, .. } if *channel == talks);
-        app.events.iter().any(left)
+    let hears = |app: &App, of: &App| {
+        let theirs = frame_keys(of, talks, true);
+        !frame_keys(app, talks, false).is_disjoint(&theirs)
     };
-    let began = std::time::Instant::now();
-    while !left(owner) && began.elapsed() < Duration::from_secs(20) {
-        run_for(Duration::from_millis(20), [&mut *owner, &mut *mallory]).await;
-        assert_ne!(mine(mallory), Some(spoken_with));
+    let shut_out = |app: &App| {
+        app.events.iter().rev().find_map(|e| match e {
+            Event::CallPeople { people, .. } => {
+                Some(people.iter().any(|p| p.device == them && p.shut_out))
+            }
+            _ => None,
+        })
+    };
+    for _ in 0..40 {
+        run_for(Duration::from_millis(200), [&mut *owner, &mut *mallory]).await;
+        assert!(!hears(mallory, owner));
     }
-    println!("left after {:?}: {}", began.elapsed(), left(owner));
-    assert!(left(owner), "still in the call with them");
-    assert!(began.elapsed() < Duration::from_secs(5));
+    let left = |e: &Event| matches!(e, Event::CallLeft { channel, .. } if *channel == talks);
+    assert!(!owner.events.iter().any(left));
+    assert_eq!(shut_out(owner), Some(true));
+
+    let mark = owner.engine.opening(talks).unwrap().mark();
+    owner.engine.send_anyway(talks, mark, owner.clock());
+    run(
+        "each hears the other",
+        [&mut *owner, &mut *mallory],
+        |[a, b]| hears(a, b) && hears(b, a),
+    )
+    .await;
+    assert_eq!(shut_out(owner), Some(false));
+}
+
+/// Whoever adds a device may do so at an entry of the log that is still on its
+/// way to that device, which then opens its welcome a moment too early: at one
+/// that brings the channel another reader, and at one that changes nothing
+/// there.
+#[tokio::test]
+async fn an_app_added_before_the_newest_entry_reaches_it_comes_in_once_it_does() {
+    let fetched = |app: &App| {
+        let fetches = |r: &&Request| matches!(r, Request::GetEntries(_));
+        app.sent.iter().filter(fetches).count()
+    };
+    for joins in [true, false] {
+        println!("the late entry is somebody's coming: {joins}");
+        let (server, owner, mut owner_app, general) = set_up(|_| ()).await;
+        let mut bob_app = App::joining(&server, &Person::new()).await;
+        // With no fetch of the log under way, which would bring the entry.
+        run("Bob joined", [&mut bob_app], |[bob]| {
+            bob.engine.community().is_some_and(|c| c.members.len() == 2)
+                && bob.sent.iter().any(|r| matches!(r, Request::GetCommits(_)))
+                && fetched(bob) == bob.fetched
+        })
+        .await;
+        let before = bob_app.head();
+        // Of a new reader the server tells him besides, and he fetches the log.
+        bob_app.late = |frame| match frame {
+            Frame::Response(r) => matches!(r.result, Some(Reply::Entries(_))),
+            Frame::Event(e) => matches!(e.event, Some(pb::event::Event::EntryAppended(_))),
+            _ => false,
+        };
+        let fetches = fetched(&bob_app);
+        let mut admin = Client::login(&server, &owner).await.0;
+        if joins {
+            let mut carol_app = App::joining(&server, &Person::new()).await;
+            run("Carol joined", [&mut carol_app], |[carol]| {
+                carol.head() > before
+            })
+            .await;
+        } else {
+            let entry = admin.entry(&owner.identity, invite(b"another")).await;
+            admin.submit(entry).await.unwrap();
+        }
+        // The owner's app was away for both, and adds him at the newest entry.
+        let asked = |app: &App| {
+            let welcome = |r: &Request| matches!(r, Request::GetWelcome(_));
+            app.sent.iter().any(welcome)
+        };
+        let both = [&mut owner_app, &mut bob_app];
+        run("the welcome", both, |[_, bob]| asked(bob)).await;
+        run_for(Duration::from_secs(1), [&mut owner_app, &mut bob_app]).await;
+        // It was let in by a change that names an entry it doesn't have.
+        let named = owner_app.sent.iter().filter_map(|r| match r {
+            Request::SubmitCommit(c) => Some(c.head_sequence),
+            _ => None,
+        });
+        assert!(named.max().unwrap() > before);
+        assert_eq!(bob_app.head(), before);
+        // Where he fetches it, all is looked at again with the answer.
+        assert_eq!(fetched(&bob_app) > fetches, joins);
+        let ready = |app: &App| {
+            let ready = |e: &Event| matches!(e, Event::ChannelReady { .. });
+            app.events.iter().any(ready)
+        };
+        assert!(!ready(&bob_app));
+
+        // By itself, before anybody writes.
+        bob_app.let_come();
+        run("Bob is in", [&mut bob_app], |[bob]| ready(bob)).await;
+        say(&mut owner_app, general, "hello", [&mut bob_app]).await;
+    }
 }

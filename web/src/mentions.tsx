@@ -4,9 +4,20 @@
 // composer shows "@Name" and sends the token; a message shows the name.
 
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { doubtOf, shownName } from "./names";
 import type { Member, Role } from "./protocol";
 
-const TOKEN = /<@&(\d+)>|<@([0-9a-f]{64})>|@(everyone|here)(?![\p{L}\p{N}_])/gu;
+/// `text` in small letters, for two spellings of one name to be the same: an
+/// accent may be part of its letter or stand behind it, and a Greek word ends
+/// in another small letter than it has within.
+const small = (text: string) => (/^[\0-\x7f]*$/.test(text) ? text.toLowerCase() : text.normalize("NFC").toLowerCase().normalize("NFC").replaceAll("ς", "σ"));
+
+const capital = (text: string) => text.slice(0, 1).toUpperCase() + text.slice(1);
+
+/// What follows "@everyone" or "@here" and makes it another word is told by the
+/// engine too (`has_word` in crates/client/src/mentions.rs): were the two not the
+/// same, one would wake everyone with nothing marked in the text.
+const TOKEN = /<@&(\d+)>|<@([0-9a-f]{64})>|@(everyone|here)(?![\p{Alphabetic}\p{N}_\u0300-\u036f])/gu;
 
 /// The names a text's mentions show, in order: "@Name" for a member or
 /// role, as written for @everyone and @here.
@@ -19,7 +30,7 @@ export function mentionNames(text: string, members: Map<string, Member>, roles: 
     }
     if (m[2] !== undefined) {
       const member = members.get(m[2]);
-      return member ? `@${member.nickname || member.name}` : "@someone";
+      return member ? `@${shownName(member)}` : "@someone";
     }
     return m[0];
   });
@@ -91,7 +102,12 @@ export interface MentionOption {
   /// Sent in its place.
   token: string;
   detail: string;
+  /// The name alone, where `shown` says more: it doesn't say who is meant.
+  bare?: string;
 }
+
+/// A name that says of whom it is, as the app itself does.
+const POSES = /\([^()]*@[^()]*\)|\(\s*role\s*\)/i;
 
 /// What may be mentioned here: members by name, roles that are
 /// mentionable (all of them for one who may mention everyone), and
@@ -102,12 +118,20 @@ export function mentionOptions(
   me: string | undefined,
   mayEveryone: boolean,
 ): MentionOption[] {
-  const options: MentionOption[] = members
-    .filter((m) => m.id !== me)
-    .map((m) => ({ shown: `@${m.nickname || m.name}`, token: `<@${m.id}>`, detail: (!m.nickname && m.unnamed) || m.address }));
-  for (const r of roles) {
-    if (!r.everyone && (r.mentionable || mayEveryone)) options.push({ shown: `@${r.name}`, token: `<@&${r.id}>`, detail: "Role" });
-  }
+  const named = members.filter((m) => m.id !== me).map((m) => ({ m, name: m.nickname || m.name }));
+  const theirs = roles.filter((r) => !r.everyone && (r.mentionable || mayEveryone));
+  const times = new Map<string, number>();
+  for (const { name } of [...named, ...theirs]) times.set(small(name), (times.get(small(name)) ?? 0) + 1);
+  // Where another's looks the same, or could be taken for what the app says of
+  // another, the text says which it is.
+  const which = (name: string, is: string, alike = false) =>
+    is && (alike || times.get(small(name))! > 1 || POSES.test(name.normalize("NFKC"))) ? { shown: `@${name} (${is})`, bare: `@${name}` } : { shown: `@${name}` };
+  const options: MentionOption[] = named.map(({ m, name }) => ({
+    ...which(name, m.address, m.alike),
+    token: `<@${m.id}>`,
+    detail: capital(doubtOf(m) ?? "") || (!m.nickname && m.unnamed) || m.address,
+  }));
+  for (const r of theirs) options.push({ ...which(r.name, "role"), token: `<@&${r.id}>`, detail: "Role" });
   if (mayEveryone) {
     options.push({ shown: "@everyone", token: "@everyone", detail: "Everyone who can see this channel" });
     options.push({ shown: "@here", token: "@here", detail: "Everyone online who can see this channel" });
@@ -118,25 +142,55 @@ export function mentionOptions(
 /// The "@" being typed before the caret, as its start and the text after it.
 function typing(draft: string, caret: number): { start: number; query: string } | null {
   const m = /(^|\s)@([^\s@<>]{0,32})$/u.exec(draft.slice(0, caret));
-  return m ? { start: caret - m[2].length - 1, query: m[2].toLowerCase() } : null;
+  return m ? { start: caret - m[2].length - 1, query: small(m[2]) } : null;
 }
 
+/// What would make a name before it another one.
+const LETTER = /^\p{Cf}*[\p{L}\p{M}\p{N}_]/u;
+/// An "@" that begins a name: not within a word or an address. An accent before
+/// it belongs to the letter it stands on; the marks that make an emoji of a
+/// sign, or a key of a digit, are part of no word.
+const BEGINS = /(?<![\p{L}\p{N}_@<](?:(?![\ufe0f\u20e3])\p{M})*)@/gu;
 const CODE = /(```[\s\S]*?```|`[^`\n]+`)/;
 
-/// The options by their small names, null where two share one, and the lengths
-/// of those, the longest first.
+/// The options by their small names, null for one that doesn't say who is
+/// meant, and the length of the longest.
 interface Table {
   names: Map<string, MentionOption | null>;
-  lengths: number[];
+  most: number;
 }
 
 function tableOf(options: MentionOption[]): Table {
   const names = new Map<string, MentionOption | null>();
   for (const o of options) {
-    const name = o.shown.toLowerCase();
+    const name = small(o.shown);
     names.set(name, names.has(name) ? null : o);
   }
-  return { names, lengths: [...new Set([...names.keys()].map((n) => n.length))].sort((a, b) => b - a) };
+  // In capitals a name with ı looks like the one with i.
+  for (const name of [...names.keys()]) if (name.includes("ı")) names.set(name.replaceAll("ı", "i"), null);
+  for (const { bare } of options) if (bare && !names.has(small(bare))) names.set(small(bare), null);
+  return { names, most: [...names.keys()].reduce((most, n) => Math.max(most, n.length), 0) };
+}
+
+const letters = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/// The option whose whole name `text` begins with, and how much of it that is.
+/// Read a letter at a time, each with all that belongs to it: only what looks
+/// like the name is it, and a small letter may be longer than its capital.
+function namedAt(text: string, { names, most }: Table): { option: MentionOption; length: number } | null {
+  // Written apart, an accent and its letter are longer than the two in one.
+  const near = text.slice(0, 4 * most + 40);
+  let low = "";
+  let found: { option: MentionOption | null; length: number } | null = null;
+  for (const { segment, index } of letters.segment(near)) {
+    low += small(segment);
+    if (low.length > most) break;
+    const option = names.get(low);
+    const length = index + segment.length;
+    // The longest wins: a shorter name that it begins with isn't meant.
+    if (option !== undefined && !(option && option.shown === option.token) && !LETTER.test(text.slice(length, length + 40))) found = { option, length };
+  }
+  return found?.option ? { option: found.option, length: found.length } : null;
 }
 
 /// Kept for as long as the options are: a draft is read at every key, and a
@@ -148,37 +202,60 @@ function kept(options: MentionOption[]): Table {
   return table;
 }
 
+/// Someone picked from the list, and where in the text the name stands.
+export interface Pick {
+  at: number;
+  shown: string;
+  token: string;
+}
+
+/// `picks` of the text `was`, once it is `now`: each where its name stands by
+/// then. One whose name was touched is none any more.
+export function picksIn(picks: Pick[], was: string, now: string): Pick[] {
+  if (was === now || picks.length === 0) return picks;
+  const most = Math.min(was.length, now.length);
+  let before = 0;
+  while (before < most && was[before] === now[before]) before += 1;
+  let after = 0;
+  while (after < most - before && was[was.length - 1 - after] === now[now.length - 1 - after]) after += 1;
+  const by = now.length - was.length;
+  return picks.flatMap((p) => {
+    if (p.at + p.shown.length <= before) return [p];
+    return p.at >= was.length - after ? [{ ...p, at: p.at + by }] : [];
+  });
+}
+
 /// `text` as sent: each "@Name" in it becomes its token. A name picked
-/// from the list is the one picked; one typed out is the only member or
-/// role of that name, in any case, and stays as typed where there are two.
-/// The longest name wins, so "@Ann Lee" isn't taken for "@Ann", and code
+/// from the list is the one picked, where it stands; one typed out is the only
+/// member or role of that name, in any case, and stays as typed where there are
+/// two. The longest name wins, so "@Ann Lee" isn't taken for "@Ann", and code
 /// stays as written.
-export function withTokens(text: string, picked: MentionOption[], options: MentionOption[]): string {
+export function withTokens(text: string, picks: Pick[], options: MentionOption[]): string {
   if (!text.includes("@")) return text;
-  const { names, lengths } = kept(options);
-  const own = new Map(picked.map((o) => [o.shown.toLowerCase(), o]));
-  const all = [...new Set([...lengths, ...[...own.keys()].map((n) => n.length)])].sort((a, b) => b - a);
+  const table = kept(options);
+  const own = new Map(picks.map((p) => [p.at, p]));
+  let begins = 0;
   return text
     .split(CODE)
     .map((part, i) => {
-      const low = part.toLowerCase();
-      // Code, or a letter whose small form is of another length, which
-      // would shift the rest.
-      if (i % 2 === 1 || low.length !== part.length) return part;
+      const at = begins;
+      begins += part.length;
+      // Code.
+      if (i % 2 === 1) return part;
       let out = "";
       let from = 0;
-      for (const m of part.matchAll(/(?<![\p{L}\p{N}_@<])@/gu)) {
+      for (const m of part.matchAll(BEGINS)) {
         if (m.index < from) continue;
-        for (const length of all) {
-          const end = m.index + length;
-          if (end > part.length) continue;
-          const name = low.slice(m.index, end);
-          const found = own.get(name) ?? names.get(name);
-          if (!found || found.shown === found.token || /^[\p{L}\p{N}_]/u.test(part.slice(end, end + 2))) continue;
-          out += part.slice(from, m.index) + found.token;
-          from = end;
-          break;
+        const pick = own.get(at + m.index);
+        if (pick && part.startsWith(pick.shown, m.index) && !LETTER.test(part.slice(m.index + pick.shown.length))) {
+          out += part.slice(from, m.index) + pick.token;
+          from = m.index + pick.shown.length;
+          continue;
         }
+        const named = namedAt(part.slice(m.index, m.index + 4 * table.most + 80), table);
+        if (!named) continue;
+        out += part.slice(from, m.index) + named.option.token;
+        from = m.index + named.length;
       }
       return out + part.slice(from);
     })
@@ -192,7 +269,9 @@ export function useMentions(draft: string, setDraft: (d: string) => void, option
   const [caret, setCaret] = useState(0);
   const [active, setActive] = useState(0);
   const [closed, setClosed] = useState<string | null>(null);
-  const [picked, setPicked] = useState<MentionOption[]>([]);
+  const [held, setHeld] = useState<{ text: string; picks: Pick[] }>({ text: draft, picks: [] });
+  const picks = picksIn(held.picks, held.text, draft);
+  if (held.text !== draft) setHeld({ text: draft, picks });
   /// Where the caret goes once a pick's draft is shown.
   const place = useRef<{ input: HTMLTextAreaElement; at: number } | null>(null);
   useLayoutEffect(() => {
@@ -204,8 +283,8 @@ export function useMentions(draft: string, setDraft: (d: string) => void, option
   const offered = useMemo(() => {
     if (!at) return [];
     return options
-      .filter((o) => o.shown.slice(1).toLowerCase().includes(at.query))
-      .sort((a, b) => Number(!a.shown.slice(1).toLowerCase().startsWith(at.query)) - Number(!b.shown.slice(1).toLowerCase().startsWith(at.query)))
+      .filter((o) => small(o.shown.slice(1)).includes(at.query))
+      .sort((a, b) => Number(!small(a.shown.slice(1)).startsWith(at.query)) - Number(!small(b.shown.slice(1)).startsWith(at.query)))
       .slice(0, 8);
   }, [at?.query, at?.start, options]);
   const open = offered.length > 0 && closed !== `${at?.start}:${draft}`;
@@ -217,7 +296,7 @@ export function useMentions(draft: string, setDraft: (d: string) => void, option
     const after = draft.slice(caret);
     const next = `${before}${o.shown} ${after}`;
     setDraft(next);
-    setPicked((p) => (p.some((x) => x.shown === o.shown) ? p : [...p, o]));
+    setHeld({ text: next, picks: [...picksIn(picks, draft, next), { at: at.start, shown: o.shown, token: o.token }] });
     const to = before.length + o.shown.length + 1;
     setCaret(to);
     setActive(0);
@@ -246,15 +325,34 @@ export function useMentions(draft: string, setDraft: (d: string) => void, option
     return false;
   }
 
-  const sent = (text: string) => withTokens(text, picked, options);
+  /// `text`: what is in the field, or that without the space around it.
+  const sent = (text: string) => {
+    const by = text === draft ? 0 : draft.length - draft.trimStart().length;
+    return withTokens(text, by ? picks.map((p) => ({ ...p, at: p.at - by })) : picks, options);
+  };
+
+  /// A sent text with each mention token it holds shown as its name.
+  const named = (text: string) => options.reduce((out, o) => (o.shown === o.token ? out : out.split(o.token).join(o.shown)), text);
 
   /// A sent text back as a draft, to edit it: each mention token it holds
   /// shown as its name, and counted as picked, so `sent` gives the tokens
   /// back.
   function restore(text: string): string {
-    const found = options.filter((o) => o.shown !== o.token && text.includes(o.token));
-    setPicked(found);
-    return found.reduce((out, o) => out.split(o.token).join(o.shown), text);
+    const by = new Map(options.map((o) => [o.token, o]));
+    const picks: Pick[] = [];
+    let out = "";
+    let from = 0;
+    for (const m of text.matchAll(TOKEN)) {
+      const o = by.get(m[0]);
+      if (!o || o.shown === o.token) continue;
+      out += text.slice(from, m.index);
+      picks.push({ at: out.length, shown: o.shown, token: o.token });
+      out += o.shown;
+      from = m.index + m[0].length;
+    }
+    out += text.slice(from);
+    setHeld({ text: out, picks });
+    return out;
   }
 
   return {
@@ -264,7 +362,8 @@ export function useMentions(draft: string, setDraft: (d: string) => void, option
     pick,
     onKey,
     sent,
-    reset: () => setPicked([]),
+    named,
+    reset: () => setHeld({ text: "", picks: [] }),
     restore,
     track: (input: HTMLTextAreaElement) => setCaret(input.selectionStart ?? input.value.length),
   };

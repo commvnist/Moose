@@ -102,7 +102,8 @@ export function DeletedRow({
   waiting: boolean;
   /// Its time was over.
   disappeared?: boolean;
-  replies: number;
+  /// How many replies its thread has, in words; empty for none.
+  replies: string;
   /// The one row the Tab key comes to.
   stop: boolean;
   onThread: (id: number) => void;
@@ -120,9 +121,9 @@ export function DeletedRow({
         <p className="muted" id={`message-${k}-said`}>
           {waiting ? "Waiting to delete. It goes for everyone once you're online." : disappeared ? DISAPPEARED : "Message deleted"}
         </p>
-        {replies > 0 && (
+        {replies && (
           <button type="button" tabIndex={-1} className="link replies" onClick={() => onThread(id)}>
-            {replies === 1 ? "1 reply" : `${replies} replies`}
+            {replies}
           </button>
         )}
       </div>

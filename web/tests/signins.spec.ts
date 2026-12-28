@@ -112,9 +112,9 @@ test("a home too busy to renew, or out of reach, leaves open whether the sign-in
   }
 });
 
-test("a home without renewal, as one gone back to 0.15.2, is asked once each time and ends nothing; with it again, renewal goes on", async () => {
+test("a home that can't renew for now is asked once each time and ends nothing; once it can, renewal goes on", async () => {
   let kept: SignInKept = { token: "first", at: Date.now() - 100 * DAY, renewed: Date.now() - 8 * DAY };
-  let status = 404;
+  let status = 503;
   const asked: string[] = [];
   const signIns = new SignIns({
     now: () => ({ token: kept.token, kept, device: "device" }),
@@ -129,7 +129,7 @@ test("a home without renewal, as one gone back to 0.15.2, is asked once each tim
     strict: () => false,
   });
   try {
-    for (status of [404, 405]) {
+    for (status of [503, 404]) {
       asked.length = 0;
       await signIns.tend();
       expect(asked).toEqual(["/v1/account/challenge"]);
@@ -137,7 +137,7 @@ test("a home without renewal, as one gone back to 0.15.2, is asked once each tim
       expect(asked.length).toBe(2);
       expect(kept.token).toBe("first");
       expect(signIns.over("first")).toBe(false);
-      expect(signIns.unsure("first")).toBe(false);
+      expect(signIns.unsure("first")).toBe(true);
     }
     status = 200;
     await signIns.tend();

@@ -183,6 +183,8 @@ export function SectionEnd({
   const frame = useContext(Frame);
   const tell = frame?.changed;
   useEffect(() => tell?.(changed), [tell, changed]);
+  // Read where the page is to start anew (client.ts): what is saved isn't lost.
+  useEffect(() => void document.getElementById(form)?.toggleAttribute("data-kept", !changed), [form, changed]);
   const on = changed && !!frame?.shown;
   // Its buttons gone, focus goes to the section they were for.
   useEffect(() => {

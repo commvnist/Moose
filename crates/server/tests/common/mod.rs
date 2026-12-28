@@ -3,7 +3,7 @@
 #![allow(dead_code, unused_imports)]
 
 pub use std::net::SocketAddr;
-pub use std::time::{SystemTime, UNIX_EPOCH};
+pub use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use futures_util::{SinkExt, StreamExt};
 pub use moose_core::address::Address;
@@ -163,6 +163,11 @@ async fn migrated_template() -> String {
     name
 }
 
+/// Takes migration 0410 and its indexes back out of a database, for a look at
+/// what they do.
+pub const BEFORE_0410: &str = "DROP INDEX key_packages_init_key, key_packages_leaf_key;
+     DELETE FROM _sqlx_migrations WHERE version IN (410, 411, 412)";
+
 impl TestServer {
     pub async fn start() -> Self {
         Self::start_on(fresh_database().await).await
@@ -220,6 +225,9 @@ impl TestServer {
         })
         .unwrap();
         config.media_dir = media_dir();
+        // On a busy machine a test may leave a connection unread for longer
+        // than the 2 minutes that apps have.
+        config.idle_timeout = std::time::Duration::from_secs(3600);
         configure(&mut config);
         // As one that ran until now, so that messages that disappear go when
         // a test says their time is over.
@@ -282,6 +290,20 @@ impl TestServer {
     }
 }
 
+/// The address of a server that ended, once whoever got its port meanwhile,
+/// as a connection of another test may, let go of it.
+async fn bound_again(addr: SocketAddr) -> tokio::net::TcpListener {
+    for _ in 0..100 {
+        match tokio::net::TcpListener::bind(addr).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            bound => return bound.unwrap(),
+        }
+    }
+    panic!("{addr} is still in use");
+}
+
 impl TestServer {
     /// Stops this server, its background work included, and starts
     /// another on the same database, address and settings, changed by
@@ -295,7 +317,7 @@ impl TestServer {
         // The link shown first goes on working.
         let shown = self.claim_token.take();
         drop(self);
-        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let listener = bound_again(addr).await;
         let mut server = Self::start_listening(listener, pool, |c| *c = config).await;
         server.claim_token = server.claim_token.take().or(shown);
         server
@@ -312,7 +334,7 @@ impl TestServer {
             ..config
         };
         drop(self);
-        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let listener = bound_again(addr).await;
         Self::start_listening(listener, pool, |c| *c = config).await
     }
 
@@ -428,14 +450,29 @@ impl Client {
         server: &TestServer,
         header: Option<(&'static str, &str)>,
     ) -> (Self, pb::Challenge) {
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::{Error, client::IntoClientRequest};
         let mut request = format!("ws://{}/v1/gateway", server.addr)
             .into_client_request()
             .unwrap();
         if let Some((name, value)) = header {
             request.headers_mut().insert(name, value.parse().unwrap());
         }
-        let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        let socket = loop {
+            // In a box, so that no caller's stack has to hold all of it.
+            let connects = Box::pin(tokio_tungstenite::connect_async(request.clone()));
+            match connects.await {
+                Ok((socket, _)) => break socket,
+                // A process that can't reach Valkey says so until it knows
+                // that no other serves the community. Apps come again too.
+                Err(Error::Http(refused))
+                    if refused.status() == 503 && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        };
         let mut client = Client {
             socket,
             next_id: 1,
@@ -682,6 +719,10 @@ impl Client {
     }
 }
 
+pub fn verified(document: &Signed) -> moose_core::identity::Document {
+    moose_core::identity::verify_document(document).unwrap()
+}
+
 pub fn code(e: &pb::Error) -> ErrorCode {
     ErrorCode::try_from(e.code).unwrap()
 }
@@ -722,6 +763,44 @@ pub async fn founded() -> (TestServer, Person, Client) {
 #[allow(dead_code)]
 pub async fn founded_per_channel() -> (TestServer, Person, Client) {
     founded_with(|c| c.group_mode = moose_core::encryption::GroupMode::PerChannel).await
+}
+
+/// Turns calls on. None answers there: only that there are calls counts.
+pub fn with_calls(config: &mut Config) {
+    config.livekit = Some(moose_server::config::LiveKitConfig {
+        public_url: "ws://127.0.0.1:9".into(),
+        api_url: "http://127.0.0.1:9".into(),
+        api_key: "moose".into(),
+        api_secret: "a-test-secret-of-at-least-32-chars".into(),
+    });
+}
+
+/// Has `client` tell these devices this of its keys in the call in `channel`.
+pub async fn tell_call_keys(
+    client: &mut Client,
+    channel: u64,
+    to: &[(&Person, &[u8])],
+) -> Result<pb::CallKeysSent, ErrorCode> {
+    let to = to.iter().map(|(person, message)| pb::CallKeysTo {
+        device: person.device.public().to_vec(),
+        message: message.to_vec(),
+    });
+    let to = to.collect();
+    let sent = client.request(Request::SendCallKeys(pb::SendCallKeys { channel, to }));
+    match sent.await {
+        Ok(Reply::CallKeysSent(sent)) => Ok(sent),
+        Ok(other) => panic!("unexpected reply {other:?}"),
+        Err(e) => Err(e.code()),
+    }
+}
+
+/// The next message of that kind that `client` hears within `wait`.
+pub async fn hear_call_keys(client: &mut Client, wait: Duration) -> Option<pb::CallKeysFrom> {
+    let next = client.event_where(|e| match e {
+        pb::event::Event::CallKeys(from) => Some(from),
+        _ => None,
+    });
+    tokio::time::timeout(wait, next).await.ok()
 }
 
 /// A founded server, configured by `configure`, with its owner signed in.
@@ -900,7 +979,7 @@ impl Log {
 pub async fn stored_traffic(server: &TestServer, space: u64, first_id: i64, tag: u8) {
     let pool = &server.pool;
     let space = space as i64;
-    sqlx::query("INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($1, 5, 2, 3, 0)")
+    sqlx::query("INSERT INTO groups (space, channel, epoch, head_sequence, start_epoch) VALUES ($1, 5, 3, 3, 0)")
         .bind(space)
         .execute(pool)
         .await
@@ -1089,13 +1168,13 @@ pub async fn start_group(client: &mut Client, owner: &Person, channel: u64) -> u
         .unwrap()
         .expect("the group needs a commit");
     let submit = pb::SubmitCommit {
+        unreadable_at: None,
         group: 0,
         channel,
         epoch: group.epoch(),
         commit: commit.commit,
         welcome: commit.welcome.unwrap_or_default(),
         head_sequence: readers.head.sequence,
-        call: false,
         tree: commit.tree.unwrap_or_default(),
     };
     let reply = client.request(Request::SubmitCommit(submit)).await.unwrap();

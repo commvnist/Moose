@@ -18,6 +18,7 @@ Non-goals: protecting a running, unlocked app (the key is in the worker's memory
 
 R1. **A copy opens nothing.** With a lock on, nothing in the profile opens the account or kept messages without the unlock (owner, 2026-12-15).
 - A device with a PIN lock: the IndexedDB databases hold no CryptoKey and no data sealed under a key derived without the PIN.
+- One exception, which Settings states as long as it applies: a copy the desktop app made of the storage after a damage or a full disk (`Mended`, see the self-hosting guide) keeps the lock the storage had when it was made, or none. A lock set or changed later doesn't seal it, and removing the device with remote wipe doesn't reach it. The Android app mends the same damages and makes no copy, as nobody could open one there. Where there is such a copy, each step that sets or changes a lock says so and offers to delete it, which happens once the new lock is stored; Settings offers the same at any time. It isn't deleted unasked, as it may hold the only copy of messages.
 
 R2. **A PIN or passphrase lock** on the website, the desktop app and the Android app, with one code path (owner: the PIN fallback, "platform agnostic").
 - Turned on in Settings with a PIN of at least 6 digits, or a passphrase of at least 8 characters; on the next start the app asks for it before connecting anywhere; a wrong one says "That PIN isn't right." and nothing opens; the right one shows the account, its servers and its kept messages.
@@ -85,9 +86,10 @@ In the `moose` database's `kv` store:
 | `account`, `signing-in`, `desk` (the last place) | sealed under `key` | deleted once re-keying ends |
 | `lock` | absent | `{v: 1, generation, ways, idle, server?, stale?, rekeying?}`, in the clear |
 | `account@2`, `signing-in@2`, `desk@2` | absent | sealed under `K` |
-| `drafts`, then `drafts@2` | what is written and not sent, messages on their way and those that failed to send included, with the identity that wrote it, sealed under `key` | sealed again under `K`, and the old one deleted, as the account is |
+| `drafts`, then `drafts@2` | what is written and not sent, messages on their way and those that failed to send included, with what sends their files again once those are uploaded (ids, keys and names, never what is in them), and the identity that wrote it, sealed under `key` | sealed again under `K`, and the old one deleted, as the account is |
 | `lock-auths@2` | absent | each way's `auth` with that way's salt (a proof is used only for the way whose salt it carries), and the last failure count seen, sealed under `K` |
 | `recovery-copy` | the copy of an unsaved recovery key, sealed under a key made of the device's own (below) | the same |
+| `threadsLooked`, `wentBack` | whether replies of deleted threads were looked for (true or false); after a repair in the desktop app, when its copy was made and whether the person read of it. In the clear: neither says anything of an account or a message | the same |
 
 - `ways`: a list of one or two of `{kind: "pin", salt, m, t, p, digits, wrap}` (`digits` true for a PIN, so the screen shows a number pad), `{kind: "passkey", credentialId, salt, wrap}`; or the single `{kind: "device", key, auth, wrap}`.
 - `server` (remote wipe on): `{id}` where `id` is 16 random bytes naming the share at the home, the site the app runs on (each way's `auth` is sent to open it). Each PIN or passkey way then also carries `shared`, the IV its wrap was sealed under the share with.
@@ -98,6 +100,7 @@ In the `moose` database's `kv` store:
 - `recovery-copy`: `{iv, sealed}`, AES-256-GCM under HKDF-SHA-256 of the account's `deviceSeed` with the label `moose.v1 recovery-copy`, so what opens it is in `account` and lies behind the lock with it: a locked device's files give nothing of it, not even to someone who knows the account's password, and a remote wipe closes it. It isn't sealed under `K`, as a lock set by a release that doesn't know the record would lose it. Within: the recovery key's public half, and the key itself sealed under a random key that OPAQUE's export key or the passkey's output unwraps; and which of the account's sign-ins that is (the SHA-256 of `wrap/password`, or the passkey's item). On a device without a lock, someone with its files has this one left to guess the password for, each guess with an answer of the home, which limits those by network. The home itself, with those files, needs no answer and can guess without limit, as it can for the vault it keeps. A release from before it leaves it alone; after a sign-out there it stays, sealed for good, until someone signs in there with a release that knows it.
 - `drafts`: one record, changed at most about once a second while something is written, and at once when it is emptied. As a message is sent, arrives or fails, it changes in the same write as `account`, or before it: whenever the app ends, the words are in it. It is the one record tabs change together (read, changed and written under the Web Lock `moose-drafts`), where each tab writes its own `account` over the others'; so a message on its way is in both, with the tab that sends it. That tab holds the lock `moose-tab-{id}`: once nobody does, the message wasn't sent. A release from before it (0.6.0) leaves it alone: after a first lock set there it no longer opens, and after a sign-out there it stays, sealed, until a release that knows it starts.
 - The history database's `meta` store keeps the same `generation`.
+- `stayed`: a number, unsealed; absent where nobody ever took a sign-out back. What is noted of this account's leaving lies outside the database (the browser's caches, `localStorage`, and in an app a file beside the databases), each note with the account's marks, a number above that of any before, and whether its home was still being asked or it was decided. A note counts only for the account it names and only above `stayed`, so a refused sign-out is over once this is written, wherever its note still lies. Limit: where a home refuses a sign-out while the disk takes neither this nor the removal of the notes, and the app is ended before either works, the next start takes it for one cut short and deletes what is here.
 
 Re-keying, at the first lock only (the old key is non-extractable and can't be wrapped):
 1. Make `K` and the wrap; with remote wipe on, store the share at the home (`PUT`) and seal the wrap again under it.
@@ -132,7 +135,7 @@ Repeats: `PUT` of the same body is the same row, with its count at 0; `open` wit
 
 ### Moving home
 
-The lock doesn't move along. Since 0.11 the app says so at the end of a move, "This device isn't locked here yet.", and offers to set it again, where the old server runs 0.11 too. The app runs on its home's site, and its data belongs to that site's origin, so a device keeps unlocking at the site it was locked on, whose row stays there, also once the account left behind is deleted. A removal or key change made at a new home reaches only shares the new home keeps: such a device's share stays at the old home (a move back after a key change deletes the old account's shares with its sessions). Turning remote wipe off, then on at the new home's site, moves it.
+The lock doesn't move along. The app says so at the end of a move, "This device isn't locked here yet.", and offers to set it again. The app runs on its home's site, and its data belongs to that site's origin, so a device keeps unlocking at the site it was locked on, whose row stays there, also once the account left behind is deleted. A removal or key change made at a new home reaches only shares the new home keeps: such a device's share stays at the old home (a move back after a key change deletes the old account's shares with its sessions). Turning remote wipe off, then on at the new home's site, moves it.
 
 ### The system's key store
 
@@ -173,7 +176,7 @@ it, unless the device is open by then.
 
 **After the store lost its secret,** the app says so and the person opens the device another way. The new secret then takes the old one's place in the same run. It doesn't wait for a second one, as the way that just opened the device stays: if the new secret is lost too, the person signs in once more and nothing else is lost.
 
-**Stopping.** "Stop using…" wraps `K` without the store, as releases up to 0.9.2 need it. The choice is noted before the lock changes, so that the app ending in between doesn't have the next start move the key back.
+**Stopping.** "Stop using…" wraps `K` without the store. The choice is noted before the lock changes, so that the app ending in between doesn't have the next start move the key back.
 
 **Where neither the device nor the vault has the `account` way's secret,** the
 store proves the device's word for a new one, which takes its place in both.

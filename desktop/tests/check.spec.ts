@@ -11,7 +11,7 @@ import { keys, release, serve, webFiles, type Change } from "./website.js";
 
 const signing = keys();
 const web = webFiles("0.10.0");
-const releases = { "0.10.0": release(signing, { version: "0.10.0", web, previous: "0.9.2" }), "0.9.2": release(signing, { version: "0.9.2", web: null }) };
+const releases = { "0.10.0": release(signing, { version: "0.10.0", web }) };
 /// What the server does to its replies, set by each test.
 let change: Change = () => undefined;
 let site: Awaited<ReturnType<typeof serve>>;

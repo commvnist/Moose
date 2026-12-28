@@ -429,7 +429,7 @@ pub fn entries() -> Seeds {
             1,
             Change::DeleteMessage(pb::DeleteMessage {
                 channel: i.general,
-                message_id: vec![1; 16],
+                message_id: 1i64.to_be_bytes().to_vec(),
             }),
         )],
     ));

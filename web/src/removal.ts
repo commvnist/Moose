@@ -3,7 +3,7 @@
 
 import type { Action, ChatMessage, Invite, RecentMessages, Removal, Removed, View } from "./protocol";
 
-type Kept = Pick<ChatMessage, "id" | "channel" | "sender" | "serverTime" | "reaction" | "edit" | "webhook">;
+type Kept = Pick<ChatMessage, "id" | "channel" | "sender" | "serverTime" | "reaction" | "edit" | "webhook" | "ref">;
 
 /// What the steps are taken with.
 export interface Hands {
@@ -116,7 +116,7 @@ export async function remove(hands: Hands, removal: Removal): Promise<Removed> {
   // Messages before the edits and reactions that only show with one.
   const messages = sent.filter((m) => !m.reaction && !m.edit);
   const others = sent.filter((m) => m.reaction || m.edit);
-  attempt([...messages, ...others].slice(0, MOST_DELETED).map((m) => ({ kind: "deleteMessage", channel: m.channel, id: m.id })));
+  attempt([...messages, ...others].slice(0, MOST_DELETED).map((m) => ({ kind: "deleteMessage", channel: m.channel, id: m.id, ...(m.ref ? { ref: m.ref } : {}) })));
   const { refused, waiting } = await hands.settled();
 
   const named = (m: Kept) => `${m.channel}:${m.id}`;

@@ -4,7 +4,7 @@
 
 import { memo, useContext, useRef, useState } from "react";
 import { canShareScreens } from "../call";
-import { same, WAY_ON, type CallEnd, type CallState } from "../callState";
+import { same, sameList, WAY_ON, type CallEnd, type CallParticipant, type CallState } from "../callState";
 import {
   CloseIcon,
   HeadphonesIcon,
@@ -21,11 +21,12 @@ import {
 import { CallAround, goOnAnyway, OpenedWords, remedyOf } from "../Opened";
 import { client } from "../session";
 import { orSay } from "../ui/Notice";
+import { listed } from "../Moderate";
 import { Popover } from "../ui/Popover";
 import { CallDevices } from "../VoiceSettings";
 import { hotkeyName, setVoiceSettings, useVoiceSettings } from "../voice";
 import { Connection, QualityBars } from "./CallPerson";
-import { calls, useCall, useRings } from "./live";
+import { calls, useCall, useNames, useRings } from "./live";
 import "../calls.css";
 
 /// The call without its people, whose changes the bar doesn't show.
@@ -40,13 +41,14 @@ const headOf = (call: CallState | null): Head | null => {
 const useHead = () => useCall((v) => headOf(v.call), (a, b) => a === b || (!!a && !!b && same(a, b)));
 const useMe = () => useCall((v) => v.call?.participants.find((p) => p.me));
 
+const isAway = (call: Head) => call.status === "reconnecting" || call.unanswered;
+
 /// The call's state in a word or two.
 function statusText(call: Head): string {
-  if (call.status === "reconnecting") return call.rejoin ? `Reconnecting… (try ${call.rejoin.attempt} of ${call.rejoin.of})` : "Reconnecting…";
+  if (isAway(call)) return call.rejoin ? `Reconnecting… (try ${call.rejoin.attempt} of ${call.rejoin.of})` : "Reconnecting…";
   if (call.calling === "calling") return "Calling…";
   if (call.calling === "unanswered") return "No answer yet";
   if (call.status === "connected" && !call.settling) return "Connected";
-  // With the call's keys still to come, no one is heard yet.
   return call.rejoined ? "Reconnecting…" : "Connecting…";
 }
 
@@ -66,51 +68,29 @@ function endText({ how, place }: CallEnd): string {
   }
 }
 
-/// How the engine begins to say that it left a call with someone let in
-/// against the rules (`LET_IN`, crates/client/src/call.rs).
-const LET_IN = /^You left the call: someone in it was let into this channel/;
-
-/// Left for someone let into the channel: who let them in, and the way on.
-/// In another place than the call's, what the engine said of it stands.
-function LeftForLetIn({ ended: { place, text } }: { ended: CallEnd }) {
+/// Someone was let into the channel against the community's rules: who by, that
+/// they don't hear this person, and the ways on.
+function LetIn({ call }: { call: Head }) {
   const around = useContext(CallAround);
-  const channel = around?.where === place.where ? around.channels.find((c) => c.id === place.channel) : undefined;
-  const opened = !!channel?.opened;
-  const remedy = opened ? remedyOf(channel, around!) : undefined;
-  // The call shows from the press on: with none to be seen, an update might
-  // reload the page before the server has answered.
-  const join = () => calls.join(place, null, opened ? () => goOnAnyway(client, channel) : undefined);
+  const channel = around?.where === call.where ? around.channels.find((c) => c.id === call.channel) : undefined;
+  if (!channel?.opened) return null;
+  const remedy = remedyOf(channel, around!);
   return (
-    <section className="call-bar ended" aria-label="Call">
-      <div className="call-words" role="alert">
-        <strong>You left the call</strong>
-        <small className="muted">{place.title}</small>
-        <small>
-          {opened ? (
-            <OpenedWords channel={channel} me={around!.me} nameOf={around!.nameOf} may={!!remedy} />
-          ) : channel ? (
-            "Someone in it shouldn't have been able to see this channel."
-          ) : (
-            text
-          )}
-        </small>
+    <div className="call-stopped">
+      <small>
+        <OpenedWords channel={channel} me={around!.me} nameOf={around!.nameOf} may={!!remedy} />
+      </small>
+      <div className="call-ways">
         {remedy && (
-          <button type="button" className="link" onClick={remedy.act}>
+          <button type="button" onClick={remedy.act}>
             {remedy.does}
           </button>
         )}
-      </div>
-      <div className="call-ways">
-        <button type="button" onClick={calls.dismiss}>
-          Close
+        <button type="button" onClick={() => orSay(goOnAnyway(client, channel))}>
+          Let them hear you
         </button>
-        {channel && (
-          <button type="button" className="primary" onPointerEnter={calls.warm} onClick={() => orSay(join())}>
-            {opened ? "Join anyway" : "Join again"}
-          </button>
-        )}
       </div>
-    </section>
+    </div>
   );
 }
 
@@ -240,23 +220,48 @@ export const CallControls = memo(function CallControls() {
   );
 });
 
+/// `names` as people say them, the rest counted where there are many.
+const some = (names: string[]) => listed(names.length > 3 ? [...names.slice(0, 2), `${names.length - 2} others`] : names);
+
+/// Whom this device can't hear, who may not hear it, and to whom its sound
+/// doesn't go. That passes by itself in most cases, so it is said quietly.
+function Unheard({ people }: { people: CallParticipant[] }) {
+  const known = useNames();
+  const of = (is: (p: CallParticipant) => boolean | undefined) => {
+    const names = people.filter(is).map((p) => (p.identity && known[p.identity]?.name) || "Someone");
+    return names.length > 0 ? some([...new Set(names)]) : null;
+  };
+  const [unheard, unhearing, shutOut] = [of((p) => p.unheard), of((p) => p.unhearing), of((p) => p.shutOut)];
+  return (
+    <span className="call-live" aria-live="polite">
+      {unheard && <small>You can't hear {unheard} yet.</small>}
+      {unhearing && <small>{unhearing} may not hear you yet.</small>}
+      {shutOut && <small>Your sound doesn't go to {shutOut}, who can't be in this call.</small>}
+    </span>
+  );
+}
+
 /// The call in words: its state, where it is, and what needs the person.
 export function CallWords() {
   const call = useHead();
   const error = useCall((v) => v.error);
   // A conversation's call, once the others left it.
   const alone = useCall(
-    ({ call: c }) => !!c && c.place.kind !== "community" && c.status === "connected" && !c.calling && !c.settling && c.participants.filter((p) => !p.leaving).length === 1,
+    ({ call: c }) => !!c && c.place.kind !== "community" && c.status === "connected" && !c.calling && !c.settling && c.participants.length === 1,
+  );
+  const unheard = useCall(
+    (v) => v.call?.participants.filter((p) => p.unheard || p.unhearing || p.shutOut) ?? [],
+    sameList,
   );
   const voice = useVoiceSettings();
   if (!call) return null;
   const ptt = voice.mode === "ptt" && call.canSpeak && !call.muted;
-  const here = call.status === "connected" && !call.settling;
+  const here = call.status === "connected" && !call.settling && !call.unanswered;
   const good = here && !call.calling;
   return (
     <div className="call-words">
       <div className="call-status-line">
-        <strong role="status" className={good ? "connected" : call.status === "reconnecting" || (call.settling && call.rejoined) ? "reconnecting" : undefined}>
+        <strong role="status" className={good ? "connected" : isAway(call) || (call.settling && call.rejoined) ? "reconnecting" : undefined}>
           {statusText(call)}
         </strong>
         <Devices />
@@ -282,6 +287,8 @@ export function CallWords() {
           {call.talking && " · sending"}
         </small>
       )}
+      {here && <Unheard people={unheard} />}
+      <LetIn call={call} />
       {call.encrypted === false && <small className="error">Someone in this call isn't encrypting what they send.</small>}
       {error && (
         <small className="error" role="alert">
@@ -303,7 +310,7 @@ export function CallWords() {
 function Weak({ saves }: { saves: boolean }) {
   return (
     <div className="call-stopped">
-      <small role="status">
+      <small>
         {`Your connection is weak, so you and the others may not hear each other well.${saves ? " Sending less data may help." : ""}`}
       </small>
       {saves && (
@@ -323,7 +330,7 @@ function Stopped({ camera, sharing }: { camera: boolean; sharing: boolean }) {
   return (
     <div className="call-stopped">
       <div className="call-stopped-words">
-        <small role="status">
+        <small>
           {`The call dropped, so ${camera && sharing ? "your camera is off and your screen isn't shared" : camera ? "your camera is off" : "your screen isn't shared"}.`}
         </small>
         <button type="button" className="icon-button small" aria-label="Close this message" title="Close" onClick={() => calls.leaveOff()}>
@@ -357,6 +364,5 @@ export function CallBar() {
       </section>
     );
   }
-  if (!ended || ended.place.test) return null;
-  return LET_IN.test(ended.text) ? <LeftForLetIn ended={ended} /> : <Ended ended={ended} />;
+  return ended && !ended.place.test ? <Ended ended={ended} /> : null;
 }

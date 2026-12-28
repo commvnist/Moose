@@ -15,11 +15,11 @@ import { Notice, say } from "./ui/Notice";
 import { useWayIn } from "./WayIn";
 
 export function Passkeys({ home, onClose }: { home: HomeScreen; onClose: () => void }) {
-  const [own, setOwn] = useState<OwnPasskeys | null | undefined>(undefined);
+  const [own, setOwn] = useState<OwnPasskeys | null>(null);
   const [canMake, setCanMake] = useState(false);
   const [step, setStep] = useState<{ remove: string } | { adding: string; passkey: MadePasskey } | null>(null);
   const { busy, error, run } = useRun();
-  const read = () => client.request<OwnPasskeys | null>({ op: "passkeys" }).then(setOwn);
+  const read = () => client.request<OwnPasskeys>({ op: "passkeys" }).then(setOwn);
   useEffect(() => {
     void run(read);
     void passkeysLikely().then((likely) => setCanMake(likely && (!inApp || !!phonePasskey)));
@@ -48,7 +48,6 @@ export function Passkeys({ home, onClose }: { home: HomeScreen; onClose: () => v
     <Dialog title="Passkeys" onClose={onClose}>
       <div className="stack">
         <p className="muted">A passkey signs you in with your phone, computer or security key, with nothing to type.</p>
-        {own === null && <p>Your server can't show your passkeys yet. Whoever runs it needs to update it.</p>}
         {own?.passkeys.length === 0 && <p>You have none.</p>}
         {!!own?.passkeys.length && (
           <ul className="people">

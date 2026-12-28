@@ -148,9 +148,20 @@ async fn messages_go_from_the_server_when_their_time_is_over_and_no_others() {
         .execute(&server.pool)
         .await
         .unwrap();
-    expiry::sweep(&server.app, now_seconds()).await.unwrap();
-    assert_eq!(stored(&server, timed.id).await, None);
-    assert_eq!(stored(&server, edit.id).await, None);
+    // The server's own first sweep, 5 s after its start, may have them in hand:
+    // this one then leaves them to it.
+    let from = std::time::Instant::now();
+    loop {
+        expiry::sweep(&server.app, now_seconds()).await.unwrap();
+        if stored(&server, timed.id).await.is_none()
+            && stored(&server, edit.id).await.is_none()
+            && stored(&server, root).await.unwrap().0.is_empty()
+        {
+            break;
+        }
+        assert!(from.elapsed().as_secs() < 60, "they are still there");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let left = [plain, older, keys].map(|id| {
         before
             .iter()
@@ -166,11 +177,13 @@ async fn messages_go_from_the_server_when_their_time_is_over_and_no_others() {
             .contains(&(root, Vec::new()))
     );
     assert_eq!(stored(&server, root).await.unwrap().0, Vec::<u8>::new());
-    let file: Option<i64> = sqlx::query_scalar("SELECT message FROM blobs")
+    // Its file goes with it.
+    server.app.media.sweep(now_seconds()).await.unwrap();
+    let files: i64 = sqlx::query_scalar("SELECT count(*) FROM blobs")
         .fetch_one(&server.pool)
         .await
         .unwrap();
-    assert_eq!(file, None, "its file is left to be deleted");
+    assert_eq!(files, 0);
 
     // An app that missed the answer sends it again: it isn't stored again.
     let again = sent(&mut a, &of(1, Some(DAY))).await.unwrap();
@@ -238,6 +251,188 @@ async fn a_clock_that_is_ahead_forgets_no_post_and_nothing_that_was_used() {
             assert_eq!(left, stays, "{table}, off for {off_for} s");
         }
     }
+}
+
+/// A server whose clock was last looked at `then`, on from `from` until
+/// `until`, by the clock it had.
+async fn runs(pool: &sqlx::PgPool, then: u64, from: u64, until: u64) {
+    let kept = format!(r#"{{"at":{then}}}"#);
+    moose_server::db::set_setting(pool, expiry::CLOCK, kept.as_bytes())
+        .await
+        .unwrap();
+    for now in (from..until).step_by(3_000).chain([until]) {
+        expiry::Clock::start(pool, now).await.unwrap();
+    }
+}
+
+/// What nobody could bring back waits for three days after a jump: a clock
+/// that is wrong for a night deletes no more than what disappears anyway.
+#[tokio::test]
+async fn a_clock_ahead_for_hours_deletes_only_what_people_count_on_going() {
+    const HOURS: u64 = 3_600;
+    const DAYS: u64 = 86_400;
+    let now = now_seconds();
+    // When it was last right, when the server went on, and for how long by
+    // that clock; then what is left once it starts now.
+    for (what, then, from, until, left) in [
+        (
+            "eight days ahead for five hours",
+            now - 5 * HOURS - 8 * DAYS,
+            now - 5 * HOURS,
+            now,
+            1,
+        ),
+        (
+            "set right again",
+            now - 6 * HOURS,
+            now - 6 * HOURS + 8 * DAYS,
+            now - 600 + 8 * DAYS,
+            0,
+        ),
+        (
+            "off for a month, and on for two days",
+            now - 32 * DAYS,
+            now - 2 * DAYS,
+            now,
+            1,
+        ),
+        (
+            "off for a month, and on for three days",
+            now - 33 * DAYS,
+            now - 3 * DAYS - 60,
+            now,
+            0,
+        ),
+    ] {
+        let (server, _, mut a, channel, epoch) = chat(true).await;
+        let text = pb::SendMessage {
+            channel,
+            epoch,
+            envelope: vec![1; 32],
+            disappears_after: Some(DAY),
+            ..Default::default()
+        };
+        let id = sent(&mut a, &text).await.unwrap().id;
+        sent(&mut a, &text).await.unwrap();
+        let pool = server.pool.clone();
+        server.stop().await;
+        for old in [
+            "UPDATE messages SET expires_at = 1 WHERE expires_at IS NOT NULL",
+            "INSERT INTO spent_tokens (hash, period) VALUES (sha256('spent'), 1)",
+            "INSERT INTO relay_nonces (nonce, until)
+             VALUES (substr(sha256('nonce'), 1, 16), to_timestamp(1))",
+            "INSERT INTO link_relays (id, created_at)
+             VALUES (substr(sha256('link'), 1, 16), to_timestamp(1))",
+        ] {
+            sqlx::query(old).execute(&pool).await.unwrap();
+        }
+        runs(&pool, then, from, until).await;
+        let server = TestServer::start_on(pool).await;
+        expiry::sweep(&server.app, now_seconds()).await.unwrap();
+        assert_eq!(stored(&server, id).await, None, "{what}");
+        // What the upkeep at the start left, or once more after it knew.
+        let server = server.restart().await;
+        for table in ["spent_tokens", "relay_nonces", "link_relays"] {
+            let count = format!("SELECT count(*) FROM {table}");
+            let there: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
+                .fetch_one(&server.pool)
+                .await
+                .unwrap();
+            assert_eq!(there, left, "{table}: {what}");
+        }
+        let said: String = sqlx::query_scalar(expiry::STATUS)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+        match left {
+            0 => assert_eq!(said, "ok", "{what}"),
+            _ => assert!(
+                said.starts_with("jumped by ")
+                    && said.contains(" days on ")
+                    && said.ends_with(" h"),
+                "{what}: {said}"
+            ),
+        }
+    }
+}
+
+/// What waited goes as soon as the wait is over, not up to an hour later: a
+/// machine that is on for less at a time would never come to it.
+#[tokio::test]
+async fn what_waited_for_the_clock_goes_once_the_wait_is_over() {
+    let pool = fresh_database().await;
+    moose_server::db::migrate(&pool).await.unwrap();
+    sqlx::query("INSERT INTO spent_tokens (hash, period) VALUES (sha256('spent'), 1)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let now = now_seconds();
+    let kept = format!(
+        r#"{{"at":{now},"rest":{{"by":7200,"on":{now},"ran":{}}}}}"#,
+        3 * 86_400 - 6
+    );
+    moose_server::db::set_setting(&pool, expiry::CLOCK, kept.as_bytes())
+        .await
+        .unwrap();
+    let server = TestServer::start_on(pool).await;
+    let there = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM spent_tokens")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(there().await, 1);
+    for _ in 0..200 {
+        if there().await == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("it waits for the next hour");
+}
+
+/// Also where the upkeep is under way as the wait ends: here it is held up
+/// for longer than was left.
+#[tokio::test]
+async fn what_waited_goes_once_the_upkeep_under_way_is_done() {
+    let pool = fresh_database().await;
+    moose_server::db::migrate(&pool).await.unwrap();
+    sqlx::query("INSERT INTO spent_tokens (hash, period) VALUES (sha256('spent'), 1)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let now = now_seconds();
+    let kept = format!(
+        r#"{{"at":{now},"rest":{{"by":7200,"on":{now},"ran":{}}}}}"#,
+        3 * 86_400 - 6
+    );
+    moose_server::db::set_setting(&pool, expiry::CLOCK, kept.as_bytes())
+        .await
+        .unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE webhook_posts IN SHARE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    // The start waits for the first upkeep.
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+        held.rollback().await.unwrap();
+    });
+    let server = TestServer::start_on(pool).await;
+    let there = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM spent_tokens")
+            .fetch_one(&server.pool)
+            .await
+            .unwrap()
+    };
+    for _ in 0..200 {
+        if there().await == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("it waits for the next hour");
 }
 
 /// Nor does one that is ahead when the server starts, whether it was off for
@@ -333,13 +528,19 @@ async fn noting_the_clock_changes_no_hold() {
         String::from_utf8(kept.unwrap().unwrap()).unwrap()
     };
     let now = now_seconds();
-    let held = |at: u64| format!(r#"{{"at":{at},"held_since":{now}}}"#);
-    moose_server::db::set_setting(&server.pool, expiry::CLOCK, held(now).as_bytes())
+    let hold = serde_json::json!({ "by": 9, "on": now, "ran": 0 });
+    let held = serde_json::json!({ "at": now, "disappearing": hold, "rest": hold }).to_string();
+    moose_server::db::set_setting(&server.pool, expiry::CLOCK, held.as_bytes())
         .await
         .unwrap();
     clock.note(&server.pool, now + 300).await.unwrap();
     let noted = kept().await;
-    assert_eq!(noted, held(now + 300));
+    let read: serde_json::Value = serde_json::from_str(&noted).unwrap();
+    assert_eq!(read["at"], now + 300);
+    assert_eq!(
+        (&read["disappearing"]["ran"], &read["rest"]["ran"]),
+        (&300.into(), &300.into())
+    );
     clock.note(&server.pool, now + 7 * 86_400).await.unwrap();
     assert_eq!(kept().await, noted, "a jump is kept as a look");
 }

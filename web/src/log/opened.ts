@@ -1,6 +1,8 @@
 // The files of messages on the page: fetching and opening them, keeping
 // those opened, and saving one to the device.
 
+import { NotPainted, shownUrl, type Painted } from "../paint";
+import { SOUND_TYPES, VIDEO_TYPES } from "../protocol";
 import { client } from "../session";
 import { say } from "../ui/Notice";
 
@@ -12,25 +14,29 @@ export interface FileRef {
   index: number;
 }
 
-/// Files opened, newest last: their object URLs, kept so a message shown
+/// Files opened, newest last: their addresses (paint.ts), kept so a message shown
 /// again doesn't fetch its picture again. Past `OPENED_MAX` or `OPENED_BYTES`,
 /// the oldest no picture shows and that has opened are let go.
 interface Opened {
-  url: Promise<string>;
+  painted: Promise<Painted>;
   /// Once it has opened, to show it with the row.
-  now: string | null;
+  now: Painted | null;
+  /// A picture that isn't painted: known, so that it isn't fetched again.
+  refused: boolean;
   users: number;
   /// Its bytes once opened, or null.
   size: number | null;
 }
 const opened = new Map<string, Opened>();
+/// Shown by a player, which is asked for: all else is a picture.
+const PLAYED = [...SOUND_TYPES, ...VIDEO_TYPES];
 const OPENED_MAX = 40;
 const OPENED_BYTES = 64_000_000;
 
 const nameOf = (at: FileRef) => `${at.where}|${at.channel}|${at.message}|${at.index}`;
 
-/// The URL of a picture already opened.
-export function openedNow(at: FileRef): string | null {
+/// A picture already opened.
+export function openedNow(at: FileRef): Painted | null {
   return opened.get(nameOf(at))?.now ?? null;
 }
 
@@ -38,8 +44,9 @@ export function fetchFile(at: FileRef): Promise<Blob> {
   return client.request<Blob>({ op: "openFile", where: at.where, channel: at.channel, message: at.message, index: at.index });
 }
 
-/// Takes the URL of a picture to show; `release` once it is no longer shown.
-export function takeOpened(at: FileRef): { url: Promise<string>; release(): void } {
+/// Takes a picture to show, a sound or a video; `release` once it is no longer
+/// shown. `painted` rejects with `NotPainted` for a picture that never will be.
+export function takeOpened(at: FileRef): { painted: Promise<Painted>; release(): void } {
   const key = nameOf(at);
   let entry = opened.get(key);
   if (entry) {
@@ -47,16 +54,20 @@ export function takeOpened(at: FileRef): { url: Promise<string>; release(): void
   } else {
     const made = fetchFile(at).then((b) => {
       fresh.size = b.size;
-      return URL.createObjectURL(b);
+      return PLAYED.includes(b.type) ? { url: URL.createObjectURL(b), points: 0 } : shownUrl(b, () => fresh.users > 0);
     });
-    const fresh: Opened = { url: made, now: null, users: 0, size: null };
+    const fresh: Opened = { painted: made, now: null, refused: false, users: 0, size: null };
     made.then(
-      (url) => {
-        fresh.now = url;
+      (painted) => {
+        fresh.now = painted;
         letGo();
       },
-      // A failure is tried again next time.
-      () => opened.get(key) === fresh && opened.delete(key),
+      (e: unknown) => {
+        fresh.refused = e instanceof NotPainted;
+        // A failure is tried again next time.
+        if (!fresh.refused && opened.get(key) === fresh) opened.delete(key);
+        letGo();
+      },
     );
     entry = fresh;
   }
@@ -65,7 +76,7 @@ export function takeOpened(at: FileRef): { url: Promise<string>; release(): void
   letGo();
   const taken = entry;
   return {
-    url: taken.url,
+    painted: taken.painted,
     release: () => {
       taken.users -= 1;
       letGo();
@@ -73,15 +84,20 @@ export function takeOpened(at: FileRef): { url: Promise<string>; release(): void
   };
 }
 
+function revoke({ url, small }: Painted) {
+  URL.revokeObjectURL(url);
+  if (small) URL.revokeObjectURL(small.url);
+}
+
 function letGo() {
   let bytes = 0;
   for (const e of opened.values()) bytes += e.size ?? 0;
   for (const [old, e] of opened) {
     if (opened.size <= OPENED_MAX && bytes <= OPENED_BYTES) break;
-    if (e.users > 0 || e.now === null) continue;
+    if (e.users > 0 || !(e.now || e.refused)) continue;
     opened.delete(old);
     bytes -= e.size ?? 0;
-    URL.revokeObjectURL(e.now);
+    if (e.now) revoke(e.now);
   }
 }
 
@@ -91,7 +107,7 @@ client.onNotice((n) => {
   for (const [key, e] of opened) {
     if (!key.startsWith(`${n.place}|`) || key.split("|").at(-2) !== `${n.message}`) continue;
     opened.delete(key);
-    void e.url.then((url) => URL.revokeObjectURL(url)).catch(() => {});
+    void e.painted.then(revoke).catch(() => {});
   }
 });
 

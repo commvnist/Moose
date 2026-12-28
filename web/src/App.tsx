@@ -10,7 +10,7 @@ import {
   type FormEvent,
 } from "react";
 import { flushSync } from "react-dom";
-import { ListsFrom, NewSignIns, NoPassword, PasskeysChanged, PasswordChanged, PasswordWaiting, useLockLeft } from "./AccountNotices";
+import { KeyTaken, ListsFrom, NewSignIns, NoPassword, PasskeysChanged, PasswordChanged, PasswordWaiting, useLockLeft } from "./AccountNotices";
 import { appServers } from "./appServers";
 import { BlockButton, BlockSetting, BlockedBanner, useBlocked } from "./Blocking";
 import { CallBar } from "./calls/CallBar";
@@ -21,21 +21,24 @@ import { Ringing } from "./calls/Ringing";
 import { useMuteKey, useTalkKey } from "./callHotkeys";
 import { seedSteps, useOnePane, usePlace } from "./steps";
 import { CommunityNotices, letBe, stillThereOf } from "./TakenOver";
+import { WentOn } from "./WentOn";
+import { slowmodeText } from "./slowmode";
 import { stepAtStart, useBack } from "./ui/back";
 import { headingIn } from "./ui/focus";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
+import { Leaving, onceLeft, useLeaving, useOnceLeft, useStays } from "./Leaving";
 import { useTitle } from "./title";
 import { APP } from "./name";
-import { isLoading, isUnread, lacksNames } from "./names";
+import { checkedAs, doubtOf, isDoubted, isLoading, isUnread, lacksNames } from "./names";
 import { GroupNameUnread, NamedAnew, NameHere, NamesUnread } from "./NamesAnew";
 import { CallAround, OpenedNotice, type Around } from "./Opened";
 import { awayLately, OwnerAwayNotice } from "./OwnerAway";
 import { passwordProblem } from "./password";
-import { PasswordHint } from "./PasswordHint";
-import { SuggestPassword } from "./SuggestPassword";
+import { NewPassword } from "./NewPassword";
 import { watchUse } from "./activity";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
-import { WorkerError } from "./client";
+import { cameAnew, WorkerError } from "./client";
+import { PRESSED, STAYS } from "./storageNames";
 import { client, profiles } from "./session";
 import { takeBack } from "./Deleting";
 import { DialogPart, ErrorBoundary, Part, Row, type Retry } from "./ErrorBoundary";
@@ -47,11 +50,12 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { useHeldOrder } from "./ui/heldOrder";
 import { useToday } from "./ui/today";
+import { useSeen } from "./ui/useSeen";
 import { useListsHere } from "./ui/listsHere";
 import { MoveTo, useMove } from "./ui/MoveTo";
 import { Notice, Told, orSay, quietly, say, wordsOf } from "./ui/Notice";
 import { NeedsOwner } from "./NeedsOwner";
-import { NoticeBar, NoticeDialogs } from "./NoticeBar";
+import { NoticeBar, NoticeDialogs, NoticeWhileWriting } from "./NoticeBar";
 import { useNoPasskeys } from "./noPasskeys";
 import { RecoveryNotices } from "./RecoveryNotices";
 import { AskFriends, HelperNotices, HelpSetting, HelpThem } from "./HelpFromFriends";
@@ -65,7 +69,7 @@ import {
   passkeysLikely,
   usePasskey,
 } from "./passkey";
-import { MachineNotices, useChangeLost } from "./MachineNotices";
+import { EditsWithout, MachineNotices, useChangeLost } from "./MachineNotices";
 import {
   CategorySettings,
   ChannelSettings,
@@ -76,7 +80,6 @@ import {
   RoleTag,
   act,
   can,
-  slowmodeText,
   takeOver,
   type Community,
   Setting,
@@ -109,15 +112,15 @@ import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from 
 import { FriendSetting } from "./Befriend";
 import { useRestartable } from "./restart";
 import { RepairMessages } from "./RepairMessages";
-import { ChangeKeys, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useRun } from "./Settings";
-import { time } from "./dates";
+import { ChangeKeys, CopyToo, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useDamagedCopy, useRun } from "./Settings";
+import { dayOf } from "./dates";
 import { InviteDialog } from "./Invites";
 import { LastSight, SetupCard } from "./Setup";
 import { keyHere } from "./recovery";
 import { useWayIn } from "./WayIn";
 import { ForgotPassword, ListsMissing, SignInRecovery } from "./SignIn";
 import { RemoveDialog, deleting, listed } from "./Moderate";
-import { ConversationTimer, DISAPPEARED, TimerDialog, TimerLine, TimerMark } from "./Disappearing";
+import { ConversationTimer, DISAPPEARED, TimerDialog, TimerLine } from "./Disappearing";
 import { ReportDialog, ReportsDialog } from "./Reports";
 import { WaitingDialog, waitingIn } from "./Waiting";
 import { FriendLinkHere, KeyDoubtNotices, YourFriendLink, openedLink, useBefriend } from "./KeyDoubts";
@@ -125,39 +128,40 @@ import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { P } from "./permissions";
 import type { MoveTry } from "./moveTries";
 import { moveUsed, sayMaking, sayUsed } from "./phoneMove";
-import { plain } from "./markdown";
-import type { Folding } from "./folding";
-import type { Shown } from "./rich";
+import { numberOf, type Shown } from "./rich";
 import { byId } from "./sorted";
 import { library, named } from "./emoji";
-import { answered } from "./drafts";
+import { ANSWERS_ANOTHER, answered, backTo, draftKey, keepDraft, keptDraft, store as storeDrafts } from "./drafts";
 import { Composer, type ComposerHandle, type Written } from "./log/Composer";
-import { deliver, forget, ownOf, useOwn, type Own } from "./log/own";
-import { FileCard } from "./log/Files";
-import { Asking, failureOf, NotSent, type RowActions } from "./log/MessageRow";
-import { LoneMessage, Messages, ownWords, webhookName, type Common, type Entry, type MessagesHandle } from "./log/Messages";
+import { deliver, forget, ownOf, useOwn, useOwnFiles, type Adding, type Own } from "./log/own";
+import { failureOf, type RowActions } from "./log/MessageRow";
+import { Posts } from "./log/Posts";
+import { LoneMessage, Messages, ownWords, webhookName, type Common, type Entry, type Fetching, type MessagesHandle, type ThreadNotes } from "./log/Messages";
 import type { FileRef } from "./log/opened";
 import { Listing } from "./log/listing";
 import { pendingShown, rowKey } from "./log/rows";
 import { Viewer } from "./log/Viewer";
 import { MentionOptions } from "./log/writing";
 import { AddFirst, PasteLink } from "./HomeScreen";
-import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, notingFirst } from "./keep";
+import { askToKeep, forgetHadAccount, forgetsUnvisited, hadAccount, noteAccount, noteDamaged, notingFirst, wasDamaged } from "./keep";
 import { arrivedWith, forgetDoor, openedAt } from "./arrive";
-import { stirred, whenQuiet } from "./quiet";
+import { Grouped, useNamed } from "./memberGroups";
+import { stirred } from "./quiet";
+import { AT_FIRST, Run, useTogether } from "./ui/LongList";
 import { INVITE_AGAIN_MS, isRefusedInvite, isToWait } from "./refusal";
 import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseFriendLink, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./links";
 import { JoinInApp, OfferApp, doorTo } from "./InApp";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
-import { inApp, useKeyStoreSlow } from "./system";
+import { damagedCopy, deleteCopy, inApp, inPhoneApp, openAnyway, useKeyStoreSlow } from "./system";
 import { forgetOldNames, useTypedName } from "./typedName";
 import { finger, NoFinger } from "./finger";
 import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
-import { pinned, refOf } from "./threads";
-import { nameExactly, nameInList, NameInList } from "./unnamed";
+import { holesIn, NEWEST } from "./ranges";
+import { pinned, refOf, repliesSaid } from "./threads";
+import { nameExactly, nameInList, NameInList, nameOf } from "./unnamed";
 import type {
   Admission,
   Badge,
@@ -167,6 +171,7 @@ import type {
   ConversationCall,
   ConversationTab,
   CustomEmoji,
+  Draft,
   Friend,
   HomeScreen,
   InitReply,
@@ -181,7 +186,7 @@ import type {
   Role,
   Screen,
   ServerTab,
-  StillThere,
+  TakenBack,
   ThreadRef,
   Verification,
   Webhook,
@@ -199,6 +204,22 @@ const INPUTS = ["pointerdown", "keydown", "wheel", "touchstart"];
 /// from its end. What is done in the Android app's window for a move, which
 /// lies over this page, counts as input here.
 const AWAY_MINUTES = 5;
+
+/// Lets the app start anew by itself after a full disk, but not in a call, and
+/// says so after it did.
+function useStartingAnew() {
+  const inCall = useRef(false);
+  inCall.current = useInCall();
+  useEffect(() => {
+    client.mayStartAnew = () => {
+      if (inCall.current) return false;
+      storeDrafts();
+      return true;
+    };
+    if (cameAnew) say("There is room on this device again, so the app started anew.");
+    return () => void (client.mayStartAnew = () => true);
+  }, []);
+}
 
 function useIdleLock() {
   const away = useStrict("lockAway");
@@ -267,10 +288,12 @@ function forgetLink() {
 
 /// A page shown while nobody is signed in here: in the apps with the way back
 /// to their first page, as a server typed or opened by mistake has no other.
-function SignedOut({ children }: { children: React.ReactNode }) {
+/// `saysLeaving`: the page itself says what isn't deleted yet.
+function SignedOut({ children, saysLeaving }: { children: React.ReactNode; saysLeaving?: boolean }) {
   return (
     <Centered>
       {children}
+      {!saysLeaving && <Leaving />}
       {appServers && (
         <button type="button" className="link" onClick={() => appServers!.show("")}>
           Use another server
@@ -287,8 +310,18 @@ export function App() {
   /// the account's sessions would run twice.
   const [going] = useState(() => (client.screen()?.home ? client.screen() : null));
   const [screen, setScreen] = useState(going);
+  useStartingAnew();
   const [failure, setFailure] = useState<Error | null>(null);
-  const [removed, setRemoved] = useState<{ keysChanged: boolean } | null>(null);
+  const [removed, setRemoved] = useState<{ keysChanged: boolean; copy: boolean } | null>(null);
+  const leaving = useLeaving();
+  const stays = useStays();
+  // It is said beside the page's own words while the app goes on with it.
+  const undeleted = failure instanceof WorkerError && /^(UNDELETED$|LEFT_)/.test(failure.code ?? "");
+  const [goesOn, setGoesOn] = useState(false);
+  if (undeleted && leaving && !goesOn) setGoesOn(true);
+  useEffect(() => {
+    if (goesOn && !leaving) location.reload();
+  }, [goesOn, leaving]);
   const [moved, setMoved] = useState(false);
   const [signup, setSignup] = useState<"closed" | "open" | "making">("closed");
   const [locked, setLocked] = useState<LockedInfo | null>(null);
@@ -298,6 +331,10 @@ export function App() {
   const [arrived, setArrived] = useState(false);
   // No account is here, and the person didn't take it away.
   const [lost, setLost] = useState(false);
+  /// Deleted at the person's word, as it couldn't be read.
+  const [erased, setErased] = useState(false);
+  /// Where a copy of it is kept.
+  const [copy, setCopy] = useState<Opened["copy"]>();
   // Whether the account is one kept from before this server was set up anew,
   // which a setup or invite link waits to know (null until then), and
   // whether the person went on to the app with it all the same.
@@ -309,40 +346,48 @@ export function App() {
   useNotifications(client, screen?.notify);
   useOpenedFor(client, screen);
 
+  const took = (r: Opened, erased = false) => {
+    setFailure(null);
+    if (r.kept) seedSteps(r.kept);
+    setErased(erased);
+    const gone = !r.account && (erased || (!!r.fresh && hadAccount()));
+    if (gone && r.damaged && !erased) noteDamaged();
+    setLost(gone);
+    setCopy(r.copy);
+    // Nothing is left to say at the next start.
+    if (erased) r.copy ? noteAccount() : forgetHadAccount();
+    setAccount(r.account);
+    setArrived(r.account);
+    if (!r.account) {
+      noPushes();
+      quietly(
+        client
+          .request<boolean>({ op: "signupOpen" })
+          .then((open) => setSignup((now) => (open && now === "closed" ? "open" : now))),
+      );
+    }
+  };
+
   useEffect(() => {
     forgetOldNames();
     const stop = client.onScreen((screen) => {
       stirred();
       setScreen(screen);
     });
-    const stopRemoved = client.onRemoved((keysChanged) => {
+    const stopRemoved = client.onRemoved((keysChanged, copy) => {
       void clearBrowser();
-      setRemoved({ keysChanged });
+      setRemoved({ keysChanged, copy });
       setAccount(false);
       setScreen(null);
     });
-    const start = going ? Promise.resolve<InitReply>({ account: true }) : client.open<InitReply>({ op: "init", step: stepAtStart() }, setFailure);
+    const start = going ? Promise.resolve<InitReply>({ account: true }) : client.open<InitReply>({ op: "init", step: stepAtStart(), stays: saidStays() }, setFailure);
     start
       .then((r) => {
+        if (!("locked" in r)) return took(r);
         setFailure(null);
-        if ("locked" in r) {
-          setLocked(r.locked);
-          return;
-        }
-        if (r.kept) seedSteps(r.kept);
-        setLost(!r.account && !!r.fresh && hadAccount());
-        setAccount(r.account);
-        setArrived(r.account);
-        if (!r.account) {
-          noPushes();
-          quietly(
-            client
-              .request<boolean>({ op: "signupOpen" })
-              .then((open) => setSignup((now) => (open && now === "closed" ? "open" : now))),
-          );
-        }
+        setLocked(r.locked);
       })
-      .catch(setFailure);
+      .catch((error: Error) => setFailure(error));
     return () => {
       stop();
       stopRemoved();
@@ -365,24 +410,35 @@ export function App() {
   }, [arrived, here]);
 
   if (removed) {
+    // There are no copies on a phone, whatever failed there. Where one is left,
+    // they are to quit the app for it, which waits while the page has to stay.
+    const copyLeft = removed.copy && !inPhoneApp;
     return (
-      <SignedOut>
+      <SignedOut saysLeaving>
         <Logo />
         {removed.keysChanged ? (
           <>
-            <h1>Your account's keys were changed on another device.</h1>
+            <h1>Your account's keys were changed.</h1>
             <p className="muted">
-              Nothing of your account is kept on this device now. To use it here again, sign in with your new{" "}
-              {inApp ? "password, or from a signed-in device" : "passkey or password"}.
+              This device still had the old ones, so what was stored here {leaving ? "is to be deleted" : "is deleted"}: your messages on this device
+              {copyLeft || inPhoneApp || leaving ? "" : `, and any copy ${APP} kept of them after a damage`}.
+            </p>
+            <Leaving />
+            {copyLeft && !stays && <CopyLeft />}
+            <p className="muted">
+              To use your account here again, sign in with your new {inApp ? "password, or from a signed-in device" : "passkey or password"}. Your
+              communities, friends and conversations come back. Messages that were only on this device can't be brought back.
             </p>
           </>
         ) : (
           <>
             <h1>This device was removed from your account.</h1>
-            <p className="muted">Nothing of your account is kept on it now. To use it again, sign in.</p>
+            <p className="muted">{leaving ? "What was stored here is to be deleted." : copyLeft ? "What was stored here is deleted." : "Nothing of your account is kept on it now."} To use it again, sign in.</p>
+            <Leaving />
+            {copyLeft && !stays && <CopyLeft />}
           </>
         )}
-        <button className="primary" onClick={() => location.reload()}>
+        <button className="primary" disabled={stays} onClick={() => location.reload()}>
           Sign in
         </button>
       </SignedOut>
@@ -393,6 +449,10 @@ export function App() {
     return (
       <Unlock
         locked={locked}
+        onUnread={(error) => {
+          setLocked(null);
+          setFailure(error);
+        }}
         onOpen={(opened) => {
           setLocked(null);
           setAccount(opened);
@@ -402,15 +462,85 @@ export function App() {
     );
   }
 
+  if (failure instanceof WorkerError && failure.code === "UNREAD") return <Unread why={failure.message} onErased={(r) => took(r, true)} />;
   if (failure) {
+    const code = failure instanceof WorkerError ? failure.code : undefined;
+    const full = /(^|_)FULL$/.test(code ?? "");
     return (
-      <SignedOut>
+      <SignedOut saysLeaving>
         <Logo />
-        <h1>{failure instanceof WorkerError && failure.code === "FULL" ? "This device is out of space" : "Something went wrong"}</h1>
-        <p className="muted">{failure.message}</p>
-        <button className="primary" onClick={() => location.reload()}>
+        <h1>
+          {full && !undeleted
+            ? "This device is out of space"
+            : code === "IN_USE"
+              ? `What ${APP} stored here is still in use`
+              : code === "MEND_UNREAD"
+                ? `What ${APP} stored here couldn't be read`
+                : code === "UNSURE" || code === "LEAVING"
+                  ? "Your account isn't opened yet"
+                  : undeleted
+                    ? `What ${APP} stored here isn't deleted yet`
+                    : "Something went wrong"}
+        </h1>
+        {goesOn ? <Leaving /> : <p className="muted">{failure.message}</p>}
+        {code === "IN_USE" && triedAgain && (
+          <p className="error" role="alert">
+            Still in use. Reloading alone doesn't help while something has it open.
+          </p>
+        )}
+        {code === "MEND_UNREAD" && triedAgain && (
+          <p className="error" role="alert">
+            It still can't be read.
+          </p>
+        )}
+        <button
+          className="primary"
+          disabled={stays}
+          onClick={() => {
+            noteReload();
+            location.reload();
+          }}
+        >
           Reload
         </button>
+        {full && <CopyInTheWay />}
+        {code === "UNSURE" && (
+          <>
+            <p className="muted">If that doesn't help and you didn't sign out here, you can open your account.</p>
+            <button
+              type="button"
+              className="link"
+              onClick={() => {
+                sayStays();
+                location.reload();
+              }}
+            >
+              I didn't sign out: open it
+            </button>
+          </>
+        )}
+        {(code === "LEFT_IN_USE" || code === "LEFT_UNREAD" || code === "LEFT_MEND_FULL") && (
+          <>
+            <p className="muted">
+              {full ? "If you can't free that much" : "If that doesn't help"}, {APP} can delete it without mending what is damaged first.
+            </p>
+            <button type="button" className="link" onClick={() => void openAnyway().then(() => location.reload())}>
+              Delete it all the same
+            </button>
+          </>
+        )}
+        {(code === "IN_USE" || code === "MEND_UNREAD" || code === "MEND_FULL") && (
+          <>
+            <p className="muted">
+              {full ? "If you can't free that much" : "If that doesn't help"}, you can open it as it is.{" "}
+              {!full && !inPhoneApp && `${APP} keeps a copy first if it can. `}What is stored here may then be deleted, with every
+              message that is only on this device. You'd then need your password, passkey or recovery key to sign in again.
+            </p>
+            <button type="button" className="link" onClick={() => void openAnyway().then(() => location.reload())}>
+              Open it as it is
+            </button>
+          </>
+        )}
       </SignedOut>
     );
   }
@@ -426,6 +556,8 @@ export function App() {
   if (!account && lost) {
     return (
       <Lost
+        copy={copy}
+        erased={erased}
         onDone={() => {
           setLost(false);
           setArrived(true);
@@ -610,18 +742,255 @@ export function App() {
   );
 }
 
-/// In place of the first page, where this device had an account and what the
-/// app stored is gone: what happened, and the ways back in.
-function Lost({ onDone, onWithout }: { onDone: () => void; onWithout: () => void }) {
+/// Whether this page was loaded as the person pressed "Reload" on one that
+/// said something was wrong: then the same again is no answer.
+const triedAgain = (() => {
+  try {
+    const was = sessionStorage.getItem(PRESSED) !== null;
+    sessionStorage.removeItem(PRESSED);
+    return was;
+  } catch {
+    return false;
+  }
+})();
+function noteReload() {
+  try {
+    sessionStorage.setItem(PRESSED, "1");
+  } catch {
+    // It only says less.
+  }
+}
+
+/// Whether the person said just before this start that they didn't sign out.
+function saidStays(): boolean {
+  try {
+    const said = sessionStorage.getItem(STAYS) !== null;
+    sessionStorage.removeItem(STAYS);
+    return said;
+  } catch {
+    return false;
+  }
+}
+function sayStays() {
+  try {
+    sessionStorage.setItem(STAYS, "1");
+  } catch {
+    // The next start asks again.
+  }
+}
+
+/// In place of the first page, where the account stored here can't be read:
+/// `why`, and what helps. Nothing is deleted but at the person's word.
+function Unread({ why, onErased }: { why: string; onErased: (r: Opened) => void }) {
+  const [asked, setAsked] = useState(false);
+  const { busy: runs, error, run } = useRun();
+  const [waits, waitForIt] = useOnceLeft(() => location.reload());
+  const busy = runs || waits;
+  const asks = useInView(asked);
+  const erase = async () => {
+    // Whatever ends this, the next start says what became of it, and where the
+    // app's copy is.
+    noteAccount();
+    noteDamaged();
+    const opened = await client.request<Opened>({ op: "eraseDamaged" }).catch(onceLeft(waitForIt));
+    if (opened) onErased(opened);
+  };
   return (
     <SignedOut>
       <Logo />
-      <h1>What {APP} stored on this device was deleted</h1>
+      <h1>Your account can't be opened on this device</h1>
+      <p className="muted">{why}</p>
+      {triedAgain && (
+        <p className="error" role="alert">
+          It still can't be read.
+        </p>
+      )}
+      <button
+        type="button"
+        className="primary"
+        disabled={busy}
+        onClick={() => {
+          noteReload();
+          location.reload();
+        }}
+      >
+        Try again
+      </button>
+      {asked ? (
+        <>
+          <p className="muted" ref={asks} tabIndex={-1}>
+            Delete what {APP} stored here, and sign in again? Your account, communities and friends come back once you sign in with your password,
+            passkey or recovery key. Messages that are only on this device don't.
+          </p>
+          <button type="button" className="danger" disabled={busy} onClick={() => void run(erase)}>
+            {busy ? "Deleting…" : "Delete it and sign in again"}
+          </button>
+          <button type="button" className="link" disabled={busy} onClick={() => setAsked(false)}>
+            Keep it
+          </button>
+        </>
+      ) : (
+        <button type="button" className="link" onClick={() => setAsked(true)}>
+          Sign in again instead…
+        </button>
+      )}
+      {error && <Notice kind="error">{error}</Notice>}
+    </SignedOut>
+  );
+}
+
+/// For a question that comes below what fits on a small screen: once `asked`,
+/// it has the focus, and is in view with its buttons.
+function useInView(asked: boolean) {
+  const asks = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (!asked) return;
+    asks.current?.focus({ preventScroll: true });
+    [...(asks.current?.parentElement?.children ?? [])].findLast((e) => !e.matches(".visually-hidden"))?.scrollIntoView({ block: "nearest" });
+  }, [asked]);
+  return asks;
+}
+
+/// Where the disk is full: an older copy the app made after a damage takes room
+/// that they can have back.
+function CopyInTheWay() {
+  const [step, setStep] = useState<"asked" | "busy" | "done" | "failed" | null>(null);
+  const [made, setMade] = useState<number | null>(null);
+  useEffect(() => void damagedCopy().then((copy) => setMade(copy !== "unknown" ? (copy?.made ?? null) : null)), []);
+  const asks = useInView(step === "asked");
+  if (made === null) return null;
+  if (step === "done") return <p role="status">The copy is deleted. Reload to try again.</p>;
+  return (
+    <>
       <p className="muted">
-        You weren't signed out: {inApp ? "the system" : "the browser"} deleted it, as it{" "}
-        {forgetsUnvisited ? "does after 7 days without a visit, or when the disk is nearly full" : "can when the disk is nearly full"}
-        . Sign in to use your account here again. Messages that were only on this device can't be brought back.
+        {APP} keeps a copy here of what was stored on this device before, made after a damage or a full disk on {dayOf(made / 1000)}. Deleting it
+        frees some space.
       </p>
+      {step === null && (
+        <button type="button" className="link" onClick={() => setStep("asked")}>
+          Delete that copy
+        </button>
+      )}
+      {(step === "asked" || step === "busy") && (
+        <>
+          <p className="muted" ref={asks} tabIndex={-1}>
+            Delete the copy? Messages that were only on this device may be in it. Nobody can bring them back then.
+          </p>
+          <button
+            type="button"
+            className="danger"
+            disabled={step === "busy"}
+            onClick={() => {
+              setStep("busy");
+              void deleteCopy().then((gone) => setStep(gone ? "done" : "failed"));
+            }}
+          >
+            Delete the copy
+          </button>
+          <button type="button" className="link" disabled={step === "busy"} onClick={() => setStep(null)}>
+            Keep it
+          </button>
+        </>
+      )}
+      {step === "failed" && (
+        <p className="error" role="alert">
+          The copy couldn't be deleted yet. {APP} tries again each time it starts.
+        </p>
+      )}
+    </>
+  );
+}
+
+/// For who was shut out while a copy of damaged storage couldn't be deleted.
+function CopyLeft() {
+  return (
+    <p className="muted">
+      A copy {APP} made of what was stored here may still be on this device. To be sure, quit {APP} and delete the folder “Mended” where it keeps its data.
+    </p>
+  );
+}
+
+/// In place of the first page, where this device had an account and what the
+/// app stored is gone: what happened, and the ways back in. `copy`: where the
+/// app kept it a second time, as it was damaged. `erased`: the person had it
+/// deleted just now.
+function Lost({ copy, erased, onDone, onWithout }: { copy?: Opened["copy"]; erased: boolean; onDone: () => void; onWithout: () => void }) {
+  const [deleting, setDeleting] = useState<"asked" | "busy" | "done" | "failed" | null>(null);
+  const asks = useInView(deleting === "asked");
+  const [damaged] = useState(wasDamaged);
+  if (copy) {
+    return (
+      <SignedOut>
+        <Logo />
+        <h1>What {APP} stored on this device was damaged</h1>
+        <p className="muted">
+          You weren't signed out: what was stored here couldn't be opened any more. Sign in, or use your recovery key, to use your account here
+          again.{" "}
+          {deleting === "done"
+            ? "The copy of it is deleted."
+            : `Messages that were only on this device may still be in the copy ${APP} kept in ${copy.at}. ${APP} can't open that copy, but somebody with the skill may. ${
+                copy.until ? `It is deleted after ${dayOf(copy.until / 1000)}` : "It is deleted once an account has been open here for 30 days"
+              }, and sooner if you sign out here or your account's keys are changed.`}
+        </p>
+        <SignIn onDone={onDone} />
+        <button type="button" className="link" onClick={onWithout}>
+          Go on without that account
+        </button>
+        {deleting === null && (
+          <button type="button" className="link" onClick={() => setDeleting("asked")}>
+            Delete that copy
+          </button>
+        )}
+        {(deleting === "asked" || deleting === "busy") && (
+          <>
+            <p className="muted" ref={asks} tabIndex={-1}>
+              Delete the copy? Messages that were only on this device then can't be brought back by anybody. Without it, nobody who uses this
+              computer can get at them either.
+            </p>
+            <button
+              type="button"
+              className="danger"
+              disabled={deleting === "busy"}
+              onClick={() => {
+                setDeleting("busy");
+                void deleteCopy().then((gone) => setDeleting(gone ? "done" : "failed"));
+              }}
+            >
+              Delete the copy
+            </button>
+            <button type="button" className="link" disabled={deleting === "busy"} onClick={() => setDeleting(null)}>
+              Keep it
+            </button>
+          </>
+        )}
+        {deleting === "failed" && (
+          <p className="error" role="alert">
+            The copy couldn't be deleted yet. {APP} tries again each time it starts.
+          </p>
+        )}
+      </SignedOut>
+    );
+  }
+  return (
+    <SignedOut>
+      <Logo />
+      <h1>
+        What {APP} stored on this device {erased ? "is deleted" : damaged ? "was damaged" : "was deleted"}
+      </h1>
+      {erased ? (
+        <p className="muted">Sign in, or use your recovery key, to use your account here again.</p>
+      ) : damaged ? (
+        <p className="muted">
+          You weren't signed out. The damage couldn't be mended, and your account is gone from this device. Sign in to use it here again. Messages
+          that were only on this device can't be brought back.
+        </p>
+      ) : (
+        <p className="muted">
+          You weren't signed out. {inApp ? "The system" : "Your browser"} may have deleted it, as it{" "}
+          {forgetsUnvisited ? "does after 7 days without a visit, or when the disk is nearly full" : "can when the disk is nearly full"}
+          , or a program that cleans up. Sign in to use your account here again. Messages that were only on this device can't be brought back.
+        </p>
+      )}
       <SignIn onDone={onDone} />
       <button type="button" className="link" onClick={onWithout}>
         Go on without that account
@@ -931,6 +1300,9 @@ function LinkHere({
   const [busy, setBusy] = useState(false);
   const copying = useCopy(shown?.link ?? "", "link");
   const [attempt, setAttempt] = useState(0);
+  // What asks about the account comes by itself, where a press may be on its
+  // way to "Back": it takes none before it can have been seen.
+  const seen = useSeen(account);
   useEffect(() => {
     let live = true;
     setShown(null);
@@ -995,10 +1367,10 @@ function LinkHere({
           {error && (
             <Notice kind="error">{error}</Notice>
           )}
-          <button className="primary" onClick={() => void use()} disabled={busy}>
+          <button className="primary" onClick={() => void use()} disabled={busy || seen === null} data-seen={seen}>
             {busy ? "Signing in…" : error ? "Try again" : "Sign in"}
           </button>
-          <button type="button" className="link" onClick={() => void decline()} disabled={busy}>
+          <button type="button" className="link" onClick={() => void decline()} disabled={busy || seen === null} data-seen={seen}>
             That isn't my account
           </button>
         </>
@@ -1020,39 +1392,43 @@ function LinkHere({
           </p>
           {!byPasskey && <p className="muted">If it doesn't work, update {APP} on the other device first.</p>}
         </>
-      ) : shown && byPasskey ? (
+      ) : byPasskey ? (
         <>
           <p>Your browser opens {location.host}. Come back here for the code it asks for, then use your passkey there.</p>
-          <button type="button" className="primary" onClick={() => window.open(shown.link.replace("/link#", "/link?by=passkey#"), "_blank")}>
+          <button type="button" className="primary" disabled={!shown} onClick={() => window.open(shown!.link.replace("/link#", "/link?by=passkey#"), "_blank")}>
             Open the browser
           </button>
           <p className="muted" role="status">
-            Waiting for your browser…
+            {shown ? "Waiting for your browser…" : "Making a link…"}
           </p>
         </>
-      ) : shown ? (
+      ) : (
+        // As tall while the link is made: what stands below doesn't move under
+        // a press.
         <>
           <p>
             On a device where you're signed in, open Settings › Privacy and security › Link a device. Paste this link there, or scan the
             code if it's the Android app. Where you're signed in in a browser, you can also just open the link, or scan it with
             the phone's camera.
           </p>
-          <img
-            className="qr"
-            src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(shown.qr)}`}
-            alt="QR code of the link below"
-          />
+          {shown ? (
+            <img
+              className="qr"
+              src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(shown.qr)}`}
+              alt="QR code of the link below"
+            />
+          ) : (
+            <div className="qr" />
+          )}
           <div className="copy-row">
-            <input readOnly value={shown.link} aria-label="Link to open on your signed-in device" onFocus={(e) => e.target.select()} />
-            <CopyButton copying={copying} />
+            <input readOnly disabled={!shown} value={shown?.link ?? ""} aria-label="Link to open on your signed-in device" onFocus={(e) => e.target.select()} />
+            <CopyButton copying={copying} disabled={!shown} />
           </div>
           {copying.failure}
           <p className="muted" role="status">
-            Waiting for your other device…
+            {shown ? "Waiting for your other device…" : "Making a link…"}
           </p>
         </>
-      ) : (
-        <p className="muted">Making a link…</p>
       )}
       {!busy && (
         <button type="button" className="link" onClick={onBack}>
@@ -1146,12 +1522,45 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
   const [name, setName] = useState("");
   // The home's account of that name, null for none; undefined: not asked yet.
   const [has, setHas] = useState<string | null | undefined>(undefined);
-  const { busy, error, run } = useRun();
+  /// The home couldn't be asked, as where it is gone for good.
+  const [unasked, setUnasked] = useState(false);
+  /// They want it gone though the home doesn't have it, or can't say.
+  const [forGood, setForGood] = useState(false);
+  const asks = useInView(forGood);
+  // Where they keep it, the focus goes back to what asked.
+  const asked = useRef<HTMLButtonElement>(null);
+  const [kept, setKept] = useState(false);
+  useEffect(() => {
+    if (kept && !forGood) asked.current?.focus();
+  }, [kept, forGood]);
+  const { busy: runs, error, run } = useRun();
+  const gone = () => clearBrowser().then(() => location.reload());
+  const [waits, waitForIt] = useOnceLeft(gone);
+  const busy = runs || waits;
+  const erase = () => notingFirst(() => client.request({ op: "eraseDevice" })).then(gone, onceLeft(waitForIt));
   const back = onBack && (
     <button type="button" onClick={onBack} disabled={busy}>
       Back
     </button>
   );
+  const allTheSame = (what: string) =>
+    forGood ? (
+      <>
+        <p className="muted" ref={asks} tabIndex={-1}>
+          {what} If no other device has it, it is gone for good: your name, friends, communities and messages can't be brought back by anyone.
+        </p>
+        <button type="button" className="danger" disabled={busy} onClick={() => void run(erase)}>
+          {busy ? "Erasing…" : "Erase it for good"}
+        </button>
+        <button type="button" className="link" disabled={busy} onClick={() => (setKept(true), setForGood(false))}>
+          Keep it
+        </button>
+      </>
+    ) : (
+      <button type="button" className="link" ref={asked} disabled={busy} onClick={() => setForGood(true)}>
+        Erase it all the same…
+      </button>
+    );
   return (
     <SignedOut>
       <Logo />
@@ -1162,7 +1571,17 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
           className="stack sign-in"
           onSubmit={(e) => {
             e.preventDefault();
-            if (name.trim()) void run(() => client.request<string | null>({ op: "hasAccount", name }).then(setHas));
+            if (!name.trim()) return;
+            setForGood(false);
+            void run(() =>
+              client.request<string | null>({ op: "hasAccount", name }).then(
+                (is) => (setUnasked(false), setHas(is)),
+                (error: unknown) => {
+                  setUnasked(true);
+                  throw error;
+                },
+              ),
+            );
           }}
         >
           <p className="muted">
@@ -1186,6 +1605,10 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
               {busy ? "Looking…" : "Look for my account"}
             </button>
           </div>
+          {unasked &&
+            allTheSame(
+              "Whether your server has your account couldn't be checked. If that server is gone, or you are sure that you don't need this account any more, you can erase it.",
+            )}
         </form>
       ) : has ? (
         <>
@@ -1200,7 +1623,7 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
               type="button"
               className="danger"
               disabled={busy}
-              onClick={() => void run(() => notingFirst(() => client.request({ op: "eraseDevice" })).then(clearBrowser).then(() => location.reload()))}
+              onClick={() => void run(erase)}
             >
               {busy ? "Erasing…" : "Erase and sign in again"}
             </button>
@@ -1218,10 +1641,11 @@ function EraseDevice({ why, title, onBack }: { why: string; title: string; onBac
           </p>
           <div className="row">
             {back}
-            <button type="button" onClick={() => setHas(undefined)}>
+            <button type="button" disabled={busy} onClick={() => (setForGood(false), setHas(undefined))}>
               Try another name
             </button>
           </div>
+          {allTheSame("If your server was set up anew, or you are sure that you don't need this account any more, you can erase it.")}
         </>
       )}
       {error && <Notice kind="error">{error}</Notice>}
@@ -1286,6 +1710,8 @@ function OpenByAccount(props: { main: boolean; onOpen: (opened: OpenedByAccount)
 function NewPin({ tries, total, onDone }: { tries: number; total: number; onDone: () => void }) {
   const [pin, setPin] = useState("");
   const [again, setAgain] = useState("");
+  const damaged = useDamagedCopy();
+  const [goes, setGoes] = useState(false);
   const { busy, error, run } = useRun();
   return (
     <Centered>
@@ -1303,6 +1729,7 @@ function NewPin({ tries, total, onDone }: { tries: number; total: number; onDone
           void run(async () => {
             if (pin !== again) throw new Error("The two don't match.");
             await client.request({ op: "systemSet", current: { byAccount: true }, pin: { pin }, asks: true });
+            if (goes) await damaged.remove();
             onDone();
           });
         }}
@@ -1315,6 +1742,7 @@ function NewPin({ tries, total, onDone }: { tries: number; total: number; onDone
           <span>Again</span>
           <input type="password" value={again} onChange={(e) => setAgain(e.target.value)} autoComplete="new-password" disabled={busy} />
         </label>
+        {damaged.copy && <CopyToo copy={damaged.copy} goes={goes} busy={busy} onGoes={setGoes} />}
         {error && <Notice kind="error">{error}</Notice>}
         <div className="row">
           <button type="button" disabled={busy} onClick={() => void run(() => client.request({ op: "unlockedAsIs" }).then(onDone))}>
@@ -1350,6 +1778,7 @@ function PuttingBack() {
   const { subscribe, part } = client.whilePuttingBack;
   const done = useSyncExternalStore(subscribe, part);
   if (done === null) return null;
+  if (done === "checking") return <p className="muted">{APP} checks what is stored on this device before it opens it. That can take a while.</p>;
   return <p className="muted">Putting your messages back after the repair: {Math.floor(done * 100)}%. Keep the app open.</p>;
 }
 
@@ -1394,7 +1823,16 @@ function storeFailure({ kind: told, error }: NonNullable<LockedInfo["store"]>): 
 
 /// The screen a locked device opens on: its PIN or password opens it, or its
 /// account's password where that can; what is left is erasing it.
-function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (account: boolean) => void }) {
+function Unlock({
+  locked: before,
+  onOpen,
+  onUnread,
+}: {
+  locked: LockedInfo;
+  onOpen: (account: boolean) => void;
+  /// It is unlocked, and the account in it can't be read.
+  onUnread: (error: WorkerError) => void;
+}) {
   const [locked, setLocked] = useState(before);
   const [pin, setPin] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -1412,12 +1850,14 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
     total: number;
     proof: { pin: string } | { prf: string } | { finger: string };
   } | null>(null);
+  const damaged = useDamagedCopy();
+  const [goes, setGoes] = useState(false);
   const passkey = locked.passkey;
   // With a passkey, the PIN is the fallback, shown on request.
   const [withPin, setWithPin] = useState(!passkey);
   const digits = locked.pin?.digits ?? false;
   const noun = locked.pin ? (digits ? "PIN" : locked.kept ? "device password" : "password") : "passkey";
-  const { store } = locked;
+  const { store, back } = locked;
   // A PIN opens nothing without the system's key store.
   const pinOpens = !!locked.pin && !(store && digits);
   // The account's password comes first where nothing was to be asked for.
@@ -1437,7 +1877,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
           onOpen(r.account);
         }
       })
-      .catch((err: Error) => setError(err.message))
+      .catch((err: Error) => (err instanceof WorkerError && err.code === "UNREAD" ? onUnread(err) : setError(err.message)))
       .finally(() => {
         setBusy(false);
         setTrying(false);
@@ -1467,6 +1907,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
         });
       })
       .catch((err: Error) => {
+        if (err instanceof WorkerError && err.code === "UNREAD") return onUnread(err);
         if (err instanceof WorkerError && err.code === "GONE") setGone(err.message);
         else setError(err.message);
         typed.current = false;
@@ -1546,6 +1987,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
                 passkey: locked.passkey ? "keep" : null,
               },
         )
+        .then(() => (goes ? damaged.remove() : undefined))
         .then(() => onOpen(warned.account))
         .catch((err: Error) => {
           setError(err.message);
@@ -1559,6 +2001,7 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
         <p role="alert">
           {wrongTries(warned.tries, warned.total, "set the lock again")}
         </p>
+        {near && damaged.copy && <CopyToo copy={damaged.copy} goes={goes} busy={busy} onGoes={setGoes} />}
         {error && (
           <Notice kind="error">{error}</Notice>
         )}
@@ -1593,6 +2036,12 @@ function Unlock({ locked: before, onOpen }: { locked: LockedInfo; onOpen: (accou
       {store && <p className="muted">{storeFailure(store).about}</p>}
       {locked.remote && (
         <p className="muted">Remote wipe is on: unlocking asks your home server, {locked.remote}.</p>
+      )}
+      {back && (
+        <p className="muted">
+          What {APP} stored on this device was damaged, so it went back to how it was before that. If you changed how this device unlocks shortly
+          before, use what opened it until then, and set it again once this device is open.
+        </p>
       )}
       <div className="stack sign-in">
         {sealed && (
@@ -1692,10 +2141,13 @@ type Stage =
 /// with, if one was opened.
 function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; next: string | null; onKeep: () => void; keep: string }) {
   const { busy, error, run } = useRun();
+  const [waits, waitForIt] = useOnceLeft(() => begin());
   const elsewhere = screen.servers.filter((s) => !s.home || s.confirmed).map((s) => s.name ?? serverName(s.host));
   const moved = screen.home?.moved;
   const fresh = async () => {
-    await notingFirst(() => client.request({ op: "signOutHere", anyway: true }));
+    await notingFirst(() => client.request({ op: "signOutHere", anyway: true })).then(begin, onceLeft(waitForIt));
+  };
+  const begin = async () => {
     await clearBrowser();
     // The app may have taken a setup or invite link out of the address bar.
     history.replaceState(null, "", next ?? "/");
@@ -1723,12 +2175,13 @@ function StartFresh({ screen, next, onKeep, keep }: { screen: Screen; next: stri
         </Notice>
       )}
       {error && <Notice kind="error">{error}</Notice>}
+      <Leaving />
       <div className="row">
-        <button type="button" disabled={busy} onClick={onKeep}>
+        <button type="button" disabled={busy || waits} onClick={onKeep}>
           {keep}
         </button>
-        <button type="button" className="primary" disabled={busy} onClick={() => void run(fresh)}>
-          {busy ? "Starting…" : "Start fresh"}
+        <button type="button" className="primary" disabled={busy || waits} onClick={() => void run(fresh)}>
+          {busy || waits ? "Starting…" : "Start fresh"}
         </button>
       </div>
     </>
@@ -2132,25 +2585,13 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
         )}
         {passwordMode && (
           <>
-            <label>
-              <span>Choose a password</span>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="At least 12 characters"
-                autoComplete="new-password"
-                aria-describedby="new-password-hint"
-                disabled={busy}
-              />
-              <PasswordHint id="new-password-hint" password={password} names={[name, chosen ?? ""]} />
+            <NewPassword label="Choose a password" hint="new-password-hint" value={password} onChange={setPassword} names={[name, chosen ?? ""]} disabled={busy}>
               <small className="muted">
                 {stage.step === "password" && stage.reason ? `${stage.reason} ` : ""}
                 It unlocks your account on other devices; nobody else can see it, not even the server.
                 {passkeyOffered && " A passkey is stronger still, and there's nothing to remember."}
               </small>
-            </label>
-            <SuggestPassword password={password} names={[name, chosen ?? ""]} disabled={busy} onSuggest={setPassword} />
+            </NewPassword>
           </>
         )}
         {error && (
@@ -2550,6 +2991,7 @@ function Shell({
         <MoveNotices home={screen.home} />
         <AccountWarning screen={screen} />
         <MachineNotices host={screen.home?.hostState} />
+        <EditsWithout screen={screen} />
         <NeedsOwner home={screen.home} />
         <StrictLock screen={screen} />
         <RecoveryNotices screen={screen} />
@@ -2584,6 +3026,7 @@ function Shell({
         {screen.home && (
           <>
             <PasswordChanged home={screen.home} />
+            <KeyTaken places={screen.keyTakenIn} />
             <PasswordWaiting home={screen.home} />
             <PasskeysChanged home={screen.home} />
             <NewSignIns home={screen.home} keyHere={keyHere(screen)} />
@@ -3060,11 +3503,13 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
     community?.channels.find((c) => c.id === selected && c.canView && c.kind === "text") ?? firstText ?? null;
   const people = community?.members;
   const members = useMemo(() => new Map((people ?? []).map((m) => [m.id, m])), [people]);
+  const calledNow = useNamed(people ?? NOBODY);
+  const toLetIn = useMemo(() => (community ? waitingIn(community.verification, calledNow).length : 0), [community?.verification, calledNow]);
   // With those no longer here, whose messages keep their names.
   const left = JSON.stringify(screen.former);
   const everyone = useMemo(() => {
     const people = Object.entries(JSON.parse(left) as Screen["former"]);
-    return new Map([...people.map(([id, p]) => [id, former(id, p)] as const), ...members]);
+    return people.length ? new Map([...people.map(([id, p]) => [id, former(id, p)] as const), ...members]) : members;
   }, [members, left]);
   useIncomingSound(screen.host, screen.messages, screen.view, channel?.id ?? null);
   useViewing(screen.host, channel?.id ?? null);
@@ -3134,13 +3579,15 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   const close = () => setOpen(null);
   openReport = (message, name) => setOpen({ dialog: "report", message, name });
   const approves = community.verification === "approval" && can(community.permissions, P.timeoutMembers);
-  const waiting = approves ? waitingIn(community).length : 0;
+  const waiting = approves ? toLetIn : 0;
   const offeredBy = community.offeredTo === screen.view?.me ? community.members.find((m) => m.owner) : undefined;
+  const invites = can(community.permissions, P.createInvite) ? () => setOpen({ dialog: "invite" }) : undefined;
   const banners = (
     <>
       {/* Each server its own: a lost connection is one that server had. */}
       {!screen.storageFails && <ConnectionBanner key={screen.host} connection={screen.connection} shutOut={screen.shutOut} />}
-      <CommunityNotices key={`open ${screen.host}`} screen={screen} />
+      <WentOn key={`went on ${screen.host}`} where={screen.host} view={screen.view} />
+      <CommunityNotices key={`open ${screen.host}`} screen={screen} onInvite={invites} />
     </>
   );
   const remove =
@@ -3228,7 +3675,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             </ul>
           )}
           <NamesUnread client={client} screen={screen} community={community} />
-          <NamedAnew community={community} />
+          <NamedAnew community={community} former={screen.former} />
           <nav aria-label="Channels">
             {(manageChannels || groups[0]?.id === null) && (
               <h3 className="category">
@@ -3323,7 +3770,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
             ))}
           </nav>
           <ErrorBoundary what="the setup card" fallback={() => null}>
-            <SetupCard screen={screen} onInvite={can(community.permissions, P.createInvite) ? () => setOpen({ dialog: "invite" }) : undefined} />
+            <SetupCard screen={screen} onInvite={invites} />
           </ErrorBoundary>
           <CallAround value={around}>
             <Part what="the call's bar">
@@ -3374,7 +3821,8 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
                 loaded: screen.loaded[channel.id] ?? NO_MESSAGES,
                 root: thread?.channel === channel.id ? thread.root : null,
                 gone: thread !== null && screen.goneThread === `${thread.channel}:${thread.root}`,
-                onThread: (root) => {
+                onThread: (root, message) => {
+                  setFocus(root !== null && message !== undefined ? { channel: channel.id, id: message } : null);
                   setThread(root === null ? null : { channel: channel.id, root });
                   if (root !== null) orSay(client.request({ op: "openThread", channel: channel.id, root }));
                 },
@@ -3501,33 +3949,7 @@ function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void }) {
   );
 }
 
-/// Who can see `channel`, as the member list shows them: online members
-/// under their highest hoisted role, then the other online members, then
-/// those offline.
-function memberGroups(members: Member[], roles: Role[], viewers: Channel["viewers"] | undefined, here: (m: Member) => boolean) {
-  const seeing = viewers && new Set(viewers);
-  const listed = members.filter((m) => !seeing || seeing.has(m.id));
-  const hoisted = roles.filter((r) => r.hoist && !r.everyone);
-  const groups: { key: string; title: string; role?: Role; members: Member[] }[] = hoisted.map((r) => ({
-    key: `r${r.id}`,
-    title: r.name,
-    role: r,
-    members: [],
-  }));
-  const online: Member[] = [];
-  const offline: Member[] = [];
-  for (const m of listed) {
-    if (!here(m)) {
-      offline.push(m);
-      continue;
-    }
-    const top = hoisted.findIndex((r) => m.roles.includes(r.id));
-    (top >= 0 ? groups[top].members : online).push(m);
-  }
-  groups.push({ key: "online", title: "Online", members: online }, { key: "offline", title: "Offline", members: offline });
-  const byName = (a: Member, b: Member) => Number(b.owner) - Number(a.owner) || label(a).localeCompare(label(b));
-  return groups.filter((g) => g.members.length).map((g) => ({ ...g, members: g.members.sort(byName) }));
-}
+const NOBODY: Member[] = [];
 
 /// Whether styles.css shows the members beside the conversation, and the ref
 /// of where. Without room for them, their list isn't made: they may be
@@ -3544,190 +3966,9 @@ function useMembersBeside(): [boolean, (aside: HTMLElement) => () => void] {
   return [beside, ref];
 }
 
-/// How many members stand together in one part of the list, about; how many
-/// are drawn in full before it is known which are near the screen; and how
-/// many of the others are made in one step.
-const RUN = 16;
-const AT_FIRST = 50;
-const IN_A_STEP = 6;
-
-/// The run each member of a list stood in last, by id, and how many runs
-/// there have been.
-interface Stood {
-  in: Map<string, string>;
-  made: number;
-}
-
-/// `members` in runs. Whoever stood in a run stays in it while others come
-/// and go, whoever leaves: a row put in another would be a new element, and
-/// take the focus with it. Someone new joins the run they come into, or begins
-/// one, as their id says, between two or in one grown long.
-function runs(members: Member[], stood: Stood): { key: string; from: number; run: Member[] }[] {
-  const out: { key: string; from: number; run: Member[] }[] = [];
-  const begun = new Set<string>();
-  const were = members.map((m) => stood.in.get(m.id));
-  // One who went on alone to where others stand, as by a new name, is as new.
-  const before = were.map((key, i) => (key !== were[i - 1] && key !== were[i + 1] && were.indexOf(key) !== were.lastIndexOf(key) ? undefined : key));
-  // For each, the run of the next who stood in one.
-  const next: (string | undefined)[] = [];
-  for (let i = members.length - 1, key: string | undefined; i >= 0; i--) next[i] = key = before[i] ?? key;
-  members.forEach((m, from) => {
-    const last = out.at(-1);
-    let key = before[from];
-    if (key === undefined) {
-      const between = next[from] !== last?.key;
-      const begins = !last || ((between || last.run.length >= 3 * RUN) && parseInt(m.id.slice(-6), 16) % RUN === 0);
-      const joins = last ? last.key : next[from];
-      key = begins && (last || joins === undefined) ? undefined : joins;
-    }
-    // Its others stand elsewhere, with other runs between.
-    if (last && key !== last.key && key !== undefined && begun.has(key)) key = last.key;
-    key ??= `run ${stood.made++}`;
-    if (key === last?.key) last.run.push(m);
-    else {
-      begun.add(key);
-      out.push({ key, from, run: [m] });
-    }
-    if (were[from] !== key) stood.in.set(m.id, key);
-  });
-  return out;
-}
-
-/// What the runs of a list know of each other: how many of them aren't made
-/// yet, how many still number their rows, and who waits for the first to be
-/// none.
-interface Tally {
-  begun: boolean;
-  unmade: number;
-  numbered: number;
-  waiting: Set<() => void>;
-}
-
-/// Tells each run when it comes near the part of the list on the screen, or
-/// leaves it: one watcher for all runs of a list.
-class Nearness {
-  private readonly told = new Map<Element, (near: boolean) => void>();
-  private watcher: IntersectionObserver | null = null;
-  watch(el: Element, tell: (near: boolean) => void): () => void {
-    this.watcher ??= new IntersectionObserver((seen) => seen.forEach((e) => this.told.get(e.target)?.(e.isIntersecting)), {
-      root: el.closest(".members, .dialog-body"),
-      rootMargin: "100% 0px",
-    });
-    this.told.set(el, tell);
-    this.watcher.observe(el);
-    return () => {
-      this.told.delete(el);
-      this.watcher?.unobserve(el);
-    };
-  }
-}
-
-interface RunProps {
-  from: number;
-  of: number;
-  run: Member[];
-  /// Whether it is made in full at once.
-  first: boolean;
-  /// Whether one of them has the focus, so that it is needed now.
-  held: boolean;
-  tally: Tally;
-  nearness: Nearness;
-  own: ReturnType<typeof ownState>;
-  me: string | undefined;
-  contacts: Contacts;
-  blocked: ReadonlySet<string>;
-  onPick: (id: string) => void;
-}
-
-/// Part of the list: rows in full near the screen, and far from it only
-/// names, for screen readers and the browser's search, as thousands in full
-/// cost time at every frame. The far ones are made once it is quiet; until
-/// all are, each row says which of how many it is.
-const Run = memo(
-  function Run({ from, of, run, first, held, tally, nearness, own, me, contacts, blocked, onPick }: RunProps) {
-    const [near, setNear] = useState(first);
-    /// How many of its rows are made; without end once all were.
-    const [upTo, setUpTo] = useState(() => (first || (tally.begun && tally.unmade === 0) ? Infinity : 0));
-    const made = upTo === Infinity;
-    if (held && !made) setUpTo(Infinity);
-    const [numbered, setNumbered] = useState(() => !(tally.begun && tally.unmade === 0 && tally.numbered === 0));
-    const ref = useRef<HTMLDivElement>(null);
-    /// As `near`, or about to be: each run is told where it stands at first,
-    /// too, and most have nothing to change then.
-    const full = useRef(first);
-    useEffect(() => {
-      let off = () => {};
-      const stop = nearness.watch(ref.current!, (is) => {
-        off();
-        if (is) {
-          full.current = true;
-          setUpTo(Infinity);
-          setNear(true);
-        } else if (full.current) {
-          off = whenQuiet(() => {
-            full.current = false;
-            setNear(false);
-          });
-        }
-      });
-      return () => (off(), stop());
-    }, [nearness]);
-    useEffect(() => {
-      if (made) return;
-      tally.unmade++;
-      return () => {
-        if (--tally.unmade === 0) for (const tell of [...tally.waiting]) tell();
-      };
-    }, [made, tally]);
-    useEffect(() => {
-      if (made) return;
-      return whenQuiet(() => setUpTo(upTo + IN_A_STEP < run.length ? upTo + IN_A_STEP : Infinity));
-    }, [made, upTo, run.length]);
-    useEffect(() => {
-      if (!made || !numbered) return;
-      tally.numbered++;
-      let off = () => {};
-      const look = () => {
-        off();
-        // Another may have come since.
-        off = whenQuiet(() => tally.unmade === 0 && setNumbered(false));
-      };
-      tally.waiting.add(look);
-      if (tally.unmade === 0) look();
-      return () => {
-        off();
-        tally.waiting.delete(look);
-        tally.numbered--;
-      };
-    }, [made, numbered, tally]);
-    return (
-      <div ref={ref} role="presentation" className={near ? "member-run" : "member-run far"} style={made ? undefined : { minHeight: `${run.length * 2.5}rem` }}>
-        {upTo > 0 &&
-          run.slice(0, upTo).map((m, i) => (
-            <div key={m.id} role="listitem" aria-posinset={numbered ? from + i + 1 : undefined} aria-setsize={numbered ? of : undefined}>
-              <ErrorBoundary what="a member" reset={m} fallback={() => <p className="fine">{String(nameInList(m))}</p>}>
-                <MemberRow member={m} far={!near} here={isHere(m, me, own)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
-              </ErrorBoundary>
-            </div>
-          ))}
-      </div>
-    );
-  },
-  (a, b) => {
-    // Rows that aren't numbered any more don't mind where they stand.
-    const numbers = b.tally.unmade > 0 || b.tally.numbered > 0;
-    return (
-      (!numbers || (a.from === b.from && a.of === b.of)) &&
-      a.own === b.own && a.me === b.me && a.contacts === b.contacts && a.blocked === b.blocked && a.onPick === b.onPick &&
-      a.tally === b.tally && a.nearness === b.nearness &&
-      a.held === b.held && a.run.length === b.run.length && a.run.every((m, i) => m === b.run[i])
-    );
-  },
-);
-
 /// Whether `m` is online. This account's own as it chose it, like its mark:
 /// the server says who is online only a while after a start.
-const isHere = (m: Member, me: string | undefined, own: RunProps["own"]) => (m.id === me ? own !== "offline" : m.online);
+const isHere = (m: Member, me: string | undefined, own: ReturnType<typeof ownState>) => (m.id === me ? own !== "offline" : m.online);
 
 /// Drawn again only when who is listed, or what is said of them, changed.
 const MemberList = memo(function MemberList({
@@ -3748,15 +3989,9 @@ const MemberList = memo(function MemberList({
   const viewers = channel?.viewers;
   // Another channel with viewers of its own is another list, begun anew.
   const list = viewers ? channel.id : null;
-  const stood = useMemo(() => new Map<string, Stood>(), [list]);
-  const groups = useMemo(
-    () =>
-      memberGroups(members, roles, viewers, (m) => isHere(m, me, own)).map((g) => {
-        if (!stood.has(g.key)) stood.set(g.key, { in: new Map(), made: 0 });
-        return { ...g, runs: runs(g.members, stood.get(g.key)!) };
-      }),
-    [members, roles, viewers, me, own, stood],
-  );
+  const grouped = useMemo(() => new Grouped(), [list]);
+  const here = useCallback((m: Member) => isHere(m, me, own), [me, own]);
+  const groups = useMemo(() => grouped.of({ members, roles, viewers, here }), [grouped, members, roles, viewers, here]);
   const blocked = useBlocked();
   const all = useRef<HTMLDivElement>(null);
   const held = heldIn(all.current);
@@ -3766,25 +4001,29 @@ const MemberList = memo(function MemberList({
     if (!held || (document.activeElement && document.activeElement !== document.body)) return;
     [...(all.current?.querySelectorAll<HTMLElement>("[data-member]") ?? [])].find((e) => e.dataset.member === held)?.focus({ preventScroll: true });
   });
-  const [tally, nearness] = useMemo(() => [{ begun: false, unmade: 0, numbered: 0, waiting: new Set() } as Tally, new Nearness()], [list]);
-  // After the runs' own, which count themselves first.
-  useEffect(() => {
-    tally.begun = true;
-  }, [tally]);
+  const together = useTogether(list);
+  const row = useCallback(
+    (m: Member, near: boolean) => (
+      <ErrorBoundary what="a member" reset={m} fallback={() => <p className="fine">{String(nameInList(m))}</p>}>
+        <MemberRow member={m} far={!near} here={here(m)} me={me} contacts={contacts} blocked={blocked.has(m.id)} onPick={onPick} />
+      </ErrorBoundary>
+    ),
+    [here, me, contacts, blocked, onPick],
+  );
   let before = 0;
   return (
     <div ref={all}>
       {groups.map((g) => (
-        <section key={`${list} ${g.key}`} aria-label={`${g.title}, ${g.members.length}`}>
+        <section key={`${list} ${g.key}`} aria-label={`${g.title}, ${g.count}`}>
           <h2>
-            {g.role ? <RoleTag role={g.role} /> : g.title} — {g.members.length}
+            {g.role ? <RoleTag role={g.role} /> : g.title} — {g.count}
           </h2>
           {/* Not a ul: only li may stand in one, and no run of them. */}
           <div role="list">
-            {g.runs.map(({ key, from, run }) => {
+            {g.runs.map(({ key, from, items }) => {
               const first = before < AT_FIRST;
-              before += run.length;
-              return <Run key={key} held={!!held && run.some((m) => m.id === held)} {...{ from, of: g.members.length, run, first, tally, nearness, own, me, contacts, blocked, onPick }} />;
+              before += items.length;
+              return <Run key={key} name={`${g.key} ${key}`} held={!!held && items.some((m) => whoseRow(m) === held)} {...{ from, of: g.count, items, first, together, row }} height={2.5} />;
             })}
           </div>
         </section>
@@ -3793,7 +4032,11 @@ const MemberList = memo(function MemberList({
   );
 });
 
-/// The member in `list` who has the focus, by id.
+/// What the row of `m` is known by, for the focus and for a second press
+/// (ui/presses.ts): it stays theirs as they change their keys.
+const whoseRow = (m: Member) => m.earlier?.[0] ?? m.id;
+
+/// The member in `list` who has the focus, by `whoseRow`.
 function heldIn(list: HTMLElement | null): string | undefined {
   const at = document.activeElement;
   return at instanceof HTMLElement && list?.contains(at) ? at.dataset.member : undefined;
@@ -3819,13 +4062,13 @@ const MemberRow = memo(function MemberRow({
   onPick: (id: string) => void;
 }) {
   return (
-    <button data-member={m.id} className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
+    <button data-member={whoseRow(m)} className={here ? "member" : "member offline"} title={m.address} onClick={() => onPick(m.id)}>
       {far ? (
-        inWords(m, contacts.verified.includes(m.identity), blocked)
+        inWords(m, contacts.verified.includes(checkedAs(m)), blocked)
       ) : (
         <>
           <MemberName member={m} me={me} />
-          <VerifiedBadge identity={m.identity} contacts={contacts} />
+          <VerifiedBadge identity={checkedAs(m)} contacts={contacts} />
           {blocked && <span className="badge">blocked</span>}
           {m.owner && (
             <span className="badge" title="Owner">
@@ -3850,16 +4093,22 @@ function inWords(m: Member, verified: boolean, blocked: boolean): string {
 function MemberName({ member, me }: { member: Member; me: string | undefined }) {
   const state = useStateOf(member, me);
   const line = useLine(member);
+  // Said beside the name in this run of the app, and on their card for good.
+  const news = member.keysChanged === "unread" && !member.keysTold;
+  useEffect(() => {
+    if (news) void client.request({ op: "keysShown", member: member.id }).catch(() => undefined);
+  }, [news, member.id]);
   return (
     <>
-      <Avatar name={label(member)} of={member.address} mark={state} />
+      <Avatar name={member.nickname || member.name} of={member.address} mark={state} />
       <span className="member-text">
         <span className="member-name">
           <NameInList of={member} beneath />
         </span>
         {(state === "away" || state === "dnd") && <span className="visually-hidden">, {STATE_NAMES[state]}</span>}
         {member.alike && <small className="member-status">{member.address}</small>}
-        <StatusLine line={line} />
+        {/* Whose word it would be isn't certain, and the row has two lines. */}
+        {!doubtOf(member) && !isDoubted(member) && <StatusLine line={line} />}
       </span>
     </>
   );
@@ -3893,7 +4142,7 @@ function listedToo(names: string[], conversation: boolean): string {
 }
 
 function label(m: Member | undefined): string {
-  return m ? m.nickname || m.name : "Someone";
+  return m ? nameOf(m) : "Someone";
 }
 
 const exactly = (m: Member | undefined) => (m ? nameExactly(m) : "Someone");
@@ -3907,6 +4156,8 @@ function former(id: string, p: Partial<Former> & { name: string }): Member {
     name: p.name,
     address: p.address ?? "",
     nickname: p.nickname ?? "",
+    // Leaving, or getting a new key, doesn't settle who wrote with the old one.
+    keysChanged: p.keysChanged ?? null,
     owner: false,
     roles: [],
     timeoutUntil: 0,
@@ -4329,36 +4580,34 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
   const { moved, heardMove: heard } = home ?? {};
   const here = serverName(location.host);
   useNotice(
-    moved &&
-      !moved.unsure && {
-        id: "moved",
-        level: "act",
-        name: "Your account moved",
-        text: (
-          <>
-            Your account moved to {moved.address}. Sign in there to go on with it: here it only shows what this device has,
-            and sends nothing to {here}.
-            {moved.untold && " That server doesn't know yet, and still gives people your old address."}
-            {closed === moved.host && (
-              <>
-                {" "}
-                {serverName(moved.host)} is private, and this device doesn't have its link. A device signed in there shows it
-                in Settings. {appServers ? "Copy that link, press the button again, and paste it on the next page." : "Open that link here."}
-              </>
-            )}
-          </>
-        ),
-        actions: [
-          { label: "Sign in there", run: () => signInThere(moved.host, () => setClosed(moved.host), closed === moved.host) },
-          ...(moved.untold ? [{ label: "Tell it…", dialog: (close: () => void) => <TellHome home={home!} moved={moved} onClose={close} /> }] : []),
-          { label: "I didn't move it", run: refuse },
-        ],
-      },
+    moved && {
+      id: "moved",
+      level: "act",
+      name: "Your account moved",
+      text: (
+        <>
+          Your account moved to {moved.address}. Sign in there to go on with it: here it only shows what this device has,
+          and sends nothing to {here}.
+          {moved.untold && " That server doesn't know yet, and still gives people your old address."}
+          {closed === moved.host && (
+            <>
+              {" "}
+              {serverName(moved.host)} is private, and this device doesn't have its link. A device signed in there shows it
+              in Settings. {appServers ? "Copy that link, press the button again, and paste it on the next page." : "Open that link here."}
+            </>
+          )}
+        </>
+      ),
+      actions: [
+        { label: "Sign in there", run: () => signInThere(moved.host, () => setClosed(moved.host), closed === moved.host) },
+        ...(moved.untold ? [{ label: "Tell it…", dialog: (close: () => void) => <TellHome home={home!} moved={moved} onClose={close} /> }] : []),
+        { label: "I didn't move it", run: refuse },
+      ],
+    },
   );
   // No signed-in device told this device's home of such a move, so whoever
-  // holds a copy of the account's key could have made it up. `unsure`: an app
-  // up to 0.6.2 took it all the same.
-  const to = moved?.unsure ? moved.address : heard && !heard.removed ? heard.address : null;
+  // holds a copy of the account's key could have made it up.
+  const to = heard && !heard.removed ? heard.address : null;
   useNotice(
     !!to && {
       id: "keys-heard:move",
@@ -4367,12 +4616,11 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
       text: (
         <>
           <strong>Did you move your account to {to}?</strong> Your server knows nothing of it.{" "}
-          {moved?.unsure ? "Until you answer, this device sends nothing there." : "Nothing has changed on this device."} If it
-          wasn't you, someone else has your account's keys.
+          Nothing has changed on this device. If it wasn't you, someone else has your account's keys.
         </>
       ),
       actions: [
-        { label: "I moved it", run: () => client.request({ op: "followMove", heard: !moved?.unsure, address: to, removed: false }) },
+        { label: "I moved it", run: () => client.request({ op: "followMove", address: to, removed: false }) },
         { label: "I didn't move it", run: refuse },
       ],
     },
@@ -4390,7 +4638,7 @@ function MoveNotices({ home }: { home: HomeScreen | null }) {
         </>
       ),
       actions: [
-        { label: "I removed it", run: () => eraseHere({ op: "followMove", heard: true, address: heard.address, removed: true }) },
+        { label: "I removed it", run: () => eraseHere({ op: "followMove", address: heard.address, removed: true }) },
         { label: "I didn't remove it", run: refuse },
       ],
     },
@@ -4478,7 +4726,7 @@ function useRenamed(renamed: Screen["renamed"]) {
   useNotice(
     renamed && {
       id: "renamed",
-      level: "tip",
+      level: "ask",
       name: renamed.moved ? "Your new name" : "The name you sign in with",
       text: renamed.moved ? (
         <>
@@ -4513,6 +4761,7 @@ function AccountWarning({ screen }: { screen: Screen }) {
       level: "act",
       name: signIn ? "You're signed out" : "Warning",
       text: warning,
+      short: screen.storageFails ? `${screen.storageFails === "full" ? "Device full" : "Can't save"}: nothing is sent.` : undefined,
       actions: [
         ...(screen.warningEnds ? [{ label: "OK", run: () => client.request({ op: "warningDone" }) }] : []),
         ...(screen.warningEnds && lacking ? [{ label: "Use what this device has…", run: () => useListsHere(lacking) }] : []),
@@ -4589,21 +4838,7 @@ function SignUpAgain({ address, onClose, onRenamed }: { address: string; onClose
           It's the same account, with the friends, servers and conversations this device has. If you use other devices,
           open the app there afterwards and sign in again with the password you choose here.
         </p>
-        <label>
-          <span>Choose a password</span>
-          <input
-            type="password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="At least 12 characters"
-            autoComplete="new-password"
-            aria-describedby="again-password-hint"
-            disabled={busy}
-            autoFocus
-          />
-          <PasswordHint id="again-password-hint" password={password} names={[name(address)]} />
-        </label>
-        <SuggestPassword password={password} names={[name(address)]} disabled={busy} onSuggest={setPassword} />
+        <NewPassword label="Choose a password" hint="again-password-hint" value={password} onChange={setPassword} names={[name(address)]} disabled={busy} autoFocus />
         {error && <Notice kind="error">{error}</Notice>}
         <FormEnd action="Make account" busy={busy && "Making it…"} disabled={!password} onCancel={onClose} />
       </form>
@@ -4650,7 +4885,7 @@ function Conversation({
   channel: Channel;
   /// The community's webhooks, whose posts show under their names.
   webhooks?: Webhook[];
-  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "notice" | "connection">;
+  screen: Pick<Screen, "view" | "messages" | "pending" | "uploads" | "ready" | "waiting" | "awaits" | "lacking" | "spans" | "threadSpan" | "notice" | "connection">;
   /// The server's host, or the conversation's key: where its files live.
   where: string;
   members: Map<string, Member>;
@@ -4703,7 +4938,7 @@ function Conversation({
     loaded: ChatMessage[];
     root: number | null;
     gone: boolean;
-    onThread: (root: number | null) => void;
+    onThread: (root: number | null, message?: number) => void;
   };
   /// In a community: its name.
   communityName?: string;
@@ -4735,6 +4970,11 @@ function Conversation({
     () => (rootId === null ? null : (byId(shownAll, rootId, shownId)?.message ?? null)),
     [shownAll, rootId],
   );
+  // Its first message was sent again and has another number.
+  const other = rootId === null || found ? undefined : shownAll.find((s) => s.message.was?.id === rootId)?.message.id;
+  useEffect(() => {
+    if (other !== undefined) community?.onThread(other);
+  }, [other]);
   // Gone while its thread is open, for good or until it is fetched again, that
   // stays, with what was being written in it: the channel in its place would
   // take those words.
@@ -4744,7 +4984,10 @@ function Conversation({
   const threadGone = rootId !== null && !found && community!.gone;
   const forum = channel.forum && !root;
   const threaded = !!community;
-  const span = root ? null : (screen.spans[channel.id] ?? null);
+  const posts = forum ? (screen.spans[channel.id]?.posts ?? null) : null;
+  const { threadSpan } = screen;
+  const inSpan = root && threadSpan?.channel === channel.id && threadSpan.root === numberOf(root) ? threadSpan : null;
+  const span = root ? inSpan : forum ? null : (screen.spans[channel.id] ?? null);
   const messages = useMemo(() => listing.listed(shownAll, root, threaded, span), [listing, shownAll, root, threaded, span]);
 
   const bell: Target | null = conversation
@@ -4756,8 +4999,8 @@ function Conversation({
           kind: "thread",
           where,
           channel: channel.id,
-          root: root.id,
-          follows: root.sender === me || folding.wroteIn(root.id),
+          root: numberOf(root),
+          follows: root.sender === me || folding.wroteIn(root),
         }
       : community
         ? { kind: "channel", where, channel: channel.id, name: channel.name, community: communityName ?? "the community" }
@@ -4768,11 +5011,15 @@ function Conversation({
   /// Drawn by this page as Enter is pressed (own.ts).
   const own = useOwn(where);
   const pending = useMemo(() => {
-    const here = (p: PendingMessage) => p.channel === channel.id && (p.thread ?? null) === (root?.id ?? null);
+    const here = (p: PendingMessage) => p.channel === channel.id && (p.thread ?? null) === (root ? numberOf(root) : null);
     const taken = screen.pending.filter(here);
     const there = new Set([...taken.map((p) => p.key), ...pages.slice(-200).map((m) => m.sentKey)]);
-    return [...taken, ...own.filter((p) => !there.has(p.key) && here(p))];
-  }, [screen.pending, own, pages, channel.id, root]);
+    const all = [...taken, ...own.filter((p) => !there.has(p.key) && here(p))];
+    // One that waits is overtaken by those that don't, so it stands below them,
+    // and is dated no earlier than what is above it.
+    const last = messages.at(-1)?.message.serverTime ?? 0;
+    return [...all.filter((p) => !p.waits), ...all.filter((p) => p.waits).map((p) => (p.at < last ? { ...p, at: last } : p))];
+  }, [messages, screen.pending, own, pages, channel.id, root]);
   /// Messages of people blocked that were asked to be shown, by channel.
   const [unhidden, setUnhidden] = useState<ReadonlySet<string>>(NONE_UNHIDDEN);
   const channelKey = `${where}#${channel.id}`;
@@ -4785,12 +5032,26 @@ function Conversation({
     [channelKey],
   );
   const gap = span?.gap;
-  const inThread = !!root;
+  const inThread = !!root && messages[0]?.message.id === root.id;
+  /// Where replies may be missing that the server has, by what it gave.
+  const lacks = useMemo(() => {
+    if (!inThread) return { older: false, breaks: [], more: false, all: false };
+    const [first, last] = [messages[1]?.message.id, messages.at(-1)!.message.id];
+    const holes = holesIn(inSpan?.given ?? [], root!.id);
+    const newest = holes.find((h) => h.to === NEWEST);
+    return {
+      older: first === undefined ? !newest && holes.length > 0 : holes.some((h) => h.from < first),
+      breaks: first === undefined ? [] : holes.filter((h) => h.to >= first && h.to < last).map((h) => h.to + 1),
+      more: !!newest || (first !== undefined && holes.some((h) => h.to >= last)),
+      /// Nothing is known of any.
+      all: !!newest && first !== undefined && newest.from < first,
+    };
+  }, [inThread, messages, inSpan?.given, root?.id]);
   // Written, and not going out until a notice below is answered.
   const waitsHere = !!channel.opened || !!channel.ownerAway;
   const unanswered = !!channel.awaitsServer;
   const entries = useMemo<Entry[]>(() => {
-    const quoted = (id: number | undefined) => (id === undefined ? undefined : byId(messages, id, shownId));
+    const quoted = (id: number | undefined) => (id === undefined ? undefined : byId(shownAll, id, shownId));
     return [
       // A thread's root stands apart from the replies, as what a gap leaves
       // out does from what is below it.
@@ -4801,13 +5062,15 @@ function Conversation({
         hidden,
         gap ?? null,
         inThread,
+        lacks.breaks,
       ),
       ...pending.map((p) => ({
         shown: pendingShown(p, me ?? "", quoted(p.replyTo)),
-        state: p.failed ? failureOf(p) : waitsHere ? ("held" as const) : !online ? ("waiting" as const) : unanswered && p.ref ? ("asking" as const) : ("sending" as const),
+        ...(p.waits ? { waits: p.waits } : {}),
+        state: p.failed ? failureOf(p) : p.waits ? ("queued" as const) : waitsHere ? ("held" as const) : !online ? ("waiting" as const) : unanswered && p.ref ? ("asking" as const) : ("sending" as const),
       })),
     ];
-  }, [listing, messages, pending, me, online, hidden, inThread, gap, waitsHere, unanswered]);
+  }, [listing, messages, shownAll, pending, me, online, hidden, inThread, gap, lacks.breaks.join(), waitsHere, unanswered]);
 
   const hand = (o: Own) => {
     deliver(client, o).catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
@@ -4816,12 +5079,19 @@ function Conversation({
   // -- What may be done here ----------------------------------------------------------
 
   const slowWait = useCountdown(channel.slowWait);
+  /// Whether one of this person's goes first, here or in a thread.
+  const ahead = !channel.slowmodeExempt && screen.pending.some((p) => p.channel === channel.id && !p.failed && (!p.waits || !(p.waits.files || p.waits.stuck)));
   const self = reportAs === undefined ? undefined : members.get(reportAs);
   const heldBack = self?.unverified ? verification : undefined;
   const verifyWait = useCountdown(heldBack === "wait" ? verifyWaitLeft : 0);
   const [showPins, setShowPins] = useState(false);
   const pins = community?.pins ?? NO_PINS;
-  const pinnedIds = useMemo(() => new Set(pins.map((p) => p.id)), [pins]);
+  // One sent again since is still the one pinned.
+  const pinnedNow = (p: ThreadRef) => {
+    const m = pinned(p, all);
+    return m === null || m === "changed" ? p.id : m.id;
+  };
+  const pinnedIds = useMemo(() => new Set(pins.map(pinnedNow)), [pins, all]);
   const mayPin = threaded && community.pins !== null && channel.canManageMessages && !readOnly;
   const counts = threaded && !root ? folding.counts : undefined;
   const held = peer?.keyChange?.hold === true;
@@ -4852,23 +5122,27 @@ function Conversation({
           : start;
   const [verifying, setVerifying] = useState(false);
   // The bots that read this channel, and the commands they list.
-  const bots = [...members.values()].filter((m) => m.bot?.reads.includes(channel.id));
+  const everybody = useMemo(() => [...members.values()], [members]);
+  const bots = useMemo(() => everybody.filter((m) => m.bot?.reads.includes(channel.id)), [everybody, channel.id]);
   const commands = bots.flatMap((b) =>
     b.bot!.commands.map((c) => ({ name: c.name, description: c.description ?? "", bot: b.id, botName: label(b) })),
   );
+  const called = useNamed(everybody);
   const options = useMemo(
-    () => mentionOptions([...members.values()].filter((m) => !m.former), roles, me, conversation !== undefined || channel.canMentionEveryone),
-    [members, roles, me, conversation, channel.canMentionEveryone],
+    () => mentionOptions(called.filter((m) => !m.former), roles, me, conversation !== undefined || channel.canMentionEveryone),
+    [called, roles, me, conversation, channel.canMentionEveryone],
   );
   const roleById = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
-  const files = screen.uploads.filter((u) => u.channel === channel.id && (u.root ?? null) === rootId);
+  // Not those that go with a message sent here: the field is for the next one.
+  const ownFiles = useOwnFiles();
+  const files = screen.uploads.filter((u) => u.channel === channel.id && (u.root ?? null) === rootId && !ownFiles.has(u.id));
 
   function setPins(next: ThreadRef[]) {
     orSay(client.request({ op: "setPins", channel: channel.id, pins: next }));
   }
 
   function unpin(id: number) {
-    setPins(pins.filter((p) => p.id !== id));
+    setPins(pins.filter((p) => p.id !== id && pinnedNow(p) !== id));
   }
 
   function pin(m: ChatMessage) {
@@ -4891,17 +5165,33 @@ function Conversation({
   /// The picture open over the window.
   const [picture, setPicture] = useState<FileRef | null>(null);
   const place = { channel: channel.id, conversation, community: conversation ? undefined : where };
+  const thread = rootId ?? undefined;
 
   // Older and newer messages come a page at a time.
   const asking = useRef(false);
   const ask = (op: "earlier" | "later", around: { from: number; to: number }) => {
-    if (asking.current || root) return;
+    if (asking.current) return;
     asking.current = true;
-    quietly(client.request({ op, ...place, around }).finally(() => (asking.current = false)));
+    quietly(client.request({ op, ...place, thread, around }).finally(() => (asking.current = false)));
   };
+  /// What the list of a thread says where its server may have more.
+  const notes = ((): ThreadNotes | undefined => {
+    if (!inThread) return undefined;
+    const asking = inSpan?.asking;
+    const is: Fetching = !online || !ready ? "away" : asking === "failed" || asking === "unopened" ? asking : "loading";
+    return {
+      counted: repliesSaid(folding.repliesTo(root), "Replies"),
+      // While all is asked for, the foot says so.
+      older: lacks.older && !(lacks.all && is === "loading") ? is : inSpan?.before ? "loading" : null,
+      breaks: lacks.breaks,
+      between: is,
+      more: lacks.more ? is : null,
+      onAgain: () => ask("earlier", { from: 0, to: 0 }),
+    };
+  })();
   const onLatest = useCallback(() => {
-    if (span?.gap) quietly(client.request({ op: "latest", channel: channel.id, conversation }));
-  }, [span, channel.id, conversation]);
+    if (span?.gap) quietly(client.request({ op: "latest", channel: channel.id, thread, conversation }));
+  }, [span, channel.id, thread, conversation]);
 
   /// The message gone to, from a search, a pin or a reply: marked, and
   /// brought into view once the list holds it.
@@ -4909,29 +5199,41 @@ function Conversation({
   const going = useRef<number | null>(null);
   const goTo = (id: number) => {
     going.current = null;
-    if (messages.some((m) => m.message.id === id)) {
+    // What a thread lists as it opens isn't settled yet.
+    if ((!root || inSpan) && messages.some((m) => m.message.id === id)) {
       setFocused(id);
       list.current?.reveal(id, "middle");
       return;
     }
     const lost = () => say("This device doesn't have that message. It may have been deleted.");
-    if (root) return lost();
-    client.request<boolean>({ op: "showFrom", ...place, id }).then(
-      (shown) => {
-        if (!shown) return lost();
-        going.current = id;
-        setFocused(id);
-      },
-      (e: unknown) => say(e instanceof Error ? e.message : String(e)),
-    );
+    const awaited = () => {
+      going.current = id;
+      setFocused(id);
+    };
+    if (rootId !== null) {
+      client
+        .request<boolean>({ op: "showFrom", ...place, thread, id })
+        .then((shows) => (shows ? awaited() : lost()))
+        .catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
+      return;
+    }
+    const of = community ? client.request<number | null>({ op: "threadOf", channel: channel.id, id }) : Promise.resolve(null);
+    of
+      .then(async (thread) => {
+        if (thread !== null) community!.onThread(thread, id);
+        else if (!forum && (await client.request<boolean>({ op: "showFrom", ...place, id }))) awaited();
+        else lost();
+      })
+      .catch((e: unknown) => say(e instanceof Error ? e.message : String(e)));
   };
+  useEffect(() => () => void (going.current = null), []);
   useLayoutEffect(() => {
     const id = going.current;
     if (id !== null && list.current?.reveal(id, "middle")) going.current = null;
   }, [messages, focused]);
   const asked = useRef<Focus | null>(null);
   useEffect(() => {
-    if (!focus || asked.current === focus || messages.length === 0) return;
+    if (!focus || asked.current === focus || (messages.length === 0 && !forum)) return;
     asked.current = focus;
     goTo(focus.id);
   }, [focus, messages]);
@@ -4946,7 +5248,7 @@ function Conversation({
   const opened = useRef(false);
   /// The newest message read, where those after it weren't all held.
   const [readTo, setReadTo] = useState<number | null>(null);
-  const others = (m: ChatMessage) => m.sender !== me && !m.reaction && !m.edit && !m.deleted && !blocked.has(m.sender);
+  const others = (m: ChatMessage) => m.sender !== me && !m.reaction && !m.edit && !m.deleted && !m.was?.read && !blocked.has(m.sender);
   const markNew = (from: number) => {
     const id = messages.find((s) => s.message.id >= from && others(s.message))?.message.id;
     if (id === undefined) return;
@@ -4956,6 +5258,7 @@ function Conversation({
   useLayoutEffect(() => {
     if (opened.current || messages.length === 0) return;
     opened.current = true;
+    if (forum) return;
     let left = unreadAtOpen;
     for (let i = pages.length - 1; i >= 0 && left > 0; i--) {
       if (!others(pages[i])) continue;
@@ -4970,6 +5273,11 @@ function Conversation({
       }),
     );
   }, [messages.length]);
+  /// A forum marks each post written in since.
+  const [forumRead, setForumRead] = useState<number | null>(null);
+  useEffect(() => {
+    if (forum) quietly(client.request<number | null>({ op: "lastRead", ...place }).then(setForumRead));
+  }, [forum]);
   useLayoutEffect(() => {
     if (readTo === null || !messages.some((m) => m.message.id > readTo)) return;
     markNew(readTo + 1);
@@ -5013,7 +5321,7 @@ function Conversation({
       pending: {
         key,
         channel: channel.id,
-        ...(root ? { thread: root.id } : {}),
+        ...(root ? { thread: numberOf(root) } : {}),
         ...(w.title ? { title: w.title } : {}),
         text: w.text,
         at: Math.floor(Date.now() / 1000),
@@ -5036,7 +5344,29 @@ function Conversation({
         ...(w.emoji.length ? { emoji: w.emoji } : {}),
         ...(w.previews.length ? { previews: w.previews } : {}),
       },
+      adding: w.adding,
     });
+  }
+
+  /// Puts a message back in the field it was written in, with those of its
+  /// files that are here still.
+  function backInField(p: PendingMessage, back: TakenBack & { adding?: Adding[] }) {
+    const to = all.find((m) => m.id === p.replyTo);
+    const words: Draft = {
+      text: p.text,
+      ...(p.title ? { title: p.title } : {}),
+      ...(to ? { replyTo: answered(to) } : {}),
+      ...(back.files.length < p.files.length ? { files: p.files.length } : {}),
+    };
+    if (composer.current) return composer.current.write(words, back);
+    // The person went to another channel meanwhile.
+    const at = draftKey(where, channel.id, rootId);
+    const { draft, lost } = backTo(keptDraft(at), words);
+    keepDraft(at, draft);
+    if (lost) say(ANSWERS_ANOTHER);
+    // The field there begins as its files say.
+    if (back.files.length > 0) orSay(client.request({ op: "cleanUploads", ids: back.files, clean: true }));
+    for (const f of back.adding ?? []) f.clean = true;
   }
 
   function react(m: Shown, emoji: string, custom: CustomEmoji | undefined, remove: boolean) {
@@ -5130,6 +5460,16 @@ function Conversation({
       } else if (mine) hand(mine);
       else orSay(client.request({ op: "sendAgain", key, conversation }));
     },
+    takeBack: (key) => {
+      const row = pending.find((p) => p.key === key);
+      if (!row) return;
+      const mine = ownOf(key);
+      if (mine?.pending.waits) {
+        forget(key);
+        backInField(row, { files: mine.request.files ?? [], adding: mine.adding });
+      } else orSay(client.request<TakenBack>({ op: "takeBack", key, clean: composer.current?.cleans() ?? true, conversation }).then((back) => backInField(row, back)));
+    },
+    asIs: (key, files) => orSay(client.request({ op: "sendAsIs", key, files })),
     discard: (key) => {
       forget(key);
       orSay(client.request({ op: "discard", key, conversation }));
@@ -5153,6 +5493,7 @@ function Conversation({
       webhooks,
       where,
       me,
+      online,
       maySend,
       canDelete,
       stillThere,
@@ -5166,7 +5507,7 @@ function Conversation({
       blocked,
       actions,
     }),
-    [blocked, members, roleById, webhooks, where, me, maySend, canDelete, stillThere, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
+    [blocked, members, roleById, webhooks, where, me, online, maySend, canDelete, stillThere, reportAs, mayThread, mayPin, people, threaded, pinnedIds, counts, actions],
   );
 
   // A file dragged anywhere over the window can be dropped here.
@@ -5315,36 +5656,30 @@ function Conversation({
       </header>
       {banners}
       {forum && community ? (
-        // Each post is a stop of the Tab key; without one, the list is.
-        <div
-          className="messages in-flow"
-          role="log"
-          aria-live="off"
-          aria-label={`Messages in ${title ?? channel.name}`}
-          tabIndex={messages.length === 0 ? 0 : undefined}
-        >
-          {messages.length === 0 && pending.length === 0 && (
-            <div className="empty">
-              {nothingHere(`No posts in ${channel.name} yet. Start one below.`)}
-            </div>
-          )}
-          <Posts
-            messages={messages}
-            pending={pending}
-            online={online}
-            held={waitsHere}
-            unanswered={unanswered}
-            actions={actions}
-            folding={folding}
-            members={members}
-            blocked={blocked}
-            webhooks={webhooks}
-            reveal={canDelete}
-            stillThere={stillThere}
-            name={channel.name}
-            onOpen={community.onThread}
-          />
-        </div>
+        <Posts
+          forum={channelKey}
+          name={title ?? channel.name}
+          messages={messages}
+          changed={pages}
+          pending={pending}
+          span={posts}
+          online={online}
+          held={waitsHere}
+          unanswered={unanswered}
+          actions={actions}
+          folding={folding}
+          me={me}
+          readTo={forumRead}
+          nameOf={(m) => label(members.get(m.sender))}
+          relayed={(m) => webhookName(m, webhooks)}
+          isBlocked={(m) => blocked.has(m.sender) && m.webhook == null}
+          reveal={canDelete}
+          undone={(m) => !!stillThereOf(stillThere, m)}
+          ready={ready}
+          empty={nothingHere(`No posts in ${channel.name} yet. Start one below.`)}
+          onOpen={community.onThread}
+          onMore={() => client.request({ op: "earlier", ...place, around: { from: 0, to: 0 } })}
+        />
       ) : (
         <CallBack value={callPlace}>
           <MentionOptions value={options}>
@@ -5353,19 +5688,19 @@ function Conversation({
               entries={entries}
               common={common}
               label={`Messages in ${title ?? channel.name}`}
-              thread={root ? folding.replyCount(root) : undefined}
+              thread={notes}
               span={span}
-              perRow={Math.max(1, pages.length / Math.max(1, messages.length))}
+              perRow={root ? 1 : Math.max(1, pages.length / Math.max(1, messages.length))}
               newFrom={newFrom}
               focused={focused}
               editing={editing}
               empty={
                 <div className="empty">
-                  {threadGone ? THREAD_GONE : rootId !== null && !found ? THREAD_OPENS : nothingHere(`This is the start of ${peer ? `your conversation with ${here}` : here}. Say hello!`)}
+                  {threadGone ? THREAD_GONE : rootId !== null ? THREAD_OPENS : nothingHere(`This is the start of ${peer ? `your conversation with ${here}` : here}. Say hello!`)}
                 </div>
               }
               onAsk={ask}
-              onFar={(rank) => client.request<number | null>({ op: "showAt", ...place, rank })}
+              onFar={(rank) => client.request<number | null>({ op: "showAt", ...place, thread, rank })}
               onLatest={onLatest}
               onWrite={() => composer.current?.focus()}
               onKeep={(text) => {
@@ -5415,6 +5750,7 @@ function Conversation({
         </p>
       )}
       <TimerLine place={screen} />
+      <NoticeWhileWriting />
       <MentionOptions value={options}>
         <Part what="the message field">
           <Composer
@@ -5514,7 +5850,7 @@ function Conversation({
                         disabled={m === null}
                         onClick={() => {
                           setShowPins(false);
-                          goTo(p.id);
+                          goTo(pinnedNow(p));
                         }}
                       >
                         Show in channel
@@ -5532,158 +5868,16 @@ function Conversation({
       )}
       {maySend && channel.slowmode > 0 && (
         <p className="slowmode muted" role="status">
-          {slowWait > 0
-            ? `Slow mode: you can send again in ${slowWait} second${slowWait === 1 ? "" : "s"}.`
+          {ahead
+            ? "Slow mode: your next message goes once those before it have gone."
+            : slowWait > 0
+            ? `Slow mode: your next message goes in ${slowmodeText(slowWait)}.`
             : `Slow mode is on: one message every ${slowmodeText(channel.slowmode)}.`}
         </p>
       )}
     </>
   );
 }
-
-/// A forum's posts, the one last written in first.
-function Posts({
-  messages,
-  pending,
-  online,
-  held,
-  unanswered,
-  actions,
-  folding,
-  members,
-  blocked,
-  webhooks,
-  reveal,
-  stillThere,
-  name,
-  onOpen,
-}: {
-  messages: Shown[];
-  pending: PendingMessage[];
-  online: boolean;
-  held: boolean;
-  unanswered: boolean;
-  actions: RowActions;
-  folding: Folding;
-  members: Map<string, Member>;
-  blocked: ReadonlySet<string>;
-  webhooks: Webhook[];
-  /// May see what a rule hides.
-  reveal: boolean;
-  stillThere: StillThere[] | undefined;
-  name: string;
-  onOpen: (id: number) => void;
-}) {
-  const latest = useRef(onOpen);
-  latest.current = onOpen;
-  const open = useCallback((id: number) => latest.current(id), []);
-  return (
-    <ul className="posts" aria-label={`Posts in ${name}`}>
-      {pending.map((p) => (
-        <li key={p.key} className="post waiting">
-          <strong dir="auto">{p.title}</strong>
-          {p.text && (
-            <span className={p.failed ? "whole" : "muted snippet"} dir="auto">
-              {p.failed ? p.text : plain(p.text, true)}
-            </span>
-          )}
-          {p.files.map((file, i) => (
-            <FileCard key={i} file={{ blob: "", ...file }} at={null} />
-          ))}
-          {p.failed ? (
-            <NotSent how={failureOf(p)} text={p.text} onRemove={() => actions.discard(p.key)} onRetry={() => actions.retry(p.key)} />
-          ) : unanswered && online && !held && p.ref ? (
-            <Asking onRemove={() => actions.discard(p.key)} />
-          ) : (
-            <small className="muted">{held ? "Waiting: read the notice below" : online ? "Sending…" : "Waiting for a connection"}</small>
-          )}
-        </li>
-      ))}
-      {messages
-        .map((shown) => ({ shown, moved: folding.lastActivity(shown.message) }))
-        .sort((a, b) => b.moved - a.moved || b.shown.message.id - a.shown.message.id)
-        .map(({ shown, moved }) => {
-          const m = shown.message;
-          return (
-            <li key={m.id}>
-              <Row what={`post ${m.id}`} reset={shown}>
-                <Post
-                  shown={shown}
-                  replies={folding.counts.get(m.id) ?? 0}
-                  when={time(moved)}
-                  by={webhookName(m, webhooks)}
-                  sender={label(members.get(m.sender))}
-                  blocked={blocked.has(m.sender) && m.webhook == null}
-                  reveal={reveal}
-                  undone={!shown.gone && !m.deleting && !!stillThereOf(stillThere, m)}
-                  onOpen={open}
-                />
-              </Row>
-            </li>
-          );
-        })}
-    </ul>
-  );
-}
-
-const Post = memo(function Post({
-  shown: { message: m, text, held, gone },
-  replies,
-  when,
-  by,
-  sender,
-  blocked,
-  reveal,
-  undone,
-  onOpen,
-}: {
-  shown: Shown;
-  replies: number;
-  /// When its thread last moved, in words: they change with the day.
-  when: string;
-  by: string | undefined;
-  sender: string;
-  blocked: boolean;
-  reveal: boolean;
-  /// A moderator had deleted it, and it is there again.
-  undone: boolean;
-  onOpen: (id: number) => void;
-}) {
-  return (
-    <button type="button" className="post" onClick={() => onOpen(m.id)}>
-      {gone || m.deleting ? (
-        <span className="muted">{!gone ? "Waiting to delete" : m.disappeared ? "This post disappeared." : "Post deleted"}</span>
-      ) : blocked ? (
-        <strong>Blocked post</strong>
-      ) : held && !reveal ? (
-        <>
-          <strong>Hidden post</strong>
-          <span className="muted snippet">Hidden by this server's rule "{held}".</span>
-        </>
-      ) : (
-        <>
-          <strong dir="auto">{m.title || plain(text).split("\n")[0] || "Untitled post"}</strong>
-          {held && <span className="muted snippet">Hidden from members by this server's rule "{held}".</span>}
-          {text && (
-            <span className="muted snippet" dir="auto">
-              {plain(text, true)}
-            </span>
-          )}
-        </>
-      )}
-      <small className="muted">
-        {!gone && (
-          <>
-            {by && <><bdi>{by}</bdi>, relayed by </>}
-            <bdi>{sender}</bdi> ·{" "}
-          </>
-        )}
-        <span>{replies === 1 ? "1 reply" : `${replies} replies`}</span> · {when} {!gone && <TimerMark message={m} />}
-      </small>
-      {undone && <small className="undone">Its deletion was lost</small>}
-    </button>
-  );
-});
 
 const THREAD_GONE = "This thread's first message isn't here any more.";
 const THREAD_OPENS = "Opening the thread…";
@@ -5714,7 +5908,7 @@ let openReport: ((m: ChatMessage, name: string) => void) | null = null;
 
 async function deleteMessage(m: ChatMessage, sender: string) {
   if (!(await ask(deleting(sender)))) return;
-  await act(client, { kind: "deleteMessage", channel: m.channel, id: m.id });
+  await act(client, { kind: "deleteMessage", channel: m.channel, id: m.id, ...(m.ref ? { ref: m.ref } : {}) });
 }
 
 
@@ -5744,6 +5938,7 @@ function Home({ home, screen }: { home: HomeScreen; screen: Screen }) {
       {open && (open.gone || outOf(open)) && (
         <GoneBanner conversation={open.key} kind={open.kind} gone={open.gone} replaced={open.replaced} out={outOf(open)} />
       )}
+      {open && !open.gone && <WentOn key={`went on ${open.key}`} where={open.key} view={open.view} />}
       {open?.blocked && <BlockedBanner key={open.key} conversation={open.key} person={{ identity: open.blocked, name: open.name }} />}
       {open?.reading && !open.gone && (
         <div className="banner" role="status">

@@ -14,7 +14,7 @@ const ORIGIN_B = `http://${DOMAIN_B}:${PORT_B}`;
 type Answer = { kind?: string; run?: string; blob?: number[]; secret?: number[]; again?: boolean; bytes?: number; error?: string };
 
 /// One of the bridge's calls, bytes as lists.
-function call(page: Page, name: "keyStore" | "sealKey" | "openKey" | "freeSpace", bytes?: number[]): Promise<Answer> {
+function call(page: Page, name: "keyStore" | "sealKey" | "openKey" | "freeSpace" | "mend", bytes?: number[]): Promise<Answer> {
   return page.evaluate(
     async ([name, bytes]) => {
       const bridge = (globalThis as unknown as { mooseDesktop: Record<string, (b?: Uint8Array) => Promise<Record<string, unknown>>> }).mooseDesktop;
@@ -39,7 +39,7 @@ test("without a keyring the page is told there is no store, and the setup page i
   const home = temp("none");
   const { app, page } = await launch(home);
   // The setup page has the same preload, and isn't the app's own page.
-  for (const name of ["keyStore", "sealKey", "openKey", "freeSpace"] as const) expect(await call(page, name, secret)).toEqual({ error: "refused" });
+  for (const name of ["keyStore", "sealKey", "openKey", "freeSpace", "mend"] as const) expect(await call(page, name, secret)).toEqual({ error: "refused" });
   await enter(page);
   expect(await call(page, "keyStore")).toEqual({ kind: "none", run: expect.stringMatching(/^[0-9a-f-]{36}$/) });
   expect(await call(page, "sealKey", secret)).toEqual({ error: "none" });

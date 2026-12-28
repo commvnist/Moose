@@ -108,7 +108,7 @@ impl Maker {
             names::seal_change(&mut change, &key, true);
         }
         let time = 1_760_000_000 + next * 60;
-        let entry = community::sign_naming_entry(by, next, head, time, change, step);
+        let entry = community::sign_entry_with(by, next, head, time, change, step, Vec::new());
         let mut body = entry.body;
         body.extend_from_slice(extra);
         let at = self.put(by.sign(Purpose::CommunityEntry, body));
@@ -259,13 +259,14 @@ fn make() {
     names::seal_change(&mut again, &key, true);
     let (next, head) = (log.head_sequence + 1, Some(log.head_hash));
     let time = 1_760_000_000 + next * 60;
-    m.put(community::sign_naming_entry(
+    m.put(community::sign_entry_with(
         owner,
         next,
         head,
         time,
         again,
         Some(step),
+        Vec::new(),
     ));
     m.held = NamesKeys::of(m.state.as_ref().unwrap(), [key]);
     m.key = Some(key);

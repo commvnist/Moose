@@ -1618,17 +1618,22 @@ mod tests {
     #[test]
     fn cpu_time_counts_every_thread_of_the_process() {
         let before = cpu_used_ns().expect("Linux reports CPU time");
-        std::thread::spawn(|| {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(300) {
+        // As long as it takes to be given that much: a busy machine may give
+        // a thread a tenth of the time that passes.
+        let mine = || {
+            let told = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+            let used = told.split_whitespace().next().unwrap();
+            used.parse::<u64>().unwrap()
+        };
+        let work = move || {
+            while mine() < 300_000_000 {
                 std::hint::black_box(0u64);
             }
-        })
-        .join()
-        .unwrap();
+        };
+        std::thread::spawn(work).join().unwrap();
         let used = cpu_used_ns().unwrap() - before;
         assert!(
-            used >= 100_000_000,
+            used >= 280_000_000,
             "{used} ns counted for 300 ms of another thread's work"
         );
     }

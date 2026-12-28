@@ -1,9 +1,10 @@
 // What the app says by itself about getting back in: that a recovery key
 // isn't saved, that one is gone, and that this browser deletes what is here.
 
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { date } from "./dates";
 import { forgetsUnvisited } from "./keep";
+import { localSettings } from "./localSettings";
 import { APP } from "./name";
 import { notices, useNotice } from "./notices";
 import type { Screen } from "./protocol";
@@ -11,6 +12,7 @@ import { goesSoon, laterFor } from "./savedKey";
 import { client } from "./session";
 import { openSettings } from "./Settings";
 import { SaveRecoveryKey } from "./Setup";
+import { FORGETS_TOLD } from "./storageNames";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /// Its dialog, with what is on the screen by then: another tab may have
@@ -22,6 +24,38 @@ function SaveIt({ first, onClose }: { first: Screen; onClose: () => void }) {
     if (held) onClose();
   }, [held]);
   return <SaveRecoveryKey screen={screen} onClose={onClose} />;
+}
+
+const told = localSettings<{ since: number; seen: boolean }>(FORGETS_TOLD, (saved) => {
+  const { since, seen } = (saved ?? {}) as { since?: unknown; seen?: unknown };
+  return { since: typeof since === "number" ? since : 0, seen: seen === true };
+});
+/// "Later" on it: back before 7 days are over, then more seldom.
+const forgetsLater = (times: number) => Math.min(5 * 2 ** times, 30) * DAY_MS;
+
+/// That this browser deletes what isn't visited. It goes behind all that can be
+/// done with, but whoever left that standing on their first day, and so never
+/// saw this, sees it first when they come back.
+function useForgets() {
+  const [unseen] = useState(() => {
+    const { since, seen } = told.get();
+    return !seen && since > 0 && Date.now() - since > DAY_MS;
+  });
+  useEffect(() => {
+    if (forgetsUnvisited && !told.get().since) told.set({ since: Date.now() });
+  }, []);
+  useNotice(
+    forgetsUnvisited && {
+      id: "forgets-unvisited",
+      level: "ask",
+      name: "This device's data",
+      text: `This browser deletes what is here, your messages too, after 7 days without a visit. To keep it, add ${APP} to your Home Screen or Dock and sign in there.`,
+      actions: [{ label: "See how", run: () => openSettings("device") }],
+      later: forgetsLater,
+      place: unseen ? "forgets-unseen" : undefined,
+      onShown: () => told.get().seen || told.set({ seen: true }),
+    },
+  );
 }
 
 /// Puts these in the queue of notices; once, in the app.
@@ -44,16 +78,7 @@ export function RecoveryNotices({ screen }: { screen: Screen }) {
       ],
     },
   );
-  useNotice(
-    forgetsUnvisited && {
-      id: "forgets-unvisited",
-      level: "ask",
-      name: "This device's data",
-      text: `This browser deletes what is here, your messages too, after 7 days without a visit. To keep it, add ${APP} to your Home Screen or Dock and sign in there.`,
-      actions: [{ label: "See how", run: () => openSettings("device") }],
-      later: laterFor,
-    },
-  );
+  useForgets();
   const unsaved = screen.recoveryState === "plain" || screen.recoveryState === "copy";
   const ending = goesSoon(screen);
   // A new key is asked for as the first one was.

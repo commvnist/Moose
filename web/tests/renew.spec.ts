@@ -1,6 +1,6 @@
 // A device that was already in use starts to have the system's key store open
 // it: the store itself on the real disk of a real browser, from profiles made
-// by the store of 0.9.2 (tests/data), and that one on what comes of them.
+// by the store of 0.17.2 (tests/data), and that one on what comes of them.
 
 import { test as base, expect, type Page } from "@playwright/test";
 import { fileURLToPath } from "node:url";
@@ -45,7 +45,7 @@ test.afterAll(() => server.close());
 
 async function share() {
   const now = await import("/src/store.ts" as string);
-  const then = await import("/tests/data/store-0.9.2.js" as string);
+  const then = await import("/tests/data/store-0.17.2.js" as string);
   const bytes = (n: number) => new Uint8Array(32).fill(n);
   const S = bytes(2);
   const secrets: Record<string, Uint8Array> = {
@@ -116,7 +116,7 @@ async function share() {
       now, then, secrets, home, proof, disk, place, message, written, shares,
       way: (kind: string) => ({ secret: secrets[kind], way: ways[kind] }),
       seal: async () => ({ blob: new Uint8Array([9, 9]), hash: await now.sha256(S) }),
-      /// A profile as 0.9.2 leaves it, locked as `kind` says, with something
+      /// A profile as 0.17.2 leaves it, locked as `kind` says, with something
       /// of all it keeps; the last message only beside the account.
       make: async (kind: string) => {
         localStorage.clear();
@@ -175,7 +175,7 @@ const KINDS = ["never", "off", "pin", "passphrase", "remote"] as const;
 const ALL = { home: "here.example", queued: ["queued"], drafts: ["early", "late"], desk: "desk", signing: "way", kept: ["m1", "m2", "m3", "m4"] };
 
 for (const kind of KINDS) {
-  test(`a profile of 0.9.2 (${kind}) holds everything after it moved, and nothing of the old key opens it`, async ({ tab }) => {
+  test(`a profile of 0.17.2 (${kind}) holds everything after it moved, and nothing of the old key opens it`, async ({ tab }) => {
     let page = await tab();
     await page.evaluate((kind) => at.make(kind), kind);
     await page.close();
@@ -218,7 +218,29 @@ for (const kind of KINDS) {
     if (kind === "remote") expect(await page.evaluate(() => Object.values(at.shares()).map((s: any) => s.auths.length))).toEqual([2]);
   });
 
-  test(`a profile of 0.9.2 (${kind}) holds everything wherever its move stopped`, async ({ tab }) => {
+  test(`a profile of 0.17.2 (${kind}) opens by each of its ways and holds everything, also where the system's key store had it already`, async ({ tab }) => {
+    for (const keeps of [false, true]) {
+      let page = await tab();
+      const ways: string[] = await page.evaluate(
+        async ([kind, keeps]) => {
+          await at.make(kind);
+          if (keeps) await at.move(kind, await at.open(undefined, at.then.Store));
+          const lock = (await at.disk()).find(([name]: [string]) => name === "kv/lock")?.[1];
+          return (lock?.ways ?? []).map((w: any) => w.kind).filter((way: string) => way !== "device");
+        },
+        [kind, keeps] as const,
+      );
+      expect(ways.length > 0).toBe(keeps || !["never", "off"].includes(kind));
+      await page.close();
+      for (const way of ways.length > 0 ? ways : [undefined]) {
+        page = await tab();
+        expect(await page.evaluate(async (way) => at.holds(await at.open(way)), way), `${way}`).toEqual(ALL);
+        await page.close();
+      }
+    }
+  });
+
+  test(`a profile of 0.17.2 (${kind}) holds everything wherever its move stopped`, async ({ tab }) => {
     test.setTimeout(240_000);
     let moved = 0;
     let ended = false;

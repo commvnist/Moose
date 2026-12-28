@@ -30,6 +30,8 @@ contextBridge.exposeInMainWorld("mooseDesktop", {
   openKey: (blob) => ipcRenderer.invoke("moose:open-key", blob),
   /** The room on the disk that holds this data (space.js). */
   freeSpace: () => ipcRenderer.invoke("moose:free-space"),
+  /** What a full disk left of the databases (mend.js). @param {"start" | "again" | "keep" | "anyway" | "over" | `told ${number}` | "lost" | "new" | `leaves ${string}` | "stays" | `gone ${string}` | "drop" | "kept" | `time ${number}`} when */
+  mend: (when) => ipcRenderer.invoke("moose:mend", String(when)),
   /** Whether the app may end and open again by itself, for an update (install.js), whether it is in a call or sends something, and whether in a call: a page that doesn't say may be. @param {boolean} can @param {boolean} busy @param {boolean} [call] */
   restartable: (can, busy, call = busy) => void ipcRenderer.invoke("moose:restartable", can === true, busy === true, call === true),
   servers: {

@@ -4,13 +4,13 @@
 // `fold` makes of the whole list.
 
 import type { ChatMessage } from "./protocol";
-import { editsMessage, fold, shownOf, type Shown } from "./rich";
+import { editsMessage, fold, names, numberOf, shownOf, type Shown } from "./rich";
 import { keepSame, sameShown } from "./log/rows";
 import { byId, changes, patched, placeOf, type Patch } from "./sorted";
-import { replyCount, replyCounts } from "./threads";
+import { countReplies, replyCounts, type Replies } from "./threads";
 
-/// How many replies each message has, by its id.
-export type Counts = Pick<ReadonlyMap<number, number>, "get" | "has">;
+/// The replies each message has, by its id.
+export type Counts = Pick<ReadonlyMap<number, Replies>, "get" | "has">;
 
 /// Changed messages up to which a list is never read anew.
 const MANY = 1000;
@@ -53,9 +53,13 @@ export class Folding {
   private answers = new Naming<number>();
   /// Replies that aren't deleted, by the root they name.
   private replies = new Naming<string>();
+  /// The last of those in a list that isn't by id.
+  private latest = new Map<string, ChatMessage>();
   /// How many messages of one's own are in the thread of each.
   private mine = new Map<number, number>();
-  private counted = new Map<number, number>();
+  private counted = new Map<number, Replies>();
+  /// How many messages have a number another one took (rich.ts, `numberOf`).
+  private beside = 0;
   /// Another object once a count is another.
   counts: Counts = this.told();
   /// Whether the list is by id, each once. One that isn't is gone through
@@ -81,6 +85,8 @@ export class Folding {
     const touched = new Set<number>();
     for (const p of parts) for (let i = p.from; i < p.was; i++) this.note(was[i], "remove", touched);
     for (const p of parts) for (let i = p.at; i < p.now; i++) this.note(list[i], "add", touched);
+    // What names a number may mean any message that has it.
+    if (this.beside > 0) for (const id of [...touched]) for (const m of this.having(id)) touched.add(m.id);
     this.count(touched);
     if (!same || anew) {
       const next: Shown[] = [];
@@ -93,25 +99,36 @@ export class Folding {
     return (this.shown = this.renewed([...touched].sort((a, b) => a - b)));
   }
 
-  /// Replies under `root`: as many as the server counted, or as arrived.
-  replyCount(root: ChatMessage): number {
-    if (!this.ordered) return replyCount(root, this.list);
-    return Math.max(root.replies ?? 0, root.hash ? this.replies.get(threadKey(root.id, root.hash)).length : 0);
+  /// The replies under `root`.
+  repliesTo(root: ChatMessage): Replies {
+    if (!this.ordered) return replyCounts(this.list).get(root.id) ?? { count: 0, more: false };
+    const replies = root.hash ? this.replies.get(threadKey(numberOf(root), root.hash)) : [];
+    return countReplies(root, replies, (r) => [...this.edits.get(numberOf(r)), ...this.reactions.get(numberOf(r))]);
+  }
+
+  /// The newest reply here in the thread under `m`.
+  lastReply(m: ChatMessage): ChatMessage | undefined {
+    if (!m.hash) return undefined;
+    if (this.ordered) return this.replies.get(threadKey(numberOf(m), m.hash)).at(-1);
+    return this.latest.get(threadKey(numberOf(m), m.hash));
   }
 
   /// When the thread under `m` last moved (server time, seconds).
   lastActivity(m: ChatMessage): number {
-    const last = !m.hash
-      ? undefined
-      : this.ordered
-        ? this.replies.get(threadKey(m.id, m.hash)).at(-1)
-        : this.list.findLast((r) => !r.deleted && r.thread?.id === m.id && r.thread.hash === m.hash);
-    return Math.max(m.serverTime, m.lastReplyAt ?? 0, last?.serverTime ?? 0);
+    return Math.max(m.serverTime, this.byServer(m) ? (m.lastReplyAt ?? 0) : 0, this.lastReply(m)?.serverTime ?? 0);
+  }
+
+  /// Whether what the server says of the newest in the thread under `m` counts:
+  /// where all of that is in the list, it was a reply there, or an edit of one
+  /// or a reaction, which are none.
+  byServer(m: ChatMessage): boolean {
+    return !!m.here || !!this.counted.get(m.id)?.more;
   }
 
   /// Whether `me` wrote in the thread of message `root`.
-  wroteIn(root: number): boolean {
-    return this.ordered ? this.mine.has(root) : this.list.some((m) => m.thread?.id === root && m.sender === this.me);
+  wroteIn(root: ChatMessage): boolean {
+    const id = numberOf(root);
+    return this.ordered ? this.mine.has(id) : this.list.some((m) => m.thread?.id === id && m.sender === this.me);
   }
 
   private forget() {
@@ -120,8 +137,10 @@ export class Folding {
     this.reactions = new Naming();
     this.answers = new Naming();
     this.replies = new Naming();
+    this.latest = new Map();
     this.mine = new Map();
     this.counted = new Map();
+    this.beside = 0;
     this.counts = this.told();
     this.ordered = true;
   }
@@ -130,6 +149,7 @@ export class Folding {
   private plain(): Shown[] {
     this.ordered = false;
     this.counted = replyCounts(this.list);
+    this.latest = new Map(this.list.flatMap((m) => (m.thread && !m.deleted ? [[threadKey(m.thread.id, m.thread.hash), m] as const] : [])));
     this.counts = this.told();
     return (this.shown = keepSame(this.shown, fold(this.list, this.me, this.online, this.blocked)));
   }
@@ -139,15 +159,18 @@ export class Folding {
   private note(m: ChatMessage, how: "add" | "remove", touched: Set<number>) {
     const touch = (id: number) => {
       touched.add(id);
-      for (const answer of this.answers.get(id)) touched.add(answer.id);
+      for (const answer of this.answers.get(Math.floor(id))) touched.add(answer.id);
     };
     touched.add(m.id);
+    if (!Number.isInteger(m.id)) this.beside += how === "add" ? 1 : -1;
     if (m.edit) {
       this.edits[how](m.edit.target, m);
       touch(m.edit.target);
+      this.touchRoot(m.edit.target, touched);
     } else if (m.reaction) {
       this.reactions[how](m.reaction.target, m);
       touched.add(m.reaction.target);
+      this.touchRoot(m.reaction.target, touched);
     } else {
       if (m.replyTo !== undefined) this.answers[how](m.replyTo, m);
       touch(m.id);
@@ -163,14 +186,20 @@ export class Folding {
     }
   }
 
+  /// The server counts what changes a reply too.
+  private touchRoot(id: number, touched: Set<number>) {
+    for (const m of this.having(id)) if (m.thread) touched.add(m.thread.id);
+  }
+
   private count(touched: Set<number>) {
     let other = false;
     for (const id of touched) {
       const m = byId(this.list, id, idOf);
-      const count = m && !m.thread ? this.replyCount(m) : 0;
-      if (count === (this.counted.get(id) ?? 0)) continue;
+      const now = m && !m.thread ? this.repliesTo(m) : { count: 0, more: false };
+      const was = this.counted.get(id);
+      if (now.count === (was?.count ?? 0) && now.more === (was?.more ?? false)) continue;
       other = true;
-      if (count > 0) this.counted.set(id, count);
+      if (now.count > 0 || now.more) this.counted.set(id, now);
       else this.counted.delete(id);
     }
     if (other) this.counts = this.told();
@@ -181,6 +210,12 @@ export class Folding {
     return { get: (id) => counted.get(id), has: (id) => counted.has(id) };
   }
 
+  /// The messages of the number `id` has, by the order of the list.
+  private *having(id: number) {
+    const number = Math.floor(id);
+    for (let i = placeOf(this.list, number, idOf); i < this.list.length && numberOf(this.list[i]) === number; i++) yield this.list[i];
+  }
+
   /// `m` as shown; null where it is no row.
   private one(m: ChatMessage): Shown | null {
     if (m.edit || m.reaction) return null;
@@ -189,12 +224,11 @@ export class Folding {
       online: this.online,
       blocked: this.blocked,
       hasReplies: (id) => this.counted.has(id),
-      message: (id) => {
-        const target = byId(this.list, id, idOf);
-        return target && !target.edit && !target.reaction ? target : undefined;
+      message: (id, ref) => {
+        for (const target of this.having(id)) if (!target.edit && !target.reaction && names(ref, target)) return target;
       },
-      edit: (of) => this.edits.get(of.id).findLast((e) => editsMessage(e, of)),
-      reactions: (id) => this.reactions.get(id),
+      edit: (of) => this.edits.get(numberOf(of)).findLast((e) => editsMessage(e, of)),
+      reactions: (of) => this.reactions.get(numberOf(of)),
     });
   }
 

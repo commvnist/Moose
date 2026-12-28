@@ -10,6 +10,7 @@ use moose_proto::v1::Signed;
 
 use super::{Document, IdentityError, Recovery, RecoveryChange, decode, verify_rotation};
 use crate::keys::{PublicKey, Purpose};
+use crate::member::Profile;
 
 /// How many key changes in a row are followed.
 const MOST_ROTATIONS: usize = 8;
@@ -21,6 +22,17 @@ pub struct Held {
     pub key: PublicKey,
     pub recovery: PublicKey,
     pub changes: Vec<Signed>,
+}
+
+impl From<&Profile> for Held {
+    fn from(behind: &Profile) -> Self {
+        Self {
+            key: behind.identity_key,
+            recovery: behind.recovery.sign_key,
+            // The home's document has them.
+            changes: Vec::new(),
+        }
+    }
 }
 
 impl From<&Document> for Held {

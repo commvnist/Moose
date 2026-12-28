@@ -67,7 +67,7 @@ message CallTicket {
   string issuer = 1;
   string via = 2;
   uint64 space = 3;
-  uint64 channel = 4; // with `space`, names the call and its call group
+  uint64 channel = 4; // with `space`, names the call
   bytes identity = 5;
   bytes device = 6;
   repeated string publish = 7;
@@ -93,5 +93,4 @@ message TicketPresentation {
 message RedeemTicket {
   Signed presentation = 1;      // a TicketPresentation
   Signed identity_document = 2; // the device's own, listing it
-  bool sealed = 3;              // as in JoinVoice
 }

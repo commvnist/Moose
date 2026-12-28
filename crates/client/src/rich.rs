@@ -75,14 +75,20 @@ pub struct Shown {
 }
 
 /// The message `content` shows, if it is a person's message. Malformed
-/// emoji, previews and reply ids are dropped, keeping the rest; a
+/// emoji, previews and reply ids are dropped, and files beyond the most a
+/// message carries, keeping the rest; a
 /// malformed reaction shows nothing.
 pub fn shown(content: &pb::Content) -> Option<Shown> {
     match content.kind.as_ref()? {
         pb::content::Kind::Text(t) => Some(Shown {
             kind: Kind::Text,
             text: t.body.clone(),
-            attachments: t.attachments.clone(),
+            attachments: t
+                .attachments
+                .iter()
+                .take(crate::MAX_ATTACHMENTS)
+                .cloned()
+                .collect(),
             reply_to: message_id(&t.reply_to).filter(|_| t.reply_ref.len() == 16),
             target_ref: reference(&t.reply_ref).filter(|_| t.reply_to.len() == 8),
             emoji: kept_emoji(&t.emoji),
@@ -327,6 +333,14 @@ mod tests {
             MAX_EMOJI
         );
         assert!(check(&content(pb::content::Kind::Text(many))).is_err());
+    }
+
+    #[test]
+    fn a_message_shows_no_more_files_than_one_can_be_sent_with() {
+        let mut t = text("look");
+        t.attachments = vec![pb::Attachment::default(); 30_000];
+        let shown = shown(&content(pb::content::Kind::Text(t))).unwrap();
+        assert_eq!(shown.attachments.len(), crate::MAX_ATTACHMENTS);
     }
 
     #[test]

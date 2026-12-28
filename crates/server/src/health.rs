@@ -208,6 +208,8 @@ pub async fn status(config: &Config) -> bool {
         })),
     );
     part("servers", changed_keys(config).await);
+    part("clock", clock(config).await);
+    part("indexes", indexes(config).await);
     works
 }
 
@@ -218,6 +220,28 @@ async fn changed_keys(config: &Config) -> Result<String, String> {
     Ok(match changed.len() {
         0 => "ok".into(),
         n => format!("{n} changed their key in the last 14 days"),
+    })
+}
+
+/// Whether the clock jumped and what goes by its age waits for that.
+async fn clock(config: &Config) -> Result<String, String> {
+    let (said,): (String,) = read(config, crate::expiry::STATUS).await?;
+    Ok(said)
+}
+
+/// Whether an index waits for a later start (`db::migrate`): the server runs
+/// without it.
+async fn indexes(config: &Config) -> Result<String, String> {
+    let (built,): (Vec<i64>,) = read(
+        config,
+        "SELECT coalesce(array_agg(version), '{}') FROM _sqlx_migrations WHERE success",
+    )
+    .await?;
+    Ok(match crate::db::indexes_left(&built) {
+        0 => "ok".into(),
+        n => format!(
+            "{n} not built yet: the disk had too little room, or the database stopped meanwhile"
+        ),
     })
 }
 

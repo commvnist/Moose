@@ -83,7 +83,17 @@ final class AppWebViewClient extends BridgeWebViewClient {
         appOrigins.addAll(servers.list());
         opened.addAll(appOrigins);
         PhoneKeys phone = new PhoneKeys(context);
-        keys = new KeyBridge(new SystemKey(phone, phone, KeyBridge.RUN), () -> new StatFs(context.getDataDir().getPath()).getAvailableBytes(), appOrigins);
+        keys = new KeyBridge(new SystemKey(phone, phone, KeyBridge.RUN), new KeyBridge.Disk() {
+            @Override
+            public long free() {
+                return new StatFs(context.getDataDir().getPath()).getAvailableBytes();
+            }
+
+            @Override
+            public Mend.Came mend(String when, String origin) {
+                return Mend.asked(context, when, origin);
+            }
+        }, appOrigins);
         keys.listen(bridge.getWebView());
         pushes = new PushBridge(PushReceiver.book(context), notices, appOrigins);
         pushes.listen(bridge.getWebView());

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
 import { watchConsole } from "./console";
+import { FIREFOX, WEBKIT } from "./engine";
 
 watchConsole();
 
@@ -76,17 +77,29 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
           spoil: async (name: string) => {
             const [[, was]] = await is.records(name);
             new Uint8Array(was.data)[0] ^= 1;
-            await new Promise<void>((resolve) => {
+            await is.put(name, was);
+            return is.bytes(was);
+          },
+          put: (name: string, value: unknown) =>
+            new Promise<void>((resolve) => {
               const asked = indexedDB.open("moose");
               asked.onsuccess = () => {
-                asked.result.transaction("kv", "readwrite").objectStore("kv").put(was, name).onsuccess = () => {
+                asked.result.transaction("kv", "readwrite").objectStore("kv").put(value, name).onsuccess = () => {
                   asked.result.close();
                   resolve();
                 };
               };
-            });
-            return is.bytes(was);
-          },
+            }),
+          /// Has `change` made to what is noted of the kept messages, and to them.
+          inMeta: (change: (meta: IDBObjectStore) => void) =>
+            new Promise<void>((resolve) => {
+              const asked = indexedDB.open("moose-history");
+              asked.onsuccess = () => {
+                const tx = asked.result.transaction(["meta", "messages"], "readwrite");
+                change(tx.objectStore("meta"));
+                tx.oncomplete = () => (asked.result.close(), resolve());
+              };
+            }),
           bytes: (sealed: any) => [...sealed.iv, ...new Uint8Array(sealed.data)],
           /// Every record kept whose name begins with `start`.
           records: (start: string) =>
@@ -244,6 +257,67 @@ test("what takes the place of a record, a key or a copy is written through to th
     [place, message(1, "kept")] as const,
   );
   expect(loose).toEqual({ seen: ["a message", "account", "account@2", "lock"], loose: [], drafts: [false, true] });
+});
+
+test("after a failover the new server's messages take the place of those its copy lacked, in one write and with their pictures", async ({ tab }) => {
+  const pictured = (id: number, text: string, ref: string) => ({ ...message(id, text), ref, attachments: [{ blob: `b${ref}`, readSecret: "s", key: "k", name: "p.png", type: "image/png", size: 3 }] });
+  const found = await (await tab()).evaluate(
+    async ([place, old, first, fresh]) => {
+      const history = await store.openHistory(() => {});
+      const written = async () => {
+        while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
+      };
+      const { sideOf } = await import("/src/store.ts" as string);
+      const [one, two] = [sideOf(place, 10), sideOf(place, 20)];
+      for (const m of old) history.keep(place, m);
+      for (const m of first) history.keep(one, m);
+      for (const m of fresh) history.keep(two, m);
+      await written();
+      await history.keepFile(place, 1, 4, 0, "bfour", new Uint8Array([4]));
+      await history.keepFile(two, 1, 5, 0, "bnew", new Uint8Array([5]));
+      const writes: string[] = [];
+      const { transaction } = IDBDatabase.prototype;
+      IDBDatabase.prototype.transaction = function (names, mode, options) {
+        const tx = transaction.call(this, names, mode, options);
+        if (this.name === "moose-history" && mode === "readwrite") writes.push(tx.durability);
+        return tx;
+      };
+      await history.settle(place, 1, 2, [one, two], 20);
+      IDBDatabase.prototype.transaction = transaction;
+      const now = async () => (await history.newest(place, 99)).messages.map((m: any) => [m.id, m.text]);
+      const after = await now();
+      await history.settle(place, 1, 2, [one, two], 20);
+      return {
+        after,
+        twice: await now(),
+        beside: [...(await history.newest(one, 9)).messages, ...(await history.newest(two, 9)).messages].length,
+        pictures: [await history.file(place, 1, 3, 0, "bfour"), await history.file(place, 1, 5, 0, "bnew")].map((x) => x && [...x]),
+        first: writes[0],
+      };
+    },
+    [
+      place,
+      [{ ...message(1, "one"), ref: "one" }, { ...message(3, "three"), ref: "three" }, pictured(4, "four", "four")],
+      [{ ...message(2, "of the first"), ref: "f2" }, { ...message(3, "lost with it"), ref: "f3" }].map((m) => ({ ...m, era: 10 })),
+      [pictured(3, "four", "four"), pictured(5, "new", "new")].map((m) => ({ ...m, era: 20 })),
+    ] as const,
+  );
+  const all = [[1, "one"], [2, "of the first"], [3, "four"], [5, "new"]];
+  expect(found).toEqual({ after: all, twice: all, beside: 0, pictures: [[4], [5]], first: "strict" });
+});
+
+test("one kept beside another's number after a failover is read between the two as any other", async ({ tab }) => {
+  const read = await (await tab()).evaluate(
+    async ([place, all]) => {
+      const history = await store.openHistory(() => {});
+      for (const m of all) history.keep(place, m);
+      while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
+      const { messages, more } = await history.later(place, 1, 3, 4, 9);
+      return [messages.map((m: any) => m.id), more];
+    },
+    [place, [message(3, "new three"), message(3.5, "three"), message(4, "four")]] as const,
+  );
+  expect(read).toEqual([[3.5], false]);
 });
 
 test("many deletions go to the disk together and written through, each with its edits, in the order they came", async ({ tab }) => {
@@ -420,6 +494,119 @@ test("an account that doesn't open stays where it is when a lock is set", async 
   const opening = () => store.unlock({ kind: "pin", secret: is.secret }, false, null).then(() => "opened", () => "refused");
   expect(await next.evaluate(opening)).toBe("refused");
   expect(await next.evaluate(() => is.records("account").then((r: any) => r.length))).toBe(1);
+});
+
+test("a wiped account leaves nothing but the key and the marks, also of what was being written as it was wiped", async ({ tab }) => {
+  const page = await tab();
+  const { looked, during, after, told } = await page.evaluate(async () => {
+    const names = async () => (await is.records("")).map(([name]: any) => name).sort();
+    await store.save({ home: "here.example" }, []);
+    await store.lookedAt();
+    await store.wentBack(1);
+    const looked = await names();
+    // Each is asked for before the wiping, and sealed only after it.
+    const seals = crypto.subtle.encrypt.bind(crypto.subtle);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let asked = 0;
+    crypto.subtle.encrypt = async (...args: Parameters<typeof seals>) => {
+      asked++;
+      await held;
+      return seals(...args);
+    };
+    const writing = [
+      store.changeDesk(() => ({ place: null, steps: [] })),
+      store.keepDeviceKey({ item: "device-key/00", secret: new Uint8Array(32) }),
+      store.changeWritten("me", { drafts: { a: { text: "being typed" } } }),
+      store.changeUnsent("me", (_: unknown, drafts: any) => void (drafts.b = { text: "another" })),
+      store.lookedAt(),
+    ];
+    while (asked === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+    const wiping = store.forget();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const during = await names();
+    release();
+    await Promise.all([wiping, ...writing]);
+    crypto.subtle.encrypt = seals;
+    const after = await names();
+    // The next one isn't told of it, and is kept as ever.
+    const told = await store.wentBack(1);
+    await store.begin();
+    await store.save({ home: "next.example" }, []);
+    await store.changeWritten("next", { drafts: { c: { text: "mine" } } });
+    return { looked, during, after, told: [told, (await names()).filter((n: string) => ["account", "drafts"].includes(n))] };
+  });
+  expect(looked).toEqual(expect.arrayContaining(["account", "threadsLooked", "wentBack"]));
+  expect(during.filter((name: string) => name !== "forgetting")).toEqual(["key", "signIn", "wentBack"]);
+  expect(after).toEqual(["key", "signIn", "wentBack"]);
+  expect(told).toEqual([false, ["account", "drafts"]]);
+});
+
+test("messages that can't be deleted as an account goes can't be read any more, are said to be left, and go once nothing holds them", async ({ tab }) => {
+  for (const locked of [false, true]) {
+    const page = await tab();
+    const found = await page.evaluate(
+      async ([place, m, locked]) => {
+        const { Store, Leftover, isHeld } = await import("/src/store.ts" as string);
+        const history = await store.openHistory(() => {});
+        await store.save({ home: "here.example" }, []);
+        if (locked) await is.lock(history);
+        history.keep(place, m);
+        while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 50));
+        const held = await new Promise<IDBDatabase>((done) => {
+          indexedDB.open("moose-history").onsuccess = (e) => done((e.target as IDBOpenDBRequest).result);
+        });
+        const row = await new Promise<any>((done) => {
+          held.transaction("messages").objectStore("messages").getAll().onsuccess = (e) => done((e.target as IDBRequest).result[0]);
+        });
+        const of = store.leaves();
+        const failed = await store.forget().catch((error: unknown) => error);
+        const [[, key]] = await is.records("key");
+        const names = (await is.records("")).map(([name]: [string]) => name);
+        const reads = await crypto.subtle.decrypt({ name: "AES-GCM", iv: row.iv }, key, row.data).then(() => true, () => false);
+        const again = await Store.finishLeaving(of).catch((error: unknown) => error);
+        held.close();
+        await Store.finishLeaving(of);
+        const left = (await indexedDB.databases()).map((d) => d.name);
+        return {
+          of,
+          said: [failed, again].map((each: any) => !!Leftover && each instanceof Leftover && each.marked && isHeld(each.why)),
+          reads,
+          account: names.filter((name: string) => /account|lock/.test(name)),
+          left: left.includes("moose-history"),
+          marks: (await is.records("forgetting")).length,
+        };
+      },
+      [place, message(1, "left"), locked] as const,
+    );
+    expect(found).toEqual({ of: found.of, said: [true, true], reads: false, account: [], left: false, marks: 0 });
+    // Whoever comes next stays, whatever is still marked to go.
+    const next = await page.evaluate(async (of) => {
+      const { Store } = await import("/src/store.ts" as string);
+      await store.begin();
+      await store.save({ home: "next.example" }, []);
+      await Store.finishLeaving(of);
+      await Store.finishLeaving(null);
+      return (await (await Store.open()).load())?.home;
+    }, found.of);
+    expect(next).toBe("next.example");
+    await page.evaluate(() => store.forget());
+    await page.close();
+  }
+});
+
+test("a second handing over after one with new keys is stored too", async ({ tab }) => {
+  const page = await tab();
+  const said = await page.evaluate(async () => {
+    const { Store } = await import("/src/store.ts" as string);
+    await store.save({ home: "first" }, []);
+    for (const home of ["second", "third"]) {
+      const marks = await Store.saveFor(store.handOver({ home }, [], undefined, true));
+      store.savedBy?.(marks);
+    }
+    return (await (await Store.open()).load())?.home;
+  });
+  expect(said).toBe("third");
 });
 
 test("a lock can be set again once an account is forgotten", async ({ tab }) => {
@@ -902,45 +1089,7 @@ test("two tabs that delete at once lose nothing that one of them keeps meanwhile
   expect(found.bytes[1]).toBe(found.bytes[0]);
 });
 
-test("after a while on 0.9.2, which knows no such messages, they go as before and take nothing along", async ({ tab }) => {
-  const page = await tab();
-  await sweeping(page);
-  const found = await page.evaluate(
-    async ([place, all, there, last]) => {
-      const { messages: history, holds, sweep } = globalThis as any;
-      for (const m of all) history.keep(place, m);
-      await holds();
-      // Everything named so far is noted.
-      await sweep(120);
-      const before = await import("/tests/data/store-0.9.2.js" as string);
-      const old = await (await before.Store.open()).openHistory(() => {});
-      for (const m of there) old.keep(place, m);
-      const shown = (await old.newest(place, 50)).messages.map((m: any) => m.shown?.text ?? m.text);
-      const now = await store.openHistory(() => {});
-      now.keep(place, last);
-      await holds(now);
-      // Over and not deleted yet, as before a server says the time.
-      now.over = () => 150;
-      const read = [await now.count(place, 1, 7), (await now.newest(place, 50)).messages.map((m: any) => (m.disappeared ? `(${m.id})` : m.text))];
-      now.over = () => 0;
-      await sweep(150, now);
-      return { shown, read, after: await holds(now) };
-    },
-    [
-      place,
-      [timed(1, "a root"), timed(2, "over"), timed(3, "gone early", { disappearsAfter: 10 }), message(4, "stays")],
-      // It keeps the first again, as an edit gives it other words.
-      [{ ...message(5, "a root, edited"), sender: 2, edit: { target: 1 }, targetRef: "r1", ref: "r5" }, replyTo(1, 6), message(7, "new there")],
-      message(8, "new here"),
-    ] as const,
-  );
-  expect(found.shown).toEqual(["a root, edited", "over", "stays", "a root, edited", "reply 6", "new there"]);
-  // The place of 1 is counted with 4 and 6; the edit, kept without a time, shows no more than what it edits.
-  expect(found.read).toEqual([3, ["(1)", "stays", "reply 6", "new there", "new here"]]);
-  expect(found.after).toEqual(["(1)", "stays", "reply 6", "new there", "new here"]);
-});
-
-test("the first read of a long channel after a while on 0.9.2 doesn't wait until all its replies are known", async ({ tab }) => {
+test("the first read of a long channel whose replies were never noted doesn't wait until all are known", async ({ tab }) => {
   const page = await tab();
   await sweeping(page);
   const found = await page.evaluate(
@@ -950,10 +1099,9 @@ test("the first read of a long channel after a while on 0.9.2 doesn't wait until
       for (let id = 2; id < 1500; id += 1) history.keep(place, { ...one, id, ref: `r${id}`, hash: `h${id}` });
       history.keep(place, reply);
       await holds();
-      const before = await import("/tests/data/store-0.9.2.js" as string);
-      const old = await (await before.Store.open()).openHistory(() => {});
-      old.keep(place, { ...one, id: 1600, ref: "r1600", hash: "h1600" });
-      await old.newest(place, 1);
+      history.keep(place, { ...one, id: 1600, ref: "r1600", hash: "h1600" });
+      await holds();
+      await is.inMeta((meta: IDBObjectStore) => ["names", "answers", "linked"].forEach((kind) => meta.delete(IDBKeyRange.bound([kind], [kind, []]))));
       const now = await store.openHistory(() => {});
       now.over = () => 150;
       const known = new Promise((done) => (now.linked = (at: any, channel: number) => done([at.where, channel])));
@@ -1017,12 +1165,13 @@ test("a picture goes with its message, whichever way that goes, and those shown 
       steps.again = await has();
       await sweep(150);
       steps.over = await has();
-      // Gone under a version that knows nothing of pictures.
-      const before = await import("/tests/data/store-0.9.2.js" as string);
-      const old = await (await before.Store.open()).openHistory(() => {});
-      old.drop(place, 1, 4);
-      old.keep(place, { ...with1(make, 5), text: "marked there" });
-      await old.newest(place, 9);
+      // One whose message went without it, and one whose message was written again.
+      await is.inMeta((meta: IDBObjectStore) => {
+        meta.transaction.objectStore("messages").delete([place.where, place.root, 1, 4]);
+        const key = ["files", place.where, place.root, 1, 5, 0];
+        const asked = meta.get(key);
+        asked.onsuccess = () => meta.put({ ...asked.result, iv: new Uint8Array(12) }, key);
+      });
       const now = await store.openHistory(() => {});
       await now.tidyFiles();
       steps.tidied = await has(now);
@@ -1202,44 +1351,32 @@ test("a lock that a version before set, or a key made anew under one, has the fi
   expect(found).toEqual({ unlocked: false, before: [true, true, false], renewed: [true, true, false], back: [true, true, false] });
 });
 
-test("an account that a sleeping tab of 0.9.2 writes back after a new sign-in isn't opened, and goes", async ({ tab }) => {
+test("an account that is written back with its key after a new sign-in isn't opened, and goes", async ({ tab }) => {
   const page = await tab();
   const found = await page.evaluate(async () => {
     const { Store } = await import("/src/store.ts" as string);
-    const before = await import("/tests/data/store-0.9.2.js" as string);
     const account = (deviceSeed: string, token: string) => ({ servers: {}, identity: JSON.stringify({ deviceSeed }), token });
-    const was = account("one", "signed out");
-    await store.save(was, []);
-    const asleep = await before.Store.open();
+    await store.save(account("one", "signed out"), []);
+    const [, was] = (await is.records("account")).find(([name]: [string]) => name === "account");
+    const [[, key]] = await is.records("key");
     await store.forget();
     await store.begin();
     await store.save(account("two", "signed in"), []);
     const loads = async () => (await (await Store.open()).load())?.token ?? null;
     const first = await loads();
-    // 0.9.2 opened since: what it saves is the account's own, of new keys too.
-    const back = await before.Store.open();
-    await back.load();
-    await back.save(account("three", "saved by 0.9.2"), []);
-    const second = await loads();
-    await asleep.save(was, []);
+    await is.put("account", was);
     // And what is queued beside it.
     const beside = ["account-queued", "unkept", "unkept+1"];
     const names = async () => (await is.records("")).map(([name]: [string]) => name).filter((name: string) => ["account", ...beside].includes(name));
-    await new Promise<void>((done) => {
-      const asked = indexedDB.open("moose");
-      asked.onsuccess = () => {
-        const tx = asked.result.transaction("kv", "readwrite");
-        for (const name of beside) tx.objectStore("kv").put({ iv: new Uint8Array(12), data: new ArrayBuffer(20) }, name);
-        tx.oncomplete = () => (asked.result.close(), done());
-      };
-    });
+    for (const name of beside) await is.put(name, { iv: new Uint8Array(12), data: new ArrayBuffer(20) });
+    await is.put("key", key);
     const there = (await names()).length;
-    const third = await loads();
+    const second = await loads();
     const left = await names();
-    await store.save(account("two", "signed in"), []);
-    return [first, second, there, third, left, await loads()];
+    await (await Store.open()).save(account("two", "signed in"), []);
+    return [first, there, second, left, await loads()];
   });
-  expect(found).toEqual(["signed in", "saved by 0.9.2", 4, null, [], "signed in"]);
+  expect(found).toEqual(["signed in", 4, null, [], "signed in"]);
 });
 
 test("what is left of a device that signed out is a mark made of its secret alone", async ({ tab }) => {
@@ -1400,8 +1537,8 @@ test("what waits beside the account with no save of it keeps the newest within i
   expect(errors.filter((e) => e.includes("wait beside the account"))).toHaveLength(1);
 });
 
-test("neither way out of a device leaves the names its notifications show", async ({ tab }) => {
-  for (const way of ["forget", "erase"]) {
+test("no way out of a device leaves the names its notifications show", async ({ tab }) => {
+  for (const way of ["forget", "finish"]) {
     const page = await tab();
     const left = await page.evaluate(async (way) => {
       const { Store } = await import("/src/store.ts" as string);
@@ -1412,7 +1549,7 @@ test("neither way out of a device leaves the names its notifications show", asyn
           asked.result.createObjectStore("names", { keyPath: "id" }).put({ id: "token", name: "Ana" });
         asked.onsuccess = () => resolve(asked.result);
       });
-      await (way === "forget" ? store.forget() : Store.erase());
+      await (way === "forget" ? store.forget() : Store.finishLeaving(store.leaves()));
       const names = await new Promise((resolve) => {
         const asked = held.transaction("names").objectStore("names").getAll();
         asked.onsuccess = () => resolve(asked.result);
@@ -1455,6 +1592,410 @@ test("a write that one of its requests fails says why, and one cut off by the br
     ];
   });
   expect(said).toEqual(["ConstraintError: DOMException", "Error: StorageClosed"]);
+});
+
+/// Counts what is opened, by name, in `opened`; `closes` ends the store's
+/// connection as the browser does by itself, and `room` says whether a try
+/// for room on the disk finds some.
+const watched = (page: Page) =>
+  page.evaluate(() => {
+    const g = globalThis as any;
+    g.opened = [];
+    const open = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (name: string, version?: number) => (g.opened.push(name), open(name, version));
+    const { transaction } = IDBDatabase.prototype;
+    g.closes = async (said = true) => {
+      let db: IDBDatabase | null = null;
+      IDBDatabase.prototype.transaction = function (...asked: Parameters<typeof transaction>) {
+        if (this.name === "moose") db = this;
+        return transaction.apply(this, asked);
+      };
+      await g.is.drafts();
+      IDBDatabase.prototype.transaction = transaction;
+      db!.close();
+      if (said) db!.dispatchEvent(new Event("close"));
+    };
+    const { put } = Cache.prototype;
+    g.room = (is: boolean) => {
+      Cache.prototype.put = is ? put : () => Promise.reject(new DOMException("Unexpected internal error.", "UnknownError"));
+    };
+  });
+
+test("a write begun as the browser closes its database fails in a moment, and the next one is kept", async ({ tab }) => {
+  const page = await tab();
+  const said = await page.evaluate(async () => {
+    await is.write("first");
+    const { transaction } = IDBDatabase.prototype;
+    // Neither done nor failed: so ends what is begun on a connection between
+    // its last failure and the word that it is closed.
+    IDBDatabase.prototype.transaction = function (...asked: Parameters<typeof transaction>) {
+      IDBDatabase.prototype.transaction = transaction;
+      const tx = transaction.apply(this, asked);
+      for (const end of ["oncomplete", "onabort"]) Object.defineProperty(tx, end, { set() {} });
+      tx.addEventListener("complete", (e) => e.stopImmediatePropagation());
+      tx.objectStore = () => ({ get: () => ({}), put: () => ({}), delete: () => ({}) }) as unknown as IDBObjectStore;
+      setTimeout(() => (this.close(), this.dispatchEvent(new Event("close"))), 50);
+      return tx;
+    };
+    const late = new Promise<string>((done) => setTimeout(done, 5_000, "never ends"));
+    const second = is.write("second").then(
+      () => "kept",
+      (error: Error) => error.constructor.name,
+    );
+    const first = await Promise.race([second, late]);
+    const next = is.write("third").then(
+      () => "kept",
+      (error: Error) => String(error),
+    );
+    return [first, await Promise.race([next, new Promise((done) => setTimeout(done, 8_000, "never ends"))]), await Promise.race([is.drafts(), late])];
+  });
+  expect(said).toEqual(["StorageClosed", "kept", ["first", "third"]]);
+});
+
+test("after the browser closed the storage nothing is opened until there is room, and then its log is put away first", async ({ tab }) => {
+  test.skip(FIREFOX || WEBKIT, "only Chromium deletes what a full disk cut off");
+  const page = await tab();
+  await page.evaluate(() => is.write("before"));
+  // Known to be well since this start.
+  const well = () => page.evaluate(async () => !!(await (await caches.open("disk")).match("/well")));
+  await expect.poll(well).toBe(true);
+  await watched(page);
+  const full = await page.evaluate(async () => {
+    const g = globalThis as any;
+    g.room(false);
+    await g.closes();
+    const said = await is.write("while it is full").then(
+      () => "kept",
+      (error: DOMException) => error.name,
+    );
+    // The other databases share that log.
+    const tries = "/src/moveTries.ts";
+    const own = "/src/store.ts";
+    const others = await Promise.allSettled([import(own).then((m) => m.changePushNames(() => {})), import(tries).then((m) => m.moveTries())]);
+    return [said, others.map((o) => o.status), g.opened];
+  });
+  expect(full).toEqual(["QuotaExceededError", ["rejected", "fulfilled"], []]);
+  expect(await well()).toBe(false);
+  // The next start knows of it, and opens nothing either.
+  const next = await page.context().newPage();
+  await next.goto(page.url());
+  // In a worker, as the app does: a page only waits for that.
+  await page.context().route("**/a-start.js?*", (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `
+        const opened = [], open = indexedDB.open.bind(indexedDB);
+        indexedDB.open = (name, version) => (opened.push(name), open(name, version));
+        if (location.search === "?false") Cache.prototype.put = () => Promise.reject(new DOMException("Unexpected internal error.", "UnknownError"));
+        const { Store } = await import("/src/store.ts");
+        await import("/src/ways.ts");
+        const said = await Store.open().then(() => "opened", (error) => error.name);
+        await new Promise((done) => setTimeout(done, 200));
+        postMessage([said, [...new Set(opened)].sort()]);`,
+    }),
+  );
+  const start = (room: boolean) =>
+    next.evaluate((room) => {
+      const worker = new Worker(`/a-start.js?${room}`, { type: "module" });
+      return new Promise<[string, string[]]>((done) => (worker.onmessage = ({ data }) => (worker.terminate(), done(data))));
+    }, room);
+  expect(await start(false)).toEqual(["QuotaExceededError", []]);
+  expect(await start(true)).toEqual(["opened", ["moose", "moose-door", "moose-rinse"]]);
+  expect(await well()).toBe(true);
+  const after = await page.evaluate(async () => {
+    const g = globalThis as any;
+    g.room(true);
+    await new Promise((done) => setTimeout(done, 1_600));
+    await is.write("with room");
+    return [g.opened, await is.drafts(), (await indexedDB.databases()).map(({ name }) => name).sort()];
+  });
+  expect(after).toEqual([["moose-rinse", "moose"], ["before", "with room"], ["moose", "moose-door"]]);
+});
+
+test("where the desktop app has no room to keep the broken files a second time, nothing is opened until it has", async ({ tab }) => {
+  test.skip(FIREFOX || WEBKIT, "only Chromium deletes what a full disk cut off");
+  const page = await tab();
+  await page.context().route("**/mends.js?*", (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `
+        const opened = [], open = indexedDB.open.bind(indexedDB), asked = [];
+        indexedDB.open = (name, version) => (opened.push(name), open(name, version));
+        const { setApp } = await import("/src/disk.ts");
+        let full = true;
+        setApp(async () => 5e9, async (when) => (asked.push(when), full ? "full" : "done"));
+        const { Store } = await import("/src/store.ts");
+        const start = () => Store.open().then(() => "opened", (error) => error.name);
+        const first = [await start(), [...opened]];
+        full = false;
+        postMessage([...first, await start(), asked.at(0), asked.at(-1), [...new Set(opened)].sort()]);`,
+    }),
+  );
+  const said = await page.evaluate(() => {
+    const worker = new Worker("/mends.js?1", { type: "module" });
+    return new Promise((done) => (worker.onmessage = ({ data }) => (worker.terminate(), done(data))));
+  });
+  expect(said).toEqual(["QuotaExceededError", [], "opened", "start", "keep", ["moose", "moose-rinse"]]);
+});
+
+test("what the desktop app can't look at yet waits for it, but not for room where nothing is known to be broken", async ({ tab }) => {
+  test.skip(FIREFOX || WEBKIT, "only Chromium deletes what a full disk cut off");
+  const page = await tab();
+  await page.evaluate(() => is.write("before"));
+  const well = () => page.evaluate(async () => !!(await (await caches.open("disk")).match("/well")));
+  await expect.poll(well).toBe(true);
+  await page.context().route("**/held.js", (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `
+        const opened = [], open = indexedDB.open.bind(indexedDB), asked = [];
+        indexedDB.open = (name, version) => (opened.push(name), open(name, version));
+        const { setApp } = await import("/src/disk.ts");
+        setApp(async () => 1e6, async (when) => (asked.push([when, opened.length]), asked.length < 3 ? "later" : "whole"));
+        const { Store } = await import("/src/store.ts");
+        const was = await Store.open().then((store) => store.written("me"), (error) => ({ drafts: { [error.name]: 0 } }));
+        postMessage([asked, [...new Set(opened)], Object.keys(was.drafts)]);`,
+    }),
+  );
+  const said = await page.evaluate(() => {
+    const worker = new Worker("/held.js", { type: "module" });
+    return new Promise((done) => (worker.onmessage = ({ data }) => (worker.terminate(), done(data))));
+  });
+  expect(said).toEqual([[["start", 0], ["again", 0], ["again", 0]], ["moose"], ["before"]]);
+  expect(await well()).toBe(true);
+});
+
+test("what a page hit the full disk with is mended before the worker opens anything more", async ({ tab }) => {
+  test.skip(FIREFOX || WEBKIT, "only Chromium deletes what a full disk cut off");
+  const page = await tab();
+  await page.context().route("**/hears.js", (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `
+        const { setApp } = await import("/src/disk.ts");
+        const opened = [], open = indexedDB.open.bind(indexedDB);
+        setApp(async () => 5e9, async (when) => (opened.push(when), "done"));
+        const { Store, changePushNames } = await import("/src/store.ts");
+        await Store.open();
+        await changePushNames(() => {});
+        indexedDB.open = (name, version) => (opened.push(name), open(name, version));
+        onmessage = async () => {
+          await changePushNames(() => {});
+          postMessage(opened);
+        };
+        postMessage("ready");`,
+    }),
+  );
+  const said = await page.evaluate(async () => {
+    const worker = new Worker("/hears.js", { type: "module" });
+    const next = () => new Promise((done) => (worker.onmessage = ({ data }) => done(data)));
+    await next();
+    // As a page's own write does that the disk had no room for.
+    const [path, typed] = ["/src/disk.ts", "/src/moveTries.ts"];
+    const { mayOpen } = await import(path);
+    await mayOpen();
+    const { objectStore } = IDBTransaction.prototype;
+    const { error } = Object.getOwnPropertyDescriptors(IDBTransaction.prototype);
+    Object.defineProperty(IDBTransaction.prototype, "error", { configurable: true, get: () => new DOMException("IO error: MakeRoomForWrite::NO_SPACE (full disk)", "UnknownError") });
+    IDBTransaction.prototype.objectStore = function (name) {
+      const store = objectStore.call(this, name);
+      if (this.mode === "readwrite") queueMicrotask(() => this.abort());
+      return store;
+    };
+    const { noteTry } = await import(typed);
+    await noteTry("a", "b", "password").catch(() => undefined);
+    Object.assign(IDBTransaction.prototype, { objectStore });
+    Object.defineProperty(IDBTransaction.prototype, "error", error!);
+    const heard = next();
+    worker.postMessage("");
+    return heard;
+  });
+  expect(said).toEqual(["start", "keep", "moose-rinse", "moose-push"]);
+});
+
+test("a connection found closed before the browser says so counts as cut off by a full disk", async ({ tab }) => {
+  test.skip(FIREFOX || WEBKIT, "only Chromium deletes what a full disk cut off");
+  const page = await tab();
+  await page.evaluate(() => is.write("before"));
+  await expect.poll(() => page.evaluate(async () => !!(await (await caches.open("disk")).match("/well")))).toBe(true);
+  await watched(page);
+  const opened = await page.evaluate(async () => {
+    const g = globalThis as any;
+    await g.closes(false);
+    await is.write("after");
+    return [g.opened, await is.drafts()];
+  });
+  expect(opened).toEqual([["moose-rinse", "moose"], ["after", "before"]]);
+});
+
+test("with next to no room nothing is written, all is read, and no message goes for it", async ({ tab }) => {
+  const said = await (await tab()).evaluate(
+    async ([place, first]) => {
+      const path = "/src/disk.ts";
+      const { setApp } = await import(path);
+      let free = 3e9;
+      setApp(async () => free, async () => "done");
+      const tried = () =>
+        is.write(`with ${free / 1e6} MB`).then(
+          () => "kept",
+          (error: DOMException) => `${error.name}: ${error.message}`,
+        );
+      const history = await store.openHistory(() => {});
+      for (let id = 11; id <= 30; id++) history.keep(place, { ...first, id, serverTime: id });
+      await history.newest(place, 1);
+      let puts = 0;
+      const { put } = IDBObjectStore.prototype;
+      const now: unknown[] = [];
+      for (free of [1e9, 49e6, 90e6, 101e6, 51e6]) {
+        // As long as an answer of plenty holds.
+        if (now.length === 0) await new Promise((done) => setTimeout(done, 10_100));
+        if (free === 49e6) IDBObjectStore.prototype.put = function (...asked) { puts++; return put.apply(this, asked as [any]); };
+        if (free === 49e6) history.keep(place, { ...first, id: 31, serverTime: 31 });
+        now.push(await tried());
+        if (free === 90e6) now.push(puts, (await is.drafts()).length, (await history.newest(place, 50)).messages.filter((m: any) => m.id < 31).length);
+      }
+      IDBObjectStore.prototype.put = put;
+      return now;
+    },
+    [place, message(11, "one of many")] as const,
+  );
+  const full = "QuotaExceededError: The disk is full.";
+  expect(said).toEqual(["kept", full, full, 0, 1, 20, "kept", "kept"]);
+});
+
+test("a locked device opens with next to no room, and nothing beside the account is written either", async ({ tab }) => {
+  const page = await tab();
+  await page.evaluate(
+    async ([place, first]) => {
+      const history = await store.openHistory(() => {});
+      history.keep(place, first);
+      await history.newest(place, 1);
+      await store.save({ home: "h" }, []);
+      await is.lock(history);
+    },
+    [place, message(1, "kept before")] as const,
+  );
+  await page.close();
+  const next = await (await tab()).evaluate(async (place) => {
+    const [disk, own, tries] = ["/src/disk.ts", "/src/store.ts", "/src/moveTries.ts"];
+    const { setApp } = await import(disk);
+    let free: number | null = 20e6;
+    setApp(async () => free, async () => "done");
+    const { Store, changePushNames } = await import(own);
+    const { noteTry, moveTries } = await import(tries);
+    const at = await Store.open();
+    await at.unlock({ kind: "pin", secret: is.secret }, true, null);
+    const opened = await at.openHistory(() => {});
+    const shown = (await opened.newest(place, 1)).messages.map((m: any) => m.text);
+    const names: string[] = [];
+    const open = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (name, version) => (names.push(name), open(name, version));
+    const wrote = () => changePushNames(() => {}).then(() => "kept", (error: Error) => error.message);
+    const said = [await wrote()];
+    await noteTry("me", "Ada", "device" as any);
+    // No answer isn't one that there is room.
+    free = null;
+    said.push(await wrote());
+    const until = [...names];
+    // Kept for as long as the page is open.
+    const tried = (await moveTries("me")).length;
+    free = 3e9;
+    said.push(await wrote());
+    return [shown, said, until, tried];
+  }, place);
+  const full = "The disk is full.";
+  expect(next).toEqual([["kept before"], [full, full, "kept"], [], 1]);
+});
+
+test("whether there is room is tried in small steps that stop at the first refused, and give all of it back", async ({ tab }) => {
+  test.skip(FIREFOX || WEBKIT, "only Chromium deletes what a full disk cut off");
+  const said = await (await tab()).evaluate(async () => {
+    const path = "/src/disk.ts";
+    const { hasRoom } = await import(path);
+    const { put } = Cache.prototype;
+    const drop = CacheStorage.prototype.delete;
+    let [takes, held] = [Infinity, 0];
+    let puts: number[] = [];
+    const left: number[] = [];
+    Cache.prototype.put = async function (at, response) {
+      const { size } = await response.clone().blob();
+      puts.push(size);
+      if ((held += size) > takes) throw new DOMException("Unexpected internal error.", "UnknownError");
+      return put.call(this, at, response);
+    };
+    CacheStorage.prototype.delete = async function (name) {
+      left.push((await (await this.open(name)).keys()).length);
+      held = 0;
+      return drop.call(this, name);
+    };
+    const all = async (room: number) => {
+      [takes, held, puts] = [room, 0, []];
+      const is = await hasRoom();
+      await new Promise((done) => setTimeout(done, 1_600));
+      return [is, puts.length, Math.round(puts.reduce((sum, each) => sum + each, 0) / 1e6)];
+    };
+    return { none: await all(0), some: await all(10e6), plenty: await all(1e9), most: Math.max(...puts) <= 8.1e6, left: [...new Set(left)] };
+  });
+  // Clearly more than the mending takes, and that room is seen to be back.
+  expect(said).toEqual({ none: [false, 1, 1], some: [false, 6, 16], plenty: [true, 16, 61], most: true, left: [0] });
+});
+
+test("the browser's log is a new one from the first write of the mending on", async ({ playwright }) => {
+  test.skip(FIREFOX || WEBKIT, "only Chromium deletes what a full disk cut off");
+  const profile = mkdtempSync(join(tmpdir(), "moose-log-"));
+  const logs = () => readdirSync(join(profile, "Default", "IndexedDB"), { recursive: true }).map(String).filter((name) => /\d+\.log$/.test(name));
+  const context = await playwright.chromium.launchPersistentContext(profile);
+  try {
+    const page = await context.newPage();
+    await page.goto(server.resolvedUrls!.local[0]);
+    await page.evaluate(async () => {
+      const [own, disk] = ["/src/store.ts", "/src/disk.ts"];
+      const { Store } = await import(own);
+      const store = await Store.open();
+      await store.changeWritten("me", { drafts: { before: { text: "before" } } });
+      Object.assign(globalThis, { store, disk: await import(disk) });
+    });
+    const [old] = logs();
+    expect(old).toBeTruthy();
+    const said = await page.evaluate(async () => {
+      const g = globalThis as any;
+      g.disk.tore();
+      const real = IDBDatabase.prototype.transaction;
+      let begun = 0;
+      // The app ends after the first.
+      IDBDatabase.prototype.transaction = function (...asked) {
+        if (this.name === "moose-rinse" && ++begun > 1) throw new Error("ended");
+        return real.apply(this, asked);
+      };
+      const first = await g.disk.mended().then(() => "mended", (error: Error) => error.message);
+      IDBDatabase.prototype.transaction = real;
+      return [first, begun, g.disk.isTorn()];
+    });
+    expect(said).toEqual(["The disk is full.", 2, true]);
+    // It is deleted once what it held is put away, right after.
+    await expect.poll(logs, { timeout: 2_000 }).not.toContain(old);
+    // Nor does it count as mended where the browser can't delete what was
+    // written for it.
+    const after = await page.evaluate(async () => {
+      const g = globalThis as any;
+      await new Promise((done) => setTimeout(done, 1_600));
+      const drop = indexedDB.deleteDatabase.bind(indexedDB);
+      indexedDB.deleteDatabase = () => {
+        const asked = {} as any;
+        setTimeout(() => ((asked.error = new DOMException("Internal error.", "UnknownError")), asked.onerror()));
+        return asked;
+      };
+      const failed = await g.disk.mended().then(() => "mended", (error: Error) => error.message);
+      indexedDB.deleteDatabase = drop;
+      const torn = g.disk.isTorn();
+      await g.disk.mended();
+      return [failed, torn, g.disk.isTorn(), Object.keys((await g.store.written("me")).drafts)];
+    });
+    expect(after).toEqual(["Internal error.", true, false, ["before"]]);
+  } finally {
+    await context.close();
+    rmSync(profile, { recursive: true, force: true });
+  }
 });
 
 test("a message that finds the browser's storage full is kept in place of the oldest tenth", async ({ tab }) => {
@@ -1587,7 +2128,7 @@ test("an account forgotten leaves none of the messages waiting beside it", async
       await store.onDisk();
       const before = (await is.records("unkept+")).length;
       // The messages' own database stays held, so this doesn't end.
-      void store.forget();
+      void store.forget().catch(() => undefined);
       return before;
     },
     [place, message(1, "waiting"), holdHistory.toString()] as const,
@@ -1862,7 +2403,7 @@ const all = () =>
     JSON.stringify(read, (_, value) => (value instanceof ArrayBuffer ? [...new Uint8Array(value)] : ArrayBuffer.isView(value) ? [...(value as Uint8Array)] : value)),
   );
 
-for (const since of ["signed out", "signed in again", "signed in again, with the messages emptied in their place", "changed the account's keys", "erased the device"] as const) {
+for (const since of ["signed out", "signed in again", "signed in again, with the messages emptied in their place", "changed the account's keys"] as const) {
   test(`a tab that opened before another ${since} writes and deletes nothing`, async ({ tab }) => {
     const [stale, own] = [await tab(), await tab()];
     await stale.evaluate(
@@ -1883,7 +2424,6 @@ for (const since of ["signed out", "signed in again", "signed in again, with the
         const history = await store.openHistory(() => {});
         await store.load();
         if (since === "changed the account's keys") return store.save({ another: "account" }, [], undefined, true);
-        if (since === "erased the device") return store.erase();
         // Where they couldn't be deleted, what other tabs have open stays so,
         // and this one's index is left behind.
         const whole = indexedDB.deleteDatabase;
@@ -1902,7 +2442,7 @@ for (const since of ["signed out", "signed in again", "signed in again, with the
       [since, place, message(1, "of the second sign-in")] as const,
     );
     // The index is made after the messages are there.
-    if (since !== "erased the device") await next.waitForTimeout(1000);
+    await next.waitForTimeout(1000);
     const before = await stale.evaluate(all);
     const said = await stale.evaluate(
       async ([place, m]) => {
@@ -1921,7 +2461,6 @@ for (const since of ["signed out", "signed in again", "signed in again, with the
           lock: () => is.lock(),
           "another account": () => store.newHistory(() => Promise.reject(new Error("none"))),
           forget: () => store.forget(),
-          erase: () => store.erase(),
         };
         const said: Record<string, string> = {};
         for (const [name, run] of Object.entries(tries)) said[name] = await run().then(() => "done", (e: Error) => e.constructor.name);
@@ -1935,9 +2474,7 @@ for (const since of ["signed out", "signed in again", "signed in again, with the
       },
       [place, message(2, "late")] as const,
     );
-    // Gone with the database itself, it opens and changes nothing.
-    const refused = since === "erased the device" ? /^(StaleKey|DOMException)$/ : /^StaleKey$/;
-    for (const [name, how] of Object.entries(said)) expect(how, name).toMatch(refused);
+    for (const [name, how] of Object.entries(said)) expect(how, name).toBe("StaleKey");
     // Read in a tab of its own: the first one's are closed where they went.
     const after = await stale.evaluate(all);
     if (since === "changed the account's keys") {
@@ -1947,6 +2484,37 @@ for (const since of ["signed out", "signed in again", "signed in again, with the
     } else expect(after).toBe(before);
   });
 }
+
+test("what an account left is looked at and deleted with no other tab at the same, and an account's database that isn't there is left alone", async ({ tab }) => {
+  const [one, two] = [await tab(), await tab()];
+  await one.evaluate(async () => {
+    await store.save({ an: "account" }, []);
+    const g = globalThis as any;
+    await new Promise<void>((held) => void navigator.locks.request("moose-forgetting", () => (held(), new Promise((done) => (g.letGo = done)))));
+  });
+  const has = () => one.evaluate(async () => !!(await store.load()));
+  await two.evaluate(async () => {
+    const { Store } = await import("/src/store.ts" as string);
+    const g = globalThis as any;
+    g.deleted = [];
+    const { deleteDatabase } = IDBFactory.prototype;
+    IDBFactory.prototype.deleteDatabase = function (name) {
+      g.deleted.push(name);
+      return deleteDatabase.call(this, name);
+    };
+    const of = await Store.marks();
+    g.done = Store.finishLeaving(of);
+    g.again = () => ((g.deleted = []), Store.finishLeaving(of));
+  });
+  await two.waitForTimeout(1000);
+  expect(await has()).toBe(true);
+  await one.evaluate(() => (globalThis as any).letGo());
+  await two.evaluate(() => (globalThis as any).done);
+  expect(await two.evaluate(() => (globalThis as any).deleted)).toContain("moose");
+  await two.evaluate(() => (globalThis as any).again());
+  expect(await two.evaluate(() => (globalThis as any).deleted)).toEqual(expect.arrayContaining(["moose-history"]));
+  expect(await two.evaluate(() => (globalThis as any).deleted)).not.toContain("moose");
+});
 
 test("what a release without sign-ins kept opens, takes one, and still opens there", async ({ tab }) => {
   const page = await tab();

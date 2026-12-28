@@ -34,7 +34,7 @@ export class Layout {
   private before = new Float64Array(0);
   private measuredBefore = new Uint32Array(0);
   private summed = 0;
-  private hole: Hole | null = null;
+  private holes: readonly Hole[] = [];
   /// Pixels kept free above the first row for those not held.
   private head = 0;
   private anchor: { key: string; top: number } | null = null;
@@ -44,7 +44,7 @@ export class Layout {
 
   /// Takes the list as it is now. `lost` finds a place for a list whose
   /// anchor is gone: the rows last drawn and where they were.
-  set(keys: string[], head: number, hole: Hole | null, drawn: ReadonlyMap<string, number>) {
+  set(keys: string[], head: number, holes: readonly Hole[], drawn: ReadonlyMap<string, number>) {
     const c = changed(this.keys, keys);
     if (c) {
       for (let i = c.from; i < c.was; i++) {
@@ -56,7 +56,7 @@ export class Layout {
       this.summed = Math.min(this.summed, c.from);
     }
     this.keys = keys;
-    this.hole = hole;
+    this.holes = holes;
     this.head = head;
     if (this.anchor && this.index.has(this.anchor.key)) return;
     const was = this.anchor?.top ?? Infinity;
@@ -145,7 +145,7 @@ export class Layout {
     if (straight <= summed && straight <= around) sum = this.added(a, b);
     else if (summed <= around) sum = this.upTo(b) - this.upTo(a);
     else sum = this.sum + (n - this.heights.size) * this.mean() - this.upTo(a) - this.added(b, n);
-    if (this.hole && a < this.hole.index && this.hole.index <= b) sum += this.hole.height;
+    for (const hole of this.holes) if (a < hole.index && hole.index <= b) sum += hole.height;
     return sum;
   }
 
@@ -177,9 +177,12 @@ export class Layout {
 
   /// Hangs the list on the first row whose top is at or below `y`, else the
   /// last one above it, of those drawn: the place of any other is a guess.
-  /// Moves nothing.
-  hang(y: number, from: number, to: number) {
-    const i = to < from ? this.first(y) : Math.min(Math.max(this.first(y), from), to);
+  /// Where rows may come right before row `after`, the one above that is held
+  /// while its message, which begins `inset` below its top, does so in view, or
+  /// it fills half of what shows down to `end`. Moves nothing.
+  hang(y: number, from: number, to: number, after = 0, end = Infinity, inset = 0) {
+    let i = to < from ? this.first(y) : Math.min(Math.max(this.first(y), from), to);
+    if (i > 0 && i === after && (to < from || from < i) && (this.top(i - 1) + inset >= y || this.top(i) - y > (end - y) / 2)) i -= 1;
     if (i >= 0) this.anchor = { key: this.keys[i], top: this.top(i) };
   }
 
@@ -203,11 +206,10 @@ export class Layout {
 
   /// From the top of row `i` to the top of the next.
   private step(i: number): number {
-    return this.height(i) + (this.hole && this.hole.index === i + 1 ? this.hole.height : 0);
+    return this.height(i) + this.gapBefore(i + 1);
   }
 
-  /// The rows that lie between `y0` and `y1`, all on one side of the hole:
-  /// the side more of which is there.
+  /// The rows that lie between `y0` and `y1`.
   span(y0: number, y1: number): Span {
     const n = this.keys.length;
     if (n === 0) return { from: 0, to: -1 };
@@ -231,16 +233,17 @@ export class Layout {
   }
 
   private gapBefore(i: number): number {
-    return this.hole?.index === i ? this.hole.height : 0;
+    let height = 0;
+    for (const hole of this.holes) if (hole.index === i) height += hole.height;
+    return height;
   }
 
-  /// Where the rows not held lie: above the first, and in the hole.
-  missing(): { above: number; hole: { top: number; bottom: number } | null } {
+  /// Where the rows not held lie: above the first, and in the holes.
+  missing(): { above: number; holes: { index: number; top: number; bottom: number }[] } {
     const n = this.keys.length;
-    const h = this.hole;
     return {
       above: n === 0 ? 0 : this.top(0),
-      hole: h && h.index < n ? { top: this.top(h.index) - h.height, bottom: this.top(h.index) } : null,
+      holes: this.holes.filter((h) => h.index < n).map((h) => ({ index: h.index, top: this.top(h.index) - h.height, bottom: this.top(h.index) })),
     };
   }
 

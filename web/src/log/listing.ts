@@ -4,7 +4,7 @@
 
 import { Folding } from "../folding";
 import type { ChatMessage, Span } from "../protocol";
-import type { Shown } from "../rich";
+import { numberOf, type Shown } from "../rich";
 import { Made, patched } from "../sorted";
 import { apart, known } from "../threads";
 import { Rows } from "./rows";
@@ -36,17 +36,18 @@ export class Listing<E extends { shown: Shown }> {
     const from = span?.from ?? -Infinity;
     const gap = span?.gap;
     const here = (m: ChatMessage) => {
-      if (root) return m.id === root.id || (!!root.hash && m.thread?.id === root.id && m.thread.hash === root.hash && !m.deleted);
+      if (root) return !!root.hash && m.thread?.id === numberOf(root) && m.thread.hash === root.hash && !m.deleted;
       return !threaded || (!m.thread && !byItself.has(m.id));
     };
     return this.messages.take(shown, [root?.id, root?.hash, threaded, this.fetched, from, gap?.after, gap?.before, this.order()], (part) =>
-      part.filter(({ message: m }) => here(m) && m.id >= from && (!gap || m.id <= gap.after || m.id >= gap.before)),
+      part.filter(({ message: m }) => m.id === root?.id || (here(m) && m.id >= from && (!gap || m.id <= gap.after || m.id >= gap.before))),
     );
   }
 
   /// The rows of those `listed`, each made by `entry`, which goes by `by`.
-  rows(listed: Shown[], by: readonly unknown[], entry: (shown: Shown) => E, hidden: (m: ChatMessage) => boolean, gap: Span["gap"], rooted: boolean): (E & { blocked?: number[] })[] {
-    return this.drawn.take(listed, [...by, this.order()], entry, hidden, gap, rooted);
+  /// As `Rows.take`.
+  rows(listed: Shown[], by: readonly unknown[], entry: (shown: Shown) => E, hidden: (m: ChatMessage) => boolean, gap: Span["gap"], rooted: boolean, breaks: readonly number[]): (E & { blocked?: number[] })[] {
+    return this.drawn.take(listed, [...by, this.order()], entry, hidden, gap, rooted, breaks);
   }
 
   /// Never the same where the list isn't by id: all is made anew.

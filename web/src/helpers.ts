@@ -442,7 +442,7 @@ export class Helpers {
   }
 
   /// Reads what the home has: at each sign-in, and when it says that
-  /// something of the account's changed. One from before 0.16 has none.
+  /// something of the account's changed.
   async read() {
     if (!this.host.me()) return;
     // What a device without an account had asked for is had, also where the
@@ -546,7 +546,6 @@ export class Helpers {
     }
     const { digest: _, ...set } = made;
     const response = await host.account("PUT", "/v1/account/helpers", { ...set, order });
-    if (response.status === 404 || response.status === 405) throw host.problem("Your server can't do this yet. Whoever runs it needs to update it.");
     await host.refusal(response);
     await host.mark("set", true, {
       set: made.set,
@@ -609,7 +608,6 @@ export class Helpers {
     if (!helper_is_code(typed)) throw host.problem("That isn't the whole code: it has 6 groups of 4 letters and digits.");
     const lookFor = async (identity: string) => {
       const response = await this.post(address, "look", { token: helper_token(me.seed, identity, address) });
-      if (response.status === 404 || response.status === 405) throw host.problem(`${name}'s server can't do this yet.`);
       await host.refusal(response);
       return ((await response.json()) as { found: Found | null }).found;
     };
@@ -714,7 +712,7 @@ export class Helpers {
     await this.end(identity);
     this.host.push();
     const response = await this.post(entry.address, "no", { request: entry.request, answer: entry.answer });
-    if (response.status !== 404 && response.status !== 405) await this.host.refusal(response);
+    if (response.status !== 404) await this.host.refusal(response);
   }
 
   /// `sender` (an identity key) wrote: who has a device isn't locked out.
@@ -856,7 +854,6 @@ export class Helpers {
     if (!request.given && !said.ended) {
       try {
         const response = await this.host.post(null, "/v1/helpers/ask", { name, token, key, asked });
-        if (response.status === 404 || response.status === 405) throw this.host.problem("This server can't do this yet. Whoever runs it needs to update it.");
         await this.host.refusal(response);
         said = (await response.json()) as Asked;
       } catch (error) {

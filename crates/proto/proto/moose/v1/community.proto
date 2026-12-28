@@ -46,6 +46,7 @@ message CommunityEntry {
     ReplicaSet replica_set = 38;
     LostBranch lost_branch = 39;
     TakeOver take_over = 40;
+    BindIdentity bind_identity = 41;
     AddBot add_bot = 80;
     EditBot edit_bot = 81;
     RemoveBot remove_bot = 82;
@@ -57,7 +58,17 @@ message CommunityEntry {
   // this key. A step that breaks its rules, or whose author isn't a member
   // before and after the entry, is refused when made and skipped in replay.
   NamesKeyStep names_key = 90;
+  // Binds the author's member key to the one identity behind it (moose-core
+  // `member`, `commitment`): 32 bytes, which tell nothing without a salt that
+  // only readers of the member's texts are given. The first that a key brings
+  // counts for good, also where its member leaves and joins again; any other
+  // is passed over. It changes no right and decides no entry.
+  bytes identity_commitment = 91;
 }
+
+// Changes nothing: it brings the `identity_commitment` of a member who joined
+// before 0.18.
+message BindIdentity {}
 
 // A new names key (moose-core `names`), named with the first name written
 // after someone who holds the key before is gone. It changes no right and
@@ -367,6 +378,8 @@ message RotateIdentity {
 }
 
 // Carries a member's recovery-key change (signed by their recovery key).
+// No app writes one yet. One that does has its devices write it again where a
+// failover lost it (moose-client `taken_over`, which only tells the person).
 message ChangeRecovery {
   Signed statement = 1;
 }
@@ -410,10 +423,12 @@ message Reachability {
 // The entries a conversation's old hub took after the entry its latest
 // failover built on (the losing side of a split), as they were stored
 // there, signed by their authors; any member carries them onto the
-// winning side, in parts that follow on from each other. What each part
-// narrows takes effect here (a member kicked, banned or gone; a timeout;
-// a permission taken from a role, a member or a channel; a device
-// removed); nothing in them widens anyone's access.
+// winning side, in parts that follow on from each other. What that side
+// had taken away at its end is taken away here (a member kicked, banned or
+// gone; a timeout; a permission taken from a role, a member or a channel;
+// a device removed), where its author may do that here. An entry counts
+// once, and gives back at most what one before it on its side took
+// (moose-core `community::carried`).
 message LostBranch {
   repeated Signed entries = 1;
 }

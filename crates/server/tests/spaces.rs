@@ -126,7 +126,7 @@ async fn the_owner_may_leave_a_conversation_and_the_sweep_deletes_it_once_empty(
     a.submit(leave).await.unwrap();
     // Bob, now its owner, keeps reading it: Found, invite, join, leave.
     assert_eq!(b.entries().await.unwrap().len(), 4);
-    server.app.spaces.sweep().await.unwrap();
+    server.app.spaces.sweep(true).await.unwrap();
     assert!(
         server
             .app
@@ -138,7 +138,7 @@ async fn the_owner_may_leave_a_conversation_and_the_sweep_deletes_it_once_empty(
     );
     let leave = b.entry(&bob.identity, Change::Leave(pb::Leave {})).await;
     b.submit(leave).await.unwrap();
-    server.app.spaces.sweep().await.unwrap();
+    server.app.spaces.sweep(true).await.unwrap();
     assert!(
         server
             .app
@@ -174,7 +174,7 @@ async fn a_space_never_founded_is_swept_after_a_day() {
         .execute(&server.pool)
         .await
         .unwrap();
-    server.app.spaces.sweep().await.unwrap();
+    server.app.spaces.sweep(true).await.unwrap();
     assert!(
         server
             .app
@@ -225,7 +225,7 @@ async fn a_space_stored_unheard_of_is_swept_after_a_day_too() {
     .execute(&server.pool)
     .await
     .unwrap();
-    server.app.spaces.sweep().await.unwrap();
+    server.app.spaces.sweep(true).await.unwrap();
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM spaces")
         .fetch_one(&server.pool)
         .await
@@ -432,7 +432,7 @@ async fn the_sweep_waits_for_a_write_under_way_and_later_writes_find_the_space_g
     // A write that passed its access check before the last member left.
     let gate = service.write_gate().await.unwrap();
     let app = server.app.clone();
-    let sweep = tokio::spawn(async move { app.spaces.sweep().await.unwrap() });
+    let sweep = tokio::spawn(async move { app.spaces.sweep(true).await.unwrap() });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM spaces WHERE id = $1")
         .bind(space as i64)
@@ -482,6 +482,7 @@ async fn a_member_who_may_name_a_group_sets_no_retention_for_it() {
     let state = Community::replay(&b.entries().await.unwrap()).unwrap();
     let vouched = b.entry(&alice.identity, retention()).await;
     let relay = pb::Relay {
+        replaced: vec![],
         attester: bob.id().to_vec(),
         attestation: Some(moose_core::community::sign_vouch(
             &bob.identity,
@@ -584,7 +585,7 @@ async fn one_conversation_the_sweep_fails_on_holds_up_no_other() {
     ] {
         sqlx::query(sql).execute(&server.pool).await.unwrap();
     }
-    server.app.spaces.sweep().await.unwrap();
+    server.app.spaces.sweep(true).await.unwrap();
     let mut left: Vec<i64> = sqlx::query_scalar("SELECT id FROM spaces")
         .fetch_all(&server.pool)
         .await

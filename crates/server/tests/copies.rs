@@ -342,7 +342,8 @@ async fn a_copy_keeps_each_message_as_long_as_its_sender_said() {
     stored_traffic(a, chat.space, 90, 8).await;
     // The hub's own sweep, 5 seconds after its start, would delete them there.
     let now = moose_server::gateway::now_seconds();
-    let held = serde_json::json!({ "at": now, "held_since": now });
+    let hold = serde_json::json!({ "by": 9, "on": now, "ran": 0 });
+    let held = serde_json::json!({ "at": now, "disappearing": hold, "rest": hold });
     moose_server::db::set_setting(
         &a.pool,
         moose_server::expiry::CLOCK,

@@ -114,7 +114,7 @@ desktop() {
     node node_modules/electron/install.js
     npm run web
     npx tsc -p .
-    if [ -n "${DISPLAY:-}" ]; then npm test; else xvfb-run -a npm test; fi
+    if [ -n "${DISPLAY:-}" ]; then npm test; else npm run test:xvfb; fi
 }
 
 android() {

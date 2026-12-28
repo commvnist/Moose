@@ -136,7 +136,7 @@ ${broken:+[ "\$1" != serve ] || exit 1}
 [ "\$1" = version ] || exec /usr/local/bin/moosed-real "\$@"
 echo "moosed $version"
 EOF
-    # The first is as those before 0.10.0, whose image had no age.
+    # The first has no age in its image, so it comes from the release.
     rm_age=true
     [ "$version" != 99.0.0 ] || rm_age='rm /usr/local/bin/age /usr/local/bin/age-keygen'
     cp "$WORK/age-file/moose-age.tar.gz" "$folder"
@@ -219,16 +219,12 @@ gets_key() {
     printf '%s\n' "$key" > "$WORK/keyfile"
 }
 
-repo() { git -c safe.directory="$PWD" "$@"; }
-# A backup by the script of 0.9.2, which is to be read and encrypted too.
-last_readable=d9411af3a47c0674763e0d7f11bef61ef9765841e4b9462681f0bc3637790dd8
-backs_up_as_092() {
-    repo cat-file -e "$last_readable" 2>/dev/null || repo fetch -q --depth=1 https://github.com/commvnist/Moose "$last_readable"
-    repo show "$last_readable:deploy/install.sh" > "$WORK/readable.sh"
-    note findme-092
-    MOOSE_DIR="$WORK/stack" sh "$WORK/readable.sh" backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
-    by_092="$(newest)"
-    cp -a "$by_092" "$WORK/by-092"
+# A backup from before a key was set, which is to be read and encrypted too.
+backs_up_readable() {
+    note findme-readable
+    moose_here backup > "$WORK/oute" 2>&1 || { cat "$WORK/oute"; exit 1; }
+    readable="$(newest)"
+    cp -a "$readable" "$WORK/readable"
 }
 
 # A server set up in a folder of its own, by nobody at a terminal.

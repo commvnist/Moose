@@ -1,18 +1,19 @@
 // What is left to do after someone signs up or sets a server up: one small
 // card at the foot of the lists, whose steps open a dialog each.
 
-import { useEffect, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent } from "react";
 import { calls, useCall } from "./calls/live";
 import { date } from "./dates";
 import { CopyIcon } from "./icons";
 import { atRisk, forgetsUnvisited } from "./keep";
 import { saveFile } from "./log/opened";
 import { act, roleName, type Community } from "./Manage";
+import { useNamed } from "./memberGroups";
 import { APP } from "./name";
 import { useShownNotice } from "./notices";
 import { Cancelled, openWithPasskey } from "./passkey";
 import { P } from "./permissions";
-import type { Action, Role, Screen } from "./protocol";
+import type { Action, Member, Role, Screen } from "./protocol";
 import { endsAlike, goesSoon, keyText, printText } from "./savedKey";
 import { client } from "./session";
 import { openSettings } from "./Settings";
@@ -20,7 +21,9 @@ import { inPhoneApp } from "./system";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
+import { ADMIN_SEEN, DATA_SEEN, SETUP } from "./storageNames";
 import { Notice, Told, say } from "./ui/Notice";
+import { PersonChoice } from "./ui/PersonChoice";
 import { nameInList } from "./unnamed";
 
 type Step = "call" | "data" | "invite" | "admin";
@@ -35,18 +38,11 @@ const WORDS: Record<Step, { about: string; open: string }> = {
   admin: { about: "Give someone you trust the Administrator role, in case you lose your account.", open: "Choose…" },
 };
 
-/// What this device remembers of the card: until when it is put off, and
-/// the steps it has shown, so it can say how many there are.
-const KEPT = "moose.setup";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LATER_MS = 7 * DAY_MS;
-/// Set once the step about this device's data was opened or put away.
-const DATA_SEEN = "moose.dataSeen";
 /// How long a community is new: one its owner keeps to themself isn't
 /// unfinished for ever.
 const NEW_MS = 30 * DAY_MS;
-/// The servers whose owner put away the step about another administrator.
-const ADMIN_SEEN = "moose.adminSeen";
 
 function adminSeen(): string[] {
   try {
@@ -75,18 +71,20 @@ interface Kept {
 
 function kept(): Kept {
   try {
-    const { until, steps } = JSON.parse(localStorage.getItem(KEPT) ?? "{}");
+    const { until, steps } = JSON.parse(localStorage.getItem(SETUP) ?? "{}");
     return { until: Number(until) || 0, steps: Array.isArray(steps) ? steps.filter((s) => s in WORDS) : [] };
   } catch {
     return { until: 0, steps: [] };
   }
 }
 
+const NOBODY: Member[] = [];
+
 function keep(next: Kept) {
   try {
-    localStorage.setItem(KEPT, JSON.stringify(next));
+    localStorage.setItem(SETUP, JSON.stringify(next));
     // The other card, where there are two.
-    dispatchEvent(new Event(KEPT));
+    dispatchEvent(new Event(SETUP));
   } catch {
     // Storage may be off: the card then comes back at the next visit.
   }
@@ -101,8 +99,8 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
   const [{ until, steps }, setKept] = useState(kept);
   useEffect(() => {
     const again = () => setKept(kept());
-    addEventListener(KEPT, again);
-    return () => removeEventListener(KEPT, again);
+    addEventListener(SETUP, again);
+    return () => removeEventListener(SETUP, again);
   }, []);
   const [noAdmin, setNoAdmin] = useState(adminSeen);
   const voice =
@@ -124,14 +122,15 @@ export function SetupCard({ screen, onInvite }: { screen: Screen; onInvite?: () 
   };
   const left: Step[] = [];
   const community = screen.view?.member ? screen.view.community : null;
-  const people = community?.members.filter((m) => !m.bot && !m.former) ?? [];
+  const everybody = useNamed(community?.members ?? NOBODY);
+  const people = useMemo(() => everybody.filter((m) => !m.bot && !m.former), [everybody]);
   const owns = people.some((m) => m.owner && m.id === screen.view?.me);
   if (voice) left.push("call");
   const alone = people.length === 1 && people[0].owner && people[0].joinedAt * 1000 > Date.now() - NEW_MS;
   if (data) left.push("data");
   if (alone) left.push("invite");
   const admins = new Set(community?.roles.filter(administers).map((r) => r.id));
-  const helped = people.some((m) => !m.owner && m.roles.some((r) => admins.has(r)));
+  const helped = owns && people.some((m) => !m.owner && m.roles.some((r) => admins.has(r)));
   if (owns && people.length > 1 && !noAdmin.includes(screen.host) && (!helped || open === "admin")) left.push("admin");
   const step = left[0];
   // It waits while something serious is said over the app.
@@ -219,7 +218,9 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
   const [state, setState] = useState<"idle" | "giving" | "dropped">("idle");
   /// The steps sent since that press, and whether the last was on its way.
   const sent = useRef({ steps: new Set<string>(), seen: false });
-  const people = community.members.filter((m) => !m.bot && !m.former && !m.owner);
+  const everybody = useNamed(community.members);
+  const people = useMemo(() => everybody.filter((m) => !m.bot && !m.former && !m.owner), [everybody]);
+  const choices = useMemo(() => people.map((m) => ({ id: m.id, name: `${nameInList(m)} (${m.address})` })), [people]);
   const role = community.roles.find(administers);
   const above = role ? community.roles.indexOf(role) : 0;
   // One that people have already stands where someone put it.
@@ -288,26 +289,21 @@ function AppointAdmin({ screen, community, onClose }: { screen: Screen; communit
                 : ` It stands below ${above === 1 ? "another role" : `${above} other roles`}, so they can't change or remove anyone who has ${above === 1 ? "that one" : "one of those"}. You can move it up in the community settings, under Roles.`)}
           </p>
         )}
-        <label>
-          <span>Member</span>
-          <select
-            value={here?.id ?? ""}
-            onChange={(e) => {
-              const m = people.find((m) => m.id === e.target.value);
-              setChosen(m ? { id: m.id, name: m.nickname || m.name } : null);
-            }}
-            disabled={giving}
-          >
+        <PersonChoice
+          label="Member"
+          people={choices}
+          value={here?.id ?? ""}
+          onChange={(id) => {
+            const m = people.find((m) => m.id === id);
+            setChosen(m ? { id: m.id, name: m.nickname || m.name } : null);
+          }}
+          none={
             <option value="" disabled>
               Choose someone
             </option>
-            {people.map((m) => (
-              <option key={m.id} value={m.id}>
-                {nameInList(m)} ({m.address})
-              </option>
-            ))}
-          </select>
-        </label>
+          }
+          disabled={giving}
+        />
         {chosen && !here && !giving && <Notice kind="warning">{chosen.name} isn't here any more. Choose someone else.</Notice>}
         {state === "dropped" && member && (
           <Notice kind="warning">

@@ -1145,7 +1145,7 @@ pub(crate) async fn note_links(pool: &PgPool, config: &Config) -> Result<(), Ser
 /// Who and what wouldn't get in, were this server's door the only way:
 /// `moosed private-check`'s lines, without the door or anyone's address.
 pub async fn check(config: &Config) -> Result<Vec<String>, ServerError> {
-    let pool = crate::db::connect(&config.database_url).await?;
+    let pool = crate::db::open(config).await?;
     check_in(config, pool).await
 }
 

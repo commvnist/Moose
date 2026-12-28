@@ -685,6 +685,7 @@ pub(crate) async fn expire_sessions(pool: &PgPool) -> Result<(), ServerError> {
     Ok(())
 }
 
+/// Deletes what else goes by its age, so only by a clock that is sure.
 pub(crate) async fn expire_others(pool: &PgPool) -> Result<(), ServerError> {
     sqlx::query("DELETE FROM ceremonies WHERE expires_at < now()")
         .execute(pool)
@@ -698,12 +699,17 @@ pub(crate) async fn expire_others(pool: &PgPool) -> Result<(), ServerError> {
         "DELETE FROM moves_allowed WHERE until < now()",
         "DELETE FROM announced_moves WHERE lapses_at < now()",
         "UPDATE home_accounts SET quiet_until = NULL WHERE quiet_until <= now()",
-        // Made by a version up to 0.8.1, which takes no note of a suspension.
-        "DELETE FROM account_sessions s USING home_accounts a
-         WHERE a.name = s.name AND a.suspended_at IS NOT NULL",
     ] {
         sqlx::query(lapsed).execute(pool).await?;
     }
+    sqlx::query(
+        "DELETE FROM account_notices
+         WHERE at < now() - make_interval(days => $1) AND kind <> $2",
+    )
+    .bind(NOTICE_DAYS)
+    .bind(crate::helpers::GIVEN)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -1718,8 +1724,8 @@ async fn account_document(
     Ok(Some(known.document().clone()))
 }
 
-/// The account a bearer token signs in. None that is suspended: a version up
-/// to 0.8.1, run in between, makes sessions for those too.
+/// The account a bearer token signs in. None that is suspended, though its
+/// sessions end with the suspension and none is made after ([`new_session`]).
 ///
 /// Its first use of a day (UTC) is kept as that day's start, so what is
 /// stored says on which day it was used and not when.
@@ -2550,10 +2556,6 @@ pub struct AccountNotice {
     pub device_key: Option<String>,
     /// Seconds since 1970.
     pub at: i64,
-    /// Not done yet: `AccountNotices::request` says more to an app that knows
-    /// of it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub asked: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -2583,15 +2585,6 @@ async fn note_password_change(
     name: &str,
     session: &[u8],
 ) -> Result<(), Failure> {
-    sqlx::query(
-        "DELETE FROM account_notices
-         WHERE name = $1 AND at < now() - make_interval(days => $2) AND kind <> $3",
-    )
-    .bind(name)
-    .bind(NOTICE_DAYS)
-    .bind(crate::helpers::GIVEN)
-    .execute(&mut *tx)
-    .await?;
     let written = sqlx::query(
         "INSERT INTO account_notices (name, kind, session, device_key)
          VALUES ($1, 'password', $2,
@@ -2693,19 +2686,20 @@ async fn tell_account(app: &App, name: &str, kind: crate::push::Kind, session: &
 /// `GET /v1/account/notices`: what this session has yet to answer. Of
 /// sign-ins, those since it began, and once it showed the key of a device
 /// also those since that one was listed: someone who had to sign in again
-/// hears of whoever did so meanwhile.
+/// hears of whoever did so meanwhile. None that is `asked`, which 0.17.2 wrote
+/// of a new password that only waits.
 pub async fn notices(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
 ) -> Result<Json<AccountNotices>, Failure> {
     let name = signed_in(&app.pool, &headers).await?;
-    type Row = (i64, String, Option<Vec<u8>>, i64, bool);
+    type Row = (i64, String, Option<Vec<u8>>, i64);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT id, kind, device_key, at, asked FROM (
-             SELECT n.id, n.kind, n.device_key, n.asked, extract(epoch FROM n.at)::bigint AS at,
+        "SELECT id, kind, device_key, at FROM (
+             SELECT n.id, n.kind, n.device_key, extract(epoch FROM n.at)::bigint AS at,
                     row_number() OVER (PARTITION BY n.kind ORDER BY n.id DESC) AS nth
              FROM account_notices n JOIN account_sessions own ON own.token_hash = $2
-             WHERE n.name = $1 AND n.session <> $2
+             WHERE n.name = $1 AND n.session <> $2 AND NOT n.asked
                AND (n.at > now() - make_interval(days => $3) OR n.kind = $5)
                AND n.answered_by IS NULL
                AND (n.kind <> 'sign-in' OR n.at > own.signed_in_at OR EXISTS (
@@ -2729,12 +2723,11 @@ pub async fn notices(
     Ok(Json(AccountNotices {
         notices: rows
             .into_iter()
-            .map(|(id, kind, device, at, asked)| AccountNotice {
+            .map(|(id, kind, device, at)| AccountNotice {
                 id,
                 kind,
                 device_key: device.map(|d| B64.encode(d)),
                 at,
-                asked,
             })
             .collect(),
         request: signin::request_of(&mut *app.pool.acquire().await?, &name).await?,

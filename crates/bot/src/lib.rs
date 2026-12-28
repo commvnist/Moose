@@ -8,7 +8,7 @@
 //! the caller gives, and, with a forward URL, posts each one as signed
 //! JSON. The `moose-bot` CLI wraps it, speaking JSON lines.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
-use moose_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message, rich};
+use moose_client::{Engine, Event, HISTORY_PAGE, Intent, Keys, Message, Unsure, rich};
 use moose_core::address::{Address, suggest_name};
 use moose_core::bot_commands::{self, CommandSecret};
 use moose_core::community::{Id, MAX_BOT_NAME, sign_card, valid_bot_name};
@@ -123,6 +123,12 @@ struct Handed {
     /// since a restart reads only that. Replies in threads aren't noted:
     /// the page holds none.
     ids: BTreeSet<u64>,
+    /// What the newest handed on were, replies too, by their writers' own
+    /// name for them: a server put back to a backup gives a message another
+    /// id when its writer's app, which never heard that it arrived, sends it
+    /// again, and the bot would do what it says twice.
+    #[serde(default)]
+    said: VecDeque<String>,
 }
 
 impl Handed {
@@ -130,6 +136,7 @@ impl Handed {
         Self {
             start,
             ids: BTreeSet::new(),
+            said: VecDeque::new(),
         }
     }
 
@@ -143,6 +150,14 @@ impl Handed {
         }
         while self.ids.len() > HISTORY_PAGE as usize {
             self.start = self.ids.pop_first().expect("more than a page");
+        }
+    }
+
+    fn done_with(&mut self, waited: Waited) {
+        waited.ids.into_iter().for_each(|id| self.add(id));
+        self.said.push_back(waited.said);
+        if self.said.len() > SAID_KEPT {
+            self.said.pop_front();
         }
     }
 }
@@ -415,6 +430,12 @@ fn unreached(server: &str, url: &str, error: &str) -> String {
     error
 }
 
+fn unsaved(e: &BotError) -> Incoming {
+    Incoming::Error {
+        message: format!("The state couldn't be saved ({e}); trying again."),
+    }
+}
+
 /// Where the bot connects.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -441,15 +462,22 @@ pub enum Incoming {
         channel: Id,
         channel_name: String,
         id: u64,
-        /// The sender's identity, hex.
+        /// The sender's key here, hex: what tells one member from another.
         sender: String,
+        /// What they call themselves; empty where that isn't known.
         sender_name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sender_doubt: Option<SenderDoubt>,
         text: String,
         /// Whether the sender is a bot.
         bot: bool,
         /// A relayed webhook post's webhook.
         #[serde(skip_serializing_if = "Option::is_none")]
         webhook: Option<Id>,
+        /// A post of a webhook that was removed, or that can't be told to be
+        /// one's: not the sender's own words.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        webhook_gone: bool,
     },
     /// A command sealed to this bot, opened.
     #[serde(rename_all = "camelCase")]
@@ -459,12 +487,53 @@ pub enum Incoming {
         id: u64,
         sender: String,
         sender_name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sender_doubt: Option<SenderDoubt>,
         name: String,
         args: String,
     },
     Error {
         message: String,
     },
+}
+
+/// Why it isn't certain that the sender is who their name says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SenderDoubt {
+    /// Somebody else may be using their key.
+    MaybeSomeoneElse,
+    /// Nothing confirmed the name yet, and nothing speaks against it.
+    NotConfirmed,
+    /// Their keys changed; the name is the one they had before.
+    KeysChanged,
+}
+
+impl SenderDoubt {
+    /// As the app says it beside a name.
+    pub fn words(self) -> &'static str {
+        Unsure::from(self).words()
+    }
+}
+
+impl From<Unsure> for SenderDoubt {
+    fn from(unsure: Unsure) -> Self {
+        match unsure {
+            Unsure::Doubted => Self::MaybeSomeoneElse,
+            Unsure::Unconfirmed => Self::NotConfirmed,
+            Unsure::Unread => Self::KeysChanged,
+        }
+    }
+}
+
+impl From<SenderDoubt> for Unsure {
+    fn from(doubt: SenderDoubt) -> Self {
+        match doubt {
+            SenderDoubt::MaybeSomeoneElse => Self::Doubted,
+            SenderDoubt::NotConfirmed => Self::Unconfirmed,
+            SenderDoubt::KeysChanged => Self::Unread,
+        }
+    }
 }
 
 /// An [`Incoming`] on its way to whoever reads the bot's messages.
@@ -617,7 +686,11 @@ pub async fn run(
         by_door |= engine.door().is_some();
         engine.disconnected();
         state.keep(&engine);
-        state.save()?;
+        // Tried again after the next connection: what changed is still held.
+        let saved = state.save();
+        if let Err(e) = &saved {
+            let _ = incoming.send(unsaved(e).into());
+        }
         let closed = ended == Ended::Closed
             || tokio::select! {
                 () = tokio::time::sleep(pause) => false,
@@ -633,6 +706,9 @@ pub async fn run(
                 }
             })
             .await;
+            if saved.is_err() {
+                state.save()?;
+            }
             return state.save_handed();
         }
         pause = (pause * 2).min(RECONNECT_MOST);
@@ -655,18 +731,31 @@ impl<T> ClosedOrNever for mpsc::UnboundedReceiver<T> {
     }
 }
 
+/// How many messages of a channel a bot knows again under another id: more
+/// than all that one app sends again after a restore.
+const SAID_KEPT: usize = 500;
+
+/// A message handed on whose receivers aren't all done with it.
+struct Waited {
+    /// How many aren't: who reads the bot's messages, and the URL they are
+    /// forwarded to.
+    receivers: usize,
+    said: String,
+    /// Its ids, but for a reply's, which no page of history holds.
+    ids: Vec<u64>,
+}
+
 /// The messages handed on whose receivers aren't done with them yet.
 struct Receipts {
     done: mpsc::UnboundedSender<(Id, u64)>,
     given: mpsc::UnboundedReceiver<(Id, u64)>,
-    /// How many receivers of each are left: who reads the bot's messages,
-    /// and the URL they are forwarded to.
-    waiting: BTreeMap<(Id, u64), usize>,
+    /// By channel, and the id each was handed on with.
+    waiting: BTreeMap<(Id, u64), Waited>,
 }
 
 impl Receipts {
-    fn expect(&mut self, channel: Id, id: u64, receivers: usize) -> Receipt {
-        self.waiting.insert((channel, id), receivers);
+    fn expect(&mut self, channel: Id, id: u64, waited: Waited) -> Receipt {
+        self.waiting.insert((channel, id), waited);
         Receipt {
             channel,
             id,
@@ -674,16 +763,32 @@ impl Receipts {
         }
     }
 
+    /// Whether the message `said`, now stored as `id`, waits here under
+    /// another id: then it is done with once that one is.
+    fn is_again(&mut self, channel: Id, id: u64, said: &str, reply: bool) -> bool {
+        let mut waiting = self.waiting.iter_mut();
+        let same =
+            waiting.find(|((of, first), w)| *of == channel && *first != id && w.said == said);
+        let Some((_, waited)) = same else {
+            return false;
+        };
+        if !reply {
+            waited.ids.push(id);
+        }
+        true
+    }
+
     /// Waits for a receipt, and notes in `handed` each message that every
     /// receiver is done with.
     async fn next(&mut self, handed: &mut BTreeMap<Id, Handed>) {
         let mut given = self.given.recv().await;
         while let Some((channel, id)) = given {
-            if let Some(left) = self.waiting.get_mut(&(channel, id)) {
-                *left -= 1;
-                if *left == 0 {
-                    self.waiting.remove(&(channel, id));
-                    handed.entry(channel).or_default().add(id);
+            if let Some(waited) = self.waiting.get_mut(&(channel, id)) {
+                waited.receivers -= 1;
+                if waited.receivers == 0
+                    && let Some(waited) = self.waiting.remove(&(channel, id))
+                {
+                    handed.entry(channel).or_default().done_with(waited);
                 }
             }
             given = self.given.try_recv().ok();
@@ -831,7 +936,7 @@ impl Session<'_> {
             if state.handed != saved
                 && let Err(e) = state.save_handed()
             {
-                self.tell(format!("The state couldn't be saved ({e})."));
+                let _ = self.incoming.send(unsaved(&e).into());
             }
             let waiting: BTreeMap<Id, u64> = self.engine.texts_waiting().into_iter().collect();
             for (channel, mark) in &waiting {
@@ -844,8 +949,8 @@ impl Session<'_> {
             // bot stopped at any moment restarts with the groups it holds.
             if !frames.is_empty() {
                 state.keep(self.engine);
-                if let Err(e) = state.save() {
-                    self.tell(format!("The state couldn't be saved ({e})."));
+                if state.save().is_err() {
+                    // Said once the connection is closed, where it is so still.
                     return Ended::Dropped;
                 }
             }
@@ -894,7 +999,7 @@ impl Session<'_> {
                 // killed in between hands it on twice, not never.
                 () = receipts.next(&mut state.handed) => {
                     if let Err(e) = state.save_handed() {
-                        self.tell(format!("The state couldn't be saved ({e})."));
+                        let _ = self.incoming.send(unsaved(&e).into());
                     }
                 }
                 () = sleep_until(wakeup) => {
@@ -906,7 +1011,9 @@ impl Session<'_> {
                     state.keep(self.engine);
                     match state.save() {
                         Ok(()) => changed = false,
-                        Err(e) => self.tell(format!("The state couldn't be saved ({e}).")),
+                        Err(e) => {
+                            let _ = self.incoming.send(unsaved(&e).into());
+                        }
                     }
                 }
             }
@@ -929,9 +1036,9 @@ impl Session<'_> {
             Event::SignedIn { member } => {
                 let _ = self.incoming.send(Incoming::Ready { member }.into());
             }
-            Event::Failed { message, .. } | Event::EditRefused { message, .. } => {
-                self.tell(message)
-            }
+            Event::Failed { message, .. }
+            | Event::EditRefused { message, .. }
+            | Event::ChangeLost { message } => self.tell(message),
             // Nothing said: a program would take it for a text.
             Event::Message(m) if matches!(m.kind, rich::Kind::Deletion { .. }) => {}
             Event::Message(m) if m.sender != self.me => {
@@ -947,17 +1054,26 @@ impl Session<'_> {
                         .or_insert_with(|| Handed::from(id.saturating_sub(1)));
                 }
                 let reply = m.thread.is_some();
-                let Some(incoming) = self.opened(*m) else {
+                let said = hex(&m.reference);
+                if receipts.is_again(channel, id, &said, reply) {
+                    return;
+                }
+                let known = handed.entry(channel).or_default();
+                let again = known.said.contains(&said);
+                let Some(incoming) = (!again).then(|| self.opened(*m)).flatten() else {
                     if !reply {
                         handed.entry(channel).or_default().add(id);
                     }
                     return;
                 };
-                // A channel's page of history holds no replies, so none
-                // comes again, and noting them would push out messages
-                // that do.
-                let receivers = 1 + usize::from(self.forward.is_some());
-                let receipt = (!reply).then(|| receipts.expect(channel, id, receivers));
+                // A channel's page of history holds no replies, and noting
+                // their ids would push out messages that it does hold.
+                let waited = Waited {
+                    receivers: 1 + usize::from(self.forward.is_some()),
+                    said,
+                    ids: if reply { vec![] } else { vec![id] },
+                };
+                let receipt = Some(receipts.expect(channel, id, waited));
                 if let Some(forward) = self.forward {
                     forward.send(
                         receipt.clone(),
@@ -985,23 +1101,19 @@ impl Session<'_> {
     fn opened(&self, m: Message) -> Option<Incoming> {
         let community = self.engine.community();
         // Names as members see them: sealed ones opened, and a member
-        // key's holder by the identity its profile names.
+        // key's holder by the identity its profile names, with what is
+        // uncertain about that.
         let channel_name = self.channel_name(m.channel);
-        let sender_name = match self.engine.member_profile(&m.sender) {
-            Some(document) => document.display_name.clone(),
-            None => community
-                .and_then(|c| c.members.get(&m.sender))
-                .map(|s| s.identity.document().display_name.clone())
-                .unwrap_or_default(),
-        };
+        let (sender_name, sender_doubt) = named(self.engine, &m.sender);
         let bot = community.is_some_and(|c| c.is_bot(&m.sender));
         match &m.command {
             Some(command) if command.bot == self.me.as_bytes().as_slice() => {
                 let Some((name, args)) =
                     bot_commands::open(self.secret, command, m.channel, &m.sender)
                 else {
+                    let from = sender_in_words(&sender_name, sender_doubt);
                     self.tell(format!(
-                        "A command for this bot in #{channel_name} from {sender_name} didn't open, or names another channel or sender; it was dropped."
+                        "A command for this bot in #{channel_name} from {from} didn't open, or names another channel or sender; it was dropped."
                     ));
                     return None;
                 };
@@ -1011,6 +1123,7 @@ impl Session<'_> {
                     id: m.id,
                     sender: hex(m.sender.as_bytes()),
                     sender_name,
+                    sender_doubt,
                     name,
                     args,
                 })
@@ -1022,11 +1135,31 @@ impl Session<'_> {
                 id: m.id,
                 sender: hex(m.sender.as_bytes()),
                 sender_name,
+                sender_doubt,
                 text: m.text,
                 bot,
                 webhook: m.webhook,
+                webhook_gone: m.webhook_gone,
             }),
         }
+    }
+}
+
+/// What `sender` is called, empty where nothing says, and why that may not be who
+/// wrote.
+fn named(engine: &Engine, sender: &PublicKey) -> (String, Option<SenderDoubt>) {
+    let called = engine.called(sender);
+    let name = called.name.unwrap_or_default();
+    (name, called.unsure.map(SenderDoubt::from))
+}
+
+/// A sender for a person to read: with the word that says so where it isn't
+/// certain who they are.
+pub fn sender_in_words(name: &str, doubt: Option<SenderDoubt>) -> String {
+    let name = if name.is_empty() { "someone" } else { name };
+    match doubt {
+        Some(doubt) => format!("{name} ({})", doubt.words()),
+        None => name.to_owned(),
     }
 }
 
@@ -1042,6 +1175,133 @@ mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt as _;
 
+    /// Whoever holds a member key writes the name in its document themselves.
+    #[test]
+    fn a_program_is_given_the_logs_name_for_an_identity_and_not_for_a_member_key() {
+        use moose_core::community::{invite_code_hash, sign_entry};
+        use moose_core::member;
+        use moose_proto::v1::{self as pb, community_entry::Change};
+        let document = |key: &SigningKey, name: &str, address: String| {
+            let content = DocumentContent {
+                recovery: RecoveryKey::generate().public(),
+                address: Address::parse(&address).unwrap(),
+                display_name: name.into(),
+                devices: vec![],
+                revoked: vec![],
+                version: 1,
+            };
+            sign_document(key, &content)
+        };
+        let [bot, device, owner, known, silent, wrote, ada] =
+            std::array::from_fn(|_| SigningKey::generate());
+        let mut log: Vec<Signed> = Vec::new();
+        let mut write = |by: &SigningKey, change| {
+            let head = log.last().map(moose_core::community::entry_hash);
+            log.push(sign_entry(by, log.len() as u64, head, 1_000, change));
+        };
+        let found = pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(document(&owner, "Olga", "olga@a.example".into())),
+            ..Default::default()
+        };
+        write(&owner, Change::Found(found));
+        for key in [&known, &silent, &wrote] {
+            let made = member::address(&key.public()).to_string();
+            let is_known = key.public() == known.public();
+            let address = if is_known {
+                "al@a.example".into()
+            } else {
+                made
+            };
+            let code = key.public().to_vec();
+            let invite = pb::CreateInvite {
+                code_hash: invite_code_hash(&code).to_vec(),
+                ..Default::default()
+            };
+            write(&owner, Change::CreateInvite(invite));
+            let join = pb::Join {
+                invite_code: code,
+                identity_document: Some(document(key, "Alice", address)),
+                ..Default::default()
+            };
+            write(key, Change::Join(join));
+        }
+        let certificate = issue_device_certificate(&bot, device.public(), "Bot", 1);
+        let content = DocumentContent {
+            recovery: RecoveryKey::generate().public(),
+            address: Address::parse("news@bot.invalid").unwrap(),
+            display_name: "News".into(),
+            devices: vec![certificate.clone()],
+            revoked: vec![],
+            version: 1,
+        };
+        let keys = Keys {
+            document: sign_document(&bot, &content),
+            identity: bot,
+            device,
+            certificate,
+        };
+        let e = Engine::new(keys, "chat.example", Intent::SignIn).unwrap();
+        let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+        state.log = log;
+        let of = document(&ada, "Ada", "ada@a.example".into());
+        let of = moose_core::identity::verify_document(&of).unwrap();
+        state.member_profiles = vec![member::bound_profile(&ada, &of, &wrote)];
+        state.behind_keys = vec![pb::BehindKey {
+            member_key: wrote.public().to_vec(),
+            uncounted: true,
+            ..Default::default()
+        }];
+        let e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        assert_eq!(e.community().unwrap().members.len(), 4);
+        assert_eq!(named(&e, &known.public()), ("Alice".into(), None));
+        assert_eq!(named(&e, &silent.public()), (String::new(), None));
+        let doubt = Some(SenderDoubt::NotConfirmed);
+        assert_eq!(named(&e, &wrote.public()), ("Ada".into(), doubt));
+    }
+
+    #[test]
+    fn a_program_is_told_where_it_isnt_certain_who_the_sender_is() {
+        let given = |sender_doubt| {
+            let text = Incoming::Message {
+                channel: 1,
+                channel_name: "general".into(),
+                id: 1,
+                sender: "ab".into(),
+                sender_name: "Ann".into(),
+                sender_doubt,
+                text: "hello".into(),
+                bot: false,
+                webhook: None,
+                webhook_gone: false,
+            };
+            let command = Incoming::Command {
+                channel: 1,
+                channel_name: "general".into(),
+                id: 1,
+                sender: "ab".into(),
+                sender_name: "Ann".into(),
+                sender_doubt,
+                name: "ban".into(),
+                args: String::new(),
+            };
+            [text, command].map(|one| {
+                let given = serde_json::to_value(one).unwrap();
+                assert_eq!(given["senderName"], "Ann");
+                given.get("senderDoubt").cloned()
+            })
+        };
+        assert_eq!(given(None), [None, None]);
+        for (unsure, name) in [
+            (Unsure::Doubted, "maybeSomeoneElse"),
+            (Unsure::Unconfirmed, "notConfirmed"),
+            (Unsure::Unread, "keysChanged"),
+        ] {
+            let name = Some(serde_json::Value::from(name));
+            assert_eq!(given(Some(unsure.into())), [name.clone(), name]);
+        }
+    }
+
     #[test]
     fn a_bot_goes_on_from_the_newest_id_an_earlier_version_kept() {
         let dir = std::env::temp_dir().join(format!("moose-bot-kept-{}", std::process::id()));
@@ -1050,6 +1310,184 @@ mod tests {
         let handed = State::load(&dir).unwrap().handed;
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!((handed[&7].lacks(41), handed[&7].lacks(42)), (false, true));
+    }
+
+    /// A server put back to a backup gives messages another id as their
+    /// writers' apps send them again.
+    #[tokio::test]
+    async fn a_message_stored_again_under_another_id_is_handed_on_once_also_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("moose-bot-said-{}", std::process::id()));
+        let mut state = State::init(&dir, "Weather").unwrap();
+        let (done, given) = mpsc::unbounded_channel();
+        let mut receipts = Receipts {
+            done,
+            given,
+            waiting: BTreeMap::new(),
+        };
+        let waited = |said: &str, ids: Vec<u64>| Waited {
+            receivers: 2,
+            said: said.into(),
+            ids,
+        };
+        let first = receipts.expect(1, 9, waited("a", vec![9]));
+        assert!(!receipts.is_again(1, 9, "a", false), "the same one");
+        assert!(!receipts.is_again(1, 10, "b", false) && !receipts.is_again(2, 10, "a", false));
+        // It comes again while the first isn't dealt with: a bot killed now
+        // gets it at its next start.
+        assert!(receipts.is_again(1, 700, "a", false));
+        Receipt::give(Some(first.clone()));
+        receipts.next(&mut state.handed).await;
+        assert!(state.handed.is_empty());
+        Receipt::give(Some(first));
+        receipts.next(&mut state.handed).await;
+        // A reply's id is no page's.
+        let reply = receipts.expect(1, 701, waited("c", vec![]));
+        assert!(receipts.is_again(1, 702, "c", true));
+        Receipt::give(Some(reply.clone()));
+        Receipt::give(Some(reply));
+        receipts.next(&mut state.handed).await;
+        state.save_handed().unwrap();
+        let handed = State::load(&dir).unwrap().handed;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(handed[&1].ids, BTreeSet::from([9, 700]));
+        assert_eq!(handed[&1].said, ["a", "c"]);
+        // One of a bot from before.
+        let old: Handed = serde_json::from_str(r#"{"start":3,"ids":[5]}"#).unwrap();
+        assert!(old.said.is_empty() && !old.lacks(5));
+    }
+
+    /// A server put back to a backup stores a message again after the bot
+    /// dealt with it.
+    #[test]
+    fn a_message_dealt_with_is_not_handed_on_under_another_id() {
+        let dir = std::env::temp_dir().join(format!("moose-bot-again-{}", std::process::id()));
+        let state = State::init(&dir, "Weather").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut engine = state.engine("chat.example").unwrap();
+        let (incoming, mut heard) = mpsc::unbounded_channel();
+        let secret = state.parts().unwrap().2;
+        let mut session = Session {
+            engine: &mut engine,
+            secret: &secret,
+            me: state.identity(),
+            incoming: &incoming,
+            forward: None,
+            waiting: BTreeMap::new(),
+        };
+        let (done, given) = mpsc::unbounded_channel();
+        let mut receipts = Receipts {
+            done,
+            given,
+            waiting: BTreeMap::new(),
+        };
+        let handed = Handed {
+            said: VecDeque::from([hex(&[7; 16])]),
+            ..Handed::from(9)
+        };
+        let mut before = BTreeMap::from([(1, handed)]);
+        let mut now = before.clone();
+        let mut hears = |id: u64, reference: [u8; 16]| {
+            let event = Event::Message(Box::new(message(id, reference)));
+            session.heard(event, &mut before, &mut receipts, &mut now);
+            now[&1].lacks(id)
+        };
+        assert!(!hears(700, [7; 16]), "noted, so no start asks for it again");
+        assert!(heard.try_recv().is_err());
+        assert!(hears(701, [8; 16]));
+        assert!(matches!(
+            heard.try_recv().unwrap().incoming,
+            Incoming::Message { id: 701, .. }
+        ));
+    }
+
+    /// One said in channel 1.
+    fn message(id: u64, reference: [u8; 16]) -> Message {
+        let sender = SigningKey::generate().public();
+        Message {
+            channel: 1,
+            id,
+            sender,
+            device: sender,
+            sent_at: 0,
+            server_time: 0,
+            first_sent_at: 0,
+            disappears_after: 0,
+            kind: rich::Kind::Text,
+            text: "hello".into(),
+            attachments: vec![],
+            profile_key: vec![],
+            reference,
+            reply_to: None,
+            target_ref: None,
+            emoji: vec![],
+            previews: vec![],
+            history: false,
+            thread: None,
+            title: String::new(),
+            hash: [0; 32],
+            replies: 0,
+            last_reply_at: 0,
+            last_reply: 0,
+            held: None,
+            webhook: None,
+            webhook_gone: false,
+            command: None,
+            call: Default::default(),
+            server_knows: true,
+        }
+    }
+
+    /// As on a disk that is full for some seconds.
+    #[tokio::test]
+    async fn a_bot_whose_state_cannot_be_saved_for_a_while_goes_on() {
+        let dir = std::env::temp_dir().join(format!("moose-bot-full-{}", std::process::id()));
+        State::init(&dir, "Weather").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = Config {
+            server: "chat.example".into(),
+            gateway: Some(format!("ws://{}/", listener.local_addr().unwrap())),
+            forward: None,
+        };
+        let (incoming, mut heard) = mpsc::unbounded_channel::<Handing>();
+        let (outgoing, asked) = mpsc::unbounded_channel();
+        // Each connection ends at once, and the state is saved after each.
+        let serving = async {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                drop(tokio_tungstenite::accept_async(stream).await);
+            }
+        };
+        // Nothing can be written where a folder is in the way.
+        let partial = dir.join(format!("{STATE_FILE}.partial"));
+        std::fs::create_dir(&partial).unwrap();
+        let written = || {
+            let file = std::fs::metadata(dir.join(STATE_FILE)).unwrap();
+            file.modified().unwrap()
+        };
+        let first = written();
+        let watching = async {
+            let mut told = 0;
+            while told < 2 {
+                let Incoming::Error { message } = heard.recv().await.unwrap().done() else {
+                    continue;
+                };
+                told += usize::from(message.contains("couldn't be saved"));
+            }
+            std::fs::remove_dir(&partial).unwrap();
+            while written() == first {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            drop(outgoing);
+            std::future::pending::<()>().await;
+        };
+        let ended = tokio::select! {
+            ended = run(&dir, config, incoming, asked) => ended,
+            () = serving => unreachable!(),
+            () = watching => unreachable!(),
+            () = tokio::time::sleep(Duration::from_secs(60)) => panic!("not back in a minute"),
+        };
+        std::fs::remove_dir_all(&dir).unwrap();
+        ended.unwrap();
     }
 
     #[test]

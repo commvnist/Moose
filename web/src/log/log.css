@@ -103,13 +103,39 @@
   background: var(--danger);
 }
 
+/* Between a thread's first message and its replies, and where some are still to
+   come: as high whatever it says. */
 .thread-divider {
-  margin: 0 var(--space-8) var(--space-12);
-  padding-bottom: var(--space-4);
+  display: flex;
+  align-items: center;
+  min-height: var(--height-28);
+  margin: 0 var(--space-8);
   border-bottom: 1px solid var(--line);
   font-size: var(--text-xs);
   line-height: var(--line-xs);
   color: var(--muted);
+}
+
+/* Room of its own under the list, so it covers no message. */
+/* It is as high whatever it says. */
+.log-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--height-36);
+  padding: 0 var(--space-16);
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+  text-align: center;
+  color: var(--muted);
+}
+
+.log .link[aria-disabled],
+.log-foot .link[aria-disabled],
+.posts-end .link[aria-disabled] {
+  color: var(--muted);
+  cursor: default;
 }
 
 /* Under the list while the reader is away from its end, so it covers no
@@ -557,10 +583,25 @@
   display: inline;
 }
 
+.message .show-more {
+  display: block;
+  padding-inline: 0;
+  font-size: var(--text-sm);
+  line-height: var(--line-sm);
+}
+
 .message .edited {
   font-size: var(--text-xs);
   line-height: var(--line-xs);
   /* Readable on a focused or mentioned row's tint too. */
+  color: color-mix(in srgb, var(--muted) 80%, var(--text));
+}
+
+/* As small as "(edited)": the words come first. */
+.message .sent-again {
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: var(--line-xs);
   color: color-mix(in srgb, var(--muted) 80%, var(--text));
 }
 
@@ -823,6 +864,16 @@ div.replied {
   field-sizing: content;
   max-height: 20rem;
   padding: var(--space-4) var(--space-8);
+}
+
+/* What the message says by now. */
+.says-now {
+  display: block;
+  max-height: calc(4 * var(--line-md));
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  color: var(--text);
 }
 
 .edit-keys {
@@ -1224,6 +1275,7 @@ div.replied {
   .composer,
   .uploads,
   .jump-present,
+  .log-foot,
   .link-state,
   .channel-header button,
   .message-actions {

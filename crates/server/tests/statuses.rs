@@ -127,6 +127,132 @@ async fn until_gone(server: &TestServer, person: &Person) {
 
 // -- Appearing offline -----------------------------------------------------
 
+/// A conversation of `owner` with `person`, who both are at home here.
+async fn talks_with(
+    owner: &Person,
+    at_owner: &mut Client,
+    person: &Person,
+    at_person: &mut Client,
+) -> u64 {
+    let space = at_owner.create_space(pb::SpaceKind::Direct).await.unwrap();
+    at_owner.open_space(space).await.unwrap();
+    let found = found_conversation(owner, pb::SpaceKind::Direct);
+    at_owner.submit(found).await.unwrap();
+    let entry = at_owner
+        .entry(&owner.identity, invite_for(b"alice", person))
+        .await;
+    at_owner.submit(entry).await.unwrap();
+    at_owner.space = 0;
+    at_person.open_space(space).await.unwrap();
+    let entry = at_person
+        .entry(&person.identity, join(person, b"alice"))
+        .await;
+    at_person.submit(entry).await.unwrap();
+    space
+}
+
+/// Conversation `space` once more under each of `numbers`.
+async fn copied(pool: &sqlx::PgPool, space: u64, numbers: std::ops::RangeInclusive<i64>) {
+    for sql in [
+        "INSERT INTO spaces (id, creator, kind)
+         SELECT n, creator, kind FROM spaces, generate_series($2::bigint, $3) n WHERE id = $1",
+        "INSERT INTO governance_log (space, sequence, hash, entry)
+         SELECT n, sequence, hash, entry FROM governance_log, generate_series($2::bigint, $3) n WHERE space = $1",
+    ] {
+        let sql = sqlx::query(sql).bind(space as i64);
+        let sql = sql.bind(numbers.start()).bind(numbers.end());
+        sql.execute(pool).await.unwrap();
+    }
+}
+
+/// Many people in many conversations each who come at the same moment, as
+/// after a restart: all of them together end nobody's connection.
+#[tokio::test]
+async fn many_people_in_many_conversations_come_at_once_and_every_connection_stays() {
+    const EACH: i64 = 200;
+    let (server, owner, mut at_owner) = founded().await;
+    make_home_account(&server, &owner, "owner").await;
+    let mut people = Vec::new();
+    for n in 0..12 {
+        let (person, mut client) = member(&server, &owner, &mut at_owner).await;
+        make_home_account(&server, &person, &format!("person{n}")).await;
+        let space = talks_with(&person, &mut client, &owner, &mut at_owner).await;
+        at_owner.space = 0;
+        people.push((person, space));
+    }
+    drop(at_owner);
+    let server = server
+        .restart_after(async |pool| {
+            for (n, (_, space)) in (0..).zip(&people) {
+                copied(pool, *space, n * EACH + 1..=(n + 1) * EACH).await;
+            }
+        })
+        .await;
+    let (mut at_owner, _) = Client::login(&server, &owner).await;
+    at_owner.events.clear();
+    let come = people
+        .iter()
+        .map(|(person, _)| Client::login(&server, person));
+    let mut here = futures_util::future::join_all(come).await;
+    tokio::time::sleep(SOON).await;
+    for (client, _) in &mut here {
+        client.head().await;
+    }
+    at_owner.head().await;
+    let told = at_owner.events.iter().filter_map(|e| match &e.event {
+        Some(Event::Presence(p)) if p.online => Some(p.identity.clone()),
+        _ => None,
+    });
+    let told: std::collections::BTreeSet<_> = told.collect();
+    assert!(people.iter().all(|(p, _)| told.contains(&p.id().to_vec())));
+}
+
+/// Someone who comes, goes and comes again in 1,500 conversations: nobody's
+/// connection ends for all that is told of it, nor their own, and nobody
+/// goes on seeing them there once they went.
+#[tokio::test]
+async fn someone_in_very_many_conversations_comes_and_goes_and_every_connection_stays() {
+    let (server, owner, mut at_owner) = founded().await;
+    let (alice, mut at_alice) = member(&server, &owner, &mut at_owner).await;
+    make_home_account(&server, &owner, "owner").await;
+    let space = talks_with(&owner, &mut at_owner, &alice, &mut at_alice).await;
+    drop((at_alice, at_owner));
+    let server = server
+        .restart_after(async |pool| copied(pool, space, 1..=1500).await)
+        .await;
+    // The owner looks at one of the last to be told.
+    let (mut at_owner, _) = Client::login(&server, &owner).await;
+    at_owner.open_space(1499).await.unwrap();
+    at_owner.space = 0;
+    let (mut at_alice, _) = Client::login(&server, &alice).await;
+    let (here, away) = (presence(&alice, true), presence(&alice, false));
+    let told = told_of(&mut at_owner, &alice, SOON).await;
+    assert_eq!(told, [here.clone(), here]);
+    at_alice.head().await;
+    drop(at_alice);
+    until_gone(&server, &alice).await;
+    let told = told_of(&mut at_owner, &alice, SOON).await;
+    assert_eq!(told, [away.clone(), away]);
+
+    at_owner.frame_spaces.clear();
+    for _ in 0..5 {
+        drop(Client::login(&server, &alice).await);
+    }
+    until_gone(&server, &alice).await;
+    tokio::time::sleep(SOON).await;
+    at_owner.head().await;
+    let mut last = std::collections::BTreeMap::new();
+    for (event, space) in at_owner.events.iter().zip(&at_owner.frame_spaces) {
+        if let Some(Event::Presence(told)) = &event.event {
+            last.insert(*space, told.online);
+        }
+    }
+    assert_eq!(
+        last.into_iter().collect::<Vec<_>>(),
+        [(0, false), (1499, false)]
+    );
+}
+
 /// Whoever hides goes offline for the others as anyone who leaves does, and
 /// nothing after shows that they are there: not what another device of
 /// theirs does, of a version that knows no statuses, nor a restart.

@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use moose_core::community::{
     Community, EntryError, check_lengths, invite_code_hash, invite_code_key, invite_proof,
-    sign_entry, sign_naming_entry,
+    sign_entry, sign_entry_with,
 };
 use moose_core::keys::{PublicKey, Purpose};
 use moose_core::names::{self, Field, NamesKey, NamesKeys};
@@ -51,13 +51,14 @@ impl Log {
     }
 
     fn sign(&self, who: &Person, change: Change, names_key: Option<pb::NamesKeyStep>) -> Signed {
-        sign_naming_entry(
+        sign_entry_with(
             &who.key,
             self.state.head_sequence + 1,
             Some(self.state.head_hash),
             self.time,
             change,
             names_key,
+            Vec::new(),
         )
     }
 
@@ -422,7 +423,8 @@ fn complete(state: &Community, change: &mut Change, time: u64) {
             }
         }
         Change::LostBranch(c) => {
-            let base = state.lost.as_deref().or(state.failover_base.as_deref());
+            let carried = state.carried.as_deref().and_then(|c| c.end());
+            let base = carried.or(state.failover_base.as_deref());
             let Some(mut lost) = base.cloned() else {
                 return;
             };
@@ -442,13 +444,14 @@ fn complete(state: &Community, change: &mut Change, time: u64) {
                     if !matches!(change, Change::LostBranch(_)) {
                         complete(&lost, &mut change, time);
                     }
-                    *signed = sign_naming_entry(
+                    *signed = sign_entry_with(
                         &author.key,
                         lost.head_sequence + 1,
                         Some(lost.head_hash),
                         time,
                         change,
                         step,
+                        Vec::new(),
                     );
                 }
                 let _ = lost.apply(signed);

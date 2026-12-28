@@ -8,6 +8,7 @@ import type { EmojiGroup } from "./emojiData";
 import { useEmojiLibrary } from "./MessageParts";
 import { fetched } from "./fetched";
 import type { CustomEmoji } from "./protocol";
+import { EMOJI_TONE } from "./storageNames";
 import { Popover } from "./ui/Popover";
 
 interface Choice {
@@ -75,7 +76,6 @@ function search(sections: Section[], query: string): Choice[] {
 
 const TONES = ["", "\u{1f3fb}", "\u{1f3fc}", "\u{1f3fd}", "\u{1f3fe}", "\u{1f3ff}"];
 const TONE_NAMES = ["Yellow", "Light", "Medium light", "Medium", "Medium dark", "Dark"];
-const TONE_KEY = "moose.emoji.tone";
 /// What a device can draw as one picture, where this browser can tell.
 const ONE = (() => {
   try {
@@ -131,7 +131,7 @@ export function EmojiPicker({
   }, []);
   // As they were when this opened: what is picked moves none of them.
   const [last] = useState(recent);
-  const [tone, setTone] = useState(() => localStorage.getItem(TONE_KEY) ?? "");
+  const [tone, setTone] = useState(() => localStorage.getItem(EMOJI_TONE) ?? "");
   const [choosingTone, setChoosingTone] = useState(false);
   const [query, setQuery] = useState("");
 
@@ -310,7 +310,7 @@ export function EmojiPicker({
                     }}
                     onPointerEnter={() => setOver(c)}
                   >
-                    {c.custom ? <img className="emoji" src={emojiUrl(c.custom)} alt="" /> : toned(c.emoji, tone)}
+                    {c.custom ? <img className="emoji" src={emojiUrl(c.custom) ?? undefined} alt="" /> : toned(c.emoji, tone)}
                   </button>
                 ))}
               </div>
@@ -330,7 +330,11 @@ export function EmojiPicker({
               aria-pressed={t === tone}
               autoFocus={t === tone}
               onClick={() => {
-                localStorage.setItem(TONE_KEY, t);
+                try {
+                  localStorage.setItem(EMOJI_TONE, t);
+                } catch {
+                  // Kept for this page only.
+                }
                 setTone(t);
                 setChoosingTone(false);
               }}

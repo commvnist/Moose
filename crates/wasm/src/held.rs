@@ -1,11 +1,11 @@
 //! Keys someone is known by, compared (`moose_core::identity::compare`).
 //! One crosses as JSON `{key, recovery, changes}`: the identity key, the
 //! recovery key named with it and the signed changes of recovery key its
-//! document carries, all base64url.
+//! document carries, all base64url. `changes` is left out where what named the
+//! key says nothing of them.
 
 use moose_core::identity::{Compared, Held, compare};
 use moose_core::keys::PublicKey;
-use moose_core::member::is_member_address;
 use moose_proto::Message as _;
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
@@ -79,10 +79,13 @@ impl Session {
         let members = self.engine.community().into_iter().flat_map(|c| &c.members);
         let claims = members.filter_map(|(id, m)| {
             let own = m.identity.document();
-            let document = self.engine.member_profile(id).unwrap_or(own);
+            let behind = moose_core::member::Profile::from(own);
+            let profile = self.engine.member_profile(id);
+            let profile = profile.filter(|_| self.engine.is_member_key(id));
+            let document = profile.unwrap_or(&behind);
             let address = document.address.to_string();
             let named = who.contains(&address) || who.contains(&hex(id));
-            let known = !is_member_address(&document.address);
+            let known = profile.is_some() || !self.engine.is_member_key(id);
             if m.bot.is_some() || !named || !known {
                 return None;
             }
@@ -92,11 +95,20 @@ impl Session {
                 held.key = m.identity.current_key();
                 held.recovery = m.identity.recovery().sign_key;
             }
+            let mut held = held_json(&held);
+            if profile.is_some() {
+                // A profile doesn't carry them: whoever needs them asks the
+                // home.
+                held.as_object_mut()?.remove("changes");
+            }
             Some(json!({
                 "member": hex(id),
                 "address": address,
-                "name": if m.nickname.is_empty() { &document.display_name } else { &m.nickname },
-                "held": held_json(&held),
+                "name": match m.nickname.as_str() {
+                    "" => self.engine.called(id).name.unwrap_or_default(),
+                    nickname => nickname.to_owned(),
+                },
+                "held": held,
             }))
         });
         Ok(Value::Array(claims.collect()).to_string())

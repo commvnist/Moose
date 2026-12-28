@@ -19,6 +19,8 @@ pub(super) struct Spoiling<'a> {
     pub(super) with: Vec<u8>,
     /// Its welcomes lack the secrets of the keys above whoever they add.
     pub(super) withholds: bool,
+    /// But for those sealed to these keys.
+    pub(super) spares: Vec<Vec<u8>>,
     /// What it seals to the first of these keys goes to the second.
     pub(super) misdirects: Option<(Vec<u8>, Vec<u8>)>,
 }
@@ -31,8 +33,47 @@ impl<'a> Spoiling<'a> {
             spoils: 0..0,
             with: vec![],
             withholds: false,
+            spares: vec![],
             misdirects: None,
         }
+    }
+}
+
+thread_local! {
+    /// How long ago (seconds) the packages that devices make on this thread
+    /// say they were made.
+    pub static PACKAGES_MADE_AGO: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn earlier() -> Option<Lifetime> {
+    let ago = PACKAGES_MADE_AGO.get();
+    let usual = Lifetime::default();
+    let dates = Lifetime::init(usual.not_before() - ago, usual.not_after() - ago);
+    (ago > 0).then_some(dates)
+}
+
+/// The key that a welcome for `package` is sealed to.
+pub(super) fn init_key(package: &[u8]) -> Option<Vec<u8>> {
+    let package = verify_key_package(&Provider::new().ok()?, package).ok()?;
+    Some(package.hpke_init_key().as_slice().to_vec())
+}
+
+impl Device {
+    /// A last-resort package valid between these times (Unix seconds).
+    pub fn key_package_dated(&self, from: u64, until: u64) -> Vec<u8> {
+        let bundle = KeyPackage::builder()
+            .leaf_node_capabilities(capabilities())
+            .key_package_lifetime(Lifetime::init(from, until))
+            .mark_as_last_resort()
+            .build(
+                CIPHERSUITE,
+                &self.provider,
+                &DeviceSigner(&self.key),
+                self.credential(),
+            )
+            .unwrap();
+        let package = MlsMessageOut::from(bundle.key_package().clone());
+        package.to_bytes().unwrap()
     }
 }
 
@@ -125,7 +166,7 @@ impl OpenMlsCrypto for Spoiling<'_> {
             Some((from, other)) if from == to => other,
             _ => to,
         };
-        if self.withholds && welcomes {
+        if self.withholds && welcomes && !self.spares.iter().any(|key| key == to) {
             let text = without_path_secret(text);
             return self.honest.hpke_seal(config, to, info, aad, &text);
         }

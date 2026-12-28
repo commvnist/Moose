@@ -49,8 +49,13 @@ pub struct Disk {
     pub space: u64,
 }
 
-/// A call's step and what each device in it derives its keys from there.
-type CallKeys = (u64, Vec<(PublicKey, [u8; 16])>);
+/// LiveKit's keyring of a call: the slot and key this device sends by, and
+/// others' keys by slot.
+#[derive(Clone, Default)]
+pub struct CallKeys {
+    pub sends_by: Option<(u8, [u8; 16])>,
+    pub opens: BTreeMap<(PublicKey, u8), [u8; 16]>,
+}
 
 /// One engine of a device: of the community, a conversation, or one that
 /// only signs in at a server for the conversations there.
@@ -95,9 +100,19 @@ pub struct Seat {
     pub taken_from_older: bool,
     /// What the app last said of its server having been put back.
     pub restored: Restored,
+    /// What it held as that was last looked at (follow.rs), and what its
+    /// person was shown as they went on with another log.
+    pub knew: Option<super::follow::Knew>,
+    pub agreed: Vec<String>,
     /// How many messages had been written when this session joined.
     pub joined_after: usize,
+    /// How often in a row its engine asked for a moment gone by, just after
+    /// it was given that moment.
+    pub woken_in_vain: u32,
 }
+
+/// So often in a row is without end.
+pub const IN_VAIN: u32 = 1_000;
 
 impl Seat {
     pub fn new(
@@ -128,6 +143,8 @@ impl Seat {
             lacks: BTreeSet::new(),
             keys: BTreeMap::new(),
             calls: BTreeSet::new(),
+            knew: None,
+            agreed: Vec::new(),
             again_at: None,
             tries: 0,
             failed_over_at: 0,
@@ -136,6 +153,7 @@ impl Seat {
             restored: Restored::Over,
             taken_from_older: false,
             joined_after: 0,
+            woken_in_vain: 0,
         }
     }
 
@@ -304,7 +322,7 @@ pub struct Device {
     pub posts: usize,
     pub requests: BTreeMap<&'static str, u64>,
     /// What was refused, and why.
-    pub refused: BTreeMap<String, u64>,
+    pub refused: BTreeMap<(u64, String), u64>,
     pub largest: usize,
     /// The last it asked and was answered.
     pub lately: std::collections::VecDeque<String>,
@@ -352,6 +370,9 @@ impl Device {
     }
 
     fn note(&mut self, said: String) {
+        if std::env::var_os("MOOSE_CHAOS_TRACE").is_some() {
+            eprintln!("@{} {} {said}", clock::now_ms(), self.name);
+        }
         self.lately.push_back(said);
         if self.lately.len() > 60 {
             self.lately.pop_front();
@@ -477,7 +498,7 @@ impl Device {
                     let name = self.lines[host].unanswered.remove(&asked);
                     if let Some(pb::response::Result::Error(e)) = &r.result {
                         let what = format!("{} {:?}", name.unwrap_or("?"), e.code());
-                        *self.refused.entry(what).or_default() += 1;
+                        *self.refused.entry((decoded.space, what)).or_default() += 1;
                     }
                     let said = match &r.result {
                         Some(pb::response::Result::Error(e)) => format!("{e:?}"),
@@ -734,7 +755,13 @@ impl Device {
         if self.away {
             return u64::MAX;
         }
-        let engines = self.seats.iter().filter_map(|s| s.engine.next_wakeup());
+        // One that would be woken without end is reported (`World::pass`), and
+        // holds up the story no longer.
+        let engines = self
+            .seats
+            .iter()
+            .filter(|s| s.woken_in_vain < IN_VAIN)
+            .filter_map(|s| s.engine.next_wakeup());
         let saves = self
             .seats
             .iter()

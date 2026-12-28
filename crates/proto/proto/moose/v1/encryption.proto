@@ -17,6 +17,11 @@ message Envelope {
   uint64 epoch = 2;
   bytes nonce = 3;      // 24 bytes
   bytes ciphertext = 4; // an encoded Sealed
+  // HKDF-Expand(the channel key, "moose.v1 key-mark" || nonce, 32): whoever
+  // holds a key sees whether it is this one's, and a key that isn't opens
+  // nothing here. To anybody else it is random, as the nonce is. Empty in
+  // what apps up to 0.17.2 sealed, for which no key is told (KeysTold).
+  bytes key_mark = 5;
 }
 
 // The plaintext of an envelope: a body signed by the sending device, and
@@ -44,10 +49,9 @@ message SealedBody {
   // reader, or a member who joined without it, learns it. Taken only when
   // the log names its id.
   bytes names_key = 30;
-  // The sender's member profile (moose-core `member`), sealed under the
-  // names key, in its first text to a channel at each epoch; empty
-  // otherwise and for senders who are their identity.
-  bytes profile = 31;
+  // The sender's member profile as texts before 0.18 carried it, sealed under
+  // the names key: read in history, never written.
+  bytes sealed_profile = 31;
   // The token key (gateway SendTokens.key) the sender's server gave it, for
   // a sealed message: readers given another key are told the server may be
   // telling members apart. Empty when sent signed in.
@@ -68,6 +72,14 @@ message SealedBody {
   // readers' devices delete it then. 0, or outside 86,400 to 31,536,000:
   // it stays. An edit or reaction carries that of its message.
   uint32 disappears_after = 102;
+  // Room for who stands behind the sender, in every message of everybody:
+  // the length of an encoded MemberProfile (2 bytes, big-endian), the profile
+  // and zero bytes, as many as make it, the device certificate beside the body
+  // and a text's `profile_key` 1,128 bytes together, with the lengths before
+  // them. A member who takes part under a member key says it in every text, so whoever opens one of them knows who they are,
+  // whatever else is lost or deleted; where nothing is said the length is 0.
+  // So a message's size doesn't tell which kind of member wrote it.
+  bytes profile = 103;
 }
 
 message Content {
@@ -83,7 +95,53 @@ message Content {
     Reaction reaction = 7;
     Edit edit = 8;
     PinList pins = 20;
+    KeysTold keys_told = 21;
+    KeysWanted keys_wanted = 22;
   }
+}
+
+// Keys of steps at which devices stood in different groups: what was written in
+// one opens with no key of the others. Either `keys`, which every device that
+// reads the channel may have, or `sealed`, for those that may alone; at most 64
+// steps in all, or nobody reads any of it. A told key says nothing of who wrote
+// a text: it is tried only on texts whose Envelope.key_mark it matches, which
+// their own signatures vouch for.
+message KeysTold {
+  repeated EpochKey keys = 1;
+  repeated SealedKeys sealed = 2;
+}
+
+// Keys of steps, in order. Each step's link opens its key and the next one's
+// link, so a device that is given one has the keys from there on. A link is
+// made of the nonce and of all that it leads to, so whoever holds those keys
+// can tell whom they are really told.
+message SealedKeys {
+  bytes nonce = 1; // 24 bytes
+  repeated SealedStep steps = 2;
+}
+
+message SealedStep {
+  uint64 epoch = 1;
+  // For who holds the key: the first 8 bytes of what an Envelope with that
+  // nonce would have as key_mark.
+  bytes mark = 2;
+  bytes key = 3; // the key and the next step's link, sealed under this one's
+  bytes by = 4;  // X25519, made of the link; empty where `to` is
+  // Of each device given this step's link the first 6 bytes of its key, and the
+  // link sealed to it. Of those named alike the first in all steps counts.
+  bytes to = 5;
+}
+
+// Asks whoever holds the keys of these texts to tell them: at most 22.
+message KeysWanted {
+  repeated MarkedText texts = 1;
+}
+
+// A text by what its envelope says of its key.
+message MarkedText {
+  uint64 epoch = 1;
+  bytes nonce = 2;
+  bytes key_mark = 3; // its first 8 bytes
 }
 
 // A channel's whole pin list, newest pin first, at most 50 entries. Sent
@@ -176,6 +234,10 @@ message Text {
   // guess from its timing, since it sees who joins and leaves a call. An
   // app shows a note only for a text of a conversation that is nothing more.
   CallNote call = 110;
+  // For a text its sender's app sent again after a failover, whose new hub
+  // didn't have it: when it was first sent, Unix seconds, by the sender's
+  // clock. 0 otherwise. Apps show it beside the new time.
+  uint64 first_sent_at = 111;
 }
 
 enum CallNote {
@@ -288,6 +350,9 @@ message KeyringRequest {
   // Asked for the newest names key, which the answer carries as every
   // message does: a device that lacks it leaves this to others.
   bool for_names = 92;
+  // The epochs whose keys are asked for, at most 64: the answer has those, and
+  // others only if `before_epoch` is set as well.
+  repeated uint64 epochs = 93;
 }
 
 // A keyring sealed to one request's key, so only the requesting device
@@ -332,4 +397,72 @@ enum ReportReason {
   REPORT_REASON_SPAM = 1;
   REPORT_REASON_HARASSMENT = 2;
   REPORT_REASON_HARMFUL = 3; // harmful or illegal content
+}
+
+// -- The keys of a call ------------------------------------------------------
+//
+// Each device in a call makes its own frame keys and gives them to each device
+// that may hear it (docs/design/0014-call-keys.md). What one device sends
+// another through SendCallKeys (gateway.proto), all it has to say at once:
+message CallKeyMessage {
+  Signed ask = 1;                      // a CallAsk, by the listener's device key
+  Signed setup = 2;                    // a CallSetup, the giver's answer to an ask
+  repeated CallKeyBox boxes = 3;       // the giver's keys, at most 2
+  repeated CallKeyConfirmed confirmed = 4; // what the listener opened, at most 1
+}
+
+// `listener` asks `giver` for its frame keys.
+message CallAsk {
+  bytes community = 1;       // the hash of the log's first entry
+  uint64 channel = 2;
+  bytes listener = 3;        // member key
+  bytes listener_device = 4;
+  bytes stay = 5;            // 16 random bytes made as the listener joined the call
+  bytes giver = 6;
+  bytes giver_device = 7;
+  uint64 number = 8;         // higher than in every ask of this device to that one
+  bytes public_key = 9;      // X-Wing, for this ask alone
+  uint64 head = 10;          // the newest entry of the log it holds
+  bytes head_hash = 11;
+}
+
+// What the answer is bound to. `kem_output` is left out in HPKE's info.
+message CallSetup {
+  bytes community = 1;
+  uint64 channel = 2;
+  bytes listener = 3;
+  bytes listener_device = 4;
+  bytes giver = 5;
+  bytes giver_device = 6;
+  bytes stay = 7;            // 16 random bytes made as the giver joined the call
+  uint64 number = 8;         // the ask's
+  bytes ask = 9;             // SHA-256 of the CallAsk's signed bytes
+  bytes kem_output = 10;     // HPKE's encapsulated key
+}
+
+message CallKeyBox {
+  uint64 ask = 1;            // the ask whose answer set up the pair key
+  uint64 number = 2;         // the nonce
+  bytes sealed = 3;          // a CallKeyList
+}
+
+// The listener holds what was in this box, the newest it opened.
+message CallKeyConfirmed {
+  uint64 ask = 1;
+  uint64 number = 2;
+  bytes proof = 3;           // 16 bytes
+}
+
+// The frame keys of the giver that the listener may use now: that in use, the
+// next, or both.
+message CallKeyList {
+  repeated CallFrameKey keys = 1;
+  // Keys with lower numbers are void: somebody had them who may no longer hear
+  // the call.
+  uint64 void_below = 2;
+}
+
+message CallFrameKey {
+  uint64 number = 1;         // LiveKit's key slot is this mod 16
+  bytes key = 2;             // 16 random bytes
 }

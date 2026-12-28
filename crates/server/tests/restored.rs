@@ -10,6 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use common::*;
 use moose_core::community::{Community, entry_hash, sign_vouch};
+use moose_core::permissions::Permissions;
 use moose_server::collecting::{LONGEST, NOBODY_CAME, OTHERS_FOLLOW};
 use moose_server::community::Failure;
 
@@ -210,6 +211,7 @@ async fn nobody_joins_a_server_put_back_to_a_backup_before_its_lost_changes_are_
     let hash = r.known.head_hash;
     let vouch = sign_vouch(&r.owner.identity, &r.known, r.at + 1, hash, now());
     let relay = pb::Relay {
+        replaced: vec![],
         attester: r.owner.id().to_vec(),
         attestation: Some(vouch),
     };
@@ -328,6 +330,7 @@ impl Restored {
     fn vouched(&self, by: &Person, entry: &Signed) -> pb::Relay {
         let (next, hash) = (self.at + 1, entry_hash(entry));
         pb::Relay {
+            replaced: vec![],
             attester: by.id().to_vec(),
             attestation: Some(sign_vouch(&by.identity, &self.known, next, hash, now())),
         }
@@ -497,4 +500,287 @@ async fn whoever_leaves_hears_at_once_that_it_has_to_wait() {
     let refused = theirs.submit(leave).await.unwrap_err();
     assert_eq!(code(&refused), ErrorCode::EntryRefused, "{refused:?}");
     assert!(refused.message.contains("in a few minutes"), "{refused:?}");
+}
+
+/// The backup knows the owner by the key they had then. Since then somebody
+/// joined, the owner changed their keys and removed a member; `lost` is that,
+/// in order.
+struct NewKeys {
+    server: TestServer,
+    owner: Person,
+    /// The owner's keys since.
+    now: Person,
+    member: Person,
+    joined: Person,
+    known: Community,
+    lost: Vec<Signed>,
+    replaced: pb::RotateIdentity,
+}
+
+async fn new_keys_since() -> NewKeys {
+    let r = restored(true).await;
+    let (server, owner, member, joined) = (r.server, r.owner, r.member, Person::new());
+    let mut log = r.known.clone();
+    let now_keys = Person::new();
+    let certificate = moose_core::identity::issue_device_certificate(
+        &now_keys.identity,
+        now_keys.device.public(),
+        "Laptop",
+        now(),
+    );
+    let (statement, document) = moose_core::identity::rotate_identity(
+        &owner.recovery,
+        &owner.document(1, vec![]),
+        &now_keys.identity,
+        &certificate,
+        now(),
+    )
+    .unwrap();
+    let replaced = pb::RotateIdentity {
+        statement: Some(statement),
+        new_document: Some(document),
+    };
+    let mut lost = vec![r.lost];
+    for (by, change) in [
+        (&joined, join(&joined, b"later")),
+        (&now_keys, Change::RotateIdentity(replaced.clone())),
+        (
+            &now_keys,
+            Change::Kick(pb::Kick {
+                member: member.id().to_vec(),
+                ..Default::default()
+            }),
+        ),
+    ] {
+        let entry = sign_entry(
+            &by.identity,
+            log.head_sequence + 1,
+            Some(log.head_hash),
+            now(),
+            change,
+        );
+        log.apply(&entry).unwrap();
+        lost.push(entry);
+    }
+    NewKeys {
+        server,
+        owner,
+        now: now_keys,
+        member,
+        joined,
+        known: log,
+        lost,
+        replaced,
+    }
+}
+
+impl NewKeys {
+    /// `by` hands in the lost change `at`, its vouch with `replaced`.
+    async fn hands_in(
+        &self,
+        by: &Person,
+        at: usize,
+        replaced: &[pb::RotateIdentity],
+        late: u64,
+    ) -> Result<u64, String> {
+        let entry = &self.lost[at];
+        let sequence = moose_core::community::open_entry(entry).unwrap().0.sequence;
+        let vouch = sign_vouch(
+            &by.identity,
+            &self.known,
+            sequence,
+            entry_hash(entry),
+            now(),
+        );
+        let relay = pb::Relay {
+            attester: by.id().to_vec(),
+            attestation: Some(vouch),
+            replaced: replaced.to_vec(),
+        };
+        let (id, device, log) = (by.id(), by.device.public(), &self.server.app.community);
+        match log
+            .submit(
+                &id,
+                &device,
+                entry,
+                "",
+                Some(&relay),
+                None,
+                None,
+                now() + late,
+            )
+            .await
+        {
+            Ok(taken) => Ok(taken.sequence),
+            Err(Failure::Refused(e)) => Err(e.message),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+}
+
+/// The owner's new device alone has what followed the backup.
+#[tokio::test]
+async fn whoever_changed_their_keys_since_the_backup_gives_back_what_followed() {
+    let r = new_keys_since().await;
+    let proof = std::slice::from_ref(&r.replaced);
+    // An invite, which its author's word stands behind, from anybody's hand.
+    r.hands_in(&r.now, 0, &[], 0).await.unwrap();
+    // A join needs a member's: neither the new key alone nor who joined is
+    // one, nor somebody who names the owner's change for their own.
+    for (who, replaced) in [(&r.now, &[][..]), (&r.joined, &[]), (&r.joined, proof)] {
+        let refused = r.hands_in(who, 1, replaced, 0).await.unwrap_err();
+        assert!(refused.contains("still collecting"), "{refused}");
+        // Nor once nobody is waited for any more.
+        let late = NOBODY_CAME + 60;
+        let refused = r.hands_in(who, 1, replaced, late).await.unwrap_err();
+        assert!(refused.contains("vouched"), "{refused}");
+    }
+    // Nor does somebody with the owner's old key make such a change.
+    let thief = Person::new();
+    let stolen = moose_core::identity::RecoveryKey::from_seed(r.owner.identity.to_seed());
+    let made_up = pb::RotateIdentity {
+        statement: Some(moose_core::identity::sign_rotation(
+            &stolen,
+            r.owner.id(),
+            thief.id(),
+            now(),
+        )),
+        new_document: Some(thief.document(3, vec![])),
+    };
+    assert!(r.hands_in(&thief, 1, &[made_up], 0).await.is_err());
+    for at in 1..4 {
+        r.hands_in(&r.now, at, proof, 0).await.unwrap();
+    }
+    let c = r.server.app.community.inspect(Clone::clone).await.unwrap();
+    assert_eq!(c.head_hash, r.known.head_hash);
+    assert!(!c.is_member(&r.member.id()));
+}
+
+/// The one removed is the only one here who still has it.
+#[tokio::test]
+async fn a_removal_comes_back_also_by_the_app_of_whom_it_removed() {
+    let r = restored(true).await;
+    let kick = Change::Kick(pb::Kick {
+        member: r.member.id().to_vec(),
+        ..Default::default()
+    });
+    let kick = r.made(&r.owner, kick, now()).await;
+    let relay = r.vouched(&r.member, &kick);
+    assert!(r.takes_back(&r.member, &kick, relay, 0).await);
+    let log = &r.server.app.community;
+    assert!(!log.is_member(&r.member.id()).await);
+}
+
+/// Nobody gets in by an invite that ended, by dating their join back.
+#[tokio::test]
+async fn nobody_hands_in_their_own_join_dated_back() {
+    let r = restored(true).await;
+    let joins = r.made(&r.joiner, join(&r.joiner, b"welcome"), now()).await;
+    let relay = r.vouched(&r.joiner, &joins);
+    let (id, device) = (r.joiner.id(), r.joiner.device.public());
+    let log = &r.server.app.community;
+    let later = now() + OTHERS_FOLLOW + 400;
+    drop(r.owner_knows(Some(r.at)).await);
+    let taken = log.submit(&id, &device, &joins, "", Some(&relay), None, None, later);
+    let refused = match taken.await {
+        Err(Failure::Refused(e)) => e.code,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(refused, ErrorCode::NotPermitted);
+    assert!(!log.is_member(&r.joiner.id()).await);
+}
+
+async fn submitted(client: &mut Client, who: &Person, change: Change) -> u64 {
+    let entry = client.entry(&who.identity, change).await;
+    client.submit(entry).await.unwrap().sequence
+}
+
+/// Who can't see a channel opens it to nobody by dating that back either,
+/// with a vouch that holds for nothing.
+#[tokio::test]
+async fn nobody_opens_a_channel_they_cannot_see_by_dating_it_back() {
+    let (server, owner, mut client) = founded().await;
+    let member = Person::new();
+    let everyone = |allow, deny, channel| {
+        Change::SetOverwrite(pb::SetOverwrite {
+            target: Some(pb::set_overwrite::Target::Channel(channel)),
+            subject: Some(pb::set_overwrite::Subject::Role(
+                moose_core::community::EVERYONE,
+            )),
+            allow,
+            deny,
+        })
+    };
+    let view = Permissions::VIEW_CHANNEL.0;
+    let made = Change::CreateRole(pb::CreateRole {
+        name: "Keepers".into(),
+        permissions: (Permissions::MANAGE_ROLES | Permissions::MANAGE_CHANNELS).0 | view,
+        ..Default::default()
+    });
+    let role = submitted(&mut client, &owner, made).await;
+    let hidden = Change::CreateChannel(pb::CreateChannel {
+        name: "hidden".into(),
+        ..Default::default()
+    });
+    let hidden = submitted(&mut client, &owner, hidden).await;
+    let closed = everyone(0, view, hidden);
+    submitted(&mut client, &owner, closed).await;
+    let welcome = invite(b"welcome");
+    submitted(&mut client, &owner, welcome).await;
+    let document = member.document(1, vec![]);
+    let mut theirs = Client::login_with(&server, &member, document).await.0;
+    let joins = join(&member, b"welcome");
+    submitted(&mut theirs, &member, joins).await;
+    let given = Change::SetMemberRoles(pb::SetMemberRoles {
+        member: member.id().to_vec(),
+        roles: vec![role],
+    });
+    submitted(&mut client, &owner, given).await;
+
+    let opens = everyone(view, 0, hidden);
+    let entry = theirs.entry(&member.identity, opens).await;
+    let known = Community::replay(&client.entries().await.unwrap()).unwrap();
+    let (next, hash) = (known.head_sequence + 1, entry_hash(&entry));
+    let relay = |by: &Person, hash| pb::Relay {
+        replaced: vec![],
+        attester: owner.id().to_vec(),
+        attestation: Some(sign_vouch(&by.identity, &known, next, hash, now())),
+    };
+    let (id, device, log) = (member.id(), member.device.public(), &server.app.community);
+    let later = now() + 400;
+    for (what, relay) in [
+        ("signed by themselves for the owner", relay(&member, hash)),
+        ("the owner's, for something else", relay(&owner, [7; 32])),
+        ("none", pb::Relay::default()),
+    ] {
+        let taken = log.submit(&id, &device, &entry, "", Some(&relay), None, None, later);
+        let taken = taken.await;
+        assert!(
+            matches!(taken, Err(Failure::Refused(_))),
+            "{what}: {taken:?}"
+        );
+    }
+    assert_eq!(log.head().await.unwrap().sequence, known.head_sequence);
+    // Whom the owner, who sees it, vouches for may, a minute after the last
+    // refusal.
+    let (vouched, later) = (relay(&owner, hash), later + 70);
+    let taken = log.submit(&id, &device, &entry, "", Some(&vouched), None, None, later);
+    assert_eq!(taken.await.unwrap().sequence, next);
+}
+
+/// The server suspended the owner's account under the key it knows.
+#[tokio::test]
+async fn a_new_key_vouches_for_nothing_where_the_account_is_suspended() {
+    let r = new_keys_since().await;
+    r.hands_in(&r.now, 0, &[], 0).await.unwrap();
+    sqlx::query(
+        "INSERT INTO home_accounts (name, identity_key, user_handle, suspended_at)
+         VALUES ('owner', $1, 'owner', now())",
+    )
+    .bind(r.owner.id().to_vec())
+    .execute(&r.server.pool)
+    .await
+    .unwrap();
+    let proof = std::slice::from_ref(&r.replaced);
+    assert!(r.hands_in(&r.now, 1, proof, 0).await.is_err());
 }

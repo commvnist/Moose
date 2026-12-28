@@ -14,8 +14,8 @@
 //! signs, which that server checks against this one's card before giving a
 //! token for a room named by this server's domain, the space and the
 //! channel (crate::tickets). Who is in such a call is what its devices say
-//! of themselves (`call_presence`); the call's MLS group, ordered here as
-//! for any call, still decides who can hear and be heard.
+//! of themselves (`call_presence`). Who can hear and be heard is decided in
+//! the apps, whose messages about their keys go through this server either way.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,16 +92,6 @@ pub fn sources(permissions: Permissions) -> Vec<&'static str> {
         sources.push("screen_share_audio");
     }
     sources
-}
-
-/// What a call token tells the others in the call of its holder's app: that
-/// it opens voice packets sent wholly sealed, where it does (`JoinVoice`).
-pub(crate) fn attributes(sealed: bool) -> Value {
-    if sealed {
-        json!({ "sealed": "1" })
-    } else {
-        json!({})
-    }
 }
 
 /// Whether a member with `permissions` may be in the call at all.
@@ -241,29 +231,6 @@ impl Calls {
     /// those held on other servers.
     fn watched(&self) -> bool {
         self.livekit.is_some() || self.federated
-    }
-
-    /// Whether `channel`'s call in `space` is held on another server now,
-    /// so its call group is ordered here though this server has no
-    /// LiveKit.
-    pub async fn held_elsewhere(&self, app: &App, space: u64, channel: Id) -> bool {
-        if !self.federated {
-            return false;
-        }
-        let found: Result<Option<i32>, sqlx::Error> = sqlx::query_scalar(
-            "SELECT 1 FROM call_servers WHERE space = $1 AND channel = $2 AND via <> ''",
-        )
-        .bind(space as i64)
-        .bind(channel as i64)
-        .fetch_optional(&app.pool)
-        .await;
-        match found {
-            Ok(found) => found.is_some(),
-            Err(e) => {
-                tracing::warn!(error = %e, space, channel, "reading where a call is held failed; taken as here");
-                false
-            }
-        }
     }
 
     pub fn unavailable() -> ApiError {
@@ -411,7 +378,6 @@ impl Calls {
                 "name": b64(identity.as_bytes()),
                 "nbf": now.saturating_sub(60),
                 "exp": now + TOKEN_SECONDS,
-                "attributes": attributes(asked.sealed),
                 "video": {
                     "room": room,
                     "roomJoin": true,
@@ -499,17 +465,15 @@ impl Calls {
                 if via.is_empty() && self.livekit.is_none() {
                     return Ok(None);
                 }
-                let read_at = clock(&mut *tx).await?;
                 if let Some((old, ..)) = &named
                     && !old.is_empty()
                 {
-                    // The call held elsewhere before has ended: its group
-                    // ends with it, and so does who was in it.
+                    // The call held elsewhere before has ended, and so does
+                    // who was in it.
                     sqlx::query("DELETE FROM call_rooms WHERE room = $1 AND via IS NOT NULL")
                         .bind(room_name(space, channel))
                         .execute(&mut *tx)
                         .await?;
-                    end_call_group(&mut tx, space, channel, read_at).await?;
                 }
                 sqlx::query("DELETE FROM call_presence WHERE space = $1 AND channel = $2")
                     .bind(space as i64)
@@ -799,7 +763,6 @@ impl Calls {
                 .map_err(db)?;
             return Ok(());
         }
-        let read_at = clock(&mut *tx).await.map_err(db)?;
         let listed = self
             .api("ListParticipants", Some(&room), json!({ "room": room }))
             .await?;
@@ -863,7 +826,7 @@ impl Calls {
             }
             kept.push(participant);
         }
-        let changed = store(&mut tx, community.space(), channel, &kept, read_at, None)
+        let changed = store(&mut tx, community.space(), channel, &kept, None)
             .await
             .map_err(db)?;
         commit(app, tx, community, channel, changed.then_some(&*kept))
@@ -955,9 +918,6 @@ impl Calls {
         if self.livekit.is_none() {
             return Ok(());
         }
-        let read_at = clock(&app.pool)
-            .await
-            .map_err(|e| CallError(format!("reading the database's clock: {e}")))?;
         let listed = self.api("ListRooms", None, json!({})).await?;
         let mut live = std::collections::BTreeSet::new();
         let mut done = Ok(());
@@ -1008,8 +968,7 @@ impl Calls {
             let forgotten = async {
                 let mut tx = app.pool.begin().await?;
                 lock_room(&mut tx, &room).await?;
-                let changed =
-                    store(&mut tx, space as u64, channel as u64, &[], read_at, None).await?;
+                let changed = store(&mut tx, space as u64, channel as u64, &[], None).await?;
                 let told = changed.then_some(&[][..]);
                 commit(app, tx, community, channel as u64, told).await
             };
@@ -1100,24 +1059,13 @@ async fn lock_room(
         .map(|_| ())
 }
 
-/// The database's clock, in seconds: taken before reading LiveKit, so
-/// that a call group moved after the reading is never taken for ended.
-async fn clock<'e>(db: impl sqlx::PgExecutor<'e>) -> Result<f64, sqlx::Error> {
-    sqlx::query_scalar("SELECT extract(epoch FROM clock_timestamp())::float8")
-        .fetch_one(db)
-        .await
-}
-
-/// Keeps `participants`, read from LiveKit at `read_at`, as `channel`'s
-/// call, and says whether that changed what was kept. An empty call is
-/// forgotten and its call group ended, unless that group moved after
-/// `read_at`: a call that started again since the reading keeps it.
+/// Keeps `participants`, as LiveKit was read, as `channel`'s call, and says
+/// whether that changed what was kept. An empty call is forgotten.
 async fn store(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     space: u64,
     channel: Id,
     participants: &[Participant],
-    read_at: f64,
     via: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
     let room = room_name(space, channel);
@@ -1135,7 +1083,6 @@ async fn store(
             .bind(&room)
             .execute(&mut **tx)
             .await?;
-        end_call_group(tx, space, channel, read_at).await?;
     } else {
         sqlx::query(
             "INSERT INTO call_rooms (room, space, channel, participants, updated_at, via)
@@ -1151,42 +1098,6 @@ async fn store(
         .await?;
     }
     Ok(previous.unwrap_or(Value::Array(vec![])) != Value::Array(stored))
-}
-
-/// Ends `channel`'s call group in `space`, unless it moved after `read_at`
-/// (a call that started again since the reading keeps it): its commits go,
-/// and its start moves to its epoch, so the next call's devices start a
-/// new group rather than carry on in one whose members have left. Which
-/// devices key packages were claimed for goes with the last call of the
-/// space, as a claim doesn't say for which call it is.
-async fn end_call_group(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    space: u64,
-    channel: Id,
-    read_at: f64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "WITH ended AS (
-             UPDATE call_groups SET start_epoch = epoch
-             WHERE space = $1 AND channel = $2 AND updated_at < to_timestamp($3)
-             RETURNING 1)
-         DELETE FROM call_commits
-         WHERE space = $1 AND channel = $2 AND EXISTS (SELECT 1 FROM ended)",
-    )
-    .bind(space as i64)
-    .bind(channel as i64)
-    .bind(read_at)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query(
-        "DELETE FROM claimed_key_packages WHERE space = $1 AND call
-           AND NOT EXISTS (SELECT 1 FROM call_rooms WHERE space = $1)
-           AND NOT EXISTS (SELECT 1 FROM call_commits WHERE space = $1)",
-    )
-    .bind(space as i64)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 /// Whether `identity`'s account here is suspended or was deleted, by any key
@@ -1214,7 +1125,6 @@ async fn settle_elsewhere(
 ) -> Result<Option<Vec<Participant>>, sqlx::Error> {
     let space = community.space();
     let room = room_name(space, channel);
-    let read_at = clock(&mut **tx).await?;
     sqlx::query(
         "DELETE FROM call_presence WHERE space = $1 AND channel = $2
            AND seen_at <= clock_timestamp() - make_interval(secs => $3)",
@@ -1269,7 +1179,7 @@ async fn settle_elsewhere(
         }
     }
     if !kept.is_empty() {
-        let changed = store(tx, space, channel, &kept, read_at, Some(held)).await?;
+        let changed = store(tx, space, channel, &kept, Some(held)).await?;
         return Ok(changed.then_some(kept));
     }
     let gone: Option<Value> =
@@ -1277,7 +1187,7 @@ async fn settle_elsewhere(
             .bind(&room)
             .fetch_optional(&mut **tx)
             .await?;
-    let ended = sqlx::query(
+    sqlx::query(
         "DELETE FROM call_servers WHERE space = $1 AND channel = $2 AND via <> ''
            AND named_at <= clock_timestamp() - make_interval(secs => $3)",
     )
@@ -1285,12 +1195,7 @@ async fn settle_elsewhere(
     .bind(channel as i64)
     .bind(NAMED_SECONDS)
     .execute(&mut **tx)
-    .await?
-    .rows_affected()
-        > 0;
-    if ended {
-        end_call_group(tx, space, channel, read_at).await?;
-    }
+    .await?;
     let was_shown = gone.is_some_and(|p| p.as_array().is_some_and(|a| !a.is_empty()));
     Ok(was_shown.then(Vec::new))
 }

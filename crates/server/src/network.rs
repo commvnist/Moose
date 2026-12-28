@@ -113,7 +113,7 @@ pub async fn invite(config: &Config) -> Result<Option<String>, ServerError> {
     if !matches!(config.network, Some(NetworkConfig::Keep(_))) {
         return Ok(None);
     }
-    let pool = crate::db::connect(&config.database_url).await?;
+    let pool = crate::db::open(config).await?;
     let server = crate::servers::ServerIdentity::load(&pool, config).await?;
     Ok(Some(
         Invite {

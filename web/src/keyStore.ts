@@ -10,8 +10,11 @@ export type KeyStoreKind = "windows" | "android" | "keyring";
 ///   lost     it works, and what it is given doesn't open with it
 export type KeyStoreError = "refused" | "none" | "later" | "lost";
 
-/// `freeSpace` isn't about keys: the room on the disk, by the same bridge.
-export type KeyStoreCall = "keyStore" | "sealKey" | "openKey" | "freeSpace";
+/// These aren't about keys, but go by the same bridge: `freeSpace`, the room on
+/// the disk, what a full one left of the databases (desktop/src/mend.js), and what
+/// the page itself notes of an account that leaves (leaving.ts).
+export type SystemCall = "freeSpace" | "mendStart" | "mendAgain" | "mendKeep" | "mendAnyway" | "mendOver" | `mendTold ${number}` | "mendLost" | "mendNew" | `mendLeaves ${string}` | "mendStays" | `mendGone ${string}` | "mendDrop" | "mendKept" | `mendTime ${number}` | "leavingRead" | `leavingNote ${string}` | `leavingOver ${string}`;
+export type KeyStoreCall = "keyStore" | "sealKey" | "openKey" | SystemCall;
 
 /// Its answer to any of the calls.
 export interface KeyStoreAnswer {
@@ -21,8 +24,25 @@ export interface KeyStoreAnswer {
   secret?: Uint8Array;
   again?: boolean;
   bytes?: number;
+  mended?: number;
+  whole?: boolean;
+  back?: number;
+  kept?: string;
+  made?: number;
+  until?: number;
+  healthy?: boolean;
+  going?: boolean;
+  /// The mark of the sign-in that left; true where the note of it can't be read.
+  out?: string | true;
+  note?: string;
+  takes?: number;
   error?: string;
 }
+
+/// Whether a call about the databases came to nothing, for now: something has
+/// them open ("later"), they couldn't be read or written ("unread"), or the
+/// disk is full.
+export const mendFailed = (error?: string) => error === "later" || error === "unread" || error === "full";
 
 /// The kinds a device starts to use. One that is left out still opens the
 /// devices that use it, and the others are told nothing of it.

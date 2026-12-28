@@ -5,8 +5,7 @@ their source to the same bytes. That lets you check that those files are the
 published source code and nothing else, and that the server and web app in
 your image are the release's. `install.sh` and `moose update` check the
 signature by themselves
-([self-hosting.md](self-hosting.md#checking-what-you-run)). They install
-releases from 0.9.0 on.
+([self-hosting.md](self-hosting.md#checking-what-you-run)).
 
 ## What a release holds
 
@@ -45,7 +44,7 @@ known by its version is at
 `https://github.com/commvnist/Moose/releases/download/vX.Y.Z/<file>`.
 
 ```
-Moose v0.9.0
+Moose v0.17.2
 commit 5f0c…64 hexadecimal digits…
 date 2026-12-28
 size 48112345 moose-image-linux-amd64.tar.gz
@@ -59,8 +58,7 @@ of the release as in the changelog; `previous`, the version of the release
 before it; `urgent yes` in one that servers should have sooner
 ([below](#an-urgent-release-and-one-taken-back)); and one `size` for each file,
 in bytes, then the file's name, which has no space in it. Skip a line whose first word
-you don't know: later releases may add some. `date` and `size` are there
-since 0.9.0, `previous` since 0.10.0, `urgent` since 0.16.0.
+you don't know: later releases may add some.
 
 Before using any of it, check in this order, and use nothing if one fails:
 
@@ -77,14 +75,14 @@ Before using any of it, check in this order, and use nothing if one fails:
 ### What a server sends of the web app
 
 For a program that checks whether a server sends a release's web app, and
-nothing else. Both files are UTF-8 text, there since 0.10.0.
+nothing else. Both files are UTF-8 text.
 
 `moose-web.files` has a line for each file: its SHA-256 in 64 hexadecimal
 digits, two spaces, and its path, without a slash in front. A server sends
 `assets/x.js` at `/assets/x.js`, and `index.html`, the page, at `/` and at
 every path that is neither another file's, nor under `/assets/`, nor the
 server's own, `/invite` for one. A file under `/assets/` may have compressed
-copies beside it, which end in `.br` (since 0.11.0) and `.gz`. A program that
+copies beside it, which end in `.br` and `.gz`. A program that
 asks for the file and accepts Brotli (`br`) is sent the bytes of the first,
 one that accepts only `gzip` those of the second, and any other the file's
 own: look at each. Caddy compresses the rest on the way, so compare those once
@@ -118,10 +116,7 @@ scripts/verify-release.sh path/to/release-files
 It checks the signature on `SHA256SUMS` against `deploy/release-signers`
 and each file against `SHA256SUMS`, and says which commit the release was
 built from. It needs all of the release's files in the folder and no others.
-A release before 0.10.0 has no
-`moose-web.files`, `moose-web.headers` and `moose-age.tar.gz`, and the script
-doesn't ask for them there. For a release before 0.9.0, use the script of
-that release's tag. To check the tag:
+To check the tag:
 
 ```sh
 git -c gpg.ssh.allowedSignersFile=deploy/release-signers tag -v vX.Y.Z
@@ -235,8 +230,10 @@ fills up. The Android app goes by that rule (`Room.java`, and
 
 1. On `main`, a release commit sets the version (Cargo.toml, desktop,
    Android with a higher `versionCode`, `sdk/bot`, `OWN_VERSION` in
-   `deploy/install.sh`) and dates the changelog's section. The fuzz targets'
-   lock file follows the new `Cargo.lock`:
+   `deploy/install.sh`) and dates the changelog's section. Below 1.0 the
+   second number rises when a release brings something new, or when apps or
+   servers of the one before can't follow all of it; else the third.
+   The fuzz targets' lock file follows the new `Cargo.lock`:
 
    ```sh
    cp Cargo.lock fuzz/Cargo.lock
@@ -319,8 +316,8 @@ what it should be:
   take nothing it signed,** and replace the script by hand
   ([below](#replacing-the-release-key-maintainers)). If it was replaced in
   good order, update first to the release that brought the new key, which the
-  old one signed, with its version in place of 0.9.5:
-  `sudo MOOSE_RELEASE=https://github.com/commvnist/Moose/releases/download/v0.9.5 moose update`.
+  old one signed, with its version in place of 0.17.2:
+  `sudo MOOSE_RELEASE=https://github.com/commvnist/Moose/releases/download/v0.17.2 moose update`.
   If it is refused too, don't go around it with an install script or a key
   from the same page.
 - **The release is older than one that has run here.** The page was changed,

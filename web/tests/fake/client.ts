@@ -6,18 +6,23 @@
 
 import { strictOf } from "../../src/strict";
 import { apply, Sent, tell } from "../../src/changes";
-import type { Action, Channel, ChatMessage, Draft, FileInfo, Member, Push, Request, Screen } from "../../src/protocol";
+import type { Action, Channel, ChatMessage, Draft, FileInfo, Member, PendingMessage, Push, Request, Screen, UploadChip } from "../../src/protocol";
 import { roomFor } from "../../src/pictures";
+import { ForumReading, type Answer } from "../../src/forum";
+import { entryOf, PostIndex, threadOf, type Cursor } from "../../src/postIndex";
 import { Reading } from "../../src/reading";
-import type { History, KeptMessage } from "../../src/store";
+import type { History, KeptMessage, KeptReplies } from "../../src/store";
+import { ThreadReading, type ThreadAnswer } from "../../src/thread";
 
 const asked = new URLSearchParams(location.search);
 const LENGTH = Number(asked.get("n") ?? 300);
 /// How many members and channels, for a large community.
 const MEMBERS = Number(asked.get("members") ?? 6);
 const CHANNELS = Number(asked.get("channels") ?? 2);
-/// "plain" for text alone, "every" for messages of every kind.
+/// "plain" for text alone, "every" for messages of every kind, "forum" for a
+/// forum of as many posts, the later ones with replies this device never had.
 const KIND = asked.get("kind") ?? "every";
+const FORUM = KIND === "forum";
 const UNREAD = Number(asked.get("unread") ?? 0);
 const START = Math.floor(Date.now() / 1000) - (LENGTH + 5) * 60;
 
@@ -78,6 +83,11 @@ function made(id: number): Kept {
     ref: `ref${id}`,
     hash: `hash${id}`,
   };
+  if (FORUM) {
+    m.title = words(id + 7, 2 + (id % 6));
+    if (id % 3 === 0) Object.assign(m, { replies: 1 + (id % 7), lastReplyAt: m.serverTime + 30, lastReply: 0 });
+    return m;
+  }
   if (KIND === "plain") return m;
   if (kind === 2) m.text = Array.from({ length: 6 }, (_, i) => words(id + i, 60)).join("\n\n");
   else if (kind === 4) m.text = `${words(id, 6)}\n${CODE}`;
@@ -127,7 +137,43 @@ const history = {
   some: async (_p: unknown, _c: number, ids: number[]) => ids.map(kept).filter((m) => m !== null),
   count: async (_p: unknown, _c: number, before: number, after = 0) => Math.max(0, Math.min(before - 1, last()) - Math.max(after, 0)),
   idAt: async (_p: unknown, _c: number, rank: number) => (rank < last() ? Math.max(1, rank + 1) : null),
+  /// The forum as the store lists it (postIndex.ts), from memory.
+  posts: async (_p: unknown, _c: number, after: Cursor | null, count: number) => {
+    const { posts, more } = await (await forum()).page(after, count);
+    return { ...(await somePosts(posts.map(([, id]) => id))), next: more ? posts.at(-1)! : null, partial: false };
+  },
+  somePosts: async (_p: unknown, _c: number, ids: number[]) => somePosts(ids),
+  told: async () => [],
+  inThread: (_p: unknown, _c: number, root: { id: number; hash: string }): KeptReplies => {
+    const thread = threadOf(root);
+    const page = async (after: number, before: number, count: number, last: boolean) => {
+      const { ids, more } = await (await forum()).replies(thread, after, before, count, last);
+      const changes = await (await forum()).changesOf(ids);
+      return { messages: ids.map((id) => kept(id)!), changes: changes.map((id) => kept(id)!), more };
+    };
+    return {
+      some: async (_, __, ids) => ids.map(kept).filter((m) => m !== null),
+      earlier: (_, __, before, count) => page(0, before, count, true),
+      later: (_, __, after, before, count) => page(after, before, count, false),
+      count: async (_, __, before, after = 0) => (await forum()).count(thread, after, before),
+      through: async () => {},
+      idAt: async (_, __, rank) => (await page(0, Infinity, rank + 1, false)).messages[rank]?.id ?? null,
+    };
+  },
 } as unknown as History;
+
+let index: Promise<PostIndex> | null = null;
+const forum = () =>
+  (index ??= (async () => {
+    const made = PostIndex.inMemory();
+    await made.change(new Map(between(1, last()).map((m) => [m.id, { entry: entryOf(m) }])));
+    return made;
+  })());
+async function somePosts(ids: number[]) {
+  const all = await forum();
+  const posts = (await Promise.all(ids.map((id) => all.listed(id)))).flatMap((l) => (l ? [{ ...kept(l.id)!, replies: l.replies, lastReplyAt: l.lastReplyAt, lastReply: l.lastReply, here: l.here }] : []));
+  return { posts, changes: [], total: await all.total() };
+}
 
 // -- The screen -------------------------------------------------------------------
 
@@ -136,7 +182,7 @@ const channel = (id: number, name: string): Channel => ({
   name,
   topic: "",
   kind: "text",
-  forum: false,
+  forum: FORUM && id === 1,
   category: null,
   position: id,
   canView: true,
@@ -149,6 +195,7 @@ const channel = (id: number, name: string): Channel => ({
   canVideo: true,
   canShareScreen: true,
   slowmode: 0,
+  slowmodeExempt: true,
   slowWait: 0,
   voice: [],
   callStarted: null,
@@ -200,7 +247,7 @@ const screen: Screen = {
     },
   },
   messages: {
-    1: between(LENGTH - 199, LENGTH).map(shown),
+    1: FORUM ? [] : between(LENGTH - 199, LENGTH).map(shown),
     2: KIND === "none" ? [] : between(LENGTH - 60, LENGTH).map((m) => ({ ...shown(m), channel: 2 })),
   },
   badges: UNREAD ? { 1: { count: UNREAD, mentions: 0 } } : {},
@@ -226,10 +273,11 @@ const screen: Screen = {
   vaultLocked: "unknown",
   renamed: null,
   stuckIn: [],
+  keyTakenIn: [],
   warning: null,
   warningEnds: false,
   repairable: null,
-  storageFails: false,
+  storageFails: null,
   signIn: null,
   startedOver: false,
   notice: null,
@@ -248,19 +296,50 @@ const screen: Screen = {
   moved: false,
 };
 
-const readings = new Map<number, Reading>();
-function reading(of: number): Reading {
-  let r = readings.get(of);
-  if (!r) {
+/// What the server says of a forum's posts from `before` on; null while it
+/// doesn't answer.
+let askPosts: (before: number) => Promise<Answer | null> = async () => (asked.has("unanswered") ? null : { next: 0, posts: [] });
+/// And of the messages of the open thread.
+let askThread: (before: number) => Promise<ThreadAnswer | null> = async () => ({ next: 0, ids: [], had: [] });
+let thread: ThreadReading | null = null;
+function openThread(of: number, id: number) {
+  const root = { id, hash: kept(id)!.hash! };
+  reading(of).open(id);
+  const mine = (list: ChatMessage[]) => {
+    const replies = new Set(list.filter((m) => m.thread?.id === id).map((m) => m.id));
+    return (m: ChatMessage) => replies.has(m.id) || replies.has(m.reaction?.target ?? m.edit?.target ?? -1);
+  };
+  const shelf = shelfOf(of);
+  const opened: ThreadReading = new ThreadReading({
+    ...shelf,
+    root,
+    history: history.inThread(shelf.place, of, root),
+    list: () => shelf.list().filter(mine(shelf.list())),
+    setList: (next) => {
+      const its = mine(shelf.list());
+      shelf.setList([...shelf.list().filter((m) => !its(m)), ...next].sort((a, b) => a.id - b.id));
+    },
+    live: () => thread === opened,
+    changed: (span) => {
+      screen.threadSpan = span;
+      push();
+    },
+    ask: (before) => askThread(before),
+    again: () => {},
+  });
+  thread = opened;
+  void opened.start();
+}
+const readings = new Map<number, Reading | ForumReading>();
+const shelfOf = (of: number) => {
     const list = () => screen.messages[of] ?? [];
-    r = new Reading(
-      {
+    return {
         history,
         place: { where: "", root: "" },
         channel: of,
         list,
-        setList: (next) => (screen.messages[of] = next),
-        add: (m) => {
+        setList: (next: ChatMessage[]) => void (screen.messages[of] = next),
+        add: (m: Kept) => {
           const was = list();
           if (was.some((x) => x.id === m.id)) return;
           const at = was.findIndex((x) => x.id > m.id);
@@ -269,13 +348,17 @@ function reading(of: number): Reading {
         },
         readTo: () => LENGTH - UNREAD,
         live: () => true,
-        changed: (span) => {
+        changed: (span: Screen["spans"][number]) => {
           screen.spans = { ...screen.spans, [of]: span };
           push();
         },
-      },
-      list()[0]?.id ?? 1,
-    );
+    };
+};
+function reading(of: number): Reading | ForumReading {
+  let r = readings.get(of);
+  if (!r) {
+    const shelf = shelfOf(of);
+    r = FORUM && of === 1 ? new ForumReading({ ...shelf, ask: (before) => askPosts(before), fetch: () => {} }) : new Reading(shelf, shelf.list()[0]?.id ?? 1);
     readings.set(of, r);
   }
   return r;
@@ -296,6 +379,10 @@ function push() {
 }
 
 let held: (() => void)[] | null = null;
+/// What each message sent waits for, and those that do.
+let waits: PendingMessage["waits"];
+let taking: ((why?: string) => void)[] | null = null;
+const waiting = new Map<string, { uploads: UploadChip[]; go: () => void }>();
 /// The server refuses what is sent.
 let failing = false;
 /// Why the worker takes nothing to send.
@@ -310,8 +397,10 @@ function arrive(m: Partial<Kept>) {
   const now = Math.floor(Date.now() / 1000);
   const full: Kept = { id, channel: 1, sender: who(2), sentAt: now, serverTime: now, text: "", attachments: [], ref: `ref${id}`, hash: `hash${id}`, ...m };
   later.push(full);
+  index = null;
   screen.messages[full.channel] = [...(screen.messages[full.channel] ?? []), { ...shown(full), ...(m.sentKey ? { sentKey: m.sentKey } : {}) }];
   readings.get(full.channel)?.arrived(full);
+  thread?.arrived(full);
   push();
   return id;
 }
@@ -337,6 +426,8 @@ function sound(): Blob {
 
 async function pictureOf(id: number, index: number): Promise<Blob> {
   const f = kept(id)!.attachments[index];
+  const own = fake.files[f.name];
+  if (own) return new Blob([Uint8Array.from(atob(own), (c) => c.charCodeAt(0))], { type: f.type });
   if (f.type.startsWith("audio/")) return sound();
   const canvas = new OffscreenCanvas(f.room?.width ?? 400, f.room?.height ?? 900);
   const c = canvas.getContext("2d")!;
@@ -359,6 +450,8 @@ export class WorkerError extends Error {
   }
 }
 
+const read = (r: { channel: number; thread?: number }) => (r.thread === undefined ? reading(r.channel) : thread!);
+
 async function serve(r: Request): Promise<unknown> {
   const of = "channel" in r && typeof r.channel === "number" ? r.channel : 1;
   if (refused && ["edit", "command", "report", "react", "setPins"].includes(r.op)) throw new WorkerError(refused);
@@ -371,15 +464,22 @@ async function serve(r: Request): Promise<unknown> {
     case "lockState":
       return { pin: false, passkey: null, idle: null, remote: false, remoteOffered: false };
     case "earlier":
-      return reading(of).up(r.around).then(() => null);
+      return read(r).up(r.around).then(() => null);
     case "later":
-      return reading(of).down(r.around).then(() => null);
+      return read(r).down(r.around).then(() => null);
     case "latest":
-      return reading(of).rest().then(() => null);
+      return read(r).rest().then(() => null);
     case "showAt":
-      return reading(of).jump({ rank: r.rank });
+      return read(r).jump({ rank: r.rank });
     case "showFrom":
-      return (await reading(of).jump({ id: r.id })) !== null;
+      return (await read(r).jump({ id: r.id })) !== null;
+    case "threadOf": {
+      const m = kept(r.id);
+      return m?.thread?.id ?? (FORUM && of === 1 ? (m?.id ?? null) : null);
+    }
+    case "openThread":
+      openThread(of, r.root);
+      return null;
     case "lastRead":
       return LENGTH - UNREAD;
     case "viewing":
@@ -388,10 +488,11 @@ async function serve(r: Request): Promise<unknown> {
     case "openFile":
       return pictureOf(r.message, r.index);
     case "attach": {
-      const id = crypto.randomUUID();
+      const id = r.id ?? crypto.randomUUID();
+      if (taking) await new Promise<void>((done, failed) => taking!.push((why) => (why ? failed(new WorkerError(why)) : done())));
       const { name, type, size } = r.file;
       const room = r.size && roomFor(r.size.width, r.size.height);
-      screen.uploads = [...screen.uploads, { id, channel: of, ...(r.root !== undefined ? { root: r.root } : {}), name, type, size, ...(room ? { room } : {}), sent: size, total: size, ready: true, clean: r.clean ?? true }];
+      screen.uploads = [...screen.uploads, { id, channel: of, ...(r.root !== undefined ? { root: r.root } : {}), name, type, size, ...(room ? { room } : {}), sent: waits ? 0 : size, total: size, ready: !waits, clean: r.clean ?? true }];
       push();
       return id;
     }
@@ -403,9 +504,10 @@ async function serve(r: Request): Promise<unknown> {
       if (r.draft) stored.push({ at: performance.now(), drafts: { [r.draft]: null } });
       if (refused) throw new WorkerError(refused);
       if (held) await new Promise<void>((done) => held!.push(done));
-      const files = screen.uploads.filter((u) => r.files?.includes(u.id)).map(({ name, type, size, room }) => ({ name, type, size, ...(room ? { room } : {}) }));
+      const uploads = screen.uploads.filter((u) => r.files?.includes(u.id));
+      const files = uploads.map(({ name, type, size, room }) => ({ name, type, size, ...(room ? { room } : {}) }));
       screen.uploads = screen.uploads.filter((u) => !r.files?.includes(u.id));
-      const pending = { key: r.key, channel: of, text: r.text, at: Math.floor(Date.now() / 1000), files, ...(r.thread ? { thread: r.thread.id } : {}), failed: false };
+      const pending = { key: r.key, channel: of, text: r.text, at: Math.floor(Date.now() / 1000), files, ...(r.thread ? { thread: r.thread.id } : {}), ...(r.title ? { title: r.title } : {}), ...(r.replyTo ? { replyTo: r.replyTo.id } : {}), failed: false };
       const go = () => {
         screen.pending = [...screen.pending.filter((p) => p.key !== r.key), pending];
         push();
@@ -427,8 +529,22 @@ async function serve(r: Request): Promise<unknown> {
         }, 30);
       };
       again.set(r.key, go);
+      if (waits) {
+        waiting.set(r.key, { uploads, go });
+        screen.pending = [...screen.pending.filter((p) => p.key !== r.key), { ...pending, waits }];
+        push();
+        return null;
+      }
       go();
       return null;
+    }
+    case "takeBack": {
+      const uploads = waiting.get(r.key)?.uploads ?? [];
+      waiting.delete(r.key);
+      screen.pending = screen.pending.filter((p) => p.key !== r.key);
+      screen.uploads = [...screen.uploads, ...uploads];
+      push();
+      return { files: uploads.map((u) => u.id) };
     }
     case "sendAgain":
       again.get(r.key)?.();
@@ -469,6 +585,8 @@ export class Client {
   request<T = unknown>(request: Request): Promise<T> {
     this.requests.push(request);
     if (request.op === "act") fake.acted.push(request.action);
+    if (request.op === "takeAgain") fake.taken.push(`${request.host} ${request.id}`);
+    if (request.op === "goOn") fake.wentOn.push(`${request.where} ${request.id}`);
     if (request.op === "letBe") fake.left.push(`${request.host} ${request.id}`);
     if (request.op === "sendAgain") fake.again.push(request.key);
     if (request.op === "warningSeen") fake.warned.push(request.warning);
@@ -484,6 +602,7 @@ export class Client {
   subscribeScreen = (listener: (s: Screen) => void) => this.onScreen(listener);
   screen = () => told;
   whilePuttingBack = { subscribe: () => () => {}, part: () => null };
+  whileLeaving = { subscribe: () => () => {}, says: () => null, stay: () => false };
   onNotice = (listener: (notice: Notice) => void) => {
     noticed.add(listener);
     return () => void noticed.delete(listener);
@@ -491,6 +610,7 @@ export class Client {
   onRemoved = () => () => {};
   /// Those the device kept, by the address: `drafts=` as JSON.
   onDrafts(listener: (drafts: Record<string, Draft>) => void) {
+    hearsDrafts = listener;
     const kept = asked.get("drafts");
     if (kept) listener(JSON.parse(kept) as Record<string, Draft>);
     return () => {};
@@ -500,18 +620,27 @@ export class Client {
   onCall = () => () => {};
 }
 
+let hearsDrafts: (drafts: Record<string, Draft>) => void = () => {};
 /// The drafts the page had stored, with when it did.
 const stored: { at: number; drafts: Record<string, Draft | null> }[] = [];
 
 const fake = {
+  /// Files a test made itself, as base64 by name.
+  files: {} as Record<string, string>,
   /// Tells the page what the worker would.
   notice: (notice: Notice) => noticed.forEach((listener) => listener(notice)),
+  /// Hands the page drafts the device kept, after its screen.
+  drafts: (kept: Record<string, Draft>) => hearsDrafts(kept),
   /// How often the page had the worker open the account.
   starts: 0,
   /// What the page asked to change in the community.
   acted: [] as Action[],
   /// What the person left as it is, by host and id.
   left: [] as string[],
+  /// Where the person went on with an older state.
+  wentOn: [] as string[],
+  /// What the person took away again, by the same.
+  taken: [] as string[],
   /// The messages the page asked to send again.
   again: [] as string[],
   /// The warnings the page said were on screen.
@@ -531,9 +660,29 @@ const fake = {
   },
   remove(id: number) {
     gone.add(id);
+    index = null;
     screen.messages[1] = screen.messages[1].filter((m) => m.id !== id);
     screen.goneThread = `1:${id}`;
     reading(1).forget(id);
+    thread?.forget(id);
+    push();
+  },
+  /// Messages `ids` aren't on this device, as if they never came; `give` has
+  /// them arrive.
+  withhold(ids: number[]) {
+    for (const id of ids) gone.add(id);
+    index = null;
+    screen.messages[1] = screen.messages[1].filter((m) => !gone.has(m.id));
+    push();
+  },
+  give(ids: number[]) {
+    const came = ids.filter((id) => gone.delete(id)).map((id) => kept(id)!);
+    if (came.length > 0) index = null;
+    for (const m of came) {
+      shelfOf(1).add(m);
+      readings.get(1)?.arrived(m);
+      thread?.arrived(m);
+    }
     push();
   },
   /// Holds every send, edit and report from here on until `release`, as a busy worker does.
@@ -542,6 +691,34 @@ const fake = {
     const all = held ?? [];
     held = null;
     for (const go of all) go();
+  },
+  /// What the server says of a forum's posts from here on.
+  posts: (ask: typeof askPosts) => {
+    askPosts = ask;
+    const r = reading(1);
+    if (r instanceof ForumReading) r.connected();
+  },
+  /// What the server says of the open thread from here on.
+  replies: (ask: typeof askThread) => {
+    askThread = ask;
+    thread?.connected();
+  },
+  /// The connection was another meanwhile.
+  reconnect: () => thread?.connected(),
+  /// What the messages sent from here on wait for; those that did go once
+  /// it is nothing.
+  wait(what: typeof waits) {
+    waits = what;
+    if (what) return;
+    for (const { go } of waiting.values()) go();
+    waiting.clear();
+  },
+  /// Has the files chosen from here on wait to be taken; then takes those that
+  /// did, or refuses them for `why`.
+  slowFiles(on: boolean, why?: string) {
+    const all = taking ?? [];
+    taking = on ? [] : null;
+    for (const go of all) go(why);
   },
   /// Whether the server refuses what is sent from here on.
   fail: (is: boolean) => void (failing = is),

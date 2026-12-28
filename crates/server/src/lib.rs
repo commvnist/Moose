@@ -7,6 +7,7 @@
 
 pub mod account;
 pub mod android;
+pub mod aside;
 pub mod asks;
 pub mod budget;
 pub mod bus;
@@ -112,6 +113,9 @@ pub struct Outgoing {
     /// The event as one encoded server frame, shared by every connection
     /// that sends it.
     pub frame: axum::body::Bytes,
+    /// Where each device of the audience is told something else, that
+    /// ([`Outgoing::to_each`]); `event` and `frame` are nobody's then.
+    each: std::collections::BTreeMap<moose_core::keys::PublicKey, axum::body::Bytes>,
     /// Its share of what waits here in all, once it does.
     pub(crate) weighed: hearing::Weighed,
 }
@@ -189,19 +193,47 @@ impl Outgoing {
         Self::to_these(0, [identity].into(), event)
     }
 
+    /// To each of these devices an event of its own. One in the queue of what
+    /// goes out, however many they are, so that a full call takes no
+    /// connection's place in it.
+    pub fn to_each(
+        space: u64,
+        events: std::collections::BTreeMap<moose_core::keys::PublicKey, pb::event::Event>,
+    ) -> Arc<Self> {
+        let framed = events
+            .into_iter()
+            .map(|(device, event)| (device, framed(space, pb::Event { event: Some(event) })));
+        Self::of_each(space, framed.collect())
+    }
+
+    fn of_each(
+        space: u64,
+        each: std::collections::BTreeMap<moose_core::keys::PublicKey, axum::body::Bytes>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            space,
+            event: pb::Event::default(),
+            audience: Audience::Devices(Arc::new(each.keys().copied().collect())),
+            frame: axum::body::Bytes::new(),
+            each,
+            weighed: Default::default(),
+        })
+    }
+
+    /// What `device`, which it reaches, is sent.
+    pub fn frame_for(&self, device: &moose_core::keys::PublicKey) -> &axum::body::Bytes {
+        self.each.get(device).unwrap_or(&self.frame)
+    }
+
     fn new(space: u64, event: pb::event::Event, audience: Audience) -> Arc<Self> {
         let event = pb::Event { event: Some(event) };
-        let frame = pb::ServerFrame {
-            frame: Some(pb::server_frame::Frame::Event(event.clone())),
-            space,
-        }
-        .encode_to_vec()
-        .into();
+        let frame = framed(space, event.clone());
         Arc::new(Self {
             space,
             event,
             audience,
             frame,
+            each: Default::default(),
             weighed: Default::default(),
         })
     }
@@ -216,6 +248,15 @@ impl Outgoing {
             Audience::Devices(devices) => devices.contains(device),
         }
     }
+}
+
+fn framed(space: u64, event: pb::Event) -> axum::body::Bytes {
+    pb::ServerFrame {
+        frame: Some(pb::server_frame::Frame::Event(event)),
+        space,
+    }
+    .encode_to_vec()
+    .into()
 }
 
 /// Events a connection may fall behind by before it is closed to catch up.
@@ -322,6 +363,8 @@ pub struct App {
     pub relay_limits: Limiter<moose_core::keys::PublicKey>,
     /// Posts to each incoming webhook, by its space.
     pub webhook_posts: Limiter<(u64, u64)>,
+    /// Posts that name no webhook, by the network they come from.
+    pub webhook_misses: Limiter<String>,
 
     /// The documents kept of people new here.
     pub newcomers: identity::Newcomers,
@@ -404,7 +447,7 @@ fn claim_link(config: &Config, token: &str) -> String {
 /// A fresh link that finishes setting up the server, replacing any
 /// earlier one; `None` once the server is set up.
 pub async fn new_claim_link(config: &Config) -> Result<Option<String>, ServerError> {
-    let pool = db::connect(&config.database_url).await?;
+    let pool = db::open(config).await?;
     let community =
         CommunityService::load(pool, bus::Events::local(1), config.domain.clone()).await?;
     let token = community.new_claim_token().await?;
@@ -412,7 +455,7 @@ pub async fn new_claim_link(config: &Config) -> Result<Option<String>, ServerErr
 }
 
 pub async fn start(config: Config) -> Result<Started, ServerError> {
-    let pool = db::connect(&config.database_url).await?;
+    let pool = db::open(&config).await?;
     start_with_pool(config, pool).await
 }
 
@@ -512,6 +555,7 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         relay_ip_limits: Limiter::new(relay::NETWORK_PER_SECOND, relay::NETWORK_BURST),
         relay_limits: Limiter::new(relay::DEVICE_PER_SECOND, relay::DEVICE_BURST),
         webhook_posts: webhooks::post_limits(),
+        webhook_misses: webhooks::miss_limits(),
 
         newcomers: identity::Newcomers::default(),
         relay_room: relay::Room::default(),
@@ -978,13 +1022,33 @@ pub async fn serve(
             let mut tick = tokio::time::interval(Duration::from_secs(3600));
             let mut told: Option<std::time::Instant> = None;
             let mut senders = senders::Looks::default();
+            let hold_ends = || {
+                let left = expiring.delivery.clock.hold_ends(gateway::now_seconds());
+                left.map(|left| tokio::time::Instant::now() + left)
+            };
+            // Asked before each round too, as a hold may end during it.
+            let mut ends = None;
             loop {
-                tick.tick().await;
+                let next = ends.into_iter().chain(hold_ends()).min();
+                let over = tokio::time::sleep_until(next.unwrap_or_else(tokio::time::Instant::now));
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    () = over, if next.is_some() => {}
+                }
+                ends = hold_ends();
                 // By a clock set ahead by mistake, what goes by its age would
                 // all go, and nobody could bring it back; and what stops
                 // something from being used twice would be forgotten while,
                 // by the right time, it still could.
                 let sure = expiring.delivery.clock.is_sure(gateway::now_seconds());
+                // An hour is enough for what people count on going, or what
+                // takes up their room meanwhile.
+                let likely = expiring.delivery.clock.is_likely(gateway::now_seconds());
+                step(
+                    "ending waits set by a clock that was ahead",
+                    expiry::pull_back(&expiring.pool),
+                )
+                .await;
                 if sure {
                     step("expiring network prefixes", expiring.community.expire()).await;
                     // Nobody has had their time to object yet.
@@ -998,30 +1062,31 @@ pub async fn serve(
                         account::expire_sessions(&expiring.pool),
                     )
                     .await;
-                }
-                step(
-                    "expiring what accounts asked for",
-                    account::expire_others(&expiring.pool),
-                )
-                .await;
-                if sure {
+                    step(
+                        "expiring what accounts asked for",
+                        account::expire_others(&expiring.pool),
+                    )
+                    .await;
                     step(
                         "expiring what friends were asked for",
                         helpers::expire(&expiring.pool),
                     )
                     .await;
+                    step(
+                        "forgetting servers not met any more",
+                        servers::expire(&expiring),
+                    )
+                    .await;
+                    step("expiring link relays", link::expire(&expiring.pool)).await;
                 }
                 step(
                     "hashing anew where accounts signed in from",
                     expiring.places.seal_earlier(&expiring.pool),
                 )
                 .await;
-                step(
-                    "forgetting servers not met any more",
-                    servers::expire(&expiring),
-                )
-                .await;
-                step("expiring link relays", link::expire(&expiring.pool)).await;
+                if likely {
+                    step("expiring webhook posts", webhooks::expire(&expiring)).await;
+                }
                 if sure {
                     step("expiring inbox items", inbox::expire(&expiring.pool)).await;
                 }
@@ -1042,7 +1107,6 @@ pub async fn serve(
                         push_line::expire(&expiring.pool),
                     )
                     .await;
-                    step("expiring webhook posts", webhooks::expire(&expiring)).await;
                     step(
                         "expiring relayed requests' nonces",
                         relay::expire(&expiring.pool),
@@ -1060,6 +1124,11 @@ pub async fn serve(
                     .await;
                 }
                 step(
+                    "noting how far message numbers have gone",
+                    moves::note_given(&expiring.pool),
+                )
+                .await;
+                step(
                     "deleting posts of webhooks that are gone",
                     webhooks::forget_removed(&expiring),
                 )
@@ -1069,7 +1138,11 @@ pub async fn serve(
                     expiring.delivery.expire(&expiring.community),
                 )
                 .await;
-                step("deleting emptied conversations", expiring.spaces.sweep()).await;
+                step(
+                    "deleting emptied conversations",
+                    expiring.spaces.sweep(sure),
+                )
+                .await;
                 for space in expiring.spaces.all().await {
                     step(
                         &format!("expiring the messages of conversation {}", space.space()),
@@ -1079,14 +1152,16 @@ pub async fn serve(
                 }
                 // After those, so files of messages expired above go this hour.
                 // At time 0 none has waited too long for its message.
-                let now = if sure { gateway::now_seconds() } else { 0 };
+                let now = if likely { gateway::now_seconds() } else { 0 };
                 step("deleting unused files", expiring.media.sweep(now)).await;
                 // They are kept while a conversation here can't be read.
-                step(
-                    "forgetting identity documents and report keys nobody here lists",
-                    forget_unlisted(&expiring),
-                )
-                .await;
+                if sure {
+                    step(
+                        "forgetting identity documents and report keys nobody here lists",
+                        forget_unlisted(&expiring),
+                    )
+                    .await;
+                }
                 if told.is_none_or(|at| at.elapsed() >= Duration::from_secs(24 * 3600)) {
                     told = Some(std::time::Instant::now());
                     if let Err(e) = expiring.media.shares.tell().await {
@@ -1114,6 +1189,10 @@ pub async fn serve(
             let mut wait = clock.first_sweep(gateway::now_seconds());
             loop {
                 tokio::time::sleep(wait).await;
+                // From before the sweep: the full hour, or a hold's end, may
+                // come during it.
+                let began = std::time::Instant::now();
+                wait = clock.next_sweep(gateway::now_seconds());
                 match expiry::sweep(&disappearing, gateway::now_seconds()).await {
                     // Their files go with them.
                     Ok(()) => disappearing.delivery.deleted.notify_one(),
@@ -1121,7 +1200,7 @@ pub async fn serve(
                         tracing::warn!(error = %e, "deleting messages that disappear failed; retrying within the hour");
                     }
                 }
-                wait = clock.next_sweep(gateway::now_seconds());
+                wait = wait.saturating_sub(began.elapsed());
             }
         }
     });

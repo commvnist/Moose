@@ -115,9 +115,7 @@ HTTPS certificate, and prints a link. Open that link to become the server's
 owner. If something is missing (Docker, DNS, a free port), it says what and
 stops before starting anything.
 
-To update: `sudo moose update`. A server of 0.8.1 needs
-`sudo moose update --newest --releases` once
-([Updating](docs/self-hosting.md#updating)).
+To update: `sudo moose update` ([Updating](docs/self-hosting.md#updating)).
 
 The [hosting guide](docs/self-hosting.md) goes by task: what you need before
 you start, day to day, backups and a new machine, what to do when something
@@ -213,7 +211,9 @@ to whoever runs a server is in the [hosting guide](docs/self-hosting.md).
   those written while your device was away, if meanwhile people joined or a
   channel's access was changed, or if the app was closed before it had used
   the keys it was sent. Turning Read Message History on lets other members'
-  devices give those keys back.
+  devices give those keys back. What was written while devices were apart in the
+  encryption comes back by itself for those who were there, once
+  somebody who has the key opens the app.
 - **After a server fails, not everything is sent again.** If another server
   took a conversation over, your app sends again the texts the new one lacks:
   the newest 200 of each device, without files, reactions and edits.
@@ -371,7 +371,7 @@ then follow [desktop/README.md](desktop/README.md) and
 ```sh
 # desktop/, after building the server and the web app
 npm ci --ignore-scripts && node node_modules/electron/install.js
-npm run web && npx tsc -p . && xvfb-run -a npm test
+npm run web && npx tsc -p . && npm run test:xvfb
 
 # android/ (Node 24, Java 21, the Android SDK)
 npm ci --ignore-scripts && npm run web && npx cap sync android
@@ -421,7 +421,7 @@ machines they can run at once.
   further week again. Members allowed to read history get it from
   other members' devices, not from the server.
 - **Calls** go through LiveKit, which forwards frames it can't decrypt: each
-  call has its own MLS group, and frame keys come from it.
+  device in a call makes its own key and gives it to each other one directly.
 - **Accounts** sign in with a passkey or an OPAQUE password, so the server
   never learns either. Keys live only on your devices and in a vault
   encrypted under them; a recovery key lets you replace keys a thief holds.
@@ -443,11 +443,9 @@ machines they can run at once.
   or what: your app sends as many of one size in silence as in speech, and
   with push to talk also while the key isn't held. That takes about 60 MB
   an hour for each person you hear, and the same for what you send; 19 MB
-  for whoever chose "Less data", once everyone in the call has 0.16.
-  Both can tell who chose "Less data", as their packets are smaller, and
-  when someone with an older app joins, since that person's choice then
-  waits. They can tell whether you are muted, and when your camera or screen
-  is on; the size of a picture follows how much moves in it.
+  for whoever chose "Less data". Both can tell who chose it, as their
+  packets are smaller. They can tell whether you are muted, and when your
+  camera or screen is on; the size of a picture follows how much moves in it.
 - **Who wrote a message.** In a community's channels the app sends
   messages without telling the server who wrote them, and so with files
   and messages that mention someone. The server does learn which members
