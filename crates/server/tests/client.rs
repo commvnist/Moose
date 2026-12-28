@@ -14974,7 +14974,9 @@ async fn two_apps_with_different_changes_are_each_asked_about_their_own() {
     let (mut a, mut b) = (back(&server, a).await, back(&server, b).await);
     together(&mut [&mut a, &mut b, &mut n], 3).await;
     let (of_a, of_b) = (a.engine.went_on().unwrap(), b.engine.went_on().unwrap());
-    assert_eq!((of_a.missing.len(), of_a.others), (2, 1), "{of_a:?}");
+    // Two of one kind by one person are one line.
+    assert_eq!((of_a.missing.len(), of_a.others), (1, 1), "{of_a:?}");
+    assert_eq!(of_a.missing[0].count, 2, "{of_a:?}");
     assert_eq!((of_b.missing.len(), of_b.others), (1, 1), "{of_b:?}");
     assert!(of_a.missing.iter().all(|m| m.again == Again::Here));
     // The owner may.

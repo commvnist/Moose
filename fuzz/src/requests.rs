@@ -322,7 +322,10 @@ fn told(bytes: &[u8]) {
         let entry = pb::PeerFailover::decode(&body[..])
             .expect("it was read")
             .entry;
-        assert!(failover::failover_move(&entry.unwrap_or_default()).is_some());
+        // By a failover or by hand.
+        let named = pb::CommunityEntry::decode(&entry.unwrap_or_default().body[..]);
+        let change = named.expect("it was read").change;
+        assert!(matches!(change, Some(pb::community_entry::Change::HubMove(_))));
     }
     if let Ok(any) = Signed::decode(bytes) {
         failover::failover_move(&any);
