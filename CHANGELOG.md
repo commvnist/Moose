@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-28
+
 **Before you update a server,** see that it has about 2 GB of free space.
 
 ### Added
@@ -3251,6 +3253,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.17.2]: https://github.com/commvnist/Moose/releases/tag/v0.17.2
 [0.17.1]: https://github.com/commvnist/Moose/releases/tag/v0.17.1
 [0.17.0]: https://github.com/commvnist/Moose/releases/tag/v0.17.0
 [0.16.0]: https://github.com/commvnist/Moose/releases/tag/v0.16.0
