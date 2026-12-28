@@ -8,6 +8,8 @@ doesn't exist.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-28
+
 **Everybody should update all their devices at once:** the website comes with
 the server, the apps for computers and Android have to be updated too. The way
 an app says who wrote a message has changed. One of 0.17.2 can't tell who
@@ -3497,6 +3499,7 @@ before this release, and moving a server back to an earlier version.
   on this release, see
   [Pinning a release](docs/self-hosting.md#pinning-a-release).
 
+[0.18.0]: https://github.com/commvnist/Moose/releases/tag/v0.18.0
 [0.17.2]: https://github.com/commvnist/Moose/releases/tag/v0.17.2
 [0.17.1]: https://github.com/commvnist/Moose/releases/tag/v0.17.1
 [0.17.0]: https://github.com/commvnist/Moose/releases/tag/v0.17.0
