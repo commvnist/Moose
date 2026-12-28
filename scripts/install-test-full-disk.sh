@@ -73,7 +73,7 @@ rm "$WORK/asked" "$WORK/filled" "$WORK/waits/mkdir"
 cat > "$WORK/waits/rm" <<EOF
 #!/bin/sh
 $(command -v rm) "\$@" || exit
-case "\$*" in *.changing*.env.failed) : > "$WORK/asked"; until [ -e "$WORK/filled" ]; do sleep 0.05; done ;; esac
+case "\$*" in *.env.failed) : > "$WORK/asked"; until [ -e "$WORK/filled" ]; do sleep 0.05; done ;; esac
 EOF
 chmod +x "$WORK/waits/rm"
 (PATH="$WORK/waits:$PATH"; moose_here set MOOSE_BOTS=true > "$WORK/outv" 2>&1 < /dev/null) &
