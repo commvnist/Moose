@@ -1136,8 +1136,10 @@ async fn a_key_not_told_yet_has_the_members_ask_next_to_nothing() {
         let before = rows(&server).await;
         // Time goes on, for all alike, to well past the telling.
         let mut owner = told.then_some(owner);
-        // The first asks after 790 seconds, the next at least 300 later.
-        for seconds in (60..1_085).step_by(5) {
+        // The first asks after 790 seconds, the next at least 300 later. It
+        // ends well before that, as the time this takes comes on top.
+        let mut asked = before;
+        for seconds in (60..780).step_by(5).chain((780..1_020).step_by(2)) {
             for app in [&mut *a, b, c, d, e].into_iter().chain(&mut owner) {
                 app.ahead_ms = seconds * 1000;
             }
@@ -1146,8 +1148,18 @@ async fn a_key_not_told_yet_has_the_members_ask_next_to_nothing() {
                 Some(owner) => run_for(moment, [owner, a, b, c, d, e]).await,
                 None => run_for(moment, [a, b, c, d, e]).await,
             }
-            if seconds == 500 {
-                assert_eq!(rows(&server).await, before, "asked before it is told");
+            let now_there = rows(&server).await;
+            if seconds <= 500 {
+                assert_eq!(now_there, before, "asked before it is told");
+            }
+            // Seconds pass here in no time, a message takes as long as ever.
+            if now_there != asked {
+                asked = now_there;
+                let moment = Duration::from_millis(300);
+                match &mut owner {
+                    Some(owner) => run_for(moment, [owner, a, b, c, d, e]).await,
+                    None => run_for(moment, [a, b, c, d, e]).await,
+                }
             }
         }
         let came = rows(&server).await - before;
@@ -1185,7 +1197,10 @@ async fn a_key_not_told_yet_has_the_members_ask_next_to_nothing() {
             shows(e, "general")
         })
         .await;
-        assert!(claims(&[a, b, c, d]) > 0, "it was not answered");
+        // Unless another's message, which carries them too, came before it asked.
+        let asked = e.sent.iter().any(|r| matches!(r, Request::SendMessage(_)));
+        let answered = claims(&[a, b, c, d]) > 0;
+        assert!(answered || !asked, "it was not answered");
     }
 }
 
