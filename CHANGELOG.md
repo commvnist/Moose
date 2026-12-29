@@ -8,6 +8,12 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A photo taken back can no longer look as if it will go with its hidden
+  data.** Where only the server still has it, without that data, unticking
+  "Remove hidden data" now says under the photo that it is already removed.
+
 ## [0.18.0] - 2026-12-28
 
 **Everybody should update all their devices at once:** the website comes with

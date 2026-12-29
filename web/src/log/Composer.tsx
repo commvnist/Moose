@@ -85,10 +85,12 @@ const pictures = new Map<string, File>();
 /// At most so many are kept: an upload may end while its channel isn't shown.
 const MAX_PICTURES = 100;
 
-/// What to know of `f`'s hidden data before it is sent.
-function hiddenNote(f: UploadChip): string | null {
+/// What to know of `f`'s hidden data before it is sent; `clean`: the box that
+/// says to take it out is ticked.
+function hiddenNote(f: UploadChip, clean: boolean): string | null {
   if (f.hidden === "stuck") return "Hidden data can't be removed";
   if (f.asIs) return "Goes as it is, with its hidden data";
+  if (f.cleaned && !clean) return "Its hidden data is already removed";
   if (f.song) return "Keeps its file name, title, artist and the like";
   if (f.hidden === "stays-author") return "May name its author";
   if (f.hidden === "stays-camera") return "Hidden data stays: it may say where it was made";
@@ -459,7 +461,7 @@ export function Composer({
                 <span className="upload-picture">{picture ? <Thumb file={picture} /> : <FileIcon size={20} />}</span>
                 <span className="file-name" title={fileName(f.name)} dir="auto">
                   <span className="file-start">{fileName(f.name)}</span>
-                  {hiddenNote(f) && <small className="muted">{hiddenNote(f)}</small>}
+                  {hiddenNote(f, clean) && <small className="muted">{hiddenNote(f, clean)}</small>}
                 </span>
                 {!f.ready && f.hidden !== "stuck" && <progress value={f.sent} max={f.total} aria-label={`Uploading ${fileName(f.name)}`} />}
                 {clean && f.hidden === "stuck" ? (

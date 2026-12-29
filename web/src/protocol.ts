@@ -1538,6 +1538,8 @@ export interface UploadChip {
   /// what stays in it. Absent where nothing is known.
   hidden?: "goes" | "stuck" | "stays-author" | "stays-camera";
   clean: boolean;
+  /// Its hidden data is out for good: only its server has it, without.
+  cleaned?: boolean;
   /// The person chose that this one goes as it is.
   asIs?: boolean;
   /// A song that keeps its title, artist, album, number and cover.

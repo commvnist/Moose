@@ -183,6 +183,23 @@ test("a message taken back that kept its files' hidden data doesn't have the nex
   expect((await asked(page, "cleanUploads")).slice(before)).toEqual([]);
 });
 
+test("a photo whose hidden data is gone for good says so where the box is unticked", async ({ page }) => {
+  await open(page);
+  const chips = page.getByRole("list", { name: "Files to send" });
+  const hidden = page.getByRole("checkbox", { name: /^Remove hidden data/ });
+  const gone = chips.getByText("Its hidden data is already removed");
+  await add(page, "trip.txt");
+  await expect(chips.getByText("trip.txt")).toBeVisible();
+  // Taken back with only its server still having it, without its hidden data.
+  await tell(page, (fake) => fake.set({ uploads: fake.screen.uploads.map((u) => ({ ...u, hidden: "goes" as const, cleaned: true })) }));
+  await expect(hidden).toBeChecked();
+  await expect(gone).toHaveCount(0);
+  await hidden.uncheck();
+  await expect(gone).toBeVisible();
+  await hidden.check();
+  await expect(gone).toHaveCount(0);
+});
+
 test("a message can be written during slow mode, says when it goes, and one that waits for a word about its file says so", async ({ page }) => {
   await open(page);
   await tell(page, (fake) => {

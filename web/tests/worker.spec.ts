@@ -1746,6 +1746,29 @@ async function tabWithFiles(context: BrowserContext, files: Files, ahead: number
   return app;
 }
 
+test("a photo taken back that only its server has is said to be without its hidden data for good", async ({ context }) => {
+  await device(context);
+  const one = await tabWithFiles(context, [], 0, 3_600);
+  const file = await one.worker.evaluate((room) => {
+    const photo = new Uint8Array([0xff, 0xd8, 0xff, 0xfe, 0, 4, 71, 80, 0xff, 0xda, 0, 3, 1, 9, 9, 9, 0xff, 0xd9]);
+    return (globalThis as any).inside.serve({ op: "attach", conversation: room, channel: 1, clean: true, file: new File([photo], "p.jpg", { type: "image/jpeg" }) });
+  }, ROOM);
+  const chips = ({ worker }: Tab) => worker.evaluate((room) => (globalThis as any).inside.uploadsFor(room).map((u: any) => [u.clean, !!u.cleaned]), ROOM);
+  // While this device has what was chosen, it can still be put back.
+  await expect.poll(() => chips(one)).toEqual([[true, false]]);
+  await ask(one, { op: "send", key: "k", channel: 1, text: "with it", files: [file] });
+  await expect.poll(async () => (await waitsFor(one, "k"))?.until).toBeTruthy();
+  await one.worker.evaluate(() => (globalThis as any).inside.saver.settled());
+  const files = await one.worker.evaluate(() => (globalThis as any).files.all());
+  await one.page.close();
+  const two = await tabWithFiles(context, files, 0, 3_600);
+  await expect.poll(async () => (await waitsFor(two, "k"))?.until).toBeTruthy();
+  const { files: back } = await ask(two, { op: "takeBack", key: "k", clean: true });
+  expect(back).toHaveLength(1);
+  await ask(two, { op: "cleanUploads", ids: back, clean: false });
+  expect(await chips(two)).toEqual([[true, true]]);
+});
+
 test("a file whose bytes all went but which its server refused isn't taken for one that is there", async ({ context }) => {
   await device(context);
   const one = await tabWithFiles(context, [], 0, 0);

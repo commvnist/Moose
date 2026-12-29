@@ -9105,6 +9105,7 @@ function uploadsFor(where: string): UploadChip[] {
       ...(u.asIs ? { asIs: true } : {}),
       ...(u.song ? { song: true } : {}),
       clean: u.clean,
+      ...(!u.bytes && u.clean && u.hidden === "goes" ? { cleaned: true } : {}),
       ready: there(u),
     }));
 }
