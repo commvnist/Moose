@@ -1652,8 +1652,12 @@ test("a forum is walked by keyboard, and the focus stays on its post", async ({ 
   await tell(page, (fake) => fake.arrive({ title: "Brand new", text: "x" }));
   await postsRest(page);
   expect(await at()).toBe(far);
-  // Tab goes on from there, also over the end of what was drawn.
-  for (let i = 0; i < 15; i++) await page.keyboard.press("Tab");
+  // Tab goes on from there, also over the end of what was drawn. A frame after
+  // each press, as there is between a person's: the list draws on in it.
+  for (let i = 0; i < 15; i++) {
+    await page.keyboard.press("Tab");
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
+  }
   await expect(posts.locator(`[data-key="${await at()}"]`)).toHaveAttribute("aria-posinset", "47");
   await page.keyboard.press("Home");
   await postsRest(page);
