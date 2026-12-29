@@ -6931,3 +6931,151 @@ async fn who_keeps_a_copy_is_told_to_no_server_the_log_does_not_name() {
     let known = move_on(&log, &chat.alice, A, None, now());
     assert_eq!(tell_from(a, B, notice_of(chat.space, known)).await, 200);
 }
+
+/// Bob's and Carol's homes, cut off from the hub, hold what was signed for
+/// each but tell nobody until the test has them do it.
+struct Twice {
+    chat: Conversation,
+    carol: Person,
+    at_b_bob: Client,
+    at_c_carol: Client,
+    at_b: u64,
+    at_c: u64,
+}
+
+async fn cut_off_twice(all: &[TestServer], cut: &watch::Sender<bool>) -> Twice {
+    let (b, c) = (&all[1], &all[2]);
+    let Split {
+        chat,
+        carol,
+        mut at_b_bob,
+        at_b,
+        at_c,
+    } = split_conversation(all).await;
+    cut.send_replace(true);
+    until_out_of_reach(b, at_b).await;
+    until_out_of_reach(c, at_c).await;
+    let document = carol.document_at("carol@c.example", 1);
+    let (mut at_c_carol, _) = Client::login_with(c, &carol, document).await;
+    at_c_carol.open_space(at_c).await.unwrap();
+    at_b_bob.open_space(at_b).await.unwrap();
+    Twice {
+        chat,
+        carol,
+        at_b_bob,
+        at_c_carol,
+        at_b,
+        at_c,
+    }
+}
+
+/// Submits `failover` at `server` and keeps its notices for later.
+async fn taken_quietly(server: &TestServer, client: &mut Client, failover: Signed) {
+    client.submit(failover).await.unwrap();
+    sqlx::query("UPDATE failover_notices SET next_at = now() + interval '1 hour'")
+        .execute(&server.pool)
+        .await
+        .unwrap();
+}
+
+/// Bob's and Carol's homes take over at once. The old hub hears from the one
+/// that will lose first; all three still end up on one side, whichever of the
+/// two servers hears of the other first.
+async fn takes_over_twice(winner_tells_first: bool) {
+    let (all, cut) = three().await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut t = cut_off_twice(&all, &cut).await;
+    let by_bob = failover_entry(&mut t.at_b_bob, &t.chat.bob, B, t.at_b).await;
+    let by_carol = failover_entry(&mut t.at_c_carol, &t.carol, C, t.at_c).await;
+    let bob_wins =
+        moose_core::community::entry_hash(&by_bob) < moose_core::community::entry_hash(&by_carol);
+    taken_quietly(b, &mut t.at_b_bob, by_bob).await;
+    taken_quietly(c, &mut t.at_c_carol, by_carol).await;
+
+    let (winner, won_at, won, loser, lost_at) = match bob_wins {
+        true => (b, t.at_b, B, c, t.at_c),
+        false => (c, t.at_c, C, b, t.at_b),
+    };
+    cut.send_replace(false);
+    assert!(!tell_until_answered(loser, lost_at, A).await);
+    let lost = if bob_wins { C } else { B };
+    match winner_tells_first {
+        true => assert!(!tell_until_answered(winner, won_at, lost).await),
+        false => assert!(!tell_until_answered(loser, lost_at, won).await),
+    }
+    // The winner may have to be told to try again, until the old hub heard
+    // from the loser that it gave way.
+    tell_now(winner).await;
+    tell_now(loser).await;
+    until("the old hub to follow the side that won", || async {
+        superseded_by(a, t.chat.space).await.as_deref() == Some(won)
+    })
+    .await;
+    assert_eq!(superseded_by(loser, lost_at).await.as_deref(), Some(won));
+    assert_eq!(superseded_by(winner, won_at).await, None);
+}
+
+#[tokio::test]
+async fn two_honest_failovers_at_once_end_on_one_side() {
+    takes_over_twice(false).await;
+}
+
+#[tokio::test]
+async fn a_failover_that_loses_to_the_winners_notice_still_tells_the_old_hub() {
+    takes_over_twice(true).await;
+}
+
+/// The old hub follows Bob's takeover. Carol, removed there since, signs one
+/// of her own, dated as before and with a lower hash: the old hub stays.
+#[tokio::test]
+async fn a_later_takeover_does_not_move_the_old_hub_while_the_one_it_follows_stands() {
+    let (all, cut) = three().await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let mut t = cut_off_twice(&all, &cut).await;
+    let by_bob = failover_entry(&mut t.at_b_bob, &t.chat.bob, B, t.at_b).await;
+    let bobs = moose_core::community::entry_hash(&by_bob);
+    let log = t.at_c_carol.entries().await.unwrap();
+    let state = Community::replay(&log).unwrap();
+    let at = now();
+    let mut back = 0;
+    let by_carol = loop {
+        let since = at - FAILOVER_AFTER_SECONDS - back;
+        let hub = Host::parse(A).unwrap();
+        let report = sign_reachability(&t.carol.identity, &state, &hub, since, at);
+        let moved = t
+            .at_c_carol
+            .entry(
+                &t.carol.identity,
+                Change::HubMove(pb::HubMove {
+                    space: t.at_c,
+                    to_domain: C.into(),
+                    reason: pb::MoveReason::Failover as i32,
+                    base_sequence: state.head_sequence,
+                    reachability: vec![report],
+                }),
+            )
+            .await;
+        if moose_core::community::entry_hash(&moved) < bobs {
+            break moved;
+        }
+        back += 1;
+    };
+    taken_quietly(b, &mut t.at_b_bob, by_bob).await;
+    taken_quietly(c, &mut t.at_c_carol, by_carol).await;
+    cut.send_replace(false);
+    assert!(!tell_until_answered(b, t.at_b, A).await);
+    let document = t.chat.alice.document_at("alice@a.example", 1);
+    let (mut at_b_alice, _) = Client::login_with(b, &t.chat.alice, document).await;
+    at_b_alice.open_space(t.at_b).await.unwrap();
+    let kicked = at_b_alice
+        .entry(&t.chat.alice.identity, kick(&t.carol))
+        .await;
+    at_b_alice.submit(kicked).await.unwrap();
+
+    assert!(tell_until_answered(c, t.at_c, A).await, "told to try again");
+    assert_eq!(superseded_by(a, t.chat.space).await, None);
+    assert!(!tell_until_answered(c, t.at_c, B).await);
+    assert_eq!(superseded_by(c, t.at_c).await.as_deref(), Some(B));
+    assert_eq!(superseded_by(a, t.chat.space).await, None);
+    assert_eq!(superseded_by(b, t.at_b).await, None);
+}

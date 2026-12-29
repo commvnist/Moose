@@ -22,6 +22,8 @@
 //! [`OTHERS_FOLLOW`], and without the wait any member could have made that
 //! change at once.
 //!
+//! A move to another server waits as a new change does, also given back.
+//!
 //! A new change can be sent as given back, and no date in it helps: its
 //! author writes that, and the restore's own time may be wrong or older than
 //! the last changes lost. So what is given back goes in at once only where

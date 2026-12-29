@@ -379,6 +379,28 @@ async fn a_new_change_sent_as_given_back_leaves_the_lost_one_its_place() {
     assert!(r.takes_back(&r.owner, &r.lost, lost, 0).await);
 }
 
+/// A move says where everyone goes from then on, so sending one as given back
+/// doesn't get it past the wait: what was lost may be that its author was
+/// removed.
+#[tokio::test]
+async fn a_move_sent_as_given_back_waits_as_a_new_one_does() {
+    let r = restored(true).await;
+    let away = Change::HubMove(pb::HubMove {
+        space: 9,
+        to_domain: "b.example".into(),
+        reason: pb::MoveReason::Manual as i32,
+        base_sequence: r.at,
+        ..Default::default()
+    });
+    // Also dated long ago: never as a refusal, which an app takes for this
+    // server hiding changes.
+    for made in [now(), now() - 3600] {
+        let moves = r.made(&r.owner, away.clone(), made).await;
+        let relay = r.vouched(&r.member, &moves);
+        assert!(!r.takes_back(&r.owner, &moves, relay, 0).await);
+    }
+}
+
 /// The restore's time is noted while the old server still takes changes, or
 /// by a clock that was behind: what was lost may be younger.
 #[tokio::test]

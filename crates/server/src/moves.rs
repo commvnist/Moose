@@ -4731,7 +4731,18 @@ pub(crate) async fn once_a_week(
     conversation: &crate::community::CommunityService,
     at: u64,
 ) -> Result<(), Failure> {
-    let Some(last) = conversation.last_moved_at().await else {
+    let last = conversation.last_moved_at().await;
+    once_a_week_after(app, conversation, last, at).await
+}
+
+/// As [`once_a_week`], judged from the move at entry `last`.
+pub(crate) async fn once_a_week_after(
+    app: &App,
+    conversation: &crate::community::CommunityService,
+    last: Option<u64>,
+    at: u64,
+) -> Result<(), Failure> {
+    let Some(last) = last else {
         return Ok(());
     };
     let left: Option<f64> = sqlx::query_scalar(

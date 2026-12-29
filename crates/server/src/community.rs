@@ -2671,9 +2671,18 @@ impl CommunityService {
             vouched => vouched,
         };
         let voucher = (!own).then(|| vouched.as_ref().map_or(*author, |v| v.member));
-        // What is given back completes the record.
+        // What is given back completes the record. A move waits all the same:
+        // it takes everyone elsewhere, and what was lost may be that its
+        // signer was removed.
+        let moves = matches!(entry.change, Some(Change::HubMove(_)));
         let collects = match relay {
-            Some(_) => None,
+            Some(_) if !moves => None,
+            // One given back is never refused outright, which an app takes
+            // for this server hiding changes (put_off).
+            Some(_) => self
+                .collects(c, Some(&entry), now)
+                .await?
+                .map(|wait| ApiError::new(ErrorCode::RateLimited, wait.message)),
             None => self.collects(c, Some(&entry), now).await?,
         };
         if entry.sequence <= c.head_sequence {

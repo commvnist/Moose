@@ -1142,9 +1142,12 @@ async fn settle(
     let (Some(first), Ok(hub)) = (side.entries.first(), Host::parse(&side.domain)) else {
         return Err(ApiError::malformed().into());
     };
-    if !replica && !answers {
+    // The server whose failover this copy follows saying it gave way to
+    // another side: only its word moves this copy on from it.
+    let gave_way = !replica && !answers && follows(service, failover, peer).await?;
+    if !replica && !answers && !gave_way {
         // The side's own server tells the hub of it; a side passed on by
-        // another server is no failover the teller took.
+        // any other server is no failover the teller took.
         return Err(refused(
             ErrorCode::NotPermitted,
             "A conversation's hub gives way only to the server its failover moved it to.",
@@ -1257,6 +1260,25 @@ async fn settle(
         }
         return Ok(settled);
     }
+    let followed = service
+        .superseded()
+        .and_then(|s| s.entries.into_iter().next());
+    if followed.as_ref().map(community::entry_hash) == Some(community::entry_hash(first)) {
+        // Already given way to: its server is still answered this side.
+        return Ok(pb::PeerFailoverAnswer {
+            entries: split.ours,
+            ..settled
+        });
+    }
+    // Whether this copy, once the hub, follows another server's failover.
+    let elsewhere = !replica
+        && followed
+            .as_ref()
+            .or_else(|| split.ours.iter().find(|e| failover_move(e).is_some()))
+            .and_then(failover_move)
+            .is_some_and(|(_, m)| {
+                Host::parse(&m.to_domain).ok() != Some(app.config.domain.clone())
+            });
     let wins = if !replica && stands(app, id, &split).await? {
         Some(Side::Ours)
     } else {
@@ -1273,6 +1295,14 @@ async fn settle(
             Ok(settled)
         }
         Some(Side::Theirs) => {
+            // Whether the followed failover's server has seen what would
+            // void this one is for that server to say.
+            if elsewhere && !gave_way {
+                return Err(refused(
+                    ErrorCode::StaleHead,
+                    "This conversation followed another failover, whose server hasn't given way to this one. Tell it again.",
+                ));
+            }
             if reached_meanwhile(app, service, &split, first)
                 .await?
                 .is_some()
@@ -1284,7 +1314,16 @@ async fn settle(
                 return Err(wait.into());
             }
             if wins_against_held(service, &split.at_fork, &side.entries) {
-                supersede(app, service, side, &[]).await?;
+                // The hub left is told by the server that gives way to it.
+                let left = match split.ours.iter().find_map(failover_move) {
+                    Some((_, m))
+                        if Host::parse(&m.to_domain).ok() == Some(app.config.domain.clone()) =>
+                    {
+                        old_hub(app, id).await?
+                    }
+                    _ => None,
+                };
+                supersede(app, service, side, left.as_slice()).await?;
             }
             // The side this copy took meanwhile, which the failover's
             // server holds its members to until a member carries it.
@@ -1305,6 +1344,39 @@ async fn settle(
             })
         }
     }
+}
+
+/// Whether the copy `service` follows `failover`, which `peer`'s server took:
+/// by its log, or, having given way since, as the side it gave way to.
+async fn follows(
+    service: &CommunityService,
+    failover: &Signed,
+    peer: &Host,
+) -> Result<bool, Failure> {
+    let to = failover_move(failover).and_then(|(_, m)| Host::parse(&m.to_domain).ok());
+    if to.as_ref() != Some(peer) {
+        return Ok(false);
+    }
+    let held = match service.superseded() {
+        Some(side) => side.entries.into_iter().next(),
+        None => {
+            let (decoded, _) =
+                community::open_entry(failover).map_err(|_| ApiError::malformed())?;
+            let (entries, _) = service.stored_entries(decoded.sequence, 1).await?;
+            entries.into_iter().next()
+        }
+    };
+    Ok(held.as_ref().map(community::entry_hash) == Some(community::entry_hash(failover)))
+}
+
+/// The hub the copy `id` here was taken over from.
+async fn old_hub(app: &App, id: u64) -> Result<Option<Host>, ServerError> {
+    let from: Option<String> = sqlx::query_scalar("SELECT moved_from FROM spaces WHERE id = $1")
+        .bind(id as i64)
+        .fetch_optional(&app.pool)
+        .await?
+        .flatten();
+    Ok(from.and_then(|h| Host::parse(&h).ok()))
 }
 
 /// The hub of the copy `service` (`id` here): the one it moved or gave way
@@ -1483,8 +1555,16 @@ async fn reached_meanwhile(
             })?,
         );
     }
+    // Of two failovers from one point only one lands, so the other isn't a
+    // move after it: both are a move after the last one before them.
+    let rival = split.ours.iter().any(|e| failover_move(e).is_some());
+    let last = match rival {
+        true => split.at_fork.hub_moved_at,
+        false => service.last_moved_at().await,
+    };
     if !next.hub_move_exempt
-        && let Err(limited) = crate::moves::once_a_week(app, service, decoded.created_at).await
+        && let Err(limited) =
+            crate::moves::once_a_week_after(app, service, last, decoded.created_at).await
     {
         // The core takes no failover without its signer's own report.
         let Some(own) = reports.iter().find(|r| r.member == signer) else {

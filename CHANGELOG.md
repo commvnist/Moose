@@ -13,6 +13,12 @@ doesn't exist.
 - **A photo taken back can no longer look as if it will go with its hidden
   data.** Where only the server still has it, without that data, unticking
   "Remove hidden data" now says under the photo that it is already removed.
+- **Somebody removed has less chance to take a conversation or community with
+  them.** A server that followed one takeover moves on to another only once the
+  server it followed gave way to it, and after a restore a move waits like any
+  other change.
+- **Two takeovers at once no longer leave a conversation that no server takes
+  messages for.**
 
 ## [0.18.0] - 2026-12-28
 

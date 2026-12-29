@@ -230,8 +230,8 @@ server sees is under [Security model](README.md#security-model).
   app says so, also what was done there since by whoever may not, and sends
   nothing there until its user goes on. Whoever was removed can then read along
   until removed again. Members who never saw the removal can't tell.
-  In the time until the apps gave it back, or after a takeover the old server
-  hasn't heard enough of, somebody removed meanwhile may also be able to send a
+  In the time until the apps gave it back, or where their takeover is the first
+  the old server hears of, somebody removed meanwhile may also be able to send a
   conversation or community from there to a server of theirs. After a restore,
   have a member who manages it open the app at once, and look at which server it
   is on.
