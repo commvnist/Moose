@@ -6978,6 +6978,15 @@ async fn taken_quietly(server: &TestServer, client: &mut Client, failover: Signe
         .unwrap();
 }
 
+/// Tells `to`, just back in reach, until it takes the notice: the first tries
+/// may not get through.
+async fn told_once_back(server: &TestServer, space: u64, to: &str) {
+    until("the server back in reach to take the notice", || async {
+        !tell_until_answered(server, space, to).await
+    })
+    .await;
+}
+
 /// Bob's and Carol's homes take over at once. The old hub hears from the one
 /// that will lose first; all three still end up on one side, whichever of the
 /// two servers hears of the other first.
@@ -6997,7 +7006,7 @@ async fn takes_over_twice(winner_tells_first: bool) {
         false => (c, t.at_c, C, b, t.at_b),
     };
     cut.send_replace(false);
-    assert!(!tell_until_answered(loser, lost_at, A).await);
+    told_once_back(loser, lost_at, A).await;
     let lost = if bob_wins { C } else { B };
     match winner_tells_first {
         true => assert!(!tell_until_answered(winner, won_at, lost).await),
@@ -7063,7 +7072,7 @@ async fn a_later_takeover_does_not_move_the_old_hub_while_the_one_it_follows_sta
     taken_quietly(b, &mut t.at_b_bob, by_bob).await;
     taken_quietly(c, &mut t.at_c_carol, by_carol).await;
     cut.send_replace(false);
-    assert!(!tell_until_answered(b, t.at_b, A).await);
+    told_once_back(b, t.at_b, A).await;
     let document = t.chat.alice.document_at("alice@a.example", 1);
     let (mut at_b_alice, _) = Client::login_with(b, &t.chat.alice, document).await;
     at_b_alice.open_space(t.at_b).await.unwrap();
