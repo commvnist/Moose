@@ -99,7 +99,7 @@ class Server {
     if (this.world.day > 0) env.LD_PRELOAD = clockAhead(this.world.day * DAY);
     this.process = spawn("../target/debug/moosed", ["serve"], { env, stdio: "ignore" });
     const up = () => fetch(`http://127.0.0.1:${this.port}/healthz`).then((r) => r.ok, () => false);
-    await expect.poll(up, { timeout: 30_000 }).toBe(true);
+    await expect.poll(up, { timeout: 30_000, intervals: [25, 50, 100] }).toBe(true);
   }
 
   private async halt() {

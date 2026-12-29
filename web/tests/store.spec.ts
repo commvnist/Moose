@@ -24,6 +24,10 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
       await page.goto(server.resolvedUrls!.local[0]);
       await page.evaluate(async (path) => {
         const { Store, systemPinSecret, sha256 } = await import(path);
+        // As the worker does as it starts: until told, the store waits 3 s.
+        const disk = "/src/disk.ts";
+        const { setApp } = await import(disk);
+        setApp(() => Promise.resolve(undefined), () => Promise.resolve("done"));
         const secret = new Uint8Array(32).fill(7);
         /// A secret of its own for each kind of way.
         const secrets: Record<string, Uint8Array> = {

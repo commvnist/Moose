@@ -136,6 +136,10 @@ async function device(context: BrowserContext, followed = false, more: Record<st
     async ([home, rooms, hub, store, engine, more]) => {
       const { Store } = await import(store);
       const { snapshotOf } = await import(engine);
+      // As the worker does as it starts: until told, the store waits 3 s.
+      const disk = "/src/disk.ts";
+      const { setApp } = await import(disk);
+      setApp(() => Promise.resolve(undefined), () => Promise.resolve("done"));
       const account = {
         ...{ home, identity: JSON.stringify({ document: "" }), list: [], vaultKey: null, token: null },
         ...{ recovery: null, recoveryMadeAt: 0, friends: [], verified: [], keyNotices: [], conversations: [] },

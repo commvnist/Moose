@@ -14,6 +14,9 @@ let server: ViteDevServer;
 /// What each tab has as `is`.
 async function share() {
   const { Store } = await import("/src/store.ts" as string);
+  // As the worker does as it starts: until told, the store waits 3 s.
+  const { setApp } = await import("/src/disk.ts" as string);
+  setApp(() => Promise.resolve(undefined), () => Promise.resolve("done"));
   const { ForumReading } = await import("/src/forum.ts" as string);
   const { ThreadReading } = await import("/src/thread.ts" as string);
   const { holesIn, nextBefore } = await import("/src/ranges.ts" as string);

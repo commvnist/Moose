@@ -136,7 +136,7 @@ class Server {
     this.process = spawn(PROGRAM()[version], ["serve"], { env: this.env(version), stdio: ["ignore", out, out] });
     closeSync(out);
     const up = () => fetch(`http://127.0.0.1:${HOSTS[this.name]}/healthz`).then((r) => r.ok, () => false);
-    await expect.poll(up, { timeout: 30_000 }).toBe(true);
+    await expect.poll(up, { timeout: 30_000, intervals: [25, 50, 100] }).toBe(true);
     // What the browser says of it comes a moment later.
     setTimeout(() => stopped.delete(this.name), 1_000);
   }

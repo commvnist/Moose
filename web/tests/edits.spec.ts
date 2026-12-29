@@ -33,7 +33,7 @@ let server: ChildProcess;
 async function start() {
   server = spawn("../target/debug/moosed", ["serve"], { env, stdio: "ignore" });
   await expect
-    .poll(() => fetch(`http://127.0.0.1:${AT}/healthz`).then((r) => r.ok, () => false), { timeout: 30_000 })
+    .poll(() => fetch(`http://127.0.0.1:${AT}/healthz`).then((r) => r.ok, () => false), { timeout: 30_000, intervals: [25, 50, 100] })
     .toBe(true);
 }
 

@@ -144,7 +144,7 @@ class Moose {
   async start() {
     this.process = spawn("../target/debug/moosed", ["serve"], { env: this.env, stdio: "ignore" });
     const up = () => fetch(`http://127.0.0.1:${BEHIND}/healthz`).then((r) => r.ok, () => false);
-    await expect.poll(up, { timeout: 30_000 }).toBe(true);
+    await expect.poll(up, { timeout: 30_000, intervals: [25, 50, 100] }).toBe(true);
   }
 
   async stop(signal: NodeJS.Signals) {

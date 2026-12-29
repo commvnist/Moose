@@ -858,7 +858,7 @@ async function startServer(db: string, domain: string, port: number, env: Record
     stdio: ["ignore", out, out],
   });
   await expect
-    .poll(() => fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok, () => false), { timeout: 30_000 })
+    .poll(() => fetch(`http://127.0.0.1:${port}/healthz`).then((r) => r.ok, () => false), { timeout: 30_000, intervals: [25, 50, 100] })
     .toBe(true);
   return server;
 }
@@ -3437,7 +3437,7 @@ test.describe.serial("a call in a community's voice channel", () => {
         stdio: "ignore",
       }),
     );
-    await expect.poll(() => fetch(`http://127.0.0.1:${liveKitApi}/healthz`).then((r) => r.ok, () => false), { timeout: 30_000 }).toBe(true);
+    await expect.poll(() => fetch(`http://127.0.0.1:${liveKitApi}/healthz`).then((r) => r.ok, () => false), { timeout: 30_000, intervals: [25, 50, 100] }).toBe(true);
     club = await namesake(232, "voice", [], callsOn(liveKit, liveKitApi));
     processes.push(club.server);
   });
