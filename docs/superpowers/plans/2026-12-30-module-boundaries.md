@@ -166,9 +166,20 @@ Production asset `moose_wasm_bg-BMop6E3L.wasm` and compressed copies verified by
 
 ## Task 4 — Decide whether to adopt the common trait
 
-- [ ] Review ownership and interfaces. Verify that each module owns its private state, Engine owns ordering and assembly, and the tests exercise those boundaries. Look for a lifecycle that is genuinely shared by both modules, including how errors and effects return to Engine. Calls starts empty, while names needs prepared restore input.
-- [ ] Compare the timing and download measurements with the agreed limits. Re-run inconclusive measurements under the baseline conditions. Record which interface, ordering, recovery, and performance checks passed.
-- [ ] Adopt a common trait only if the two implementations reveal a useful shared contract and both trials pass the gates. Write that contract as a follow-up with the smallest set of common methods. Otherwise keep the two focused interfaces. Add a client source-level check only for a concrete dependency rule demonstrated by the trials. Use Rust visibility for field ownership and test any added check against a forbidden reference and an allowed one.
+- [x] Review state ownership, lifecycle, and how effects and errors reach Engine. Review the ordering and recovery tests for each boundary.
+- [x] Record the benchmark comparison, including the same-session repeat, and decide whether to adopt the trait.
+- [ ] Compare the measured deltas with agreed limits and complete full release verification for the trials.
+
+### Decision
+
+Keep the concrete `Calls` and `GroupNames` interfaces. Both hide their mutable state behind Rust visibility, and Engine coordinates the order of requests, replies, and replay. Their lifecycle hooks have different contracts:
+
+- Calls starts empty on restore. It handles typed replies and queues effects through the call host. Leaving or rejoining changes how Engine interprets replies to existing key requests, while request ordering stays with Engine.
+- Group naming takes prepared snapshot input and waits for the reader tracker to reach the naming checkpoint. It validates the reply against the assignment and returns whether Engine can resume fetching entries. A mismatched map keeps replay paused.
+
+Both expose timing information to Engine. Calls wakes for live retry and presence work, while naming wakes for a specific `GetGroups` retry. Engine already schedules both. A common lifecycle trait would still leave the ordered effects and their preconditions in separate Engine paths. Revisit the decision when another extraction demonstrates a shared contract that would let Engine safely reuse orchestration. Rust visibility is sufficient for the field-ownership rule demonstrated by these trials.
+
+The trial tests passed for stale call replies, reconnect and member removal, and for older snapshots, naming refusal, and replay continuation. In the same-session comparison, naming added 12 ms and 8 ms to the restore medians and 74 Brotli bytes over calls. Calls added 2 ms and 4 ms to the original main restore medians and 1,780 Brotli bytes. The timing runs varied between sessions. Performance acceptance still needs agreed limits, and full release verification remains open. The trait decision follows from the interface review.
 
 ## Task 5 — Preserve append atomicity before moving SQL
 
