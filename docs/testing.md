@@ -16,7 +16,7 @@ in seconds, *can this be merged?* in minutes and without gaps.
 | `deploy/`, `scripts/install-test*` | `scripts/check.sh install` |
 | `android/`, or what the app's shell asks of the page | `scripts/check.sh android` |
 | `desktop/`, or what its window asks of the page | `scripts/check.sh desktop` |
-| what reads other people's data (`crates/proto`, `crates/core`) | `scripts/check.sh fuzz` |
+| what reads other people's data (`crates/proto`, `crates/core`, `crates/e2ee`) | `scripts/check.sh fuzz` |
 | a lock file | `scripts/check.sh advisories` |
 
 ## The Rust tests

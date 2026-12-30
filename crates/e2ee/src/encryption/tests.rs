@@ -2005,7 +2005,7 @@ fn a_device_restored_from_its_exported_store_keeps_its_groups_and_epoch_keys() {
     assert_eq!(group.members().len(), 2);
 }
 
-/// `cargo test --release -p moose-core benchmark_3000_leaves -- --ignored --nocapture`
+/// `cargo test --release -p moose-e2ee benchmark_3000_leaves -- --ignored --nocapture`
 #[test]
 #[ignore = "takes minutes; run by hand with --release"]
 fn benchmark_3000_leaves() {
