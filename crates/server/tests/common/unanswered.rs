@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 use super::*;
 
@@ -17,11 +18,23 @@ pub enum Lost {
     /// It is read only after so long, as by a database that stood still, while
     /// others get through.
     Commit(Duration),
+    /// The server loses its connection and the test releases the commit later.
+    HeldCommit,
+    /// The transaction rolls back. The test chooses when the server hears
+    /// that its connection was lost.
+    HeldRollback,
+}
+
+#[derive(Default)]
+struct CommitGate {
+    intercepted: Notify,
+    release: Notify,
 }
 
 pub struct Unanswered {
     pub pool: PgPool,
     lose_next: Arc<AtomicBool>,
+    gate: Arc<CommitGate>,
 }
 
 impl Unanswered {
@@ -32,13 +45,22 @@ impl Unanswered {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
         let lose_next = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(CommitGate::default());
+        let intercept = gate.clone();
         let (losing, away) = (lose_next.clone(), Arc::new(AtomicBool::new(false)));
         tokio::spawn(async move {
             loop {
                 let (near, _) = listener.accept().await.unwrap();
                 if !away.load(SeqCst) {
                     let far = TcpStream::connect(&to).await.unwrap();
-                    tokio::spawn(carry(near, far, lost, losing.clone(), away.clone()));
+                    tokio::spawn(carry(
+                        near,
+                        far,
+                        lost,
+                        losing.clone(),
+                        away.clone(),
+                        intercept.clone(),
+                    ));
                 }
             }
         });
@@ -51,11 +73,25 @@ impl Unanswered {
             .connect_with(options)
             .await
             .unwrap();
-        Self { pool, lose_next }
+        Self {
+            pool,
+            lose_next,
+            gate,
+        }
     }
 
     pub fn lose_next(&self) {
         self.lose_next.store(true, SeqCst);
+    }
+
+    pub async fn intercepted(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.gate.intercepted.notified())
+            .await
+            .expect("the append reaches COMMIT");
+    }
+
+    pub fn release(&self) {
+        self.gate.release.notify_one();
     }
 }
 
@@ -65,6 +101,7 @@ async fn carry(
     lost: Lost,
     losing: Arc<AtomicBool>,
     away: Arc<AtomicBool>,
+    gate: Arc<CommitGate>,
 ) {
     let (mut asked, mut said) = (vec![0; 65536], vec![0; 65536]);
     loop {
@@ -90,6 +127,19 @@ async fn carry(
                         tokio::time::sleep(after).await;
                         far.write_all(&asked[..n]).await.unwrap();
                         let _ = far.read(&mut said).await;
+                    }
+                    Lost::HeldCommit => {
+                        drop(near);
+                        gate.intercepted.notify_one();
+                        gate.release.notified().await;
+                        far.write_all(&asked[..n]).await.unwrap();
+                        let _ = far.read(&mut said).await;
+                    }
+                    Lost::HeldRollback => {
+                        drop(far);
+                        gate.intercepted.notify_one();
+                        gate.release.notified().await;
+                        drop(near);
                     }
                 }
                 return;
