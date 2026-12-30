@@ -1,0 +1,120 @@
+# Moose Module Boundaries Implementation Plan
+
+**Goal** — Use the calls and shared-group names extractions to decide whether Moose should adopt a common `Module` trait, then make the server’s transaction and crate boundaries enforceable.
+
+**Architecture** — Engine owns transport, request ordering, and restore coordination. Calls owns its live state, and shared-group naming owns its checkpoint and recovery state. The server stays in one process and gives each append one transaction owner.
+
+**Stack** — Rust, Cargo, protobuf snapshots and frames, PostgreSQL through SQLx, and the existing WASM build and benchmark.
+
+**Scope** — The architecture review in this conversation defines the trial. Existing call behavior is described in [Call keys](../../design/0014-call-keys.md). The decision after both client trials governs any work on a common trait. The server work can ship independently of that decision.
+
+## Release constraints
+
+- Preserve protocol frames, snapshot compatibility, database schema, deployment topology, and public Engine methods and events.
+- Keep the `moosed` binary as the production deployment unit. Release the calls trial, names trial, append extraction, and crate split independently. Each release must pass `sh scripts/check.sh` in the project’s release environment.
+- Measure restore time and WASM download size on main, after calls, and after names. Use the same inputs, toolchain, machine, and build settings. Agree on limits before evaluating either trial.
+
+## Failure cases to verify
+
+- A queued key request drains after leave and rejoin, and its reply has no effect on the new call (Task 2).
+- Reconnect discards the old transport state while the calls that should continue recover through a fresh sign-in (Task 2).
+- An older snapshot needs readers from before its saved names checkpoint and recovers using names for the earlier sequence (Task 3).
+- A lost commit response leaves the submitter uncertain while readers still learn the committed entry in sequence (Task 5).
+- A production facade can pull in private client code transitively even when all server imports use public helpers (Task 6).
+
+## Task 1 — Capture the main baseline
+
+**Files** — `scripts/wasm.sh`, `crates/wasm/src/lib.rs`, `web/package.json`, `web/scripts/compress.sh`.
+
+- [x] Record the main SHA and Rust, wasm-bindgen, Node, and build settings. Use the existing WASM profile. Build the Node binding with `WASM_TARGET=nodejs WASM_OUT=target/module-bench sh scripts/wasm.sh`. From the repo root run:
+
+  ```sh
+  node -e 'const wasm = require("./target/module-bench/moose_wasm.js"); for (let i = 0; i < 5; i++) console.log(wasm.benchmark_engine(1000, 4000))'
+  ```
+
+- [x] Record every sample and the median of `joined_ms` and `restored_ms`. The export already takes the fastest of three internally. Use the same sampling rule for all revisions.
+- [x] Run the standard production build with `npm --prefix web run build`. Record byte counts for the emitted WASM in `web/dist/assets` and its `.br` and `.gz` files. Use the compressed WASM bytes for the download-size decision.
+- [ ] Record the agreed maximum deltas for both timing metrics and both compressed sizes alongside the baseline. Keep the raw samples available for repeat measurements near a limit.
+
+### Main baseline measured on 2026-12-30
+
+- Source archive of `main` at `e44667780ef6c92e69927af7a2a03031ed284891f2497f047f3fb3efd6d7a697`.
+- Intel Core i9-13900K, x86-64 Ubuntu 24.04 under WSL2, kernel 6.18.58.1, 28 logical CPUs visible to WSL.
+- Rust and Cargo 1.97.0, wasm-bindgen 0.2.130, Node 24.24.0, npm 11.21.3, and GNU gzip 1.12. Dependencies came from the repository lockfiles. Both bindings used the repository's `wasm` profile for `wasm32-unknown-unknown` and its standard path remapping and name stripping. The production build ran after `npm --prefix web ci`.
+- The benchmark took five consecutive samples in one Node process after the builds finished. Input was 1,000 members and 4,000 entries. The export reported 4,002 entries in each sample.
+
+| Sample | `joined_ms` | `restored_ms` |
+| --- | ---: | ---: |
+| 1 | 734 | 720 |
+| 2 | 721 | 722 |
+| 3 | 717 | 712 |
+| 4 | 718 | 715 |
+| 5 | 719 | 715 |
+| **Median** | **719** | **715** |
+
+Production asset `moose_wasm_bg-B0tcuIWy.wasm` and the verified compressed copies from the build.
+
+| Variant | Bytes |
+| --- | ---: |
+| Raw | 7,203,079 |
+| Brotli | 1,441,986 |
+| gzip | 2,129,653 |
+
+Performance limits are pending agreement.
+
+## Task 2 — Extract calls behind a typed Engine boundary
+
+**Files** — `crates/client/src/call.rs` owns call state and transitions. `crates/client/src/lib.rs` owns scheduling, frame decoding, and Engine assembly. Extend the calls tests in `call.rs` using the public Engine interface and reuse the existing fixtures.
+
+**Interface** — Engine holds a `call::Calls` containing a private `BTreeMap<Id, Call>`. `Pending::Call(call::PendingCall)` describes the token, presence, keys, and gone cases. Engine routes an associated response as `call::CallReply` after decoding and matching the request. The reply type covers the current token, ticket, acknowledgement, and error paths. Use Engine’s existing request, event, and clock facilities through a small call-specific interface. Keep the current malformed-reply handling in the routing path.
+
+- [ ] Add characterization tests before moving state. Drive `Engine::join_call`, `call_room`, `leave_call`, `disconnected`, `tick`, `take`, and `receive` as applicable. Correlate responses by IDs from outgoing frames. Assert against emitted frames and events.
+  - `late_key_reply_does_not_affect_a_rejoined_call`: exercise an already-sent key request and one held in the rate queue. Leave and rejoin the same channel, release the queued work, and deliver old success and refusal replies. They must emit no new call effect or alter the new call’s retries. The fresh request’s reply must still take effect. Exercise a second channel to prove invalidation is channel scoped.
+  - `call_recovers_after_transport_reconnect`: disconnect with pending call work, sign in again, and verify a fresh request and normal response for the continuing call. Check that the prior connection’s queued frames do not leak into the new one.
+  - `removed_member_gets_no_later_call_keys`: pass a removal through the log event received by Engine. Verify the removed device receives no new keys. Also cover this device losing its own eligibility and observe the existing leave behavior.
+  - `restored_engine_starts_with_no_calls`: snapshot with a live call, restore, and sign in. Verify call work resumes only after an explicit join.
+- [ ] Run the characterization tests on the original boundary and fix the fixture until it demonstrates each case. For the late-reply tests, temporarily disable invalidation and verify that the assertions detect the regression.
+- [ ] Move call lifecycle, per-call state, and key retry decisions into `Calls`. Keep request IDs, scheduling and rate accounting, byte encoding, and the ordered event output in Engine. Adapt existing call unit tests that directly seed the map so they use call-local fixtures or the public interface.
+- [ ] Preserve invalidation order. On the existing leave and rejoin paths, mark matching key requests gone in both the queue and the in-flight table before processing new call work. A queued request keeps its position, ready time, and wire payload. An already-emitted frame stays associated with its request ID. A gone response is consumed as a no-op after transport bookkeeping, for both success and error. Disconnect uses the existing queue and in-flight cleanup.
+- [ ] Run `cargo test -p moose-client call`, the characterization tests, and `cargo test -p moose-server --test call_keys` with the repository test setup. Repeat Task 1 measurements and record results against main.
+- [ ] Run the full release checks in the release environment.
+
+## Task 3 — Extract shared-group naming and coordinate restore
+
+**Files** — Add `crates/client/src/restore.rs` for preparation and `crates/client/src/group_names.rs` for shared-group naming. Keep the assembly test with `Engine::restore` in `crates/client/src/lib.rs`. Shared-group names identify assigned groups at a log sequence. The existing `names_keys` module concerns the separate user-visible names mechanism.
+
+**Interface** — `RestorePlan::prepare(state: &pb::ClientState) -> RestorePlan` yields the effective reader replay start and a shared-group naming action. The action distinguishes per-channel mode, shared mode with no checkpoint at zero, a saved map at the effective nonzero sequence, and a fetch at that sequence. `GroupNames` owns the saved map until replay reaches its checkpoint, the pending sequence, and naming retry bookkeeping. Engine still owns the tracker, assignment, log replay, request handling, and the resume-fetch action.
+
+- [ ] Extend `a_restore_uses_shared_group_names_from_where_reader_history_begins`. Keep the current and older-snapshot cases. In the older-snapshot path, check the emitted `GetGroups` sequence through Engine on sign-in, feed the matching reply, and verify the restored group, early reader history, and successful continuation of log replay. Add a case with a mismatched returned map that leaves the checkpoint unresolved and does not advance replay.
+- [ ] Add preparation tests for per-channel mode, a zero replay start, a usable saved checkpoint, a missing checkpoint, and a saved checkpoint later than the effective start. Use the same validity checks for saved channel-key history as `replay_stays_from` and cover a malformed saved history record that should not move the start.
+- [ ] Compute the replay start once from `replay_from` and `channel_stays`. Use a saved map only at the computed checkpoint and retain the runtime check that it names exactly the reconstructed groups. If the saved map is missing, stale, or fails validation, request names for the effective checkpoint when signed in. Preserve zero-start replay and the current reject and retry behavior.
+- [ ] Wire restore in dependency order. Prepare from the decoded snapshot. Initialize the tracker, assignment mode and naming checkpoint. Load prerequisites currently required before replay, including keys waiting to be learned and device store data. Replay the governance log through Engine, applying or requesting names at the reader checkpoint. Restore the existing post-replay state and load saved groups and key history with their current checks. Keep the same protobuf fields and write the saved names checkpoint at the reader-history start.
+- [ ] Run `cargo test -p moose-client`, the release checks, and the Task 1 measurements. Record both the change from main and the change from calls.
+
+## Task 4 — Decide whether to adopt the common trait
+
+- [ ] Review ownership and interfaces. Verify that each module owns its private state, Engine owns ordering and assembly, and the tests exercise those boundaries. Look for a lifecycle that is genuinely shared by both modules, including how errors and effects return to Engine. Calls starts empty, while names needs prepared restore input.
+- [ ] Compare the timing and download measurements with the agreed limits. Re-run inconclusive measurements under the baseline conditions. Record which interface, ordering, recovery, and performance checks passed.
+- [ ] Adopt a common trait only if the two implementations reveal a useful shared contract and both trials pass the gates. Write that contract as a follow-up with the smallest set of common methods. Otherwise keep the two focused interfaces. Add a client source-level check only for a concrete dependency rule demonstrated by the trials. Use Rust visibility for field ownership and test any added check against a forbidden reference and an allowed one.
+
+## Task 5 — Preserve append atomicity before moving SQL
+
+**Files** — `crates/server/src/community.rs` (`store_entry`, the caller’s locked publish path, and `sync_once_stored`), `crates/server/src/told.rs` (`Stamp`), and a new `crates/server/tests/entry_append.rs` using `crates/server/tests/common/unanswered.rs`.
+
+**Contract** — The append use case owns the per-space lock and one SQL transaction. The log row and the entry’s applicable durable effects commit together. The current set includes ban prefixes, attestations, presence and status changes, pacing and sender records on identity rotation, replica index updates, deletion effects, and removal or insertion of key packages. Compute the tentative next community before persistence. Replace visible in-memory state and publish in log order only after commit is known or durable rows are reconciled. Preserve the existing membership and device-rejoin notifications.
+
+- [ ] Add `append_reconciles_lost_commit_acknowledgement` through the real server and PostgreSQL. Use the existing commit fault harness. Choose an append with an observable transactional side effect, such as removing a member whose status is stored. Verify no publication while the transaction is unresolved. After the commit lands, verify one durable log row and the matching side effect, ordered observation by another client, and stable results when the submitter repeats the request.
+- [ ] Add `append_commit_rollback_leaves_no_visible_effects`. Extend the test harness with a mode that closes both connections without forwarding the selected COMMIT so PostgreSQL rolls back. Assert that the row, side effect, and event are absent, then retry and verify that successful application happens once. Add `append_reports_conflict_after_reconciling_a_competing_hash` with a different durable entry at the same sequence. Expect the current wrong-predecessor behavior and publication of only the durable entry.
+- [ ] Run `cargo test -p moose-server --test entry_append` against the repository’s PostgreSQL and Valkey test environment before changing production SQL boundaries. Keep this regression coverage independently releasable.
+- [ ] Introduce a private pending append carrying the signed entry, applied sequence and hash, before/after state, and existing author, device, and package inputs. Move storage operations into transaction-scoped helpers that borrow the same transaction. Leave commit ownership with the append use case.
+- [ ] Preserve ambiguous-commit recovery. Use the existing transaction stamp and authoritative log read by space, sequence, and hash. A matching row is the prior success. A competing row is reconciled before returning a conflict. While the outcome is unresolved, retain the prior visible state and surface the existing failure. A fresh append attempt must re-read authoritative state before applying the candidate again. Publish during the locked catch-up or confirmed-success path so repeat submissions and delayed reconciliation cannot duplicate an event.
+- [ ] Re-run the append integration tests and the release checks. Confirm the extracted storage operations still run under the same transaction and the published events retain their order.
+
+## Task 6 — Enforce the server’s production crate boundary
+
+**Files** — Workspace `Cargo.toml`, `crates/core/Cargo.toml`, `crates/server/Cargo.toml`, client consumers, and `scripts/check.sh`. Proposed private client implementation crate: `crates/e2ee` (`moose-e2ee`).
+
+- [ ] Capture the server’s default production tree with `cargo tree --locked -p moose-server -e normal,build` and inspect the test tree with `cargo tree --locked -p moose-server -e normal,build,dev`. Inventory server imports in `community.rs`, `delivery.rs`, and other server modules. Public group assignment, reader tracking, and existing public MLS parsing or inspection helpers must continue to compile and behave the same.
+- [ ] Move client-only MLS state and operations to the client implementation crate. Place shared types and public helpers in a layer that both crates can use directly. If a compatibility facade re-exports client implementation, point production server dependencies at the public layer so the facade cannot pull private client code into `moosed`. Keep existing dev-dependencies that drive the real client.
+- [ ] Add a check to the Rust release checks that examines the resolved transitive production graph for the server’s shipped targets and feature sets. Fail on any path to `moose-client` or `moose-e2ee`, reporting the path. Use Cargo’s resolved graph so renamed dependencies and transitive facade edges are covered. Verify it rejects a deliberate facade-to-client dependency in a fixture or temporary edit. Check the dev graph separately and confirm the client-based tests can still build and run.
+- [ ] Build the production binary with `cargo build --locked -p moose-server --bin moosed --release` and run `sh scripts/check.sh`. Repeat the client WASM measurements if the crate split changes the client dependency graph.
