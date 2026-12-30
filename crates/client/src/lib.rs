@@ -2341,6 +2341,15 @@ fn goes_by_relay(request: &Request) -> bool {
     )
 }
 
+/// Key sharing also needs the readers under the heads of older channel keys.
+fn replay_stays_from(from: u64, stays: &[pb::ChannelStay]) -> u64 {
+    stays
+        .iter()
+        .flat_map(|channel| &channel.stood)
+        .filter(|stood| stood.keys.len() >= 32 && stood.head_hash.len() == 32)
+        .fold(from, |from, stood| from.min(stood.head))
+}
+
 impl Engine {
     /// An engine for this device on `server_name` (the domain it connects
     /// to), set to `intent`.
@@ -3349,7 +3358,8 @@ impl Engine {
                 })
             })
             .collect();
-        let replay_from = self.replay_from();
+        let channel_stays = self.stays_saved();
+        let replay_from = replay_stays_from(self.replay_from(), &channel_stays);
         // A restored engine starts working out readers at `replay_from`,
         // and takes these names for the groups it finds there; where that is
         // 0, at the entry that first let this device read.
@@ -3432,7 +3442,7 @@ impl Engine {
             unanswered: self.unanswered_saved(),
             changes_landed: self.changes_landed.iter().copied().collect(),
             groups_noted: self.noted_saved(),
-            channel_stays: self.stays_saved(),
+            channel_stays,
             names_lacked_since_ms: self.names_lacked_since.unwrap_or_default(),
             sent: self
                 .sent
@@ -3553,10 +3563,12 @@ impl Engine {
             certificate: state.certificate.ok_or(ClientError::Malformed)?,
         };
         let mut engine = Self::new(keys, server_name, Intent::SignIn)?;
+        // Older snapshots saved the group heads as the replay limit, even
+        // when a saved channel key still needed readers from before them.
         engine.tracker = ReaderTracker::with_history().waiting_for(
             engine.identity(),
             engine.device.device_key(),
-            state.replay_from,
+            replay_stays_from(state.replay_from, &state.channel_stays),
         );
         engine.space = state.space;
         if state.shared_groups {
@@ -14387,6 +14399,78 @@ mod tests {
         e.space = 5;
         let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
         assert_eq!(restored.space(), 5);
+    }
+
+    #[test]
+    fn a_restore_uses_shared_group_names_from_where_reader_history_begins() {
+        use crate::names_keys::{Read, channel};
+
+        let mut r = Read::owned();
+        let by = r.owner_key();
+        r.e.switch_mode(true).unwrap();
+        let early = r.log().head_sequence;
+        let early_hash = r.log().head_hash;
+        let early_names = r.e.assignment.names_at(early);
+        r.write(&by, channel("second"), None);
+        let late = r.log().head_sequence;
+        let late_names = r.e.assignment.names_at(late);
+        let (&slot, channels) = late_names.first_key_value().unwrap();
+        assert_eq!(channels.len(), 2);
+        let mut group = r.e.new_group(slot, 2, Head::of(r.log())).unwrap();
+        for &channel in channels {
+            group.carry(channel, 2, 2, Vec::new());
+        }
+        r.e.slots.entry(slot).or_default().group = Some(group);
+        assert_eq!(r.e.replay_from(), late);
+
+        r.e.restore_stays(&[pb::ChannelStay {
+            channel: r.channel,
+            stood: vec![pb::StoodUnder {
+                epoch: 1,
+                keys: vec![1; 32],
+                head: early,
+                head_hash: early_hash.to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }]);
+        let bytes = r.e.snapshot();
+        let mut state = pb::ClientState::decode(bytes.as_slice()).unwrap();
+        assert_eq!(state.replay_from, early);
+        assert_eq!(state.names_at, early);
+        let restored = Engine::restore(&bytes, "chat.example").unwrap();
+        assert_eq!(restored.naming, None);
+        assert_eq!(restored.assignment.names_at(late), late_names);
+        assert!(restored.slots[&slot].group.is_some());
+
+        // An earlier snapshot saved readers and group names at the newer head.
+        state.replay_from = late;
+        state.names_at = late;
+        state.names = late_names
+            .iter()
+            .map(|(&group, channels)| pb::GroupNames {
+                group,
+                channels: channels.iter().copied().collect(),
+            })
+            .collect();
+        let mut restored = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+        assert_eq!(restored.naming, Some(early));
+        restored.named(pb::Groups {
+            groups: early_names
+                .into_iter()
+                .map(|(group, channels)| pb::GroupChannels {
+                    group,
+                    channels: channels.into_iter().collect(),
+                })
+                .collect(),
+        });
+        for entry in &state.log[early as usize + 1..] {
+            restored.take_entry(entry);
+        }
+        assert_eq!(restored.naming, None);
+        assert_eq!(restored.assignment.names_at(late), late_names);
+        assert!(restored.readers_at(r.channel, early).is_some());
+        assert!(restored.slots[&slot].group.is_some());
     }
 
     #[test]

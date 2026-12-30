@@ -2095,12 +2095,12 @@ impl World {
     fn opens(&mut self, n: usize, closed: bool) {
         if closed {
             let e = &mut self.apps[n];
-            let state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
-            for ch in e.channels.values_mut() {
-                (ch.stays, ch.telling) = Default::default();
-            }
-            e.told = Default::default();
-            e.restore_stays(&state.channel_stays);
+            let mut restored = Engine::restore(&e.snapshot(), e.hub_name()).unwrap();
+            restored.online.clone_from(&e.online);
+            restored
+                .server_clock
+                .heard(self.now / 1000, self.now / 1000);
+            *e = restored;
         }
         let next = self.count + 1;
         self.is_back(n);
@@ -2303,7 +2303,10 @@ fn a_key_is_told_however_long_after() {
 #[test]
 fn who_was_away_as_a_key_was_told_reads_the_text_once_somebody_has_it() {
     for closed in [false, true] {
-        let mut w = World::new(World::quiet(4));
+        let mut w = World::new(Setting {
+            history: false,
+            ..World::quiet(4)
+        });
         w.settle();
         w.stands_apart(1);
         w.writes(1, "apart");
