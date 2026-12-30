@@ -573,7 +573,7 @@ impl Engine {
         // A slot that ended, or whose channels this member may no longer
         // read, gets no group back. While the groups are being named
         // nothing says which slots there are.
-        if self.naming.is_none() {
+        if self.group_names.pending().is_none() {
             let mut lost = std::mem::take(&mut self.restoring.lost);
             lost.retain(|&slot| {
                 self.slot_channels(slot)

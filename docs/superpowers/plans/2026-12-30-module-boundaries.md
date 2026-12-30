@@ -113,13 +113,56 @@ Production asset `moose_wasm_bg-DV8xJb5p.wasm` and the compressed copies verifie
 
 **Files** — Add `crates/client/src/restore.rs` for preparation and `crates/client/src/group_names.rs` for shared-group naming. Keep the assembly test with `Engine::restore` in `crates/client/src/lib.rs`. Shared-group names identify assigned groups at a log sequence. The existing `names_keys` module concerns the separate user-visible names mechanism.
 
-**Interface** — `RestorePlan::prepare(state: &pb::ClientState) -> RestorePlan` yields the effective reader replay start and a shared-group naming action. The action distinguishes per-channel mode, shared mode with no checkpoint at zero, a saved map at the effective nonzero sequence, and a fetch at that sequence. `GroupNames` owns the saved map until replay reaches its checkpoint, the pending sequence, and naming retry bookkeeping. Engine still owns the tracker, assignment, log replay, request handling, and the resume-fetch action.
+**Interface** — `RestorePlan::prepare(state: &pb::ClientState) -> RestorePlan` yields the effective reader replay start and a shared-group naming action. The action distinguishes per-channel mode, shared mode with a zero replay limit and an optional first-read checkpoint, a saved map at the effective nonzero sequence, and a fetch at the sequence where the tracker starts. `GroupNames` owns the saved map until replay reaches its checkpoint, the pending sequence, and naming retry bookkeeping. Engine still owns the tracker, assignment, log replay, request handling, and the resume-fetch action.
 
-- [ ] Extend `a_restore_uses_shared_group_names_from_where_reader_history_begins`. Keep the current and older-snapshot cases. In the older-snapshot path, check the emitted `GetGroups` sequence through Engine on sign-in, feed the matching reply, and verify the restored group, early reader history, and successful continuation of log replay. Add a case with a mismatched returned map that leaves the checkpoint unresolved and does not advance replay.
-- [ ] Add preparation tests for per-channel mode, a zero replay start, a usable saved checkpoint, a missing checkpoint, and a saved checkpoint later than the effective start. Use the same validity checks for saved channel-key history as `replay_stays_from` and cover a malformed saved history record that should not move the start.
-- [ ] Compute the replay start once from `replay_from` and `channel_stays`. Use a saved map only at the computed checkpoint and retain the runtime check that it names exactly the reconstructed groups. If the saved map is missing, stale, or fails validation, request names for the effective checkpoint when signed in. Preserve zero-start replay and the current reject and retry behavior.
-- [ ] Wire restore in dependency order. Prepare from the decoded snapshot. Initialize the tracker, assignment mode and naming checkpoint. Load prerequisites currently required before replay, including keys waiting to be learned and device store data. Replay the governance log through Engine, applying or requesting names at the reader checkpoint. Restore the existing post-replay state and load saved groups and key history with their current checks. Keep the same protobuf fields and write the saved names checkpoint at the reader-history start.
-- [ ] Run `cargo test -p moose-client`, the release checks, and the Task 1 measurements. Record both the change from main and the change from calls.
+- [x] Extend `a_restore_uses_shared_group_names_from_where_reader_history_begins`. Keep the current and older-snapshot cases. In the older-snapshot path, check the emitted `GetGroups` sequence through Engine on sign-in, feed the matching reply, and verify the restored group, early reader history, and successful continuation of log replay. Add a case with a mismatched returned map that leaves the checkpoint unresolved and does not advance replay.
+- [x] Add preparation tests for per-channel mode, a zero replay start, a usable saved checkpoint, a missing checkpoint, and a saved checkpoint later than the effective start. Use the same validity checks for saved channel-key history as `replay_stays_from` and cover a malformed saved history record that should not move the start.
+- [x] Compute the replay start once from `replay_from` and `channel_stays`. Use a saved map only at the computed checkpoint and retain the runtime check that it names exactly the reconstructed groups. If the saved map is missing, stale, or fails validation, request names for the effective checkpoint when signed in. Preserve zero-start replay and the current reject and retry behavior.
+- [x] Wire restore in dependency order. Prepare from the decoded snapshot. Initialize the tracker, assignment mode and naming checkpoint. Load prerequisites currently required before replay, including keys waiting to be learned and device store data. Replay the governance log through Engine, applying or requesting names at the reader checkpoint. Restore the existing post-replay state and load saved groups and key history with their current checks. Keep the same protobuf fields and write the saved names checkpoint at the reader-history start.
+- [x] Run `cargo test -p moose-client` and repeat the Task 1 measurements. Record both the change from main and the change from calls.
+- [ ] Run the full release checks in the release environment.
+
+### Task 3 implementation notes
+
+- `crates/client/src/restore.rs` computes the earliest sequence required by valid saved channel-key history and selects the naming input before Engine replays the log. A zero replay limit can still have a saved names map at the first entry listing the device. The tracker reports that actual sequence during replay, and the map is accepted only if it matches there.
+- `crates/client/src/group_names.rs` owns the saved map, pending checkpoint, retry state, and snapshot encoding for shared-group assignments. Engine owns the tracker and assignment, sends `GetGroups`, and resumes fetching entries after the module accepts a reply. A mismatched map leaves the checkpoint pending and reports the existing error.
+- The older-snapshot assembly test passed on the original boundary before extraction. It now signs in with real Engine frames, checks the requested sequence, verifies replay stays paused with a mismatched reply, and confirms a matching reply resumes replay with the saved group and earlier reader history. A separate assembly test covers zero-limit snapshots with a saved nonzero naming checkpoint.
+- The full client suite passed 615 tests with 3 ignored. Five server integration tests for group naming and restore passed. Workspace formatting, workspace Clippy, WASM Clippy, and the production web build passed. Full release validation still needs a release environment because of the WSL2 blocker recorded during Task 2.
+
+#### Names trial measurements
+
+Same WSL2 machine, tools, and inputs as Task 1. Each sample reported 4,002 entries.
+
+| Sample | `joined_ms` | `restored_ms` |
+| --- | ---: | ---: |
+| 1 | 760 | 769 |
+| 2 | 760 | 761 |
+| 3 | 767 | 759 |
+| 4 | 751 | 742 |
+| 5 | 739 | 778 |
+| **Median** | **760** | **761** |
+| Change from main | +41 | +46 |
+| Change from calls | +39 | +42 |
+
+A same-session control rebuilt the calls revision and then repeated the names benchmark. Calls also ran slower than its earlier baseline in this session.
+
+| Sample | Calls joined (ms) | Calls restored (ms) | Names joined (ms) | Names restored (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 758 | 744 | 759 | 764 |
+| 2 | 748 | 727 | 772 | 747 |
+| 3 | 721 | 747 | 761 | 740 |
+| 4 | 729 | 739 | 734 | 751 |
+| 5 | 747 | 739 | 736 | 743 |
+| **Median** | **747** | **739** | **759** | **747** |
+| Names change from same-session calls control | | | +12 | +8 |
+
+Production asset `moose_wasm_bg-BMop6E3L.wasm` and compressed copies verified by the build.
+
+| Variant | Bytes | Change from main | Change from calls |
+| --- | ---: | ---: | ---: |
+| Raw | 7,205,840 | +2,761 | +397 |
+| Brotli | 1,443,840 | +1,854 | +74 |
+| gzip | 2,131,735 | +2,082 | +103 |
 
 ## Task 4 — Decide whether to adopt the common trait
 
