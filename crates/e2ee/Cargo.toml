@@ -1,0 +1,29 @@
+[package]
+name = "moose-e2ee"
+description = "Moose client MLS device and group state"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+spoiling = ["moose-core/spoiling"]
+
+[dependencies]
+moose-core.workspace = true
+moose-proto.workspace = true
+chacha20poly1305.workspace = true
+hkdf.workspace = true
+openmls.workspace = true
+openmls_libcrux_crypto.workspace = true
+openmls_traits.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+moose-core = { workspace = true, features = ["spoiling"] }

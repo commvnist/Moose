@@ -32,10 +32,10 @@ use moose_core::community::{
     ChannelKind, Community, FAILOVER_AFTER_SECONDS, Given, Id, JoinPolicy, MESSAGE_TIMER,
     Verification, entry_hash,
 };
-use moose_core::encryption::{Opened, message_ref};
 use moose_core::keys::{PublicKey, random_bytes};
 use moose_core::names::{OTHER_PLACEHOLDER, PLACEHOLDER};
 use moose_core::permissions::Permissions;
+use moose_e2ee::encryption::{Opened, message_ref};
 use moose_proto::Message as _;
 use moose_proto::v1::{
     self as pb, DeletedByAuthor, FailoverEnd, GoneMessage as Gone, SentAgain, SentBefore, Signed,
@@ -4701,7 +4701,7 @@ mod tests {
     fn has_a_group(r: &mut Read, channel: Id) {
         let slot = r.e.slots.entry(channel).or_default();
         if slot.group.is_none() {
-            let head = moose_core::encryption::Head {
+            let head = moose_e2ee::encryption::Head {
                 sequence: 1,
                 hash: [0; 32],
             };
@@ -9934,7 +9934,7 @@ mod tests {
         for (how, differs) in [(0, false), (1, false), (2, false), (0, true)] {
             let (mut r, admin, _) = with_an_admin();
             let (slot, by) = (r.channel, admin.public());
-            let head = moose_core::encryption::Head {
+            let head = moose_e2ee::encryption::Head {
                 sequence: r.log().head_sequence,
                 hash: r.log().head_hash,
             };
@@ -10585,7 +10585,7 @@ mod tests {
             let channels = [r.channel, r.log().head_sequence];
             (r.e.signed_in, r.e.member) = (true, true);
             // At the log's head: else nothing is opened as it comes.
-            let head = moose_core::encryption::Head::of(r.log());
+            let head = moose_e2ee::encryption::Head::of(r.log());
             for channel in channels {
                 let group = r.e.device.create_group(channel, 0, head).unwrap();
                 r.e.slots.entry(channel).or_default().group = Some(group);

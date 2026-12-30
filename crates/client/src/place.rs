@@ -347,7 +347,7 @@ impl OutAt {
     pub(crate) fn of(commit: &pb::GroupCommit) -> Self {
         Self {
             epoch: commit.epoch,
-            hash: moose_core::encryption::envelope_hash(&commit.commit),
+            hash: moose_e2ee::encryption::envelope_hash(&commit.commit),
         }
     }
 
@@ -541,7 +541,7 @@ impl Engine {
             return SENDERS_TURN_MS + random_below(START_TURNS_MS);
         };
         let (me, device) = (self.identity(), self.device.device_key());
-        let order = |key: &PublicKey| moose_core::encryption::committer_order(slot, at, key);
+        let order = |key: &PublicKey| moose_e2ee::encryption::committer_order(slot, at, key);
         let online =
             |who: &PublicKey| !self.presence_known || *who == me || self.online.contains(who);
         let channels = self.slot_channels(slot);
@@ -1041,7 +1041,7 @@ impl Engine {
     /// clock: they count only where the server's says the same. That is known to
     /// a few seconds, and an adder's clock may be off as well, but a server
     /// hands out no package that begins less than ten minutes before
-    /// ([`CLOCKS_OFF`](moose_core::encryption::CLOCKS_OFF)), and none that
+    /// ([`CLOCKS_OFF`](moose_e2ee::encryption::CLOCKS_OFF)), and none that
     /// doesn't see to it says who sent a change.
     pub(crate) fn is_their_doing(&self, e: &EncryptionError) -> bool {
         let server_now = self.server_clock.at(self.now);
@@ -1072,7 +1072,7 @@ impl Engine {
     /// takes that is off by less than a day.
     pub(crate) fn could_be_added(&self) -> bool {
         let server_now = self.server_clock.at(self.now);
-        let lasts = moose_core::encryption::PACKAGE_VALID_FOR + PACKAGES_SETTLED;
+        let lasts = moose_e2ee::encryption::PACKAGE_VALID_FOR + PACKAGES_SETTLED;
         self.clocks_agree()
             && self.packages_dated.is_some_and(|(from, until)| {
                 from.saturating_add(PACKAGES_SETTLED) <= server_now
@@ -1679,7 +1679,7 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         group.merge_own_commit(device).unwrap();
-        let hint = moose_core::encryption::commit_head_hint(&commit.commit);
+        let hint = moose_e2ee::encryption::commit_head_hint(&commit.commit);
         let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
         let mut groups = them.map(|o| {
             o.join_at(&welcome, &tree, hint, |_| Ok(readers.clone()))
@@ -1777,7 +1777,7 @@ pub(crate) mod tests {
             .unwrap();
         group.merge_own_commit(device).unwrap();
         r.e.slots.entry(channel).or_default().group = Some(group);
-        let hint = moose_core::encryption::commit_head_hint(&commit.commit);
+        let hint = moose_e2ee::encryption::commit_head_hint(&commit.commit);
         let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
         let theirs = &them[1].device;
         let theirs = theirs.join_at(&welcome, &tree, hint, |_| Ok(readers.clone()));
@@ -2240,7 +2240,7 @@ pub(crate) mod tests {
             }
             r.e.pump();
             r.requests();
-            let renew = moose_core::encryption::Renew {
+            let renew = moose_e2ee::encryption::Renew {
                 if_added: [asker].into(),
                 ..Default::default()
             };
@@ -2389,7 +2389,7 @@ pub(crate) mod tests {
         };
         let commit = |epoch: u64, start: u64, has_welcome: bool| {
             let mut commit = vec![0, 1, 0, 2, 16];
-            commit.extend(moose_core::encryption::group_id(channel, start));
+            commit.extend(moose_e2ee::encryption::group_id(channel, start));
             commit.extend((epoch - start).to_be_bytes());
             commit.extend([3, 0, 0, 0]);
             pb::GroupCommit {
@@ -2454,7 +2454,7 @@ pub(crate) mod tests {
             let slot = r.e.slots.entry(channel).or_default();
             (slot.group, slot.busy) = (Some(group), true);
             let mut commit = vec![0, 1, 0, 2, 16];
-            commit.extend(moose_core::encryption::group_id(channel, epoch));
+            commit.extend(moose_e2ee::encryption::group_id(channel, epoch));
             commit.extend(0u64.to_be_bytes());
             commit.extend([3, 0, 0, 0]);
             let page = pb::Commits {
@@ -2545,7 +2545,7 @@ pub(crate) mod tests {
             slot.no_welcome.clear();
             let commit = |at: u64, start: u64, by: PublicKey| {
                 let mut commit = vec![0, 1, 0, 2, 16];
-                commit.extend(moose_core::encryption::group_id(channel, start));
+                commit.extend(moose_e2ee::encryption::group_id(channel, start));
                 commit.extend((at - start).to_be_bytes());
                 commit.extend([3, 0, 0, 0]);
                 pb::GroupCommit {
@@ -2747,7 +2747,7 @@ pub(crate) mod tests {
         let (mut r, _) = four();
         let of = |e: &Engine| {
             let package = e.device.last_resort_key_package().unwrap();
-            moose_core::encryption::key_package_ref(&package).unwrap()
+            moose_e2ee::encryption::key_package_ref(&package).unwrap()
         };
         // Packages are dated by the real time.
         let real = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -2794,7 +2794,7 @@ pub(crate) mod tests {
     fn no_clock_a_little_off_complains_of_a_package_the_server_handed_out() {
         let (mut r, _) = four();
         let server = r.e.now;
-        let margin = moose_core::encryption::CLOCKS_OFF;
+        let margin = moose_e2ee::encryption::CLOCKS_OFF;
         for off in [0i64, 1, 2, 30, 200, 270] {
             for off in [off, -off] {
                 for late in [0, 1, 30] {

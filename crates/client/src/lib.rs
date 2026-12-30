@@ -22,6 +22,8 @@ mod called;
 pub use called::{Called, Last};
 mod catch_up;
 mod failed;
+mod group_names;
+use group_names::{GroupNames, RETRY_MAX_MS as NAMES_RETRY_MAX_MS};
 mod lacking;
 mod leaving;
 mod lost;
@@ -34,6 +36,7 @@ mod place;
 mod placement;
 mod renewing;
 pub use renewing::RENEWED;
+mod restore;
 mod restored;
 pub mod rich;
 mod sealed;
@@ -78,16 +81,16 @@ use moose_core::community::{
     Community, Effect, EntryError, Given, Id, entry_hash, sign_entry, sign_entry_with,
 };
 use moose_core::deletion::{self, MAX_DELETIONS};
-use moose_core::encryption::{
-    Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
-    KeyringSecret, LeavingChannel, Opened, ReaderTracker, Readers, WelcomedNamesKeys, commit_frame,
-    group_id, parse_group_id,
-};
 use moose_core::identity::Document;
 use moose_core::keys::{PublicKey, Purpose, SigningKey};
 use moose_core::names::{self, KeyId, NamesKey, NamesKeys};
 use moose_core::permissions::Permissions;
 use moose_core::tokens::Class;
+use moose_e2ee::encryption::{
+    Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
+    KeyringSecret, LeavingChannel, Opened, ReaderTracker, Readers, WelcomedNamesKeys, commit_frame,
+    group_id, parse_group_id,
+};
 use moose_proto::COMMIT_PART_BYTES;
 use moose_proto::Message as _;
 use moose_proto::v1::{
@@ -95,17 +98,10 @@ use moose_proto::v1::{
     response::Result as Reply, server_frame::Frame,
 };
 
-/// Half the pause (ms) before asking again for the groups' names after the
-/// first refusal (2 s); the pause doubles with each refusal in a row, up to
-/// NAMES_RETRY_MAX_MS.
-const NAMES_RETRY_MS: u64 = 1_000;
-const NAMES_RETRY_MAX_MS: u64 = 60_000;
 /// How long what was written waits for the log to list this device before the
 /// person is told, and what they are told.
 const UNLISTED_MS: u64 = 3_600_000;
 const UNLISTED: &str = "What you wrote is waiting: another of your devices changed your account's list of devices, and this one isn't on it here yet. It is sent by itself once it is. If this lasts, look at your devices in the settings.";
-/// Refusals in a row after which the person is told.
-const NAMES_TOLD_AFTER: u32 = 3;
 /// Key packages published at a time; a device keeps up to 100 on the
 /// server, and each add to a channel group takes one.
 const KEY_PACKAGES: usize = 10;
@@ -324,7 +320,7 @@ impl Candidate {
         Some(Self {
             epoch: commit.epoch,
             group,
-            head: moose_core::encryption::commit_head_hint(&commit.commit),
+            head: moose_e2ee::encryption::commit_head_hint(&commit.commit),
             sent_by: PublicKey::from_bytes(&commit.sent_by).ok(),
             logged: commit.head_sequence,
         })
@@ -973,7 +969,7 @@ impl Message {
             sent_at: at.sent_at,
             server_time: at.server_time,
             disappears_after: timer::counted(at.disappears_after),
-            reference: moose_core::encryption::message_ref(&at.sender, &at.nonce),
+            reference: moose_e2ee::encryption::message_ref(&at.sender, &at.nonce),
             kind: shown.kind,
             text: shown.text,
             attachments: shown.attachments,
@@ -1212,16 +1208,7 @@ enum Pending {
         answer: Box<pb::Content>,
         unclaimed: bool,
     },
-    CallToken {
-        channel: Id,
-    },
-    CallPresence,
-    CallKeys {
-        channel: Id,
-    },
-    /// Any of these of a call that this device left meanwhile: the answer isn't
-    /// one to the call it may be in there by now.
-    CallGone,
+    Call(call::PendingCall),
     Upload {
         handle: u64,
         /// The file, where it was paid for with tokens.
@@ -1262,18 +1249,6 @@ enum Pending {
     /// Send tokens (decision record 0006); the blinded inputs wait in
     /// [`sealed::Sealing`].
     Tokens,
-}
-
-impl Pending {
-    fn is_call(&self) -> bool {
-        matches!(
-            self,
-            Pending::CallToken { .. }
-                | Pending::CallPresence
-                | Pending::CallKeys { .. }
-                | Pending::CallGone
-        )
-    }
 }
 
 /// A page of a group's commits, part of which may be read already.
@@ -1736,10 +1711,10 @@ struct FirstOpening {
 }
 
 impl FirstOpening {
-    fn of(o: &moose_core::encryption::Opened, id: u64, stay: u64) -> Self {
+    fn of(o: &moose_e2ee::encryption::Opened, id: u64, stay: u64) -> Self {
         Self {
             id,
-            reference: Some(moose_core::encryption::message_ref(&o.identity, &o.nonce)),
+            reference: Some(moose_e2ee::encryption::message_ref(&o.identity, &o.nonce)),
             since: stay,
             last: stay,
         }
@@ -1977,7 +1952,7 @@ pub struct Engine {
     profile_key: Vec<u8>,
     device: Device,
     /// The calls this device is in, of which nothing reaches saved state.
-    calls: BTreeMap<Id, call::Call>,
+    calls: call::Calls,
     server_name: String,
     /// The log this engine follows: 0 is the server's community, any
     /// other a conversation hosted beside it. Only space 0's engine signs
@@ -2104,16 +2079,7 @@ pub struct Engine {
     tracker: ReaderTracker,
     /// Each text channel's group, as the log replays.
     assignment: Assignment,
-    /// With shared groups, part way through the log: the sequence where
-    /// the tracker started, whose groups' names the server is asked for.
-    /// Entries after it wait until the names come.
-    naming: Option<u64>,
-    /// Names kept by a snapshot for the groups standing at a sequence.
-    saved_names: Option<(u64, BTreeMap<Id, BTreeSet<Id>>)>,
-    /// Requests for the groups' names refused in a row, and when (ms) to
-    /// ask again.
-    names_refused: u32,
-    names_retry_at: Option<u64>,
+    group_names: GroupNames,
     /// Whether this device relays webhook posts it may relay.
     relays: bool,
     /// Webhook posts are being asked for; another ask waits for the answer.
@@ -2341,15 +2307,6 @@ fn goes_by_relay(request: &Request) -> bool {
     )
 }
 
-/// Key sharing also needs the readers under the heads of older channel keys.
-fn replay_stays_from(from: u64, stays: &[pb::ChannelStay]) -> u64 {
-    stays
-        .iter()
-        .flat_map(|channel| &channel.stood)
-        .filter(|stood| stood.keys.len() >= 32 && stood.head_hash.len() == 32)
-        .fold(from, |from, stood| from.min(stood.head))
-}
-
 impl Engine {
     /// An engine for this device on `server_name` (the domain it connects
     /// to), set to `intent`.
@@ -2364,7 +2321,7 @@ impl Engine {
             keys,
             profile_key: Vec::new(),
             device,
-            calls: BTreeMap::new(),
+            calls: call::Calls::default(),
             server_name: server_name.to_owned(),
             reading: None,
             relaying: false,
@@ -2419,10 +2376,7 @@ impl Engine {
             // joining a long log skips the work before it is listed.
             tracker: ReaderTracker::with_history().waiting_for(identity, device_key, 0),
             assignment: Assignment::new(GroupMode::PerChannel),
-            naming: None,
-            saved_names: None,
-            names_refused: 0,
-            names_retry_at: None,
+            group_names: GroupNames::default(),
             relays: true,
             asking_posts: false,
             posts_wait_for_log: false,
@@ -3359,7 +3313,7 @@ impl Engine {
             })
             .collect();
         let channel_stays = self.stays_saved();
-        let replay_from = replay_stays_from(self.replay_from(), &channel_stays);
+        let replay_from = restore::replay_stays_from(self.replay_from(), &channel_stays);
         // A restored engine starts working out readers at `replay_from`,
         // and takes these names for the groups it finds there; where that is
         // 0, at the entry that first let this device read.
@@ -3368,15 +3322,8 @@ impl Engine {
         } else {
             self.tracker.reads_from(&self.device.device_key())
         };
-        let names: Vec<pb::GroupNames> = if self.shared() && self.naming.is_none() && names_at > 0 {
-            self.assignment
-                .names_at(names_at)
-                .into_iter()
-                .map(|(group, channels)| pb::GroupNames {
-                    group,
-                    channels: channels.into_iter().collect(),
-                })
-                .collect()
+        let names = if self.shared() {
+            self.group_names.snapshot(&self.assignment, names_at)
         } else {
             Vec::new()
         };
@@ -3541,6 +3488,7 @@ impl Engine {
     /// before this device was a member restores as a non-member.
     pub fn restore(state: &[u8], server_name: &str) -> Result<Self, ClientError> {
         let mut state = pb::ClientState::decode(state).map_err(|_| ClientError::Malformed)?;
+        let plan = restore::RestorePlan::prepare(&state);
         let unsettled = pb::ClientState {
             unsettled: state.unsettled.take(),
             times_read_anew: state.times_read_anew,
@@ -3568,20 +3516,14 @@ impl Engine {
         engine.tracker = ReaderTracker::with_history().waiting_for(
             engine.identity(),
             engine.device.device_key(),
-            replay_stays_from(state.replay_from, &state.channel_stays),
+            plan.replay_from,
         );
         engine.space = state.space;
-        if state.shared_groups {
+        if let Some(group_names) = plan.naming.shared() {
             engine.assignment = Assignment::new(GroupMode::Shared);
-            if state.names_at > 0 {
-                let names = state
-                    .names
-                    .iter()
-                    .map(|g| (g.group, g.channels.iter().copied().collect()))
-                    .collect();
-                engine.saved_names = Some((state.names_at, names));
-            }
+            engine.group_names = group_names;
         }
+        // Load the state that take_entry consults before replaying the log.
         if !state.pinned_root.is_empty() {
             let root = state
                 .pinned_root
@@ -3612,6 +3554,7 @@ impl Engine {
         }
         let me = engine.identity();
         (engine.openings).replayed(engine.community.as_ref(), &me);
+        // Restore the remaining state against the replayed community.
         engine.fetching_entries = false;
         engine.statuses_were_seen(&state.statuses_seen);
         engine.restore_unanswered(state.unanswered);
@@ -3689,7 +3632,7 @@ impl Engine {
         // comes into it again as one that a group went on without.
         let load = |name: Id,
                     start: u64,
-                    carried: Vec<moose_core::encryption::CarriedChannel>,
+                    carried: Vec<moose_e2ee::encryption::CarriedChannel>,
                     head: Option<Head>| {
             let id = group_id(name, start);
             match engine.device.load_group(&id, Vec::new(), head) {
@@ -3718,7 +3661,7 @@ impl Engine {
             let head = saved_head(g.head_sequence, &g.head_hash);
             let previous_head = saved_head(g.previous_head_sequence, &g.previous_head_hash);
             let carried = |channels: Vec<pb::CarriedChannel>| {
-                let carried = |c: pb::CarriedChannel| moose_core::encryption::CarriedChannel {
+                let carried = |c: pb::CarriedChannel| moose_e2ee::encryption::CarriedChannel {
                     channel: c.channel,
                     channel_start: c.channel_start,
                     group_start: c.group_start,
@@ -3784,7 +3727,7 @@ impl Engine {
             // Saved before groups were kept apart: the channel's own group,
             // whose epochs are the channel's.
             let load = |start: u64| {
-                let carried = moose_core::encryption::CarriedChannel {
+                let carried = moose_e2ee::encryption::CarriedChannel {
                     channel: g.channel,
                     channel_start: start,
                     group_start: start,
@@ -4679,7 +4622,7 @@ impl Engine {
 
     /// The reference `queued` has as a message of this identity's.
     fn reference_of(&self, queued: &Queued) -> [u8; 16] {
-        moose_core::encryption::message_ref(&self.identity(), &queued.send_id)
+        moose_e2ee::encryption::message_ref(&self.identity(), &queued.send_id)
     }
 
     /// The texts a person wrote here that their servers haven't taken yet,
@@ -5997,7 +5940,7 @@ impl Engine {
             .chain(self.trust_wakeup())
             .chain(self.statuses_wakeup())
             .chain(self.calls_wakeup())
-            .chain(self.names_retry_at)
+            .chain(self.group_names.retry_at())
             .chain(self.posts_at)
             .chain(self.carries_at)
             .chain(self.unlisted_at.filter(|&at| at != 0))
@@ -6032,8 +5975,7 @@ impl Engine {
             self.ask_posts();
         }
         self.calls_tick();
-        if self.names_retry_at.is_some_and(|at| self.now_ms >= at) {
-            self.names_retry_at = None;
+        if self.group_names.retry_due(self.now_ms) {
             self.ask_names();
         }
         self.telling_tick();
@@ -6188,7 +6130,7 @@ impl Engine {
                             // meanwhile, and this one says for how long.
                             && !(e.wait_ms > 0 && matches!(pending, Pending::Commit { .. }))
                             // There may be newer keys by then.
-                            && !matches!(pending, Pending::CallKeys { .. })
+                            && !matches!(pending, Pending::Call(call::PendingCall::Keys { .. }))
                             && !self.slowed(&pending, &e)
                             // Every other change would wait behind it.
                             && !carries_lost(&pending)
@@ -6573,10 +6515,28 @@ impl Engine {
     }
 
     fn answered(&mut self, pending: Pending, reply: Reply) -> Result<(), ClientError> {
-        if pending.is_call() {
-            return self.call_answered(pending, reply);
-        }
         match (pending, reply) {
+            (Pending::Call(pending), reply) => {
+                use call::{CallReply, PendingCall};
+                let reply = match (pending, reply) {
+                    (PendingCall::Token { channel }, Reply::VoiceToken(token)) => {
+                        CallReply::Token { channel, token }
+                    }
+                    (PendingCall::Token { channel }, Reply::CallTicket(issued)) => {
+                        CallReply::Ticket {
+                            channel,
+                            via: issued.via,
+                            ticket: issued.ticket.ok_or(ClientError::Malformed)?,
+                        }
+                    }
+                    (PendingCall::Keys { channel }, Reply::CallKeysSent(sent)) => {
+                        CallReply::Keys { channel, sent }
+                    }
+                    (PendingCall::Presence, Reply::Ok(_)) | (PendingCall::Gone, _) => return Ok(()),
+                    _ => return Err(ClientError::Malformed),
+                };
+                self.call_reply(reply);
+            }
             (Pending::Auth, Reply::Ready(ready)) => self.ready(ready),
             (Pending::MoveSpace { from, space }, Reply::MoveState(m)) => {
                 let stage = match pb::move_state::State::try_from(m.state) {
@@ -7462,10 +7422,13 @@ impl Engine {
                 s.turn_at = Some(self.now_ms + CLAIMS_AGAIN_MS);
                 self.idle(slot);
             }
-            p @ (Pending::CallToken { .. }
-            | Pending::CallPresence
-            | Pending::CallKeys { .. }
-            | Pending::CallGone) => return self.call_failed(p, e),
+            Pending::Call(call::PendingCall::Presence | call::PendingCall::Gone) => {}
+            Pending::Call(call::PendingCall::Token { channel }) => {
+                self.call_reply(call::CallReply::JoinRefused { channel, error: e })
+            }
+            Pending::Call(call::PendingCall::Keys { channel }) => {
+                self.call_reply(call::CallReply::KeysRefused { channel, error: e })
+            }
             // It may have been ordered all the same: the group's commits say,
             // as after a lost connection.
             Pending::Commit { slot }
@@ -7762,12 +7725,7 @@ impl Engine {
             // doubles with each refusal (a process behind another's head
             // refuses a sequence past its own).
             Pending::Groups => {
-                self.names_refused = self.names_refused.saturating_add(1);
-                let wait = NAMES_RETRY_MS
-                    .saturating_mul(1 << self.names_refused.min(6))
-                    .min(NAMES_RETRY_MAX_MS);
-                self.names_retry_at = Some(self.now_ms + wait);
-                if self.names_refused == NAMES_TOLD_AFTER {
+                if self.group_names.refused(self.now_ms) {
                     self.fail(
                         None,
                         format!("This server hasn't said how this community's encryption is grouped, so nothing new shows yet ({}). Trying again.", e.message),
@@ -7958,7 +7916,7 @@ impl Engine {
             self.fetch_entries();
             // A pause left from before the connection dropped would ask a
             // second time.
-            self.names_retry_at = None;
+            self.group_names.signed_in();
             self.ask_names();
             self.asking_posts = false;
             self.posts_wait_for_log = true;
@@ -8190,7 +8148,7 @@ impl Engine {
             || self.fetching_entries
             || self.giving_back()
             || self.log_differs()
-            || self.naming.is_some()
+            || self.group_names.pending().is_some()
             || self.unanswered.is_some()
             || (self.is_reading() && !self.changes.is_empty())
         {
@@ -8442,7 +8400,7 @@ impl Engine {
             return self.fetch_entries();
         }
         // Fetched again once the groups have their names.
-        if behind && self.naming.is_some() {
+        if behind && self.group_names.pending().is_some() {
             return;
         }
         if let Some(side) = self.pending_side.take()
@@ -9179,7 +9137,7 @@ impl Engine {
     /// Returns the channels whose readers it changed.
     fn take_entry(&mut self, entry: &Signed) -> Vec<Id> {
         // Set aside until the groups' names come, then fetched again.
-        if self.naming.is_some() {
+        if self.group_names.pending().is_some() {
             return Vec::new();
         }
         let sequence = self.log.len() as u64;
@@ -9699,7 +9657,7 @@ impl Engine {
         if !self.shared() {
             return Some(channel);
         }
-        if self.naming.is_some() {
+        if self.group_names.pending().is_some() {
             return None;
         }
         self.assignment.group_of(channel)
@@ -9711,7 +9669,7 @@ impl Engine {
         if !self.shared() {
             return vec![slot];
         }
-        if self.naming.is_some() {
+        if self.group_names.pending().is_some() {
             return Vec::new();
         }
         self.assignment
@@ -10288,7 +10246,7 @@ impl Engine {
             Some(r) => TURN_WAIT_MS + TURN_STEP_MS * r as u64,
             None => {
                 let order =
-                    |d: &PublicKey| moose_core::encryption::committer_order(slot, newest, d);
+                    |d: &PublicKey| moose_e2ee::encryption::committer_order(slot, newest, d);
                 let mine = order(&me);
                 let before = |d: &&PublicKey| order(d) < mine;
                 if own {
@@ -10803,7 +10761,7 @@ impl Engine {
             return Vec::new();
         };
         let ordered = s.group.as_ref().filter(|_| !s.unordered);
-        let Some(group) = ordered.filter(|_| self.naming.is_none()) else {
+        let Some(group) = ordered.filter(|_| self.group_names.pending().is_none()) else {
             return Vec::new();
         };
         let head = group.head().map_or(0, |h| h.sequence);
@@ -11144,7 +11102,7 @@ impl Engine {
             .unwrap_or_else(|| self.lead(slot));
         let request_group = self.request_group(slot);
         let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
-        let renew = group.map(|g| moose_core::encryption::Renew {
+        let renew = group.map(|g| moose_e2ee::encryption::Renew {
             regardless: self.returned(g, readers),
             if_added: self.asked_anew(slot, g),
         });
@@ -11167,8 +11125,8 @@ impl Engine {
             && s.unordered
             && group.start() > 0
             && (claims.values().flatten()).any(|p| match ahead {
-                Some(_) => moose_core::encryption::addable_by(p, server_now),
-                None => moose_core::encryption::is_misdated(p),
+                Some(_) => moose_e2ee::encryption::addable_by(p, server_now),
+                None => moose_e2ee::encryption::is_misdated(p),
             })
         {
             let wait = match (ahead, s.time_unheard) {
@@ -11579,7 +11537,7 @@ impl Engine {
             // member's own.
             Outgoing::Text(text) if text.deletes.is_empty() && !text.is_post() => {
                 let me = &self.keys.identity;
-                let own = moose_core::encryption::message_ref(&me.public(), &text.send_id);
+                let own = moose_e2ee::encryption::message_ref(&me.public(), &text.send_id);
                 let secret = deletion::secret(me, &own);
                 (deletion::tag(&secret).to_vec(), vec![])
             }
@@ -11646,7 +11604,7 @@ impl Engine {
             }
             Err(e) => return Err(e.into()),
         };
-        let hash = moose_core::encryption::envelope_hash(&envelope);
+        let hash = moose_e2ee::encryption::envelope_hash(&envelope);
         // One too long for the tokens held goes signed in.
         let count = moose_core::tokens::tokens_for_message(envelope.len());
         let payment = seal.and_then(|class| self.pay(channel, class, count));
@@ -11779,13 +11737,7 @@ impl Engine {
     /// names of its own: they are renamed by the names saved at that entry,
     /// else by the server's.
     fn name_groups(&mut self, sequence: u64) {
-        if let Some((at, names)) = self.saved_names.take()
-            && at == sequence
-            && self.assignment.rename(&names).is_ok()
-        {
-            return;
-        }
-        self.naming = Some(sequence);
+        self.group_names.start(sequence, &mut self.assignment);
         self.ask_names();
     }
 
@@ -11793,7 +11745,7 @@ impl Engine {
         if !self.signed_in {
             return;
         }
-        if let Some(at) = self.naming {
+        if let Some(at) = self.group_names.pending() {
             self.request(Pending::Groups, Request::GetGroups(pb::GetGroups { at }));
         }
     }
@@ -11801,23 +11753,14 @@ impl Engine {
     /// The server's names for the groups standing where the tracker
     /// started: taken only if they name exactly this device's own groups.
     fn named(&mut self, groups: pb::Groups) {
-        if self.naming.is_none() {
-            return;
-        }
-        let names: BTreeMap<Id, BTreeSet<Id>> = groups
-            .groups
-            .into_iter()
-            .map(|g| (g.group, g.channels.into_iter().collect()))
-            .collect();
-        if self.assignment.rename(&names).is_err() {
-            return self.fail(
+        match self.group_names.accept(groups, &mut self.assignment) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(_) => return self.fail(
                 None,
                 "This server named the channels' encryption groups wrongly, so nothing more is read here. Reconnect later, or ask the server's owner.",
-            );
+            ),
         }
-        self.naming = None;
-        self.names_refused = 0;
-        self.names_retry_at = None;
         // Entries after the one named were set aside; they come again.
         self.fetch_entries();
         for channel in self.text_channel_ids() {
@@ -11850,8 +11793,7 @@ impl Engine {
         self.names_keys_named = 0;
         self.tracker = ReaderTracker::with_history();
         self.assignment = Assignment::new(mode);
-        self.naming = None;
-        self.saved_names = None;
+        self.group_names.reset_checkpoint();
         self.openings.replay();
         for entry in &log {
             let _ = self.take_entry(entry);
@@ -12714,7 +12656,7 @@ impl Engine {
     fn forget_sent(&mut self, channel: Id, reference: &[u8; 16]) -> bool {
         let me = self.identity();
         let named =
-            |send_id: &[u8; 16]| moose_core::encryption::message_ref(&me, send_id) == *reference;
+            |send_id: &[u8; 16]| moose_e2ee::encryption::message_ref(&me, send_id) == *reference;
         self.sent.retain(|t| !named(&t.text.send_id));
         self.drop_queued(channel, |t| named(&t.send_id));
         let edits = |t: &Queued| t.edits().is_some_and(|(_, of)| of == *reference);
@@ -12987,7 +12929,7 @@ pub fn benchmark_join(
     now_ms: &dyn Fn() -> f64,
 ) -> Result<JoinBenchmark, ClientError> {
     let replay = benchmark_engine(members, entries, now_ms)?;
-    let group = moose_core::encryption::benchmark(devices, away, now_ms)?;
+    let group = moose_e2ee::encryption::benchmark(devices, away, now_ms)?;
     let transfer = |bytes: usize| bytes as f64 * 8.0 / (mbit * 1_000_000.0) * 1000.0;
     let [commit, welcome, tree] = group.add_bytes;
     Ok(JoinBenchmark {
@@ -13480,7 +13422,7 @@ mod tests {
         });
         e.receive(&answered(given, refused), e.now_ms).unwrap();
         assert!(e.sending_held(), "the refusal is checked");
-        e.naming = Some(at.0);
+        e.group_names.start(at.0, &mut e.assignment);
         let other = channel_made(&built, at, "other");
         accepted(&mut e, &other);
         let hiding = Event::Notice(Notice::HidingChanges);
@@ -14365,7 +14307,7 @@ mod tests {
         e.requests.insert(
             9,
             (
-                Pending::CallKeys { channel: 1 },
+                Pending::Call(call::PendingCall::Keys { channel: 1 }),
                 Request::SendCallKeys(pb::SendCallKeys::default()),
             ),
         );
@@ -14439,7 +14381,7 @@ mod tests {
         assert_eq!(state.replay_from, early);
         assert_eq!(state.names_at, early);
         let restored = Engine::restore(&bytes, "chat.example").unwrap();
-        assert_eq!(restored.naming, None);
+        assert_eq!(restored.group_names.pending(), None);
         assert_eq!(restored.assignment.names_at(late), late_names);
         assert!(restored.slots[&slot].group.is_some());
 
@@ -14453,9 +14395,7 @@ mod tests {
                 channels: channels.iter().copied().collect(),
             })
             .collect();
-        let mut restored = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
-        assert_eq!(restored.naming, Some(early));
-        restored.named(pb::Groups {
+        let names = pb::Groups {
             groups: early_names
                 .into_iter()
                 .map(|(group, channels)| pb::GroupChannels {
@@ -14463,14 +14403,107 @@ mod tests {
                     channels: channels.into_iter().collect(),
                 })
                 .collect(),
+        };
+        let head = pb::Head {
+            sequence: late,
+            hash: r.log().head_hash.to_vec(),
+            ..Default::default()
+        };
+        let entries = Reply::Entries(pb::Entries {
+            head: Some(head.clone()),
+            entries: state.log[early as usize + 1..].to_vec(),
         });
-        for entry in &state.log[early as usize + 1..] {
-            restored.take_entry(entry);
+        let snapshot = state.encode_to_vec();
+        for wrong_names in [true, false] {
+            let mut restored = Engine::restore(&snapshot, "chat.example").unwrap();
+            assert_eq!(restored.group_names.pending(), Some(early));
+            // What this device would call the groups meanwhile isn't saved.
+            let saved = pb::ClientState::decode(restored.snapshot().as_slice()).unwrap();
+            assert!(saved.names.is_empty() && saved.names_at == 0);
+            let challenge = pb::ServerFrame {
+                space: 0,
+                frame: Some(Frame::Challenge(pb::Challenge {
+                    server_name: "chat.example".into(),
+                    ..Default::default()
+                })),
+            };
+            let now = r.e.now_ms;
+            restored.receive(&challenge.encode_to_vec(), now).unwrap();
+            let auth = asked(&restored.take().0)
+                .into_iter()
+                .find(|(_, request)| matches!(request, Request::Auth(_)))
+                .unwrap()
+                .0;
+            let ready = Reply::Ready(pb::Ready {
+                head: Some(head.clone()),
+                member: true,
+                shared_groups: true,
+                ..Default::default()
+            });
+            restored.receive(&answered(auth, ready), now).unwrap();
+            let requests = asked(&restored.take().0);
+            let naming = requests
+                .iter()
+                .find(|(_, request)| matches!(request, Request::GetGroups(_)))
+                .unwrap();
+            assert!(matches!(naming.1, Request::GetGroups(pb::GetGroups { at }) if at == early));
+            let fetch = requests
+                .iter()
+                .find(|(_, request)| is_fetch(request))
+                .unwrap()
+                .0;
+            restored
+                .receive(&answered(fetch, entries.clone()), now)
+                .unwrap();
+            assert_eq!(restored.log_head(), early);
+
+            let supplied = if wrong_names {
+                pb::Groups::default()
+            } else {
+                names.clone()
+            };
+            restored
+                .receive(&answered(naming.0, Reply::Groups(supplied)), now)
+                .unwrap();
+            if wrong_names {
+                assert_eq!(restored.group_names.pending(), Some(early));
+                assert_eq!(restored.log_head(), early);
+                let (frames, events) = restored.take();
+                assert!(asked(&frames).iter().all(|(_, request)| !is_fetch(request)));
+                assert!(events.iter().any(|event| matches!(
+                    event, Event::Failed { message, .. } if message.contains("groups wrongly")
+                )));
+                continue;
+            }
+            let resumed = asks(&mut restored, is_fetch);
+            restored
+                .receive(&answered(resumed, entries.clone()), restored.now_ms)
+                .unwrap();
+            assert_eq!(restored.group_names.pending(), None);
+            assert_eq!(restored.log_head(), late);
+            assert_eq!(restored.assignment.names_at(late), late_names);
+            assert!(restored.readers_at(r.channel, early).is_some());
+            assert!(restored.slots[&slot].group.is_some());
         }
-        assert_eq!(restored.naming, None);
-        assert_eq!(restored.assignment.names_at(late), late_names);
-        assert!(restored.readers_at(r.channel, early).is_some());
-        assert!(restored.slots[&slot].group.is_some());
+    }
+
+    #[test]
+    fn a_zero_replay_limit_can_keep_names_from_when_the_device_was_first_listed() {
+        let mut r = crate::names_keys::Read::joined();
+        r.e.switch_mode(true).unwrap();
+        let bytes = r.e.snapshot();
+        let state = pb::ClientState::decode(bytes.as_slice()).unwrap();
+        assert_eq!(state.replay_from, 0);
+        assert!(state.names_at > 0);
+        assert!(!state.names.is_empty());
+
+        let restored = Engine::restore(&bytes, "chat.example").unwrap();
+        assert_eq!(restored.group_names.pending(), None);
+        assert_eq!(restored.log_head(), r.e.log_head());
+        assert_eq!(
+            restored.assignment.names_at(state.names_at),
+            r.e.assignment.names_at(state.names_at)
+        );
     }
 
     #[test]
@@ -15952,7 +15985,7 @@ mod tests {
     fn group_names_refused_are_asked_again_after_a_doubling_pause_and_told_on_the_third() {
         let mut e = engine();
         e.signed_in = true;
-        e.naming = Some(7);
+        e.group_names.start(7, &mut e.assignment);
         // Answers the one request sent with a refusal; returns the events.
         let refuse = |e: &mut Engine, at: u64| -> Vec<Event> {
             let (frames, _) = e.take();
@@ -16054,9 +16087,9 @@ mod tests {
         let mut e = engine();
         e.community = Some(conversation);
         let mut issue = |via: &str| {
-            e.calls.entry(2).or_default();
-            e.call_answered(
-                Pending::CallToken { channel: 2 },
+            e.seed_call(2);
+            e.answered(
+                Pending::Call(call::PendingCall::Token { channel: 2 }),
                 Reply::CallTicket(pb::CallTicketIssued {
                     ticket: Some(Signed::default()),
                     via: via.into(),

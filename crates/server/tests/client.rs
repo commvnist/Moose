@@ -4320,7 +4320,7 @@ async fn wedge(server: &TestServer, owner: &Person, channel: u64) -> u64 {
 /// As [`wedge`], for the shared group named `group` that carries
 /// `channel` (0: the channel's own group).
 async fn wedge_group(server: &TestServer, owner: &Person, channel: u64, group: u64) -> u64 {
-    use moose_core::encryption::{Device, Readers};
+    use moose_e2ee::encryption::{Device, Readers};
     let (mut client, _) = Client::login(server, owner).await;
     let epoch = group_epoch(&mut client, channel).await;
     let entries = client.entries().await.unwrap();
@@ -4416,7 +4416,7 @@ async fn a_group_saved_while_its_replacement_is_unordered_is_restored_as_saved()
 
 #[tokio::test]
 async fn a_replacing_group_that_admits_no_one_is_replaced_in_turn() {
-    use moose_core::encryption::{Device, Readers};
+    use moose_e2ee::encryption::{Device, Readers};
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     owner_peer.send(general, "before").await;
     alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
@@ -4883,8 +4883,8 @@ async fn a_device_whose_packages_the_sweep_deleted_reads_again_once_its_member_i
 struct Meddler {
     id: PublicKey,
     raw: Client,
-    device: moose_core::encryption::Device,
-    group: Option<moose_core::encryption::Group>,
+    device: moose_e2ee::encryption::Device,
+    group: Option<moose_e2ee::encryption::Group>,
     /// Whether the groups it starts name an entry that never comes.
     under_nothing: bool,
 }
@@ -4972,7 +4972,7 @@ impl Meddler {
             let Ok(Reply::Welcome(w)) = self.raw.request(Request::GetWelcome(ask)).await else {
                 continue;
             };
-            let hint = moose_core::encryption::commit_head_hint(&c.commit);
+            let hint = moose_e2ee::encryption::commit_head_hint(&c.commit);
             let shared = self
                 .device
                 .join_shared_at(&w.welcome, &w.tree, hint, readers);
@@ -5098,7 +5098,7 @@ impl Meddler {
             let Ok(Reply::Welcome(w)) = self.raw.request(Request::GetWelcome(ask)).await else {
                 continue;
             };
-            let hint = moose_core::encryption::commit_head_hint(&c.commit);
+            let hint = moose_e2ee::encryption::commit_head_hint(&c.commit);
             let joined = self
                 .device
                 .join_shared_at(&w.welcome, &w.tree, hint, readers);
@@ -5117,7 +5117,7 @@ impl Meddler {
         let group = self.group.as_mut().unwrap();
         let epoch = group.epoch();
         let packages = |d: &PublicKey| (*d == victim).then(|| package.to_vec());
-        let renewed = moose_core::encryption::Renew {
+        let renewed = moose_e2ee::encryption::Renew {
             regardless: [victim].into(),
             ..Default::default()
         };
@@ -5169,7 +5169,7 @@ impl Meddler {
             let start = group.start();
             group.uncarry(channel);
             let key = moose_core::keys::random_bytes();
-            let made_up = moose_core::encryption::HeldKey::confirmed(step, key);
+            let made_up = moose_e2ee::encryption::HeldKey::confirmed(step, key);
             group.carry(channel, start, start, vec![made_up]);
             let Ok(mut request) = group.open(&m.envelope) else {
                 continue;
@@ -5211,7 +5211,7 @@ impl Meddler {
     async fn about_keys(
         &mut self,
         channel: u64,
-    ) -> Vec<(pb::StoredMessage, moose_core::encryption::Opened)> {
+    ) -> Vec<(pb::StoredMessage, moose_e2ee::encryption::Opened)> {
         self.follow(channel).await;
         let ask = pb::GetHistory {
             channel,
@@ -5342,7 +5342,7 @@ impl Meddler {
         let entries = self.raw.entries().await.unwrap();
         let readers = readers_at(&entries, channel, entries.len() as u64 - 1);
         let packages = |d: &PublicKey| (*d == victim).then(|| package.clone());
-        let renewed = moose_core::encryption::Renew {
+        let renewed = moose_e2ee::encryption::Renew {
             regardless: [victim].into(),
             ..Default::default()
         };
@@ -5481,7 +5481,7 @@ fn told_broken(peer: &Peer) -> Vec<usize> {
 /// Has the packages that devices make from now on say they were made two days
 /// ago, as those of most devices are older than a day.
 fn packages_of_two_days_ago() {
-    moose_core::encryption::spoiling::PACKAGES_MADE_AGO.set(2 * 86_400);
+    moose_e2ee::encryption::spoiling::PACKAGES_MADE_AGO.set(2 * 86_400);
 }
 
 /// Also in a large group, where nothing else ends it.
@@ -6769,7 +6769,7 @@ async fn copies_of_a_request_are_answered_once_by_an_app_that_connects_later() {
     meddler.renew(general, device, &packages[2], true).await;
     owner_peer.run_for(Duration::from_millis(1500)).await;
     let asked = meddler.about_keys(general).await;
-    let of_owner = |(_, o): &&(pb::StoredMessage, moose_core::encryption::Opened)| {
+    let of_owner = |(_, o): &&(pb::StoredMessage, moose_e2ee::encryption::Opened)| {
         o.device == device && matches!(o.content.kind, Some(pb::content::Kind::KeyringRequest(_)))
     };
     let (request, _) = asked.iter().find(of_owner).expect("asked");
@@ -6906,7 +6906,7 @@ async fn a_text_refused_again_and_again_is_tried_ever_later_until_something_new_
 
 #[tokio::test]
 async fn a_welcome_to_a_group_other_than_the_ordered_commits_is_refused() {
-    use moose_core::encryption::{Device, Readers};
+    use moose_e2ee::encryption::{Device, Readers};
     let (server, owner, mut owner_peer, mut bob_peer, general) = with_bob().await;
     owner_peer.send(general, "before").await;
     alongside(&mut owner_peer, bob_peer.text(general, "before")).await;
@@ -7579,7 +7579,7 @@ async fn a_text_is_shown_only_from_someone_who_was_a_member_then() {
     group.carry(general, group.start(), group.start(), vec![]);
     let group = &*group;
     let now = now_ms() / 1000;
-    let seal = |device: &moose_core::encryption::Device, body: &str| {
+    let seal = |device: &moose_e2ee::encryption::Device, body: &str| {
         let content = pb::Content {
             kind: Some(pb::content::Kind::Text(pb::Text {
                 body: body.into(),
@@ -13702,7 +13702,7 @@ async fn reader_holding(
     server: &TestServer,
     owner_peer: &mut Peer,
     general: u64,
-    keys: Vec<moose_core::encryption::HeldKey>,
+    keys: Vec<moose_e2ee::encryption::HeldKey>,
 ) -> Peer {
     let member = Person::new();
     let mut engine = Engine::new(
@@ -13724,7 +13724,7 @@ async fn a_reader_that_claims_a_request_and_sends_a_wrong_key_does_not_keep_out_
     let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
     // Carol's device holds a wrong key for the epoch of "old", and passes
     // it on as any reader passes on the keys it holds.
-    let wrong = vec![moose_core::encryption::HeldKey::confirmed(
+    let wrong = vec![moose_e2ee::encryption::HeldKey::confirmed(
         old_epoch, [7; 32],
     )];
     let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
@@ -13750,7 +13750,7 @@ async fn a_reader_that_claims_every_request_first_does_not_keep_out_the_right_ke
     let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     owner_peer.send(general, "old").await;
     let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
-    let wrong = vec![moose_core::encryption::HeldKey::confirmed(
+    let wrong = vec![moose_e2ee::encryption::HeldKey::confirmed(
         old_epoch, [7; 32],
     )];
     let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;
@@ -13776,7 +13776,7 @@ async fn a_request_asked_again_after_keys_fail_is_answered_by_two_other_readers_
     let (server, owner, mut owner_peer, general) = set_up_per_channel().await;
     owner_peer.send(general, "old").await;
     let old_epoch = stored_texts(&server, &owner, general).await[0].epoch;
-    let wrong = vec![moose_core::encryption::HeldKey::confirmed(
+    let wrong = vec![moose_e2ee::encryption::HeldKey::confirmed(
         old_epoch, [7; 32],
     )];
     let mut carol_peer = reader_holding(&server, &mut owner_peer, general, wrong).await;

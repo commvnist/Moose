@@ -6,10 +6,10 @@ use moose_client::{
     Engine, Event as Told, Intent, Keys, Lasting, Sending, Source, Status, Wish, rich,
 };
 use moose_core::community::ChannelKind;
-use moose_core::encryption::{GroupMode, HeldKey};
 use moose_core::keys::{Purpose, SigningKey};
 use moose_core::names;
 use moose_core::report;
+use moose_e2ee::encryption::{GroupMode, HeldKey};
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::community_entry::Change;

@@ -22,7 +22,7 @@ fn text(body: &str) -> pb::Content {
     }
 }
 
-fn body(opened: &moose_core::encryption::Opened) -> String {
+fn body(opened: &moose_e2ee::encryption::Opened) -> String {
     match &opened.content.kind {
         Some(pb::content::Kind::Text(t)) => t.body.clone(),
         other => panic!("expected text, got {other:?}"),
@@ -2599,7 +2599,7 @@ async fn a_device_is_given_only_its_own_welcome_entries_and_the_tree() {
     assert_ne!(alice_welcome.welcome, carol_welcome.welcome);
     // Each joins by its own copy; Alice's copy opens nothing for Carol.
     let at = |_| Ok(readers.clone());
-    let hint = moose_core::encryption::commit_head_hint(&sent.commit);
+    let hint = moose_e2ee::encryption::commit_head_hint(&sent.commit);
     assert!(
         carol_device
             .join_at(&alice_welcome.welcome, &alice_welcome.tree, hint, at)

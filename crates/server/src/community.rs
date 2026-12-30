@@ -22,6 +22,7 @@ use moose_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use tokio::sync::{Mutex, RwLock};
 
@@ -35,10 +36,11 @@ use crate::gateway::now_seconds;
 use crate::log_allowance::{LogAllowance, Over, Whose};
 use crate::told::{self, Stamp};
 
+mod append;
+
 /// How far an entry's own time may be from the server's clock.
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;
 pub const MAX_ENTRIES_PER_PAGE: u32 = 500;
-const BAN_PREFIX_DAYS: i32 = 30;
 /// How long an entry given back that this server refuses by rules of its
 /// own is refused unread, and how many of those are kept.
 const PUT_OFF_SECONDS: u64 = 60;
@@ -249,6 +251,16 @@ pub struct GroupView {
     pub readers: Readers,
 }
 
+struct PendingAppend<'a> {
+    signed: &'a Signed,
+    applied: &'a community::Applied,
+    before: &'a Community,
+    next: &'a Community,
+    author: &'a PublicKey,
+    submitted: Option<(&'a PublicKey, Option<&'a pb::PublishKeyPackages>)>,
+    ip: Option<IpAddr>,
+}
+
 pub struct CommunityService {
     /// This service, for what goes on after a request.
     me: std::sync::Weak<Self>,
@@ -270,6 +282,9 @@ pub struct CommunityService {
     /// go, and each time who is held out is worked out again: what was read
     /// of membership before still holds while this is the same.
     written: std::sync::atomic::AtomicU64,
+    /// Under the state write lock. After an unanswered commit, catch up
+    /// before applying another append, even in a single-process server.
+    append_may_have_landed: AtomicBool,
     /// Who may read each channel, the newest entry that changed it, and
     /// each text channel's group. Written only under the state's write
     /// lock, so it never runs ahead of or behind the state for long.
@@ -577,6 +592,7 @@ impl CommunityService {
             founded_at,
             state: RwLock::new(state),
             written: std::sync::atomic::AtomicU64::new(0),
+            append_may_have_landed: AtomicBool::new(false),
             views: std::sync::RwLock::new(views),
             events,
             statuses,
@@ -2639,9 +2655,7 @@ impl CommunityService {
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(gone().into());
         }
-        if self.events.is_shared() {
-            self.sync_locked(&mut guard).await?;
-        }
+        self.sync_before_append(&mut guard).await?;
         if let Some(c) = guard.as_ref()
             && let Some(refusal) = self.not_written_here(c)
         {
@@ -2688,14 +2702,10 @@ impl CommunityService {
         if entry.sequence <= c.head_sequence {
             // A repeat of an entry already stored is accepted again, and not
             // announced again.
-            let stored: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT hash FROM governance_log WHERE space = $2 AND sequence = $1",
-            )
-            .bind(entry.sequence as i64)
-            .bind(self.sql_space())
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(ServerError::from)?;
+            let stored = self
+                .stored_entry_hash(entry.sequence)
+                .await
+                .map_err(ServerError::from)?;
             return match stored {
                 Some(h) if h == hash => {
                     // Two devices of one identity that sign the same change on
@@ -2867,7 +2877,15 @@ impl CommunityService {
             _ => false,
         };
         let stored = match self
-            .store_entry(signed, &applied, (c, &next), author, submitted, ip)
+            .commit_append(PendingAppend {
+                signed,
+                applied: &applied,
+                before: c,
+                next: &next,
+                author,
+                submitted,
+                ip,
+            })
             .await
         {
             Err(Failure::Refused(e)) => Err(e.into()),
@@ -2890,30 +2908,7 @@ impl CommunityService {
                 }
                 Ok(accepted)
             }
-            Err(Failure::Server(e)) => {
-                // The commit may have landed with its acknowledgement lost,
-                // or another process may have stored an entry at this
-                // sequence first: catch up from the table if it can be read
-                // (announcing what it holds), else keep the old state.
-                if self.sync_locked(&mut guard).await.is_err() {
-                    return Err(e.into());
-                }
-                let stored: Result<Option<Vec<u8>>, _> = sqlx::query_scalar(
-                    "SELECT hash FROM governance_log WHERE space = $2 AND sequence = $1",
-                )
-                .bind(applied.sequence as i64)
-                .bind(self.sql_space())
-                .fetch_optional(&self.pool)
-                .await;
-                match stored {
-                    Ok(Some(h)) if h == applied.hash => {
-                        // The rest follows ([`Self::sync_once_stored`]).
-                        Ok(accepted)
-                    }
-                    Ok(Some(_)) => Err(refused(&EntryError::WrongPrevious).into()),
-                    _ => Err(e.into()),
-                }
-            }
+            Err(Failure::Server(e)) => self.reconcile_append(&mut guard, accepted, e).await,
         };
         if lost && stored.is_ok() {
             return Err(crate::takeovers::was_lost().into());
@@ -3349,9 +3344,7 @@ impl CommunityService {
         if self.deleted.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(gone().into());
         }
-        if self.events.is_shared() {
-            self.sync_locked(&mut guard).await?;
-        }
+        self.sync_before_append(&mut guard).await?;
         let c = guard.as_mut().ok_or_else(not_founded)?;
         if let Some(refusal) = self.not_written_here(c) {
             return Err(refusal.into());
@@ -3363,8 +3356,16 @@ impl CommunityService {
         if let Some(refusal) = self.author_in_doubt(c, &applied.author).await? {
             return Err(refusal.into());
         }
-        self.store_entry(signed, &applied, (c, &next), &applied.author, None, None)
-            .await?;
+        self.commit_append(PendingAppend {
+            signed,
+            applied: &applied,
+            before: c,
+            next: &next,
+            author: &applied.author,
+            submitted: None,
+            ip: None,
+        })
+        .await?;
         self.count(c, signed, None, &applied.effect, now_seconds());
         let event = Outgoing::to_members(
             self.space,
@@ -3483,200 +3484,6 @@ impl CommunityService {
         if side.is_some() && *held != side {
             *held = side;
         }
-    }
-
-    /// Stores an applied entry and what it implies (ban prefixes, the
-    /// removed member's attestation, a joiner's network and key packages of
-    /// an earlier membership, the submitting device's key packages) in one
-    /// transaction. `next` is the state after `before` and the entry;
-    /// `submitted`, of an entry its author's device submitted, that device
-    /// and the packages it sent. Returns the joined member's other devices whose packages it
-    /// dropped.
-    async fn store_entry(
-        &self,
-        signed: &Signed,
-        applied: &community::Applied,
-        (before, next): (&Community, &Community),
-        author: &PublicKey,
-        submitted: Option<(&PublicKey, Option<&pb::PublishKeyPackages>)>,
-        ip: Option<IpAddr>,
-    ) -> Result<Vec<PublicKey>, Failure> {
-        let mut tx = self.pool.begin().await.map_err(ServerError::from)?;
-        self.hold_space(&mut tx).await?;
-        let stamp: String = sqlx::query_scalar(
-            "INSERT INTO governance_log (space, sequence, hash, entry) VALUES ($4, $1, $2, $3)
-             RETURNING pg_current_xact_id()::text",
-        )
-        .bind(applied.sequence as i64)
-        .bind(applied.hash.as_slice())
-        .bind(signed.encode_to_vec())
-        .bind(self.sql_space())
-        .fetch_one(&mut *tx)
-        .await?;
-        match &applied.effect {
-            Effect::MemberRemoved { member, banned } => {
-                let key = member.as_bytes().as_slice();
-                if *banned {
-                    sqlx::query(
-                        "INSERT INTO ban_prefixes (space, prefix, ban_sequence, expires_at)
-                         SELECT $4, prefix, $2, now() + make_interval(days => $3)
-                         FROM member_presence
-                         WHERE space = $4 AND identity_key = $1 AND prefix IS NOT NULL",
-                    )
-                    .bind(key)
-                    .bind(applied.sequence as i64)
-                    .bind(BAN_PREFIX_DAYS)
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                sqlx::query("DELETE FROM attestations WHERE space = $2 AND signer = $1")
-                    .bind(key)
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            Effect::MemberJoined(member) if member == author => {
-                if let Some(ip) = ip {
-                    record_presence(&mut tx, self.space, member, ip).await?;
-                }
-            }
-            Effect::IdentityRotated { old, new } => {
-                // The member's network and attestations go with the key:
-                // the network to the new key (taken afresh when the new
-                // key submitted the change), the old key's attestations
-                // dropped, since it attests nothing now.
-                let (old, new) = (old.as_bytes().as_slice(), new.as_bytes().as_slice());
-                sqlx::query("DELETE FROM member_presence WHERE space = $2 AND identity_key = $1")
-                    .bind(new)
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query(
-                    "UPDATE member_presence SET identity_key = $2 WHERE space = $3 AND identity_key = $1",
-                )
-                .bind(old)
-                .bind(new)
-                .bind(self.sql_space())
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query("DELETE FROM attestations WHERE space = $2 AND signer = $1")
-                    .bind(old)
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
-                    .await?;
-                // Who appeared offline still does. What they said of
-                // themselves was signed by a device of the old key.
-                sqlx::query("DELETE FROM member_statuses WHERE space = $2 AND member = $1")
-                    .bind(new)
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query(
-                    "UPDATE member_statuses SET member = $2, sealed = NULL, tag = NULL
-                     WHERE space = $3 AND member = $1",
-                )
-                .bind(old)
-                .bind(new)
-                .bind(self.sql_space())
-                .execute(&mut *tx)
-                .await?;
-                // Nor does a new key bring anybody a new allowance.
-                for change in [
-                    "DELETE FROM commit_pace WHERE space = $3 AND identity = $2 AND $1 <> $2",
-                    "UPDATE commit_pace SET identity = $2 WHERE space = $3 AND identity = $1",
-                    "UPDATE commit_senders SET identity = $2 WHERE space = $3 AND identity = $1",
-                    "UPDATE commit_senders SET start_by = $2 WHERE space = $3 AND start_by = $1",
-                ] {
-                    sqlx::query(change)
-                        .bind(old)
-                        .bind(new)
-                        .bind(self.sql_space())
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                if let (true, Some(ip)) = (new == author.as_bytes().as_slice(), ip) {
-                    record_presence(&mut tx, self.space, author, ip).await?;
-                }
-            }
-            // The servers named to keep copies, as an index for network
-            // peers asking which to copy: none once it moved away. This
-            // server's community (space 0) has no row to index; peers are
-            // answered from its state (network.rs).
-            Effect::ReplicasChanged | Effect::HubMoved(_) if self.space != 0 => {
-                sqlx::query("DELETE FROM space_replicas WHERE space = $1")
-                    .bind(self.sql_space())
-                    .execute(&mut *tx)
-                    .await?;
-                if matches!(applied.effect, Effect::ReplicasChanged) {
-                    store_replica_servers(&mut tx, self.space, &next.replica_servers).await?;
-                }
-            }
-            Effect::MessageDeleted {
-                channel,
-                message_id,
-            } => {
-                let space = self.sql_space();
-                crate::delivery::delete_message(&mut tx, space, *channel, message_id).await?;
-            }
-            _ => {}
-        }
-        // What is kept of the status of whoever the entry takes out; and of
-        // a joiner's, from an earlier membership that ended while a version
-        // ran that keeps none.
-        let mut without: Vec<Vec<u8>> = gone_from(before, next)
-            .iter()
-            .map(PublicKey::to_vec)
-            .collect();
-        if let Effect::MemberJoined(member) = &applied.effect {
-            without.push(member.to_vec());
-        }
-        if !without.is_empty() {
-            sqlx::query("DELETE FROM member_statuses WHERE space = $1 AND member = ANY($2)")
-                .bind(self.sql_space())
-                .bind(&without)
-                .execute(&mut *tx)
-                .await?;
-        }
-        // Only a member publishes packages, so any a joiner's devices have
-        // here are from an earlier membership, whose app state may be gone
-        // ([`store_key_packages`]). A joining device's come with the entry;
-        // the others publish theirs when they connect again, so the caller
-        // closes the connections of those that had any here. One whose
-        // packages the hourly sweep deleted while its member was out was
-        // closed then. A relayed entry (a restored log given back) is old:
-        // it drops none published since.
-        let mut dropped = std::collections::BTreeSet::new();
-        if let (Some((device, _)), Effect::MemberJoined(member)) = (submitted, &applied.effect) {
-            let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-                "DELETE FROM key_packages WHERE space = $2 AND device_key = ANY($1) \
-                 RETURNING device_key",
-            )
-            .bind(
-                own_devices(next, member)
-                    .iter()
-                    .map(|d| d.to_vec())
-                    .collect::<Vec<_>>(),
-            )
-            .bind(self.sql_space())
-            .fetch_all(&mut *tx)
-            .await?;
-            dropped.extend(rows.iter().filter_map(|k| PublicKey::from_bytes(k).ok()));
-            dropped.remove(device);
-        }
-        if let Some((device, Some(p))) = submitted {
-            store_key_packages(&mut tx, self.space, device, &p.packages, &p.last_resort).await?;
-        }
-        let dropped: Vec<PublicKey> = dropped.into_iter().collect();
-        if let Err(lost) = tx.commit().await {
-            let joined = match &applied.effect {
-                Effect::MemberJoined(member) => Some((*member, dropped)),
-                _ => None,
-            };
-            self.sync_once_stored(Stamp::given(stamp), joined);
-            return Err(lost.into());
-        }
-        Ok(dropped)
     }
 
     /// Stores key packages sent with a repeat of an entry already stored,

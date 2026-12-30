@@ -21,13 +21,13 @@ use moose_core::account::{Suite, VaultKey};
 use moose_core::address::{self, Address, Host};
 use moose_core::attachment;
 use moose_core::community::{Channel, Community, Id, Joined, Subject};
-use moose_core::encryption::HeldKey;
 use moose_core::identity::{
     DocumentContent, RecoveryAccount, RecoveryKey, add_device, issue_device_certificate,
     issue_own_certificate, next_document, revoke_device, sign_document, verify_document,
 };
 use moose_core::keys::{self, CodeCheck, PublicKey, SigningKey};
 use moose_core::permissions::{Overwrite, Permissions};
+use moose_e2ee::encryption::HeldKey;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed};
 use opaque_ke::{
@@ -4036,7 +4036,7 @@ pub fn benchmark_replay(members: usize, entries: usize) -> Result<String, JsErro
 /// `{"size":…,"setup_ms":…,"remove_ms":…,"add_ms":…,"process_ms":…,"open_ms":…}`.
 #[wasm_bindgen]
 pub fn benchmark(size: usize) -> Result<String, JsError> {
-    let result = moose_core::encryption::benchmark(size, 0, &js_sys::Date::now)
+    let result = moose_e2ee::encryption::benchmark(size, 0, &js_sys::Date::now)
         .map_err(|e| JsError::new(&e.to_string()))?;
     Ok(format!(
         "{{\"size\":{},\"setup_ms\":{:.1},\"create_ms\":{:.1},\"create_bytes\":[{},{},{}],\"join_ms\":{:.1},\"remove_ms\":{:.1},\"add_ms\":{:.1},\"process_ms\":{:.1},\"open_ms\":{:.3}}}",

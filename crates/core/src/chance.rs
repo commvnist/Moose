@@ -3,7 +3,7 @@
 //! goes the same way each time; nothing of that is in what is released.
 
 #[cfg(not(any(test, feature = "spoiling")))]
-pub(crate) use rand_core::OsRng;
+pub use rand_core::OsRng;
 
 #[cfg(any(test, feature = "spoiling"))]
 pub use drawn::{OsRng, Seeded};
