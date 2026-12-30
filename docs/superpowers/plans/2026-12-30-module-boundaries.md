@@ -68,16 +68,46 @@ Performance limits are pending agreement.
 
 **Interface** — Engine holds a `call::Calls` containing a private `BTreeMap<Id, Call>`. `Pending::Call(call::PendingCall)` describes the token, presence, keys, and gone cases. Engine routes an associated response as `call::CallReply` after decoding and matching the request. The reply type covers the current token, ticket, acknowledgement, and error paths. Use Engine’s existing request, event, and clock facilities through a small call-specific interface. Keep the current malformed-reply handling in the routing path.
 
-- [ ] Add characterization tests before moving state. Drive `Engine::join_call`, `call_room`, `leave_call`, `disconnected`, `tick`, `take`, and `receive` as applicable. Correlate responses by IDs from outgoing frames. Assert against emitted frames and events.
+- [x] Add characterization tests before moving state. Drive `Engine::join_call`, `call_room`, `leave_call`, `disconnected`, `tick`, `take`, and `receive` as applicable. Correlate responses by IDs from outgoing frames. Assert against emitted frames and events.
   - `late_key_reply_does_not_affect_a_rejoined_call`: exercise an already-sent key request and one held in the rate queue. Leave and rejoin the same channel, release the queued work, and deliver old success and refusal replies. They must emit no new call effect or alter the new call’s retries. The fresh request’s reply must still take effect. Exercise a second channel to prove invalidation is channel scoped.
   - `call_recovers_after_transport_reconnect`: disconnect with pending call work, sign in again, and verify a fresh request and normal response for the continuing call. Check that the prior connection’s queued frames do not leak into the new one.
   - `removed_member_gets_no_later_call_keys`: pass a removal through the log event received by Engine. Verify the removed device receives no new keys. Also cover this device losing its own eligibility and observe the existing leave behavior.
   - `restored_engine_starts_with_no_calls`: snapshot with a live call, restore, and sign in. Verify call work resumes only after an explicit join.
-- [ ] Run the characterization tests on the original boundary and fix the fixture until it demonstrates each case. For the late-reply tests, temporarily disable invalidation and verify that the assertions detect the regression.
-- [ ] Move call lifecycle, per-call state, and key retry decisions into `Calls`. Keep request IDs, scheduling and rate accounting, byte encoding, and the ordered event output in Engine. Adapt existing call unit tests that directly seed the map so they use call-local fixtures or the public interface.
-- [ ] Preserve invalidation order. On the existing leave and rejoin paths, mark matching key requests gone in both the queue and the in-flight table before processing new call work. A queued request keeps its position, ready time, and wire payload. An already-emitted frame stays associated with its request ID. A gone response is consumed as a no-op after transport bookkeeping, for both success and error. Disconnect uses the existing queue and in-flight cleanup.
-- [ ] Run `cargo test -p moose-client call`, the characterization tests, and `cargo test -p moose-server --test call_keys` with the repository test setup. Repeat Task 1 measurements and record results against main.
+- [x] Run the characterization tests on the original boundary and fix the fixture until it demonstrates each case. For the late-reply tests, temporarily disable invalidation and verify that the assertions detect the regression.
+- [x] Move call lifecycle, per-call state, and key retry decisions into `Calls`. Keep request IDs, scheduling and rate accounting, byte encoding, and the ordered event output in Engine. Adapt existing call unit tests that directly seed the map so they use call-local fixtures or the public interface.
+- [x] Preserve invalidation order. On the existing leave and rejoin paths, mark matching key requests gone in both the queue and the in-flight table before processing new call work. A queued request keeps its position, ready time, and wire payload. An already-emitted frame stays associated with its request ID. A gone response is consumed as a no-op after transport bookkeeping, for both success and error. Disconnect uses the existing queue and in-flight cleanup.
+- [x] Run `cargo test -p moose-client call`, the characterization tests, and `cargo test -p moose-server --test call_keys` with the repository test setup. Repeat Task 1 measurements and record results against main.
 - [ ] Run the full release checks in the release environment.
+
+### Task 2 implementation notes
+
+- `crates/client/src/call.rs` now owns the private live call map and the per-call state transitions. `Engine` matches responses to requests and translates them into call-specific replies. `crates/client/src/call/host.rs` supplies log, clock, and authorization inputs and queues effects synchronously. The host never pumps or handles frames while a call transition is running. This preserves the order of effects including a log fetch followed by a key send.
+- Leave and rejoin invalidate only key requests for the affected channel. The scheduler keeps queue positions, ready times, request IDs already allocated, and payloads. A gone request never reaches the new call's reply handler. Transport-level rate handling still runs before call reply routing. Join-token and presence handling retain their existing rules. Call state remains absent from snapshots.
+- `crates/client/src/call/tests.rs` drives the public Engine API and correlates replies with emitted wire requests. The fixture can hold a request in the rate queue to make leave and rejoin deterministic. The original implementation passed the four characterization tests, and disabling key-request invalidation made the late-reply test fail. The final test also checks both stale successes and refusals for queued and already-sent requests, keeps a second channel active to prove invalidation is scoped, and checks that a stale acknowledgement cannot postpone the new call's retry. Membership coverage includes removal of a peer and loss of this device's own eligibility.
+- The call-filtered client suite passed 46 tests. After the final fixture and host changes, all 10 call-boundary tests, all five server call-key integration tests, and four real-client server integration tests passed. The latter covered leave/rejoin, eligibility removal, a server restart, and keeping live call keys out of snapshots. Workspace formatting, workspace Clippy, and WASM Clippy passed in the release script.
+- Full release validation remains open. The WSL2 Docker port proxy exhausted local TCP ports during the workspace Rust suite. Disposable host-network PostgreSQL and Valkey cleared those connection resets. The resulting Rust sweep was stopped after reproducing a blocking failure on clean main in the same WSL2 environment.
+
+#### Calls trial measurements
+
+Same WSL2 environment, tools, and inputs as the main baseline. The production web build passed. Each sample reported 4,002 entries.
+
+| Sample | `joined_ms` | `restored_ms` |
+| --- | ---: | ---: |
+| 1 | 724 | 724 |
+| 2 | 719 | 714 |
+| 3 | 721 | 719 |
+| 4 | 719 | 718 |
+| 5 | 726 | 730 |
+| **Median** | **721** | **719** |
+| Change from main | +2 | +4 |
+
+Production asset `moose_wasm_bg-DV8xJb5p.wasm` and the compressed copies verified by the build.
+
+| Variant | Bytes | Change from main |
+| --- | ---: | ---: |
+| Raw | 7,205,443 | +2,364 |
+| Brotli | 1,443,766 | +1,780 |
+| gzip | 2,131,632 | +1,979 |
 
 ## Task 3 — Extract shared-group naming and coordinate restore
 

@@ -14,9 +14,11 @@
 //! is in the call, every [`PRESENCE_EVERY_MS`] while LiveKit lists it.
 
 use super::*;
+use host::CallHost;
 use keys::{Around, CallKeys};
 use moose_core::call_keys::{Party, Place as CallPlace};
 
+mod host;
 pub(crate) mod keys;
 
 /// Why this device left its calls when the log no longer listed it.
@@ -36,7 +38,7 @@ const REFUSED_MS: u64 = 1_000;
 
 /// One call this device is in.
 #[derive(Default)]
-pub(crate) struct Call {
+struct Call {
     /// Its keys, once this device has the community's log.
     keys: Option<CallKeys>,
     /// Devices LiveKit lists in the room, as the app last said, this one
@@ -56,14 +58,444 @@ pub(crate) struct Call {
     present_at: Option<u64>,
 }
 
-impl Engine {
+/// Call-specific state associated with an Engine request.
+#[derive(Debug)]
+pub(super) enum PendingCall {
+    Token {
+        channel: Id,
+    },
+    Presence,
+    Keys {
+        channel: Id,
+    },
+    /// A key request whose call ended. Keep its transport slot and payload.
+    Gone,
+}
+
+pub(super) enum CallReply {
+    Token {
+        channel: Id,
+        token: pb::VoiceToken,
+    },
+    Ticket {
+        channel: Id,
+        via: String,
+        ticket: Signed,
+    },
+    Keys {
+        channel: Id,
+        sent: pb::CallKeysSent,
+    },
+    JoinRefused {
+        channel: Id,
+        error: pb::Error,
+    },
+    KeysRefused {
+        channel: Id,
+        error: pb::Error,
+    },
+}
+
+/// The calls this device is in. A restored engine starts with none.
+#[derive(Default)]
+pub(super) struct Calls {
+    calls: BTreeMap<Id, Call>,
+}
+
+impl Calls {
     /// The time went on by `step` (ms) since the engine last looked at it.
-    pub(crate) fn calls_slept(&mut self, step: u64) {
+    fn calls_slept(&mut self, step: u64, now: u64) {
         if step >= SLEPT_MS {
-            let now = self.now_ms;
             let keys = self.calls.values_mut().filter_map(|c| c.keys.as_mut());
             keys.for_each(|keys| keys.slept(now));
         }
+    }
+
+    fn join_call(&mut self, host: &mut CallHost<'_>, channel: Id, via: &str) {
+        // Joined again, it comes in anew: the app holds none of the keys that
+        // it was given before.
+        host.invalidate_keys(channel);
+        let asked = Some(via.into());
+        let call = Call {
+            asked,
+            ..Call::default()
+        };
+        self.calls.insert(channel, call);
+        // Else [`Engine::sync_calls`] does it once it is signed in.
+        if host.signed_in() {
+            self.ask_into_call(host, channel);
+        }
+        self.step_call(host, channel);
+    }
+
+    fn ask_into_call(&mut self, host: &mut CallHost<'_>, channel: Id) {
+        let asked = self.calls.get(&channel).and_then(|c| c.asked.clone());
+        if host.has_token_request(channel) {
+            return;
+        }
+        let Some(via) = asked else { return };
+        host.request(
+            PendingCall::Token { channel },
+            Request::JoinVoice(pb::JoinVoice { channel, via }),
+        );
+    }
+
+    /// The devices LiveKit lists in `channel`'s room now (this device's
+    /// own included or not), as the app reads them from LiveKit.
+    fn call_room(&mut self, host: &mut CallHost<'_>, channel: Id, devices: &[PublicKey]) -> bool {
+        let me = host.device_key();
+        let Some(call) = self.calls.get_mut(&channel) else {
+            return false;
+        };
+        call.room = devices.iter().copied().filter(|d| *d != me).collect();
+        call.in_room = devices.contains(&me);
+        // Held elsewhere: this server hears of the room only from its
+        // devices.
+        if call.held_on.is_some() && call.in_room != call.present_at.is_some() {
+            let here = call.in_room;
+            self.tell_presence(host, channel, here);
+        }
+        self.step_call(host, channel);
+        true
+    }
+
+    /// The app has no connection to `channel`'s room for now: it doesn't see
+    /// who leaves and who comes back, until it says anew who is there.
+    fn call_room_unseen(&mut self, host: &mut CallHost<'_>, channel: Id) {
+        if let Some(call) = self.calls.get_mut(&channel) {
+            call.in_room = false;
+            self.step_call(host, channel);
+        }
+    }
+
+    /// Frames of `device` have come for a second and none opened (`blind`), or
+    /// they open again. The app says the first each second while it is so.
+    fn call_blind(
+        &mut self,
+        host: &mut CallHost<'_>,
+        channel: Id,
+        device: &PublicKey,
+        blind: bool,
+    ) -> bool {
+        let now = host.now_ms();
+        let keys = self.calls.get_mut(&channel).and_then(|c| c.keys.as_mut());
+        if let Some(keys) = keys {
+            keys.blind_to(device, blind, now);
+            self.step_call(host, channel);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Tells the server this device is (`here`) or isn't in `channel`'s
+    /// call held elsewhere.
+    fn tell_presence(&mut self, host: &mut CallHost<'_>, channel: Id, here: bool) {
+        let now = host.now_ms();
+        if let Some(call) = self.calls.get_mut(&channel) {
+            call.present_at = here.then_some(now);
+        }
+        if host.signed_in() {
+            host.request(
+                PendingCall::Presence,
+                Request::CallPresence(pb::CallPresence { channel, here }),
+            );
+        }
+    }
+
+    /// Leaves the call on this device's own account and says why.
+    fn leave_with(&mut self, host: &mut CallHost<'_>, channel: Id, message: &str) {
+        self.forget_call(host, channel);
+        host.event(Event::CallLeft {
+            channel,
+            message: message.into(),
+        });
+    }
+
+    /// The log doesn't list this device now. The server takes it out of every
+    /// call at once, as one that is removed: the person hears why first.
+    fn calls_unlisted(&mut self, host: &mut CallHost<'_>) {
+        let channels: Vec<Id> = self.calls.keys().copied().collect();
+        for channel in channels {
+            if host.unlisted_in(channel) {
+                self.leave_with(host, channel, UNLISTED);
+            }
+        }
+    }
+
+    /// Drops `channel`'s call here, telling the server of a call held
+    /// elsewhere that this device has left it.
+    fn forget_call(&mut self, host: &mut CallHost<'_>, channel: Id) {
+        let Some(call) = self.calls.remove(&channel) else {
+            return;
+        };
+        host.invalidate_keys(channel);
+        if call.held_on.is_some() && host.signed_in() {
+            host.request(
+                PendingCall::Presence,
+                Request::CallPresence(pb::CallPresence {
+                    channel,
+                    here: false,
+                }),
+            );
+        }
+    }
+
+    /// After reconnecting, or after the log moved: every call goes on.
+    fn sync_calls(&mut self, host: &mut CallHost<'_>) {
+        let channels: Vec<Id> = self.calls.keys().copied().collect();
+        for channel in channels {
+            let call = self.calls.get_mut(&channel).expect("listed above");
+            call.allowed = None;
+            // A server reached again may have taken the silence as leaving.
+            let present = call.present_at.is_some();
+            let asks = call.asked.is_some() && host.signed_in();
+            if asks {
+                self.ask_into_call(host, channel);
+            }
+            if present {
+                self.tell_presence(host, channel, true);
+            }
+            self.step_call(host, channel);
+        }
+    }
+
+    /// The connection dropped: nothing in flight will be answered.
+    fn calls_disconnected(&mut self, host: &mut CallHost<'_>) {
+        let channels: Vec<Id> = self.calls.keys().copied().collect();
+        channels.into_iter().for_each(|c| self.step_call(host, c));
+    }
+
+    /// When a call next has something to do on its own (Unix ms).
+    fn calls_wakeup(&self, now: u64) -> Option<u64> {
+        let wakeup = |call: &Call| {
+            let presence = call.present_at.map(|t| t + PRESENCE_EVERY_MS);
+            let keys = call.keys.as_ref();
+            let look = keys.is_some_and(CallKeys::waits).then_some(now + LOOK_MS);
+            (presence.into_iter().chain(look))
+                .chain(keys.and_then(|keys| keys.wakes))
+                .min()
+        };
+        self.calls.values().filter_map(wakeup).min()
+    }
+
+    /// Lets time pass for calls: those with something due go on.
+    fn calls_tick(&mut self, host: &mut CallHost<'_>) {
+        let now = host.now_ms();
+        let due = |call: &Call| {
+            let wakes = call.keys.as_ref().and_then(|keys| keys.wakes);
+            wakes.is_some_and(|t| t <= now)
+        };
+        let stepped: Vec<Id> = (self.calls.iter())
+            .filter(|(_, call)| due(call))
+            .map(|(id, _)| *id)
+            .collect();
+        for channel in stepped {
+            self.step_call(host, channel);
+        }
+        let present: Vec<Id> = self
+            .calls
+            .iter()
+            .filter(|(_, call)| {
+                call.present_at
+                    .is_some_and(|t| t + PRESENCE_EVERY_MS <= now)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for channel in present {
+            self.tell_presence(host, channel, true);
+        }
+    }
+
+    /// Somebody's device in a call says something about keys.
+    fn call_keys_came(&mut self, host: &mut CallHost<'_>, from: pb::CallKeysFrom) {
+        let (channel, now) = (from.channel, host.now_ms());
+        let party = PublicKey::from_bytes(&from.identity)
+            .and_then(|identity| Ok((identity, PublicKey::from_bytes(&from.device)?)));
+        let keys = self.calls.get_mut(&channel).and_then(|c| c.keys.as_mut());
+        let message = pb::CallKeyMessage::decode(from.message.as_slice());
+        if let (Ok((identity, device)), Ok(message), Some(keys)) = (party, message, keys) {
+            keys.got(Party { identity, device }, message, now);
+            self.step_call(host, channel);
+        }
+    }
+
+    /// Does what `channel`'s call needs now ([`CallKeys::step`]).
+    fn step_call(&mut self, host: &mut CallHost<'_>, channel: Id) {
+        let now = host.now_ms();
+        let Some(first) = host.log().first() else {
+            return;
+        };
+        let place = CallPlace {
+            community: entry_hash(first),
+            channel,
+        };
+        let me = Party {
+            identity: host.identity(),
+            device: host.device_key(),
+        };
+        let fresh = |read: &u64| now < read + ALLOWED_MS;
+        let Some(call) = self.calls.get(&channel) else {
+            return;
+        };
+        if !call.allowed.as_ref().is_some_and(|(_, read)| fresh(read)) {
+            let Some(readers) = host.readers(channel) else {
+                // The log that says so may be the one from before a new entry,
+                // but for one that no longer lists this device, which says why
+                // itself ([`Engine::calls_unlisted`]).
+                if host.signed_in() && !host.unlisted_in(channel) {
+                    self.leave_with(host, channel, "You can no longer be in this call.");
+                }
+                return;
+            };
+            let call = self.calls.get_mut(&channel).expect("looked at above");
+            call.allowed = Some((readers.devices, now));
+        }
+        let head = host.log().len() - 1;
+        let head = (head as Id, entry_hash(&host.log()[head]));
+        let log = host.log();
+        let hash_at = |at: Id| log.get(usize::try_from(at).ok()?).map(entry_hash);
+        let call = self.calls.get_mut(&channel).expect("looked at above");
+        let (allowed, _) = call.allowed.as_ref().expect("read above");
+        let keys = call.keys.get_or_insert_with(|| CallKeys::new(me, place));
+        keys.step(&Around {
+            now,
+            allowed,
+            room: &call.room,
+            in_room: call.in_room,
+            connected: host.signed_in(),
+            current: host.current(),
+            log: &hash_at,
+            head,
+            device: host.device_signing_key(),
+        });
+        let puts = std::mem::take(&mut keys.puts);
+        let out = std::mem::take(&mut keys.out);
+        let people = keys.people.take();
+        let lacks = std::mem::take(&mut keys.lacks);
+        if !puts.is_empty() {
+            host.event(Event::CallKeys { channel, puts });
+        }
+        if let Some(mut people) = people {
+            for person in people.iter_mut().filter(|p| p.identity.is_none()) {
+                person.identity = host.whose_device(&person.device);
+            }
+            let me = me.identity;
+            host.event(Event::CallPeople {
+                channel,
+                me,
+                people,
+            });
+        }
+        if lacks {
+            host.fetch_entries();
+        }
+        if !out.is_empty() {
+            let to = (out.into_iter())
+                .map(|(device, message)| pb::CallKeysTo {
+                    device: device.to_vec(),
+                    message: message.encode_to_vec(),
+                })
+                .collect();
+            host.request(
+                PendingCall::Keys { channel },
+                Request::SendCallKeys(pb::SendCallKeys { channel, to }),
+            );
+        }
+    }
+
+    fn answered(&mut self, host: &mut CallHost<'_>, reply: CallReply) {
+        match reply {
+            CallReply::Token { channel, token: t } => {
+                if let Some(call) = self.calls.get_mut(&channel) {
+                    call.held_on = None;
+                    call.asked = None;
+                    host.event(Event::CallToken {
+                        channel,
+                        url: t.livekit_url,
+                        token: t.token,
+                        room: t.room,
+                    });
+                }
+            }
+            CallReply::Ticket {
+                channel,
+                via,
+                ticket,
+            } => {
+                let Some(call) = self.calls.get_mut(&channel) else {
+                    return;
+                };
+                call.asked = None;
+                if !host.may_hold_call(&via) {
+                    // A server that would get this device's address,
+                    // identity and keys, named by no one here.
+                    self.leave_with(
+                        host,
+                        channel,
+                        &format!(
+                            "This call was sent to {}, which no one here calls home or keeps copies on, so this device didn't go.",
+                            via
+                        ),
+                    );
+                    return;
+                }
+                let redeem = host.redeem_ticket(&via, ticket);
+                if let Some(call) = self.calls.get_mut(&channel) {
+                    call.held_on = Some(via.clone());
+                }
+                host.event(Event::CallTicket {
+                    channel,
+                    via,
+                    redeem,
+                });
+            }
+            CallReply::Keys { channel, sent } => {
+                let key = |bytes: &Vec<u8>| PublicKey::from_bytes(bytes).ok();
+                let later: Vec<_> = sent.later.iter().filter_map(key).collect();
+                let now = host.now_ms();
+                let keys = self.calls.get_mut(&channel).and_then(|c| c.keys.as_mut());
+                if let Some(keys) = keys {
+                    keys.passed_on(&later, u64::from(sent.wait_ms).max(1), now);
+                    self.step_call(host, channel);
+                }
+            }
+            CallReply::JoinRefused { channel, error } => {
+                if self.calls.contains_key(&channel) {
+                    self.leave_with(host, channel, &error.message);
+                }
+            }
+            CallReply::KeysRefused { channel, error } => {
+                let code = ErrorCode::try_from(error.code).unwrap_or(ErrorCode::Unspecified);
+                if shut_out(code) {
+                    if self.calls.contains_key(&channel) {
+                        self.leave_with(host, channel, &error.message);
+                    }
+                    return;
+                }
+                let (now, wait) = (host.now_ms(), u64::from(error.wait_ms).max(REFUSED_MS));
+                let keys = self.calls.get_mut(&channel).and_then(|c| c.keys.as_mut());
+                if let Some(keys) = keys {
+                    keys.refused(wait, now);
+                    self.step_call(host, channel);
+                }
+            }
+        }
+    }
+}
+
+impl Engine {
+    // Call callbacks can enqueue requests and events. They do not pump or
+    // dispatch them, so they cannot enter Calls while it is borrowed here.
+    fn with_calls<T>(&mut self, f: impl FnOnce(&mut Calls, &mut CallHost<'_>) -> T) -> T {
+        let mut calls = std::mem::take(&mut self.calls);
+        let result = f(&mut calls, &mut CallHost::new(self));
+        self.calls = calls;
+        result
+    }
+
+    pub(crate) fn calls_slept(&mut self, step: u64) {
+        self.calls.calls_slept(step, self.now_ms);
     }
 
     /// Joins `channel`'s call: asks the server for a LiveKit token ([`Event::CallToken`]), or for
@@ -89,91 +521,31 @@ impl Engine {
         }
         // The person wants it, however often they were in and out just now.
         self.news();
-        // Joined again, it comes in anew: the app holds none of the keys that
-        // it was given before.
-        self.drop_call_requests(channel);
-        let asked = Some(via.into());
-        let call = Call {
-            asked,
-            ..Call::default()
-        };
-        self.calls.insert(channel, call);
-        // Else [`Engine::sync_calls`] does it once it is signed in.
-        if self.signed_in {
-            self.ask_into_call(channel);
-        }
-        self.step_call(channel);
+        self.with_calls(|calls, host| calls.join_call(host, channel, via));
         self.pump();
-    }
-
-    fn ask_into_call(&mut self, channel: Id) {
-        let asked = self.calls.get(&channel).and_then(|c| c.asked.clone());
-        let mut waiting =
-            (self.requests.values().map(|(p, _)| p)).chain(self.queue.iter().map(|(_, p, _)| p));
-        if waiting.any(|p| matches!(p, Pending::CallToken { channel: c } if *c == channel)) {
-            return;
-        }
-        let Some(via) = asked else { return };
-        self.request(
-            Pending::CallToken { channel },
-            Request::JoinVoice(pb::JoinVoice { channel, via }),
-        );
     }
 
     /// The devices LiveKit lists in `channel`'s room now (this device's
     /// own included or not), as the app reads them from LiveKit.
     pub fn call_room(&mut self, channel: Id, devices: &[PublicKey], now_ms: u64) {
         self.set_time(now_ms);
-        let me = self.device.device_key();
-        let Some(call) = self.calls.get_mut(&channel) else {
-            return;
-        };
-        call.room = devices.iter().copied().filter(|d| *d != me).collect();
-        call.in_room = devices.contains(&me);
-        // Held elsewhere: this server hears of the room only from its
-        // devices.
-        if call.held_on.is_some() && call.in_room != call.present_at.is_some() {
-            let here = call.in_room;
-            self.tell_presence(channel, here);
+        if self.with_calls(|calls, host| calls.call_room(host, channel, devices)) {
+            self.pump();
         }
-        self.step_call(channel);
-        self.pump();
     }
 
     /// The app has no connection to `channel`'s room for now: it doesn't see
     /// who leaves and who comes back, until it says anew who is there.
     pub fn call_room_unseen(&mut self, channel: Id) {
-        if let Some(call) = self.calls.get_mut(&channel) {
-            call.in_room = false;
-            self.step_call(channel);
-        }
+        self.with_calls(|calls, host| calls.call_room_unseen(host, channel));
     }
 
     /// Frames of `device` have come for a second and none opened (`blind`), or
     /// they open again. The app says the first each second while it is so.
     pub fn call_blind(&mut self, channel: Id, device: &PublicKey, blind: bool, now_ms: u64) {
         self.set_time(now_ms);
-        let now = self.now_ms;
-        let keys = self.calls.get_mut(&channel).and_then(|c| c.keys.as_mut());
-        if let Some(keys) = keys {
-            keys.blind_to(device, blind, now);
-            self.step_call(channel);
+        if self.with_calls(|calls, host| calls.call_blind(host, channel, device, blind)) {
             self.pump();
-        }
-    }
-
-    /// Tells the server this device is (`here`) or isn't in `channel`'s
-    /// call held elsewhere.
-    fn tell_presence(&mut self, channel: Id, here: bool) {
-        let now = self.now_ms;
-        if let Some(call) = self.calls.get_mut(&channel) {
-            call.present_at = here.then_some(now);
-        }
-        if self.signed_in {
-            self.request(
-                Pending::CallPresence,
-                Request::CallPresence(pb::CallPresence { channel, here }),
-            );
         }
     }
 
@@ -181,8 +553,41 @@ impl Engine {
     /// itself.
     pub fn leave_call(&mut self, channel: Id, now_ms: u64) {
         self.set_time(now_ms);
-        self.forget_call(channel);
+        self.with_calls(|calls, host| calls.forget_call(host, channel));
         self.pump();
+    }
+
+    pub(crate) fn calls_unlisted(&mut self) {
+        self.with_calls(Calls::calls_unlisted);
+    }
+
+    pub(crate) fn sync_calls(&mut self) {
+        self.with_calls(Calls::sync_calls);
+    }
+
+    pub(crate) fn calls_disconnected(&mut self) {
+        self.with_calls(Calls::calls_disconnected);
+    }
+
+    pub(crate) fn calls_wakeup(&self) -> Option<u64> {
+        self.calls.calls_wakeup(self.now_ms)
+    }
+
+    pub(crate) fn calls_tick(&mut self) {
+        self.with_calls(Calls::calls_tick);
+    }
+
+    pub(crate) fn call_keys_came(&mut self, from: pb::CallKeysFrom) {
+        self.with_calls(|calls, host| calls.call_keys_came(host, from));
+    }
+
+    pub(super) fn call_reply(&mut self, reply: CallReply) {
+        self.with_calls(|calls, host| calls.answered(host, reply));
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_call(&mut self, channel: Id) {
+        self.calls.calls.entry(channel).or_default();
     }
 
     /// Whether `channel` has calls: a voice channel, or in a conversation
@@ -230,15 +635,6 @@ impl Engine {
         })
     }
 
-    /// Leaves the call on this device's own account and says why.
-    fn leave_with(&mut self, channel: Id, message: &str) {
-        self.forget_call(channel);
-        self.events.push(Event::CallLeft {
-            channel,
-            message: message.into(),
-        });
-    }
-
     /// Whether this device has no place in `channel`'s call only as the log
     /// doesn't list it, though its member may be there: another device of the
     /// account removed it, which its person may refuse.
@@ -250,125 +646,6 @@ impl Engine {
         may && !self.log_lists_this_device()
     }
 
-    /// The log doesn't list this device now. The server takes it out of every
-    /// call at once, as one that is removed: the person hears why first.
-    pub(crate) fn calls_unlisted(&mut self) {
-        let channels: Vec<Id> = self.calls.keys().copied().collect();
-        for channel in channels {
-            if self.unlisted_in(channel) {
-                self.leave_with(channel, UNLISTED);
-            }
-        }
-    }
-
-    /// Drops `channel`'s call here, telling the server of a call held
-    /// elsewhere that this device has left it.
-    fn forget_call(&mut self, channel: Id) {
-        let Some(call) = self.calls.remove(&channel) else {
-            return;
-        };
-        self.drop_call_requests(channel);
-        if call.held_on.is_some() && self.signed_in {
-            self.request(
-                Pending::CallPresence,
-                Request::CallPresence(pb::CallPresence {
-                    channel,
-                    here: false,
-                }),
-            );
-        }
-    }
-
-    /// Has the answers to what `channel`'s call sent so far count for nothing.
-    fn drop_call_requests(&mut self, channel: Id) {
-        let asked = self.requests.values_mut().map(|(p, _)| p);
-        for pending in asked.chain(self.queue.iter_mut().map(|(_, p, _)| p)) {
-            if matches!(pending, Pending::CallKeys { channel: of } if *of == channel) {
-                *pending = Pending::CallGone;
-            }
-        }
-    }
-
-    /// After reconnecting, or after the log moved: every call goes on.
-    pub(crate) fn sync_calls(&mut self) {
-        let channels: Vec<Id> = self.calls.keys().copied().collect();
-        for channel in channels {
-            let call = self.calls.get_mut(&channel).expect("listed above");
-            call.allowed = None;
-            // A server reached again may have taken the silence as leaving.
-            let present = call.present_at.is_some();
-            let asks = call.asked.is_some() && self.signed_in;
-            if asks {
-                self.ask_into_call(channel);
-            }
-            if present {
-                self.tell_presence(channel, true);
-            }
-            self.step_call(channel);
-        }
-    }
-
-    /// The connection dropped: nothing in flight will be answered.
-    pub(crate) fn calls_disconnected(&mut self) {
-        let channels: Vec<Id> = self.calls.keys().copied().collect();
-        channels.into_iter().for_each(|c| self.step_call(c));
-    }
-
-    /// When a call next has something to do on its own (Unix ms).
-    pub(crate) fn calls_wakeup(&self) -> Option<u64> {
-        let now = self.now_ms;
-        let wakeup = |call: &Call| {
-            let presence = call.present_at.map(|t| t + PRESENCE_EVERY_MS);
-            let keys = call.keys.as_ref();
-            let look = keys.is_some_and(CallKeys::waits).then_some(now + LOOK_MS);
-            (presence.into_iter().chain(look))
-                .chain(keys.and_then(|keys| keys.wakes))
-                .min()
-        };
-        self.calls.values().filter_map(wakeup).min()
-    }
-
-    /// Lets time pass for calls: those with something due go on.
-    pub(crate) fn calls_tick(&mut self) {
-        let now = self.now_ms;
-        let due = |call: &Call| {
-            let wakes = call.keys.as_ref().and_then(|keys| keys.wakes);
-            wakes.is_some_and(|t| t <= now)
-        };
-        let stepped: Vec<Id> = (self.calls.iter())
-            .filter(|(_, call)| due(call))
-            .map(|(id, _)| *id)
-            .collect();
-        for channel in stepped {
-            self.step_call(channel);
-        }
-        let present: Vec<Id> = self
-            .calls
-            .iter()
-            .filter(|(_, call)| {
-                call.present_at
-                    .is_some_and(|t| t + PRESENCE_EVERY_MS <= now)
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for channel in present {
-            self.tell_presence(channel, true);
-        }
-    }
-
-    /// Somebody's device in a call says something about keys.
-    pub(crate) fn call_keys_came(&mut self, from: pb::CallKeysFrom) {
-        let (channel, now) = (from.channel, self.now_ms);
-        let party = PublicKey::from_bytes(&from.identity)
-            .and_then(|identity| Ok((identity, PublicKey::from_bytes(&from.device)?)));
-        let keys = self.calls.get_mut(&channel).and_then(|c| c.keys.as_mut());
-        let message = pb::CallKeyMessage::decode(from.message.as_slice());
-        if let (Ok((identity, device)), Ok(message), Some(keys)) = (party, message, keys) {
-            keys.got(Party { identity, device }, message, now);
-            self.step_call(channel);
-        }
-    }
-
     /// The member who has or had `device`, by the log.
     fn whose_device(&self, device: &PublicKey) -> Option<PublicKey> {
         let members = &self.community.as_ref()?.members;
@@ -377,199 +654,6 @@ impl Engine {
             devices.any(|d| d.device_key == *device)
         };
         members.iter().find(|(_, m)| of(m)).map(|(id, _)| *id)
-    }
-
-    /// Does what `channel`'s call needs now ([`CallKeys::step`]).
-    fn step_call(&mut self, channel: Id) {
-        let now = self.now_ms;
-        let Some(first) = self.log.first() else {
-            return;
-        };
-        let place = CallPlace {
-            community: entry_hash(first),
-            channel,
-        };
-        let me = Party {
-            identity: self.identity(),
-            device: self.device.device_key(),
-        };
-        let fresh = |read: &u64| now < read + ALLOWED_MS;
-        let Some(call) = self.calls.get(&channel) else {
-            return;
-        };
-        if !call.allowed.as_ref().is_some_and(|(_, read)| fresh(read)) {
-            let Some(readers) = self.call_readers_with_me(channel) else {
-                // The log that says so may be the one from before a new entry,
-                // but for one that no longer lists this device, which says why
-                // itself ([`Engine::calls_unlisted`]).
-                if self.signed_in && !self.unlisted_in(channel) {
-                    self.leave_with(channel, "You can no longer be in this call.");
-                }
-                return;
-            };
-            let call = self.calls.get_mut(&channel).expect("looked at above");
-            call.allowed = Some((readers.devices, now));
-        }
-        let head = self.log.len() - 1;
-        let head = (head as Id, entry_hash(&self.log[head]));
-        let log = &self.log;
-        let hash_at = |at: Id| log.get(usize::try_from(at).ok()?).map(entry_hash);
-        let call = self.calls.get_mut(&channel).expect("looked at above");
-        let (allowed, _) = call.allowed.as_ref().expect("read above");
-        let keys = call.keys.get_or_insert_with(|| CallKeys::new(me, place));
-        keys.step(&Around {
-            now,
-            allowed,
-            room: &call.room,
-            in_room: call.in_room,
-            connected: self.signed_in,
-            current: self.signed_in && !self.fetching_entries,
-            log: &hash_at,
-            head,
-            device: &self.keys.device,
-        });
-        let puts = std::mem::take(&mut keys.puts);
-        let out = std::mem::take(&mut keys.out);
-        let people = keys.people.take();
-        let lacks = std::mem::take(&mut keys.lacks);
-        if !puts.is_empty() {
-            self.events.push(Event::CallKeys { channel, puts });
-        }
-        if let Some(mut people) = people {
-            for person in people.iter_mut().filter(|p| p.identity.is_none()) {
-                person.identity = self.whose_device(&person.device);
-            }
-            let me = me.identity;
-            self.events.push(Event::CallPeople {
-                channel,
-                me,
-                people,
-            });
-        }
-        if lacks {
-            self.fetch_entries();
-        }
-        if !out.is_empty() {
-            let to = (out.into_iter())
-                .map(|(device, message)| pb::CallKeysTo {
-                    device: device.to_vec(),
-                    message: message.encode_to_vec(),
-                })
-                .collect();
-            self.request(
-                Pending::CallKeys { channel },
-                Request::SendCallKeys(pb::SendCallKeys { channel, to }),
-            );
-        }
-    }
-
-    pub(crate) fn call_answered(
-        &mut self,
-        pending: Pending,
-        reply: Reply,
-    ) -> Result<(), ClientError> {
-        match (pending, reply) {
-            (Pending::CallToken { channel }, Reply::VoiceToken(t)) => {
-                if let Some(call) = self.calls.get_mut(&channel) {
-                    call.held_on = None;
-                    call.asked = None;
-                    self.events.push(Event::CallToken {
-                        channel,
-                        url: t.livekit_url,
-                        token: t.token,
-                        room: t.room,
-                    });
-                }
-            }
-            (Pending::CallToken { channel }, Reply::CallTicket(issued)) => {
-                let Some(ticket) = issued.ticket else {
-                    return Err(ClientError::Malformed);
-                };
-                let Some(call) = self.calls.get_mut(&channel) else {
-                    return Ok(());
-                };
-                call.asked = None;
-                if !self.may_hold_call(&issued.via) {
-                    // A server that would get this device's address,
-                    // identity and keys, named by no one here.
-                    self.leave_with(
-                        channel,
-                        &format!(
-                            "This call was sent to {}, which no one here calls home or keeps copies on, so this device didn't go.",
-                            issued.via
-                        ),
-                    );
-                    return Ok(());
-                }
-                let presentation = pb::TicketPresentation {
-                    ticket: Some(ticket),
-                    via: issued.via.clone(),
-                    time: self.now,
-                    nonce: moose_core::keys::random_bytes::<16>().to_vec(),
-                };
-                let redeem = pb::RedeemTicket {
-                    presentation: Some(
-                        self.keys
-                            .device
-                            .sign(Purpose::TicketPresentation, presentation.encode_to_vec()),
-                    ),
-                    identity_document: Some(self.keys.document.clone()),
-                };
-                if let Some(call) = self.calls.get_mut(&channel) {
-                    call.held_on = Some(issued.via.clone());
-                }
-                self.events.push(Event::CallTicket {
-                    channel,
-                    via: issued.via,
-                    redeem: redeem.encode_to_vec(),
-                });
-            }
-            (Pending::CallPresence, Reply::Ok(_)) | (Pending::CallGone, _) => {}
-            (Pending::CallKeys { channel }, Reply::CallKeysSent(sent)) => {
-                let key = |bytes: &Vec<u8>| PublicKey::from_bytes(bytes).ok();
-                let later: Vec<_> = sent.later.iter().filter_map(key).collect();
-                let now = self.now_ms;
-                let keys = self.calls.get_mut(&channel).and_then(|c| c.keys.as_mut());
-                if let Some(keys) = keys {
-                    keys.passed_on(&later, u64::from(sent.wait_ms).max(1), now);
-                    self.step_call(channel);
-                }
-            }
-            _ => return Err(ClientError::Malformed),
-        }
-        Ok(())
-    }
-
-    pub(crate) fn call_failed(
-        &mut self,
-        pending: Pending,
-        e: pb::Error,
-    ) -> Result<(), ClientError> {
-        let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
-        match pending {
-            // The next report, or the server's own expiry, settles it.
-            Pending::CallPresence | Pending::CallGone => {}
-            Pending::CallToken { channel } => {
-                if self.calls.contains_key(&channel) {
-                    self.leave_with(channel, &e.message);
-                }
-            }
-            Pending::CallKeys { channel } if shut_out(code) => {
-                if self.calls.contains_key(&channel) {
-                    self.leave_with(channel, &e.message);
-                }
-            }
-            Pending::CallKeys { channel } => {
-                let (now, wait) = (self.now_ms, u64::from(e.wait_ms).max(REFUSED_MS));
-                let keys = self.calls.get_mut(&channel).and_then(|c| c.keys.as_mut());
-                if let Some(keys) = keys {
-                    keys.refused(wait, now);
-                    self.step_call(channel);
-                }
-            }
-            _ => return Err(ClientError::Malformed),
-        }
-        Ok(())
     }
 }
 
@@ -586,170 +670,4 @@ fn shut_out(code: ErrorCode) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::opened::tests::{member, private, sight};
-    use crate::tests::engine;
-    use moose_core::community::invite_code_hash;
-    use moose_core::keys::SigningKey;
-
-    fn called(e: &Engine) -> Vec<&Pending> {
-        let queued = e.queue.iter().map(|(_, p, _)| p);
-        (e.requests.values().map(|(p, _)| p))
-            .chain(queued)
-            .collect()
-    }
-
-    #[test]
-    fn whoever_is_let_in_against_the_rules_gets_no_key_and_the_call_goes_on() {
-        let (mut r, by, mallory) = private();
-        let channel = r.channel;
-        let them = engine();
-        let eve = SigningKey::from_seed(&them.keys.identity.to_seed());
-        let invite = pb::CreateInvite {
-            code_hash: invite_code_hash(b"eve").to_vec(),
-            ..Default::default()
-        };
-        r.write(&by, Change::CreateInvite(invite), None);
-        let join = pb::Join {
-            invite_code: b"eve".to_vec(),
-            identity_document: Some(them.keys.document.clone()),
-            ..Default::default()
-        };
-        r.write(&eve, Change::Join(join), None);
-        r.write(&mallory, sight(channel, member(&eve), true), None);
-        let device = them.device.device_key();
-        let all = Readers::of_call(r.log(), channel, &|_| None, r.e.now);
-        assert!(all.devices.contains_key(&device));
-        let mine = r.e.call_readers_with_me(channel).unwrap();
-        assert!(!mine.devices.contains_key(&device));
-
-        r.e.calls.insert(channel, Call::default());
-        let me = r.e.device.device_key();
-        let _ = r.e.take();
-        let now = r.e.now_ms;
-        r.e.call_room(channel, &[me, device], now);
-        r.e.call_room(channel, &[me, device], now + keys::UNHEARD_MS);
-        let (_, told) = r.e.take();
-        let shown = told.iter().rev().find_map(|e| match e {
-            Event::CallPeople { people, .. } => Some(people),
-            _ => None,
-        });
-        let [eve_there] = &shown.unwrap()[..] else {
-            panic!("{told:?}");
-        };
-        assert!(eve_there.shut_out && eve_there.device == device);
-        assert_eq!(eve_there.identity, Some(eve.public()));
-        let left = |e: &Event| matches!(e, Event::CallLeft { .. });
-        assert!(!told.iter().any(left) && r.e.calls.contains_key(&channel));
-        assert!(!(called(&r.e).iter()).any(|p| matches!(p, Pending::CallKeys { .. })));
-    }
-
-    #[test]
-    fn whoever_joins_while_the_connection_is_gone_gets_in_once_it_is_back() {
-        let of = |p: &Pending| matches!(p, Pending::CallToken { .. });
-        let asked = |e: &Engine| called(e).into_iter().filter(|p| of(p)).count();
-        for joined_before in [true, false] {
-            println!("joined before it went: {joined_before}");
-            let mut r = crate::names_keys::Read::owned();
-            let channel = r.channel;
-            let held = r.e.community.as_mut().unwrap();
-            held.channels.get_mut(&channel).unwrap().kind =
-                moose_core::community::ChannelKind::Voice;
-            r.e.signed_in = joined_before;
-            let now = r.e.now_ms;
-            r.e.join_call(channel, "", now);
-            assert_eq!(asked(&r.e), usize::from(joined_before));
-            r.e.disconnected();
-            assert_eq!(asked(&r.e), 0);
-            r.e.signed_in = true;
-            r.e.sync_calls();
-            r.e.sync_calls();
-            assert_eq!(asked(&r.e), 1);
-            r.e.pump();
-            r.answer(of, Reply::VoiceToken(pb::VoiceToken::default()));
-            // Once in, the next connection asks for nothing.
-            r.e.disconnected();
-            r.e.signed_in = true;
-            r.e.sync_calls();
-            assert_eq!(asked(&r.e), 0);
-        }
-    }
-
-    #[test]
-    fn a_device_shut_out_of_a_call_leaves_it_and_asks_no_more() {
-        for code in [
-            ErrorCode::NotPermitted,
-            ErrorCode::Banned,
-            ErrorCode::NotAMember,
-            ErrorCode::DeviceRevoked,
-        ] {
-            let mut e = engine();
-            e.signed_in = true;
-            e.calls.insert(7, Call::default());
-            let refusal = pb::Error {
-                code: code as i32,
-                message: "No.".into(),
-                ..Default::default()
-            };
-            let pending = Pending::CallKeys { channel: 7 };
-            e.call_failed(pending, refusal).unwrap();
-            assert!(e.calls.is_empty(), "{code:?}");
-            assert_eq!(e.calls_wakeup(), None);
-            let left = |event: &Event| matches!(event, Event::CallLeft { channel: 7, .. });
-            assert!(e.events.iter().any(left));
-        }
-    }
-
-    /// An app that joins anew has an empty keyring: it is given its key once
-    /// more, and an answer to what it sent before counts for nothing.
-    #[test]
-    fn whoever_joins_a_call_anew_is_given_all_keys_anew() {
-        let mut r = crate::names_keys::Read::owned();
-        let channel = r.channel;
-        let held = r.e.community.as_mut().unwrap();
-        held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;
-        r.e.signed_in = true;
-        let me = r.e.device.device_key();
-        let mut keys = vec![];
-        for _ in 0..2 {
-            let now = r.e.now_ms;
-            r.e.join_call(channel, "", now);
-            r.e.call_room(channel, &[me], now);
-            let (_, told) = r.e.take();
-            let mut puts = told.into_iter().filter_map(|e| match e {
-                Event::CallKeys { puts, .. } => Some(puts),
-                _ => None,
-            });
-            let puts = puts.next().expect("its own key");
-            assert_eq!(puts.iter().map(|p| p.device).collect::<Vec<_>>(), [me]);
-            keys.push(puts[0].key);
-        }
-        assert_ne!(keys[0], keys[1]);
-    }
-
-    #[test]
-    fn a_call_is_due_only_while_something_can_be_done_for_it() {
-        let mut r = crate::names_keys::Read::owned();
-        let channel = r.channel;
-        let held = r.e.community.as_mut().unwrap();
-        held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;
-        r.e.signed_in = true;
-        let me = r.e.device.device_key();
-        let mut now = r.e.now_ms;
-        r.e.join_call(channel, "", now);
-        r.e.call_room(channel, &[me], now);
-        let _ = r.e.take();
-        // Each time it wakes it does what was due: no turn after turn.
-        let mut turns = 0;
-        let end = now + 600_000;
-        while let Some(at) = r.e.calls_wakeup().filter(|at| *at < end) {
-            assert!(at > now, "due at {at}, looked at {now}");
-            now = at;
-            r.e.set_time(now);
-            r.e.calls_tick();
-            turns += 1;
-            assert!(turns < 50, "{turns} times in {} ms", now + 600_000 - end);
-        }
-    }
-}
+mod tests;

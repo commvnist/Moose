@@ -1212,16 +1212,7 @@ enum Pending {
         answer: Box<pb::Content>,
         unclaimed: bool,
     },
-    CallToken {
-        channel: Id,
-    },
-    CallPresence,
-    CallKeys {
-        channel: Id,
-    },
-    /// Any of these of a call that this device left meanwhile: the answer isn't
-    /// one to the call it may be in there by now.
-    CallGone,
+    Call(call::PendingCall),
     Upload {
         handle: u64,
         /// The file, where it was paid for with tokens.
@@ -1262,18 +1253,6 @@ enum Pending {
     /// Send tokens (decision record 0006); the blinded inputs wait in
     /// [`sealed::Sealing`].
     Tokens,
-}
-
-impl Pending {
-    fn is_call(&self) -> bool {
-        matches!(
-            self,
-            Pending::CallToken { .. }
-                | Pending::CallPresence
-                | Pending::CallKeys { .. }
-                | Pending::CallGone
-        )
-    }
 }
 
 /// A page of a group's commits, part of which may be read already.
@@ -1977,7 +1956,7 @@ pub struct Engine {
     profile_key: Vec<u8>,
     device: Device,
     /// The calls this device is in, of which nothing reaches saved state.
-    calls: BTreeMap<Id, call::Call>,
+    calls: call::Calls,
     server_name: String,
     /// The log this engine follows: 0 is the server's community, any
     /// other a conversation hosted beside it. Only space 0's engine signs
@@ -2364,7 +2343,7 @@ impl Engine {
             keys,
             profile_key: Vec::new(),
             device,
-            calls: BTreeMap::new(),
+            calls: call::Calls::default(),
             server_name: server_name.to_owned(),
             reading: None,
             relaying: false,
@@ -6188,7 +6167,7 @@ impl Engine {
                             // meanwhile, and this one says for how long.
                             && !(e.wait_ms > 0 && matches!(pending, Pending::Commit { .. }))
                             // There may be newer keys by then.
-                            && !matches!(pending, Pending::CallKeys { .. })
+                            && !matches!(pending, Pending::Call(call::PendingCall::Keys { .. }))
                             && !self.slowed(&pending, &e)
                             // Every other change would wait behind it.
                             && !carries_lost(&pending)
@@ -6573,10 +6552,28 @@ impl Engine {
     }
 
     fn answered(&mut self, pending: Pending, reply: Reply) -> Result<(), ClientError> {
-        if pending.is_call() {
-            return self.call_answered(pending, reply);
-        }
         match (pending, reply) {
+            (Pending::Call(pending), reply) => {
+                use call::{CallReply, PendingCall};
+                let reply = match (pending, reply) {
+                    (PendingCall::Token { channel }, Reply::VoiceToken(token)) => {
+                        CallReply::Token { channel, token }
+                    }
+                    (PendingCall::Token { channel }, Reply::CallTicket(issued)) => {
+                        CallReply::Ticket {
+                            channel,
+                            via: issued.via,
+                            ticket: issued.ticket.ok_or(ClientError::Malformed)?,
+                        }
+                    }
+                    (PendingCall::Keys { channel }, Reply::CallKeysSent(sent)) => {
+                        CallReply::Keys { channel, sent }
+                    }
+                    (PendingCall::Presence, Reply::Ok(_)) | (PendingCall::Gone, _) => return Ok(()),
+                    _ => return Err(ClientError::Malformed),
+                };
+                self.call_reply(reply);
+            }
             (Pending::Auth, Reply::Ready(ready)) => self.ready(ready),
             (Pending::MoveSpace { from, space }, Reply::MoveState(m)) => {
                 let stage = match pb::move_state::State::try_from(m.state) {
@@ -7462,10 +7459,13 @@ impl Engine {
                 s.turn_at = Some(self.now_ms + CLAIMS_AGAIN_MS);
                 self.idle(slot);
             }
-            p @ (Pending::CallToken { .. }
-            | Pending::CallPresence
-            | Pending::CallKeys { .. }
-            | Pending::CallGone) => return self.call_failed(p, e),
+            Pending::Call(call::PendingCall::Presence | call::PendingCall::Gone) => {}
+            Pending::Call(call::PendingCall::Token { channel }) => {
+                self.call_reply(call::CallReply::JoinRefused { channel, error: e })
+            }
+            Pending::Call(call::PendingCall::Keys { channel }) => {
+                self.call_reply(call::CallReply::KeysRefused { channel, error: e })
+            }
             // It may have been ordered all the same: the group's commits say,
             // as after a lost connection.
             Pending::Commit { slot }
@@ -14365,7 +14365,7 @@ mod tests {
         e.requests.insert(
             9,
             (
-                Pending::CallKeys { channel: 1 },
+                Pending::Call(call::PendingCall::Keys { channel: 1 }),
                 Request::SendCallKeys(pb::SendCallKeys::default()),
             ),
         );
@@ -16054,9 +16054,9 @@ mod tests {
         let mut e = engine();
         e.community = Some(conversation);
         let mut issue = |via: &str| {
-            e.calls.entry(2).or_default();
-            e.call_answered(
-                Pending::CallToken { channel: 2 },
+            e.seed_call(2);
+            e.answered(
+                Pending::Call(call::PendingCall::Token { channel: 2 }),
                 Reply::CallTicket(pb::CallTicketIssued {
                     ticket: Some(Signed::default()),
                     via: via.into(),
