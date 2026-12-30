@@ -14417,6 +14417,9 @@ mod tests {
         for wrong_names in [true, false] {
             let mut restored = Engine::restore(&snapshot, "chat.example").unwrap();
             assert_eq!(restored.group_names.pending(), Some(early));
+            // What this device would call the groups meanwhile isn't saved.
+            let saved = pb::ClientState::decode(restored.snapshot().as_slice()).unwrap();
+            assert!(saved.names.is_empty() && saved.names_at == 0);
             let challenge = pb::ServerFrame {
                 space: 0,
                 frame: Some(Frame::Challenge(pb::Challenge {

@@ -40,6 +40,16 @@ pub struct Unanswered {
 impl Unanswered {
     /// Before the database of `pool`.
     pub async fn before(pool: &PgPool, lost: Lost) -> Self {
+        Self::losing(pool, lost, false).await
+    }
+
+    /// As [`Self::before`], but the commit lost is that of a transaction that
+    /// appends to a log: not of whatever else the server commits meanwhile.
+    pub async fn before_append(pool: &PgPool, lost: Lost) -> Self {
+        Self::losing(pool, lost, true).await
+    }
+
+    async fn losing(pool: &PgPool, lost: Lost, appends_only: bool) -> Self {
         let options = pool.connect_options();
         let to = (options.get_host().to_owned(), options.get_port());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -60,12 +70,17 @@ impl Unanswered {
                         losing.clone(),
                         away.clone(),
                         intercept.clone(),
+                        appends_only,
                     ));
                 }
             }
         });
         let options = (*options).clone().host("127.0.0.1").port(at.port());
-        let options = options.ssl_mode(sqlx::postgres::PgSslMode::Disable);
+        let mut options = options.ssl_mode(sqlx::postgres::PgSslMode::Disable);
+        if appends_only {
+            // Every statement then arrives with its text, to be told by.
+            options = options.statement_cache_capacity(0);
+        }
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(20)
             // As the server's own.
@@ -102,14 +117,23 @@ async fn carry(
     losing: Arc<AtomicBool>,
     away: Arc<AtomicBool>,
     gate: Arc<CommitGate>,
+    appends_only: bool,
 ) {
+    // Whether the transaction under way has written to a log.
+    let mut appending = false;
     let (mut asked, mut said) = (vec![0; 65536], vec![0; 65536]);
     loop {
         tokio::select! {
             n = near.read(&mut asked) => {
                 let Ok(n @ 1..) = n else { return };
-                let commits = asked[..n].windows(6).any(|w| w == b"COMMIT");
-                if !commits || !losing.swap(false, SeqCst) {
+                let says = |what: &[u8]| asked[..n].windows(what.len()).any(|w| w == what);
+                appending |= says(b"INSERT INTO governance_log");
+                let commits = says(b"COMMIT");
+                let wanted = commits && (appending || !appends_only);
+                if commits || says(b"ROLLBACK") {
+                    appending = false;
+                }
+                if !wanted || !losing.swap(false, SeqCst) {
                     far.write_all(&asked[..n]).await.unwrap();
                     continue;
                 }

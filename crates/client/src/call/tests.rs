@@ -45,7 +45,8 @@ fn request_id(r: &mut crate::names_keys::Read, is: impl Fn(&Request) -> bool) ->
         .0
 }
 
-fn sign_in(r: &mut crate::names_keys::Read, now: u64) {
+/// Signs in again and returns every request the engine made while doing so.
+fn sign_in(r: &mut crate::names_keys::Read, now: u64) -> Vec<(u64, Request)> {
     let server_name = r.e.server_name.clone();
     receive(
         &mut r.e,
@@ -55,7 +56,14 @@ fn sign_in(r: &mut crate::names_keys::Read, now: u64) {
         }),
         now,
     );
-    let auth = request_id(r, |q| matches!(q, Request::Auth(_)));
+    let mut made = r.requests();
+    let find = |made: &[(u64, Request)], is: fn(&Request) -> bool| {
+        made.iter()
+            .rfind(|(_, q)| is(q))
+            .expect("request on the wire")
+            .0
+    };
+    let auth = find(&made, |q| matches!(q, Request::Auth(_)));
     let head = pb::Head {
         sequence: r.log().head_sequence,
         hash: r.log().head_hash.to_vec(),
@@ -71,7 +79,8 @@ fn sign_in(r: &mut crate::names_keys::Read, now: u64) {
         }),
         now,
     );
-    let entries = request_id(r, |q| matches!(q, Request::GetEntries(_)));
+    made.extend(r.requests());
+    let entries = find(&made, |q| matches!(q, Request::GetEntries(_)));
     reply(
         &mut r.e,
         entries,
@@ -81,6 +90,8 @@ fn sign_in(r: &mut crate::names_keys::Read, now: u64) {
         }),
         now,
     );
+    made.extend(r.requests());
+    made
 }
 
 fn add_caller(r: &mut crate::names_keys::Read) -> (SigningKey, PublicKey) {
@@ -207,24 +218,39 @@ fn late_key_reply_does_not_affect_a_rejoined_call() {
 fn call_recovers_after_transport_reconnect() {
     let mut r = crate::names_keys::Read::owned();
     let channel = voice(&mut r);
+    let queued = voice(&mut r);
     let now = r.e.now_ms;
-    let joined = |q: &Request| matches!(q, Request::JoinVoice(j) if j.channel == channel);
+    let joins = |id| move |q: &Request| matches!(q, Request::JoinVoice(j) if j.channel == id);
     r.e.join_call(channel, "", now);
-    let before = request_id(&mut r, joined);
-    r.e.disconnected();
+    let before = request_id(&mut r, joins(channel));
+    // One request is on the wire and one waits to be sent as the line drops.
+    r.e.tokens = 0.0;
+    r.e.join_call(queued, "", now);
     assert!(r.requests().is_empty());
-    sign_in(&mut r, now);
-    let after = request_id(&mut r, joined);
-    assert_ne!(before, after);
-    reply(
-        &mut r.e,
-        after,
-        Reply::VoiceToken(pb::VoiceToken::default()),
-        now,
-    );
-    assert!(r.e.take().1.iter().any(|e| matches!(
-        e, Event::CallToken { channel: id, .. } if *id == channel
-    )));
+    r.e.disconnected();
+    let later = now + 60_000;
+    r.e.tick(later);
+    assert!(r.requests().is_empty());
+    let mut made = sign_in(&mut r, later);
+    r.e.tick(later + 60_000);
+    made.extend(r.requests());
+    // Each call asks to get in once: nothing of the old connection is sent.
+    for id in [channel, queued] {
+        let asked: Vec<_> = made.iter().filter(|(_, q)| joins(id)(q)).collect();
+        let [(after, _)] = asked.as_slice() else {
+            panic!("asked {} times to get into a call", asked.len());
+        };
+        assert_ne!(before, *after);
+        reply(
+            &mut r.e,
+            *after,
+            Reply::VoiceToken(pb::VoiceToken::default()),
+            later + 60_000,
+        );
+        assert!(r.e.take().1.iter().any(|e| matches!(
+            e, Event::CallToken { channel, .. } if *channel == id
+        )));
+    }
 }
 
 #[test]
@@ -232,13 +258,28 @@ fn removed_member_gets_no_later_call_keys() {
     let mut r = crate::names_keys::Read::owned();
     let channel = voice(&mut r);
     let (who, peer) = add_caller(&mut r);
+    let (_, stays) = add_caller(&mut r);
     let by = r.owner_key();
     let now = r.e.now_ms;
-    let room = [r.e.device.device_key(), peer];
+    let room = [r.e.device.device_key(), peer, stays];
     let sends = |q: &Request| matches!(q, Request::SendCallKeys(k) if k.channel == channel);
+    let told = |q: &Request, device: PublicKey| match q {
+        Request::SendCallKeys(k) => k.to.iter().any(|to| to.device == device.to_vec()),
+        _ => false,
+    };
     r.e.join_call(channel, "", now);
     r.e.call_room(channel, &room, now);
-    let _ = request_id(&mut r, sends);
+    let first = request_id(&mut r, sends);
+    // The server held both back, so both are still owed the key.
+    reply(
+        &mut r.e,
+        first,
+        Reply::CallKeysSent(pb::CallKeysSent {
+            later: vec![peer.to_vec(), stays.to_vec()],
+            wait_ms: 1_000,
+        }),
+        now,
+    );
     let entry = r.signed(
         &by,
         Change::Kick(pb::Kick {
@@ -255,11 +296,14 @@ fn removed_member_gets_no_later_call_keys() {
         now,
     );
     assert!(!r.log().is_member(&who.public()));
-    for at in [now, now + 1_000, now + 5_000, now + 20_000] {
+    let mut made = r.requests();
+    for at in [now + 2_000, now + 5_000, now + 20_000] {
         r.e.call_room(channel, &room, at);
         r.e.tick(at);
-        assert!(r.requests().iter().all(|(_, q)| !sends(q)));
+        made.extend(r.requests());
     }
+    assert!(made.iter().any(|(_, q)| told(q, stays)));
+    assert!(!made.iter().any(|(_, q)| told(q, peer)));
 }
 
 #[test]
