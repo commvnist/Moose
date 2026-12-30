@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use moose_core::community::{ChannelKind, Community, sign_entry};
-use moose_core::encryption::{self, Device, EncryptionError, Group, Head, Renew};
 use moose_core::identity::{issue_device_certificate, rotate_identity, sign_recovery_change};
 use moose_core::keys::PublicKey;
 use moose_core::permissions::Permissions;
+use moose_e2ee::encryption::{self, Device, EncryptionError, Group, Head, Renew};
 use moose_proto::Message as _;
 use moose_proto::v1::{
     self as pb, Signed, client_frame::Request, community_entry::Change, response::Result as Reply,

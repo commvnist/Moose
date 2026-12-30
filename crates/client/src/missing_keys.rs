@@ -4,8 +4,8 @@
 //! are fetched again then. And the other side: answering a request that
 //! whoever took it on may have left without the right keys.
 
-use moose_core::encryption::{Group, KeyringTaken, MAX_EPOCHS_ASKED};
 use moose_core::permissions::Permissions;
+use moose_e2ee::encryption::{Group, KeyringTaken, MAX_EPOCHS_ASKED};
 
 use crate::sealed::random_below;
 use crate::{BTreeMap, BTreeSet, Engine, Event, Id, MAX_PINS, Opened, Outgoing, PublicKey, pb};
@@ -754,7 +754,7 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::tests::engine;
-    use moose_core::encryption::{Head, HeldKey, MAX_KEYRING_KEYS};
+    use moose_e2ee::encryption::{Head, HeldKey, MAX_KEYRING_KEYS};
 
     /// A message lies further back than one answer reaches from where this
     /// device joined, and the member who answers holds every key.

@@ -3,11 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use moose_core::encryption::{
+use moose_core::keys::PublicKey;
+use moose_e2ee::encryption::{
     CarriedChannel, Commit, Device, EncryptionError, Group, Head, HeldKey, Readers, commit_frame,
     commit_head_hint, key_package_owner, key_package_ref, parse_group_id, trim_welcome,
 };
-use moose_core::keys::PublicKey;
 use moose_proto::v1 as pb;
 
 use crate::patch::patched;

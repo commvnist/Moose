@@ -3,10 +3,10 @@
 use std::cell::RefCell;
 
 use moose_client::{mentions, rich};
-use moose_core::encryption::{EncryptionError, Opened, key_commitment, verify_sealed};
 use moose_core::gossip::Heard;
 use moose_core::keys::Purpose;
 use moose_core::member::read_profile;
+use moose_e2ee::encryption::{EncryptionError, Opened, key_commitment, verify_sealed};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb};
 
@@ -65,7 +65,7 @@ pub fn envelope((channel, epoch): (u64, u64), key: &[u8; 32], plain: &[u8]) -> V
         group_id,
         epoch,
         nonce: NONCE.to_vec(),
-        key_mark: moose_core::encryption::key_mark(key, &NONCE).to_vec(),
+        key_mark: moose_e2ee::encryption::key_mark(key, &NONCE).to_vec(),
     }
     .encode_to_vec()
 }

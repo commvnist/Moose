@@ -7,9 +7,9 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use moose_core::community::invite_code_hash;
-use moose_core::encryption::{commit_frame, committer_order, group_id, parse_group_id};
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::permissions::Permissions;
+use moose_e2ee::encryption::{commit_frame, committer_order, group_id, parse_group_id};
 use moose_proto::Message as _;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::event::Event as E;
@@ -891,7 +891,7 @@ impl World {
             }
             Request::PublishKeyPackages(p) => {
                 let key = self.apps[n].device.device_key().to_vec();
-                let adds = moose_core::encryption::key_package_adds;
+                let adds = moose_e2ee::encryption::key_package_adds;
                 let had = self.server.packages.get(&key);
                 let first = had.is_none_or(|(_, last)| !adds(last)) && adds(&p.last_resort);
                 self.server
@@ -1279,7 +1279,7 @@ impl World {
         let readers = self.apps[0].current_readers(self.channel).unwrap();
         let (epoch, channel) = (self.server.epoch, self.channel);
         let submit =
-            |epoch: u64, commit: Vec<u8>, of: &moose_core::encryption::Commit| pb::SubmitCommit {
+            |epoch: u64, commit: Vec<u8>, of: &moose_e2ee::encryption::Commit| pb::SubmitCommit {
                 channel,
                 epoch,
                 commit,
@@ -1422,7 +1422,7 @@ impl World {
             return;
         }
         let package = self.server.packages[victim.as_bytes().as_slice()].1.clone();
-        let renew = moose_core::encryption::Renew {
+        let renew = moose_e2ee::encryption::Renew {
             regardless: [victim].into(),
             ..Default::default()
         };
@@ -2437,7 +2437,7 @@ fn who_asks_for_many_keys_keeps_nobody_from_theirs() {
         let texts = vec![pb::MarkedText {
             epoch: key.epoch,
             nonce: nonce.to_vec(),
-            key_mark: moose_core::encryption::key_mark(of, &nonce)[..moose_core::told::MARK]
+            key_mark: moose_e2ee::encryption::key_mark(of, &nonce)[..moose_core::told::MARK]
                 .to_vec(),
         }];
         let wanted = pb::KeysWanted { texts };

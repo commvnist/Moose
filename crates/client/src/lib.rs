@@ -81,16 +81,16 @@ use moose_core::community::{
     Community, Effect, EntryError, Given, Id, entry_hash, sign_entry, sign_entry_with,
 };
 use moose_core::deletion::{self, MAX_DELETIONS};
-use moose_core::encryption::{
-    Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
-    KeyringSecret, LeavingChannel, Opened, ReaderTracker, Readers, WelcomedNamesKeys, commit_frame,
-    group_id, parse_group_id,
-};
 use moose_core::identity::Document;
 use moose_core::keys::{PublicKey, Purpose, SigningKey};
 use moose_core::names::{self, KeyId, NamesKey, NamesKeys};
 use moose_core::permissions::Permissions;
 use moose_core::tokens::Class;
+use moose_e2ee::encryption::{
+    Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
+    KeyringSecret, LeavingChannel, Opened, ReaderTracker, Readers, WelcomedNamesKeys, commit_frame,
+    group_id, parse_group_id,
+};
 use moose_proto::COMMIT_PART_BYTES;
 use moose_proto::Message as _;
 use moose_proto::v1::{
@@ -320,7 +320,7 @@ impl Candidate {
         Some(Self {
             epoch: commit.epoch,
             group,
-            head: moose_core::encryption::commit_head_hint(&commit.commit),
+            head: moose_e2ee::encryption::commit_head_hint(&commit.commit),
             sent_by: PublicKey::from_bytes(&commit.sent_by).ok(),
             logged: commit.head_sequence,
         })
@@ -969,7 +969,7 @@ impl Message {
             sent_at: at.sent_at,
             server_time: at.server_time,
             disappears_after: timer::counted(at.disappears_after),
-            reference: moose_core::encryption::message_ref(&at.sender, &at.nonce),
+            reference: moose_e2ee::encryption::message_ref(&at.sender, &at.nonce),
             kind: shown.kind,
             text: shown.text,
             attachments: shown.attachments,
@@ -1711,10 +1711,10 @@ struct FirstOpening {
 }
 
 impl FirstOpening {
-    fn of(o: &moose_core::encryption::Opened, id: u64, stay: u64) -> Self {
+    fn of(o: &moose_e2ee::encryption::Opened, id: u64, stay: u64) -> Self {
         Self {
             id,
-            reference: Some(moose_core::encryption::message_ref(&o.identity, &o.nonce)),
+            reference: Some(moose_e2ee::encryption::message_ref(&o.identity, &o.nonce)),
             since: stay,
             last: stay,
         }
@@ -3632,7 +3632,7 @@ impl Engine {
         // comes into it again as one that a group went on without.
         let load = |name: Id,
                     start: u64,
-                    carried: Vec<moose_core::encryption::CarriedChannel>,
+                    carried: Vec<moose_e2ee::encryption::CarriedChannel>,
                     head: Option<Head>| {
             let id = group_id(name, start);
             match engine.device.load_group(&id, Vec::new(), head) {
@@ -3661,7 +3661,7 @@ impl Engine {
             let head = saved_head(g.head_sequence, &g.head_hash);
             let previous_head = saved_head(g.previous_head_sequence, &g.previous_head_hash);
             let carried = |channels: Vec<pb::CarriedChannel>| {
-                let carried = |c: pb::CarriedChannel| moose_core::encryption::CarriedChannel {
+                let carried = |c: pb::CarriedChannel| moose_e2ee::encryption::CarriedChannel {
                     channel: c.channel,
                     channel_start: c.channel_start,
                     group_start: c.group_start,
@@ -3727,7 +3727,7 @@ impl Engine {
             // Saved before groups were kept apart: the channel's own group,
             // whose epochs are the channel's.
             let load = |start: u64| {
-                let carried = moose_core::encryption::CarriedChannel {
+                let carried = moose_e2ee::encryption::CarriedChannel {
                     channel: g.channel,
                     channel_start: start,
                     group_start: start,
@@ -4622,7 +4622,7 @@ impl Engine {
 
     /// The reference `queued` has as a message of this identity's.
     fn reference_of(&self, queued: &Queued) -> [u8; 16] {
-        moose_core::encryption::message_ref(&self.identity(), &queued.send_id)
+        moose_e2ee::encryption::message_ref(&self.identity(), &queued.send_id)
     }
 
     /// The texts a person wrote here that their servers haven't taken yet,
@@ -10246,7 +10246,7 @@ impl Engine {
             Some(r) => TURN_WAIT_MS + TURN_STEP_MS * r as u64,
             None => {
                 let order =
-                    |d: &PublicKey| moose_core::encryption::committer_order(slot, newest, d);
+                    |d: &PublicKey| moose_e2ee::encryption::committer_order(slot, newest, d);
                 let mine = order(&me);
                 let before = |d: &&PublicKey| order(d) < mine;
                 if own {
@@ -11102,7 +11102,7 @@ impl Engine {
             .unwrap_or_else(|| self.lead(slot));
         let request_group = self.request_group(slot);
         let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
-        let renew = group.map(|g| moose_core::encryption::Renew {
+        let renew = group.map(|g| moose_e2ee::encryption::Renew {
             regardless: self.returned(g, readers),
             if_added: self.asked_anew(slot, g),
         });
@@ -11125,8 +11125,8 @@ impl Engine {
             && s.unordered
             && group.start() > 0
             && (claims.values().flatten()).any(|p| match ahead {
-                Some(_) => moose_core::encryption::addable_by(p, server_now),
-                None => moose_core::encryption::is_misdated(p),
+                Some(_) => moose_e2ee::encryption::addable_by(p, server_now),
+                None => moose_e2ee::encryption::is_misdated(p),
             })
         {
             let wait = match (ahead, s.time_unheard) {
@@ -11537,7 +11537,7 @@ impl Engine {
             // member's own.
             Outgoing::Text(text) if text.deletes.is_empty() && !text.is_post() => {
                 let me = &self.keys.identity;
-                let own = moose_core::encryption::message_ref(&me.public(), &text.send_id);
+                let own = moose_e2ee::encryption::message_ref(&me.public(), &text.send_id);
                 let secret = deletion::secret(me, &own);
                 (deletion::tag(&secret).to_vec(), vec![])
             }
@@ -11604,7 +11604,7 @@ impl Engine {
             }
             Err(e) => return Err(e.into()),
         };
-        let hash = moose_core::encryption::envelope_hash(&envelope);
+        let hash = moose_e2ee::encryption::envelope_hash(&envelope);
         // One too long for the tokens held goes signed in.
         let count = moose_core::tokens::tokens_for_message(envelope.len());
         let payment = seal.and_then(|class| self.pay(channel, class, count));
@@ -12656,7 +12656,7 @@ impl Engine {
     fn forget_sent(&mut self, channel: Id, reference: &[u8; 16]) -> bool {
         let me = self.identity();
         let named =
-            |send_id: &[u8; 16]| moose_core::encryption::message_ref(&me, send_id) == *reference;
+            |send_id: &[u8; 16]| moose_e2ee::encryption::message_ref(&me, send_id) == *reference;
         self.sent.retain(|t| !named(&t.text.send_id));
         self.drop_queued(channel, |t| named(&t.send_id));
         let edits = |t: &Queued| t.edits().is_some_and(|(_, of)| of == *reference);
@@ -12929,7 +12929,7 @@ pub fn benchmark_join(
     now_ms: &dyn Fn() -> f64,
 ) -> Result<JoinBenchmark, ClientError> {
     let replay = benchmark_engine(members, entries, now_ms)?;
-    let group = moose_core::encryption::benchmark(devices, away, now_ms)?;
+    let group = moose_e2ee::encryption::benchmark(devices, away, now_ms)?;
     let transfer = |bytes: usize| bytes as f64 * 8.0 / (mbit * 1_000_000.0) * 1000.0;
     let [commit, welcome, tree] = group.add_bytes;
     Ok(JoinBenchmark {

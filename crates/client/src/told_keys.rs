@@ -27,9 +27,9 @@
 //! A told key is a guess of whoever told it: it is tried only on texts marked as
 //! sealed with it, whose own signatures say who wrote them.
 
-use moose_core::encryption::{EpochKey, Head, MAX_CIPHERTEXT_BYTES, Readers};
 use moose_core::keys::PublicKey;
 use moose_core::told::{self, Step};
+use moose_e2ee::encryption::{EpochKey, Head, MAX_CIPHERTEXT_BYTES, Readers};
 
 use crate::apart::{KeyId, Now, TextKey, Unopened, id_of};
 use crate::sealed::random_below;
@@ -878,7 +878,7 @@ impl Engine {
         let slot = self.slot_of(channel).and_then(|slot| self.slots.get(&slot));
         let group = slot.and_then(|s| s.group.as_ref());
         let is_held = |(epoch, key): &Step| {
-            let held = |g: &moose_core::encryption::Group| g.holds_key(channel, *epoch, key);
+            let held = |g: &moose_e2ee::encryption::Group| g.holds_key(channel, *epoch, key);
             group.is_some_and(held)
         };
         let (held, new): (Vec<Step>, Vec<Step>) = keys.into_iter().partition(is_held);
@@ -1259,19 +1259,19 @@ mod tests {
             let mut r = Place::owned();
             let clock = r.e.now - fast;
             r.e.server_clock.heard(clock, r.e.now);
-            let head = moose_core::encryption::Head {
+            let head = moose_e2ee::encryption::Head {
                 sequence: 1,
                 hash: [0; 32],
             };
             let mut group = r.e.device.create_group(r.channel, 5, head).unwrap();
             let (epoch, key) = (4, [2; 32]);
-            let held = moose_core::encryption::HeldKey::confirmed(epoch, key);
+            let held = moose_e2ee::encryption::HeldKey::confirmed(epoch, key);
             group.adopt_channel_keys(r.channel, vec![held]);
             r.e.slots.entry(r.channel).or_default().group = Some(group);
             let text = pb::MarkedText {
                 epoch,
                 nonce: vec![1; 24],
-                key_mark: moose_core::encryption::key_mark(&key, &[1; 24])[..told::MARK].to_vec(),
+                key_mark: moose_e2ee::encryption::key_mark(&key, &[1; 24])[..told::MARK].to_vec(),
             };
             let wanted = pb::KeysWanted { texts: vec![text] };
             let kind = pb::content::Kind::KeysWanted(wanted);
@@ -1362,7 +1362,7 @@ mod tests {
     /// all the others: what that is in bytes as sent, padded, to every device.
     #[test]
     fn what_it_takes_to_tell_the_keys_of_many_steps_to_many_devices() {
-        use moose_core::encryption::padded_len;
+        use moose_e2ee::encryption::padded_len;
         for (devices, most_mb) in [(100, 2), (500, 20), (2_000, 200)] {
             let steps: Vec<Step> = (0..64).map(|n| (n, key(n))).collect();
             let of = |n: usize| (n.saturating_sub(devices - 64)..64).collect();
@@ -1428,7 +1428,7 @@ mod tests {
     /// `of`: each person has one device, and its key is theirs here.
     fn readers(of: &[PublicKey]) -> Readers {
         Readers {
-            head: moose_core::encryption::Head {
+            head: moose_e2ee::encryption::Head {
                 sequence: 0,
                 hash: [0; 32],
             },

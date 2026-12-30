@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 moose-core.workspace = true
+moose-e2ee.workspace = true
 moose-client.workspace = true
 moose-proto.workspace = true
 wasm-bindgen.workspace = true

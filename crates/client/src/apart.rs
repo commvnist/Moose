@@ -5,8 +5,8 @@
 //! of what it couldn't open there ([`crate::told_keys`], where the rules are that
 //! this keeps to as well).
 
-use moose_core::encryption::{EpochKey, Group, Head, is_marked, key_mark};
 use moose_core::told::{MARK, Step};
+use moose_e2ee::encryption::{EpochKey, Group, Head, is_marked, key_mark};
 use moose_proto::Message as _;
 
 use crate::sealed::random_below;
@@ -1060,7 +1060,7 @@ mod tests {
     fn a_group_from_before_an_update_is_where_it_stands() {
         assert_eq!(Stays::default().saved(1, &BTreeSet::new()), None);
         let mut e = crate::tests::engine();
-        let head = moose_core::encryption::Head {
+        let head = moose_e2ee::encryption::Head {
             sequence: 4,
             hash: [0; 32],
         };

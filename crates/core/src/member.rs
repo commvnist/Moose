@@ -259,7 +259,8 @@ fn signed_profile(
 
 /// `profile` (empty for none) in the room a message has for it, where the rest
 /// it says of its sender takes `beside` bytes.
-pub(crate) fn in_room(profile: &[u8], beside: usize) -> Vec<u8> {
+#[doc(hidden)]
+pub fn in_room(profile: &[u8], beside: usize) -> Vec<u8> {
     let room = SENDER_BYTES.saturating_sub(beside).max(2);
     // One that doesn't fit isn't one made here, and says nothing.
     let profile = if profile.len() + 2 <= room {

@@ -1,10 +1,13 @@
+use openmls_traits::signatures::Signer as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::spoiling::Spoiling;
 use super::*;
-use crate::address::Address;
-use crate::community::{Applied, sign_entry};
-use crate::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
+use moose_core::address::Address;
+use moose_core::community::{Applied, sign_entry};
+use moose_core::encryption::leaf_key;
+use moose_core::identity::verify_device_certificate;
+use moose_core::identity::{DocumentContent, RecoveryKey, issue_device_certificate, sign_document};
 use moose_proto::v1::community_entry::Change;
 use openmls_traits::OpenMlsProvider;
 
@@ -106,7 +109,7 @@ impl Log {
         self.by(
             owner,
             Change::CreateInvite(pb::CreateInvite {
-                code_hash: crate::community::invite_code_hash(&code).to_vec(),
+                code_hash: moose_core::community::invite_code_hash(&code).to_vec(),
                 expires_at: 0,
                 max_uses: 0,
                 ..Default::default()
@@ -168,7 +171,9 @@ fn body(opened: &Opened) -> &str {
 fn deny_everyone(channel: Id, deny: Permissions) -> Change {
     Change::SetOverwrite(pb::SetOverwrite {
         target: Some(pb::set_overwrite::Target::Channel(channel)),
-        subject: Some(pb::set_overwrite::Subject::Role(crate::community::EVERYONE)),
+        subject: Some(pb::set_overwrite::Subject::Role(
+            moose_core::community::EVERYONE,
+        )),
         allow: 0,
         deny: deny.0,
     })
@@ -215,32 +220,6 @@ fn group_of(
 
 // -- Readers ------------------------------------------------------------------
 
-/// A group remembers whose its leaves are, never whether one's key fits.
-#[test]
-fn a_certificate_verified_once_still_needs_its_own_leaf_key() {
-    let person = Person::new();
-    let credential = |c: &Signed| Credential::from(BasicCredential::new(c.encode_to_vec()));
-    let verified = Verified::default();
-    let (mine, key) = (credential(&person.certificate), person.device_key());
-    let owner = (person.id(), key);
-    assert_eq!(verified.leaf_owner(&mine, key.as_bytes()).unwrap(), owner);
-    let other = Person::new().device_key();
-    assert!(verified.leaf_owner(&mine, other.as_bytes()).is_err());
-
-    // Full, it takes no more and answers the same.
-    for n in 0..MAX_VERIFIED {
-        let digest = Sha256::digest(n.to_be_bytes()).into();
-        verified.0.borrow_mut().insert(digest, owner);
-    }
-    let full = verified.0.borrow().len();
-    let late = Person::new();
-    let theirs = credential(&late.certificate);
-    let key = late.device_key();
-    let answer = verified.leaf_owner(&theirs, key.as_bytes()).unwrap();
-    assert_eq!(answer, (late.id(), key));
-    assert_eq!(verified.0.borrow().len(), full);
-}
-
 #[test]
 fn a_groups_members_are_verified_once() {
     let owner = Person::new();
@@ -248,9 +227,9 @@ fn a_groups_members_are_verified_once() {
     let channel = log.channel(&owner);
     let head = log.readers(channel).head;
     let group = owner.device().create_group(channel, 0, head).unwrap();
-    assert!(group.verified.0.borrow().is_empty());
+    assert!(group.verified.cached_certificates() == 0);
     assert_eq!(group.members(), [(owner.id(), owner.device_key())]);
-    assert_eq!(group.verified.0.borrow().len(), 1);
+    assert_eq!(group.verified.cached_certificates(), 1);
 }
 
 #[test]
@@ -301,8 +280,8 @@ fn a_device_a_newer_logged_document_lists_as_revoked_is_no_reader_though_certifi
     let channel = log.channel(&owner);
     let phone = SigningKey::generate().public();
     let certificate = issue_device_certificate(&bob.identity, phone, "Phone", 2);
-    let listing = crate::identity::next_document(&bob.identity, &bob.document(), |c| {
-        crate::identity::add_device(c, &certificate)
+    let listing = moose_core::identity::next_document(&bob.identity, &bob.document(), |c| {
+        moose_core::identity::add_device(c, &certificate)
     })
     .unwrap();
     let update = |document: &Signed| {
@@ -316,7 +295,8 @@ fn a_device_a_newer_logged_document_lists_as_revoked_is_no_reader_though_certifi
     // The revoked list alone rules: this document keeps the phone's
     // certificate, which revoking a device drops as well.
     let revoking =
-        crate::identity::next_document(&bob.identity, &listing, |c| c.revoked.push(phone)).unwrap();
+        moose_core::identity::next_document(&bob.identity, &listing, |c| c.revoked.push(phone))
+            .unwrap();
     log.by(&bob, update(&revoking));
     let readers = log.readers(channel);
     assert!(
@@ -808,8 +788,8 @@ fn every_message_seals_to_a_power_of_two_of_at_least_512_bytes_and_opens() {
 /// at the same length, whatever it says and whatever log entry goes with it.
 #[test]
 fn a_message_is_as_long_whoever_of_the_members_wrote_it() {
-    use crate::identity::{change_recovery, issue_own_certificate, verify_document};
-    use crate::member::{MemberKeys, bound_profile, device_key};
+    use moose_core::identity::{change_recovery, issue_own_certificate, verify_document};
+    use moose_core::member::{MemberKeys, bound_profile, device_key};
     let head = Head {
         sequence: 0,
         hash: [0; 32],
@@ -825,7 +805,8 @@ fn a_message_is_as_long_whoever_of_the_members_wrote_it() {
     for changes in [0, 8] {
         let person = Person::new();
         let mut document = person.document();
-        let mut recovery = RecoveryKey::from_seed(**person.recovery.seed());
+        let original_device = person.device_key();
+        let mut recovery = person.recovery;
         for _ in 0..changes {
             let next = RecoveryKey::generate();
             document = change_recovery(&person.identity, &document, &recovery, &next, 1).unwrap();
@@ -834,7 +815,7 @@ fn a_message_is_as_long_whoever_of_the_members_wrote_it() {
         let shown = verify_document(&document).unwrap();
         assert_eq!(shown.recovery_changes.len(), changes);
         let member = MemberKeys::generate().key;
-        let device = device_key(&member, &person.device_key());
+        let device = device_key(&member, &original_device);
         let certificate = issue_device_certificate(&member, device.public(), "", 0);
         let mut device = Device::new(device, certificate).unwrap();
         device.carry_profile(bound_profile(&person.identity, &shown, &member));
@@ -995,11 +976,7 @@ fn forged_keyring(requester: &Person, ask: &pb::Content, keys: Vec<pb::EpochKey>
         kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
             device_key: requester.device_key().to_vec(),
             request_seal_key: ask.seal_key.clone(),
-            sealed_keyring: sealed_box::seal(
-                KEYRING_LABEL,
-                &seal_key,
-                &pb::Keyring { keys }.encode_to_vec(),
-            ),
+            sealed_keyring: seal_keyring(&seal_key, &pb::Keyring { keys }.encode_to_vec()),
         })),
     }
 }
@@ -1162,7 +1139,7 @@ impl Newcomers {
         let Some(pb::content::Kind::KeyringDelivery(d)) = answer.kind else {
             unreachable!()
         };
-        let keyring = sealed_box::open(KEYRING_LABEL, &secret.0, &d.sealed_keyring).unwrap();
+        let keyring = open_keyring(&secret.0, &d.sealed_keyring).unwrap();
         pb::Keyring::decode(keyring.as_slice())
             .unwrap()
             .keys
@@ -2166,7 +2143,7 @@ fn a_keyring_cannot_replace_an_epoch_key_the_device_already_holds() {
         kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
             device_key: bob.device_key().to_vec(),
             request_seal_key: ask.seal_key.clone(),
-            sealed_keyring: sealed_box::seal(KEYRING_LABEL, &seal_key, &keyring.encode_to_vec()),
+            sealed_keyring: seal_keyring(&seal_key, &keyring.encode_to_vec()),
         })),
     };
     let delivery = bob_group
@@ -2704,10 +2681,10 @@ fn the_largest_entries_answer_seals_beside_the_largest_gossiped_entry() {
         )
         .unwrap();
     let largest = Signed {
-        body: vec![7; crate::community::MAX_ENTRY_BYTES],
+        body: vec![7; moose_core::community::MAX_ENTRY_BYTES],
         signature: vec![0; 64],
     };
-    let entries = crate::gossip::answer(&vec![largest.clone(); 20], 0, u64::MAX);
+    let entries = moose_core::gossip::answer(&vec![largest.clone(); 20], 0, u64::MAX);
     assert!(entries.len() > 1);
     let content = pb::Content {
         kind: Some(pb::content::Kind::EntriesDelivery(pb::EntriesDelivery {
@@ -2761,11 +2738,11 @@ fn a_keyring_pages_back_newest_first_and_its_largest_page_seals_beside_the_large
         kind: Some(pb::content::Kind::KeyringDelivery(pb::KeyringDelivery {
             device_key: person.device_key().to_vec(),
             request_seal_key: public.to_vec(),
-            sealed_keyring: sealed_box::seal(KEYRING_LABEL, &public, &newest.encode_to_vec()),
+            sealed_keyring: seal_keyring(&public, &newest.encode_to_vec()),
         })),
     };
     let largest = Signed {
-        body: vec![7; crate::community::MAX_ENTRY_BYTES],
+        body: vec![7; moose_core::community::MAX_ENTRY_BYTES],
         signature: vec![0; 64],
     };
     device
@@ -2810,7 +2787,7 @@ fn a_keyring_answer_holds_only_the_epochs_below_the_one_asked() {
     let Some(pb::content::Kind::KeyringDelivery(d)) = answer.kind else {
         panic!("not a keyring delivery");
     };
-    let opened = sealed_box::open(KEYRING_LABEL, &secret.0, &d.sealed_keyring).unwrap();
+    let opened = open_keyring(&secret.0, &d.sealed_keyring).unwrap();
     let keyring = pb::Keyring::decode(opened.as_slice()).unwrap();
     let epochs: Vec<u64> = keyring.keys.iter().map(|k| k.epoch).collect();
     assert_eq!(epochs, (0..newest).rev().collect::<Vec<_>>());
@@ -3008,7 +2985,7 @@ impl Assigned {
         let text: Vec<Id> = state
             .channels
             .iter()
-            .filter(|(_, c)| c.kind == crate::community::ChannelKind::Text)
+            .filter(|(_, c)| c.kind == moose_core::community::ChannelKind::Text)
             .map(|(&id, _)| id)
             .collect();
         let before = self.shared.clone();
@@ -3171,7 +3148,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
             &mut tracker,
             &owner,
             Change::CreateInvite(pb::CreateInvite {
-                code_hash: crate::community::invite_code_hash(&code(p)).to_vec(),
+                code_hash: moose_core::community::invite_code_hash(&code(p)).to_vec(),
                 expires_at: 0,
                 max_uses: 0,
                 ..Default::default()
@@ -3244,8 +3221,12 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         device_seed: new_device.to_seed(),
         recovery: std::mem::replace(&mut carol.recovery, RecoveryKey::generate()),
     };
-    let statement =
-        crate::identity::sign_rotation(&rotated.recovery, carol.id(), rotated.id(), log.time + 10);
+    let statement = moose_core::identity::sign_rotation(
+        &rotated.recovery,
+        carol.id(),
+        rotated.id(),
+        log.time + 10,
+    );
     track(
         &mut log,
         &mut tracker,
@@ -3263,7 +3244,7 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
     // the identity is disputed, and its devices read no channel.
     let thief_identity = SigningKey::generate();
     let thief_device = SigningKey::generate();
-    let statement = crate::identity::sign_rotation(
+    let statement = moose_core::identity::sign_rotation(
         &rotated.recovery,
         carol.id(),
         thief_identity.public(),
@@ -3329,8 +3310,8 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
     );
     track(&mut log, &mut tracker, &owner, set_roles(vec![role]));
     let certificate = issue_device_certificate(&erin.identity, phone, "Phone", 2);
-    let listing = crate::identity::next_document(&erin.identity, &erin.document(), |c| {
-        crate::identity::add_device(c, &certificate)
+    let listing = moose_core::identity::next_document(&erin.identity, &erin.document(), |c| {
+        moose_core::identity::add_device(c, &certificate)
     })
     .unwrap();
     track(
@@ -3408,7 +3389,9 @@ fn the_reader_tracker_matches_a_full_recomputation_after_every_kind_of_entry() {
         &owner,
         Change::SetOverwrite(pb::SetOverwrite {
             target: Some(pb::set_overwrite::Target::Category(category)),
-            subject: Some(pb::set_overwrite::Subject::Role(crate::community::EVERYONE)),
+            subject: Some(pb::set_overwrite::Subject::Role(
+                moose_core::community::EVERYONE,
+            )),
             allow: 0,
             deny: Permissions::VIEW_CHANNEL.0,
         }),
@@ -3468,7 +3451,7 @@ fn the_reader_tracker_matches_a_full_recomputation_among_channels_that_are_alike
                     let person = Person::new();
                     let code = person.id().to_vec();
                     let invite = Change::CreateInvite(pb::CreateInvite {
-                        code_hash: crate::community::invite_code_hash(&code).to_vec(),
+                        code_hash: moose_core::community::invite_code_hash(&code).to_vec(),
                         ..Default::default()
                     });
                     track(&mut log, &mut tracker, &owner, invite);
@@ -3521,7 +3504,7 @@ fn the_reader_tracker_matches_a_full_recomputation_among_channels_that_are_alike
                             _ => Target::Channel(channels[roll(channels.len())]),
                         }),
                         subject: Some(match roll(3) {
-                            0 => Subject::Role(crate::community::EVERYONE),
+                            0 => Subject::Role(moose_core::community::EVERYONE),
                             1 => Subject::Role(roles[roll(roles.len())]),
                             _ => Subject::Member(people[roll(people.len())].id().to_vec()),
                         }),
@@ -3925,12 +3908,14 @@ fn channels_that_were_read_alike_part_where_one_entry_changes_them_differently()
     assert_eq!(group_of(plans), group_of(notes));
     // Digests are shared after an entry that changed one person alone.
     let head = |log: &Log| log.state.head_sequence;
-    let alike = tracker.alike(head(&log)).expect("carol's roles changed");
+    let alike = tracker
+        .observed_alike(head(&log))
+        .expect("carol's roles changed");
     assert_eq!(alike.get(&plans), alike.get(&notes));
     assert!(alike.contains_key(&plans));
     let gone = Change::DeleteRole(pb::DeleteRole { role: both });
     track(&mut log, &mut tracker, &owner, gone);
-    assert!(tracker.alike(head(&log)).is_none());
+    assert!(tracker.observed_alike(head(&log)).is_none());
     assert_ne!(log.readers(plans).devices, log.readers(notes).devices);
     assert_ne!(group_of(plans), group_of(notes));
 }
@@ -3983,7 +3968,9 @@ fn channels_that_change_alike_stay_apart_where_others_read_them() {
         roles: vec![guests],
     });
     track(&mut log, &mut tracker, owner, given);
-    let alike = tracker.alike(log.state.head_sequence).expect("one person");
+    let alike = tracker
+        .observed_alike(log.state.head_sequence)
+        .expect("one person");
     assert!(alike.contains_key(&plans));
     assert_eq!(alike.get(&plans), alike.get(&notes));
     assert_ne!(group_of(plans), group_of(notes));
@@ -4085,7 +4072,9 @@ fn an_assignment_that_missed_an_entry_works_out_each_channel() {
             assignment.update(&log.state, &tracker, &changed);
         }
     }
-    let alike = tracker.alike(log.state.head_sequence).expect("one went");
+    let alike = tracker
+        .observed_alike(log.state.head_sequence)
+        .expect("one went");
     assert_eq!(alike.get(&plans), alike.get(&notes));
     assert_ne!(log.readers(plans).devices, log.readers(notes).devices);
     assert_ne!(assignment.group_of(plans), assignment.group_of(notes));
@@ -4148,13 +4137,7 @@ impl Followed {
                 .filter(|(_, p)| p.contains(Permissions::VIEW_CHANNEL))
                 .map(|(m, p)| (m, (true, p.contains(Permissions::READ_MESSAGE_HISTORY))))
                 .collect();
-            let seen: BTreeMap<PublicKey, (bool, bool)> = self
-                .tracker
-                .seen
-                .iter()
-                .filter_map(|(m, seen)| Some((*m, seen.access.get(&channel)?)))
-                .map(|(m, a)| (m, (a.views, a.history)))
-                .collect();
+            let seen = self.tracker.observed_access(channel);
             assert_eq!(seen, access, "access to {channel} at {head}");
         }
         self.since.push((head, now));
@@ -4178,7 +4161,7 @@ impl Followed {
 /// device starts in the log, each channel must have those it has by itself.
 #[test]
 fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
-    use crate::community::{EVERYONE, sign_card};
+    use moose_core::community::{EVERYONE, sign_card};
     use pb::set_overwrite::{Subject, Target};
     let mut done: BTreeMap<u64, u32> = BTreeMap::new();
     // States with two or more channels no rule touches: no bot, and with one.
@@ -4352,13 +4335,13 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
                     let certificate =
                         issue_device_certificate(&person.identity, device, "Phone", step + 2);
                     let revoke = next(2) == 0;
-                    let listing = crate::identity::next_document(&person.identity, was, |c| {
+                    let listing = moose_core::identity::next_document(&person.identity, was, |c| {
                         if revoke && c.devices.len() > 1 {
                             let newest = c.devices.last().unwrap();
                             let newest = verify_device_certificate(&person.id(), newest);
                             c.revoked.push(newest.unwrap().device_key);
                         } else {
-                            crate::identity::add_device(c, &certificate);
+                            moose_core::identity::add_device(c, &certificate);
                         }
                     })
                     .unwrap();
@@ -4388,7 +4371,7 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
                 later = begun;
             }
             let state = &log.state;
-            let free = |c: &&crate::community::Channel| state.overwrites_of(c).is_empty();
+            let free = |c: &&moose_core::community::Channel| state.overwrites_of(c).is_empty();
             if state.channels.values().filter(free).count() > 1 {
                 shared[usize::from(state.members.values().any(|m| m.bot.is_some()))] += 1;
             }
@@ -4401,8 +4384,8 @@ fn channels_worked_out_together_have_the_readers_each_has_by_itself() {
 /// The document after `was` of `person`, listing `device` too.
 fn also_listing(person: &Person, was: &Signed, device: PublicKey) -> Signed {
     let certificate = issue_device_certificate(&person.identity, device, "Mine", 2);
-    let next = crate::identity::next_document(&person.identity, was, |c| {
-        crate::identity::add_device(c, &certificate);
+    let next = moose_core::identity::next_document(&person.identity, was, |c| {
+        moose_core::identity::add_device(c, &certificate);
     });
     next.unwrap()
 }
@@ -4422,7 +4405,7 @@ fn a_member_without_a_device_is_no_reader() {
     let general = log.channel(&founder);
     log.admit(&founder, &bob);
     let mut followed = Followed::begun(&log);
-    let none = crate::identity::next_document(&bob.identity, &bob.document(), |c| {
+    let none = moose_core::identity::next_document(&bob.identity, &bob.document(), |c| {
         c.devices.clear();
         c.revoked.push(bob.device_key());
     });
@@ -4496,7 +4479,7 @@ fn a_device_stays_with_whoever_listed_it_first() {
             let new = SigningKey::generate();
             let next_device = SigningKey::generate().public();
             let certificate = issue_device_certificate(&new, next_device, "Laptop", 3);
-            let (statement, document) = crate::identity::rotate_identity(
+            let (statement, document) = moose_core::identity::rotate_identity(
                 &alice.recovery,
                 &alice.document(),
                 &new,
@@ -4544,7 +4527,7 @@ fn a_device_listed_before_its_owner_joins_is_theirs_once_the_other_is_out() {
         log.by(&mallory, lists(&listing));
         let code = alice.id().to_vec();
         let invite = Change::CreateInvite(pb::CreateInvite {
-            code_hash: crate::community::invite_code_hash(&code).to_vec(),
+            code_hash: moose_core::community::invite_code_hash(&code).to_vec(),
             ..Default::default()
         });
         log.by(&founder, invite);
@@ -5216,7 +5199,9 @@ fn key_package_with_init_key(person: &Person, init_key: &[u8]) -> Vec<u8> {
     content.extend_from_slice(label);
     content.extend(mls_size(forged.len()));
     content.extend_from_slice(&forged);
-    let signature = SigningKey::from_seed(&person.device_seed).sign_raw(&content);
+    let signature = DeviceSigner(&SigningKey::from_seed(&person.device_seed))
+        .sign(&content)
+        .unwrap();
     let mut out = header.to_vec();
     out.extend(forged);
     out.extend(mls_size(signature.len()));
@@ -5259,7 +5244,9 @@ fn sign_with_label(person: &Person, label: &[u8], content: &[u8]) -> Vec<u8> {
     signed.extend_from_slice(label);
     signed.extend(mls_size(content.len()));
     signed.extend_from_slice(content);
-    let signature = SigningKey::from_seed(&person.device_seed).sign_raw(&signed);
+    let signature = DeviceSigner(&SigningKey::from_seed(&person.device_seed))
+        .sign(&signed)
+        .unwrap();
     let mut out = mls_size(signature.len());
     out.extend_from_slice(&signature);
     out

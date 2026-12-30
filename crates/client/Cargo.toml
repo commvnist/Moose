@@ -9,8 +9,9 @@ publish = false
 
 [dependencies]
 moose-core.workspace = true
+moose-e2ee.workspace = true
 moose-proto.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-moose-core = { workspace = true, features = ["spoiling"] }
+moose-e2ee = { workspace = true, features = ["spoiling"] }

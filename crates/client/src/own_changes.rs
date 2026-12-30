@@ -7,7 +7,7 @@
 //! device lets go of its own once it hears a later one of the same message:
 //! that one's device tells of that, should it be lost.
 
-use moose_core::encryption::{Opened, message_ref};
+use moose_e2ee::encryption::{Opened, message_ref};
 use moose_proto::v1 as pb;
 
 use crate::taken_over::{names, target};

@@ -206,7 +206,39 @@ The trial tests passed for stale call replies, reconnect and member removal, and
 
 **Files** — Workspace `Cargo.toml`, `crates/core/Cargo.toml`, `crates/server/Cargo.toml`, client consumers, and `scripts/check.sh`. Proposed private client implementation crate: `crates/e2ee` (`moose-e2ee`).
 
-- [ ] Capture the server’s default production tree with `cargo tree --locked -p moose-server -e normal,build` and inspect the test tree with `cargo tree --locked -p moose-server -e normal,build,dev`. Inventory server imports in `community.rs`, `delivery.rs`, and other server modules. Public group assignment, reader tracking, and existing public MLS parsing or inspection helpers must continue to compile and behave the same.
-- [ ] Move client-only MLS state and operations to the client implementation crate. Place shared types and public helpers in a layer that both crates can use directly. If a compatibility facade re-exports client implementation, point production server dependencies at the public layer so the facade cannot pull private client code into `moosed`. Keep existing dev-dependencies that drive the real client.
-- [ ] Add a check to the Rust release checks that examines the resolved transitive production graph for the server’s shipped targets and feature sets. Fail on any path to `moose-client` or `moose-e2ee`, reporting the path. Use Cargo’s resolved graph so renamed dependencies and transitive facade edges are covered. Verify it rejects a deliberate facade-to-client dependency in a fixture or temporary edit. Check the dev graph separately and confirm the client-based tests can still build and run.
-- [ ] Build the production binary with `cargo build --locked -p moose-server --bin moosed --release` and run `sh scripts/check.sh`. Repeat the client WASM measurements if the crate split changes the client dependency graph.
+- [x] Capture the server’s default production tree with `cargo tree --locked -p moose-server -e normal,build` and inspect the test tree with `cargo tree --locked -p moose-server -e normal,build,dev`. Inventory server imports in `community.rs`, `delivery.rs`, and other server modules.
+- [x] Move client-only MLS state and operations to `moose-e2ee`. Keep shared types and public helpers in `moose-core` and retain the dev-dependencies that drive the real client.
+- [x] Add a check to the Rust release checks that examines the resolved transitive production graph. Verify that it rejects a deliberate facade-to-client dependency and inspect the separate dev graph.
+- [x] Verify the real-client server integration tests.
+- [x] Build the production binary with `cargo build --locked -p moose-server --bin moosed --release`.
+- [x] Record the repeated client WASM measurements.
+- [ ] Run the full release checks in the release environment.
+
+### Task 6 implementation notes
+
+- Before the split, the server’s production graph contained `moose-core`, which also held client device and group code. The server’s production code uses reader tracking, group assignment, public key-package checks, commit framing, and welcome trimming. These helpers remain in `moose-core`. The client device, group, keyring, and envelope implementation and its tests moved to `moose-e2ee`. Server integration tests use the client crate and the e2ee crate as dev-dependencies.
+- `node scripts/server-dependencies.mjs` checks Cargo's resolved normal and build dependency edges across all targets and server features. The production tree passed, and the separate test tree includes both client crates. A temporary workspace showed that a dev-only client dependency passes and that a renamed, target-specific production dependency through a facade fails with the full path `moose-server -> moose-core -> moose-e2ee`.
+- The Linux release build produced one `moosed` binary. Workspace formatting, workspace and WASM Clippy, and a locked build check of the fuzz binaries passed. The core, e2ee, and client test suites passed 1,082 tests with 12 ignored. Eight server integration tests passed, covering join and package delivery, shared-group restore, call reconnect, and append recovery.
+- The bot-process timeout previously reproduced on clean main still occurs on this branch under WSL2. Full release verification remains open.
+
+#### Crate split WASM measurements
+
+Same WSL2 machine, toolchain, and benchmark inputs as Task 1. The production web build passed. Each timing sample reported 4,002 entries.
+
+| Sample | `joined_ms` | `restored_ms` |
+| --- | ---: | ---: |
+| 1 | 737 | 720 |
+| 2 | 717 | 718 |
+| 3 | 720 | 719 |
+| 4 | 723 | 717 |
+| 5 | 721 | 719 |
+| **Median** | **721** | **719** |
+| Change from the original main baseline | +2 | +4 |
+
+Timing runs across sessions varied in the names trial. The table records the comparison with the original baseline.
+
+| Variant | Bytes | Change from names |
+| --- | ---: | ---: |
+| Raw | 7,261,955 | +56,115 |
+| Brotli | 1,447,269 | +3,429 |
+| gzip | 2,139,267 | +7,532 |

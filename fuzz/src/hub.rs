@@ -8,10 +8,10 @@ use moose_core::community::{
     ChannelKind, Community, Effect, EntryError, MESSAGE_TIMER, decode_entry, entry_hash,
     invite_code_hash,
 };
-use moose_core::encryption::{
+use moose_core::keys::PublicKey;
+use moose_e2ee::encryption::{
     Assignment, GroupMode, ReaderTracker, commit_frame, key_package_ref, parse_group_id,
 };
-use moose_core::keys::PublicKey;
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::event::Event;

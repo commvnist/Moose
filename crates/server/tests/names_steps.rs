@@ -827,7 +827,7 @@ async fn added(raw: &mut Client, own: &Device, channel: u64, by: &mut App) -> Gr
                 ..Default::default()
             };
             if let Ok(Reply::Welcome(w)) = raw.request(Request::GetWelcome(ask)).await {
-                let head = moose_core::encryption::commit_head_hint(&c.commit);
+                let head = moose_e2ee::encryption::commit_head_hint(&c.commit);
                 return own.join_at(&w.welcome, &w.tree, head, readers).unwrap();
             }
         }

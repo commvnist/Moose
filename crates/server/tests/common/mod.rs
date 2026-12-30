@@ -23,7 +23,7 @@ pub use moose_server::config::Config;
 pub use sqlx::PgPool;
 pub use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-pub use moose_core::encryption::{Device, Group, Head, Readers};
+pub use moose_e2ee::encryption::{Device, Group, Head, Readers};
 
 pub mod kept;
 pub mod unanswered;

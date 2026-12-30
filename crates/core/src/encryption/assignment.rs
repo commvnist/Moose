@@ -504,11 +504,11 @@ impl Assignment {
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "spoiling")]
 impl Assignment {
     /// [`Assignment::update`], with every changed channel's digest worked
     /// out by itself.
-    pub(super) fn update_one_by_one(
+    pub fn update_one_by_one(
         &mut self,
         after: &Community,
         tracker: &ReaderTracker,

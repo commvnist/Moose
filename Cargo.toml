@@ -3,7 +3,7 @@ resolver = "3"
 # Built and run by scripts/check.sh fuzz alone: it needs Linux and a C++
 # compiler, which nothing shipped does.
 exclude = ["fuzz"]
-members = ["crates/proto", "crates/core", "crates/client", "crates/server", "crates/wasm", "crates/bot"]
+members = ["crates/proto", "crates/core", "crates/e2ee", "crates/client", "crates/server", "crates/wasm", "crates/bot"]
 
 [workspace.package]
 edition = "2024"
@@ -14,6 +14,7 @@ license = "AGPL-3.0-or-later"
 [workspace.dependencies]
 moose-proto = { path = "crates/proto" }
 moose-core = { path = "crates/core" }
+moose-e2ee = { path = "crates/e2ee" }
 moose-client = { path = "crates/client" }
 moose-bot = { path = "crates/bot" }
 ed25519-dalek = { version = "2.2", features = ["rand_core", "zeroize"] }

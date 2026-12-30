@@ -22,6 +22,7 @@ chacha20poly1305 = "0.10"
 hkdf = "0.12"
 libfuzzer-sys = "=0.4.13"
 moose-core = { path = "../crates/core" }
+moose-e2ee = { path = "../crates/e2ee" }
 moose-client = { path = "../crates/client" }
 moose-proto = { path = "../crates/proto" }
 moose-server = { path = "../crates/server", features = ["fuzzing"] }
