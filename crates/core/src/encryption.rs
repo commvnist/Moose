@@ -355,12 +355,20 @@ fn member_devices(
     }))
 }
 
-/// The device key as OpenMLS's signer.
+/// The device key as OpenMLS's signer. It signs nothing but what MLS does, so
+/// that no other crate gets a key to sign arbitrary bytes by way of it.
 #[doc(hidden)]
 pub struct DeviceSigner<'a>(pub &'a SigningKey);
 
 impl Signer for DeviceSigner<'_> {
     fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
+        // MLS signs a SignContent: first the label, its length in one byte
+        // below 64, itself beginning "MLS 1.0 " ([`SigningKey::sign_raw`]).
+        let labelled = matches!(payload.split_first(),
+            Some((&length, rest)) if length < 64 && rest.starts_with(b"MLS 1.0 "));
+        if !labelled {
+            return Err(SignerError::SigningError);
+        }
         Ok(self.0.sign_raw(payload).to_vec())
     }
 
@@ -1451,6 +1459,22 @@ pub fn open_keyring(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mls_signer_signs_nothing_else() {
+        let key = SigningKey::generate();
+        let signer = DeviceSigner(&key);
+        assert!(signer.sign(b"\x13MLS 1.0 LeafNodeTBS\x00").is_ok());
+        for other in [
+            &b""[..],
+            b"arbitrary bytes",
+            b"chat context string",
+            b"\x40MLS 1.0 LeafNodeTBS",
+            b"\x05MLS 2.0 ",
+        ] {
+            assert!(signer.sign(other).is_err(), "{other:?}");
+        }
+    }
 
     #[test]
     fn a_certificate_verified_once_still_needs_its_own_leaf_key() {
