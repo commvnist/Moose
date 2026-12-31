@@ -10227,6 +10227,8 @@ impl Engine {
 #[cfg(test)]
 mod cut_short;
 #[cfg(test)]
+mod replies_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -10397,7 +10399,7 @@ mod tests {
 
     /// The engine of a member of a community of a few entries, signed in,
     /// with what it was built from.
-    fn member() -> (Engine, moose_core::community::BenchmarkLog) {
+    pub(crate) fn member() -> (Engine, moose_core::community::BenchmarkLog) {
         let built = moose_core::community::benchmark_log(3, 10).unwrap();
         let state = pb::ClientState {
             identity_seed: built.newcomer.to_seed().to_vec(),

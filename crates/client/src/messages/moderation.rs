@@ -46,6 +46,19 @@ pub(crate) struct Filing {
     comment: String,
 }
 
+#[cfg(test)]
+impl Filing {
+    /// A report of some message of `channel`.
+    pub(crate) fn on(channel: Id) -> Self {
+        Self {
+            channel,
+            message: 1,
+            reason: pb::ReportReason::Other,
+            comment: String::new(),
+        }
+    }
+}
+
 /// A report as a moderator sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
