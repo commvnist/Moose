@@ -28,12 +28,14 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::Outgoing;
 use crate::bus::Events;
+use crate::calls;
 use crate::collecting::{self, Collecting, Waits};
 use crate::db;
-use crate::delivery::{check_key_packages, store_key_packages};
+use crate::delivery::{self, check_key_packages, store_key_packages};
 use crate::error::{ApiError, ServerError};
 use crate::gateway::now_seconds;
 use crate::log_allowance::{LogAllowance, Over, Whose};
+use crate::presence;
 use crate::told::{self, Stamp};
 
 mod append;
@@ -956,20 +958,16 @@ impl CommunityService {
                 return Ok(false);
             }
         }
+        delivery::purge_space(&mut tx, space).await?;
         for delete in [
-            "DELETE FROM messages WHERE space = $1",
-            "DELETE FROM deleted_sends WHERE space = $1",
-            "DELETE FROM groups WHERE space = $1",
-            "DELETE FROM group_segments WHERE space = $1",
-            "DELETE FROM commit_leases WHERE space = $1",
-            "DELETE FROM commit_pace WHERE space = $1",
-            "DELETE FROM commit_senders WHERE space = $1",
-            "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
-            "DELETE FROM member_statuses WHERE space = $1",
-            "DELETE FROM call_rooms WHERE space = $1",
-            "DELETE FROM call_servers WHERE space = $1",
+        ] {
+            sqlx::query(delete).bind(space).execute(&mut *tx).await?;
+        }
+        presence::purge_space(&mut tx, space).await?;
+        calls::purge_space(&mut tx, space).await?;
+        for delete in [
             "DELETE FROM ban_prefixes WHERE space = $1",
             "DELETE FROM governance_log WHERE space = $1",
             "DELETE FROM spaces WHERE id = $1",
@@ -1290,26 +1288,18 @@ impl CommunityService {
         }
         let _writes = self.writes.write().await;
         let mut tx = self.pool.begin().await?;
+        delivery::purge_space(&mut tx, self.sql_space()).await?;
         for delete in [
-            "DELETE FROM messages WHERE space = $1",
-            "DELETE FROM deleted_sends WHERE space = $1",
-            "DELETE FROM groups WHERE space = $1",
-            "DELETE FROM group_segments WHERE space = $1",
-            "DELETE FROM commit_leases WHERE space = $1",
-            "DELETE FROM commit_pace WHERE space = $1",
-            "DELETE FROM commit_senders WHERE space = $1",
-            "DELETE FROM key_packages WHERE space = $1",
             "DELETE FROM attestations WHERE space = $1",
             "DELETE FROM member_presence WHERE space = $1",
-            "DELETE FROM member_statuses WHERE space = $1",
-            "DELETE FROM call_rooms WHERE space = $1",
-            "DELETE FROM call_servers WHERE space = $1",
         ] {
             sqlx::query(delete)
                 .bind(self.sql_space())
                 .execute(&mut *tx)
                 .await?;
         }
+        presence::purge_space(&mut tx, self.sql_space()).await?;
+        calls::purge_space(&mut tx, self.sql_space()).await?;
         tx.commit().await?;
         self.purged.store(true, Relaxed);
         Ok(())
@@ -1343,25 +1333,13 @@ impl CommunityService {
         }
         let _writes = self.writes.write().await;
         let mut tx = self.pool.begin().await?;
-        for delete in [
-            "DELETE FROM messages WHERE space = $1",
-            "DELETE FROM deleted_sends WHERE space = $1",
-            "DELETE FROM groups WHERE space = $1",
-            "DELETE FROM group_segments WHERE space = $1",
-            "DELETE FROM commit_leases WHERE space = $1",
-            "DELETE FROM commit_pace WHERE space = $1",
-            "DELETE FROM commit_senders WHERE space = $1",
-            "DELETE FROM key_packages WHERE space = $1",
-            "DELETE FROM member_presence WHERE space = $1",
-            "DELETE FROM member_statuses WHERE space = $1",
-            "DELETE FROM call_rooms WHERE space = $1",
-            "DELETE FROM call_servers WHERE space = $1",
-        ] {
-            sqlx::query(delete)
-                .bind(self.sql_space())
-                .execute(&mut *tx)
-                .await?;
-        }
+        delivery::purge_space(&mut tx, self.sql_space()).await?;
+        sqlx::query("DELETE FROM member_presence WHERE space = $1")
+            .bind(self.sql_space())
+            .execute(&mut *tx)
+            .await?;
+        presence::purge_space(&mut tx, self.sql_space()).await?;
+        calls::purge_space(&mut tx, self.sql_space()).await?;
         tx.commit().await?;
         Ok(())
     }

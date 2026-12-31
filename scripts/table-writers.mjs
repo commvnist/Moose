@@ -151,24 +151,12 @@ const SHARED = {
       federation: "copies set old messages' files aside and moves carry them",
     },
   },
-  call_rooms: {
-    owner: "calls",
-    others: { community: "space deletion clears its calls" },
-  },
-  call_servers: {
-    owner: "calls",
-    others: { community: "space deletion clears its calls" },
-  },
   claimed_key_packages: {
     owner: "delivery",
     others: {
       account: "operator deletion clears keys",
       db: "startup drops old call claims",
     },
-  },
-  commit_leases: {
-    owner: "delivery",
-    others: { community: "space and member removal cascades" },
   },
   commit_pace: {
     owner: "delivery",
@@ -187,7 +175,6 @@ const SHARED = {
   deleted_sends: {
     owner: "delivery",
     others: {
-      community: "space deletion cascade",
       federation: "copies remember lost deletions and move markers with the space",
     },
   },
@@ -205,11 +192,11 @@ const SHARED = {
   },
   group_segments: {
     owner: "delivery",
-    others: { community: "space deletion cascade", federation: "copies and failover move segments" },
+    others: { federation: "copies and failover move segments" },
   },
   groups: {
     owner: "delivery",
-    others: { community: "space deletion cascade", federation: "copies and failover move groups" },
+    others: { federation: "copies and failover move groups" },
   },
   key_packages: {
     owner: "delivery",
@@ -238,7 +225,6 @@ const SHARED = {
   messages: {
     owner: "delivery",
     others: {
-      community: "space deletion cascade",
       federation: "copies set old messages aside and move messages",
     },
   },

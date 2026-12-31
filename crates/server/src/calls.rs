@@ -67,6 +67,20 @@ pub const SETTLE_INTERVAL: Duration = Duration::from_secs(30);
 /// Permissions a device needs to be in a call at all.
 const ENTITLED: Permissions = Permissions(Permissions::VIEW_CHANNEL.0 | Permissions::CONNECT.0);
 
+/// Deletes what calls stored for `space`, in the caller's transaction.
+pub(crate) async fn purge_space(
+    tx: &mut sqlx::PgConnection,
+    space: i64,
+) -> Result<(), sqlx::Error> {
+    for delete in [
+        "DELETE FROM call_rooms WHERE space = $1",
+        "DELETE FROM call_servers WHERE space = $1",
+    ] {
+        sqlx::query(delete).bind(space).execute(&mut *tx).await?;
+    }
+    Ok(())
+}
+
 /// A call's room name.
 pub fn room_name(space: u64, channel: Id) -> String {
     format!("{space}.{channel}")

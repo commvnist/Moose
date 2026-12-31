@@ -4063,6 +4063,26 @@ async fn slow_mode(
 /// a connection may fall behind on (`REVOKED_QUEUE` in bus.rs).
 const SWEPT_AT_ONCE: usize = 100;
 
+/// Deletes what delivery stored for `space`, in the caller's transaction.
+pub(crate) async fn purge_space(
+    tx: &mut sqlx::PgConnection,
+    space: i64,
+) -> Result<(), sqlx::Error> {
+    for delete in [
+        "DELETE FROM messages WHERE space = $1",
+        "DELETE FROM deleted_sends WHERE space = $1",
+        "DELETE FROM groups WHERE space = $1",
+        "DELETE FROM group_segments WHERE space = $1",
+        "DELETE FROM commit_leases WHERE space = $1",
+        "DELETE FROM commit_pace WHERE space = $1",
+        "DELETE FROM commit_senders WHERE space = $1",
+        "DELETE FROM key_packages WHERE space = $1",
+    ] {
+        sqlx::query(delete).bind(space).execute(&mut *tx).await?;
+    }
+    Ok(())
+}
+
 /// Refuses more packages than a device keeps, or any empty or oversized.
 pub fn check_key_packages(packages: &[Vec<u8>], last_resort: &[u8]) -> Result<(), ApiError> {
     if packages.len() > MAX_KEY_PACKAGES as usize {

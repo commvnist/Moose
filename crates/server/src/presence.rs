@@ -364,3 +364,15 @@ pub(crate) fn event(identity: PublicKey, online: bool) -> pb::event::Event {
         online,
     })
 }
+
+/// Deletes what presence stored for `space`, in the caller's transaction.
+pub(crate) async fn purge_space(
+    tx: &mut sqlx::PgConnection,
+    space: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM member_statuses WHERE space = $1")
+        .bind(space)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
