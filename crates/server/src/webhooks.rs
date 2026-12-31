@@ -16,9 +16,9 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use moose_core::community::Community;
-use moose_core::keys::PublicKey;
-use moose_core::wait;
+use moose_crypto::keys::PublicKey;
+use moose_log::community::Community;
+use moose_log::wait;
 use moose_proto::v1 as pb;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -54,7 +54,7 @@ pub fn miss_limits() -> Limiter<String> {
 }
 
 /// A bot's sends: 1 a second, 10 at once.
-pub fn bot_send_limits() -> Limiter<moose_core::keys::PublicKey> {
+pub fn bot_send_limits() -> Limiter<moose_crypto::keys::PublicKey> {
     Limiter::new(1.0, 10.0)
 }
 
@@ -366,16 +366,16 @@ async fn queue(
 /// would ask for them again at once, without end. In each process apart, as
 /// a device asks where it posts.
 #[derive(Default)]
-pub struct KeptBack(Mutex<Vec<(u64, moose_core::keys::PublicKey, u64)>>);
+pub struct KeptBack(Mutex<Vec<(u64, moose_crypto::keys::PublicKey, u64)>>);
 
 impl KeptBack {
-    pub(crate) fn add(&self, post: u64, device: &moose_core::keys::PublicKey, now: u64) {
+    pub(crate) fn add(&self, post: u64, device: &moose_crypto::keys::PublicKey, now: u64) {
         let mut kept = self.0.lock().expect("posts kept back lock");
         kept.retain(|(_, _, until)| *until > now);
         kept.push((post, *device, now + CLAIM_SECONDS));
     }
 
-    fn of(&self, device: &moose_core::keys::PublicKey, now: u64) -> Vec<i64> {
+    fn of(&self, device: &moose_crypto::keys::PublicKey, now: u64) -> Vec<i64> {
         let kept = self.0.lock().expect("posts kept back lock");
         kept.iter()
             .filter(|(_, d, until)| d == device && *until > now)
@@ -389,7 +389,7 @@ impl KeptBack {
 pub async fn give_up(
     tx: &mut sqlx::PgConnection,
     space: u64,
-    device: &moose_core::keys::PublicKey,
+    device: &moose_crypto::keys::PublicKey,
     id: u64,
 ) -> Result<Option<u64>, ServerError> {
     let webhook: Option<i64> = sqlx::query_scalar(
@@ -409,8 +409,8 @@ pub async fn give_up(
 pub async fn claim(
     app: &App,
     community: &CommunityService,
-    member: &moose_core::keys::PublicKey,
-    device: &moose_core::keys::PublicKey,
+    member: &moose_crypto::keys::PublicKey,
+    device: &moose_crypto::keys::PublicKey,
 ) -> Result<pb::WebhookPosts, ServerError> {
     let now = now_seconds();
     let webhooks: Vec<i64> = community
@@ -474,7 +474,7 @@ pub enum Relay {
 pub async fn check(
     tx: &mut sqlx::PgConnection,
     community: &CommunityService,
-    member: &moose_core::keys::PublicKey,
+    member: &moose_crypto::keys::PublicKey,
     id: u64,
     channel: u64,
     now: u64,

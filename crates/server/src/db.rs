@@ -584,7 +584,7 @@ pub const DOMAIN: &str = "domain";
 /// was kept keeps the one it runs under now.
 pub async fn keep_domain(
     pool: &PgPool,
-    domain: &moose_core::address::Host,
+    domain: &moose_identity::address::Host,
 ) -> Result<(), ServerError> {
     if let Some(stored) = setting(pool, DOMAIN).await? {
         let stored = String::from_utf8_lossy(&stored);

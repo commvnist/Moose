@@ -35,7 +35,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use futures_util::StreamExt;
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
@@ -503,7 +503,7 @@ async fn wake(app: &App, miss: Miss) {
 
 #[cfg(test)]
 mod tests {
-    use moose_core::keys::SigningKey;
+    use moose_crypto::keys::SigningKey;
 
     use super::*;
 

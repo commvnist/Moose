@@ -41,8 +41,8 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 
-use moose_core::address::Host;
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
+use moose_identity::address::Host;
 use moose_proto::v1::{self as pb, ErrorCode};
 
 use crate::account::{Failure, bearer_hash, signed_in};

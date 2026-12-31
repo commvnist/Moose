@@ -1,4 +1,4 @@
-use moose_core::permissions::Permissions;
+use moose_log::permissions::Permissions;
 use moose_proto::Message;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::set_overwrite::{Subject, Target};

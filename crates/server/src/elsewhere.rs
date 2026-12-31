@@ -13,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_core::address::{self, Host};
+use moose_identity::address::{self, Host};
 use moose_proto::v1::ErrorCode;
 
 use crate::App;
@@ -26,7 +26,7 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 /// The header an app gives a private server's door in, where it has one.
 const DOOR: &str = "moose-door-there";
 /// An identity document and its signature.
-const DOCUMENT_BYTES: usize = moose_core::identity::MAX_DOCUMENT_BYTES + 1024;
+const DOCUMENT_BYTES: usize = moose_identity::identity::MAX_DOCUMENT_BYTES + 1024;
 
 /// A rotation statement and its signature.
 const STATEMENT_BYTES: usize = 4096;

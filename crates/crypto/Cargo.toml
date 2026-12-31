@@ -1,0 +1,28 @@
+[package]
+name = "moose-crypto"
+description = "Moose keys, signed envelopes, sealed boxes, anonymous tokens and randomness"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Deterministic randomness for tests of other crates.
+spoiling = []
+
+[dependencies]
+serde.workspace = true
+moose-proto.workspace = true
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+rand_core.workspace = true
+sha2.workspace = true
+hkdf.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+voprf.workspace = true
+chacha20poly1305.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom.workspace = true

@@ -115,7 +115,7 @@ pub struct Outgoing {
     pub frame: axum::body::Bytes,
     /// Where each device of the audience is told something else, that
     /// ([`Outgoing::to_each`]); `event` and `frame` are nobody's then.
-    each: std::collections::BTreeMap<moose_core::keys::PublicKey, axum::body::Bytes>,
+    each: std::collections::BTreeMap<moose_crypto::keys::PublicKey, axum::body::Bytes>,
     /// Its share of what waits here in all, once it does.
     pub(crate) weighed: hearing::Weighed,
 }
@@ -132,7 +132,7 @@ pub enum Audience {
 }
 
 /// Shared by the events that go to the same ones ([`bus::Events::send_here`]).
-pub type Keys = Arc<std::collections::BTreeSet<moose_core::keys::PublicKey>>;
+pub type Keys = Arc<std::collections::BTreeSet<moose_crypto::keys::PublicKey>>;
 
 impl Audience {
     fn keys(&self) -> &Keys {
@@ -153,7 +153,7 @@ impl Outgoing {
     /// the members before and after it, so a member it removes hears of it.
     pub fn to_members<'a>(
         space: u64,
-        states: impl IntoIterator<Item = &'a moose_core::community::Community>,
+        states: impl IntoIterator<Item = &'a moose_log::community::Community>,
         event: pb::event::Event,
     ) -> Arc<Self> {
         let members = states
@@ -166,7 +166,7 @@ impl Outgoing {
     /// To `members`' signed-in devices, about `space`.
     pub fn to_these(
         space: u64,
-        members: std::collections::BTreeSet<moose_core::keys::PublicKey>,
+        members: std::collections::BTreeSet<moose_crypto::keys::PublicKey>,
         event: pb::event::Event,
     ) -> Arc<Self> {
         Self::new(space, event, Audience::Members(Arc::new(members)))
@@ -175,7 +175,7 @@ impl Outgoing {
     /// To the devices `readers` entitles.
     pub fn to_readers(
         space: u64,
-        readers: &moose_core::encryption::Readers,
+        readers: &moose_log::encryption::Readers,
         event: pb::event::Event,
     ) -> Arc<Self> {
         Self::new(
@@ -187,7 +187,7 @@ impl Outgoing {
 
     /// To one identity's signed-in devices, on space 0.
     pub fn to_identity(
-        identity: moose_core::keys::PublicKey,
+        identity: moose_crypto::keys::PublicKey,
         event: pb::event::Event,
     ) -> Arc<Self> {
         Self::to_these(0, [identity].into(), event)
@@ -198,7 +198,7 @@ impl Outgoing {
     /// connection's place in it.
     pub fn to_each(
         space: u64,
-        events: std::collections::BTreeMap<moose_core::keys::PublicKey, pb::event::Event>,
+        events: std::collections::BTreeMap<moose_crypto::keys::PublicKey, pb::event::Event>,
     ) -> Arc<Self> {
         let framed = events
             .into_iter()
@@ -208,7 +208,7 @@ impl Outgoing {
 
     fn of_each(
         space: u64,
-        each: std::collections::BTreeMap<moose_core::keys::PublicKey, axum::body::Bytes>,
+        each: std::collections::BTreeMap<moose_crypto::keys::PublicKey, axum::body::Bytes>,
     ) -> Arc<Self> {
         Arc::new(Self {
             space,
@@ -221,7 +221,7 @@ impl Outgoing {
     }
 
     /// What `device`, which it reaches, is sent.
-    pub fn frame_for(&self, device: &moose_core::keys::PublicKey) -> &axum::body::Bytes {
+    pub fn frame_for(&self, device: &moose_crypto::keys::PublicKey) -> &axum::body::Bytes {
         self.each.get(device).unwrap_or(&self.frame)
     }
 
@@ -240,8 +240,8 @@ impl Outgoing {
 
     pub fn reaches(
         &self,
-        identity: &moose_core::keys::PublicKey,
-        device: &moose_core::keys::PublicKey,
+        identity: &moose_crypto::keys::PublicKey,
+        device: &moose_crypto::keys::PublicKey,
     ) -> bool {
         match &self.audience {
             Audience::Members(members) => members.contains(identity),
@@ -301,27 +301,27 @@ pub struct App {
     pub relay_waits: Arc<Places<String>>,
     /// Moves whose new server is being asked whether its copy is ready, by
     /// that server: it may take half a minute to answer.
-    pub move_checks: Arc<Places<moose_core::address::Host>>,
+    pub move_checks: Arc<Places<moose_identity::address::Host>>,
     /// Relayed requests to join a call, by the home that relays them: each
     /// waits for LiveKit, which may be down.
-    pub relay_joins: Arc<Places<moose_core::address::Host>>,
+    pub relay_joins: Arc<Places<moose_identity::address::Host>>,
     /// The identities assembling a commit now: one each.
-    pub assembling_by: std::sync::Mutex<std::collections::HashSet<moose_core::keys::PublicKey>>,
+    pub assembling_by: std::sync::Mutex<std::collections::HashSet<moose_crypto::keys::PublicKey>>,
     /// Large replies each identity has waiting or in flight.
     pub large_by_member:
-        std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, usize>>,
+        std::sync::Mutex<std::collections::HashMap<moose_crypto::keys::PublicKey, usize>>,
     pub events: Arc<bus::Events>,
     /// Valkey, when several processes serve the community.
     pub bus: Option<Arc<bus::Bus>>,
     /// Signed-in connections to this process per identity, for presence.
     pub presence:
-        std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, presence::Here>>,
+        std::sync::Mutex<std::collections::HashMap<moose_crypto::keys::PublicKey, presence::Here>>,
     /// Devices of each account at home here that are in use, on this
     /// process.
     pub(crate) in_use:
-        std::sync::Mutex<std::collections::HashMap<moose_core::keys::PublicKey, usize>>,
+        std::sync::Mutex<std::collections::HashMap<moose_crypto::keys::PublicKey, usize>>,
     /// What each member sets of their status in a space.
-    pub(crate) statuses: Limiter<(u64, moose_core::keys::PublicKey)>,
+    pub(crate) statuses: Limiter<(u64, moose_crypto::keys::PublicKey)>,
     /// Gateway sign-ins per client network (an IPv4 address or IPv6 /64)
     /// and per site (`community::site`).
     pub sign_ins: gateway::SignInLimits,
@@ -355,12 +355,12 @@ pub struct App {
     /// signature is checked (which may read the sender's card).
     pub peer_ip_limits: Limiter<String>,
     /// Other servers' requests per sending server, once verified.
-    pub peer_limits: Limiter<moose_core::address::Host>,
+    pub peer_limits: Limiter<moose_identity::address::Host>,
     /// Requests members' homes relay here, per sending network, before
     /// their signature is checked: a home relays for all its users.
     pub relay_ip_limits: Limiter<String>,
     /// Relayed requests per device, once verified: as one connection's.
-    pub relay_limits: Limiter<moose_core::keys::PublicKey>,
+    pub relay_limits: Limiter<moose_crypto::keys::PublicKey>,
     /// Posts to each incoming webhook, by its space.
     pub webhook_posts: Limiter<(u64, u64)>,
     /// Posts that name no webhook, by the network they come from.

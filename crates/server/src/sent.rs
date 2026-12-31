@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
 
 use crate::bus::Bus;
 use crate::limits::Episodes;

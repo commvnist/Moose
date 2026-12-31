@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use moose_client::Engine;
-use moose_core::community::{
+use moose_log::community::{
     ChannelKind, Community, Effect, EntryError, MESSAGE_TIMER, decode_entry, entry_hash,
     invite_code_hash,
 };
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
 use moose_e2ee::encryption::{
     Assignment, GroupMode, ReaderTracker, commit_frame, key_package_ref, parse_group_id,
 };

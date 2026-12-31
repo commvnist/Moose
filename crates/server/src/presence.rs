@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
 use moose_proto::v1::{self as pb, Hidden};
 
 use crate::community::CommunityService;

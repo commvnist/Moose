@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use futures_util::TryStreamExt;
 use futures_util::future::BoxFuture;
-use moose_core::identity::{self, Document, IdentityError, KnownIdentity};
-use moose_core::keys::{PublicKey, Purpose};
+use moose_crypto::keys::{PublicKey, Purpose};
+use moose_identity::identity::{self, Document, IdentityError, KnownIdentity};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, Signed, community_entry::Change};
 use sqlx::PgPool;
@@ -227,7 +227,7 @@ async fn signed_form(pool: &PgPool, document: &Document) -> Result<Option<Signed
     while let Some(entry) = entries.try_next().await? {
         let carried = Signed::decode(entry.as_slice())
             .ok()
-            .and_then(|s| moose_core::community::decode_entry(&s.body))
+            .and_then(|s| moose_log::community::decode_entry(&s.body))
             .and_then(|e| match e.change {
                 Some(Change::UpdateIdentity(u)) => u.document,
                 Some(Change::Join(j)) => j.identity_document,

@@ -358,7 +358,7 @@ async fn delete_told(tx: &mut PgConnection, space: i64) -> Result<(), ServerErro
         let deletes = <pb::Deletions as moose_proto::Message>::decode(deletes.as_slice())
             .map_err(|e| ServerError::Corrupt(format!("space {space}: a deletion: {e}")))?;
         let named: HashMap<Vec<u8>, pb::Deletion> = (deletes.deletions.into_iter())
-            .map(|d| (moose_core::deletion::tag(&d.secret).to_vec(), d))
+            .map(|d| (moose_log::deletion::tag(&d.secret).to_vec(), d))
             .collect();
         let tags: Vec<Vec<u8>> = named.keys().cloned().collect();
         delete_own(tx, space, &tags).await?;

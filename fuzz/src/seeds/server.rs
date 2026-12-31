@@ -1,6 +1,6 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_core::status::SEALED_BYTES;
+use moose_e2ee::status::SEALED_BYTES;
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 use moose_proto::v1::client_frame::Request;

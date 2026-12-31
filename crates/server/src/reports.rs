@@ -10,9 +10,9 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-use moose_core::keys::PublicKey;
-use moose_core::report::{MAX_COPIES, MAX_COPY_BYTES, verify_report_key};
-use moose_core::wait;
+use moose_crypto::keys::PublicKey;
+use moose_log::report::{MAX_COPIES, MAX_COPY_BYTES, verify_report_key};
+use moose_log::wait;
 use moose_proto::v1::{self as pb, ErrorCode};
 use sqlx::{PgPool, Row};
 

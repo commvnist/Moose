@@ -86,6 +86,7 @@ wasm_bindgen() {
 
 rust() {
     node scripts/server-dependencies.mjs
+    node scripts/crate-dependencies.mjs
     node scripts/table-writers.mjs
     node scripts/client-module-order.mjs
     node scripts/client-state.mjs

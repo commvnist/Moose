@@ -20,11 +20,11 @@ use axum::Json;
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
-use moose_core::address::Host;
-use moose_core::community::Community;
-use moose_core::identity::verify_document;
-use moose_core::keys::PublicKey;
-use moose_core::member::MEMBER_DOMAIN;
+use moose_crypto::keys::PublicKey;
+use moose_identity::address::Host;
+use moose_identity::identity::verify_document;
+use moose_identity::member::MEMBER_DOMAIN;
+use moose_log::community::Community;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode};
 use serde::{Deserialize, Serialize};
@@ -373,7 +373,7 @@ async fn told_to(app: &App) -> Result<Dealings, ServerError> {
             .await?;
     let mut ours: HashSet<Vec<u8>> = accounts.into_iter().collect();
     let mut told: BTreeSet<Host> = app.network.listed(&app.config.domain).into_iter().collect();
-    let community = |c: &moose_core::community::Community| {
+    let community = |c: &moose_log::community::Community| {
         let members = c.members.iter();
         members
             .map(|(key, m)| (key.to_vec(), m.identity.document().address.host().clone()))

@@ -17,7 +17,10 @@ fuzzing = []
 
 [dependencies]
 moose-proto.workspace = true
-moose-core.workspace = true
+moose-crypto.workspace = true
+moose-identity.workspace = true
+moose-log.workspace = true
+moose-mls-wire.workspace = true
 tokio.workspace = true
 axum.workspace = true
 http-body.workspace = true
@@ -48,6 +51,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+moose-core = { workspace = true, features = ["spoiling"] }
 moose-e2ee = { workspace = true, features = ["spoiling"] }
 moose-client.workspace = true
 moose-bot.workspace = true

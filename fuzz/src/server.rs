@@ -4,10 +4,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use moose_core::address::Host;
-use moose_core::community::Hub;
-use moose_core::keys::Purpose;
-use moose_core::status::SEALED_BYTES;
+use moose_identity::address::Host;
+use moose_log::community::Hub;
+use moose_crypto::keys::Purpose;
+use moose_e2ee::status::SEALED_BYTES;
 use moose_proto::Message;
 use moose_proto::v1::client_frame::Request;
 use moose_proto::v1::{self as pb, Signed};

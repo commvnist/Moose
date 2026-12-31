@@ -52,9 +52,9 @@ use std::time::{Duration, Instant};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use moose_core::address::Host;
-use moose_core::community::{self, Applied, Community, Effect, Hub};
-use moose_core::keys::{PublicKey, Purpose};
+use moose_crypto::keys::{PublicKey, Purpose};
+use moose_identity::address::Host;
+use moose_log::community::{self, Applied, Community, Effect, Hub};
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use serde::Deserialize;
@@ -180,14 +180,14 @@ impl peer::Page for pb::PeerMessages {
     const ROWS: usize = peer::MESSAGES_PAGE as usize * (1 + crate::media::MAX_ATTACHMENTS);
     /// 20 of each, and of a message its deletions.
     const IN_ROWS: usize =
-        20 * Self::ROWS + peer::MESSAGES_PAGE as usize * moose_core::deletion::MAX_DELETIONS;
+        20 * Self::ROWS + peer::MESSAGES_PAGE as usize * moose_log::deletion::MAX_DELETIONS;
 }
 impl peer::Page for pb::PeerMessageIds {
     const BYTES: usize = 128 * 1024;
     const ROWS: usize = peer::MESSAGE_IDS_PAGE as usize;
 }
 impl peer::Page for pb::PeerStatuses {
-    const BYTES: usize = 2 * moose_core::status::SEALED_BYTES * crate::status::PAGE;
+    const BYTES: usize = 2 * moose_log::status::SEALED_BYTES * crate::status::PAGE;
     const ROWS: usize = crate::status::PAGE;
 }
 impl peer::Page for pb::PeerMoveReady {
@@ -226,7 +226,7 @@ type Known = std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Option<KnownAt
 /// Who a copy's log named as of the entry of this sequence and hash. The
 /// hash tells its conversation: once a copy is deleted, another's may take
 /// its id.
-type KnownAt = (i64, moose_core::community::Hash, Arc<Who>);
+type KnownAt = (i64, moose_log::community::Hash, Arc<Who>);
 
 const KNOWN_COPIES: usize = 64;
 
@@ -2985,7 +2985,7 @@ pub async fn settle_steps(tx: &mut sqlx::PgConnection, space: i64) -> Result<boo
     .await?;
     // Where none is held, they may all have gone by their age. Not where the
     // change they were made after is younger than that.
-    let kept = moose_core::encryption::COMMITS_KEPT_DAYS * 86_400;
+    let kept = moose_mls_wire::encryption::COMMITS_KEPT_DAYS * 86_400;
     let since = crate::gateway::now_seconds().saturating_sub(kept);
     let lacks = |(_, held, entry): &Lacking| {
         held.is_some()
@@ -3205,7 +3205,7 @@ async fn store_messages(
         if let (Some(false), Some(sent), false) = (kept, &sent, nameless || unkept_control) {
             sent_again(&mut tx, source.id, sender_device, sent, m.id).await?;
         }
-        if !m.deletes.is_empty() && m.deletes.len() <= moose_core::deletion::MAX_DELETIONS {
+        if !m.deletes.is_empty() && m.deletes.len() <= moose_log::deletion::MAX_DELETIONS {
             crate::delivery::delete_own(
                 &mut tx,
                 i(source.id),
@@ -4900,13 +4900,13 @@ mod tests {
     /// A log that grew while it was followed is one this server can read back.
     #[test]
     fn a_log_past_what_a_copy_may_have_is_refused_entry_by_entry() {
-        let owner = moose_core::keys::SigningKey::generate();
+        let owner = moose_crypto::keys::SigningKey::generate();
         let sign = |sequence, before, change| {
-            moose_core::community::sign_entry(&owner, sequence, before, 1_750_000_000, change)
+            moose_log::community::sign_entry(&owner, sequence, before, 1_750_000_000, change)
         };
-        let content = moose_core::identity::DocumentContent {
-            recovery: moose_core::identity::RecoveryKey::generate().public(),
-            address: moose_core::address::Address::parse("someone@a.example").unwrap(),
+        let content = moose_identity::identity::DocumentContent {
+            recovery: moose_identity::identity::RecoveryKey::generate().public(),
+            address: moose_identity::address::Address::parse("someone@a.example").unwrap(),
             display_name: "Someone".into(),
             devices: vec![],
             revoked: vec![],
@@ -4917,7 +4917,7 @@ mod tests {
             None,
             pb::community_entry::Change::Found(pb::Found {
                 name: "Friends".into(),
-                owner_document: Some(moose_core::identity::sign_document(&owner, &content)),
+                owner_document: Some(moose_identity::identity::sign_document(&owner, &content)),
                 ..Default::default()
             }),
         );

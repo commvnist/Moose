@@ -1,12 +1,12 @@
 //! What people type, paste or scan, and what stands in a message's text.
 
 use moose_client::mentions::{hex32, mentions_me, wake_hints};
-use moose_core::address::{Address, Host, parse_name, suggest_name};
-use moose_core::community::{invite_code_hash, invite_code_key};
-use moose_core::helpers;
-use moose_core::identity::RecoveryKey;
-use moose_core::keys::{CodeCheck, check_verification_code, verification_code};
-use moose_core::qr;
+use moose_identity::address::{Address, Host, parse_name, suggest_name};
+use moose_log::community::{invite_code_hash, invite_code_key};
+use moose_identity::helpers;
+use moose_identity::identity::RecoveryKey;
+use moose_crypto::keys::{CodeCheck, check_verification_code, verification_code};
+use moose_identity::qr;
 
 use crate::log::{COMMUNITY, ids, start};
 use crate::people::people;

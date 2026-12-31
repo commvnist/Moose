@@ -1,6 +1,6 @@
 [package]
 name = "moose-core"
-description = "Moose shared core: identity, community log, permissions and encryption, used by the server and every client"
+description = "Moose shared core compatibility crate: re-exports the split core crates"
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -9,30 +9,14 @@ publish = false
 
 [features]
 # Deterministic randomness and assignment cross-checks for tests of other crates.
-spoiling = []
+spoiling = ["moose-e2ee/spoiling"]
 
 [dependencies]
-serde.workspace = true
-moose-proto.workspace = true
-ed25519-dalek.workspace = true
-x25519-dalek.workspace = true
-rand_core.workspace = true
-sha2.workspace = true
-hkdf.workspace = true
-thiserror.workspace = true
-zeroize.workspace = true
-opaque-ke.workspace = true
-voprf.workspace = true
-argon2.workspace = true
-chacha20poly1305.workspace = true
-openmls.workspace = true
-openmls_libcrux_crypto.workspace = true
-openmls_traits.workspace = true
+moose-crypto.workspace = true
+moose-identity.workspace = true
+moose-log.workspace = true
+moose-mls-wire.workspace = true
+moose-e2ee.workspace = true
 
 [dev-dependencies]
-rqrr.workspace = true
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom.workspace = true
-openmls = { workspace = true, features = ["js"] }
-
+moose-proto.workspace = true

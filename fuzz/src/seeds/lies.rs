@@ -54,7 +54,7 @@ fn seen(allow: bool) -> Change {
 }
 
 fn seen_by(who: set_overwrite::Subject, allow: bool) -> Change {
-    const VIEW: u64 = moose_core::permissions::Permissions::VIEW_CHANNEL.0;
+    const VIEW: u64 = moose_log::permissions::Permissions::VIEW_CHANNEL.0;
     Change::SetOverwrite(pb::SetOverwrite {
         target: Some(set_overwrite::Target::Channel(ids().hidden)),
         subject: Some(who),

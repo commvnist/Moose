@@ -1,4 +1,4 @@
-use moose_core::keys::Purpose;
+use moose_crypto::keys::Purpose;
 use moose_proto::Message;
 use moose_proto::v1::content::Kind;
 use moose_proto::v1::{self as pb, Signed};
@@ -91,7 +91,7 @@ pub fn messages() -> Seeds {
             name: "a.png".into(),
             r#type: "image/png".into(),
             size: 1000,
-            padded_size: moose_core::attachment::padme(1000),
+            padded_size: moose_e2ee::attachment::padme(1000),
             width: 40,
             height: 30,
         }],

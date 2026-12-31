@@ -15,7 +15,7 @@
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
 use sha2::{Digest, Sha256};
 
 use crate::bus::Bus;
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn a_mark_tells_its_key_and_not_its_person() {
-        let who = |n| moose_core::keys::SigningKey::from_seed(&[n; 32]).public();
+        let who = |n| moose_crypto::keys::SigningKey::from_seed(&[n; 32]).public();
         let (a, b) = (Key([1; 32]), Key([2; 32]));
         let mark = a.mark(&who(1));
         assert_eq!(mark.len(), MARK_BYTES);

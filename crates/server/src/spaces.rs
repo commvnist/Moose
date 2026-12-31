@@ -7,9 +7,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
-use moose_core::address::Host;
-use moose_core::community::Community;
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
+use moose_identity::address::Host;
+use moose_log::community::Community;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode};
 use sqlx::PgPool;
@@ -18,7 +18,7 @@ use tokio::sync::{Mutex, RwLock};
 use crate::bus::Events;
 use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
-use moose_core::community::Hub;
+use moose_log::community::Hub;
 
 /// Spaces one home account may have made and not yet emptied.
 pub const MAX_SPACES_PER_CREATOR: i64 = 500;

@@ -24,10 +24,10 @@ use crate::limits::{Bucket, Limiter, Place, Places};
 use crate::presence::{Connected, InUse};
 use crate::random_bytes;
 use crate::spaces::Lookup;
-use moose_core::address::Host;
-use moose_core::community::{adds_bots, entry_hash, open_entry};
-use moose_core::keys::PublicKey;
-use moose_core::wait;
+use moose_crypto::keys::PublicKey;
+use moose_identity::address::Host;
+use moose_log::community::{adds_bots, entry_hash, open_entry};
+use moose_log::wait;
 
 /// What each connection keeps for reading, for as long as it is open: most
 /// frames fit, and a larger one gets room of its own. Unset it is 128 KiB,
@@ -762,7 +762,7 @@ pub(crate) async fn opened_ready(
         takeovers: takeovers(app, community, member).await,
         head: community.head().await,
         needs_founding: !community.is_founded().await,
-        shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
+        shared_groups: app.events.group_mode() == moose_log::encryption::GroupMode::Shared,
         superseded: community.superseded().filter(|_| member),
         lost_branch: community.lost_side_to_carry().filter(|_| member),
         last_resort_held,
@@ -940,7 +940,7 @@ async fn run(
     let known = match auth
         .identity_document
         .as_ref()
-        .and_then(|d| moose_core::identity::verify_document(d).ok())
+        .and_then(|d| moose_identity::identity::verify_document(d).ok())
     {
         Some(d) => app.community.member_identity(&d.identity_key).await,
         None => None,
@@ -1041,7 +1041,7 @@ async fn run(
             takeovers: Vec::new(),
             head: app.community.head().await,
             needs_founding: !app.community.is_founded().await,
-            shared_groups: app.events.group_mode() == moose_core::encryption::GroupMode::Shared,
+            shared_groups: app.events.group_mode() == moose_log::encryption::GroupMode::Shared,
             // A failover of this server's own community that won against it,
             // told only to members, as for a conversation (`opened_ready`).
             superseded: app.community.superseded().filter(|_| member),
@@ -1448,7 +1448,7 @@ async fn still_listed(app: &App, session: &Session) -> bool {
         return false;
     }
     match identity::stored_document(&app.pool, &session.identity).await {
-        Ok(Some(signed)) => match moose_core::identity::verify_document(&signed) {
+        Ok(Some(signed)) => match moose_identity::identity::verify_document(&signed) {
             Ok(document) => document.device(&session.device).is_ok(),
             Err(_) => false,
         },

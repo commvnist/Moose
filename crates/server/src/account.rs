@@ -18,14 +18,14 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use hmac::{Hmac, Mac};
-use moose_core::account::{
+use moose_crypto::keys::PublicKey;
+use moose_identity::account::{
     DeviceOrder, RecoveryOrder, Suite, verify_notice_answer, verify_session_proof,
 };
-use moose_core::address;
-use moose_core::community::{Hash, invite_code_hash};
-use moose_core::identity::{self, IdentityError, KnownIdentity};
-use moose_core::keys::PublicKey;
-use moose_core::wait;
+use moose_identity::address;
+use moose_identity::identity::{self, IdentityError, KnownIdentity};
+use moose_log::community::{Hash, invite_code_hash};
+use moose_log::wait;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use opaque_ke::{
@@ -926,7 +926,7 @@ async fn admit_member(
         .map_err(|_| Failure::malformed())?;
     let document = identity::verify_document(&signed).map_err(|_| Failure::malformed())?;
     let signature = decode_b64(&proof.signature)?;
-    moose_core::account::verify_move_proof(
+    moose_identity::account::verify_move_proof(
         &document.identity_key,
         &signature,
         &app.config.domain,
@@ -1004,17 +1004,18 @@ pub(crate) async fn not_shut_out(
 fn shown_member_key(
     app: &App,
     proof: &MemberProof,
-    document: &moose_core::identity::Document,
+    document: &moose_identity::identity::Document,
     name: &str,
 ) -> Option<PublicKey> {
     let (Some(profile), Some(signature)) = (&proof.member_profile, &proof.member_signature) else {
         return None;
     };
-    let (member_key, behind) = moose_core::member::read_profile(&decode_b64(profile).ok()?).ok()?;
+    let (member_key, behind) =
+        moose_identity::member::read_profile(&decode_b64(profile).ok()?).ok()?;
     if behind.identity_key != document.identity_key {
         return None;
     }
-    moose_core::account::verify_move_proof(
+    moose_identity::account::verify_move_proof(
         &member_key,
         &decode_b64(signature).ok()?,
         &app.config.domain,
@@ -2570,7 +2571,7 @@ pub struct AccountNotices {
 pub struct NoticesSeen {
     pub ids: Vec<i64>,
     /// The device's signature over `ids`
-    /// (`moose_core::account::sign_notice_answer`), unpadded base64url:
+    /// (`moose_identity::account::sign_notice_answer`), unpadded base64url:
     /// answers for the account's other devices too. Apps up to 0.15 send none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
@@ -3018,7 +3019,7 @@ pub async fn session_put(
 }
 
 /// The device's signature for its session
-/// (`moose_core::account::sign_session_proof`), unpadded base64url.
+/// (`moose_identity::account::sign_session_proof`), unpadded base64url.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct SessionProof {
     pub signature: String,
@@ -3357,7 +3358,7 @@ pub struct DeviceRemoved {
 }
 
 /// The device to remove, and the recovery key's order that it deletes what
-/// it kept (`moose_core::account::RecoveryOrder`), unpadded base64url. A
+/// it kept (`moose_identity::account::RecoveryOrder`), unpadded base64url. A
 /// server up to 0.8.1 passes over the order.
 #[derive(Deserialize, Serialize, Debug)]
 pub struct DeviceRemoval {
@@ -4014,7 +4015,7 @@ pub async fn session_for_device(
     signin::none_waits(&mut tx, &name, "link the device").await?;
     // Only a device on the account links another, by its key: a sign-in
     // alone, which someone may have copied, makes no other.
-    let order = moose_core::account::DeviceOrder::Link(&device);
+    let order = moose_identity::account::DeviceOrder::Link(&device);
     let asking = answer
         .by_asking(&app, &mut tx, &name, &headers, order)
         .await?;

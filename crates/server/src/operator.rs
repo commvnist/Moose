@@ -10,9 +10,9 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use sqlx::postgres::PgListener;
 
-use moose_core::address::Host;
-use moose_core::identity::{Document, KnownIdentity};
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
+use moose_identity::address::Host;
+use moose_identity::identity::{Document, KnownIdentity};
 use moose_proto::v1::{self as pb, ErrorCode};
 
 use crate::App;
@@ -395,7 +395,7 @@ async fn documents_of(
         .map(|document| {
             let signed =
                 pb::Signed::decode(document.as_slice()).map_err(|e| corrupt(e.to_string()))?;
-            moose_core::identity::verify_document(&signed).map_err(|e| corrupt(e.to_string()))
+            moose_identity::identity::verify_document(&signed).map_err(|e| corrupt(e.to_string()))
         })
         .collect()
 }

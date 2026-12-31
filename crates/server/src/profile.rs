@@ -9,7 +9,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use moose_core::address;
+use moose_identity::address;
 
 use crate::App;
 use crate::account::{Failure, lock_account, signed_in};

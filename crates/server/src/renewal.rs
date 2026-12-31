@@ -12,8 +12,8 @@
 
 use std::time::Duration;
 
-use moose_core::permissions::Permissions;
-use moose_core::tokens::PERIOD_SECONDS;
+use moose_crypto::tokens::PERIOD_SECONDS;
+use moose_log::permissions::Permissions;
 use moose_proto::v1 as pb;
 use sha2::{Digest as _, Sha256};
 
@@ -40,7 +40,7 @@ impl CommunityService {
             .rights_moved_at(now.saturating_sub(SPENT_WITHIN))
             .await?;
         let ended = crate::operator::ended_since(&self.pool, since).await?;
-        let is_ended = |c: &moose_core::community::Community| {
+        let is_ended = |c: &moose_log::community::Community| {
             c.members.iter().any(|(who, member)| {
                 let keys = keys_of(who, Some(&member.identity));
                 keys.iter()
@@ -75,7 +75,7 @@ async fn ask_in(app: &App, community: &CommunityService) -> Result<(), ServerErr
     }
     let managers = community
         .inspect(|c| {
-            let may = |who: &&moose_core::keys::PublicKey| {
+            let may = |who: &&moose_crypto::keys::PublicKey| {
                 c.base_permissions(who).contains(Permissions::MANAGE_SERVER)
             };
             c.members.keys().filter(may).copied().collect()

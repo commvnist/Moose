@@ -3,14 +3,15 @@
 
 use std::sync::OnceLock;
 
-use moose_core::account::VaultKey;
-use moose_core::address::Address;
-use moose_core::community::Community;
-use moose_core::helpers::{self, HelperSet};
-use moose_core::keys::Purpose;
-use moose_core::names::{self, Field, KeyId, NamesKey, NamesKeys};
-use moose_core::status::Status;
-use moose_core::{attachment, device_lock, link, member, status};
+use moose_identity::account::VaultKey;
+use moose_identity::address::Address;
+use moose_log::community::Community;
+use moose_identity::helpers::{self, HelperSet};
+use moose_crypto::keys::Purpose;
+use moose_e2ee::names::{self, Field, KeyId, NamesKey, NamesKeys};
+use moose_e2ee::status::Status;
+use moose_e2ee::{attachment, status};
+use moose_identity::{device_lock, link, member};
 use moose_proto::Message;
 use moose_proto::v1 as pb;
 

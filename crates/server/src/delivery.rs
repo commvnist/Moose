@@ -20,9 +20,9 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use moose_core::keys::PublicKey;
-use moose_core::permissions::Permissions;
-use moose_core::wait;
+use moose_crypto::keys::PublicKey;
+use moose_log::permissions::Permissions;
+use moose_log::wait;
 use moose_proto::v1::{self as pb, ErrorCode};
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Row as _};
@@ -60,7 +60,7 @@ pub const MAX_HISTORY_IDS: usize = 50;
 /// A page of commits stops once past this size (it always holds one).
 pub const MAX_COMMITS_PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Commits are kept this long; a device offline longer is added again.
-const COMMIT_DAYS: i32 = moose_core::encryption::COMMITS_KEPT_DAYS as i32;
+const COMMIT_DAYS: i32 = moose_mls_wire::encryption::COMMITS_KEPT_DAYS as i32;
 /// How long a deleted message's mark stands (`deleted_sends`). An app keeps
 /// a text it got no answer for, and sends it again whenever it next opens; a
 /// device that stayed away longer signs in anew.
@@ -109,7 +109,7 @@ pub const ADD_ANEW_ASKS_PER_MEMBER: f64 = 20.0;
 /// A change that follows somebody else's entry first takes from an allowance of
 /// its own ([`FOLLOWING_AT_ONCE`]).
 /// Only in a group of at most [`PACED_DEVICES`], as
-/// [`Readers::counted`](moose_core::encryption::Readers::counted) counts: there apps replace a broken
+/// [`Readers::counted`](moose_log::encryption::Readers::counted) counts: there apps replace a broken
 /// group at once, so this is what bounds how often a changed app has them do
 /// it. In a larger one they wait longer each time instead.
 pub const COMMITS_AT_ONCE: f64 = 10.0;
@@ -473,7 +473,7 @@ pub(crate) async fn delete_message(
     message_id: &[u8],
 ) -> Result<(), sqlx::Error> {
     let channel = i64::try_from(channel).unwrap_or(0);
-    let Some(id) = moose_core::community::message_number(message_id).filter(|_| channel > 0) else {
+    let Some(id) = moose_log::community::message_number(message_id).filter(|_| channel > 0) else {
         return Ok(());
     };
     crate::aside::delete_thread(&mut *conn, space, channel, id).await?;
@@ -544,7 +544,7 @@ pub(crate) async fn delete_own(
     let mut deletions: Vec<&pb::Deletion> = deletions.iter().filter(|d| d.id != 0).collect();
     deletions.sort_by_key(|d| d.id);
     let deletions: Vec<(&pb::Deletion, [u8; 32])> = (deletions.into_iter())
-        .map(|d| (d, moose_core::deletion::tag(&d.secret)))
+        .map(|d| (d, moose_log::deletion::tag(&d.secret)))
         .collect();
     let ids: Vec<i64> = deletions.iter().map(|(d, _)| i(d.id)).collect();
     let not_here = crate::takeovers::lost(&mut *conn, space, &ids).await?;
@@ -1304,7 +1304,7 @@ impl Delivery {
         // every reader ask again at will.
         let news = !last_resort.is_empty()
             && had.is_none_or(|had| {
-                use moose_core::encryption::key_package_adds;
+                use moose_mls_wire::encryption::key_package_adds;
                 let key = (community.space(), session.device);
                 !key_package_adds(&had)
                     && key_package_adds(last_resort)
@@ -1392,14 +1392,14 @@ impl Delivery {
             package.ok_or_else(|| Failure::from(not_found("key package for that device")))?;
         // One that begins only now is refused by those whose clocks are
         // behind. It stays here until then.
-        if moose_core::encryption::addable_from(&package).is_some() {
+        if moose_mls_wire::encryption::addable_from(&package).is_some() {
             return Err(not_found("key package for that device").into());
         }
         // Kept so this device is later given only its own welcome entries.
         // A package that names no reference (bytes no member could add)
         // keeps none, and the device finds no welcome for it. Only the day
         // is noted, which is all that forgetting it goes by.
-        if let Some(reference) = moose_core::encryption::key_package_ref(&package) {
+        if let Some(reference) = moose_mls_wire::encryption::key_package_ref(&package) {
             sqlx::query(
                 "INSERT INTO claimed_key_packages (space, device_key, reference, claimed_at)
                  VALUES ($1, $2, $3, date_trunc('day', now(), 'UTC'))
@@ -1498,7 +1498,7 @@ impl Delivery {
         .await
         .map_err(ServerError::from)?;
         // One that begins only now stays here until then, as for one.
-        let good = |package: &[u8]| moose_core::encryption::addable_from(package).is_none();
+        let good = |package: &[u8]| moose_mls_wire::encryption::addable_from(package).is_none();
         let used: Vec<i64> = (once.iter())
             .filter(|(.., package)| good(package))
             .map(|(_, id, _)| *id)
@@ -1514,7 +1514,10 @@ impl Delivery {
             .filter(|(_, package)| good(package))
             .collect();
         let named = given.iter().filter_map(|(device, package)| {
-            Some((device, moose_core::encryption::key_package_ref(package)?))
+            Some((
+                device,
+                moose_mls_wire::encryption::key_package_ref(package)?,
+            ))
         });
         let (of, references): (Vec<_>, Vec<_>) = named.unzip();
         sqlx::query(
@@ -1613,7 +1616,7 @@ impl Delivery {
         .map_err(ServerError::from)?;
         let removes = Permissions::KICK_MEMBERS.union(Permissions::BAN_MEMBERS);
         let me = session.identity.as_bytes().as_slice();
-        let pace = |c: &moose_core::community::Community, who: &[u8]| {
+        let pace = |c: &moose_log::community::Community, who: &[u8]| {
             let who = PublicKey::from_bytes(who).ok();
             match who.is_some_and(|who| c.base_permissions(&who).intersects(removes)) {
                 true => (COMMITS_AT_ONCE_MANAGING, COMMIT_EVERY_MANAGING),
@@ -2006,9 +2009,9 @@ impl Delivery {
             ))
         };
         let (frame_group, frame_epoch) =
-            moose_core::encryption::commit_frame(&c.commit).ok_or_else(wrong_frame)?;
+            moose_mls_wire::encryption::commit_frame(&c.commit).ok_or_else(wrong_frame)?;
         let (frame_name, frame_start) =
-            moose_core::encryption::parse_group_id(&frame_group).ok_or_else(wrong_frame)?;
+            moose_log::encryption::parse_group_id(&frame_group).ok_or_else(wrong_frame)?;
         if frame_start.checked_add(frame_epoch) != Some(c.epoch) {
             return Err(wrong_frame());
         }
@@ -2682,7 +2685,7 @@ impl Delivery {
         // Reading a welcome of thousands of entries takes a while: off the
         // threads that serve connections.
         let welcome = tokio::task::spawn_blocking(move || {
-            moose_core::encryption::trim_welcome(&welcome, &references)
+            moose_mls_wire::encryption::trim_welcome(&welcome, &references)
         })
         .await
         .map_err(|e| ServerError::Corrupt(format!("reading a welcome: {e}")))?
@@ -2765,12 +2768,12 @@ impl Delivery {
         let mut messages = std::collections::BTreeMap::new();
         for one in &sent.to {
             let device = PublicKey::from_bytes(&one.device).map_err(|_| ApiError::malformed())?;
-            let fits = (1..=moose_core::call_keys::MESSAGE_MOST).contains(&one.message.len());
+            let fits = (1..=moose_log::call_keys::MESSAGE_MOST).contains(&one.message.len());
             if !fits || messages.insert(device, &one.message).is_some() {
                 return Err(ApiError::malformed().into());
             }
         }
-        if messages.len() > moose_core::call_keys::REQUEST_MOST {
+        if messages.len() > moose_log::call_keys::REQUEST_MOST {
             return Err(ApiError::malformed().into());
         }
         if !may_join_call(community, session, sent.channel, now).await {
@@ -2891,7 +2894,7 @@ impl Delivery {
                 && (community.is_conversation() || m.control || (m.pins && m.thread != 0)))
             || (m.pins && !files.is_empty())
             || !(m.delete_tag.is_empty() || m.delete_tag.len() == 32)
-            || m.deletes.len() > moose_core::deletion::MAX_DELETIONS
+            || m.deletes.len() > moose_log::deletion::MAX_DELETIONS
             || m.deletes.iter().any(|d| d.id == 0 || d.secret.len() != 32)
             || (!m.deletes.is_empty()
                 && (m.control || m.pins || m.webhook_post != 0 || !files.is_empty()))
@@ -2937,11 +2940,11 @@ impl Delivery {
                     return Err(crate::sealed::signed_in_only().into());
                 }
                 let class = if m.control {
-                    moose_core::tokens::Class::Control
+                    moose_crypto::tokens::Class::Control
                 } else if files.is_empty() {
-                    moose_core::tokens::Class::Send
+                    moose_crypto::tokens::Class::Send
                 } else {
-                    moose_core::tokens::Class::SendFiles
+                    moose_crypto::tokens::Class::SendFiles
                 };
                 let paid = crate::sealed::check(
                     tokens,
@@ -2949,7 +2952,7 @@ impl Delivery {
                     m.payment.as_ref(),
                     class,
                     m.channel,
-                    moose_core::tokens::tokens_for_message(m.envelope.len()),
+                    moose_crypto::tokens::tokens_for_message(m.envelope.len()),
                     now,
                 )
                 .await?;
@@ -2998,7 +3001,7 @@ impl Delivery {
         m: &pb::SendMessage,
         now: u64,
     ) -> Result<crate::sealed::Paid, Failure> {
-        use moose_core::tokens::Class;
+        use moose_crypto::tokens::Class;
         let check = |class| {
             crate::sealed::check(
                 tokens,
@@ -3006,7 +3009,7 @@ impl Delivery {
                 m.payment.as_ref(),
                 class,
                 m.channel,
-                moose_core::tokens::tokens_for_message(m.envelope.len()),
+                moose_crypto::tokens::tokens_for_message(m.envelope.len()),
                 now,
             )
         };
@@ -3244,7 +3247,8 @@ impl Delivery {
                         }
                         slow_mode(&mut tx, community, session, m.channel, now).await?;
                     }
-                    (Sender::Sealed(_), Some(p)) if p.class == moose_core::tokens::Class::Send => {}
+                    (Sender::Sealed(_), Some(p))
+                        if p.class == moose_crypto::tokens::Class::Send => {}
                     (Sender::Sealed(_), _) => return Err(nothing_deleted().into()),
                 }
             }
@@ -3273,7 +3277,7 @@ impl Delivery {
         // Slow mode goes by the last text's row, which stays as long as it
         // can count.
         let least = if slow {
-            moose_core::community::MAX_SLOWMODE_SECONDS
+            moose_log::community::MAX_SLOWMODE_SECONDS
         } else {
             0
         };
@@ -3510,7 +3514,7 @@ impl Delivery {
             // Refused the first time too, though it was stored.
             let tags = m.deletes.iter();
             let tags: Vec<Vec<u8>> = tags
-                .map(|d| moose_core::deletion::tag(&d.secret).to_vec())
+                .map(|d| moose_log::deletion::tag(&d.secret).to_vec())
                 .collect();
             let lost: i64 = sqlx::query_scalar(concat!(
                 "SELECT count(*) FROM unnest($3::bytea[]) AS t(tag)
@@ -3958,7 +3962,8 @@ impl Delivery {
             if n > 0 && n % SWEPT_AT_ONCE == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
-            if let Some((identity, device)) = moose_core::encryption::key_package_owner(package) {
+            if let Some((identity, device)) = moose_mls_wire::encryption::key_package_owner(package)
+            {
                 self.events
                     .devices_rejoined(community.space(), identity, vec![device]);
             }
@@ -4097,7 +4102,7 @@ pub async fn store_key_packages(
     // may see a last-resort package, so one with its keys, under another
     // device's name, would keep its device out of groups: it isn't kept.
     let keys = |package: &[u8]| {
-        let keys = moose_core::encryption::key_package_keys(package);
+        let keys = moose_mls_wire::encryption::key_package_keys(package);
         keys.map(|keys| keys.map(|key| Sha256::digest(key).to_vec()))
     };
     let all = packages.iter().map(Vec::as_slice).chain([last_resort]);
@@ -4188,7 +4193,7 @@ pub async fn key_packages_held(
     match held {
         Ok((last_resort, others)) => (
             last_resort
-                .and_then(|p| moose_core::encryption::key_package_ref(&p))
+                .and_then(|p| moose_mls_wire::encryption::key_package_ref(&p))
                 .unwrap_or_default(),
             u32::try_from(others).unwrap_or(u32::MAX),
         ),

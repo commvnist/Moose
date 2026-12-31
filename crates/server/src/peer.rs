@@ -30,8 +30,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_core::address::Host;
-use moose_core::keys::{PublicKey, Purpose};
+use moose_crypto::keys::{PublicKey, Purpose};
+use moose_identity::address::Host;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, ErrorCode};
 use serde::Deserialize;
@@ -1208,7 +1208,7 @@ mod tests {
             thread: u64::MAX,
             pins: true,
             delete_tag: vec![1; 32],
-            deletes: vec![deletion; moose_core::deletion::MAX_DELETIONS],
+            deletes: vec![deletion; moose_log::deletion::MAX_DELETIONS],
             deleted_hash: vec![1; 32],
             disappears_after: u32::MAX,
         };
@@ -1245,7 +1245,7 @@ mod tests {
             row: Some(pb::StatusRow {
                 member: vec![1; 32],
                 tag: vec![1; 8],
-                sealed: vec![1; moose_core::status::SEALED_BYTES],
+                sealed: vec![1; moose_log::status::SEALED_BYTES],
             }),
             hidden: true,
         };

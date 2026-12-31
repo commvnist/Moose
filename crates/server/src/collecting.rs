@@ -62,7 +62,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 

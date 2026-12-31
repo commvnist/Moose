@@ -43,13 +43,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use moose_core::chance::OsRng;
-use moose_core::community::Id;
-use moose_core::encryption::{
-    DeviceSigner, HEAD_EXTENSION, Verified, certificate_owner, dated, encoded_key_len, fits_beside,
-    mls, open_keyring, seal_keyring, seals_to, verify_key_package, verify_sealed_by,
-};
-use moose_core::keys::{PublicKey, Purpose, SigningKey};
+use moose_crypto::chance::OsRng;
+use moose_crypto::keys::{PublicKey, Purpose, SigningKey};
+use moose_crypto::sealed_box;
+use moose_log::community::Id;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed};
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
@@ -61,19 +58,54 @@ use rand_core::RngCore;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-pub use moose_core::encryption::{
-    Assignment, AssignmentChange, CIPHERSUITE, CLOCKS_OFF, COMMITS_KEPT_DAYS, EncryptionError,
-    EpochKey, GroupMode, HPKE_PUBLIC_KEY_BYTES, Head, NamesMismatch, PACKAGE_KEYS_AT,
-    PACKAGE_VALID_FOR, Placement, ReaderTracker, Readers, SharedGroup, VerifiedSealed, addable_by,
-    addable_from, commit_frame, committer_order, envelope_hash, group_id, is_misdated, key_mark,
-    key_package_adds, key_package_keys, key_package_owner, key_package_ref, message_ref,
-    parse_group_id, trim_welcome, verify_sealed,
-};
+pub use moose_log::encryption::*;
+pub use moose_mls_wire::encryption::*;
+
+/// The key a channel's messages are sealed with at one epoch.
+pub type EpochKey = [u8; 32];
+
+const KEY_MARK_LABEL: &[u8] = b"moose.v1 key-mark";
+
+/// What an envelope sealed with `nonce` says of its key: HKDF-Expand(key,
+/// "moose.v1 key-mark" || nonce, 32). No two keys give the same, and without
+/// the key it can't be told from random, so it links no two messages.
+pub fn key_mark(key: &[u8; 32], nonce: &[u8]) -> [u8; 32] {
+    let hk = hkdf::Hkdf::<Sha256>::from_prk(key).expect("a 32-byte key is a SHA-256 PRK");
+    let mut mark = [0u8; 32];
+    hk.expand_multi_info(&[KEY_MARK_LABEL, nonce], &mut mark)
+        .expect("32 bytes is within HKDF-SHA-256's output");
+    mark
+}
+
+/// The SHA-256 of an envelope's bytes as stored: what a thread's
+/// replies and a pin list name a message by, beside its server id, so a
+/// server answering the id with another envelope is caught.
+pub fn envelope_hash(envelope: &[u8]) -> [u8; 32] {
+    Sha256::digest(envelope).into()
+}
+
+const KEYRING_LABEL: &[u8] = b"moose.v1 keyring";
+
+#[doc(hidden)]
+pub fn seal_keyring(recipient: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+    sealed_box::seal(KEYRING_LABEL, recipient, plaintext)
+}
+
+#[doc(hidden)]
+pub fn open_keyring(
+    secret: &x25519_dalek::StaticSecret,
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, EncryptionError> {
+    sealed_box::open(KEYRING_LABEL, secret, ciphertext).map_err(|e| match e {
+        sealed_box::Unopened::Short => EncryptionError::Malformed,
+        sealed_box::Unopened::Failed => EncryptionError::BadMessage,
+    })
+}
 
 #[cfg(test)]
-use moose_core::community::{Community, Effect};
+use moose_log::community::{Community, Effect};
 #[cfg(test)]
-use moose_core::permissions::Permissions;
+use moose_log::permissions::Permissions;
 
 /// Whether every node of a tree carries an HPKE key of the suite's length.
 /// Leaf and parent nodes alike encode their encryption key first, after
@@ -287,8 +319,8 @@ pub struct Device {
     identity: PublicKey,
     verified: Verified,
     /// The names key every sealed body carries, once set.
-    names_key: Option<moose_core::names::NamesKey>,
-    newest_names_key: Option<moose_core::names::NamesKey>,
+    names_key: Option<crate::names::NamesKey>,
+    newest_names_key: Option<crate::names::NamesKey>,
     /// Seconds the message of the next sealed body stays.
     disappears_after: u32,
     /// The member profile the next sealed body carries, once set.
@@ -342,7 +374,7 @@ impl Device {
 
     /// Carries `key`, the log's first names key, in every body sealed from
     /// now on.
-    pub fn carry_names_key(&mut self, key: moose_core::names::NamesKey) {
+    pub fn carry_names_key(&mut self, key: crate::names::NamesKey) {
         self.names_key = Some(key);
     }
 
@@ -351,7 +383,7 @@ impl Device {
     /// Whoever can open the group's messages learns it, so only a group that
     /// has left out everyone gone since may, and only a welcome judged at a
     /// head no older than that.
-    pub fn carry_newest_names_key(&mut self, key: Option<moose_core::names::NamesKey>) {
+    pub fn carry_newest_names_key(&mut self, key: Option<crate::names::NamesKey>) {
         self.newest_names_key = key;
     }
 
@@ -1164,7 +1196,7 @@ impl Device {
             gossip,
             nonce: nonce.to_vec(),
             names_key: self.names_key.map(|k| k.to_vec()).unwrap_or_default(),
-            profile: moose_core::member::in_room(&self.profile, beside),
+            profile: moose_identity::member::in_room(&self.profile, beside),
             sealed_profile: Vec::new(),
             token_key: self.token_key.map(|k| k.to_vec()).unwrap_or_default(),
             key_commitment: key_commitment(key).to_vec(),
@@ -1717,9 +1749,9 @@ pub struct WelcomedNamesKeys {
     /// The member whose device made it.
     pub by: PublicKey,
     /// The log's first, as far as its maker says.
-    pub first: Option<moose_core::names::NamesKey>,
+    pub first: Option<crate::names::NamesKey>,
     /// Its newest, where that is another.
-    pub newest: Option<moose_core::names::NamesKey>,
+    pub newest: Option<crate::names::NamesKey>,
 }
 
 /// A channel a group carries: its current segment, where channel epoch
@@ -2092,9 +2124,9 @@ pub struct Opened {
     /// The body's nonce, which every try of one send shares.
     pub nonce: Vec<u8>,
     /// The names key the sender's body carried, if 32 bytes.
-    pub names_key: Option<moose_core::names::NamesKey>,
+    pub names_key: Option<crate::names::NamesKey>,
     /// The log's newest names key where that isn't the first, likewise.
-    pub newest_names_key: Option<moose_core::names::NamesKey>,
+    pub newest_names_key: Option<crate::names::NamesKey>,
     /// The sender's member profile; empty for none.
     pub profile: Vec<u8>,
     /// The same as texts before 0.18 have it, sealed under the names key.
@@ -2651,10 +2683,10 @@ impl Group {
     }
 
     /// The key held of `channel` at `epoch` that a told one, or a text asked for,
-    /// is by its `nonce` and `mark` ([`moose_core::told::MARK`]).
+    /// is by its `nonce` and `mark` ([`crate::told::MARK`]).
     pub fn key_told(&self, channel: Id, epoch: u64, nonce: &[u8], mark: &[u8]) -> Option<EpochKey> {
         let held = self.channels.get(&channel)?.keys.get(&epoch)?;
-        let marked = |h: &&Held| moose_core::told::is_mark_of(mark, &h.key, nonce);
+        let marked = |h: &&Held| crate::told::is_mark_of(mark, &h.key, nonce);
         held.iter().find(marked).map(|h| *h.key)
     }
 
@@ -2942,7 +2974,7 @@ pub fn benchmark(
     let devices: Vec<Device> = (0..size + 1 + later_adds)
         .map(|_| {
             let (identity, device) = (SigningKey::generate(), SigningKey::generate());
-            let certificate = moose_core::identity::issue_device_certificate(
+            let certificate = moose_identity::identity::issue_device_certificate(
                 &identity,
                 device.public(),
                 "bench",

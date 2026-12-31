@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use moose_core::address::Host;
+use moose_identity::address::Host;
 use webauthn_rs::prelude::Url;
 
 use crate::doors::Door;
@@ -44,7 +44,7 @@ pub struct Config {
     /// How text channels are given MLS groups: one per set of readers
     /// (`MOOSE_GROUP_MODE=shared`, the default), or one each
     /// (`per-channel`, the way back if sharing must be turned off).
-    pub group_mode: moose_core::encryption::GroupMode,
+    pub group_mode: moose_log::encryption::GroupMode,
     /// Where the web app runs; passkeys are bound to its host. Defaults to
     /// `https://{domain}`.
     pub web_origin: Url,
@@ -309,8 +309,8 @@ impl Config {
         let max_file_mb = positive(&lookup, "MOOSE_MAX_FILE_MB", 100)?;
         let media_max_gb = positive(&lookup, "MOOSE_MEDIA_MAX_GB", 20)?;
         let group_mode = match lookup("MOOSE_GROUP_MODE").as_deref() {
-            None | Some("") | Some("shared") => moose_core::encryption::GroupMode::Shared,
-            Some("per-channel") => moose_core::encryption::GroupMode::PerChannel,
+            None | Some("") | Some("shared") => moose_log::encryption::GroupMode::Shared,
+            Some("per-channel") => moose_log::encryption::GroupMode::PerChannel,
             Some(other) => {
                 return Err(ConfigError::Invalid(
                     "MOOSE_GROUP_MODE",
@@ -343,7 +343,7 @@ impl Config {
             failover,
             bots,
             failover_after: std::time::Duration::from_secs(
-                moose_core::community::FAILOVER_AFTER_SECONDS,
+                moose_log::community::FAILOVER_AFTER_SECONDS,
             ),
             network,
             network_every: std::time::Duration::from_secs(30),
@@ -625,7 +625,7 @@ mod tests {
         assert!(config.host_state.is_none());
         assert!(config.host_asked.is_none());
         assert!(config.notice_url.is_none());
-        assert_eq!(config.group_mode, moose_core::encryption::GroupMode::Shared);
+        assert_eq!(config.group_mode, moose_log::encryption::GroupMode::Shared);
     }
 
     #[test]
@@ -684,7 +684,7 @@ mod tests {
                 ("MOOSE_GROUP_MODE", value),
             ]))
         };
-        use moose_core::encryption::GroupMode;
+        use moose_log::encryption::GroupMode;
         assert_eq!(with("shared").unwrap().group_mode, GroupMode::Shared);
         assert_eq!(with("").unwrap().group_mode, GroupMode::Shared);
         assert_eq!(

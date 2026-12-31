@@ -16,9 +16,9 @@ use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use moose_core::address;
-use moose_core::inbox::{Item, Kind, open_item};
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
+use moose_identity::address;
+use moose_identity::inbox::{Item, Kind, open_item};
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,7 @@ const KEEP_DAYS: i32 = 30;
 /// 7 days of retries, the item's 30 days in the inbox, the answer's 7.
 pub const ASKED_DAYS: i32 = 44;
 /// The largest post: an item in base64 inside JSON.
-pub const MAX_POST_BYTES: usize = moose_core::inbox::MAX_ITEM_BYTES * 3 / 2;
+pub const MAX_POST_BYTES: usize = moose_identity::inbox::MAX_ITEM_BYTES * 3 / 2;
 /// Contacts one account may keep.
 const MAX_CONTACTS: i64 = 10_000;
 /// New items from strangers at one client site that one recipient takes
@@ -135,15 +135,15 @@ pub(crate) fn read_posted(body: &Posted, now: u64) -> Result<(Signed, Item), Fai
     let signed = Signed::decode(decode_b64(&body.item)?.as_slice())
         .map_err(|_| Failure::bad_request("That isn't an inbox item."))?;
     let item = open_item(&signed).map_err(|e| match e {
-        moose_core::inbox::InboxError::TooLarge => {
+        moose_identity::inbox::InboxError::TooLarge => {
             refused(ErrorCode::TooLarge, "That item is too large.")
         }
-        moose_core::inbox::InboxError::Signature(_)
-        | moose_core::inbox::InboxError::Document(_) => refused(
+        moose_identity::inbox::InboxError::Signature(_)
+        | moose_identity::inbox::InboxError::Document(_) => refused(
             ErrorCode::BadSignature,
             "That item isn't signed by the identity it names.",
         ),
-        moose_core::inbox::InboxError::Malformed => {
+        moose_identity::inbox::InboxError::Malformed => {
             Failure::bad_request("That isn't an inbox item.")
         }
     })?;
@@ -377,7 +377,7 @@ pub async fn delete(
     )
     .bind(id)
     .bind(&name)
-    .bind(moose_core::keys::random_bytes::<32>().as_slice())
+    .bind(moose_crypto::keys::random_bytes::<32>().as_slice())
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(of) = of {

@@ -1,0 +1,168 @@
+//! Names key ids, checks and fields shared with replay. Sealing and opening
+//! live in moose-e2ee.
+
+use hkdf::Hkdf;
+use sha2::{Digest, Sha256};
+
+use moose_crypto::keys::{SigningKey, random_bytes};
+
+pub type NamesKey = [u8; 32];
+/// What a log names its names key by: a random salt (8 bytes) and the key's
+/// check (8 bytes).
+pub type KeyId = [u8; 16];
+
+/// What a writer puts in a plain field beside a sealed value, which apps
+/// from before sealed names show.
+pub const PLACEHOLDER: &str = "…";
+
+/// The placeholder a sealed value takes where [`PLACEHOLDER`] would equal
+/// the plain value it replaces (a nickname, which older replays refuse to
+/// set to what it already is).
+pub const OTHER_PLACEHOLDER: &str = "⋯";
+
+/// The placeholder other than `current`.
+pub fn other_placeholder(current: &str) -> &'static str {
+    if current == PLACEHOLDER {
+        OTHER_PLACEHOLDER
+    } else {
+        PLACEHOLDER
+    }
+}
+
+const KEY_ID_LABEL: &[u8] = b"moose.v1 names-key";
+const DERIVE_LABEL: &[u8] = b"moose.v1 names-key derive";
+const SALT: usize = 8;
+pub const CHECK: usize = 8;
+/// The most older keys one step links ([`next_step`]).
+pub const MAX_OLDER: usize = 4;
+pub const NONCE: usize = 24;
+pub const TAG: usize = 16;
+pub const MIN_PLAIN: usize = 32;
+
+/// A new names key for a log `identity` names, and the id the log names it
+/// by.
+pub fn new_key(identity: &SigningKey) -> (NamesKey, KeyId) {
+    let salt: [u8; SALT] = random_bytes();
+    let key = derive(identity, &salt);
+    (key, key_id(salt, &key))
+}
+
+/// The key `identity` named a log's names key by `id` with, if it did.
+pub fn recover(identity: &SigningKey, id: &KeyId) -> Option<NamesKey> {
+    let salt: [u8; SALT] = id[..SALT].try_into().expect("8 of 16 bytes");
+    let key = derive(identity, &salt);
+    names(id, &key).then_some(key)
+}
+
+fn derive(identity: &SigningKey, salt: &[u8; SALT]) -> NamesKey {
+    let seed = zeroize::Zeroizing::new(identity.to_seed());
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(Some(salt), seed.as_ref())
+        .expand(DERIVE_LABEL, &mut key)
+        .expect("32 bytes is a valid HKDF length");
+    key
+}
+
+/// The id naming `key` with `salt`.
+pub fn key_id(salt: [u8; SALT], key: &NamesKey) -> KeyId {
+    let mut id = [0u8; 16];
+    id[..SALT].copy_from_slice(&salt);
+    id[SALT..].copy_from_slice(&check(key));
+    id
+}
+
+/// Whether `id` names `key`.
+pub fn names(id: &KeyId, key: &NamesKey) -> bool {
+    id[SALT..] == check(key)
+}
+
+/// The half of a key's id that tells it from others, which a value sealed
+/// under it starts with.
+pub type Check = [u8; CHECK];
+
+/// The check of the key `id` names.
+pub fn check_of(id: &KeyId) -> Check {
+    id[SALT..].try_into().expect("8 of 16 bytes")
+}
+
+/// The check of `key`.
+pub fn check(key: &NamesKey) -> Check {
+    let digest = Sha256::new()
+        .chain_update(KEY_ID_LABEL)
+        .chain_update(key)
+        .finalize();
+    digest[..CHECK].try_into().expect("8 of 32 bytes")
+}
+
+/// The kind of field a sealed value fills, bound into its seal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Field {
+    CommunityName,
+    CategoryName,
+    ChannelName,
+    ChannelTopic,
+    RoleName,
+    Nickname,
+    BanReason,
+    /// Why someone was removed or timed out.
+    Reason,
+    /// A member's profile (identity document and binding) behind a member
+    /// key.
+    Profile,
+    /// An older names key, under a newer one.
+    OlderKey,
+    /// A member's status ([`crate::status`]).
+    Status,
+}
+
+impl Field {
+    pub fn label(self) -> &'static [u8] {
+        match self {
+            Field::CommunityName => b"moose.v1 name community",
+            Field::CategoryName => b"moose.v1 name category",
+            Field::ChannelName => b"moose.v1 name channel",
+            Field::ChannelTopic => b"moose.v1 name topic",
+            Field::RoleName => b"moose.v1 name role",
+            Field::Nickname => b"moose.v1 name nickname",
+            Field::BanReason => b"moose.v1 name ban-reason",
+            Field::Reason => b"moose.v1 name reason",
+            Field::Profile => b"moose.v1 name profile",
+            Field::OlderKey => b"moose.v1 name older-key",
+            Field::Status => b"moose.v1 name status",
+        }
+    }
+
+    /// The most characters a shown value of this field may hold, as the
+    /// log's limits for the plain field; none for profiles and keys, which
+    /// are bytes.
+    pub fn max_chars(self) -> Option<usize> {
+        match self {
+            Field::CommunityName | Field::CategoryName | Field::ChannelName | Field::RoleName => {
+                Some(100)
+            }
+            Field::ChannelTopic | Field::BanReason | Field::Reason => Some(1024),
+            Field::Nickname => Some(32),
+            Field::Profile | Field::OlderKey | Field::Status => None,
+        }
+    }
+
+    /// The most bytes [`seal`] makes of a value this field allows (four to
+    /// a character at most); none for profiles.
+    pub fn max_sealed(self) -> Option<usize> {
+        let bytes = match self {
+            Field::OlderKey => 32,
+            _ => 4 * self.max_chars()?,
+        };
+        Some(CHECK + NONCE + self.padded(bytes) + TAG)
+    }
+
+    /// The bytes a value of `len` bytes is padded to, its length before it.
+    /// Statuses are all of one size, so none is told by it.
+    pub fn padded(self, len: usize) -> usize {
+        let least = match self {
+            Field::Status => 512,
+            _ => MIN_PLAIN,
+        };
+        (4 + len).next_power_of_two().max(least)
+    }
+}

@@ -32,10 +32,10 @@
 
 use std::collections::HashMap;
 
-use moose_core::community::{Community, EVERYONE, Effect, Member, Subject, decode_entry};
-use moose_core::identity::verify_document;
-use moose_core::keys::PublicKey;
-use moose_core::permissions::Permissions;
+use moose_crypto::keys::PublicKey;
+use moose_identity::identity::verify_document;
+use moose_log::community::{Community, EVERYONE, Effect, Member, Subject, decode_entry};
+use moose_log::permissions::Permissions;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, CommunityEntry, Signed, community_entry::Change};
 
@@ -221,7 +221,7 @@ impl Counted {
         // entry is applied, and counts for nothing then.
         let person = match change {
             Some(Change::RotateIdentity(r)) => {
-                moose_core::community::key_replaced(r).unwrap_or(signer)
+                moose_log::community::key_replaced(r).unwrap_or(signer)
             }
             Some(Change::ChangeRecovery(c)) => changed(c).unwrap_or(signer),
             _ => signer,
@@ -597,10 +597,10 @@ impl LogAllowance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moose_core::address::Address;
-    use moose_core::community::{invite_code_hash, sign_entry};
-    use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
-    use moose_core::keys::SigningKey;
+    use moose_crypto::keys::SigningKey;
+    use moose_identity::address::Address;
+    use moose_identity::identity::{DocumentContent, RecoveryKey, sign_document};
+    use moose_log::community::{invite_code_hash, sign_entry};
 
     const DAY: u64 = 24 * 3600;
 
@@ -666,8 +666,8 @@ mod tests {
             allowance.follow(&replayed.apply(entry).unwrap().effect, stored);
         }
         if moved {
-            let domain = moose_core::address::Host::parse("new.example").unwrap();
-            let hub = moose_core::community::Hub { domain, space: 1 };
+            let domain = moose_identity::address::Host::parse("new.example").unwrap();
+            let hub = moose_log::community::Hub { domain, space: 1 };
             allowance.follow(&Effect::HubMoved(hub), stored);
         }
         let entry = CommunityEntry::decode(log.last().unwrap().body.as_slice()).unwrap();

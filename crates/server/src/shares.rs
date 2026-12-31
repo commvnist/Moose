@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use moose_core::keys::PublicKey;
+use moose_crypto::keys::PublicKey;
 use sqlx::PgPool;
 
 use crate::bus::Bus;
@@ -738,7 +738,7 @@ mod tests {
     #[tokio::test]
     async fn less_than_was_there_before_the_parts_counts_as_nothing() {
         let shares = shares().await;
-        let who = moose_core::keys::SigningKey::from_seed(&[1; 32]).public();
+        let who = moose_crypto::keys::SigningKey::from_seed(&[1; 32]).public();
         let sum = Sum { all: 5, before: 9 };
         let key = who.as_bytes().to_vec();
         shares.sums.lock().unwrap().people.insert(key, sum);
@@ -760,7 +760,7 @@ mod tests {
     #[tokio::test]
     async fn a_file_taken_while_the_sums_are_read_counts() {
         let shares = shares().await;
-        let who = moose_core::keys::SigningKey::from_seed(&[1; 32]).public();
+        let who = moose_crypto::keys::SigningKey::from_seed(&[1; 32]).public();
         let holder = Holder::Person(&who, false);
         let sums = || shares.sums.lock().unwrap();
         let take = |size| shares.count(&mut sums(), &holder, size);
@@ -796,7 +796,7 @@ mod tests {
     #[tokio::test]
     async fn a_sent_file_stays_on_its_way_while_its_sender_is_judged() {
         let shares = shares().await;
-        let who = moose_core::keys::SigningKey::from_seed(&[1; 32]).public();
+        let who = moose_crypto::keys::SigningKey::from_seed(&[1; 32]).public();
         let judging = shares.judging.read().await;
         shares.sending(&who, 20_000_000).stored(None, 0);
         tokio::time::sleep(Duration::from_millis(50)).await;

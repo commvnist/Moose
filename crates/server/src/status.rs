@@ -7,9 +7,9 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use moose_core::community::Community;
-use moose_core::keys::PublicKey;
-use moose_core::status::SEALED_BYTES;
+use moose_crypto::keys::PublicKey;
+use moose_log::community::Community;
+use moose_log::status::SEALED_BYTES;
 use moose_proto::v1::{self as pb, ErrorCode};
 use sqlx::PgPool;
 
@@ -402,7 +402,7 @@ pub(crate) async fn set(
         .statuses
         .take(&(space.space(), *identity), Instant::now())
     {
-        let message = format!("Slow down. Try again {}.", moose_core::wait::after(wait));
+        let message = format!("Slow down. Try again {}.", moose_log::wait::after(wait));
         return Err(ApiError::new(ErrorCode::RateLimited, message).into());
     }
     let _turn = space.statuses.turn.lock().await;
@@ -925,7 +925,8 @@ mod tests {
     /// since.
     #[test]
     fn nobody_is_shown_while_who_appears_offline_cant_be_read() {
-        let [shown, unknown] = [(); 2].map(|()| moose_core::keys::SigningKey::generate().public());
+        let [shown, unknown] =
+            [(); 2].map(|()| moose_crypto::keys::SigningKey::generate().public());
         let kept = Kept::of(HashMap::from([(shown, false)]));
         let told = |member| kept.listed(member, false);
         assert!(told(&shown) && told(&unknown));

@@ -1,4 +1,4 @@
-use moose_core::keys::verification_code;
+use moose_crypto::keys::verification_code;
 use moose_proto::Message;
 use moose_proto::v1::{self as pb, Signed};
 

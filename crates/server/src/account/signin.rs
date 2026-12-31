@@ -5,8 +5,8 @@
 
 use std::time::Duration;
 
-use moose_core::account::DeviceOrder;
-use moose_core::address::Host;
+use moose_identity::account::DeviceOrder;
+use moose_identity::address::Host;
 
 use super::*;
 use crate::push::Kind;
@@ -33,7 +33,7 @@ pub struct Challenge {
     pub challenge: String,
 }
 
-/// An order (`moose_core::account::DeviceOrder`) signed in answer to the
+/// An order (`moose_identity::account::DeviceOrder`) signed in answer to the
 /// challenge of `ceremony`.
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Ordered {
@@ -229,7 +229,7 @@ pub struct Proof {
     #[serde(default)]
     pub passkey: Option<PasskeyProof>,
     /// The recovery key's order for exactly this
-    /// (`moose_core::account::RecoveryOrder`), unpadded base64url.
+    /// (`moose_identity::account::RecoveryOrder`), unpadded base64url.
     #[serde(default)]
     pub recovery: Option<String>,
 }
