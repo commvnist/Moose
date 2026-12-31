@@ -1927,22 +1927,15 @@ pub(crate) enum Effect {
 }
 
 /// Something one module knows that another may need to react to. The
-/// coordinator delivers facts until none remain.
+/// coordinator delivers each where it stands among the effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Fact {
     /// A names key opened old names; statuses that were unreadable may open.
     ReopenStatuses,
 }
 
-/// Facts from above and derived answers a module may read without reaching
-/// into another module's state.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Facts {
-    pub(crate) reopen_statuses: bool,
-}
-
 /// What a module may read while changing its own state: time, this device's
-/// keys, the community as this engine knows it, and facts from above.
+/// keys and the community as this engine knows it.
 #[allow(dead_code)]
 pub(crate) struct Context<'a> {
     now: u64,
@@ -1951,7 +1944,6 @@ pub(crate) struct Context<'a> {
     keys: &'a Keys,
     device: &'a Device,
     community: Option<&'a Community>,
-    facts: Facts,
 }
 
 #[allow(dead_code)]
@@ -1978,10 +1970,6 @@ impl<'a> Context<'a> {
 
     pub(crate) fn community(&self) -> Option<&'a Community> {
         self.community
-    }
-
-    pub(crate) fn facts(&self) -> Facts {
-        self.facts
     }
 }
 
@@ -2089,8 +2077,6 @@ pub struct Engine {
     /// answered: the app saves the engine then, so a reload while the
     /// community's servers can't be reached finds the log it showed.
     log_moved: bool,
-    /// Facts published from above, kept for the coordinator's context.
-    facts: Facts,
 }
 
 /// Whether a home relays `request` to the hub, which refuses any other as
@@ -2193,7 +2179,6 @@ impl Engine {
             out: Vec::new(),
             events: Vec::new(),
             log_moved: false,
-            facts: Facts::default(),
         })
     }
 
@@ -2207,27 +2192,19 @@ impl Engine {
             keys: &self.keys,
             device: &self.device,
             community: self.community.as_ref(),
-            facts: self.facts,
         }
     }
 
-    /// Applies effects in the order returned, delivering facts until none
-    /// remain.
+    /// Applies effects in the order returned.
     pub(crate) fn apply(&mut self, effects: Vec<Effect>) {
-        let mut effects: VecDeque<Effect> = effects.into();
-        while let Some(effect) = effects.pop_front() {
+        for effect in effects {
             match effect {
                 Effect::Send(request, pending) => self.request(pending, request),
                 Effect::Cancel(id) => {
                     self.take_inflight_request(id);
                 }
                 Effect::Tell(event) => self.events.push(event),
-                Effect::Publish(fact) => match fact {
-                    Fact::ReopenStatuses => {
-                        self.facts.reopen_statuses = true;
-                        self.statuses.reopen();
-                    }
-                },
+                Effect::Publish(Fact::ReopenStatuses) => self.statuses.reopen(),
                 Effect::Keep(what) => self.keep(what),
             }
         }
@@ -10253,6 +10230,14 @@ mod tests {
         let mut e = engine();
         assert!(!e.statuses.is_reopened());
         e.apply(vec![Effect::Publish(Fact::ReopenStatuses)]);
+        assert!(e.statuses.is_reopened());
+    }
+
+    #[test]
+    fn a_names_key_has_reopened_the_statuses_by_the_time_it_is_taken() {
+        let (mut e, log) = member();
+        assert!(!e.statuses.is_reopened());
+        e.offer_names_key(moose_core::names::new_key(&log.newcomer).0);
         assert!(e.statuses.is_reopened());
     }
 
