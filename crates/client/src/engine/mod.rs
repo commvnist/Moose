@@ -5,6 +5,7 @@ mod arriving;
 mod clock;
 mod commits;
 mod frames;
+mod joining;
 mod log;
 mod reading;
 mod restore;
