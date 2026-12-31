@@ -1,6 +1,7 @@
 //! The engine: the one place that holds every module of it and knows how
 //! they work together. Each file below holds one part of that.
 
+mod arriving;
 mod clock;
 mod commits;
 mod frames;
