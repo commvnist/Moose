@@ -2304,7 +2304,7 @@ fn a_key_is_told_however_long_after() {
         w.come_together();
         let telling_now = |w: &World| {
             let said = |o: &crate::Outgoing| matches!(o, crate::Outgoing::Control(_));
-            w.apps[1].channels()[&w.channel].outbox.iter().any(said)
+            w.apps[1].outbox.queue(w.channel).iter().any(said)
         };
         let until = w.now + 60_000;
         let mut due = false;

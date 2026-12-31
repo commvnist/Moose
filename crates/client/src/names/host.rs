@@ -12,7 +12,7 @@ use crate::{Channel, Effect, Engine, Event, Fact, Id, Keep, Keys, Pending, Slot}
 /// held, made and told, the leaving schedule, lost-key state, member profiles
 /// and bindings, and names read from the log.
 pub(crate) struct NamesHost<'a> {
-    engine: &'a mut Engine,
+    pub(super) engine: &'a mut Engine,
     pub(super) effects: Vec<Effect>,
 }
 
@@ -69,15 +69,17 @@ impl<'a> NamesHost<'a> {
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.engine.slots
+        &self.engine.groups.slots
     }
 
+    #[allow(dead_code)]
     pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.engine.channels
+        &self.engine.messages.channels
     }
 
+    #[allow(dead_code)]
     pub(super) fn channels_mut(&mut self) -> &mut BTreeMap<Id, Channel> {
-        &mut self.engine.channels
+        &mut self.engine.messages.channels
     }
 
     pub(super) fn signed_in(&self) -> bool {
@@ -246,11 +248,11 @@ impl<'a> NamesView<'a> {
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.0.slots
+        &self.0.groups.slots
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.channels
+        &self.0.messages.channels
     }
 
     pub(super) fn signed_in(&self) -> bool {

@@ -416,7 +416,7 @@ impl Names {
         };
         let channels = host.slot_channels(slot);
         let queued = |ch: &Id| {
-            let outbox = host.channels().get(ch).map(|ch| &ch.outbox);
+            let outbox = host.engine.outbox.queues.get(ch);
             outbox.is_some_and(|o| o.iter().any(|o| matches!(o, Outgoing::NamesKey)))
         };
         if channels.iter().any(queued) {
@@ -424,8 +424,12 @@ impl Names {
         }
         let carried = |ch: &&Id| group.channel_epoch(**ch).is_some() && host.reads_texts(**ch);
         if let Some(&channel) = channels.iter().find(carried) {
-            let ch = host.channels_mut().entry(channel).or_default();
-            ch.outbox.push_back(Outgoing::NamesKey);
+            host.engine
+                .outbox
+                .queues
+                .entry(channel)
+                .or_default()
+                .push_back(Outgoing::NamesKey);
         }
     }
 

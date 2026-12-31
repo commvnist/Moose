@@ -256,7 +256,7 @@ impl History {
         let queued: Vec<Id> = host
             .channels()
             .iter()
-            .filter(|(_, ch)| !ch.outbox.is_empty())
+            .filter(|(_, queue)| !queue.is_empty())
             .map(|(&id, _)| id)
             .collect();
         for channel in queued {
@@ -397,7 +397,6 @@ impl History {
         host.channels_mut()
             .entry(channel)
             .or_default()
-            .outbox
             .push_back(Outgoing::Control(pb::Content {
                 kind: Some(pb::content::Kind::EntriesRequest(pb::EntriesRequest {
                     after,
@@ -429,7 +428,6 @@ impl History {
         host.channels_mut()
             .entry(channel)
             .or_default()
-            .outbox
             .push_back(Outgoing::Control(pb::Content {
                 kind: Some(pb::content::Kind::EntriesDelivery(pb::EntriesDelivery {
                     entries,

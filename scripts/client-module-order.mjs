@@ -47,7 +47,7 @@ const LAYERS = [
 /// Existing upward references between modules, by `from -> to`, pinned to the
 /// exact number of occurrences with the reason the seam exists.
 const ALLOWED = new Map([
-  ["groups -> divergence", { count: 12, reason: "GroupsHost/View expose divergence's Unsettled state and Engine seams until passed as a fact" }],
+  ["groups -> divergence", { count: 13, reason: "GroupsHost/View expose divergence's Unsettled state and Engine seams until passed as a fact. One of them is not real: restoring calls the encryption Group's carry, which shares its name with an Engine method." }],
   ["groups -> presence", { count: 4, reason: "GroupsHost/View read presence's offline/status facts through Engine/host until they are Context facts" }],
   ["history -> groups", { count: 1, reason: "HistoryHost reads groups' opening state through Engine until it is passed as a fact" }],
   ["history -> names", { count: 6, reason: "history's reply handlers tell names what became of a submitted change, until that is a fact" }],
@@ -320,11 +320,11 @@ const PINS = {
       "swapBack": 0
     },
     "divergence": {
-      "members": 79,
+      "members": 83,
       "swapBack": 23
     },
     "groups": {
-      "members": 77,
+      "members": 83,
       "swapBack": 6
     },
     "history": {
@@ -348,7 +348,7 @@ const PINS = {
       "swapBack": 0
     },
     "requests": {
-      "members": 46,
+      "members": 47,
       "swapBack": 11
     },
     "session": {

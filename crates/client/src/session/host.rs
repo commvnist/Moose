@@ -165,7 +165,7 @@ impl<'a> SessionHost<'a> {
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.0.slots
+        &self.0.groups.slots
     }
 
     pub(super) fn device_key(&self) -> PublicKey {

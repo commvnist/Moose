@@ -11,14 +11,19 @@
 //! `impl Engine` wrappers in this file still have full access to the engine's
 //! fields.
 
+use std::collections::{BTreeMap, VecDeque};
+
 use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Opened;
 use moose_proto::v1 as pb;
 
 use crate::{Engine, Id, Queued};
+use channel::ChannelMessages;
+pub(crate) use channel::{FirstOpening, OPENED_KEPT, first_opening};
 use host::{MessagesHost, MessagesView};
 use moderation::{Filing, Moderation};
 
+pub(crate) mod channel;
 mod host;
 pub mod mentions;
 pub mod moderation;
@@ -28,8 +33,93 @@ pub mod rich;
 pub mod timer;
 
 /// The messages work that spans several of the engine's states: what this
-/// device sent and what came back of it.
-pub(crate) struct Messages;
+/// device sent and what came back of it, each channel's message state, and
+/// the openings a snapshot keeps.
+#[derive(Default)]
+pub(crate) struct Messages {
+    /// Each channel's message state, by channel.
+    pub(crate) channels: BTreeMap<Id, ChannelMessages>,
+    /// The messages opened lately, by channel and body id, newest last, at
+    /// most [`OPENED_KEPT`]: the ones whose ids a snapshot keeps.
+    pub(crate) opened_recent: VecDeque<(Id, [u8; 32])>,
+}
+
+impl Messages {
+    pub(crate) fn restore_saved(&mut self, state: &pb::ClientState) {
+        let whole = state.deletions_whole;
+        for heard in state.deletions.iter().filter(|_| whole) {
+            let ch = self.channels.entry(heard.channel).or_default();
+            ch.heard_deletions = Some(heard.up_to);
+            ch.deletions_from = heard.from;
+        }
+        for rows in &state.empty_rows {
+            if rows.oldest < rows.before {
+                let ch = self.channels.entry(rows.channel).or_default();
+                ch.empty = Some((rows.before, rows.oldest));
+            }
+        }
+        for o in state.opened.iter().rev().take(OPENED_KEPT).rev() {
+            let Ok(body) = <[u8; 32]>::try_from(o.body_id.as_slice()) else {
+                continue;
+            };
+            first_opening(
+                self.channels.entry(o.channel).or_default(),
+                &mut self.opened_recent,
+                o.channel,
+                body,
+                FirstOpening {
+                    id: o.message_id,
+                    reference: o.message_ref.as_slice().try_into().ok(),
+                    since: o.since,
+                    last: o.last,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn save(&self, state: &mut pb::ClientState) {
+        state.deletions = self
+            .channels
+            .iter()
+            .filter_map(|(&channel, ch)| {
+                let up_to = ch.heard_deletions?;
+                Some(pb::HeardDeletions {
+                    channel,
+                    up_to,
+                    from: ch.deletions_from,
+                })
+            })
+            .collect();
+        state.empty_rows = self
+            .channels
+            .iter()
+            .filter_map(|(&channel, ch)| {
+                let (before, oldest) = ch.empty?;
+                Some(pb::EmptyRows {
+                    channel,
+                    before,
+                    oldest,
+                })
+            })
+            .collect();
+        state.opened = self
+            .opened_recent
+            .iter()
+            .filter_map(|&(channel, body)| {
+                let opening = self.channels.get(&channel)?.opened.get(&body)?;
+                let of = opening.reference;
+                Some(pb::OpenedBody {
+                    channel,
+                    body_id: body.to_vec(),
+                    message_id: opening.id,
+                    message_ref: of.map_or_else(Vec::new, |of| of.to_vec()),
+                    since: opening.since,
+                    last: opening.last,
+                })
+            })
+            .collect();
+    }
+}
 
 impl Engine {
     // Moderation callbacks can enqueue requests and events. MessagesHost swaps
@@ -141,7 +231,7 @@ impl Engine {
     /// `o`, stored as `m`, may be an edit or a reaction of this member's, of
     /// this device or another.
     pub(crate) fn own_change_heard(&mut self, m: &pb::StoredMessage, o: &Opened) {
-        Messages.own_change_heard(&mut MessagesHost::new(self), m, o);
+        Messages::own_change_heard(&mut MessagesHost::new(self), m, o);
     }
 
     /// The hub has `text` as message `id` from an earlier try, whose answer
@@ -149,16 +239,16 @@ impl Engine {
     /// name a number that is another's here, or say the words of before an
     /// edit. The message shows it, and no server's word or clock.
     pub(crate) fn was_there(&mut self, channel: Id, id: u64, text: &Queued) {
-        Messages.was_there(&mut MessagesHost::new(self), channel, id, text);
+        Messages::was_there(&mut MessagesHost::new(self), channel, id, text);
     }
 
     /// Reads those of `channel` that are still to be compared.
     pub(crate) fn read_what_was_there(&mut self, channel: Id) {
-        Messages.read_what_was_there(&mut MessagesHost::new(self), channel);
+        Messages::read_what_was_there(&mut MessagesHost::new(self), channel);
     }
 
     /// `o`, stored as `m`, may be one of those: what it lacks is lost.
     pub(crate) fn is_what_was_there(&mut self, m: &pb::StoredMessage, o: &Opened) {
-        Messages.is_what_was_there(&mut MessagesHost::new(self), m, o);
+        Messages::is_what_was_there(&mut MessagesHost::new(self), m, o);
     }
 }

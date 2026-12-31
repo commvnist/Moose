@@ -1401,11 +1401,7 @@ impl Divergence {
     ) {
         host.sealing_moved(self);
         self.stay = Some(self.log_stay(&host.view()).since);
-        for o in host
-            .channels_mut()
-            .values_mut()
-            .flat_map(|ch| &mut ch.outbox)
-        {
+        for o in host.queues_mut().values_mut().flat_map(|q| q.iter_mut()) {
             if let Outgoing::Text(text) = o {
                 text.tried_at = text.tried_at.min(split.saturating_sub(1));
             }
@@ -1527,7 +1523,7 @@ impl Divergence {
             let left = self.unsettled.left.iter();
             left.flat_map(|l| l.waiting.iter().copied()).collect()
         };
-        let queued = host.channels().values().flat_map(|ch| &ch.outbox);
+        let queued = host.queues().values().flatten();
         let queued = queued.filter_map(|o| match o {
             Outgoing::Text(t) if !known.contains(&t.send_id) => Some(t.send_id),
             _ => None,
@@ -1554,10 +1550,10 @@ impl Divergence {
         let hidden = hidden.into_iter().map(|g| Gone { again: false, ..g });
         self.unsettled.to_delete.extend(hidden);
         let mut pins = Vec::new();
-        for (&channel, ch) in host.channels_mut() {
-            let all = ch.outbox.len();
-            ch.outbox.retain(|o| !matches!(o, Outgoing::Pins(_)));
-            if ch.outbox.len() < all {
+        for (&channel, queue) in host.queues_mut().iter_mut() {
+            let all = queue.len();
+            queue.retain(|o| !matches!(o, Outgoing::Pins(_)));
+            if queue.len() < all {
                 pins.push(channel);
             }
         }
@@ -1625,8 +1621,8 @@ impl Divergence {
         let here = self.here(view);
         let here = follow(&self.moves(view), &here).map_or(here, |(stay, _)| stay);
         if here != there {
-            let queued = view.channels().get(&channel).into_iter();
-            all.extend(queued.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
+            let queued = view.queues().get(&channel).into_iter();
+            all.extend(queued.flatten().filter_map(|o| match o {
                 Outgoing::Text(t) => Some(t.send_id),
                 _ => None,
             }));
@@ -1769,7 +1765,6 @@ impl Divergence {
             ch.early.clear();
             ch.late.clear();
             ch.empty = None;
-            ch.groups.forget_missing();
             ch.pins = None;
             // One in step already begins anew.
             (ch.ready, ch.newest_read, ch.whole) = (false, false, None);
@@ -1777,6 +1772,9 @@ impl Divergence {
             if let Some(heard) = &mut ch.heard_deletions {
                 (*heard, ch.deletions_from) = (0, 0);
             }
+        }
+        for ch in host.key_states_mut().values_mut() {
+            ch.groups.forget_missing();
         }
         for slot in host.slots_mut().values_mut() {
             slot.out_at = None;
@@ -2139,8 +2137,8 @@ impl Divergence {
             }
             _ => None,
         };
-        let queued = host.channels().get(&m.channel).into_iter();
-        let mut queued = queued.flat_map(|ch| &ch.outbox);
+        let queued = host.queues().get(&m.channel).into_iter();
+        let mut queued = queued.flatten();
         if queued.any(|o| matches!(o, Outgoing::Text(t) if t.deletes.contains(&(m.id, of)))) {
             return;
         }
@@ -2234,8 +2232,8 @@ impl Divergence {
             host.drop_queued(self, channel, is_it);
             host.sent_mut()
                 .retain(|t| t.channel != channel || t.stay() == stay || !is_it(&t.text));
-            let queued = host.channels().get(&channel).into_iter();
-            let mut queued = queued.flat_map(|ch| &ch.outbox);
+            let queued = host.queues().get(&channel).into_iter();
+            let mut queued = queued.flatten();
             if queued.any(|o| matches!(o, Outgoing::Text(t) if is_it(t))) {
                 // It is with the server already.
                 self.unsettled.gone.push(Gone {
@@ -2253,8 +2251,8 @@ impl Divergence {
             let again = again.filter(|a| (a.channel, a.id) == (channel, id));
             let again: BTreeSet<Vec<u8>> = again.map(|a| a.send_id.clone()).collect();
             let is_it = |t: &Queued| again.contains(&t.send_id[..]);
-            let queued = host.channels().get(&channel).into_iter();
-            let queued = queued.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
+            let queued = host.queues().get(&channel).into_iter();
+            let queued = queued.flatten().filter_map(|o| match o {
                 Outgoing::Text(t) if is_it(t) => Some(t.clone()),
                 _ => None,
             });
@@ -2739,10 +2737,10 @@ impl Divergence {
             there && named || of == Some(host.reference_of(&t.text))
         });
         let mut doubted: Vec<[u8; 16]> = sent.map(|t| t.text.send_id).collect();
-        let queued = host.channels().get(&channel).into_iter();
+        let queued = host.queues().get(&channel).into_iter();
         doubted.extend(
             queued
-                .flat_map(|ch| &ch.outbox)
+                .flatten()
                 .filter_map(|o| match o {
                     Outgoing::Text(t) if t.deletes.is_empty() => Some(t),
                     _ => None,
@@ -3273,8 +3271,8 @@ impl Divergence {
             }
         }
         let waiting = u.waiting_of();
-        let queued = view.channels().get(&channel).into_iter();
-        for o in queued.flat_map(|ch| &ch.outbox) {
+        let queued = view.queues().get(&channel).into_iter();
+        for o in queued.flatten() {
             if let Outgoing::Text(t) = o
                 && let Some(&at) = waiting.get(&t.send_id)
             {
@@ -3348,8 +3346,8 @@ impl Divergence {
             (!stands).then_some((at, &t.text))
         });
         let waiting = u.waiting_of();
-        let queued = view.channels().get(&channel).into_iter();
-        let queued = queued.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
+        let queued = view.queues().get(&channel).into_iter();
+        let queued = queued.flatten().filter_map(|o| match o {
             Outgoing::Text(t) => Some((*waiting.get(&t.send_id)?, t)),
             _ => None,
         });
@@ -3668,8 +3666,8 @@ impl Divergence {
     /// Lets go of this device's edits and reactions that a later one of its
     /// own of the same message took the place of.
     pub(super) fn only_last_changes(&mut self, host: &mut DivergenceHost<'_>, channel: Id) {
-        let waiting = host.channels().get(&channel).into_iter();
-        let waiting = waiting.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
+        let waiting = host.queues().get(&channel).into_iter();
+        let waiting = waiting.flatten().filter_map(|o| match o {
             Outgoing::Text(t) => names(&t.content),
             _ => None,
         });
@@ -3953,8 +3951,8 @@ impl Divergence {
         let me = host.identity().to_vec();
         // A text whose deletion waits, or was lost with it, stays gone.
         let named = |t: &Queued| t.deletes.iter().map(|(_, of)| *of).collect::<Vec<_>>();
-        let queued = host.channels().get(&channel).into_iter();
-        let queued = queued.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
+        let queued = host.queues().get(&channel).into_iter();
+        let queued = queued.flatten().filter_map(|o| match o {
             Outgoing::Text(t) => Some(t),
             _ => None,
         });
@@ -4095,8 +4093,8 @@ impl Divergence {
                 dropped.push(d);
             }
         }
-        let ch = host.channels_mut().entry(channel).or_default();
-        for o in std::mem::take(&mut ch.outbox) {
+        let queue = host.queues_mut().entry(channel).or_default();
+        for o in std::mem::take(queue) {
             if let Outgoing::Text(text) = &o
                 && known.contains_key(&text.send_id)
                 && self.edit_goes_along(&host.view(), dropped, text, waiting)
@@ -4104,8 +4102,7 @@ impl Divergence {
                 host.done_with(self, channel, text);
                 continue;
             }
-            let ch = host.channels_mut().entry(channel).or_default();
-            ch.outbox.push_back(o);
+            host.queues_mut().entry(channel).or_default().push_back(o);
         }
     }
 
@@ -4212,8 +4209,8 @@ impl Divergence {
         told: &mut Told,
     ) {
         let known = self.unsettled.waiting_of();
-        let waiting = host.channels_mut().entry(channel).or_default();
-        let waiting = std::mem::take(&mut waiting.outbox);
+        let queue = host.queues_mut().entry(channel).or_default();
+        let waiting = std::mem::take(queue);
         // One that asks for keys may be with the server, and stays first.
         let (mut first, mut outbox) = (VecDeque::new(), VecDeque::new());
         for o in waiting {
@@ -4253,11 +4250,10 @@ impl Divergence {
                 Goes::No(_) => host.give_up(self, channel, &text),
             }
         }
-        let ch = host.channels_mut().entry(channel).or_default();
         first.extend(again.into_iter().map(Outgoing::Text));
         first.append(&mut outbox);
-        first.append(&mut ch.outbox);
-        ch.outbox = first;
+        first.append(host.queues_mut().entry(channel).or_default());
+        *host.queues_mut().entry(channel).or_default() = first;
     }
 
     /// Has `text`, made at the hub `at`, name only messages the hub that
@@ -4905,7 +4901,10 @@ impl Divergence {
         if self.unsettled.holds(channel) {
             return Again::Waits;
         }
-        let writes = ch.outbox.iter().any(|o| matches!(o, Outgoing::Text(_)));
+        let writes = view
+            .queues()
+            .get(&channel)
+            .is_some_and(|q| q.iter().any(|o| matches!(o, Outgoing::Text(_))));
         match whole && !writes && ch.written_at <= made {
             true => Again::Make(again),
             false => back(),
@@ -5251,15 +5250,12 @@ mod tests {
     }
 
     fn waiting(r: &Read) -> Vec<String> {
-        let texts = r.e.channels()[&r.channel]
-            .outbox
-            .iter()
-            .filter_map(|o| match o {
-                Outgoing::Text(t) if !t.deletes.is_empty() => Some("a deletion".to_owned()),
-                Outgoing::Text(t) if !t.said().is_empty() => Some(t.said().to_owned()),
-                Outgoing::Text(_) => Some("a reaction".to_owned()),
-                _ => None,
-            });
+        let texts = r.e.outbox.queue(r.channel).iter().filter_map(|o| match o {
+            Outgoing::Text(t) if !t.deletes.is_empty() => Some("a deletion".to_owned()),
+            Outgoing::Text(t) if !t.said().is_empty() => Some(t.said().to_owned()),
+            Outgoing::Text(_) => Some("a reaction".to_owned()),
+            _ => None,
+        });
         texts.collect()
     }
 
@@ -5431,9 +5427,10 @@ mod tests {
         r.e.set_own_profile(vec![5; 300]);
         let says = |r: &mut Read, id: u64| {
             r.e.slots_mut().entry(r.channel).or_default().busy = true;
-            let ch = r.e.channels_mut().entry(r.channel).or_default();
             let text = Queued::text("hello");
-            ch.outbox.push_back(Outgoing::Text(text));
+            r.e.outbox
+                .queue_mut(r.channel)
+                .push_back(Outgoing::Text(text));
             let head = r.log().head_sequence;
             let (_, opened) = r.send_queued(head).expect("a message");
             r.accept(id, r.e.now());
@@ -5570,8 +5567,10 @@ mod tests {
         r.e.settling_starts();
         assert!(!r.e.take().1.contains(&Event::ReadAnew));
         assert!(!r.e.divergence.unsettled.holds(channel) && r.e.unsettled_channels().is_empty());
-        let ch = &r.e.channels()[&channel];
-        assert!(ch.seen.contains(&9) && ch.outbox.is_empty());
+        assert!(
+            r.e.messages.channels[&channel].seen.contains(&9)
+                && r.e.outbox.queue(channel).is_empty()
+        );
         let t = &r.e.sent()[0];
         assert_eq!((t.id, t.hub.as_str(), t.space), (9, "b.example", 7));
     }
@@ -8116,7 +8115,7 @@ mod tests {
             content: "build failed".into(),
             received_at: 0,
         }]);
-        assert_eq!(e.channels()[&channel].outbox.len(), 1);
+        assert_eq!(e.outbox.queue(channel).len(), 1);
     }
 
     /// Each of many things lost is told of, and stays until it is read.
@@ -8152,8 +8151,7 @@ mod tests {
         for to in [HOME, B] {
             fails_over(&mut r, to);
             Hub::default().read(&mut r);
-            let ch = &r.e.channels()[&r.channel];
-            let Some(Outgoing::Text(t)) = ch.outbox.front() else {
+            let Some(Outgoing::Text(t)) = r.e.outbox.queue(r.channel).front() else {
                 panic!("it goes again");
             };
             let Some(pb::content::Kind::Text(text)) = &t.content.kind else {
@@ -8173,11 +8171,7 @@ mod tests {
                 _ => None,
             });
             assert_eq!(shown, Some(first));
-            r.e.channels_mut()
-                .get_mut(&r.channel)
-                .unwrap()
-                .outbox
-                .clear();
+            r.e.outbox.queue_mut(r.channel).clear();
             note(&mut r, 160, again, now);
         }
     }
@@ -8412,8 +8406,9 @@ mod tests {
             let mut hub = Hub::default();
             hub.takes_as(&mut r, 95, text("waits"), now, id);
             hub.read(&mut r);
-            let ch = r.e.channels_mut().entry(channel).or_default();
-            ch.outbox.push_back(Outgoing::Text(queued));
+            r.e.outbox
+                .queue_mut(channel)
+                .push_back(Outgoing::Text(queued));
             if with_server {
                 r.send_queued(r.log().head_sequence).unwrap();
             }
@@ -8451,7 +8446,7 @@ mod tests {
         Hub::default().read(&mut r);
         assert_eq!(waiting(&r), ["last words"]);
         restarts(&mut r);
-        let send_id = match r.e.channels()[&channel].outbox.front() {
+        let send_id = match r.e.outbox.queue(channel).front() {
             Some(Outgoing::Text(t)) => t.send_id,
             _ => panic!("it waits"),
         };
@@ -8467,7 +8462,7 @@ mod tests {
                 }
                 r.send_queued(r.log().head_sequence).unwrap();
                 r.accept(400, now + if told { 60 } else { 5 });
-                assert!(r.e.channels()[&channel].outbox.is_empty());
+                assert!(r.e.outbox.queue(channel).is_empty());
                 let mut hub = Hub::default();
                 hub.takes_as(&mut r, 400, text(words), now - 5, send_id);
                 if closes {
@@ -8508,7 +8503,7 @@ mod tests {
         note(&mut r, 101, edited, now - 4);
         fails_over(&mut r, B);
         Hub::default().read(&mut r);
-        let send_id = match r.e.channels()[&r.channel].outbox.front() {
+        let send_id = match r.e.outbox.queue(r.channel).front() {
             Some(Outgoing::Text(t)) => t.send_id,
             _ => panic!("it waits"),
         };
@@ -8543,8 +8538,9 @@ mod tests {
                 let mut mine = Queued::placed(change_of(kind, 90, of, 1), None);
                 (mine.tried, mine.queued_at) = (true, now - 50);
                 let change = mine.send_id;
-                let ch = r.e.channels_mut().entry(channel).or_default();
-                ch.outbox.push_back(Outgoing::Text(mine));
+                r.e.outbox
+                    .queue_mut(channel)
+                    .push_back(Outgoing::Text(mine));
                 fails_over(&mut r, B);
                 r.e.set_time((now + 60) * 1_000);
                 let mut hub = Hub::default();
@@ -8764,8 +8760,9 @@ mod tests {
         let of = message_ref(&r.e.identity(), &send_id);
         let mut mine = Queued::placed(change_of(0, 90, of, 1), None);
         mine.queued_at = now - 50;
-        let ch = r.e.channels_mut().entry(channel).or_default();
-        ch.outbox.push_back(Outgoing::Text(mine));
+        r.e.outbox
+            .queue_mut(channel)
+            .push_back(Outgoing::Text(mine));
         let hub_name = r.e.hub_name().to_owned();
         let moved = failover_to(B, &by, r.log(), &hub_name, now);
         r.e.take_entry(&moved);
@@ -8930,8 +8927,9 @@ mod tests {
             }
             let mut mine = Queued::text("unanswered");
             (mine.tried, mine.tried_at) = (true, r.log().head_sequence);
-            let ch = r.e.channels_mut().entry(channel).or_default();
-            ch.outbox.push_back(Outgoing::Text(mine));
+            r.e.outbox
+                .queue_mut(channel)
+                .push_back(Outgoing::Text(mine));
             let old = r.e.hub_name().to_owned();
             let moved = failover_to(B, &by, &base, &old, now);
             assert!(r.e.took_over_a_shorter_log(&moved));
@@ -8939,7 +8937,7 @@ mod tests {
                 r.write(&by, deletes(85, channel), None);
             }
             assert!(r.log().head_sequence <= base.head_sequence + 4);
-            let Some(Outgoing::Text(mine)) = r.e.channels()[&channel].outbox.front() else {
+            let Some(Outgoing::Text(mine)) = r.e.outbox.queue(channel).front() else {
                 panic!("it waits");
             };
             assert_eq!(r.e.deleted_unanswered(channel, mine), deleted);
@@ -8984,8 +8982,8 @@ mod tests {
             if deleted == Some("before") {
                 r.write(&by, deletes(70, channel), None);
             }
-            let ch = r.e.channels_mut().entry(channel).or_default();
-            ch.outbox
+            r.e.outbox
+                .queue_mut(channel)
                 .push_back(Outgoing::Text(Queued::text("unanswered")));
             r.send_queued(r.log().head_sequence).unwrap();
             restarts(&mut r);
@@ -9001,7 +8999,7 @@ mod tests {
             r.e.take();
             let sent = r.send_queued(r.log().head_sequence);
             assert_eq!(sent.is_some(), goes, "{deleted:?} {moves}");
-            assert_eq!(r.e.channels()[&channel].outbox.is_empty(), !goes);
+            assert_eq!(r.e.outbox.queue(channel).is_empty(), !goes);
         }
     }
 
@@ -9023,7 +9021,7 @@ mod tests {
         r.e.take();
         fails_over(&mut r, HOME);
         assert_eq!(shown(&hub.read(&mut r)), ["root"]);
-        let queued = r.e.channels()[&channel].outbox.iter();
+        let queued = r.e.outbox.queue(channel).iter();
         let deletes = queued.filter_map(|o| match o {
             Outgoing::Text(t) => Some(t.deletes.clone()),
             _ => None,
@@ -9047,7 +9045,7 @@ mod tests {
         let mut hub = Hub::default();
         hub.takes_as(&mut r, 2_000, text("deleted"), now - HOUR, id);
         assert!(shown(&hub.read(&mut r)).is_empty());
-        let queued = r.e.channels()[&channel].outbox.iter();
+        let queued = r.e.outbox.queue(channel).iter();
         let deletes = queued.filter_map(|o| match o {
             Outgoing::Text(t) => Some(t.deletes.clone()),
             _ => None,
@@ -9091,7 +9089,7 @@ mod tests {
                 ..Default::default()
             });
             let waits = |r: &Read| {
-                let all = r.e.channels()[&channel].outbox.iter();
+                let all = r.e.outbox.queue(channel).iter();
                 all.filter(|o| matches!(o, Outgoing::Text(t) if !t.deletes.is_empty()))
                     .count()
             };
@@ -9111,7 +9109,7 @@ mod tests {
                 // It asks the log first whether that says why.
                 for _ in 0..2 {
                     r.e.set_fetching_entries(false);
-                    let queued = r.e.channels()[&channel].outbox.front();
+                    let queued = r.e.outbox.queue(channel).front();
                     let Some(Outgoing::Text(t)) = queued else {
                         panic!("no deletion waits")
                     };
@@ -9176,7 +9174,7 @@ mod tests {
         fails_over(&mut r, HOME);
         for start in 0..4 {
             assert!(shown(&hub.read(&mut r)).is_empty());
-            let queued = r.e.channels()[&channel].outbox.iter();
+            let queued = r.e.outbox.queue(channel).iter();
             let deletes = queued.filter_map(|o| match o {
                 Outgoing::Text(t) => Some(t.deletes.clone()),
                 _ => None,
@@ -9715,19 +9713,21 @@ mod tests {
                 t.reply_to = 95u64.to_be_bytes().to_vec();
                 t.reply_ref = vec![5; 16];
             }
-            let ch = r.e.channels_mut().entry(channel).or_default();
-            ch.outbox.push_back(Outgoing::Text(reply));
+            r.e.outbox
+                .queue_mut(channel)
+                .push_back(Outgoing::Text(reply));
             let pins = pb::content::Kind::Pins(pb::PinList::default());
             let pins = pb::Content { kind: Some(pins) };
-            ch.outbox.push_back(Outgoing::Pins(pins));
+            r.e.outbox
+                .queue_mut(channel)
+                .push_back(Outgoing::Pins(pins));
             fails_over(&mut r, HOME);
             assert_eq!(told(&r.e.take().1), [PINS_LOST]);
             hub.takes(&mut r, 90, text("there"), now - HOUR);
             let events = hub.read(&mut r);
             assert_eq!(told(&events), [QUOTE_LOST]);
-            let ch = &r.e.channels()[&channel];
-            assert_eq!(ch.outbox.len(), 1);
-            let Some(Outgoing::Text(t)) = ch.outbox.front() else {
+            assert_eq!(r.e.outbox.queue(channel).len(), 1);
+            let Some(Outgoing::Text(t)) = r.e.outbox.queue(channel).front() else {
                 panic!("it waits");
             };
             assert!(rich::shown(&t.content).unwrap().reply_to.is_none());
@@ -9809,8 +9809,9 @@ mod tests {
             let (channel, now) = (r.channel, r.e.now());
             for content in [edit(95, [5; 16], "edited"), reaction(95, [5; 16])] {
                 let queued = Queued::placed(content, None);
-                let ch = r.e.channels_mut().entry(channel).or_default();
-                ch.outbox.push_back(Outgoing::Text(queued));
+                r.e.outbox
+                    .queue_mut(channel)
+                    .push_back(Outgoing::Text(queued));
             }
             fails_over(&mut r, HOME);
             hub.takes(&mut r, 90, text("there"), now - HOUR);
@@ -9908,12 +9909,14 @@ mod tests {
         let mut r = with_copies();
         let (channel, now) = (r.channel, r.e.now());
         sent(&mut r, 95, "lost", now - 60);
-        let ch = r.e.channels_mut().entry(channel).or_default();
-        ch.outbox.push_back(Outgoing::Text(Queued::text("queued")));
+        r.e.outbox
+            .queue_mut(channel)
+            .push_back(Outgoing::Text(Queued::text("queued")));
         fails_over(&mut r, HOME);
-        let ch = r.e.channels_mut().entry(channel).or_default();
         let nothing = pb::Content::default();
-        ch.outbox.push_back(Outgoing::Control(nothing));
+        r.e.outbox
+            .queue_mut(channel)
+            .push_back(Outgoing::Control(nothing));
         r.e.set_signed_in(true);
         r.e.set_member(true);
         let head = r.log().head_sequence;
@@ -10020,8 +10023,7 @@ mod tests {
                 assert_eq!(Vec::from_iter(open), expected, "{way}");
                 // The text sent there isn't dropped without a word.
                 let back = given_back(&events).contains(&"of old".to_owned());
-                let waits = r.e.channels().get(&plans);
-                let waits = waits.is_some_and(|ch| ch.outbox.len() == 1);
+                let waits = r.e.outbox.queue(plans).len() == 1;
                 assert!(back || waits, "{way}");
             }
         }
@@ -10262,8 +10264,7 @@ mod tests {
                 let asks = |p: &Pending| matches!(p, Pending::WebhookPosts);
                 r.answer(asks, Reply::WebhookPosts(posts));
                 id += 20;
-                let outbox = &mut r.e.channels_mut().get_mut(&channel).unwrap().outbox;
-                passed_on += std::mem::take(outbox).len();
+                passed_on += std::mem::take(r.e.outbox.queue_mut(channel)).len();
                 r.e.news();
                 r.e.relayed_one();
             }
@@ -10433,8 +10434,9 @@ mod tests {
                     hub.live(&mut r, 90);
                 }
                 if own.is_none() {
-                    let ch = r.e.channels_mut().entry(channel).or_default();
-                    ch.outbox.push_back(Outgoing::Text(mine));
+                    r.e.outbox
+                        .queue_mut(channel)
+                        .push_back(Outgoing::Text(mine));
                 }
                 hub.rows.clear();
                 fails_over(&mut r, B);
@@ -10459,8 +10461,9 @@ mod tests {
                 hub.takes_as(&mut r, 80, text("first"), now - 100, send_id);
                 let of = message_ref(&r.e.identity(), &send_id);
                 let mine = Queued::placed(change_of(kind, 80, of, 1), None);
-                let ch = r.e.channels_mut().entry(channel).or_default();
-                ch.outbox.push_back(Outgoing::Text(mine));
+                r.e.outbox
+                    .queue_mut(channel)
+                    .push_back(Outgoing::Text(mine));
                 fails_over(&mut r, B);
                 r.e.set_time((now + 60) * 1_000);
                 if changed {
@@ -11168,8 +11171,7 @@ mod tests {
             }
             // Taken without an answer, never taken, or not sent yet, as behind
             // one of those.
-            let ch = self.r.e.channels_mut().entry(channel).or_default();
-            let behind = mine && !ch.outbox.is_empty();
+            let behind = mine && !self.r.e.outbox.queue(channel).is_empty();
             let waits = match self.any(8) {
                 _ if behind => 2,
                 waits if mine => waits,
@@ -11210,8 +11212,11 @@ mod tests {
                     self.hears_too(id);
                 }
                 self.story.push(line);
-                let ch = self.r.e.channels_mut().entry(channel).or_default();
-                ch.outbox.push_back(Outgoing::Text(queued));
+                self.r
+                    .e
+                    .outbox
+                    .queue_mut(channel)
+                    .push_back(Outgoing::Text(queued));
                 return;
             }
             let id = self.stores(queued.send_id, queued.content.clone(), root);
@@ -11294,7 +11299,7 @@ mod tests {
                     return;
                 }
             }
-            let waits = self.r.e.channels()[&channel].outbox.iter();
+            let waits = self.r.e.outbox.queue(channel).iter();
             let waits = waits
                 .filter(|o| matches!(o, Outgoing::Text(t) if t.send_id == of))
                 .count();
@@ -11672,8 +11677,7 @@ mod tests {
                 if self.r.e.divergence.unsettled.holds(channel) {
                     continue;
                 }
-                let ch = self.r.e.channels_mut().entry(channel).or_default();
-                let texts = std::mem::take(&mut ch.outbox).into_iter();
+                let texts = std::mem::take(self.r.e.outbox.queue_mut(channel)).into_iter();
                 let texts: Vec<Queued> = texts
                     .filter_map(|o| match o {
                         Outgoing::Text(t) => Some(t),

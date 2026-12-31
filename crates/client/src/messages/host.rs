@@ -49,7 +49,7 @@ impl<'a> MessagesHost<'a> {
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.0.slots
+        &self.0.groups.slots
     }
 
     /// The stay this device is in, which its numbers go by.
@@ -66,7 +66,7 @@ impl<'a> MessagesHost<'a> {
     }
 
     pub(super) fn channels_mut(&mut self) -> &mut BTreeMap<Id, Channel> {
-        &mut self.0.channels
+        &mut self.0.messages.channels
     }
 
     pub(super) fn event(&mut self, event: Event) {
@@ -132,6 +132,6 @@ impl<'a> MessagesView<'a> {
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.0.slots
+        &self.0.groups.slots
     }
 }

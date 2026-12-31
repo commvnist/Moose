@@ -639,7 +639,11 @@ impl Groups {
         if view.is_reading() || !view.signed_in() {
             return None;
         }
-        let ready = view.channels().values().filter(|c| c.ready);
+        let ready = view
+            .channels()
+            .iter()
+            .filter(|(id, _)| view.ready(**id))
+            .map(|(_, c)| c);
         ready
             .flat_map(|c| [c.groups.telling.next(), c.groups.stays.ask_at()])
             .flatten()
@@ -658,7 +662,7 @@ impl Groups {
             let channels = host.channels();
             channels
                 .iter()
-                .filter(|(_, c)| c.ready)
+                .filter(|(id, _)| host.ready(**id))
                 .map(|(&channel, _)| channel)
                 .collect()
         };
@@ -711,7 +715,10 @@ impl Groups {
                 asked.push(now.ms);
                 let wanted = pb::KeysWanted { texts };
                 let kind = Some(pb::content::Kind::KeysWanted(wanted));
-                ch.outbox.push_back(Outgoing::Control(pb::Content { kind }));
+                host.queues_mut()
+                    .entry(channel)
+                    .or_default()
+                    .push_back(Outgoing::Control(pb::Content { kind }));
                 true
             }
         };
@@ -1297,13 +1304,7 @@ mod tests {
         // Nor does anybody get it by asking for it.
         let readers = r.e.current_readers(r.channel).unwrap();
         let now = at(1_000);
-        let telling = &mut r
-            .e
-            .channels_mut()
-            .entry(r.channel)
-            .or_default()
-            .groups
-            .telling;
+        let telling = &mut r.e.groups.keys_mut(r.channel).groups.telling;
         telling.tell(
             vec![first, second],
             1_000,
@@ -1357,7 +1358,7 @@ mod tests {
         let is_in = |e: &Engine| now.devices.contains_key(&e.device().device_key());
         assert!(is_in(&there) && is_in(&new));
         stands_at(&mut r, 6, &[&there, &new]);
-        let stays = &r.e.channels()[&r.channel].groups.stays;
+        let stays = &r.e.groups.channels[&r.channel].groups.stays;
         assert_eq!(
             stays.under(&id_of(&key)).unwrap().sequence,
             now.head.sequence
@@ -1399,7 +1400,7 @@ mod tests {
             let kind = pb::content::Kind::KeysWanted(wanted);
             let by = (member(), member(), 5);
             r.e.keys_said(r.channel, (1, clock - ago), by, &kind);
-            let due = r.e.channels()[&r.channel].groups.telling.due.keys();
+            let due = r.e.groups.channels[&r.channel].groups.telling.due.keys();
             assert_eq!(due.collect::<Vec<_>>(), [&(epoch, key)]);
         }
     }

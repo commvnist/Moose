@@ -14,14 +14,14 @@
 //! asks for) and [`host::OutboxView`] where it only reads. The `impl Engine`
 //! wrappers in this file still have full access to the engine's fields.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 
 use moose_core::community::{Id, MAX_SLOWMODE_SECONDS, VERIFICATION_WAIT_SECONDS, Verification};
 use moose_core::wait;
 use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 
-use crate::Engine;
+use crate::{Engine, Outgoing, Queued};
 use host::{OutboxHost, OutboxView};
 use sealed::{DeletionPlan, Pay, Signing, TextPlan, Upload};
 
@@ -30,9 +30,13 @@ pub(crate) mod renewing;
 mod replies;
 pub(crate) mod sealed;
 
-/// One engine's outbox: sealed sending, token renewal, and slow mode.
+/// One engine's outbox: what waits to be sent in each channel, sealed
+/// sending, token renewal, and slow mode.
 #[derive(Default)]
 pub(crate) struct Outbox {
+    /// Texts and keyring messages waiting to be sealed and sent, oldest
+    /// first, by channel.
+    pub(crate) queues: BTreeMap<Id, VecDeque<Outgoing>>,
     /// Sealed sending: tokens and requests posted with no session.
     sealing: sealed::Sealing,
     /// The entry this app is to write that ends tokens ([`renewing`]).
@@ -47,6 +51,18 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
+    #[cfg(test)]
+    pub(crate) fn queue(&self, channel: Id) -> &VecDeque<Outgoing> {
+        static EMPTY: std::sync::LazyLock<VecDeque<Outgoing>> =
+            std::sync::LazyLock::new(VecDeque::new);
+        self.queues.get(&channel).unwrap_or(&EMPTY)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_mut(&mut self, channel: Id) -> &mut VecDeque<Outgoing> {
+        self.queues.entry(channel).or_default()
+    }
+
     /// Built anew, it is used as `before` was: what the app set of sealed
     /// sending goes on.
     pub(crate) fn goes_on_as(&mut self, before: &mut Self) {
@@ -54,17 +70,39 @@ impl Outbox {
     }
 
     /// What slow mode may still count at `now`, by the server's clock.
-    pub(crate) fn save(&self, now: u64) -> Vec<pb::LastSent> {
-        self.last_sent
+    pub(crate) fn save(&self, state: &mut pb::ClientState, now: u64) {
+        state.last_sent = self
+            .last_sent
             .iter()
             .filter(|&(_, at)| at.saturating_add(MAX_SLOWMODE_SECONDS.into()) > now)
             .map(|(&channel, &at)| pb::LastSent { channel, at })
-            .collect()
+            .collect();
     }
 
-    pub(crate) fn restored(last_sent: Vec<pb::LastSent>) -> Self {
+    pub(crate) fn restored(state: &pb::ClientState) -> Self {
+        let last_sent = state.last_sent.iter().map(|l| (l.channel, l.at)).collect();
+        let mut queues = BTreeMap::new();
+        for g in &state.groups {
+            if g.queued.is_empty() {
+                continue;
+            }
+            let queue = g
+                .queued
+                .iter()
+                .map(|q| {
+                    let send_id = q
+                        .send_id
+                        .clone()
+                        .try_into()
+                        .unwrap_or_else(|_| moose_core::keys::random_bytes());
+                    Outgoing::Text(Queued::restored(q.clone(), send_id))
+                })
+                .collect();
+            queues.insert(g.channel, queue);
+        }
         Self {
-            last_sent: last_sent.into_iter().map(|l| (l.channel, l.at)).collect(),
+            queues,
+            last_sent,
             ..Default::default()
         }
     }
@@ -170,7 +208,10 @@ impl Engine {
     // still never call this while Outbox is already borrowed.
     fn with_outbox<T>(&mut self, f: impl FnOnce(&mut Outbox, &mut OutboxHost<'_>) -> T) -> T {
         let mut outbox = std::mem::take(&mut self.outbox);
+        // The queues stay in the engine, which the host's calls read and add to.
+        self.outbox.queues = std::mem::take(&mut outbox.queues);
         let result = f(&mut outbox, &mut OutboxHost::new(self));
+        outbox.queues = std::mem::take(&mut self.outbox.queues);
         self.outbox = outbox;
         result
     }

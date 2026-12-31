@@ -7,13 +7,25 @@ use moose_proto::v1::{self as pb, Signed, client_frame::Request, community_entry
 
 use super::Divergence;
 use crate::divergence::lacking::Chosen;
-use crate::{Channel, Engine, Event, Keep, Pending, SentText, Slot};
+use crate::{Channel, ChannelKeys, Engine, Event, Keep, Outgoing, Pending, SentText, Slot};
 
 /// Engine's synchronous inputs and effects for the divergence state: what two
 /// records of the log disagree on, and what is still to be settled about it.
 pub(crate) struct DivergenceHost<'a>(&'a mut Engine);
 
 impl<'a> DivergenceHost<'a> {
+    pub(super) fn queues_mut(&mut self) -> &mut BTreeMap<Id, VecDeque<Outgoing>> {
+        &mut self.0.outbox.queues
+    }
+
+    pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
+        &self.0.outbox.queues
+    }
+
+    pub(super) fn key_states_mut(&mut self) -> &mut BTreeMap<Id, ChannelKeys> {
+        &mut self.0.groups.channels
+    }
+
     pub(super) fn new(engine: &'a mut Engine) -> Self {
         Self(engine)
     }
@@ -63,15 +75,15 @@ impl<'a> DivergenceHost<'a> {
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.channels
+        &self.0.messages.channels
     }
 
     pub(super) fn channels_mut(&mut self) -> &mut BTreeMap<Id, Channel> {
-        &mut self.0.channels
+        &mut self.0.messages.channels
     }
 
     pub(super) fn slots_mut(&mut self) -> &mut BTreeMap<Id, Slot> {
-        &mut self.0.slots
+        &mut self.0.groups.slots
     }
 
     pub(super) fn sent(&self) -> &VecDeque<SentText> {
@@ -324,6 +336,10 @@ impl<'a> DivergenceHost<'a> {
 pub(crate) struct DivergenceView<'a>(&'a Engine);
 
 impl<'a> DivergenceView<'a> {
+    pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
+        &self.0.outbox.queues
+    }
+
     pub(super) fn new(engine: &'a Engine) -> Self {
         Self(engine)
     }
@@ -353,11 +369,11 @@ impl<'a> DivergenceView<'a> {
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.channels
+        &self.0.messages.channels
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.0.slots
+        &self.0.groups.slots
     }
 
     pub(super) fn sent(&self) -> &VecDeque<SentText> {

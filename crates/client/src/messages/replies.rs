@@ -54,7 +54,7 @@ impl Engine {
                 self.numbers_looked_at(channel, ask, &m.messages);
             }
             (Pending::ControlRows { channel }, Reply::Messages(m)) => {
-                let ch = self.channels.entry(channel).or_default();
+                let ch = self.groups.channels.entry(channel).or_default();
                 let more = m.messages.len() >= BACK_PAGE as usize;
                 ch.groups.stays_rows_read(&m.messages, more);
                 self.read_page(channel, m.messages);
@@ -86,7 +86,7 @@ impl Engine {
                 } else {
                     // Read back as far as lists are read, and none counts:
                     // the channel pins nothing yet.
-                    let ch = self.channels.entry(channel).or_default();
+                    let ch = self.messages.channels.entry(channel).or_default();
                     if ch.pins.is_none() {
                         ch.pins = Some((0, Vec::new()));
                         self.events.push(Event::Pins {

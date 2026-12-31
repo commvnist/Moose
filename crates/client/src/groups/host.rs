@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use moose_core::community::Community;
 use moose_core::keys::PublicKey;
@@ -7,8 +7,8 @@ use moose_e2ee::encryption::Device;
 use super::Groups;
 use crate::divergence::taken_over::Unsettled;
 use crate::{
-    Channel, ClientError, Engine, Event, Id, Keep, Keys, Pending, Readers, Request, ServerClock,
-    Signed, Slot,
+    ChannelKeys, ClientError, Engine, Event, Id, Keep, Keys, Outgoing, Pending, Readers, Request,
+    ServerClock, Signed, Slot,
 };
 
 /// Engine's synchronous inputs and effects for the groups state: this
@@ -17,6 +17,32 @@ use crate::{
 pub(super) struct GroupsHost<'a>(&'a mut Engine);
 
 impl<'a> GroupsHost<'a> {
+    pub(super) fn queues_mut(&mut self) -> &mut BTreeMap<Id, VecDeque<Outgoing>> {
+        &mut self.0.outbox.queues
+    }
+
+    pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
+        &self.0.outbox.queues
+    }
+
+    /// The channels whose group follows the log.
+    pub(super) fn ready_channels(&self) -> BTreeSet<Id> {
+        let channels = self.0.messages.channels.iter();
+        channels
+            .filter(|(_, c)| c.ready)
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// Whether the channel's group follows the log.
+    pub(super) fn ready(&self, channel: Id) -> bool {
+        self.0
+            .messages
+            .channels
+            .get(&channel)
+            .is_some_and(|c| c.ready)
+    }
+
     pub(super) fn new(engine: &'a mut Engine) -> Self {
         Self(engine)
     }
@@ -27,9 +53,13 @@ impl<'a> GroupsHost<'a> {
     }
 
     fn with_state<T>(&mut self, state: &mut Groups, f: impl FnOnce(&mut Engine) -> T) -> T {
-        std::mem::swap(&mut self.0.groups, state);
+        std::mem::swap(&mut self.0.groups.openings, &mut state.openings);
+        std::mem::swap(&mut self.0.groups.told, &mut state.told);
+        std::mem::swap(&mut self.0.groups.answered, &mut state.answered);
         let result = f(self.0);
-        std::mem::swap(&mut self.0.groups, state);
+        std::mem::swap(&mut self.0.groups.openings, &mut state.openings);
+        std::mem::swap(&mut self.0.groups.told, &mut state.told);
+        std::mem::swap(&mut self.0.groups.answered, &mut state.answered);
         result
     }
 
@@ -65,32 +95,32 @@ impl<'a> GroupsHost<'a> {
         &self.0.server_clock
     }
 
-    pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.channels
+    pub(super) fn channels(&self) -> &BTreeMap<Id, ChannelKeys> {
+        &self.0.groups.channels
     }
 
-    pub(super) fn channels_mut(&mut self) -> &mut BTreeMap<Id, Channel> {
-        &mut self.0.channels
+    pub(super) fn channels_mut(&mut self) -> &mut BTreeMap<Id, ChannelKeys> {
+        &mut self.0.groups.channels
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.0.slots
+        &self.0.groups.slots
     }
 
     pub(super) fn slots_mut(&mut self) -> &mut BTreeMap<Id, Slot> {
-        &mut self.0.slots
+        &mut self.0.groups.slots
     }
 
     pub(super) fn channels_and_slots_mut(
         &mut self,
-    ) -> (&mut BTreeMap<Id, Channel>, &mut BTreeMap<Id, Slot>) {
-        (&mut self.0.channels, &mut self.0.slots)
+    ) -> (&mut BTreeMap<Id, ChannelKeys>, &mut BTreeMap<Id, Slot>) {
+        (&mut self.0.groups.channels, &mut self.0.groups.slots)
     }
 
     pub(super) fn channels_mut_and_slots(
         &mut self,
-    ) -> (&mut BTreeMap<Id, Channel>, &BTreeMap<Id, Slot>) {
-        (&mut self.0.channels, &self.0.slots)
+    ) -> (&mut BTreeMap<Id, ChannelKeys>, &BTreeMap<Id, Slot>) {
+        (&mut self.0.groups.channels, &self.0.groups.slots)
     }
 
     pub(super) fn unsettled_mut(&mut self) -> &mut Unsettled {
@@ -237,6 +267,19 @@ impl<'a> GroupsHost<'a> {
 pub(super) struct GroupsView<'a>(&'a Engine);
 
 impl<'a> GroupsView<'a> {
+    pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
+        &self.0.outbox.queues
+    }
+
+    /// Whether the channel's group follows the log.
+    pub(super) fn ready(&self, channel: Id) -> bool {
+        self.0
+            .messages
+            .channels
+            .get(&channel)
+            .is_some_and(|c| c.ready)
+    }
+
     pub(super) fn new(engine: &'a Engine) -> Self {
         Self(engine)
     }
@@ -285,12 +328,12 @@ impl<'a> GroupsView<'a> {
         &self.0.server_clock
     }
 
-    pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.channels
+    pub(super) fn channels(&self) -> &BTreeMap<Id, ChannelKeys> {
+        &self.0.groups.channels
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.0.slots
+        &self.0.groups.slots
     }
 
     pub(super) fn unsettled(&self) -> &Unsettled {

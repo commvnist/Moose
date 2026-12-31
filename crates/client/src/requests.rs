@@ -179,10 +179,7 @@ impl Requests {
         if now_ms >= *until {
             *times += 1;
             let texts = |o: &crate::Outgoing| matches!(o, crate::Outgoing::Text(_));
-            let sends = view
-                .channels()
-                .values()
-                .any(|ch| ch.outbox.iter().any(texts));
+            let sends = view.queues().values().any(|q| q.iter().any(texts));
             let doubled = RATE_LIMITED_WAIT_MS << (*times - 1).min(6);
             let most = if sends {
                 RATE_LIMITED_WAIT_MS
@@ -250,10 +247,14 @@ impl Requests {
 
     fn wants_reads(&self, view: &RequestsView<'_>, channel: Id) -> bool {
         view.open_channel() == Some(channel)
-            || view.channels().get(&channel).is_some_and(|ch| {
-                ch.asking_deletions
-                    && matches!(ch.outbox.front(), Some(crate::Outgoing::Text(t)) if t.edits().is_some())
-            })
+            || (view
+                .channels()
+                .get(&channel)
+                .is_some_and(|ch| ch.asking_deletions)
+                && matches!(
+                    view.queues().get(&channel).and_then(|q| q.front()),
+                    Some(crate::Outgoing::Text(t)) if t.edits().is_some()
+                ))
     }
 
     /// Sends queued requests as the rate allows ([`Engine::next_request`]).

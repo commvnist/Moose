@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use moose_core::community::{Community, Id};
 use moose_core::keys::{PublicKey, SigningKey};
 
 use super::History;
-use crate::{Channel, Engine, Event, Keep, Pending, Queued, Request, Signed};
+use crate::{Engine, Event, Keep, Outgoing, Pending, Queued, Request, Signed};
 
 /// Engine's synchronous inputs and effects for the history state: the log
 /// held, its head, the heads gossiped, and trust in it.
@@ -63,12 +63,12 @@ impl<'a> HistoryHost<'a> {
         &self.0.log
     }
 
-    pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.channels
+    pub(super) fn channels(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
+        &self.0.outbox.queues
     }
 
-    pub(super) fn channels_mut(&mut self) -> &mut BTreeMap<Id, Channel> {
-        &mut self.0.channels
+    pub(super) fn channels_mut(&mut self) -> &mut BTreeMap<Id, VecDeque<Outgoing>> {
+        &mut self.0.outbox.queues
     }
 
     pub(super) fn appears_offline(&self) -> Option<bool> {
@@ -153,8 +153,8 @@ impl<'a> HistoryView<'a> {
         &self.0.log
     }
 
-    pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.channels
+    pub(super) fn channels(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
+        &self.0.outbox.queues
     }
 
     pub(super) fn appears_offline(&self) -> Option<bool> {

@@ -554,7 +554,7 @@ impl History {
         let queued: Vec<Id> = host
             .channels()
             .iter()
-            .filter(|(_, ch)| !ch.outbox.is_empty())
+            .filter(|(_, queue)| !queue.is_empty())
             .map(|(&id, _)| id)
             .collect();
         for channel in queued {
@@ -613,7 +613,7 @@ impl History {
         let own = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.relay.is_none());
         let opening = view.opening_exists(channel);
         let away = self.waits_for_owner(view, channel);
-        queued.flat_map(|ch| &ch.outbox).any(|o| {
+        queued.flatten().any(|o| {
             own(o)
                 && crate::history::text_waits_for_person(
                     o,
@@ -733,7 +733,7 @@ impl History {
 /// The texts this device wrote in `channel`, queued there.
 fn own_texts<'a>(view: &'a HistoryView<'_>, channel: Id) -> impl Iterator<Item = &'a Queued> + 'a {
     let queued = view.channels().get(&channel).into_iter();
-    queued.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
+    queued.flatten().filter_map(|o| match o {
         Outgoing::Text(t) if t.relay.is_none() && t.deletes.is_empty() => Some(t),
         _ => None,
     })

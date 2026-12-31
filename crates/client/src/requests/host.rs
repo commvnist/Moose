@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use moose_core::community::{Community, Id};
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
 use super::Requests;
-use crate::{Channel, ClientError, Engine, Event, Keep, Pending, Readers, Request, Slot};
+use crate::{Channel, ClientError, Engine, Event, Keep, Outgoing, Pending, Readers, Request, Slot};
 
 /// Engine's synchronous inputs and effects for the requests state: request
 /// ids and what awaits an answer, the rate and retries, and the changes
@@ -146,6 +146,10 @@ impl<'a> RequestsHost<'a> {
 pub(super) struct RequestsView<'a>(&'a Engine);
 
 impl<'a> RequestsView<'a> {
+    pub(super) fn queues(&self) -> &BTreeMap<Id, VecDeque<Outgoing>> {
+        &self.0.outbox.queues
+    }
+
     pub(super) fn new(engine: &'a Engine) -> Self {
         Self(engine)
     }
@@ -187,11 +191,11 @@ impl<'a> RequestsView<'a> {
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.0.slots
+        &self.0.groups.slots
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.channels
+        &self.0.messages.channels
     }
 
     pub(super) fn open_channel(&self) -> Option<Id> {

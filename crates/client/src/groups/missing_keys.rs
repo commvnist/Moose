@@ -649,7 +649,10 @@ impl Groups {
             ch.groups.keyring.remove(0);
         }
         ch.groups.keyring.push(secret);
-        ch.outbox.push_back(Outgoing::Control(request));
+        host.queues_mut()
+            .entry(channel)
+            .or_default()
+            .push_back(Outgoing::Control(request));
         host.sync_channel(self, channel);
     }
 
@@ -680,9 +683,13 @@ impl Groups {
     }
 
     pub(super) fn missing_keys_wakeup(&self, view: &GroupsView<'_>) -> Option<u64> {
-        let all = view.channels().values().filter(|c| c.ready);
+        let all = view
+            .channels()
+            .iter()
+            .filter(|(id, _)| view.ready(**id))
+            .map(|(_, c)| c);
         let reads = view.is_reading();
-        let look_at = |c: &crate::Channel| {
+        let look_at = |c: &crate::ChannelKeys| {
             let looks = !reads && !c.groups.missing.messages.is_empty();
             c.groups.missing.look_at.filter(|_| looks)
         };
@@ -703,8 +710,9 @@ impl Groups {
         let now = host.now_ms();
         let mut due = Vec::new();
         {
+            let ready = host.ready_channels();
             let channels = host.channels_mut();
-            for (&channel, ch) in channels.iter_mut().filter(|(_, c)| c.ready) {
+            for (&channel, ch) in channels.iter_mut().filter(|(id, _)| ready.contains(id)) {
                 due.extend(
                     ch.groups
                         .late_answers
@@ -743,8 +751,10 @@ impl Groups {
                     ch.groups.late_answers.0.push(late);
                     continue;
                 }
-                let ch = host.channels_mut().entry(channel).or_default();
-                ch.outbox.push_back(Outgoing::Control(answer));
+                host.queues_mut()
+                    .entry(channel)
+                    .or_default()
+                    .push_back(Outgoing::Control(answer));
                 host.sync_channel(self, channel);
             }
         }
@@ -757,7 +767,9 @@ impl Groups {
             let channels = host.channels();
             channels
                 .iter()
-                .filter(|(_, c)| c.ready && c.groups.missing.ask_at.is_some_and(|at| now >= at))
+                .filter(|(id, c)| {
+                    host.ready(**id) && c.groups.missing.ask_at.is_some_and(|at| now >= at)
+                })
                 .map(|(&channel, _)| channel)
                 .collect()
         };
@@ -778,7 +790,11 @@ impl Groups {
         }
         let now = host.now_ms();
         let due: Vec<(Id, Vec<u64>)> = {
-            let ready = host.channels_mut().iter_mut().filter(|(_, c)| c.ready);
+            let ready = host.ready_channels();
+            let ready = host
+                .channels_mut()
+                .iter_mut()
+                .filter(|(id, _)| ready.contains(id));
             ready
                 .map(|(&channel, c)| (channel, c.groups.missing.look(now)))
                 .collect()
@@ -1064,8 +1080,8 @@ mod tests {
         let request = e.device().seal(&group, ask, None, 1).unwrap();
         let request = group.open(&request).unwrap();
         e.set_signed_in(true);
-        let ch = e.channels_mut().entry(7).or_default();
-        ch.ready = true;
+        e.messages.channels.entry(7).or_default().ready = true;
+        let ch = e.groups.keys_mut(7);
         let late = &mut ch.groups.late_answers;
         late.keep(3, &request, 9);
         assert_eq!(late.next(), None);
@@ -1075,7 +1091,7 @@ mod tests {
         let at = late.next().expect("answered late");
         assert!((1_000..=1_000 + LATE_ANSWER_MS).contains(&at));
         assert_eq!(e.missing_keys_wakeup(), Some(at));
-        let late = &mut e.channels_mut().get_mut(&7).unwrap().groups.late_answers;
+        let late = &mut e.groups.keys_mut(7).groups.late_answers;
         late.answered(&answer, &other);
         assert_eq!(late.next(), None);
         // Another's answer may come before the server's word on the claim.

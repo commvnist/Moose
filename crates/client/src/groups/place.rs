@@ -488,8 +488,8 @@ impl Groups {
     fn writes(&self, view: &GroupsView<'_>, slot: Id) -> bool {
         let own = |o: &Outgoing| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_));
         let channels = view.slot_channels(slot);
-        let mut waiting = channels.iter().filter_map(|c| view.channels().get(c));
-        waiting.any(|ch| ch.outbox.iter().any(own))
+        let mut waiting = channels.iter().filter_map(|c| view.queues().get(c));
+        waiting.any(|queue| queue.iter().any(own))
     }
 
     fn devices(&self, view: &GroupsView<'_>, slot: Id) -> usize {
@@ -2568,7 +2568,7 @@ pub(crate) mod tests {
         for s in r.e.slots_mut().values_mut() {
             (s.outside, s.alone_with) = Default::default();
         }
-        for ch in r.e.channels_mut().values_mut() {
+        for ch in r.e.groups.channels.values_mut() {
             ch.groups.stays = Default::default();
         }
         r.e.restore_noted(&noted);
@@ -3140,7 +3140,10 @@ pub(crate) mod tests {
         let (id, _) = commit_frame(&submitted.commit).unwrap();
         assert_eq!(
             (submitted.epoch, id),
-            (epoch, group_id(channel, epoch).to_vec())
+            (
+                epoch,
+                moose_e2ee::encryption::group_id(channel, epoch).to_vec()
+            )
         );
     }
 }

@@ -356,21 +356,21 @@ impl Groups {
     /// Puts what doesn't wait before what does in `channel`'s queue, each in
     /// its order.
     pub(super) fn pass_waiting(&mut self, host: &mut GroupsHost<'_>, channel: Id) {
-        let Some(ch) = host.channels().get(&channel) else {
+        let Some(queued) = host.queues().get(&channel) else {
             return;
         };
-        let queued = ch.outbox.iter();
         let waits: Vec<bool> = queued
+            .iter()
             .map(|o| self.waits(&host.view(), channel, o))
             .collect();
         if waits.is_sorted() {
             return;
         }
-        let ch = host.channels_mut().get_mut(&channel).expect("as above");
+        let ch = host.queues_mut().get_mut(&channel).expect("as above");
         let mut waits = waits.into_iter();
         let (held, next): (Vec<_>, Vec<_>) =
-            (ch.outbox.drain(..)).partition(|_| waits.next().expect("one for each"));
-        ch.outbox.extend(next.into_iter().chain(held));
+            (ch.drain(..)).partition(|_| waits.next().expect("one for each"));
+        ch.extend(next.into_iter().chain(held));
     }
 
     /// The channels where a text waits as they are open against the rules,
@@ -379,7 +379,7 @@ impl Groups {
     pub(super) fn texts_waiting(&self, view: &GroupsView<'_>) -> Vec<(Id, u64)> {
         let open = self.openings.open.iter();
         let waits = open.filter(|&(channel, _)| {
-            let outbox = view.channels().get(channel).map(|ch| &ch.outbox);
+            let outbox = view.queues().get(channel);
             outbox.is_some_and(|o| {
                 o.iter()
                     .any(|next| self.waits_for_person(view, *channel, next))
@@ -1026,14 +1026,14 @@ pub(crate) mod tests {
         assert!(r.send_queued(head).is_none());
         let named = [(7, [1; 16])];
         r.e.delete_message(channel, &named, None, crate::Signing::IfNeeded, now);
-        let queued = &mut r.e.channels_mut().get_mut(&channel).unwrap().outbox;
+        let queued = &mut r.e.outbox.queue_mut(channel);
         if let Some(Outgoing::Text(deletion)) = queued.back_mut() {
             deletion.signed = true;
         }
         queued.push_back(Outgoing::Control(pb::Content::default()));
         r.e.pass_waiting(channel);
         let bodies = |r: &Read| -> Vec<String> {
-            let queued = r.e.channels()[&channel].outbox.iter();
+            let queued = r.e.outbox.queue(channel).iter();
             queued
                 .map(|o| match o {
                     Outgoing::Text(t) if t.deletes.is_empty() => t.body().to_owned(),

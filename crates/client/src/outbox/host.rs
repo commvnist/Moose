@@ -90,6 +90,7 @@ impl<'a> OutboxHost<'a> {
 
     pub(super) fn idle_slots(&self) -> Vec<Id> {
         self.0
+            .groups
             .slots
             .iter()
             .filter(|(_, s)| !s.busy)
@@ -103,7 +104,7 @@ impl<'a> OutboxHost<'a> {
 
     /// The slot's send is refused: it goes again, and its group is synced.
     pub(super) fn send_slot_again(&mut self, slot: Id) {
-        let s = self.0.slots.entry(slot).or_default();
+        let s = self.0.groups.slots.entry(slot).or_default();
         s.busy = false;
         s.again = true;
         self.0.sync_slot(slot);
@@ -126,9 +127,10 @@ impl<'a> OutboxHost<'a> {
     pub(super) fn front_text_pay(&mut self, channel: Id, f: impl FnOnce(&mut Pay) -> bool) -> bool {
         let Some(Outgoing::Text(text)) = self
             .0
-            .channels
+            .outbox
+            .queues
             .get_mut(&channel)
-            .and_then(|ch| ch.outbox.front_mut())
+            .and_then(|q| q.front_mut())
         else {
             return false;
         };

@@ -107,13 +107,8 @@ impl Queued {
 impl Messages {
     /// `o`, stored as `m`, may be an edit or a reaction of this member's, of
     /// this device or another.
-    pub(super) fn own_change_heard(
-        &self,
-        host: &mut MessagesHost<'_>,
-        m: &pb::StoredMessage,
-        o: &Opened,
-    ) {
-        self.is_what_was_there(host, m, o);
+    pub(super) fn own_change_heard(host: &mut MessagesHost<'_>, m: &pb::StoredMessage, o: &Opened) {
+        Messages::is_what_was_there(host, m, o);
         let me = host.identity();
         let Some(named) = names(&o.content).filter(|_| o.identity == me && m.id != 0) else {
             return;
@@ -144,13 +139,7 @@ impl Messages {
     /// never came. A failover may have come between: what was tried then may
     /// name a number that is another's here, or say the words of before an
     /// edit. The message shows it, and no server's word or clock.
-    pub(super) fn was_there(
-        &self,
-        host: &mut MessagesHost<'_>,
-        channel: Id,
-        id: u64,
-        text: &Queued,
-    ) {
+    pub(super) fn was_there(host: &mut MessagesHost<'_>, channel: Id, id: u64, text: &Queued) {
         let edited = text.edit.is_some() || text.edited_in != 0;
         if !text.deletes.is_empty() || !edited && names(&text.content).is_none() {
             return;
@@ -162,11 +151,11 @@ impl Messages {
         };
         (t.unread, t.text.edit) = (true, text.edit.clone());
         host.keep(Keep::State);
-        self.read_what_was_there(host, channel);
+        Messages::read_what_was_there(host, channel);
     }
 
     /// Reads those of `channel` that are still to be compared.
-    pub(super) fn read_what_was_there(&self, host: &mut MessagesHost<'_>, channel: Id) {
+    pub(super) fn read_what_was_there(host: &mut MessagesHost<'_>, channel: Id) {
         let here = host.here();
         let unread = host.sent().iter();
         let unread = unread.filter(|t| t.unread && t.channel == channel && t.stay() == here);
@@ -183,7 +172,6 @@ impl Messages {
 
     /// `o`, stored as `m`, may be one of those: what it lacks is lost.
     pub(super) fn is_what_was_there(
-        &self,
         host: &mut MessagesHost<'_>,
         m: &pb::StoredMessage,
         o: &Opened,
