@@ -244,6 +244,7 @@ import type {
   UnsentEdit,
   Unsettled,
 } from "./worker/conn";
+import { join } from "./worker/hub";
 import { b64, unb64 } from "./shared/bytes";
 import { conns, history, identityConns, memberConns, saved, setHistory, setSaved, setStore, store } from "./worker/state";
 import { SearchService } from "./worker/search";
@@ -278,6 +279,9 @@ import { noAnswer, refusalOf } from "./shared/refusal";
 import { SignIns, type Ordered } from "./shared/signins";
 import { ONE_AT_A_TIME } from "./shared/turns";
 import { ShutOut, anyDoorOf, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, spare, takeWays, waysOf } from "./shared/ways";
+
+// Before anything else runs: what features call upwards.
+join({ persist, push, after, afterSpace, flush });
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.

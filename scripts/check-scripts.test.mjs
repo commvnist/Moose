@@ -134,6 +134,15 @@ test("imports fails every use of what was taken from platform, and a worker serv
   assert.match(said, /worker services must not import the router/);
 });
 
+test("imports fails a feature imported by what the worker's features stand on", () => {
+  const said = rejects("../web/scripts/imports.mjs", "MOOSE_WEB_SRC", {
+    "worker.ts": "export const router = 1;\n",
+    "worker/files.ts": "export type F = string;\n",
+    "worker/state.ts": 'import type { F } from "./files";\nexport const s: F = "";\n',
+  });
+  assert.match(said, /state, conn and hub import no feature/);
+});
+
 test("log-no-openmls rejects an OpenMLS production dependency or source use, ignoring dev-only", () => {
   const metadata = (kind) => ({
     packages: [{ name: "moose-log", id: "log" }, { name: "openmls", id: "mls" }],

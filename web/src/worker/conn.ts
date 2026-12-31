@@ -14,11 +14,16 @@ import type {
   View,
   WakeLevel,
 } from "../shared/protocol";
+import type { FileInfo } from "../shared/protocol/files";
 import type { Session } from "../wasm/moose_wasm.js";
 import type { Answer as PostsAnswer } from "../forum";
 import type { ThreadAnswer, ThreadReading } from "../thread";
 import type { Problem } from "../problem";
-import type { ArrivedFile } from "./files";
+
+/// A file as a message carries it, with what fetches and opens it.
+/// paddedSize: what the file was padded to before sealing, absent or 0 for one
+/// sent unpadded.
+export type ArrivedFile = FileInfo & { readSecret: string; key: string; paddedSize?: number; width?: number; height?: number };
 
 /// A place whose server can wake this device.
 export interface Wakeful {

@@ -515,10 +515,10 @@ function cyclePath(component) {
 // or a pinned entry that is gone, passes.
 const PINS = {
   "worker": {
-    "lines": 19671,
-    "let": 121,
+    "lines": 19657,
+    "let": 118,
     "var": 0,
-    "Map": 48,
+    "Map": 45,
     "Set": 30,
     "asUnknownAs": 2
   },
@@ -603,6 +603,9 @@ const PINS = {
 };
 
 const WORKER_FILE = "worker.ts";
+/// What the worker's features stand on: these import no feature, which is every
+/// other module in worker/.
+const WORKER_BASE = new Set(["worker/state.ts", "worker/conn.ts", "worker/hub.ts"]);
 const PLATFORM_READ_FIELDS = new Set(["name", "inApp", "inPhoneApp", "packaged"]);
 const BRIDGE_MODULES = new Set([
   "appServers.ts", "desktop.ts", "finger.ts", "phoneCall.ts", "phoneMove.ts",
@@ -720,6 +723,9 @@ for (const edge of edges) {
   }
   if (edge.from.startsWith("worker/") && edge.to === "worker.ts") {
     violations.push(`${edge.from}:${edge.line} imports worker.ts; worker services must not import the router`);
+  }
+  if (WORKER_BASE.has(edge.from) && edge.to.startsWith("worker/") && !WORKER_BASE.has(edge.to)) {
+    violations.push(`${edge.from}:${edge.line} imports ${edge.to}; state, conn and hub import no feature`);
   }
 }
 for (const file of files) {

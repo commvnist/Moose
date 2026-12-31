@@ -21,11 +21,7 @@ import type { View } from "../shared/protocol";
 import type { History, Place, Store, StoredFile } from "../shared/store";
 import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
 import { Problem } from "../problem";
-
-/// A file as a message carries it, with what fetches and opens it.
-/// paddedSize: what the file was padded to before sealing, absent or 0 for one
-/// sent unpadded.
-export type ArrivedFile = FileInfo & { readSecret: string; key: string; paddedSize?: number; width?: number; height?: number };
+import type { ArrivedFile } from "./conn";
 
 /// What an upload target gives the files service.
 export interface FileTarget {
