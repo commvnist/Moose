@@ -1,11 +1,18 @@
 //! Members' statuses in this place: what the others say of themselves, and
-//! what the app has this member say.
+//! what the app has this member say; and the round trips the member devices
+//! shared, kept to place a conversation's hub ([`moose_core::placement`]).
 //!
 //! The app keeps the person's choice for all their devices and gives it here
 //! once it has read it ([`Engine::set_status`]); this module brings what the
 //! server holds in step with it. The newer choice stays, and of several
 //! devices one posts. Whether the member appears offline is the server's to
 //! keep, since it tells the others who is connected.
+//!
+//! The statuses, the rows and measurements they are kept in, and what this
+//! connection read or posted are private here. The engine reaches them only
+//! through its own methods, and this module reaches the engine only through
+//! [`host::PresenceHost`], which gives the inputs the logic reads and the
+//! effects it asks for.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +27,11 @@ use moose_proto::v1::{self as pb, ErrorCode};
 
 use crate::sealed::random_below;
 use crate::{Engine, Event, Keep, Pending};
+use host::{PresenceHost, PresenceView};
+pub(crate) use placement::Measured;
+
+mod host;
+mod placement;
 
 /// How many held statuses one request names.
 const PAGE: usize = 500;
@@ -253,26 +265,26 @@ fn before(key: &PublicKey) -> Vec<u8> {
     bytes
 }
 
-impl Engine {
+impl Statuses {
     /// The app shows and sets statuses, so they are read, and the server is
     /// told when it isn't known yet whether this member appears offline.
     /// Call it before connecting.
-    pub fn use_statuses(&mut self) {
-        self.statuses.used = true;
+    fn use_statuses(&mut self) {
+        self.used = true;
     }
 
     /// What this member shows here, and where the app has it from. Before a
     /// connection it may give what it kept, so that whoever appears offline
     /// stays so; then, on every connection, what it read since signing in
     /// there: until then nothing is posted, and nobody is shown again.
-    pub fn set_status(&mut self, wish: Wish, from: Source, now_ms: u64) {
-        self.set_time(now_ms);
+    fn set_status(&mut self, host: &mut PresenceHost<'_>, wish: Wish, from: Source, now_ms: u64) {
+        host.set_time(now_ms);
+        let view = host.view();
         // What was read before this connection may have changed since.
         let from = match from {
-            Source::Read if !self.signed_in => Source::Kept,
+            Source::Read if !view.signed_in() => Source::Kept,
             from => from,
         };
-        let s = &mut self.statuses;
         let same = |(before, _): &(Wish, Source)| {
             let words = match (&before.status, &wish.status) {
                 (Some(a), Some(b)) => a.state == b.state && same_words(a, b),
@@ -280,20 +292,20 @@ impl Engine {
             };
             words && before.hidden == wish.hidden
         };
-        if from == Source::Chosen || !s.wish.as_ref().is_some_and(same) {
-            (s.posts, s.rests_until) = ((0, 0), 0);
+        if from == Source::Chosen || !self.wish.as_ref().is_some_and(same) {
+            (self.posts, self.rests_until) = ((0, 0), 0);
         }
         match from {
             Source::Chosen => {
-                s.owed.clone_from(&wish.status);
-                s.again_at = 0;
+                self.owed.clone_from(&wish.status);
+                self.again_at = 0;
             }
             // Another device's choice has come after the one owed.
             Source::Read
-                if (s.owed.as_ref())
+                if (self.owed.as_ref())
                     .is_some_and(|o| wish.status.as_ref().is_none_or(|w| !o.says(w))) =>
             {
-                s.owed = None;
+                self.owed = None;
             }
             _ => {}
         }
@@ -303,46 +315,45 @@ impl Engine {
         } else {
             random_below(TURN_MS)
         };
-        s.turn_at = self.now_ms + wait;
-        s.wish = Some((wish, from));
-        self.raise_wish();
-        self.own_settled(&self.identity());
-        self.pump();
+        self.turn_at = view.now_ms() + wait;
+        self.wish = Some((wish, from));
+        self.raise_wish(&view);
+        let me = view.identity();
+        self.own_settled(&view, &me);
     }
 
     /// Whether this device is used, in the space 0 of its account's home,
     /// which tells the account's devices whether any is
     /// ([`Event::AccountActivity`]).
-    pub fn set_idle(&mut self, idle: bool, now_ms: u64) {
-        self.set_time(now_ms);
-        self.statuses.idle = idle;
-        self.pump();
+    fn set_idle(&mut self, host: &mut PresenceHost<'_>, idle: bool, now_ms: u64) {
+        host.set_time(now_ms);
+        self.idle = idle;
     }
 
     /// Whether this server keeps statuses; false before signing in.
-    pub fn statuses_served(&self) -> bool {
-        self.statuses.served
+    fn statuses_served(&self) -> bool {
+        self.served
     }
 
     /// Whether the server tells others this member is offline; `None`
     /// before it said.
-    pub fn status_hidden(&self) -> Option<bool> {
-        self.statuses.hidden
+    fn status_hidden(&self) -> Option<bool> {
+        self.hidden
     }
 
     /// What `member` says of themselves now; `None` where they said
     /// nothing, or nothing that counts.
-    pub fn status_of(&self, member: &PublicKey) -> Option<Status> {
-        let status = self.statuses.there(member)?;
-        Some(settled(status, self.server_clock.at(self.now)))
+    fn status_of(&self, view: &PresenceView<'_>, member: &PublicKey) -> Option<Status> {
+        let status = self.there(member)?;
+        Some(settled(status, view.server_now()))
     }
 
     /// What the server is told at sign-in.
-    pub(crate) fn hidden_said(&self) -> pb::Hidden {
-        if !self.statuses.used {
+    fn hidden_said(&self) -> pb::Hidden {
+        if !self.used {
             return pb::Hidden::No;
         }
-        match self.statuses.wished_hidden() {
+        match self.wished_hidden() {
             None => pb::Hidden::NotKnown,
             Some(true) => pb::Hidden::Yes,
             Some(false) => pb::Hidden::No,
@@ -350,66 +361,63 @@ impl Engine {
     }
 
     #[cfg(test)]
-    pub(crate) fn seem_offline(&mut self) {
-        self.statuses.hidden = Some(true);
+    fn seem_offline(&mut self) {
+        self.hidden = Some(true);
     }
 
     /// As right after signing in, before the app said whether they do.
     #[cfg(test)]
-    pub(crate) fn seem_undecided(&mut self) {
-        (self.statuses.used, self.statuses.hidden) = (true, None);
-        self.statuses.since = Some(self.now_ms);
+    fn seem_undecided(&mut self, view: &PresenceView<'_>) {
+        (self.used, self.hidden) = (true, None);
+        self.since = Some(view.now_ms());
     }
 
     /// Whether this member appears offline; `None` while that isn't known
     /// and still may be.
-    pub(crate) fn appears_offline(&self) -> Option<bool> {
-        let s = &self.statuses;
-        if let Some(hidden) = s.wished_hidden() {
+    fn appears_offline(&self, view: &PresenceView<'_>) -> Option<bool> {
+        if let Some(hidden) = self.wished_hidden() {
             return Some(hidden);
         }
-        let undecided = s
+        let undecided = self
             .since
-            .is_some_and(|at| self.now_ms < at.saturating_add(UNDECIDED_MS));
-        match s.hidden {
+            .is_some_and(|at| view.now_ms() < at.saturating_add(UNDECIDED_MS));
+        match self.hidden {
             Some(true) => Some(true),
-            _ if s.used && undecided => None,
+            _ if self.used && undecided => None,
             _ => Some(false),
         }
     }
 
     /// When [`Engine::appears_offline`] stops waiting for the app (ms).
-    pub(crate) fn statuses_undecided_until(&self) -> Option<u64> {
-        self.appears_offline()
+    fn statuses_undecided_until(&self, view: &PresenceView<'_>) -> Option<u64> {
+        self.appears_offline(view)
             .is_none()
-            .then_some(self.statuses.since? + UNDECIDED_MS)
+            .then_some(self.since? + UNDECIDED_MS)
     }
 
     /// Signed in.
-    pub(crate) fn statuses_ready(&mut self, served: bool, hidden: bool) {
-        let relaying = self.relaying;
-        let s = &mut self.statuses;
+    fn statuses_ready(&mut self, view: &PresenceView<'_>, served: bool, hidden: bool) {
+        let relaying = view.relaying();
         // What the home that passes this on says is of itself; the hub's
         // refusal tells where it keeps none.
-        s.served = served || relaying;
-        s.hidden = (served && !relaying).then_some(hidden);
-        s.since = Some(self.now_ms);
+        self.served = served || relaying;
+        self.hidden = (served && !relaying).then_some(hidden);
+        self.since = Some(view.now_ms());
     }
 
     /// What the person chose on this device is newer than what the server is
     /// known to hold, whatever their devices' clocks say.
-    fn raise_wish(&mut self) {
-        let me = self.identity();
-        let s = &mut self.statuses;
-        if !s.own_known() {
+    fn raise_wish(&mut self, view: &PresenceView<'_>) {
+        let me = view.identity();
+        if !self.own_known() {
             return;
         }
-        let there = s.there(&me).map(Status::chosen_at);
-        let there = there.or_else(|| Some(s.newest.get(&me)?.0));
-        let Some((wish, from)) = &mut s.wish else {
+        let there = self.there(&me).map(Status::chosen_at);
+        let there = there.or_else(|| Some(self.newest.get(&me)?.0));
+        let Some((wish, from)) = &mut self.wish else {
             return;
         };
-        if *from == Source::Kept || *from == Source::Read && s.owed.is_none() {
+        if *from == Source::Kept || *from == Source::Read && self.owed.is_none() {
             return;
         }
         if let (Some(status), Some(at)) = (&mut wish.status, there) {
@@ -419,16 +427,16 @@ impl Engine {
 
     /// Whether this member's own row, sealed under an older names key, goes
     /// out again under the newest: it was set after that was named.
-    fn reseals(&self) -> bool {
-        let row = self.statuses.rows.get(&self.identity());
-        let (Some(c), Some(row)) = (&self.community, row) else {
+    fn reseals(&self, view: &PresenceView<'_>) -> bool {
+        let row = self.rows.get(&view.identity());
+        let (Some(c), Some(row)) = (view.community(), row) else {
             return false;
         };
         let Some(id) = c.names_key_newest else {
             return false;
         };
         // The key it would go out under: that one, or one that opens it.
-        let Some(held) = self.newest_names_key_held() else {
+        let Some(held) = view.newest_names_key_held() else {
             return false;
         };
         let step = c.names_steps.get(&names::check_of(&id));
@@ -437,50 +445,49 @@ impl Engine {
             set / 1_000 > step.at
         });
         !row.sealed.starts_with(&names::check(&held))
-            && self.names_keys.get(&id).is_some()
-            && (after || self.statuses.under_older)
+            && view.names_keys().get(&id).is_some()
+            && (after || self.under_older)
     }
 
     /// Reads and posts what is due.
-    pub(crate) fn statuses_due(&mut self) {
-        if !self.signed_in {
+    fn statuses_due(&mut self, host: &mut PresenceHost<'_>) {
+        if !host.view().signed_in() {
             return;
         }
-        if self.space == 0 && self.statuses.served && self.statuses.idle != self.statuses.idle_told
-        {
-            let idle = self.statuses.idle;
-            self.statuses.idle_told = idle;
-            self.request(Pending::Idle, Request::SetIdle(pb::SetIdle { idle }));
+        if host.view().space() == 0 && self.served && self.idle != self.idle_told {
+            let idle = self.idle;
+            self.idle_told = idle;
+            host.request(Pending::Idle, Request::SetIdle(pb::SetIdle { idle }));
         }
-        if !self.member || !self.statuses.used {
+        if !host.view().member() || !self.used {
             return;
         }
-        if std::mem::take(&mut self.statuses.reopen) {
-            self.reopen_statuses();
+        if std::mem::take(&mut self.reopen) {
+            self.reopen_statuses(host);
         }
-        let server_now = self.server_clock.at(self.now);
-        if self.statuses.ends_at.is_some_and(|at| server_now >= at) {
-            self.next_end();
-            self.events.push(Event::StatusesChanged);
+        let server_now = host.view().server_now();
+        if self.ends_at.is_some_and(|at| server_now >= at) {
+            self.next_end(&host.view());
+            host.event(Event::StatusesChanged);
         }
-        if !self.statuses.served {
+        if !self.served {
             return;
         }
-        self.look_for_names_key();
-        self.read_statuses();
-        self.post_status();
+        host.look_for_names_key();
+        self.read_statuses(host);
+        self.post_status(host);
     }
 
     // -- Reading ------------------------------------------------------------
 
-    fn read_statuses(&mut self) {
-        let me = self.identity();
-        let (after, through) = match &mut self.statuses.reading {
+    fn read_statuses(&mut self, host: &mut PresenceHost<'_>) {
+        let me = host.view().identity();
+        let (after, through) = match &mut self.reading {
             reading @ Reading::Not => {
                 *reading = Reading::Own;
                 (before(&me), me.to_vec())
             }
-            Reading::Rest { after, at, asked } if !*asked && self.now_ms >= *at => {
+            Reading::Rest { after, at, asked } if !*asked && host.view().now_ms() >= *at => {
                 *asked = true;
                 (after.clone(), Vec::new())
             }
@@ -491,7 +498,6 @@ impl Engine {
                 && (through.is_empty() || k.as_bytes().as_slice() <= through.as_slice())
         };
         let mut held: Vec<PublicKey> = self
-            .statuses
             .rows
             .keys()
             .filter(within)
@@ -504,9 +510,9 @@ impl Engine {
             Some(last) if more => last.to_vec(),
             _ => through,
         };
-        let have = held.iter().map(|k| self.statuses.rows[k].tag.clone());
+        let have = held.iter().map(|k| self.rows[k].tag.clone());
         let have = have.collect();
-        self.request(
+        host.request(
             Pending::Statuses {
                 after: after.clone(),
                 through: through.clone(),
@@ -520,8 +526,9 @@ impl Engine {
         );
     }
 
-    pub(crate) fn statuses_read(
+    fn statuses_read(
         &mut self,
+        host: &mut PresenceHost<'_>,
         after: Vec<u8>,
         through: Vec<u8>,
         held: Vec<PublicKey>,
@@ -540,22 +547,20 @@ impl Engine {
                 .get(i / 8)
                 .is_some_and(|byte| byte >> (i % 8) & 1 == 1);
             if !kept && within(member) {
-                self.statuses.rows.remove(member);
+                self.rows.remove(member);
             }
         }
         for row in answer.rows {
-            self.take_status(row);
+            self.take_status(host, row);
         }
-        let first = matches!(self.statuses.reading, Reading::Own);
-        self.statuses.reading = if first {
-            let many = self
-                .community
-                .as_ref()
-                .is_some_and(|c| c.members.len() > MANY);
+        let first = matches!(self.reading, Reading::Own);
+        let view = host.view();
+        self.reading = if first {
+            let many = view.community().is_some_and(|c| c.members.len() > MANY);
             let wait = if many { random_below(SPREAD_MS) } else { 0 };
             Reading::Rest {
                 after: Vec::new(),
-                at: self.now_ms + wait,
+                at: view.now_ms() + wait,
                 asked: false,
             }
         } else if reached.is_empty() || reached <= after {
@@ -568,20 +573,21 @@ impl Engine {
             }
         };
         if first {
-            self.raise_wish();
-            self.own_settled(&self.identity());
+            self.raise_wish(&view);
+            let me = view.identity();
+            self.own_settled(&view, &me);
         }
-        self.next_end();
-        self.events.push(Event::StatusesChanged);
+        self.next_end(&view);
+        host.event(Event::StatusesChanged);
     }
 
     /// The server didn't give them.
-    pub(crate) fn statuses_refused(&mut self, code: ErrorCode) {
-        let first = matches!(self.statuses.reading, Reading::Own);
+    fn statuses_refused(&mut self, view: &PresenceView<'_>, code: ErrorCode) {
+        let first = matches!(self.reading, Reading::Own);
         match code {
             ErrorCode::Unavailable | ErrorCode::Internal => {
-                let at = self.now_ms + AGAIN_MS;
-                match &mut self.statuses.reading {
+                let at = view.now_ms() + AGAIN_MS;
+                match &mut self.reading {
                     // The rest brings this member's own too.
                     reading if first => {
                         *reading = Reading::Rest {
@@ -600,29 +606,29 @@ impl Engine {
                 }
             }
             // It keeps none.
-            _ => self.statuses.served = false,
+            _ => self.served = false,
         }
     }
 
     /// One changed.
-    pub(crate) fn status_changed(&mut self, row: pb::StatusRow) {
-        if self.statuses.used {
-            self.take_status(row);
-            self.next_end();
-            self.events.push(Event::StatusesChanged);
+    fn status_changed(&mut self, host: &mut PresenceHost<'_>, row: pb::StatusRow) {
+        if self.used {
+            self.take_status(host, row);
+            self.next_end(&host.view());
+            host.event(Event::StatusesChanged);
         }
     }
 
-    fn take_status(&mut self, row: pb::StatusRow) {
+    fn take_status(&mut self, host: &mut PresenceHost<'_>, row: pb::StatusRow) {
         let Ok(member) = PublicKey::from_bytes(&row.member) else {
             return;
         };
         let known = |c: &moose_core::community::Community| c.members.contains_key(&member);
-        if !self.community.as_ref().is_some_and(known) {
+        if !host.view().community().is_some_and(known) {
             return;
         }
         if row.sealed.len() != SEALED_BYTES || row.tag.len() > 32 {
-            self.statuses.rows.remove(&member);
+            self.rows.remove(&member);
             return;
         }
         let row = Row {
@@ -630,34 +636,40 @@ impl Engine {
             opened: None,
             sealed: row.sealed,
         };
-        self.statuses.rows.insert(member, row);
-        self.open_status(&member);
+        self.rows.insert(member, row);
+        self.open_status(host, &member);
     }
 
-    fn open_status(&mut self, member: &PublicKey) {
-        let (Some(c), Some(row)) = (&self.community, self.statuses.rows.get_mut(member)) else {
+    fn open_status(&mut self, host: &mut PresenceHost<'_>, member: &PublicKey) {
+        let Some(row) = self.rows.get_mut(member) else {
             return;
         };
-        let opened = status::open_signed(c, &self.names_keys, member, &row.sealed);
+        let opened = {
+            let view = host.view();
+            let Some(c) = view.community() else {
+                return;
+            };
+            status::open_signed(c, view.names_keys(), member, &row.sealed)
+        };
         let mut newer = false;
         if let Some((status, device)) = &opened {
-            let newest = self.statuses.newest.get(member);
+            let newest = self.newest.get(member);
             if newest.is_none_or(|(at, _)| *at < status.changed_at) {
                 let set = (status.changed_at, *device);
-                self.statuses.newest.insert(*member, set);
+                self.newest.insert(*member, set);
                 newer = true;
             }
         }
         row.opened = opened.map(|(status, _)| status);
         if newer {
-            self.keep(Keep::Soon);
+            host.keep(Keep::Soon);
         }
-        self.own_settled(member);
+        self.own_settled(&host.view(), member);
     }
 
     /// The newest one seen of each member, for the saved state.
-    pub(crate) fn statuses_seen(&self) -> Vec<pb::StatusSeen> {
-        let newest = self.statuses.newest.iter();
+    fn statuses_seen(&self) -> Vec<pb::StatusSeen> {
+        let newest = self.newest.iter();
         let seen = newest.map(|(member, (at, device))| pb::StatusSeen {
             member: member.to_vec(),
             changed_at: *at,
@@ -667,8 +679,8 @@ impl Engine {
     }
 
     /// Takes in what was saved of that, for whoever the log has now.
-    pub(crate) fn statuses_were_seen(&mut self, saved: &[pb::StatusSeen]) {
-        let Some(c) = &self.community else { return };
+    fn statuses_were_seen(&mut self, view: &PresenceView<'_>, saved: &[pb::StatusSeen]) {
+        let Some(c) = view.community() else { return };
         let seen = saved.iter().filter_map(|s| {
             let member = PublicKey::from_bytes(&s.member).ok()?;
             let device = PublicKey::from_bytes(&s.device).ok()?;
@@ -676,26 +688,25 @@ impl Engine {
             document.device(&device).ok()?;
             Some((member, (s.changed_at, device)))
         });
-        self.statuses.newest = seen.collect();
+        self.newest = seen.collect();
     }
 
     /// Where what is there of this member's own is what this device wants,
     /// whichever device posted it, it is this one's from here on.
-    fn own_settled(&mut self, member: &PublicKey) {
-        if *member != self.identity() {
+    fn own_settled(&mut self, view: &PresenceView<'_>, member: &PublicKey) {
+        if *member != view.identity() {
             return;
         }
-        let now = self.server_clock.at(self.now);
-        let s = &mut self.statuses;
-        if !s.own_known() {
+        let now = view.server_now();
+        if !self.own_known() {
             return;
         }
-        if s.outdated(member) {
+        if self.outdated(member) {
             return;
         }
-        let shown = s.there(member);
+        let shown = self.there(member);
         let shown = shown.map_or_else(Status::default, |s| settled(s, now));
-        let Some((wish, _)) = &mut s.wish else {
+        let Some((wish, _)) = &mut self.wish else {
             return;
         };
         let same = agrees(wish, &shown, now);
@@ -707,66 +718,70 @@ impl Engine {
             wanted.changed_at = wanted.changed_at.max(shown.chosen_at());
         }
         if same_words(&settled, &shown) {
-            s.owed = None;
+            self.owed = None;
         }
     }
 
-    fn reopen_statuses(&mut self) {
-        let shut = self.statuses.rows.iter();
-        let shut: Vec<PublicKey> = shut
+    fn reopen_statuses(&mut self, host: &mut PresenceHost<'_>) {
+        let shut: Vec<PublicKey> = self
+            .rows
+            .iter()
             .filter(|(_, row)| row.opened.is_none())
             .map(|(member, _)| *member)
             .collect();
         for member in &shut {
-            self.open_status(member);
+            self.open_status(host, member);
         }
         if !shut.is_empty() {
-            self.next_end();
-            self.events.push(Event::StatusesChanged);
+            self.next_end(&host.view());
+            host.event(Event::StatusesChanged);
         }
     }
 
     /// After an entry of the log: whoever is out has no status here, and one
     /// counts by the devices its member has now.
-    pub(crate) fn statuses_after(&mut self, entry: &pb::CommunityEntry) {
-        if self.statuses.rows.is_empty() && self.statuses.newest.is_empty() {
+    fn statuses_after(&mut self, host: &mut PresenceHost<'_>, entry: &pb::CommunityEntry) {
+        if self.rows.is_empty() && self.newest.is_empty() {
             return;
         }
-        let Some(c) = &self.community else { return };
-        match &entry.change {
-            Some(
-                Change::Kick(_) | Change::Ban(_) | Change::Leave(_) | Change::RotateIdentity(_),
-            ) => {
-                let members: BTreeSet<_> = c.members.keys().collect();
-                self.statuses.rows.retain(|k, _| members.contains(k));
-                self.statuses.newest.retain(|k, _| members.contains(k));
-            }
-            Some(Change::UpdateIdentity(_)) => {
-                let Ok(author) = PublicKey::from_bytes(&entry.author) else {
-                    return;
-                };
-                // Nor does one a device set that is gone outrank theirs.
-                let document = c.members.get(&author).map(|m| m.identity.document());
-                let newest = &mut self.statuses.newest;
-                if let (Some(document), Some((_, device))) = (document, newest.get(&author))
-                    && document.device(device).is_err()
-                {
-                    newest.remove(&author);
+        let opened = {
+            let view = host.view();
+            let Some(c) = view.community() else { return };
+            match &entry.change {
+                Some(
+                    Change::Kick(_) | Change::Ban(_) | Change::Leave(_) | Change::RotateIdentity(_),
+                ) => {
+                    let members: BTreeSet<_> = c.members.keys().collect();
+                    self.rows.retain(|k, _| members.contains(k));
+                    self.newest.retain(|k, _| members.contains(k));
+                    None
                 }
-                self.open_status(&author);
+                Some(Change::UpdateIdentity(_)) => {
+                    let Ok(author) = PublicKey::from_bytes(&entry.author) else {
+                        return;
+                    };
+                    // Nor does one a device set that is gone outrank theirs.
+                    let document = c.members.get(&author).map(|m| m.identity.document());
+                    let newest = &mut self.newest;
+                    if let (Some(document), Some((_, device))) = (document, newest.get(&author))
+                        && document.device(device).is_err()
+                    {
+                        newest.remove(&author);
+                    }
+                    Some(author)
+                }
+                _ => None,
             }
-            _ => {}
+        };
+        if let Some(author) = opened {
+            self.open_status(host, &author);
         }
     }
 
-    fn next_end(&mut self) {
-        let now = self.server_clock.at(self.now);
-        let opened = self
-            .statuses
-            .rows
-            .values()
-            .filter_map(|r| r.opened.as_ref());
-        self.statuses.ends_at = opened
+    fn next_end(&mut self, view: &PresenceView<'_>) {
+        let now = view.server_now();
+        let opened = self.rows.values().filter_map(|r| r.opened.as_ref());
+        self.ends_at = opened
             .flat_map(|s| [s.state_until, s.text_until])
             .filter(|&at| at > now)
             .min();
@@ -776,13 +791,13 @@ impl Engine {
 
     /// The status to post now, if any; within, `None` to take the one there
     /// away.
-    fn status_to_post(&self) -> Option<Option<Status>> {
-        let (s, me) = (&self.statuses, self.identity());
-        let ((wish, from), c) = (s.wish.as_ref()?, self.community.as_ref()?);
-        if !s.own_known() || *from == Source::Kept {
+    fn status_to_post(&self, view: &PresenceView<'_>) -> Option<Option<Status>> {
+        let me = view.identity();
+        let ((wish, from), c) = (self.wish.as_ref()?, view.community()?);
+        if !self.own_known() || *from == Source::Kept {
             return None;
         }
-        let row = s.rows.get(&me);
+        let row = self.rows.get(&me);
         let Some(wanted) = &wish.status else {
             return row.map(|_| None);
         };
@@ -792,25 +807,28 @@ impl Engine {
         }
         // The members don't know yet who this one is.
         let own = c.members.get(&me)?.identity.document();
-        if is_member_address(&own.address) && !s.introduced {
+        if is_member_address(&own.address) && !self.introduced {
             return None;
         }
-        self.newest_names_key_held()?;
-        if self.waits_for_key().is_some_and(|at| self.now_ms < at) {
+        view.newest_names_key_held()?;
+        if self
+            .waits_for_key(view)
+            .is_some_and(|at| view.now_ms() < at)
+        {
             return None;
         }
         // One older than others saw shows nobody anything, whatever it says:
         // a server restored from a backup has it.
-        let outdated = s.outdated(&me);
-        let reseals = !wish.hidden && (outdated || self.reseals());
-        let now = self.server_clock.at(self.now);
+        let outdated = self.outdated(&me);
+        let reseals = !wish.hidden && (outdated || self.reseals(view));
+        let now = view.server_now();
         let mut wanted = settled(wanted, now);
-        let there = s.there(&me);
+        let there = self.there(&me);
         let shown = there.map_or_else(Status::default, |s| settled(s, now));
         let words = same_words(&wanted, &shown);
         if wish.hidden {
             // Only what the person does shows them to be there.
-            if s.owed.is_none() || words && !outdated {
+            if self.owed.is_none() || words && !outdated {
                 return None;
             }
         } else if wish.automatic {
@@ -827,7 +845,7 @@ impl Engine {
         } else if agrees(wish, &shown, now) && !reseals {
             return None;
         }
-        let newest = s.newest.get(&me).map_or(0, |(at, _)| *at);
+        let newest = self.newest.get(&me).map_or(0, |(at, _)| *at);
         if there.is_some_and(|t| t.chosen_at() > wanted.changed_at) {
             // Another device's choice is newer; this one hears of it. What
             // changed by itself since the choice counts as of the choice.
@@ -842,38 +860,38 @@ impl Engine {
     /// Until when a status waits for the log's newest names key (ms). Past
     /// that it goes out under the newest this device holds, and again once
     /// the other comes.
-    fn waits_for_key(&self) -> Option<u64> {
-        Some(self.newest_missing.as_ref()?.until())
+    fn waits_for_key(&self, view: &PresenceView<'_>) -> Option<u64> {
+        Some(view.newest_missing()?.until())
     }
 
     /// Whether the server is to be told of appearing offline or not.
     fn hidden_to_post(&self) -> Option<bool> {
-        let hidden = self.statuses.wished_hidden()?;
-        (self.statuses.hidden != Some(hidden)).then_some(hidden)
+        let hidden = self.wished_hidden()?;
+        (self.hidden != Some(hidden)).then_some(hidden)
     }
 
-    fn post_status(&mut self) {
-        let s = &self.statuses;
-        if s.posting || self.now_ms < s.again_at || self.is_reading() {
+    fn post_status(&mut self, host: &mut PresenceHost<'_>) {
+        if self.posting || host.view().now_ms() < self.again_at || host.view().is_reading() {
             return;
         }
         let hidden = self.hidden_to_post();
         // Shown again only together with what is to be seen then.
-        if hidden == Some(false) && !s.own_known() {
+        if hidden == Some(false) && !self.own_known() {
             return;
         }
-        let due = hidden.is_some() || self.now_ms >= s.turn_at;
-        let due = due && self.now_ms >= s.rests_until;
-        let status = self.status_to_post().filter(|_| due);
+        let due = hidden.is_some() || host.view().now_ms() >= self.turn_at;
+        let due = due && host.view().now_ms() >= self.rests_until;
+        let status = self.status_to_post(&host.view()).filter(|_| due);
         if status.is_none() && hidden.is_none() {
             return;
         }
         let sealed = match &status {
             Some(Some(status)) => {
-                let (Some(c), Some(key)) = (&self.community, self.newest_names_key_held()) else {
+                let view = host.view();
+                let (Some(c), Some(key)) = (view.community(), view.newest_names_key_held()) else {
                     return;
                 };
-                status::seal(c, &key, &self.keys.device, status)
+                status::seal(c, &key, view.device_signing_key(), status)
             }
             Some(None) => Some(Vec::new()),
             None => None,
@@ -883,13 +901,13 @@ impl Engine {
             return;
         }
         if status.is_some() {
-            self.statuses.under_older = self.newest_missing.is_some();
-            self.statuses.count_post(self.now_ms);
+            self.under_older = host.view().newest_missing().is_some();
+            self.count_post(host.view().now_ms());
         }
-        let me = self.identity();
-        let replaces = self.statuses.rows.get(&me).map(|r| r.tag.clone());
-        self.statuses.posting = true;
-        self.request(
+        let me = host.view().identity();
+        let replaces = self.rows.get(&me).map(|r| r.tag.clone());
+        self.posting = true;
+        host.request(
             Pending::Status {
                 sealed: sealed.clone(),
                 hidden,
@@ -903,93 +921,246 @@ impl Engine {
     }
 
     /// The server took it, or says what is there instead.
+    fn status_kept(
+        &mut self,
+        host: &mut PresenceHost<'_>,
+        sealed: Option<Vec<u8>>,
+        hidden: Option<bool>,
+        answer: pb::StatusKept,
+    ) {
+        self.posting = false;
+        if hidden.is_some() {
+            self.hidden = hidden;
+        }
+        let Some(sent) = sealed else {
+            host.event(Event::StatusesChanged);
+            return;
+        };
+        if answer.taken {
+            self.owed = None;
+        }
+        let row = pb::StatusRow {
+            member: host.view().identity().to_vec(),
+            tag: answer.tag,
+            sealed: if answer.taken { sent } else { answer.sealed },
+        };
+        self.status_changed(host, row);
+    }
+
+    fn status_refused(&mut self, view: &PresenceView<'_>, code: ErrorCode) {
+        self.posting = false;
+        let wait = if code == ErrorCode::RateLimited {
+            LIMITED_MS
+        } else {
+            AGAIN_MS
+        };
+        self.again_at = view.now_ms() + wait;
+    }
+
+    /// A text of this member's own was seen here.
+    fn seen_from(&mut self, view: &PresenceView<'_>, sender: &PublicKey) {
+        if !self.introduced && *sender == view.identity() {
+            self.introduced = true;
+        }
+    }
+
+    /// When there is something to do next (ms).
+    fn statuses_wakeup(&self, view: &PresenceView<'_>) -> Option<u64> {
+        if !view.signed_in() || !view.member() || !self.used {
+            return None;
+        }
+        let ahead = view.server_now().cast_signed() - view.now().cast_signed();
+        let here = |at: u64| {
+            let at = at.saturating_add_signed(-ahead).saturating_mul(1_000);
+            view.waits_until(at)
+        };
+        let ends = self.ends_at.map(here);
+        if !self.served {
+            return ends;
+        }
+        let reads = match &self.reading {
+            Reading::Rest { at, asked, .. } if !asked => Some(*at),
+            _ => None,
+        };
+        let posts = (!self.posting && !view.is_reading())
+            .then(|| {
+                let hidden = self.hidden_to_post();
+                if hidden.is_some_and(|h| h || self.own_known()) {
+                    return Some(self.again_at);
+                }
+                self.status_to_post(view)
+                    .map(|_| self.again_at.max(self.turn_at).max(self.rests_until))
+            })
+            .flatten();
+        let key = self.waits_for_key(view).filter(|_| self.wish.is_some());
+        let renews = self.wish.as_ref().map(|(wish, _)| wish);
+        let renews = renews.filter(|w| w.automatic && !w.hidden);
+        let renews = renews.and_then(|_| {
+            let own = self.rows.get(&view.identity())?.opened.as_ref()?;
+            let from = own.state_until.checked_sub(AWAY_LEFT_SECONDS)?;
+            Some(here(from)).filter(|&at| at > view.now_ms())
+        });
+        ends.into_iter()
+            .chain(reads)
+            .chain(posts)
+            .chain(renews)
+            .chain(key.filter(|&at| at > view.now_ms()))
+            .min()
+    }
+}
+
+impl Engine {
+    // Status callbacks can enqueue requests and events. They do not pump or
+    // dispatch them, so they cannot enter Statuses while it is borrowed here;
+    // the app-facing calls that pump do so after it is put back.
+    fn with_statuses<T>(&mut self, f: impl FnOnce(&mut Statuses, &mut PresenceHost<'_>) -> T) -> T {
+        let mut statuses = std::mem::take(&mut self.statuses);
+        let result = f(&mut statuses, &mut PresenceHost::new(self));
+        self.statuses = statuses;
+        result
+    }
+
+    /// The app shows and sets statuses, so they are read, and the server is
+    /// told when it isn't known yet whether this member appears offline.
+    /// Call it before connecting.
+    pub fn use_statuses(&mut self) {
+        self.statuses.use_statuses();
+    }
+
+    /// What this member shows here, and where the app has it from. Before a
+    /// connection it may give what it kept, so that whoever appears offline
+    /// stays so; then, on every connection, what it read since signing in
+    /// there: until then nothing is posted, and nobody is shown again.
+    pub fn set_status(&mut self, wish: Wish, from: Source, now_ms: u64) {
+        self.with_statuses(|statuses, host| statuses.set_status(host, wish, from, now_ms));
+        self.pump();
+    }
+
+    /// Whether this device is used, in the space 0 of its account's home,
+    /// which tells the account's devices whether any is
+    /// ([`Event::AccountActivity`]).
+    pub fn set_idle(&mut self, idle: bool, now_ms: u64) {
+        self.with_statuses(|statuses, host| statuses.set_idle(host, idle, now_ms));
+        self.pump();
+    }
+
+    /// Whether this server keeps statuses; false before signing in.
+    pub fn statuses_served(&self) -> bool {
+        self.statuses.statuses_served()
+    }
+
+    /// Whether the server tells others this member is offline; `None`
+    /// before it said.
+    pub fn status_hidden(&self) -> Option<bool> {
+        self.statuses.status_hidden()
+    }
+
+    /// What `member` says of themselves now; `None` where they said
+    /// nothing, or nothing that counts.
+    pub fn status_of(&self, member: &PublicKey) -> Option<Status> {
+        self.statuses.status_of(&PresenceView::new(self), member)
+    }
+
+    /// What the server is told at sign-in.
+    pub(crate) fn hidden_said(&self) -> pb::Hidden {
+        self.statuses.hidden_said()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seem_offline(&mut self) {
+        self.statuses.seem_offline();
+    }
+
+    /// As right after signing in, before the app said whether they do.
+    #[cfg(test)]
+    pub(crate) fn seem_undecided(&mut self) {
+        self.with_statuses(|statuses, host| statuses.seem_undecided(&host.view()));
+    }
+
+    /// Whether this member appears offline; `None` while that isn't known
+    /// and still may be.
+    pub(crate) fn appears_offline(&self) -> Option<bool> {
+        self.statuses.appears_offline(&PresenceView::new(self))
+    }
+
+    /// When [`Engine::appears_offline`] stops waiting for the app (ms).
+    pub(crate) fn statuses_undecided_until(&self) -> Option<u64> {
+        self.statuses
+            .statuses_undecided_until(&PresenceView::new(self))
+    }
+
+    /// Signed in.
+    pub(crate) fn statuses_ready(&mut self, served: bool, hidden: bool) {
+        self.with_statuses(|statuses, host| statuses.statuses_ready(&host.view(), served, hidden));
+    }
+
+    /// Reads and posts what is due.
+    pub(crate) fn statuses_due(&mut self) {
+        self.with_statuses(|statuses, host| statuses.statuses_due(host));
+    }
+
+    pub(crate) fn statuses_read(
+        &mut self,
+        after: Vec<u8>,
+        through: Vec<u8>,
+        held: Vec<PublicKey>,
+        answer: pb::Statuses,
+    ) {
+        self.with_statuses(|statuses, host| {
+            statuses.statuses_read(host, after, through, held, answer)
+        });
+    }
+
+    /// The server didn't give them.
+    pub(crate) fn statuses_refused(&mut self, code: ErrorCode) {
+        self.with_statuses(|statuses, host| statuses.statuses_refused(&host.view(), code));
+    }
+
+    /// One changed.
+    pub(crate) fn status_changed(&mut self, row: pb::StatusRow) {
+        self.with_statuses(|statuses, host| statuses.status_changed(host, row));
+    }
+
+    /// The newest one seen of each member, for the saved state.
+    pub(crate) fn statuses_seen(&self) -> Vec<pb::StatusSeen> {
+        self.statuses.statuses_seen()
+    }
+
+    /// Takes in what was saved of that, for whoever the log has now.
+    pub(crate) fn statuses_were_seen(&mut self, saved: &[pb::StatusSeen]) {
+        self.with_statuses(|statuses, host| statuses.statuses_were_seen(&host.view(), saved));
+    }
+
+    /// After an entry of the log: whoever is out has no status here, and one
+    /// counts by the devices its member has now.
+    pub(crate) fn statuses_after(&mut self, entry: &pb::CommunityEntry) {
+        self.with_statuses(|statuses, host| statuses.statuses_after(host, entry));
+    }
+
+    /// The server took it, or says what is there instead.
     pub(crate) fn status_kept(
         &mut self,
         sealed: Option<Vec<u8>>,
         hidden: Option<bool>,
         answer: pb::StatusKept,
     ) {
-        self.statuses.posting = false;
-        if hidden.is_some() {
-            self.statuses.hidden = hidden;
-        }
-        let Some(sent) = sealed else {
-            self.events.push(Event::StatusesChanged);
-            return;
-        };
-        if answer.taken {
-            self.statuses.owed = None;
-        }
-        self.status_changed(pb::StatusRow {
-            member: self.identity().to_vec(),
-            tag: answer.tag,
-            sealed: if answer.taken { sent } else { answer.sealed },
-        });
+        self.with_statuses(|statuses, host| statuses.status_kept(host, sealed, hidden, answer));
     }
 
     pub(crate) fn status_refused(&mut self, code: ErrorCode) {
-        self.statuses.posting = false;
-        let wait = if code == ErrorCode::RateLimited {
-            LIMITED_MS
-        } else {
-            AGAIN_MS
-        };
-        self.statuses.again_at = self.now_ms + wait;
+        self.with_statuses(|statuses, host| statuses.status_refused(&host.view(), code));
     }
 
     /// A text of this member's own was seen here.
     pub(crate) fn seen_from(&mut self, sender: &PublicKey) {
-        if !self.statuses.introduced && *sender == self.identity() {
-            self.statuses.introduced = true;
-        }
+        self.with_statuses(|statuses, host| statuses.seen_from(&host.view(), sender));
     }
 
     /// When there is something to do next (ms).
     pub(crate) fn statuses_wakeup(&self) -> Option<u64> {
-        let s = &self.statuses;
-        if !self.signed_in || !self.member || !s.used {
-            return None;
-        }
-        let ahead = self.server_clock.at(self.now).cast_signed() - self.now.cast_signed();
-        let here = |at: u64| {
-            let at = at.saturating_add_signed(-ahead).saturating_mul(1_000);
-            self.waits_until(at)
-        };
-        let ends = s.ends_at.map(here);
-        if !s.served {
-            return ends;
-        }
-        let reads = match &s.reading {
-            Reading::Rest { at, asked, .. } if !asked => Some(*at),
-            _ => None,
-        };
-        let posts = (!s.posting && !self.is_reading())
-            .then(|| {
-                let hidden = self.hidden_to_post();
-                if hidden.is_some_and(|h| h || s.own_known()) {
-                    return Some(s.again_at);
-                }
-                self.status_to_post()
-                    .map(|_| s.again_at.max(s.turn_at).max(s.rests_until))
-            })
-            .flatten();
-        let key = self.waits_for_key().filter(|_| s.wish.is_some());
-        let renews = s.wish.as_ref().map(|(wish, _)| wish);
-        let renews = renews.filter(|w| w.automatic && !w.hidden);
-        let renews = renews.and_then(|_| {
-            let own = s.rows.get(&self.identity())?.opened.as_ref()?;
-            let from = own.state_until.checked_sub(AWAY_LEFT_SECONDS)?;
-            Some(here(from)).filter(|&at| at > self.now_ms)
-        });
-        ends.into_iter()
-            .chain(reads)
-            .chain(posts)
-            .chain(renews)
-            .chain(key.filter(|&at| at > self.now_ms))
-            .min()
+        self.statuses.statuses_wakeup(&PresenceView::new(self))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;

@@ -33,7 +33,7 @@ mod moderation;
 mod opened;
 mod own_changes;
 mod place;
-mod placement;
+mod presence;
 mod renewing;
 pub use renewing::RENEWED;
 mod restore;
@@ -41,7 +41,6 @@ mod restored;
 pub mod rich;
 mod sealed;
 mod split;
-mod status;
 mod taken_over;
 mod telling;
 mod timer;
@@ -52,10 +51,10 @@ mod unanswered;
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
 pub use catch_up::MAX_MEMBER_ENTRIES;
 pub use moose_core::status::Status;
+use presence::Statuses;
+pub use presence::{Source, Wish};
 pub use sealed::Signing;
 use sealed::{DeletionPlan, Pay, TextPlan};
-use status::Statuses;
-pub use status::{Source, Wish};
 use telling::Telling;
 pub use timer::{Lasting, ServerClock};
 
@@ -2208,7 +2207,7 @@ pub struct Engine {
     attestations: Attestations,
     away: AwayAnswers,
     /// The round trips the member devices shared, to place the hub by.
-    measured: placement::Measured,
+    measured: presence::Measured,
     /// This device's texts hubs took lately, newest last, at most
     /// `SENT_KEPT`: sent again if a split drops them.
     sent: VecDeque<SentText>,
@@ -2433,7 +2432,7 @@ impl Engine {
             told: told_keys::Told::default(),
             attestations: Attestations::default(),
             away: AwayAnswers::default(),
-            measured: placement::Measured::default(),
+            measured: presence::Measured::default(),
             sent: VecDeque::new(),
             hub_clears: false,
             max_file: 0,
@@ -3560,7 +3559,7 @@ impl Engine {
         engine.restore_unanswered(state.unanswered);
         engine.changes_landed = state.changes_landed.into_iter().collect();
         engine.names_lacked_since = Some(state.names_lacked_since_ms).filter(|&at| at != 0);
-        engine.measured = placement::Measured::restore(state.measurements, 0);
+        engine.measured = presence::Measured::restore(state.measurements, 0);
         engine.sent = state
             .sent
             .into_iter()

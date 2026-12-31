@@ -882,7 +882,7 @@ fn what_is_written_before_it_is_known_whether_one_appears_offline_waits_for_that
     let (mut r, _) = undecided();
     let drawn = r.e.bind_at;
     for _ in 0..3 {
-        assert_eq!(after(&mut r, crate::status::UNDECIDED_MS), []);
+        assert_eq!(after(&mut r, crate::presence::UNDECIDED_MS), []);
     }
     assert_eq!((r.e.appears_offline(), r.e.bind_at), (Some(false), drawn));
 
