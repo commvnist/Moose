@@ -31,11 +31,7 @@ pub fn agreement_key(public: &PublicKey) -> Option<[u8; KEY]> {
 
 /// Seals `plaintext` to `recipient` under `label`, or None when the key has
 /// no usable X25519 half.
-pub fn seal_to(
-    label: &[u8],
-    recipient: &PublicKey,
-    plaintext: &[u8],
-) -> Option<Vec<u8>> {
+pub fn seal_to(label: &[u8], recipient: &PublicKey, plaintext: &[u8]) -> Option<Vec<u8>> {
     Some(seal(label, &recipient.agreement_key()?, plaintext))
 }
 

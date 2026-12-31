@@ -19,8 +19,8 @@ use crate::decode_entry;
 
 use super::Outbox;
 use super::host::{OutboxHost, OutboxView};
-use crate::random_below;
 use crate::only_renews;
+use crate::random_below;
 
 /// Each app asked waits between these, so that mostly one writes.
 const LEAST_MS: u64 = 1_000;

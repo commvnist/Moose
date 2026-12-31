@@ -545,8 +545,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_stale_send_anyway_does_not_pump_queued_requests() {
-        let (mut r, _by, _mallory) = private();
+        let (mut r, _by, mallory) = private();
         let channel = r.channel;
+        r.write(&mallory, sight(channel, member(&mallory), true), None);
         let stale = r.e.opening(channel).unwrap().mark() ^ 1;
         let now = r.e.now_ms();
         let ask = Request::GetEntries(pb::GetEntries {

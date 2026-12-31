@@ -305,7 +305,8 @@ impl Engine {
     }
 
     pub fn send_anyway(&mut self, channel: Id, mark: u64, now_ms: u64) {
-        let changed = self.with_groups(|groups, host| groups.send_anyway(host, channel, mark, now_ms));
+        let changed =
+            self.with_groups(|groups, host| groups.send_anyway(host, channel, mark, now_ms));
         if changed {
             self.pump();
         }

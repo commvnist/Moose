@@ -1,10 +1,8 @@
 use super::*;
 
-use moose_identity::address::{Address, Host};
 use moose_crypto::keys::Purpose;
-use moose_identity::identity::{
-    self, DocumentContent, RecoveryKey, sign_document, sign_rotation,
-};
+use moose_identity::address::{Address, Host};
+use moose_identity::identity::{self, DocumentContent, RecoveryKey, sign_document, sign_rotation};
 use moose_log::community::{
     Applied, EntryError, FAILOVER_AFTER_SECONDS, Id, check_lengths, invite_code_hash, open_entry,
     sign_entry, sign_entry_with, sign_reachability,
@@ -243,7 +241,6 @@ fn time_out(member: &Person, until: u64) -> PbChange {
         ..Default::default()
     })
 }
-
 
 const KEY: NamesKey = [3; 32];
 
@@ -906,8 +903,7 @@ fn an_invites_preview_leads_from_the_newest_key_to_a_name_sealed_under_an_older_
     n.take(entry);
     let sealed = n.log.state.sealed_name.clone();
     let mut keys = vec![n.key];
-    let shown =
-        |n: &Named, key: &NamesKey| open_name(key, &sealed, &n.log.state.steps_to_name());
+    let shown = |n: &Named, key: &NamesKey| open_name(key, &sealed, &n.log.state.steps_to_name());
     assert!(n.log.state.steps_to_name().is_empty());
     assert_eq!(shown(&n, &n.key).as_deref(), Some("Friends"));
     for i in 0..3 {

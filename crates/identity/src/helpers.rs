@@ -328,11 +328,7 @@ pub fn open_answer(
     slot: u8,
     sealed: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, HelperError> {
-    opened(
-        &bound(ANSWER, address, id, slot),
-        own,
-        sealed,
-    )
+    opened(&bound(ANSWER, address, id, slot), own, sealed)
 }
 
 /// Seals the helper's share, as the home keeps it in `sealed`, to the `key`
@@ -349,11 +345,7 @@ pub fn pass_on(
     tie: &[u8; 32],
     key: &[u8; 32],
 ) -> Result<Vec<u8>, HelperError> {
-    let share = opened(
-        &bound(SHARE, address, id, slot),
-        own,
-        sealed,
-    )?;
+    let share = opened(&bound(SHARE, address, id, slot), own, sealed)?;
     let mut plain = Zeroizing::new([0u8; 64]);
     plain[..32].copy_from_slice(share.as_ref());
     plain[32..].copy_from_slice(owner.as_bytes());

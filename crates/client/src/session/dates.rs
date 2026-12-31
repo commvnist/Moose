@@ -99,7 +99,6 @@ impl RequestDates {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -208,7 +208,8 @@ pub fn told<'a>(
         let Some((i, link)) = picks.get(named.as_slice()) else {
             continue;
         };
-        let (Some(at), Some(key)) = (i.checked_sub(first), sealed_box::agreement_key(device)) else {
+        let (Some(at), Some(key)) = (i.checked_sub(first), sealed_box::agreement_key(device))
+        else {
             continue;
         };
         let (secret, by) = secrets.entry(at).or_insert_with(|| {
