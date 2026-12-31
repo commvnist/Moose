@@ -369,6 +369,8 @@ const fileSet = new Set(files);
 const edges = [];
 const unresolved = [];
 const importsByFile = new Map();
+const rawImportsByFile = new Map();
+const textByFile = new Map();
 
 function resolveLocal(from, spec) {
   if (!spec.startsWith(".") && !spec.startsWith("/")) return null;
@@ -392,8 +394,11 @@ function resolveLocal(from, spec) {
 
 for (const file of files) {
   const text = readFileSync(resolve(SRC, file), "utf8");
+  textByFile.set(file, text);
+  const rawImports = scanImports(text);
+  rawImportsByFile.set(file, rawImports);
   const list = [];
-  for (const imp of scanImports(text)) {
+  for (const imp of rawImports) {
     const target = resolveLocal(file, imp.spec);
     if (target === false) {
       unresolved.push(`${file}:${imp.line} imports "${imp.spec}", which does not resolve`);
@@ -503,13 +508,245 @@ function cyclePath(component) {
   return found ?? component.slice(0, 2).concat(component[0]);
 }
 
+
+// Phase 1 ratchets: each pins today's exact count; a rise or a stale entry
+// fails, so later work must shrink the numbers deliberately.
+const PINS = {
+  "worker": {
+    "lines": 20094,
+    "let": 121,
+    "var": 0,
+    "Map": 48,
+    "Set": 30,
+    "asUnknownAs": 20
+  },
+  "platformGlobals": {
+    "desktop.ts": 2,
+    "finger.ts": 2,
+    "log/opened.ts": 2,
+    "phoneCall.ts": 2,
+    "phoneMove.ts": 6,
+    "phonePasskey.ts": 2,
+    "phonePush.ts": 2
+  },
+  "vitePackaged": {
+    "offline.ts": 3,
+    "shared/disk.ts": 1,
+    "shared/ways.ts": 1
+  },
+  "bridgeImports": {
+    "App.tsx -> appServers.ts": 1,
+    "App.tsx -> log/opened.ts": 1,
+    "App.tsx -> system.ts": 1,
+    "MachineNotices.tsx -> log/opened.ts": 1,
+    "Setup.tsx -> log/opened.ts": 1,
+    "call.ts -> offline.ts": 1,
+    "calls/live.ts -> phoneCall.ts": 1,
+    "client.ts -> offline.ts": 1,
+    "client.ts -> system.ts": 1,
+    "desktop.ts -> appServers.ts": 1,
+    "deviceLock.tsx -> system.ts": 1,
+    "fetched.ts -> offline.ts": 1,
+    "log/Files.tsx -> log/opened.ts": 1,
+    "log/MessageRow.tsx -> log/opened.ts": 1,
+    "log/Viewer.tsx -> log/opened.ts": 1,
+    "main.tsx -> offline.ts": 1,
+    "notify.tsx -> phonePush.ts": 1,
+    "passkey.ts -> phonePasskey.ts": 1,
+    "phonePush.ts -> shared/disk.ts": 1,
+    "shared/moveTries.ts -> shared/disk.ts": 1,
+    "shared/store.ts -> shared/disk.ts": 1,
+    "shared/store.ts -> shared/ways.ts": 1,
+    "shared/ways.ts -> shared/disk.ts": 1,
+    "system.ts -> shared/disk.ts": 1,
+    "typedName.ts -> shared/disk.ts": 1,
+    "worker.ts -> shared/disk.ts": 1,
+    "worker.ts -> shared/ways.ts": 1,
+    "worker/files.ts -> shared/ways.ts": 1,
+    "worker/storage.ts -> shared/disk.ts": 1,
+    "worker/transport.ts -> shared/ways.ts": 1
+  },
+  "platformReads": {
+    "App.tsx": 2,
+    "HelpFromFriends.tsx": 1,
+    "HomeScreen.tsx": 1,
+    "Passkeys.tsx": 1,
+    "PlaceMenu.tsx": 1,
+    "Privacy.tsx": 2,
+    "Settings.tsx": 2,
+    "Setup.tsx": 1,
+    "WayIn.tsx": 1,
+    "client.ts": 1,
+    "deviceLock.tsx": 2,
+    "devices.tsx": 2,
+    "keep.ts": 2,
+    "noPasskeys.ts": 1,
+    "notify.tsx": 1,
+    "passkey.ts": 1,
+    "system.ts": 2,
+    "typedName.ts": 3,
+    "ui/Scanner.tsx": 3
+  },
+  "uiImports": {
+    "ui/Avatar.tsx -> session.ts": 1,
+    "ui/MoveTo.tsx -> client.ts": 1,
+    "ui/Notice.tsx -> shared/protocol.ts": 1,
+    "ui/Scanner.tsx -> platform/index.ts": 1,
+    "ui/Scanner.tsx -> wasm": 1,
+    "ui/listsHere.ts -> shared/protocol.ts": 1,
+    "ui/listsHere.ts -> session.ts": 1,
+    "ui/webhookLinks.ts -> client.ts": 1,
+    "ui/webhookLinks.ts -> shared/protocol.ts": 1
+  }
+};
+
+const WORKER_FILE = "worker.ts";
+const PLATFORM_READ_FIELDS = new Set(["name", "inApp", "inPhoneApp", "packaged"]);
+const BRIDGE_MODULES = new Set([
+  "appServers.ts", "desktop.ts", "finger.ts", "phoneCall.ts", "phoneMove.ts",
+  "phonePasskey.ts", "phonePush.ts", "system.ts", "log/opened.ts", "offline.ts",
+  "shared/disk.ts", "shared/ways.ts",
+]);
+
+function workerCounts(text) {
+  const tokens = lex(text);
+  const lines = text.split("\n").length - (text.endsWith("\n") ? 1 : 0);
+  const counts = { lines, let: 0, var: 0, Map: 0, Set: 0, asUnknownAs: (text.match(/\bas\s+unknown\s+as\b/g) ?? []).length };
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type === "punct" && tok.value === "{") { depth++; continue; }
+    if (tok.type === "punct" && tok.value === "}") { depth = Math.max(0, depth - 1); continue; }
+    if (depth === 0 && tok.type === "id" && ["let", "var", "Map", "Set"].includes(tok.value)) {
+      counts[tok.value]++;
+    }
+  }
+  return counts;
+}
+
+function platformCounts(file, text) {
+  if (file.startsWith("platform/")) return null;
+  const tokens = lex(text);
+  const globals = [];
+  const vite = [];
+  const reads = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type === "id" && /^moose[A-Z]/.test(tok.value)) globals.push(tok.value);
+    if (tok.type === "id" && tok.value === "VITE_MOOSE_PACKAGED") vite.push(tok.value);
+    if (tok.type === "id" && tok.value === "platform") {
+      let j = i + 1;
+      if (tokens[j]?.type === "punct" && tokens[j].value === "?") j++;
+      if (tokens[j]?.type === "punct" && tokens[j].value === "."
+        && tokens[j + 1]?.type === "id" && PLATFORM_READ_FIELDS.has(tokens[j + 1].value)) {
+        reads.push(tokens[j + 1].value);
+      }
+    }
+    if (tok.type === "punct" && tok.value === "=" && tokens[i + 1]?.type === "id"
+      && tokens[i + 1].value === "platform" && tokens[i - 1]?.type === "punct" && tokens[i - 1].value === "}") {
+      let depth = 0;
+      let open = -1;
+      for (let j = i - 1; j >= 0; j--) {
+        if (tokens[j].type === "punct" && tokens[j].value === "}") depth++;
+        if (tokens[j].type === "punct" && tokens[j].value === "{" && --depth === 0) { open = j; break; }
+      }
+      if (open >= 0) {
+        for (let j = open + 1; j < i - 1; j++) {
+          if (tokens[j].type === "id" && PLATFORM_READ_FIELDS.has(tokens[j].value)) reads.push(tokens[j].value);
+        }
+      }
+    }
+  }
+  return { globals, vite, reads };
+}
+
+function uiImportTarget(file, imp) {
+  const target = resolveLocal(file, imp.spec);
+  if (target === false) return null;
+  if (target === "client.ts" || target === "session.ts") return target;
+  if (target === "shared/protocol.ts" || (target && target.startsWith("shared/protocol/"))) return target;
+  if (target && target.startsWith("platform/")) return target;
+  if (target && target.startsWith("wasm/")) return target;
+  if (/(?:^|\/)wasm\//.test(imp.spec) || imp.spec.includes("/wasm/")) return "wasm";
+  return null;
+}
+
+const actualPins = {
+  worker: workerCounts(textByFile.get(WORKER_FILE)),
+  platformGlobals: {},
+  vitePackaged: {},
+  bridgeImports: {},
+  platformReads: {},
+  uiImports: {},
+};
+for (const file of files) {
+  const platform = platformCounts(file, textByFile.get(file));
+  if (platform) {
+    if (platform.globals.length) actualPins.platformGlobals[file] = platform.globals.length;
+    if (platform.vite.length) actualPins.vitePackaged[file] = platform.vite.length;
+    if (platform.reads.length) actualPins.platformReads[file] = platform.reads.length;
+  }
+}
+for (const edge of edges) {
+  if (!edge.from.startsWith("platform/") && BRIDGE_MODULES.has(edge.to)) {
+    const key = `${edge.from} -> ${edge.to}`;
+    actualPins.bridgeImports[key] = (actualPins.bridgeImports[key] ?? 0) + 1;
+  }
+  if (edge.from.startsWith("worker/") && edge.to === "worker.ts") {
+    violations.push(`${edge.from}:${edge.line} imports worker.ts; worker services must not import the router`);
+  }
+}
+for (const file of files) {
+  if (!file.startsWith("ui/")) continue;
+  for (const imp of rawImportsByFile.get(file)) {
+    const target = uiImportTarget(file, imp);
+    if (!target) continue;
+    const key = `${file} -> ${target}`;
+    actualPins.uiImports[key] = (actualPins.uiImports[key] ?? 0) + 1;
+  }
+}
+if (process.argv.includes("--print-pins")) {
+  console.log(JSON.stringify(actualPins, null, 2));
+  process.exit(0);
+}
+
+const pinProblems = [];
+function pinMap(label, actual, expected) {
+  for (const [key, count] of Object.entries(actual)) {
+    const want = expected[key];
+    if (want === undefined) pinProblems.push(`${label}: new entry ${key} (${count}); the count may not rise`);
+    else if (count > want) pinProblems.push(`${label}: ${key} rose from ${want} to ${count}`);
+  }
+  for (const [key, want] of Object.entries(expected)) {
+    const count = actual[key] ?? 0;
+    if (count < want) pinProblems.push(`${label}: stale entry ${key} (pinned ${want}, now ${count}); shrink the pin`);
+  }
+}
+if (!PINS.worker) {
+  pinProblems.push("worker.ts pins are missing");
+} else {
+  for (const key of ["lines", "let", "var", "Map", "Set", "asUnknownAs"]) {
+    if (actualPins.worker[key] !== PINS.worker[key]) {
+      pinProblems.push(`worker.ts ${key}: pinned ${PINS.worker[key]}, now ${actualPins.worker[key]}`);
+    }
+  }
+  pinMap("platform moose* globals", actualPins.platformGlobals, PINS.platformGlobals ?? {});
+  pinMap("VITE_MOOSE_PACKAGED", actualPins.vitePackaged, PINS.vitePackaged ?? {});
+  pinMap("platform bridge imports", actualPins.bridgeImports, PINS.bridgeImports ?? {});
+  pinMap("platform field reads", actualPins.platformReads, PINS.platformReads ?? {});
+  pinMap("ui imports", actualPins.uiImports, PINS.uiImports ?? {});
+}
 const failed = violations.length > 0 || unresolved.length > 0 || newCycles.length > 0
-  || staleExceptions.length > 0 || staleCycles.length > 0;
+  || staleExceptions.length > 0 || staleCycles.length > 0 || pinProblems.length > 0;
 if (failed) {
   const lines = [];
   if (unresolved.length) {
     lines.push("Unresolved relative imports:");
     for (const line of unresolved) lines.push(`  ${line}`);
+  }
+  if (pinProblems.length) {
+    lines.push("Ratchets rose or went stale:");
+    for (const line of pinProblems) lines.push(`  ${line}`);
   }
   if (staleExceptions.length) {
     lines.push("Stale LAYER_EXCEPTIONS entries (the edge or violation is gone; remove them):");

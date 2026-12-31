@@ -283,6 +283,117 @@ function methodsIn(text) {
 }
 const libText = stripTestModules(cleanRust(readFileSync(resolve(SRC, "lib.rs"), "utf8")));
 for (const name of methodsIn(libText)) libMethods.add(name);
+// Phase 1 ratchets: exact counts today; a rise or a stale entry fails.
+const PINS = {
+  "engineMethods": {
+    "call.rs": 20,
+    "divergence.rs": 110,
+    "groups.rs": 64,
+    "history.rs": 45,
+    "messages.rs": 16,
+    "names.rs": 98,
+    "outbox.rs": 46,
+    "presence.rs": 25,
+    "requests.rs": 75,
+    "session.rs": 79,
+    "lib.rs": 305
+  },
+  "hostMembers": {
+    "call": {
+      "members": 18,
+      "swapBack": 0
+    },
+    "divergence": {
+      "members": 79,
+      "swapBack": 23
+    },
+    "groups": {
+      "members": 77,
+      "swapBack": 6
+    },
+    "history": {
+      "members": 39,
+      "swapBack": 6
+    },
+    "messages": {
+      "members": 29,
+      "swapBack": 0
+    },
+    "names": {
+      "members": 72,
+      "swapBack": 7
+    },
+    "outbox": {
+      "members": 45,
+      "swapBack": 0
+    },
+    "presence": {
+      "members": 23,
+      "swapBack": 0
+    },
+    "requests": {
+      "members": 46,
+      "swapBack": 11
+    },
+    "session": {
+      "members": 60,
+      "swapBack": 31
+    },
+    "group_names": {
+      "members": 0,
+      "swapBack": 0
+    },
+    "restore": {
+      "members": 0,
+      "swapBack": 0
+    }
+  }
+};
+const actualPins = { engineMethods: {}, hostMembers: {} };
+for (const [file, cleaned] of cleanedByFile) {
+  const count = methodsIn(cleaned).length;
+  if (count) actualPins.engineMethods[file] = count;
+}
+if (methodsIn(libText).length) actualPins.engineMethods["lib.rs"] = methodsIn(libText).length;
+for (const [file, cleaned] of cleanedByFile) {
+  if (!file.endsWith("/host.rs")) continue;
+  const top = file.slice(0, file.indexOf("/"));
+  const members = (cleaned.match(/\bfn\s+[a-z_][a-z0-9_]*\s*[(<]/g) ?? []).length;
+  const swapBack = (cleaned.match(/\bwith_state\s*\(/g) ?? []).length;
+  actualPins.hostMembers[top] = { members, swapBack };
+}
+for (const module of modules) {
+  if (!actualPins.hostMembers[module]) actualPins.hostMembers[module] = { members: 0, swapBack: 0 };
+}
+if (process.argv.includes("--print-pins")) {
+  console.log(JSON.stringify(actualPins, null, 2));
+  process.exit(0);
+}
+const pinProblems = [];
+if (!PINS.engineMethods) {
+  pinProblems.push("client pins are missing");
+} else {
+  for (const [file, count] of Object.entries(actualPins.engineMethods)) {
+    const want = PINS.engineMethods[file];
+    if (want === undefined) pinProblems.push(`engine methods: new file ${file} (${count}); the count may not rise`);
+    else if (count > want) pinProblems.push(`engine methods: ${file} rose from ${want} to ${count}`);
+  }
+  for (const [file, want] of Object.entries(PINS.engineMethods)) {
+    const count = actualPins.engineMethods[file] ?? 0;
+    if (count < want) pinProblems.push(`engine methods: stale entry ${file} (pinned ${want}, now ${count}); shrink the pin`);
+  }
+  for (const [module, actual] of Object.entries(actualPins.hostMembers)) {
+    const want = PINS.hostMembers[module];
+    if (!want) { pinProblems.push(`host members: new module ${module}`); continue; }
+    for (const key of ["members", "swapBack"]) {
+      if (actual[key] > want[key]) pinProblems.push(`host members: ${module}.${key} rose from ${want[key]} to ${actual[key]}`);
+      else if (actual[key] < want[key]) pinProblems.push(`host members: stale entry ${module}.${key} (pinned ${want[key]}, now ${actual[key]}); shrink the pin`);
+    }
+  }
+  for (const module of Object.keys(PINS.hostMembers)) {
+    if (!actualPins.hostMembers[module]) pinProblems.push(`host members: stale module ${module}`);
+  }
+}
 for (const [file, cleaned] of cleanedByFile) {
   const top = file.includes("/") ? file.slice(0, file.indexOf("/")) : file.replace(/\.rs$/, "");
   for (const name of methodsIn(cleaned)) {
@@ -368,7 +479,10 @@ for (const [key, entry] of ALLOWED) {
   }
 }
 
-if (violations.length || stale.length || duplicateMethods.length) {
+if (violations.length || stale.length || duplicateMethods.length || pinProblems.length) {
+  if (pinProblems.length) {
+    console.error(`Client ratchets rose or went stale:\n${pinProblems.map((p) => `  ${p}`).join("\n")}`);
+  }
   if (duplicateMethods.length) {
     console.error(`Engine methods defined in more than one module are ambiguous; rename or move one:\n${duplicateMethods.join("\n")}`);
   }
