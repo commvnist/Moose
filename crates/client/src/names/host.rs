@@ -6,22 +6,18 @@ use moose_proto::v1::{Signed, community_entry::Change};
 
 use super::Names;
 use crate::requests::unanswered::Asked;
-use crate::{Channel, Effect, Engine, Event, Fact, Id, Keep, Keys, Pending, Slot};
+use crate::{Channel, Engine, Event, Id, Keep, Keys, Pending, Slot};
 
 /// Engine's synchronous inputs and effects for the names state: names keys
 /// held, made and told, the leaving schedule, lost-key state, member profiles
 /// and bindings, and names read from the log.
 pub(crate) struct NamesHost<'a> {
     pub(super) engine: &'a mut Engine,
-    pub(super) effects: Vec<Effect>,
 }
 
 impl<'a> NamesHost<'a> {
     pub(super) fn new(engine: &'a mut Engine) -> Self {
-        Self {
-            engine,
-            effects: Vec::new(),
-        }
+        Self { engine }
     }
 
     /// The engine's inputs alone, for calls that change nothing.
@@ -151,7 +147,7 @@ impl<'a> NamesHost<'a> {
     }
 
     pub(super) fn reopen_statuses(&mut self) {
-        self.effects.push(Effect::Publish(Fact::ReopenStatuses));
+        self.engine.statuses.reopen();
     }
 
     pub(super) fn carry_names_key(&mut self, key: moose_core::names::NamesKey) {

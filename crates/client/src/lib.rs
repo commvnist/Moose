@@ -1711,67 +1711,6 @@ pub(crate) type Channel = messages::channel::ChannelMessages;
 pub(crate) type ChannelKeys = groups::ChannelKeys;
 pub(crate) use messages::{FirstOpening, first_opening};
 
-/// The id of a request in flight.
-pub(crate) type RequestId = u64;
-
-/// A decision a module makes that changes something outside its own state.
-/// The coordinator applies these in the order returned.
-#[allow(dead_code, clippy::large_enum_variant)]
-pub(crate) enum Effect {
-    Send(Request, Pending),
-    Cancel(RequestId),
-    Tell(Event),
-    Publish(Fact),
-    Keep(Keep),
-}
-
-/// Something one module knows that another may need to react to. The
-/// coordinator delivers each where it stands among the effects.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Fact {
-    /// A names key opened old names; statuses that were unreadable may open.
-    ReopenStatuses,
-}
-
-/// What a module may read while changing its own state: time, this device's
-/// keys and the community as this engine knows it.
-#[allow(dead_code)]
-pub(crate) struct Context<'a> {
-    now: u64,
-    now_ms: u64,
-    clock_ms: u64,
-    keys: &'a Keys,
-    device: &'a Device,
-    community: Option<&'a Community>,
-}
-
-#[allow(dead_code)]
-impl<'a> Context<'a> {
-    pub(crate) fn now(&self) -> u64 {
-        self.now
-    }
-
-    pub(crate) fn now_ms(&self) -> u64 {
-        self.now_ms
-    }
-
-    pub(crate) fn clock_ms(&self) -> u64 {
-        self.clock_ms
-    }
-
-    pub(crate) fn keys(&self) -> &'a Keys {
-        self.keys
-    }
-
-    pub(crate) fn device(&self) -> &'a Device {
-        self.device
-    }
-
-    pub(crate) fn community(&self) -> Option<&'a Community> {
-        self.community
-    }
-}
-
 /// What signing in waits for where the server forms its groups the other way
 /// now ([`Engine::settle_before_switch`]).
 pub struct Engine {
@@ -1917,34 +1856,6 @@ impl Engine {
             events: Vec::new(),
             log_moved: false,
         })
-    }
-
-    /// What a module may read while changing its own state.
-    #[allow(dead_code)]
-    pub(crate) fn context(&self) -> Context<'_> {
-        Context {
-            now: self.now,
-            now_ms: self.now_ms,
-            clock_ms: self.clock_ms(),
-            keys: &self.keys,
-            device: &self.device,
-            community: self.community.as_ref(),
-        }
-    }
-
-    /// Applies effects in the order returned.
-    pub(crate) fn apply(&mut self, effects: Vec<Effect>) {
-        for effect in effects {
-            match effect {
-                Effect::Send(request, pending) => self.request(pending, request),
-                Effect::Cancel(id) => {
-                    self.take_inflight_request(id);
-                }
-                Effect::Tell(event) => self.events.push(event),
-                Effect::Publish(Fact::ReopenStatuses) => self.statuses.reopen(),
-                Effect::Keep(what) => self.keep(what),
-            }
-        }
     }
 
     // -- Placement ------------------------------------------------------------
@@ -9795,30 +9706,6 @@ mod replies_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn effects_apply_in_the_order_returned() {
-        let mut e = engine();
-        e.apply(vec![
-            Effect::Tell(Event::StatusesChanged),
-            Effect::Tell(Event::SignedIn { member: false }),
-            Effect::Keep(Keep::Soon),
-        ]);
-        let (_, events) = e.take();
-        assert_eq!(
-            events,
-            [Event::StatusesChanged, Event::SignedIn { member: false }]
-        );
-        assert_eq!(e.take_keep(), Keep::Soon);
-    }
-
-    #[test]
-    fn a_fact_published_while_applying_reaches_subscribers_before_apply_returns() {
-        let mut e = engine();
-        assert!(!e.statuses.is_reopened());
-        e.apply(vec![Effect::Publish(Fact::ReopenStatuses)]);
-        assert!(e.statuses.is_reopened());
-    }
 
     #[test]
     fn a_names_key_has_reopened_the_statuses_by_the_time_it_is_taken() {

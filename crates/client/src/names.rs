@@ -420,14 +420,8 @@ impl Names {
 impl Engine {
     fn with_names<T>(&mut self, f: impl FnOnce(&mut Names, &mut NamesHost<'_>) -> T) -> T {
         let mut names = std::mem::take(&mut self.names);
-        let (result, effects) = {
-            let mut host = NamesHost::new(self);
-            let result = f(&mut names, &mut host);
-            let effects = std::mem::take(&mut host.effects);
-            (result, effects)
-        };
+        let result = f(&mut names, &mut NamesHost::new(self));
         self.names = names;
-        self.apply(effects);
         result
     }
 
