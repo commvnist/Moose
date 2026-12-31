@@ -845,7 +845,8 @@ test("a connection that is back before its loss was noticed has the server asked
     await until(() => !!go);
     f.r.connected();
     go!(null);
-    await until(() => f.posts().length === 2 && f.more() === null);
+    // `more` is null before the server's count is in: it is read from the store after.
+    await until(() => f.posts().length === 2 && f.more() === null && f.posts().some(([id, replies]: number[]) => id === 1 && replies === 400));
     return { thread, forum: [f.posts(), f.more()] };
   });
   expect(seen).toEqual({ thread: [300, "more"], forum: [[[1, 400], [900, 0]], null] });
