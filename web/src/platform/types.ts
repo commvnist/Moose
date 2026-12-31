@@ -56,6 +56,10 @@ export interface Platform extends PlatformEnvironment {
   /// Whether this device is a phone-like layout, for picture memory.
   phoneLayout(): boolean;
 
+  /// Whether the primary pointer is a touch screen with no hover, for the
+  /// short phone idleness rule. Never true on the desktop app.
+  phonePointer(): boolean;
+
   /// The Android app's own window about updates, where it has one.
   readonly updates: { open(): void } | null;
   readonly finger: FingerBridge | null;

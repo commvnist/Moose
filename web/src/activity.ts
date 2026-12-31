@@ -31,7 +31,7 @@ export function isIdle({ phone, visible, inCall, since, system }: Use): boolean 
 /// Tells the worker each time this device comes into use or is left. Returns
 /// the function that stops it.
 export function watchUse(client: Client, inCall: () => boolean): () => void {
-  const phone = platform.phoneLayout();
+  const phone = platform.phonePointer();
   let last = Date.now();
   let told = false;
   const look = async () => {

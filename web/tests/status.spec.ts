@@ -414,6 +414,25 @@ async function shot(page: Page, name: string) {
   }
 }
 
+test("an Android user agent with a fine pointer and hover is not a phone for idleness", async ({ page }) => {
+  await page.clock.install();
+  await page.addInitScript(() => {
+    Object.defineProperty(Navigator.prototype, "userAgent", {
+      get: () => "Mozilla/5.0 (Linux; Android 15; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36",
+    });
+    const real = window.matchMedia.bind(window);
+    window.matchMedia = ((query: string) => {
+      if (query !== "(pointer: coarse) and (hover: none)") return real(query);
+      return { media: query, matches: false, onchange: null, addListener() {}, removeListener() {},
+        addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false } as MediaQueryList;
+    }) as typeof window.matchMedia;
+  });
+  await open(page, screen());
+  await expect(page.locator(".app")).toBeVisible();
+  await page.clock.runFor(11 * 60_000);
+  await expect.poll(() => asked(page, "idle")).toEqual({ op: "idle", idle: true });
+});
+
 test("a member shows their state and message, on the list and on their card", async ({ page }) => {
   await open(page, screen());
   const list = page.getByRole("complementary", { name: /^Members/ });

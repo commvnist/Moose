@@ -10,7 +10,14 @@ export function webBadge(count: number): void {
 }
 
 export function phoneLayout(): boolean {
-  return /Android|Mobi/.test(navigator.userAgent) || matchMedia("(pointer: coarse) and (hover: none)").matches;
+  return /Android|Mobi/.test(navigator.userAgent) || phonePointer();
+}
+
+/// Whether the primary pointer is a touch screen with no hover. Idleness uses
+/// this alone, so an Android user agent with a fine pointer still counts as a
+/// computer; layout still uses [`phoneLayout`].
+export function phonePointer(): boolean {
+  return matchMedia("(pointer: coarse) and (hover: none)").matches;
 }
 
 export function browser(env: PlatformEnvironment): Platform {
@@ -31,6 +38,7 @@ export function browser(env: PlatformEnvironment): Platform {
     canCheckDisk: false,
     freeSpace: async () => null,
     phoneLayout,
+    phonePointer,
     updates: null,
     finger: null,
     passkey: null,

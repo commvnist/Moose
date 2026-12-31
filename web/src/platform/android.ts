@@ -8,7 +8,7 @@ import { phonePasskey } from "../phonePasskey";
 import { phonePush } from "../phonePush";
 import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
 import type { Platform, PlatformEnvironment } from "./types";
-import { phoneLayout, webBadge } from "./browser";
+import { phoneLayout, phonePointer, webBadge } from "./browser";
 
 export interface MooseKeys {
   postMessage(message: string): void;
@@ -75,6 +75,7 @@ export function android(phone: MooseKeys | undefined, env: PlatformEnvironment):
     canCheckDisk: false,
     freeSpace: async () => null,
     phoneLayout,
+    phonePointer,
     updates: shell.mooseUpdates ?? null,
     finger,
     passkey: phonePasskey,

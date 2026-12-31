@@ -39,6 +39,7 @@ export function electron(desktop: DesktopBridge, env: PlatformEnvironment): Plat
     canCheckDisk: true,
     freeSpace: () => desktop.freeSpace().then((answer) => ("bytes" in answer ? answer.bytes : null), () => null),
     phoneLayout: () => false,
+    phonePointer: () => false,
     updates: null,
     finger: null,
     passkey: null,
