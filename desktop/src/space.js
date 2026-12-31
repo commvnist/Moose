@@ -1,6 +1,6 @@
 // @ts-check
 // How much room this user has on the disk that holds the app's data, for the
-// page to know before it writes much of that anew (web/src/store.ts): where a
+// page to know before it writes much of that anew (web/src/shared/store.ts): where a
 // disk fills up in the middle, Chromium may not open the data again, and what
 // it tells a page of storage (navigator.storage) isn't the disk's free space.
 

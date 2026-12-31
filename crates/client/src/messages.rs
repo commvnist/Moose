@@ -31,10 +31,9 @@ pub mod timer;
 pub(crate) struct Messages;
 
 impl Engine {
-    // Moderation callbacks can enqueue requests and events. Some host
-    // callbacks swap the state back into the engine and call functions that
-    // enter Moderation again, so never call this while Moderation is already
-    // borrowed.
+    // Moderation callbacks can enqueue requests and events. MessagesHost swaps
+    // no state back and never enters Moderation, so a callback cannot re-enter
+    // it; still never call this while Moderation is already borrowed.
     fn with_moderation<T>(
         &mut self,
         f: impl FnOnce(&mut Moderation, &mut MessagesHost<'_>) -> T,

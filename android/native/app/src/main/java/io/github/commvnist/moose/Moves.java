@@ -55,7 +55,7 @@ final class Moves {
     private String at;
     /** Whether the new home is being asked to make the account: ended now, it may have it while nobody here knows. */
     private boolean making;
-    /** Whether the window's page said how it stands: it keeps every try that got no answer (web/src/moveTries.ts), also of an earlier window. */
+    /** Whether the window's page said how it stands: it keeps every try that got no answer (web/src/shared/moveTries.ts), also of an earlier window. */
     private boolean heard;
     /** Whether the page that asked is gone, so that nobody is left to tell the old home now. */
     private boolean alone;

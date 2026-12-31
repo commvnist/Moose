@@ -41,7 +41,7 @@ which the page says (`mooseMoving`), neither back nor a link ends the window for
 up to a minute. After that the person may, and hears that the account may be
 there. The app keeps that server's address until they read it, so it says so at
 its next start too, whatever ended it; under which name, that server's own pages
-say (`web/src/moveTries.ts`). Where the old home couldn't be told, the app says
+say (`web/src/shared/moveTries.ts`). Where the old home couldn't be told, the app says
 so at the new one, and keeps that address too until it was read or the old home
 knows. After an update of the WebView or of Capacitor, run
 `MoveOnPhoneTest` and move an account on an emulator.
@@ -97,7 +97,7 @@ and gives the same again. It notes what is to be said before the cut, and opens
 as it is what it doesn't understand. A read that fails or comes short is no
 damage: then nothing opens, unless the person wants it to. The page opens no
 database before `mendStart` is answered, however long that takes (`mayOpen` in
-`web/src/disk.ts`). `MendOnPhoneTest` shows on an emulator that a WebView opens
+`web/src/shared/disk.ts`). `MendOnPhoneTest` shows on an emulator that a WebView opens
 and keeps what was mended; it takes three runs, as the file says.
 
 A name typed at a server's invite or sign-in is there again then

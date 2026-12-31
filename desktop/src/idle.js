@@ -1,6 +1,6 @@
 // @ts-check
 // How long this computer hasn't been used, for the page to show its person
-// as away (web/src/status.ts).
+// as away (web/src/shared/status.ts).
 
 /**
  * @param {{ getSystemIdleTime(): number, getSystemIdleState(threshold: number): string }} monitor Electron's powerMonitor

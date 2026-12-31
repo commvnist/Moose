@@ -193,7 +193,7 @@ message EntriesDelivery {
 }
 
 // A person's message. Its body is Markdown as the apps show it
-// (web/src/markdown.ts); limits on the rest are moose-client `rich`.
+// (web/src/shared/markdown.ts); limits on the rest are `crates/client/src/messages/rich.rs`.
 message Text {
   string body = 1;
   // The server id of the message replied to, 8 bytes big-endian (as

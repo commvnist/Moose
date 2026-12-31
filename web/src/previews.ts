@@ -14,7 +14,7 @@ import { PREVIEWS } from "./shared/storageNames";
 /// Whether this app can make previews at all.
 export const canPreview = platform.canPreview;
 
-/// Link previews one message carries at most (crates/client/src/rich.rs).
+/// Link previews one message carries at most (crates/client/src/messages/rich.rs).
 const MAX_PREVIEWS = 3;
 /// The largest preview image, in bytes (rich.rs MAX_PREVIEW_IMAGE_BYTES).
 const MAX_IMAGE_BYTES = 16 * 1024;

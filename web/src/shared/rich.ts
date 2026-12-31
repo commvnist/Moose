@@ -89,7 +89,7 @@ export function isSentAgain(a: ChatMessage, b: ChatMessage): boolean {
 /// Whether `edit` changes what `target` shows: it names the target by id
 /// and by ref (so a server answering the id with another message moves
 /// nothing), came from the target's own sender, and after the target.
-/// Search keeps to the same rule (web/src/store.ts).
+/// Search keeps to the same rule (web/src/shared/store.ts).
 export function editsMessage(
   edit: Pick<ChatMessage, "id" | "sender" | "targetRef" | "edit">,
   target: Pick<ChatMessage, "id" | "sender" | "ref" | "was">,

@@ -11,14 +11,14 @@ use sqlx::{Connection as _, Executor as _};
 
 use crate::error::ServerError;
 
+/// A day this version was made after, in SQL: a clock that says less is wrong.
+pub(crate) const MADE_ON: &str = "TIMESTAMPTZ '2026-12-27 00:00:00+00'";
+
 /// What the database is to do about a server gone without a word, as
 /// [`line`] does about the database: end its connections, and with them the
 /// locks they hold, after a minute and not after two hours.
 /// Set once connected, not as it connects: a pooler between refuses who asks
 /// there for what it doesn't know.
-/// A day this version was made after, in SQL: a clock that says less is wrong.
-pub(crate) const MADE_ON: &str = "TIMESTAMPTZ '2026-12-27 00:00:00+00'";
-
 const WHERE_THE_SERVER_IS_GONE: &str = "SET tcp_keepalives_idle = 30;
     SET tcp_keepalives_interval = 10;
     SET tcp_keepalives_count = 3;

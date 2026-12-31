@@ -276,7 +276,7 @@ impl SigningKey {
     }
 
     /// Signs an MLS `SignContent`, whose first byte is the short length
-    /// prefix of `"MLS 1.0 " || label` and so never the 'c' (0x63) every
+    /// prefix of `"MLS 1.0 " || label` and so never the 'm' (0x6d) every
     /// context string here begins with. Public only for `moose-mls-wire`'s
     /// OpenMLS signer; anything not labelled as MLS is refused, so this
     /// cannot sign arbitrary bytes through the shared `moose_core::keys`

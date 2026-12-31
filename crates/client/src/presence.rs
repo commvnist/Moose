@@ -1011,9 +1011,9 @@ impl Statuses {
 }
 
 impl Engine {
-    // Status callbacks can enqueue requests and events. Some host callbacks
-    // swap the state back into the engine and call functions that enter
-    // Statuses again, so never call this while Statuses is already borrowed.
+    // Status callbacks can enqueue requests and events. PresenceHost swaps no
+    // state back and never enters Statuses, so a callback cannot re-enter it;
+    // still never call this while Statuses is already borrowed.
     fn with_statuses<T>(&mut self, f: impl FnOnce(&mut Statuses, &mut PresenceHost<'_>) -> T) -> T {
         let mut statuses = std::mem::take(&mut self.statuses);
         let result = f(&mut statuses, &mut PresenceHost::new(self));

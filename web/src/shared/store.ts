@@ -3612,7 +3612,7 @@ export type KeptMessage = Omit<ChatMessage, "attachments"> & {
   /// for a file sent unpadded.
   attachments: (FileInfo & { readSecret: string; key: string; paddedSize?: number })[];
   /// The text the message's newest edit gives it (one from its own sender
-  /// naming its ref, as web/src/rich.ts applies edits), and that edit's id:
+  /// naming its ref, as web/src/shared/rich.ts applies edits), and that edit's id:
   /// what search finds it by.
   shown?: { text: string; by: number };
   /// After which failover it came (`Anew`), so that its number is the new
@@ -3620,7 +3620,7 @@ export type KeptMessage = Omit<ChatMessage, "attachments"> & {
   era?: number;
 };
 
-/// Whether `edit` gives `target` the text it shows (web/src/rich.ts
+/// Whether `edit` gives `target` the text it shows (web/src/shared/rich.ts
 /// `editsMessage`), newer than any edit it already shows.
 type Editing = Pick<KeptMessage, "id" | "sender" | "ref" | "was" | "targetRef" | "edit" | "reaction" | "deleted" | "shown">;
 export function edits(edit: Editing, target: Editing): boolean {

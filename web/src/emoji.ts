@@ -29,7 +29,7 @@ export function used(emoji: string) {
 }
 
 /// The largest image a custom emoji may have, in bytes
-/// (crates/client/src/rich.rs MAX_EMOJI_BYTES).
+/// (crates/client/src/messages/rich.rs MAX_EMOJI_BYTES).
 export const MAX_EMOJI_BYTES = 8 * 1024;
 /// Custom emoji one message carries at most (rich.rs MAX_EMOJI).
 export const MAX_EMOJI = 10;

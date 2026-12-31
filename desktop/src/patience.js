@@ -6,11 +6,11 @@
 // out of reach.
 //
 // Every limit is longer than the page's own for the same request
-// (web/src/ways.ts), so that nothing the page still waits for is given up:
+// (web/src/shared/ways.ts), so that nothing the page still waits for is given up:
 // a request may itself wait, unsent, for one of the six connections, and
 // Electron doesn't tell of that either.
 
-/** Longer than a server may say nothing before the page takes it for lost (web/src/refusal.ts). */
+/** Longer than a server may say nothing before the page takes it for lost (web/src/shared/refusal.ts). */
 export const ANSWER_MS = 130_000;
 /** More for each byte that is sent, on the slowest connection. */
 export const BYTE_MS = 1;
@@ -33,7 +33,7 @@ export async function patiently(ask, request, { answer = ANSWER_MS, byte = BYTE_
   };
   // A file that is sent has no limit: the page itself sees how much of it went, and
   // Electron, which takes all of it first, doesn't tell. Also by way of
-  // another server's door (web/src/ways.ts).
+  // another server's door (web/src/shared/ways.ts).
   const file = new URL(request.url).pathname.includes("/v1/media/");
   let bytes = 0;
   const body = file
