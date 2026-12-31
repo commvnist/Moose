@@ -3,7 +3,7 @@
 // start.
 
 import { type ReactNode, useCallback, useEffect, useState } from "react";
-import { Setting } from "./Manage";
+import { Setting } from "./ui/Setting";
 import { APP } from "./name";
 import { useNotice } from "./notices";
 import type { HomeScreen, ShownDoubt } from "./protocol";

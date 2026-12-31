@@ -2,8 +2,11 @@
 // messages of their own, and are folded into the messages they name.
 
 import type { ChatMessage, CustomEmoji, LinkPreview } from "./protocol";
+import { numberOf } from "./sorted";
 import { isEmoji } from "./status";
 import { replyCounts, type Replies } from "./threads";
+
+export { numberOf };
 
 /// One reaction under a message: the emoji and who chose it.
 export interface Reacted {
@@ -37,10 +40,6 @@ export interface Shown {
   /// Deleted, and shown only because others' replies are in its thread.
   gone: boolean;
 }
-
-/// The number the server gave `m`. One whose number another message took, as
-/// after a failover, shows just after that one: its id is a little more.
-export const numberOf = (m: Pick<ChatMessage, "id">) => Math.floor(m.id);
 
 /// `m` with what it names, where that is `old`, naming the same message as it
 /// is now, with another number: by ref, or in a thread by hash.

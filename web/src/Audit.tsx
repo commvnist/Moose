@@ -8,7 +8,7 @@ import { RemoveDialog } from "./Moderate";
 import { P, PERMISSIONS } from "./permissions";
 import { Notice } from "./ui/Notice";
 import { PersonChoice } from "./ui/PersonChoice";
-import { can, memberWith, type Community } from "./Manage";
+import { can, memberWith, type Community } from "./community";
 import type { AuditKind, AuditLine, AuditPage, AuditPart, Screen } from "./protocol";
 import { nameInList, NameInList, nameOfBan } from "./unnamed";
 

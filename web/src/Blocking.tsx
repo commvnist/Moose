@@ -7,7 +7,7 @@ import { calls } from "./calls/live";
 import { silence } from "./callVolume";
 import { date } from "./dates";
 import { BanIcon } from "./icons";
-import { Setting } from "./Manage";
+import { Setting } from "./ui/Setting";
 import type { Screen } from "./protocol";
 import { client } from "./session";
 import { sliceOf } from "./slice";

@@ -8,6 +8,9 @@
 import { clearCoder, onlyColours, onlyColoursIn, onlyColoursOf, packed, unpacked } from "./profile";
 import { framesOf } from "./film";
 import { ascii, type Box, boxes, boxesAndRest, type Bytes, bytesOf, clearName, clearTimes, Damaged, keep, MOST_NUMBERS, MOST_PIECES, need, overwriteBetween, viewOf } from "./bytes";
+import { pngPart } from "./png";
+
+export { pngPart };
 
 // -- Which way up -------------------------------------------------------------------
 
@@ -184,20 +187,6 @@ export async function png(b: Bytes): Promise<Bytes[]> {
   }
   need(drawn);
   return kept;
-}
-
-export function pngPart(kind: string, body: Uint8Array): Bytes {
-  const part = new Uint8Array(12 + body.length);
-  part.set(bytesOf(kind), 4);
-  part.set(body, 8);
-  viewOf(part).setUint32(0, body.length);
-  let crc = ~0;
-  for (const byte of part.subarray(4, 8 + body.length)) {
-    crc ^= byte;
-    for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-  }
-  viewOf(part).setUint32(8 + body.length, ~crc >>> 0);
-  return part;
 }
 
 // -- GIF ----------------------------------------------------------------------------

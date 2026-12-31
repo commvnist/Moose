@@ -43,7 +43,6 @@ const LAYER_EXCEPTIONS = new Map([
   ["appBadge.ts -> client.ts", "type-only Client parameter"],
   ["call.ts -> client.ts", "type-only Client parameter"],
   ["offline.ts -> client.ts", "type-only Client parameter"],
-  ["webhookLinks.ts -> client.ts", "type-only Client parameter"],
   ["arrive.ts -> session.ts", "reads the page's session singleton"],
   ["drafts.ts -> session.ts", "reads the page's session singleton"],
   ["emoji.ts -> session.ts", "reads the page's session singleton"],
@@ -56,24 +55,15 @@ const LAYER_EXCEPTIONS = new Map([
   ["steps.ts -> ui/Notice.tsx", "quietly reports a failed request"],
   ["steps.ts -> Keyboard.tsx", "channel navigation step"],
   ["steps.ts -> ui/back.ts", "back-navigation history step"],
-  ["restart.ts -> Settings.tsx", "LOCK_CHANGED event name"],
-  ["permissions.ts -> Manage.tsx", "type-only Community helper"],
   ["folding.ts -> log/rows.ts", "keeps folded rows equal across refresh"],
   ["memberGroups.ts -> ui/runs.ts", "builds member run rows"],
   ["memberGroups.ts -> unnamed.tsx", "names members for run rows"],
-  ["webhookLinks.ts -> Manage.tsx", "acts on a webhook from the manager"],
 ]);
 
 /// Today's runtime import cycles, each the exact set of files in one strongly
 /// connected component. Keep sorted. These are page imports to cut in step 10;
 /// cut one down rather than adding to it.
-const LEGACY_CYCLES = [
-  ["Access.tsx", "Audit.tsx", "Blocking.tsx", "HelpFromFriends.tsx", "Invites.tsx", "KeyDoubts.tsx", "Manage.tsx", "Moderate.tsx", "OpenElsewhere.tsx", "Passkeys.tsx", "Privacy.tsx", "RemoveDevice.tsx", "RolePlace.tsx", "Settings.tsx", "Setup.tsx", "ShutOut.tsx", "SignIn.tsx", "Status.tsx", "Stricter.tsx", "Verify.tsx", "YourServer.tsx", "phoneSettings.tsx", "recovery.tsx", "webhookLinks.ts"],
-  ["ErrorBoundary.tsx", "ui/Dialog.tsx"],
-  ["film.ts", "photo.ts", "song.ts", "sound.ts"],
-  ["profiles.tsx", "session.ts", "ui/Avatar.tsx"],
-  ["rich.ts", "threads.ts"],
-];
+const LEGACY_CYCLES = [];
 
 function layerOf(file) {
   const base = file.slice(file.lastIndexOf("/") + 1);

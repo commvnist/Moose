@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { desktop } from "./desktop";
 import type { LockState } from "./protocol";
 import { client } from "./session";
-import { LOCK_CHANGED } from "./Settings";
+import { LOCK_CHANGED } from "./lockChanged";
 
 /// Tells the desktop app whether it may end and open again by itself while
 /// nobody looks, to install an update: not in a `call`, nor while it `sends`

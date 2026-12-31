@@ -2,7 +2,7 @@
 
 import { useCallback, useMemo, useRef } from "react";
 import { time } from "./dates";
-import { act, type Community } from "./Manage";
+import { act, type Community } from "./community";
 import { useNamed } from "./memberGroups";
 import { client } from "./session";
 import { Dialog } from "./ui/Dialog";

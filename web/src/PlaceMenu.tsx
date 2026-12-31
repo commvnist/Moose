@@ -10,7 +10,7 @@ import { channelPlace, FOR_GOOD, threadPlace } from "./levels";
 import type { Screen, WakeLevel } from "./protocol";
 import { client } from "./session";
 import { sliceOf } from "./slice";
-import { openSettings } from "./Settings";
+import { openSettings } from "./settingsState";
 import { inPhoneApp } from "./system";
 import { say } from "./ui/Notice";
 import { Popover } from "./ui/Popover";

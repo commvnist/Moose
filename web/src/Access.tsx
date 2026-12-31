@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { Client } from "./client";
-import { act, can, roleName, useLocal, type Community } from "./Manage";
+import { act, can, roleName, useLocal, type Community } from "./community";
 import { useNamed } from "./memberGroups";
 import { P, PERMISSIONS, rank, rankOf, roleBelow } from "./permissions";
 import { ask } from "./ui/ask";

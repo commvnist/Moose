@@ -3,7 +3,7 @@
 // checks yet (20 and 36 to 39) are left out: switching one on would do
 // nothing. A role or channel that holds one keeps it.
 
-import type { Community } from "./Manage";
+import type { Community } from "./protocol";
 
 // Permission bits the app itself checks.
 export const P = {

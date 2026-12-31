@@ -4,7 +4,7 @@
 import { useState } from "react";
 import type { Screen } from "./protocol";
 import { client } from "./session";
-import { useRun } from "./Settings";
+import { useRun } from "./settingsState";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";

@@ -4,7 +4,7 @@
 import { useEffect, useState } from "react";
 import { time } from "./dates";
 import { Client } from "./client";
-import { act, can, memberWith, type Community } from "./Manage";
+import { act, can, memberWith, type Community } from "./community";
 import { P } from "./permissions";
 import { FormEnd } from "./ui/FormEnd";
 import { Dialog } from "./ui/Dialog";

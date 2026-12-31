@@ -6,7 +6,7 @@
 
 import { type Bytes, bytesOf, Damaged, keep, need, says, viewOf } from "./bytes";
 import { cut, visible } from "./clean";
-import { pngPart } from "./photo";
+import { pngPart } from "./png";
 
 export interface Song {
   title: string;

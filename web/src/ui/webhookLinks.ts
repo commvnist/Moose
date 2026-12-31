@@ -3,10 +3,10 @@
 // that they have one, or the page is closed.
 
 import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
-import type { Client } from "./client";
-import { act } from "./Manage";
-import { originOf } from "./links";
-import type { Action, Screen, Webhook } from "./protocol";
+import type { Client } from "../client";
+import { act } from "../community";
+import { originOf } from "../links";
+import type { Action, Screen, Webhook } from "../protocol";
 
 interface Made {
   host: string;

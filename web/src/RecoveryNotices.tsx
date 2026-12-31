@@ -10,7 +10,7 @@ import { notices, useNotice } from "./notices";
 import type { Screen } from "./protocol";
 import { goesSoon, laterFor } from "./savedKey";
 import { client } from "./session";
-import { openSettings } from "./Settings";
+import { openSettings } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
 import { FORGETS_TOLD } from "./storageNames";
 

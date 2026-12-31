@@ -4,7 +4,7 @@
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 import type { Client } from "./client";
 import { date } from "./dates";
-import { Setting } from "./Manage";
+import { Setting } from "./ui/Setting";
 import type { Screen } from "./protocol";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";

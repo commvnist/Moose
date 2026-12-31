@@ -3,7 +3,8 @@
 
 import { useEffect, useState } from "react";
 import { Client } from "./client";
-import { Setting, act, can, roleName, type Community } from "./Manage";
+import { act, can, roleName, type Community } from "./community";
+import { Setting } from "./ui/Setting";
 import { P, rank } from "./permissions";
 import { Dialog } from "./ui/Dialog";
 import { Notice } from "./ui/Notice";

@@ -2,6 +2,12 @@
 // holds tens of thousands of messages and changes by one: what is made of
 // them is kept, and made anew only where the list isn't what it was.
 
+import type { ChatMessage } from "./protocol";
+
+/// The number the server gave `m`. One whose number another message took, as
+/// after a failover, shows just after that one: its id is a little more.
+export const numberOf = (m: Pick<ChatMessage, "id">) => Math.floor(m.id);
+
 /// A part of a list that isn't what it was: `from` up to `was` in the list
 /// before, `from` up to `now` in the list after.
 export interface Changed {

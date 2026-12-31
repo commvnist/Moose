@@ -6,7 +6,7 @@ import { full } from "./dates";
 import { Cancelled, makePasskey, passkeysLikely, type MadePasskey } from "./passkey";
 import type { HomeScreen, OwnPasskeys } from "./protocol";
 import { client } from "./session";
-import { useRun } from "./Settings";
+import { useRun } from "./settingsState";
 import { phonePasskey } from "./phonePasskey";
 import { inApp } from "./system";
 import { Dialog } from "./ui/Dialog";

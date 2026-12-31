@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Client } from "./client";
 import { dayOf, full, time } from "./dates";
-import { act, can, type Community } from "./Manage";
+import { act, can, type Community } from "./community";
 import { splitDoor } from "./links";
 import { useNamed } from "./memberGroups";
 import { P } from "./permissions";

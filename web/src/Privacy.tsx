@@ -4,11 +4,12 @@
 
 import { useEffect, useState } from "react";
 import { BlockedPeople } from "./Blocking";
-import { ChooseHelpers, HelpersSetting } from "./HelpFromFriends";
+import { HelpersSetting } from "./HelpFromFriends";
+import { ChooseHelpers } from "./chooseHelpers";
 import { ShieldCheckIcon } from "./icons";
 import { atRisk, forgetsUnvisited } from "./keep";
 import { YourFriendLink } from "./KeyDoubts";
-import { Setting } from "./Manage";
+import { Setting } from "./ui/Setting";
 import { NoticeAnswers } from "./NoticeBar";
 import { useStandingNotices } from "./notices";
 import { NotifyWay } from "./notify";
@@ -19,7 +20,10 @@ import type { HomeScreen, Screen, SignedIn, SystemState } from "./protocol";
 import { Passkeys } from "./Passkeys";
 import { CheckRecoveryKey, isUnsaved, RecoverySetting, ReplaceRecoveryKey } from "./recovery";
 import { client } from "./session";
-import { ChangeKeys, DeviceLock, Devices, KeptByBrowser, LinkDevice, LOCK_CHANGED, useRun } from "./Settings";
+import { ChangeKeys } from "./changeKeys";
+import { Devices, LinkDevice } from "./devices";
+import { DeviceLock, KeptByBrowser } from "./deviceLock";
+import { LOCK_CHANGED, useRun, type Part } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
 import { ChangePassword } from "./SignIn";
 import { StricterDialog, StrictToggle, useLockState } from "./Stricter";
@@ -28,8 +32,7 @@ import { inApp } from "./system";
 import { useListsHere } from "./ui/listsHere";
 import { Notice, orSay } from "./ui/Notice";
 
-/// The parts of the page, for `openSettings` to lead to.
-export type Part = "keys" | "device" | "devices" | "reach" | "others" | "stricter";
+export type { Part };
 
 type Open = "save" | "check" | "recovery" | "keys" | "password" | "passkeys" | "link" | "stricter" | "helpers" | null;
 

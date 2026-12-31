@@ -13,7 +13,7 @@ import { mentionNames, mentionsShown, withMentions } from "./mentions";
 import { useNotice } from "./notices";
 import type { HostState, Screen } from "./protocol";
 import { client } from "./session";
-import { openSettings } from "./Settings";
+import { openSettings } from "./settingsState";
 import { unsentWords } from "./unsentWords";
 import { say } from "./ui/Notice";
 import { MACHINE } from "./storageNames";

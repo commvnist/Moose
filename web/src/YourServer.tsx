@@ -3,10 +3,10 @@
 
 import { useEffect, type ReactNode } from "react";
 import { backupAsked, hostLines, updateAsked, type HostLine } from "./hostLines";
-import { Setting } from "./Manage";
+import { Setting } from "./ui/Setting";
 import type { HostState } from "./protocol";
 import { client } from "./session";
-import { useRun } from "./Settings";
+import { useRun } from "./settingsState";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Notice, quietly } from "./ui/Notice";
 

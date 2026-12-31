@@ -7,14 +7,14 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { time } from "./dates";
 import { CopyLink } from "./Invites";
-import { act } from "./Manage";
+import { act } from "./community";
 import { PERMISSIONS } from "./permissions";
 import type { LeftOpen, Screen, StillThere, Takes } from "./protocol";
 import { client } from "./session";
 import { ask } from "./ui/ask";
 import { orSay } from "./ui/Notice";
 import { useSeen } from "./ui/useSeen";
-import { useListed, useWebhookLinks } from "./webhookLinks";
+import { useListed, useWebhookLinks } from "./ui/webhookLinks";
 
 /// The person leaves `id`, of either list, as it is.
 export const letBe = (host: string, id: string) => orSay(client.request({ op: "letBe", host, id }));

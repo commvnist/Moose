@@ -5,8 +5,7 @@
 // a server that swaps ids shows no thread rather than a wrong one.
 
 import type { ChatMessage, ThreadHere, ThreadRef } from "./protocol";
-import { byId, placeOf } from "./sorted";
-import { numberOf } from "./rich";
+import { byId, numberOf, placeOf } from "./sorted";
 
 /// The replies shown under `root`, oldest first.
 export function repliesOf(root: ChatMessage, list: ChatMessage[]): ChatMessage[] {

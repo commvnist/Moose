@@ -5,7 +5,7 @@
 
 import { useEffect, useId, useState } from "react";
 import type { Client } from "./client";
-import { act, can, channelName, type Community } from "./Manage";
+import { act, can, channelName, type Community } from "./community";
 import { CLOSED, isUnread, namesClosed } from "./names";
 import { P } from "./permissions";
 import type { Action, ConversationScreen, Screen } from "./protocol";

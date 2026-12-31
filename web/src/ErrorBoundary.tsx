@@ -1,6 +1,5 @@
 import { APP } from "./name";
 import { Centered, Logo } from "./ui/Card";
-import { Dialog } from "./ui/Dialog";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
 /// Draws again what failed, and does `then` once that is there. As this type
@@ -74,28 +73,6 @@ export function Part({ what, reset, beside, children }: { what: string; reset?: 
 export function Row({ what, reset, children }: { what: string; reset?: unknown; children: ReactNode }) {
   return (
     <ErrorBoundary what={what} reset={reset} fallback={() => <p className="fine">This can't be shown.</p>}>
-      {children}
-    </ErrorBoundary>
-  );
-}
-
-/// The same for a dialog that can't be opened at all. `reset`: which is open.
-export function DialogPart({ reset, onClose, children }: { reset: unknown; onClose: () => void; children: ReactNode }) {
-  return (
-    <ErrorBoundary
-      what="a dialog"
-      reset={reset}
-      fallback={(retry) => (
-        <Dialog title="This can't be shown" onClose={onClose}>
-          <p>Something went wrong here. The rest of {APP} still works.</p>
-          <div className="actions">
-            <button type="button" onClick={() => retry()}>
-              Try again
-            </button>
-          </div>
-        </Dialog>
-      )}
-    >
       {children}
     </ErrorBoundary>
   );

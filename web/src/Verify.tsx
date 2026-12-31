@@ -6,7 +6,7 @@
 import { useEffect, useState } from "react";
 import { APP } from "./name";
 import { Client } from "./client";
-import { Setting } from "./Manage";
+import { Setting } from "./ui/Setting";
 import { Dialog } from "./ui/Dialog";
 import { ScanQrCodeIcon, ShieldCheckIcon } from "./icons";
 import type { Contacts, KeyChange } from "./protocol";

@@ -6,7 +6,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { useNotice } from "./notices";
 import type { LockState, Screen } from "./protocol";
 import { client } from "./session";
-import { LOCK_CHANGED, openSettings, useRun } from "./Settings";
+import { LOCK_CHANGED, openSettings, useRun } from "./settingsState";
 import { STRICT_CHOICES, type StrictChoice } from "./strict";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";

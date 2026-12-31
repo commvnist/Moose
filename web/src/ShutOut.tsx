@@ -5,7 +5,7 @@
 import { useState } from "react";
 import type { HomeScreen } from "./protocol";
 import { KEY_HERE } from "./recovery";
-import { ChangeKeys } from "./Settings";
+import { ChangeKeys } from "./changeKeys";
 import { ChangePassword } from "./SignIn";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";

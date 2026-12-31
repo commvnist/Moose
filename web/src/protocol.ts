@@ -1274,6 +1274,9 @@ export interface View {
   } | null;
 }
 
+/// The community's view as its screens show it.
+export type Community = NonNullable<View["community"]>;
+
 export interface ChatMessage {
   id: number;
   channel: number;

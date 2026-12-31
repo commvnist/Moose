@@ -11,7 +11,7 @@ import { CloseIcon, PencilIcon, SettingsIcon, SmileIcon } from "./icons";
 import { useProfile } from "./profiles";
 import type { Member } from "./protocol";
 import { client, profiles } from "./session";
-import { openSettings } from "./Settings";
+import { openSettings } from "./settingsState";
 import { sliceOf } from "./slice";
 import {
   DND_ENDINGS,

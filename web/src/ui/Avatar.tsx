@@ -1,6 +1,6 @@
 // The one picture of a person, conversation or group, at every size.
 
-import { useProfile } from "../profiles";
+import { useProfile } from "../profileStore";
 import { profiles } from "../session";
 import type { Choice } from "../status";
 import { StatusMark } from "./StatusMark";

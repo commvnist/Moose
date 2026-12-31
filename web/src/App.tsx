@@ -41,12 +41,12 @@ import { cameAnew, WorkerError } from "./client";
 import { PRESSED, STAYS } from "./storageNames";
 import { client, profiles } from "./session";
 import { takeBack } from "./Deleting";
-import { DialogPart, ErrorBoundary, Part, Row, type Retry } from "./ErrorBoundary";
+import { ErrorBoundary, Part, Row, type Retry } from "./ErrorBoundary";
 import { Avatar } from "./ui/Avatar";
 import { ask, withdraw } from "./ui/ask";
 import { Centered, Logo } from "./ui/Card";
 import { CopyButton, useCopy } from "./ui/Copy";
-import { Dialog } from "./ui/Dialog";
+import { Dialog, DialogPart } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { useHeldOrder } from "./ui/heldOrder";
 import { useToday } from "./ui/today";
@@ -78,12 +78,10 @@ import {
   CreateChannel,
   MemberCard,
   RoleTag,
-  act,
-  can,
   takeOver,
-  type Community,
-  Setting,
 } from "./Manage";
+import { act, can, type Community } from "./community";
+import { Setting } from "./ui/Setting";
 import {
   ChevronLeftIcon,
   FlagIcon,
@@ -112,7 +110,11 @@ import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from 
 import { FriendSetting } from "./Befriend";
 import { useRestartable } from "./restart";
 import { RepairMessages } from "./RepairMessages";
-import { ChangeKeys, CopyToo, LOCK_CHANGED, LinkDevice, OwnSettings, openSettings, useDamagedCopy, useRun } from "./Settings";
+import { OwnSettings } from "./Settings";
+import { ChangeKeys } from "./changeKeys";
+import { CopyToo, useDamagedCopy } from "./deviceLock";
+import { LinkDevice } from "./devices";
+import { LOCK_CHANGED, openSettings, useRun } from "./settingsState";
 import { dayOf } from "./dates";
 import { InviteDialog } from "./Invites";
 import { LastSight, SetupCard } from "./Setup";
