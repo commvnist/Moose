@@ -2011,7 +2011,7 @@ mod tests {
             is.is_none_or(|is| is.looking && !is.readable)
         };
         // Longer than the person is left without a word.
-        let later = r.e.now_ms + crate::divergence::split::LOOKS_MS;
+        let later = r.e.now_ms() + crate::divergence::split::LOOKS_MS;
         r.e.tick(later);
         assert!(r.e.went_on().is_some() && looks(&r));
         assert!(!goes_on(&mut r));
@@ -2428,7 +2428,7 @@ mod tests {
         there.entries.truncate(1 + 25);
         there.state = {
             let at = usize::try_from(there.after).unwrap();
-            let mut state = Community::replay(&r.e.log[..=at]).unwrap();
+            let mut state = Community::replay(&r.e.log()[..=at]).unwrap();
             there
                 .entries
                 .iter()
@@ -2498,7 +2498,7 @@ mod tests {
             there.write(&one, joins(&one, &[n]));
         }
         there.write(&mallory, channel("light"));
-        r.e.events.clear();
+        r.e.events_mut().clear();
         assert!(follows(&mut r, &there), "{:?}", lacks(&r));
         let asks = asked(&r);
         assert_eq!(asks[0], kick(mallory.public()));
@@ -2506,7 +2506,7 @@ mod tests {
         assert_eq!(kicks.count(), 12);
         let ends = asks.iter().filter(|c| matches!(c, Change::RevokeInvite(_)));
         assert_eq!(ends.count(), 20);
-        let told: Vec<&String> = { r.e.events.iter() }
+        let told: Vec<&String> = { r.e.events().iter() }
             .filter_map(|e| match e {
                 Event::ChangeLost { message } => Some(message),
                 _ => None,
@@ -2531,7 +2531,7 @@ mod tests {
         let eve = SigningKey::generate();
         r.admit(&eve);
         let mut there = There::at(&r);
-        let mut log = r.e.log.clone();
+        let mut log = r.e.log().to_vec();
         r.write(&by, kick(mallory.public()), None);
         for n in 0..20_500_u32 {
             there.write(&mallory, invites(&n.to_be_bytes()));
@@ -2702,9 +2702,9 @@ mod tests {
             there.write(&r.owner_key(), channel("meanwhile"));
             if let Some(who) = theirs {
                 let c = std::mem::replace(&mut there.state, r.log().clone());
-                r.e.community = Some(c);
+                r.e.set_community(Some(c));
                 let entry = binding(&r, &key, who);
-                let c = r.e.community.replace(there.state).unwrap();
+                let c = r.e.community_mut().replace(there.state).unwrap();
                 there.state = c;
                 there.state.apply(&entry).unwrap();
                 there.entries.push(entry);
@@ -2788,11 +2788,11 @@ mod tests {
         r.write(&owner, channel("here"), None);
         there.write(&owner, channel("there"));
         let next = there.write(&owner, channel("next"));
-        r.e.events.clear();
+        r.e.events_mut().clear();
         r.e.take_entry(&next);
         assert!(r.e.log_differs());
         let told = |e: &Event| matches!(e, Event::Failed { .. });
-        assert!(!r.e.events.iter().any(told), "{:?}", r.e.events);
+        assert!(!r.e.events().iter().any(told), "{:?}", r.e.events());
     }
 
     /// Nothing goes to a server whose record is another, nor before what
@@ -2804,7 +2804,7 @@ mod tests {
         r.admit(&eve);
         let sends = |r: &mut Read| {
             let head = r.log().head_sequence;
-            r.e.send_text(r.channel, "hello", r.e.now_ms);
+            r.e.send_text(r.channel, "hello", r.e.now_ms());
             r.send_queued(head).is_some()
         };
         assert!(sends(&mut r));

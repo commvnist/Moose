@@ -150,7 +150,7 @@ mod tests {
     }
 
     fn after(r: &mut Read, ms: u64) -> Vec<Change> {
-        let now = r.e.now_ms + ms;
+        let now = r.e.now_ms() + ms;
         r.e.tick(now);
         let requests = r.requests().into_iter();
         let entries = requests.filter_map(|(_, request)| match request {
@@ -243,7 +243,7 @@ mod tests {
     fn a_refusal_of_it_is_told_to_nobody_and_it_is_tried_when_asked_again() {
         let mut r = Read::owned();
         assert_eq!(asked(&mut r), empty());
-        r.e.events.clear();
+        r.e.events_mut().clear();
         r.answer(
             |p| matches!(p, Pending::Submit(_)),
             Reply::Error(pb::Error {
@@ -251,7 +251,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        assert!(r.e.events.is_empty(), "{:?}", r.e.events);
+        assert!(r.e.events().is_empty(), "{:?}", r.e.events());
         assert_eq!(after(&mut r, 60_000), []);
         assert_eq!(asked(&mut r), empty());
     }

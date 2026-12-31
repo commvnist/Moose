@@ -120,7 +120,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn told(r: &mut Read) -> Vec<(Option<String>, String)> {
-        let events = std::mem::take(&mut r.e.events);
+        let events = std::mem::take(r.e.events_mut());
         let told = events.into_iter().filter_map(|e| match e {
             Event::Failed {
                 message, unsent, ..
@@ -141,7 +141,7 @@ pub(crate) mod tests {
     fn a_request_the_server_failed_at_goes_again_ever_later_and_is_told_once() {
         let mut r = Read::owned();
         r.requests();
-        r.e.events.clear();
+        r.e.events_mut().clear();
         let ask = Request::GetHead(pb::GetHead::default());
         r.e.request(Pending::Head, ask);
         r.e.pump();
@@ -155,7 +155,7 @@ pub(crate) mod tests {
                 failure(ErrorCode::Unavailable),
             );
             assert_eq!(told(&mut r).len(), usize::from(times == 2), "{times}");
-            let now = r.e.now_ms;
+            let now = r.e.now_ms();
             r.e.tick(now + wait - 1);
             assert_eq!(heads(&mut r), 0, "sooner than {wait} ms");
             r.e.tick(now + wait * 3 / 2);
@@ -173,22 +173,22 @@ pub(crate) mod tests {
         let mut r = Read::joined();
         let (channel, head) = (r.channel, r.log().head_sequence);
         let of_keys = pb::Content::default;
-        let waits = |r: &Read| r.e.channels[&channel].outbox.len();
+        let waits = |r: &Read| r.e.channels()[&channel].outbox.len();
         for code in [ErrorCode::Internal, ErrorCode::Unavailable] {
-            let ch = r.e.channels.entry(channel).or_default();
+            let ch = r.e.channels_mut().entry(channel).or_default();
             ch.outbox.push_back(Outgoing::Control(of_keys()));
             for _ in 0..KEYS_TRIES {
                 assert!(r.send_queued(head).is_some());
                 r.answer(|p| matches!(p, Pending::Send { .. }), failure(code));
                 assert_eq!(waits(&r), 1);
-                let at = r.e.slots[&channel].turn_at;
-                assert_eq!(at, Some(r.e.now_ms + MOVING_RETRY_MS));
+                let at = r.e.slots()[&channel].turn_at;
+                assert_eq!(at, Some(r.e.now_ms() + MOVING_RETRY_MS));
             }
             assert!(r.send_queued(head).is_some());
             r.answer(|p| matches!(p, Pending::Send { .. }), failure(code));
             assert_eq!(waits(&r), 0, "the texts behind it go");
         }
-        let ch = r.e.channels.entry(channel).or_default();
+        let ch = r.e.channels_mut().entry(channel).or_default();
         ch.outbox.push_back(Outgoing::Control(of_keys()));
         assert!(r.send_queued(head).is_some());
         r.answer(
@@ -225,7 +225,7 @@ pub(crate) mod tests {
             |p| matches!(p, Pending::KeyringClaim { .. }),
             failure(ErrorCode::Unavailable),
         );
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.tick(now + 1_500);
         assert_eq!(claims(&mut r), 1);
     }
@@ -263,13 +263,13 @@ pub(crate) mod tests {
         r.e.publish_once_listed();
         r.e.pump();
         r.requests();
-        r.e.events.clear();
+        r.e.events_mut().clear();
         r.answer(
             |p| matches!(p, Pending::Publish),
             failure(ErrorCode::SpaceMoving),
         );
         assert!(told(&mut r).is_empty());
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.tick(now + 1_500);
         let mut asked = r.requests().into_iter();
         assert!(asked.any(|(_, q)| matches!(q, Request::PublishKeyPackages(_))));
@@ -280,7 +280,7 @@ pub(crate) mod tests {
     fn a_server_that_never_ends_taking_over_is_told_of_once() {
         let mut r = Read::owned();
         r.requests();
-        r.e.events.clear();
+        r.e.events_mut().clear();
         let open = Request::OpenSpace(pb::OpenSpace {});
         r.e.request(Pending::Auth, open);
         r.e.pump();
@@ -291,7 +291,7 @@ pub(crate) mod tests {
             assert_eq!(opens.count(), 1);
             let moving = failure(ErrorCode::SpaceMoving);
             r.answer(|p| matches!(p, Pending::Auth), moving);
-            let now = r.e.now_ms;
+            let now = r.e.now_ms();
             said += told(&mut r).len();
             r.e.tick(now + 1_500);
         }
@@ -300,14 +300,14 @@ pub(crate) mod tests {
         let mut r = Read::owned();
         let (channel, head) = (r.channel, r.log().head_sequence);
         r.e.queue_text(channel, crate::Queued::text("hello"));
-        r.e.events.clear();
+        r.e.events_mut().clear();
         let mut said = 0;
         for _ in 0..40 {
             r.send_queued(head).expect("it is offered again");
             let moving = failure(ErrorCode::SpaceMoving);
             r.answer(|p| matches!(p, Pending::Send { .. }), moving);
             said += told(&mut r).len();
-            r.e.set_time(r.e.now_ms + 1_500);
+            r.e.set_time(r.e.now_ms() + 1_500);
         }
         assert_eq!(said, 1);
     }
@@ -320,8 +320,8 @@ pub(crate) mod tests {
         for ahead in [0, 7_200] {
             let mut r = Read::owned();
             let (channel, head) = (r.channel, r.log().head_sequence);
-            let now = r.e.now;
-            r.e.server_clock.heard(now - ahead, now);
+            let now = r.e.now();
+            r.e.hear_server_clock(now - ahead, now);
             let mut text = Queued::text("hello");
             if let Some(pb::content::Kind::Text(t)) = &mut text.content.kind {
                 t.attachments.push(pb::Attachment {
@@ -333,7 +333,7 @@ pub(crate) mod tests {
             r.e.queue_text(channel, text);
             r.e.queue_text(channel, Queued::text("next"));
             r.send_queued(head).expect("it is sent");
-            r.e.events.clear();
+            r.e.events_mut().clear();
             // As after a restart.
             r.e.secret_done(&[7; 16]);
             let refused = Reply::Error(pb::Error {
@@ -343,7 +343,7 @@ pub(crate) mod tests {
                 ..Default::default()
             });
             r.answer(|p| matches!(p, Pending::Send { .. }), refused);
-            let given = std::mem::take(&mut r.e.events);
+            let given = std::mem::take(r.e.events_mut());
             let given: Vec<_> = given
                 .into_iter()
                 .filter_map(|e| match e {
@@ -377,7 +377,7 @@ pub(crate) mod tests {
             r.e.attaches_with(&file.blob, vec![9; 32]);
             r.e.queue_text(channel, text.clone());
             r.send_queued(head).expect("it is sent");
-            r.e.events.clear();
+            r.e.events_mut().clear();
             let refused = Reply::Error(pb::Error {
                 code: ErrorCode::NotFound.into(),
                 message: "Not this one.".into(),
@@ -385,7 +385,7 @@ pub(crate) mod tests {
                 ..Default::default()
             });
             r.answer(|p| matches!(p, Pending::Send { .. }), refused);
-            let given: Vec<_> = std::mem::take(&mut r.e.events)
+            let given: Vec<_> = std::mem::take(r.e.events_mut())
                 .into_iter()
                 .filter_map(|e| match e {
                     Event::Failed { unsent, .. } => {
@@ -415,7 +415,7 @@ pub(crate) mod tests {
     fn a_wrong_clock_makes_no_wait_longer_than_slow_mode() {
         let mut r = Read::owned();
         let channel = r.channel;
-        let now = r.e.now;
+        let now = r.e.now();
         let month = 30 * 86_400;
         r.e.held_by_slow_mode(channel, month);
         assert_eq!(r.e.slowmode_wait(channel, now), 6 * 3600);
@@ -426,7 +426,7 @@ pub(crate) mod tests {
         // One noted for tomorrow doesn't hide that of just now.
         r.e.sent_at(channel, now + 86_400);
         r.e.sent_at(channel, now);
-        assert_eq!(r.e.outbox.last_sent_in(channel), Some(now));
+        assert_eq!(r.e.last_sent_in(channel), Some(now));
     }
 
     /// Until the log lists it, a device reads nothing.
@@ -434,12 +434,12 @@ pub(crate) mod tests {
     fn a_devices_own_document_goes_again_after_the_server_failed() {
         let mut r = Read::joined();
         r.requests();
-        let me = SigningKey::from_seed(&r.e.keys.identity.to_seed());
+        let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
         let (at, hash) = (r.log().head_sequence + 1, r.log().head_hash);
         let update = Change::UpdateIdentity(pb::UpdateIdentity {
-            document: Some(r.e.keys.document.clone()),
+            document: Some(r.e.keys().document.clone()),
         });
-        let entry = crate::sign_entry(&me, at, Some(hash), r.e.now, update);
+        let entry = crate::sign_entry(&me, at, Some(hash), r.e.now(), update);
         r.e.submit(entry, String::new());
         r.e.pump();
         let submits = |r: &mut Read| {
@@ -449,13 +449,13 @@ pub(crate) mod tests {
                 .count()
         };
         assert_eq!(submits(&mut r), 1);
-        r.e.events.clear();
+        r.e.events_mut().clear();
         r.answer(
             |p| matches!(p, Pending::Submit(_)),
             failure(ErrorCode::Unavailable),
         );
         assert!(told(&mut r).is_empty());
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.tick(now + 1_500);
         assert_eq!(submits(&mut r), 1);
     }
@@ -467,8 +467,8 @@ pub(crate) mod tests {
         let mut r = Read::owned();
         let slot = r.channel;
         let head = Head::of(r.log());
-        let group = r.e.device.create_group(slot, 0, head).unwrap();
-        let s = r.e.slots.entry(slot).or_default();
+        let group = r.e.device().create_group(slot, 0, head).unwrap();
+        let s = r.e.slots_mut().entry(slot).or_default();
         (s.group, s.busy, s.again) = (Some(group), true, false);
         s.sent_commit = Some(vec![7]);
         r.e.clear_queued_requests();
@@ -481,7 +481,7 @@ pub(crate) mod tests {
             |p| matches!(p, Pending::Commit { .. }),
             failure(ErrorCode::Internal),
         );
-        assert_eq!(r.e.slots[&slot].sent_commit, Some(vec![7]));
+        assert_eq!(r.e.slots()[&slot].sent_commit, Some(vec![7]));
         let mut asked = r.requests().into_iter();
         assert!(asked.any(|(_, q)| matches!(q, Request::GetCommits(_))));
     }

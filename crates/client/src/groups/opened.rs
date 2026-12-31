@@ -503,7 +503,7 @@ pub(crate) mod tests {
     }
 
     fn says(r: &mut Read, body: &str) {
-        let (channel, now) = (r.channel, r.e.now_ms);
+        let (channel, now) = (r.channel, r.e.now_ms());
         r.e.send_text(channel, body, now);
     }
 
@@ -520,7 +520,7 @@ pub(crate) mod tests {
         r.write(&mallory, sight(channel, member(&mallory), true), None);
         assert_eq!(r.e.opening(channel), Some(&first));
         // Not for others than those shown.
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.send_anyway(channel, first.mark() ^ 1, now);
         assert!(r.send_queued(99).is_none());
         r.e.send_anyway(channel, first.mark(), now);
@@ -566,7 +566,7 @@ pub(crate) mod tests {
         });
         r.write(&by, given, None);
         r.write(&mallory, sight(channel, member(&mallory), true), None);
-        let (first, now) = (r.e.opening(channel).unwrap().mark(), r.e.now_ms);
+        let (first, now) = (r.e.opening(channel).unwrap().mark(), r.e.now_ms());
         r.write(&nina, sight(channel, member(&nina), true), None);
         let second = r.e.opening(channel).unwrap();
         // Named is who began it.
@@ -989,7 +989,7 @@ pub(crate) mod tests {
     #[test]
     fn a_deletion_and_a_key_pass_what_waits_and_the_words_keep_their_order() {
         let (mut r, _, mallory) = private();
-        let (channel, now) = (r.channel, r.e.now_ms);
+        let (channel, now) = (r.channel, r.e.now_ms());
         says(&mut r, "before");
         r.send_queued(9).unwrap();
         r.accept(7, now / 1_000);
@@ -1000,14 +1000,14 @@ pub(crate) mod tests {
         assert!(r.send_queued(head).is_none());
         let named = [(7, [1; 16])];
         r.e.delete_message(channel, &named, None, crate::Signing::IfNeeded, now);
-        let queued = &mut r.e.channels.get_mut(&channel).unwrap().outbox;
+        let queued = &mut r.e.channels_mut().get_mut(&channel).unwrap().outbox;
         if let Some(Outgoing::Text(deletion)) = queued.back_mut() {
             deletion.signed = true;
         }
         queued.push_back(Outgoing::Control(pb::Content::default()));
         r.e.pass_waiting(channel);
         let bodies = |r: &Read| -> Vec<String> {
-            let queued = r.e.channels[&channel].outbox.iter();
+            let queued = r.e.channels()[&channel].outbox.iter();
             queued
                 .map(|o| match o {
                     Outgoing::Text(t) if t.deletes.is_empty() => t.body().to_owned(),
@@ -1673,7 +1673,7 @@ pub(crate) mod tests {
         step(&mut r, &mallory, sight(channel, member(&mallory), true));
         step(&mut r, &mallory, sight(channel, Subject::Role(fans), true));
         let anyway = |r: &mut Read| {
-            let (mark, now) = (r.e.opening(channel).unwrap().mark(), r.e.now_ms);
+            let (mark, now) = (r.e.opening(channel).unwrap().mark(), r.e.now_ms());
             r.e.send_anyway(channel, mark, now);
             assert_eq!(r.e.opening(channel), None);
             agrees(r);
@@ -1712,7 +1712,7 @@ pub(crate) mod tests {
     #[test]
     fn whoever_was_let_in_isn_t_kept_from_their_own_words() {
         let mut r = Read::joined();
-        let me = SigningKey::from_seed(&r.e.keys.identity.to_seed());
+        let me = SigningKey::from_seed(&r.e.keys().identity.to_seed());
         let (by, channel, [eve]) = (r.owner_key(), r.channel, admitted(&mut r));
         let role = Change::CreateRole(pb::CreateRole {
             name: "Keepers".into(),
@@ -1755,7 +1755,7 @@ pub(crate) mod tests {
             })
         };
         let [eve, bob, carol] = [(); 3].map(|()| SigningKey::generate());
-        let until = r.e.now + 3_600;
+        let until = r.e.now() + 3_600;
         // Each joins by the invite whose code is their key.
         step(&mut r, &mallory, invites(eve.public().as_bytes()));
         step(&mut r, &by, timeout(&mallory, until));

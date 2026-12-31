@@ -1160,6 +1160,13 @@ impl Engine {
     pub(crate) fn statuses_wakeup(&self) -> Option<u64> {
         self.statuses.statuses_wakeup(&PresenceView::new(self))
     }
+
+    /// Sets what the server last said of this member's hidden status, for
+    /// tests that need to start from a known appearance.
+    #[cfg(test)]
+    pub(crate) fn set_statuses_hidden(&mut self, hidden: Option<bool>) {
+        self.statuses.hidden = hidden;
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -1288,7 +1295,7 @@ mod tests {
             loop {
                 let mut any = false;
                 for i in 0..reads.len() {
-                    let now = reads[i].e.now_ms;
+                    let now = reads[i].e.now_ms();
                     reads[i].e.tick(now);
                     for (id, request) in reads[i].requests() {
                         let me = reads[i].e.identity().to_vec();
@@ -1355,13 +1362,13 @@ mod tests {
     }
 
     fn pass(r: &mut Read, ms: u64) {
-        let now = r.e.now_ms + ms;
+        let now = r.e.now_ms() + ms;
         r.e.tick(now);
     }
 
     fn give(r: &mut Read, wish: Wish, chosen: bool) {
         let from = if chosen { Source::Chosen } else { Source::Read };
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.set_status(wish, from, now);
     }
 
@@ -1369,7 +1376,7 @@ mod tests {
     fn twin(r: &Read) -> Read {
         let e = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
         let mut twin = r.beside(e);
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         twin.e.set_time(now);
         twin.requests();
         twin
@@ -1427,7 +1434,7 @@ mod tests {
                 own_text: true,
                 ..Status::default()
             };
-            status::seal(r.log(), &key, &r.e.keys.device, &status).unwrap()
+            status::seal(r.log(), &key, &r.e.keys().device, &status).unwrap()
         };
         let (newer, older) = (own("newer", 9), own("older", 8));
         for other in &others {
@@ -1458,7 +1465,7 @@ mod tests {
         // An older one served again isn't shown.
         let row = server.put(me.as_bytes(), older);
         let told = event(E::StatusChanged(pb::StatusChanged { row: Some(row) }));
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.receive(&told, now).unwrap();
         assert_eq!(r.e.status_of(&me), None);
 
@@ -1482,7 +1489,7 @@ mod tests {
             };
             r.write(&r.owner_key(), Change::UpdateIdentity(update), None);
         };
-        let document = r.e.keys.document.clone();
+        let document = r.e.keys().document.clone();
         let certificate = issue_device_certificate(&by, phone.public(), "Phone", 1);
         let with = next_document(&by, &document, |c| add_device(c, &certificate)).unwrap();
         write(&mut r, &with);
@@ -1491,7 +1498,7 @@ mod tests {
         let key = r.e.newest_names_key_held().unwrap();
         let status = wish(State::Away, "lunch").status.unwrap();
         let sealed = status::seal(r.log(), &key, &phone, &status).unwrap();
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         let mut told = |r: &mut Read, who: &PublicKey| {
             let row = server.put(who.as_bytes(), sealed.clone());
             let told = event(E::StatusChanged(pb::StatusChanged { row: Some(row) }));
@@ -1515,7 +1522,7 @@ mod tests {
         connect(&mut r, false);
         r.requests();
         give(&mut r, wish(State::Away, "lunch"), true);
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.tick(now);
         let posts = |(_, q): &(u64, Request)| matches!(q, Request::SetStatus(_));
         assert!(!r.requests().iter().any(posts));
@@ -1525,7 +1532,7 @@ mod tests {
         connect(&mut r, false);
         server.serve(&mut [&mut r]);
         r.e.statuses.wish = Some((wish(State::Away, "lunch"), Source::Read));
-        r.e.statuses.turn_at = r.e.now_ms + 1_000;
+        r.e.statuses.turn_at = r.e.now_ms() + 1_000;
         pass(&mut r, 999);
         server.serve(&mut [&mut r]);
         assert_eq!(server.asked, 0);
@@ -1554,7 +1561,7 @@ mod tests {
         // What it knew, before it signs in and while its home can't be
         // reached though this community answers.
         let kept = wish(State::Online, "at work");
-        let now = laptop.e.now_ms;
+        let now = laptop.e.now_ms();
         laptop.e.use_statuses();
         // Given as read before there was a connection: it isn't.
         for from in [Source::Read, Source::Kept] {
@@ -1596,7 +1603,7 @@ mod tests {
         // Hidden, it is told at once.
         let (mut r, mut server) = (Read::owned(), Server::default());
         connect(&mut r, false);
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.set_status(home, Source::Kept, now);
         assert_eq!(r.e.hidden_said(), pb::Hidden::Yes);
         server.serve(&mut [&mut r]);
@@ -1656,7 +1663,7 @@ mod tests {
             give(&mut r, lunch.clone(), true);
             server.serve(&mut [&mut r]);
             assert_eq!(server.asked, 0);
-            assert_eq!(r.e.statuses_wakeup(), Some(r.e.now_ms + KEY_WAIT_MS));
+            assert_eq!(r.e.statuses_wakeup(), Some(r.e.now_ms() + KEY_WAIT_MS));
             pass(&mut r, KEY_WAIT_MS);
             server.serve(&mut [&mut r]);
             assert_eq!(server.asked, 1);
@@ -1697,7 +1704,7 @@ mod tests {
         r.admit(&bob);
         connect(&mut r, false);
         server.serve(&mut [&mut r]);
-        let start = r.e.now_ms;
+        let start = r.e.now_ms();
         let old = r.e.newest_names_key_held().unwrap();
         let mut posted = None;
         for n in 0..12 {
@@ -1715,7 +1722,7 @@ mod tests {
             pass(&mut r, KEY_WAIT_MS - 60_000);
             server.serve(&mut [&mut r]);
             if posted.is_none() && server.asked > 0 {
-                posted = Some(r.e.now_ms - start);
+                posted = Some(r.e.now_ms() - start);
             }
         }
         assert!(posted.is_some_and(|at| at <= 3 * KEY_WAIT_MS), "{posted:?}");
@@ -1817,7 +1824,7 @@ mod tests {
         let mut r = Read::owned();
         let (me, by, phone) = (r.e.identity(), r.owner_key(), SigningKey::generate());
         let mut server = Server::default();
-        let document = r.e.keys.document.clone();
+        let document = r.e.keys().document.clone();
         let certificate = issue_device_certificate(&by, phone.public(), "Phone", 1);
         let with = next_document(&by, &document, |c| add_device(c, &certificate)).unwrap();
         let without = next_document(&by, &with, |c| revoke_device(c, &phone.public())).unwrap();
@@ -1835,11 +1842,11 @@ mod tests {
         };
         let real = wish(State::Online, "found").status.unwrap();
         let seal = |status, device| status::seal(r.log(), &key, device, status).unwrap();
-        let (far, real) = (seal(&far, &phone), seal(&real, &r.e.keys.device));
+        let (far, real) = (seal(&far, &phone), seal(&real, &r.e.keys().device));
         for sealed in [far, real.clone()] {
             let row = server.put(me.as_bytes(), sealed);
             let told = event(E::StatusChanged(pb::StatusChanged { row: Some(row) }));
-            let now = r.e.now_ms;
+            let now = r.e.now_ms();
             r.e.receive(&told, now).unwrap();
         }
         assert_eq!(r.e.status_of(&me), None);
@@ -1851,7 +1858,7 @@ mod tests {
         let mut told = |closed: &mut Read| {
             let row = server.put(me.as_bytes(), real.clone());
             let told = event(E::StatusChanged(pb::StatusChanged { row: Some(row) }));
-            let now = closed.e.now_ms;
+            let now = closed.e.now_ms();
             closed.e.receive(&told, now).unwrap();
         };
         told(&mut closed);
@@ -1936,7 +1943,7 @@ mod tests {
             let told = E::StatusChanged(pb::StatusChanged {
                 row: Some(old.clone()),
             });
-            let now = r.e.now_ms;
+            let now = r.e.now_ms();
             r.e.receive(&event(told.clone()), now).unwrap();
             let keeps = |r: &mut Read, ms: u64| {
                 let mut posts = 0;
@@ -1956,7 +1963,7 @@ mod tests {
                                 old.sealed.clone()
                             },
                         };
-                        let now = r.e.now_ms;
+                        let now = r.e.now_ms();
                         r.e.receive(&response(id, Reply::StatusKept(answer)), now)
                             .unwrap();
                         r.e.receive(&event(told.clone()), now).unwrap();
@@ -1988,7 +1995,7 @@ mod tests {
         for (many, posts) in [(false, 1), (true, 0)] {
             let (mut r, mut server) = (Read::owned(), Server::default());
             let me = r.e.identity();
-            let c = r.e.community.as_mut().unwrap();
+            let c = r.e.community_mut().as_mut().unwrap();
             let one = c.members[&me].clone();
             while many && c.members.len() <= MANY {
                 c.members
@@ -2017,7 +2024,7 @@ mod tests {
         assert_eq!(server.asked, 1);
         let mut hidden = wish(State::Online, "back at two");
         hidden.hidden = true;
-        hidden.status.as_mut().unwrap().text_until = r.e.now + 60;
+        hidden.status.as_mut().unwrap().text_until = r.e.now() + 60;
         r.e.statuses.posting = true;
         give(&mut r, hidden, true);
         // The server had refused what was under way.
@@ -2076,7 +2083,7 @@ mod tests {
                 if arrives {
                     let frame = waiting[i].pop_front().unwrap();
                     let r = if i == 0 { &mut a } else { &mut b };
-                    let now = r.e.now_ms;
+                    let now = r.e.now_ms();
                     r.e.receive(&frame, now).unwrap();
                 } else {
                     let (id, request) = asked[i].pop_front().unwrap();
@@ -2150,7 +2157,7 @@ mod tests {
         give(&mut r, wish(State::Online, ""), false);
         r.e.statuses.hidden = Some(true);
         r.requests();
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.tick(now);
         let posts = |(_, q): &(u64, Request)| matches!(q, Request::SetStatus(_));
         assert!(!r.requests().iter().any(posts));
@@ -2173,14 +2180,14 @@ mod tests {
         // Not before it is known, and at once then.
         server.serve(&mut [&mut r]);
         assert_eq!(attests(&server), 0);
-        assert!(r.e.trust_wakeup().is_some_and(|at| at > r.e.now_ms));
+        assert!(r.e.trust_wakeup().is_some_and(|at| at > r.e.now_ms()));
         let shown = wish(State::Online, "");
         let mut told = twin(&r);
         connect(&mut told, false);
-        told.e.now_ms = r.e.now_ms;
+        told.e.set_now_ms(r.e.now_ms());
         told.e.attest_if_due();
         give(&mut told, shown, false);
-        assert_eq!(told.e.trust_wakeup(), Some(told.e.now_ms));
+        assert_eq!(told.e.trust_wakeup(), Some(told.e.now_ms()));
         let hidden = Wish {
             hidden: true,
             ..wish(State::Online, "")
@@ -2230,13 +2237,13 @@ mod tests {
         pass(&mut r, TURN_MS);
         server.serve(&mut [&mut r]);
         let there = server.status(&r, &me).unwrap();
-        assert_eq!(there.state_until, r.e.now + AWAY_SECONDS);
+        assert_eq!(there.state_until, r.e.now() + AWAY_SECONDS);
         pass(&mut r, 2 * 3_600_000);
         server.serve(&mut [&mut r]);
         assert_eq!(server.asked, 1);
         let renews = r.e.statuses_wakeup().unwrap();
         assert_eq!(renews, (there.state_until - AWAY_LEFT_SECONDS) * 1_000);
-        let wait = renews - r.e.now_ms;
+        let wait = renews - r.e.now_ms();
         pass(&mut r, wait);
         server.serve(&mut [&mut r]);
         assert_eq!(server.asked, 2);
@@ -2245,7 +2252,7 @@ mod tests {
         let end = r.e.statuses_wakeup().unwrap();
         assert_eq!(r.e.status_of(&me).unwrap().state, State::Away);
         r.e.take();
-        let wait = end - r.e.now_ms;
+        let wait = end - r.e.now_ms();
         pass(&mut r, wait);
         assert_eq!(r.e.status_of(&me).unwrap().state, State::Online);
         assert!(r.e.take().1.contains(&Event::StatusesChanged));
@@ -2256,7 +2263,7 @@ mod tests {
         let (mut r, mut server) = (Read::owned(), Server::default());
         // Its place in the log is held by a member key.
         let me = r.e.identity();
-        let document = r.e.keys.document.clone();
+        let document = r.e.keys().document.clone();
         let next = next_document(&r.owner_key(), &document, |content| {
             content.address = member::address(&me);
         });
@@ -2293,7 +2300,7 @@ mod tests {
         connect(&mut r, false);
         server.serve(&mut [&mut r]);
         give(&mut r, wish(State::Away, "a\u{1}"), true);
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         assert!(r.e.statuses_wakeup().is_none_or(|at| at > now));
         pass(&mut r, TURN_MS);
         server.serve(&mut [&mut r]);
@@ -2317,13 +2324,13 @@ mod tests {
                 code: code.into(),
                 ..Default::default()
             };
-            let now = r.e.now_ms;
+            let now = r.e.now_ms();
             r.e.receive(&response(id, Reply::Error(error)), now)
                 .unwrap();
         };
         refuse(&mut r, ErrorCode::RateLimited);
         assert!(r.requests().is_empty());
-        assert_eq!(r.e.statuses_wakeup(), Some(r.e.now_ms + LIMITED_MS));
+        assert_eq!(r.e.statuses_wakeup(), Some(r.e.now_ms() + LIMITED_MS));
         pass(&mut r, LIMITED_MS);
         server.serve(&mut [&mut r]);
         assert_eq!(server.asked, 1);
@@ -2342,7 +2349,7 @@ mod tests {
     fn the_home_is_told_whether_this_device_is_used() {
         let mut r = Read::owned();
         connect(&mut r, false);
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.requests();
         let told = |r: &mut Read| -> Vec<bool> {
             let all = r.requests().into_iter();

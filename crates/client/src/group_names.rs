@@ -143,7 +143,7 @@ mod tests {
             (sequence, channel + 1, Some(sequence)),
         ] {
             let mut assignment = Assignment::new(GroupMode::Shared);
-            assignment.update(read.log(), &read.e.tracker, &[channel]);
+            assignment.update(read.log(), read.e.tracker(), &[channel]);
             let saved = Checkpoint {
                 sequence: saved_at,
                 names: BTreeMap::from([(99, BTreeSet::from([saved_channel]))]),

@@ -179,7 +179,7 @@ mod tests {
 
     /// An answer without use, asked about again as soon as it comes.
     fn asks_for_an_hour(r: &mut Read, same: bool) -> usize {
-        let (began, mut asked) = (r.e.now_ms, 0);
+        let (began, mut asked) = (r.e.now_ms(), 0);
         for step in 0..3_600 {
             r.e.set_time(began + step * 1_000);
             let from = if same { 5 } else { step };
@@ -248,7 +248,7 @@ mod tests {
         let waits = |r: &Read| {
             r.e.queued_requests()
                 .iter()
-                .any(|(at, ..)| *at > r.e.now_ms)
+                .any(|(at, ..)| *at > r.e.now_ms())
         };
         assert!(waits(&r));
         r.e.news();
@@ -264,7 +264,7 @@ mod tests {
         });
         let waits = |r: &Read| {
             let mut queued = r.e.queued_requests().iter();
-            queued.any(|(at, _, q)| *q == ask && *at > r.e.now_ms)
+            queued.any(|(at, _, q)| *q == ask && *at > r.e.now_ms())
         };
         while !waits(r) {
             r.e.request(Pending::Entries, ask.clone());
@@ -279,7 +279,7 @@ mod tests {
     fn what_the_person_does_is_a_reason_to_ask() {
         let mut r = Read::owned();
         r.requests();
-        let (channel, now) = (r.channel, r.e.now_ms);
+        let (channel, now) = (r.channel, r.e.now_ms());
         assert!(!goes_after(&mut r, |r| r.e.tick(now)));
         assert!(goes_after(&mut r, |r| {
             r.e.send_text(channel, "hello", now);
@@ -311,7 +311,7 @@ mod tests {
     #[test]
     fn a_change_the_server_took_is_a_reason_to_ask() {
         let mut r = Read::owned();
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         assert!(r.e.change(crate::names_keys::channel("second"), now));
         r.requests();
         assert!(goes_after(&mut r, |r| r.answer(
@@ -326,8 +326,8 @@ mod tests {
         let mut r = Read::owned();
         let slot = r.channel;
         let head = moose_core::encryption::Head::of(r.log());
-        let group = r.e.device.create_group(slot, 0, head).unwrap();
-        r.e.slots.entry(slot).or_default().group = Some(group);
+        let group = r.e.device().create_group(slot, 0, head).unwrap();
+        r.e.slots_mut().entry(slot).or_default().group = Some(group);
         r.requests();
         assert!(goes_after(&mut r, |r| r.e.change_taken(slot)));
         assert!(!goes_after(&mut r, |r| r.e.change_taken(slot)));
@@ -361,11 +361,11 @@ mod tests {
     fn a_clock_set_back_holds_up_no_question() {
         let mut r = Read::owned();
         let ask = Request::GetEntries(pb::GetEntries::default());
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         for _ in 0..12 {
             r.e.asks_at(&Pending::Entries, &ask);
         }
-        r.e.now_ms = now - 86_400_000;
+        r.e.set_now_ms(now - 86_400_000);
         assert_eq!(r.e.asks_at(&Pending::Entries, &ask), 0);
     }
 
@@ -374,7 +374,7 @@ mod tests {
     fn a_device_without_key_packages_is_asked_for_ever_less() {
         let mut r = Read::owned();
         let device = SigningKey::generate().public();
-        let (mut asked, began) = (0, r.e.now_ms);
+        let (mut asked, began) = (0, r.e.now_ms());
         for step in 0..(6 * 360) {
             r.e.set_time(began + step * 10_000);
             if r.e.may_be_claimed(&device) {

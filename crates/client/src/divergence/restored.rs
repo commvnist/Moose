@@ -689,16 +689,16 @@ mod tests {
     fn another_side_of_a_split_says_nothing_of_where_a_device_was_out() {
         let mut r = crate::names_keys::Read::owned();
         let (by, out) = (r.owner_key(), OutAt::of(&pb::GroupCommit::default()));
-        r.e.slots.entry(r.channel).or_default().out_at = Some(out);
+        r.e.slots_mut().entry(r.channel).or_default().out_at = Some(out);
         let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
-        assert_eq!(kept.slots[&r.channel].out_at, Some(out));
+        assert_eq!(kept.slots()[&r.channel].out_at, Some(out));
         let entry = r.signed(&by, crate::names_keys::channel("theirs"), None);
         let side = pb::Superseded {
             entries: vec![entry],
             ..Default::default()
         };
         assert!(r.e.give_way(side));
-        assert!(r.e.slots.values().all(|s| s.out_at.is_none()));
+        assert!(r.e.slots().values().all(|s| s.out_at.is_none()));
     }
 
     /// Whether this device hears it while changes are given back, or as it
@@ -706,10 +706,11 @@ mod tests {
     #[test]
     fn who_was_removed_gives_nothing_back_and_asks_no_more() {
         let r = crate::names_keys::Read::owned();
-        let length = r.e.log.len() as u64;
+        let length = r.e.log().len() as u64;
         for connects in [false, true] {
             let mut e = engine();
-            (e.log, e.community) = (r.e.log.clone(), Some(r.log().clone()));
+            e.set_log(r.e.log().to_vec());
+            e.set_community(Some(r.log().clone()));
             e.set_member(true);
             e.set_signed_in(true);
             let refused = || pb::Error {
@@ -720,7 +721,7 @@ mod tests {
                 let ready = pb::Ready {
                     head: Some(pb::Head {
                         sequence: 0,
-                        hash: entry_hash(&e.log[0]).to_vec(),
+                        hash: entry_hash(&e.log()[0]).to_vec(),
                         root_hash: r.log().root_hash.to_vec(),
                         ..Default::default()
                     }),
@@ -753,7 +754,8 @@ mod tests {
             for (member, removed) in [(true, false), (false, false), (false, true)] {
                 let r = crate::names_keys::Read::owned();
                 let mut e = engine();
-                (e.log, e.community) = (r.e.log.clone(), Some(r.log().clone()));
+                e.set_log(r.e.log().to_vec());
+                e.set_community(Some(r.log().clone()));
                 e.set_member(member);
                 e.set_removed(removed);
                 e.set_signed_in(true);

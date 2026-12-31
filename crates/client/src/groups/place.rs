@@ -1669,7 +1669,7 @@ pub(crate) mod tests {
     #[test]
     fn only_another_members_document_lists_a_device() {
         let mut e = engine();
-        let device = e.device.device_key();
+        let device = e.device().device_key();
         let other = SigningKey::generate();
         let theirs = sign_document(
             &other,
@@ -1693,15 +1693,18 @@ pub(crate) mod tests {
             sealed_nickname: device.to_vec(),
         });
         // Another member's app may post this member's newer document.
-        let own = update(&e.keys.document);
+        let own = update(&e.keys().document);
         for (change, listed) in [(nickname, false), (own, false), (update(&theirs), true)] {
             let entry = |n, change| sign_entry(&other, n, Some([0; 32]), T0 / 1000, change);
-            e.log = vec![entry(0, Change::Leave(pb::Leave {})), entry(1, change)];
+            e.set_log(vec![
+                entry(0, Change::Leave(pb::Leave {})),
+                entry(1, change),
+            ]);
             assert_eq!(
                 e.groups.contested_since(&GroupsView::new(&e), 0),
                 listed,
                 "{:?}",
-                e.log[1]
+                e.log()[1]
             );
         }
     }
@@ -1709,7 +1712,7 @@ pub(crate) mod tests {
     #[test]
     fn a_rotation_that_only_disputed_an_identity_makes_nobody_else_this_member() {
         let mut e = engine();
-        let (me, device) = (e.identity(), e.device.device_key());
+        let (me, device) = (e.identity(), e.device().device_key());
         let other = SigningKey::generate();
         let theirs = sign_document(
             &other,
@@ -1736,7 +1739,7 @@ pub(crate) mod tests {
             ..Default::default()
         });
         let entry = |n, change| sign_entry(&other, n, Some([0; 32]), T0 / 1000, change);
-        e.log = vec![
+        e.set_log(vec![
             entry(0, rotation),
             entry(
                 1,
@@ -1744,21 +1747,21 @@ pub(crate) mod tests {
                     document: Some(theirs),
                 }),
             ),
-        ];
+        ]);
         let found = Change::Found(pb::Found {
             name: "Friends".into(),
-            owner_document: Some(e.keys.document.clone()),
+            owner_document: Some(e.keys().document.clone()),
             kind: pb::SpaceKind::Community.into(),
             ..Default::default()
         });
-        let mine = SigningKey::from_seed(&e.keys.identity.to_seed());
+        let mine = SigningKey::from_seed(&e.keys().identity.to_seed());
         let (mut community, _) = Community::found(&sign_entry(&mine, 0, None, 1, found)).unwrap();
         // Applied, the rotation made the other member's document this one's.
-        e.community = Some(community.clone());
+        e.set_community(Some(community.clone()));
         assert!(!e.groups.contested_since(&GroupsView::new(&e), 0));
         // Kept only as a dispute, it made nobody this member.
         community.disputed.insert(me, 0);
-        e.community = Some(community);
+        e.set_community(Some(community));
         assert!(e.groups.contested_since(&GroupsView::new(&e), 0));
     }
 
@@ -1851,7 +1854,7 @@ pub(crate) mod tests {
         let by = r.owner_key();
         let them = [engine(), engine(), engine()];
         for other in &them {
-            let who = SigningKey::from_seed(&other.keys.identity.to_seed());
+            let who = SigningKey::from_seed(&other.keys().identity.to_seed());
             let invite = pb::CreateInvite {
                 code_hash: invite_code_hash(who.public().as_bytes()).to_vec(),
                 ..Default::default()
@@ -1859,7 +1862,7 @@ pub(crate) mod tests {
             r.write(&by, Change::CreateInvite(invite), None);
             let join = pb::Join {
                 invite_code: who.public().to_vec(),
-                identity_document: Some(other.keys.document.clone()),
+                identity_document: Some(other.keys().document.clone()),
                 ..Default::default()
             };
             r.write(&who, Change::Join(join), None);
@@ -1872,7 +1875,7 @@ pub(crate) mod tests {
     /// claims.
     fn claims_in_step(r: &mut Read, channel: Id) -> Vec<Vec<u8>> {
         r.requests();
-        let group = r.e.slots[&channel].group.as_ref().unwrap();
+        let group = r.e.slots()[&channel].group.as_ref().unwrap();
         let (epoch, head) = (group.epoch(), group.head().unwrap().sequence);
         r.answer(
             |p| matches!(p, Pending::Commits { .. }),
@@ -1898,23 +1901,24 @@ pub(crate) mod tests {
     ) -> (Group, impl Fn(PublicKey) -> pb::ToAddAnew + use<>) {
         let channel = r.channel;
         let readers = r.e.current_readers(channel).unwrap();
-        let device = &r.e.device;
+        let device = &r.e.device();
         let mut group = device.create_group(channel, 0, readers.head).unwrap();
         let packages = them
             .each_ref()
-            .map(|o| (o.device.device_key(), o.device.key_package().unwrap()));
+            .map(|o| (o.device().device_key(), o.device().key_package().unwrap()));
         let packages = BTreeMap::from(packages);
         let commit = device
             .reconcile(&mut group, &readers, &|d| packages.get(d).cloned(), true)
             .unwrap()
             .unwrap();
         group.merge_own_commit(device).unwrap();
-        r.e.slots.entry(channel).or_default().group = Some(group);
+        let me = device.device_key();
+        r.e.slots_mut().entry(channel).or_default().group = Some(group);
         let hint = moose_e2ee::encryption::commit_head_hint(&commit.commit);
         let (welcome, tree) = (commit.welcome.unwrap(), commit.tree.unwrap());
-        let theirs = &them[1].device;
+        let theirs = them[1].device();
         let theirs = theirs.join_at(&welcome, &tree, hint, |_| Ok(readers.clone()));
-        let (me, head_sequence) = (device.device_key(), readers.head.sequence);
+        let head_sequence = readers.head.sequence;
         let ask = move |device: PublicKey| pb::ToAddAnew {
             group: channel,
             device: device.to_vec(),
@@ -1943,7 +1947,7 @@ pub(crate) mod tests {
         let channel = r.channel;
         let _ = asked_by_a_reader(&mut r, &them);
         let step = |r: &Read| {
-            let group = r.e.slots[&channel].group.as_ref();
+            let group = r.e.slots()[&channel].group.as_ref();
             group.map(|g| (g.start(), g.epoch(), g.head().unwrap().sequence))
         };
         let held = step(&r);
@@ -1975,7 +1979,7 @@ pub(crate) mod tests {
 
     /// Answers `r` that the group stands where it does here.
     fn stands(r: &mut Read) -> Vec<Request> {
-        let group = r.e.slots[&r.channel].group.as_ref().unwrap();
+        let group = r.e.slots()[&r.channel].group.as_ref().unwrap();
         let page = pb::Commits {
             epoch: group.epoch(),
             head_sequence: group.head().unwrap().sequence,
@@ -1992,8 +1996,8 @@ pub(crate) mod tests {
     /// The newest entry comes with the server naming `r`'s device first.
     fn is_first(r: &mut Read) -> u64 {
         let head = r.e.current_readers(r.channel).unwrap().head.sequence;
-        let me = r.e.device.device_key();
-        r.e.slots.get_mut(&r.channel).unwrap().ranked = Some((head, vec![me]));
+        let me = r.e.device().device_key();
+        r.e.slots_mut().get_mut(&r.channel).unwrap().ranked = Some((head, vec![me]));
         head
     }
 
@@ -2047,7 +2051,7 @@ pub(crate) mod tests {
         };
         r.answer(|p| matches!(p, Pending::Lease { .. }), Reply::Error(held));
         assert!(claimed(&stands(&mut r)).is_empty());
-        r.e.set_time(r.e.now_ms + 15_000);
+        r.e.set_time(r.e.now_ms() + 15_000);
         assert_eq!(claimed(&looks(&mut r)), [head]);
     }
 
@@ -2090,10 +2094,10 @@ pub(crate) mod tests {
         stands(&mut r);
         let taken = Reply::CommitAccepted(pb::CommitAccepted::default());
         r.answer(|p| matches!(p, Pending::Commit { .. }), taken);
-        let group = r.e.slots[&r.channel].group.as_ref().unwrap();
+        let group = r.e.slots()[&r.channel].group.as_ref().unwrap();
         let held: Vec<PublicKey> = group.members().into_iter().map(|(_, d)| d).collect();
         assert_eq!(group.head().unwrap().sequence, head + 1);
-        let holds = |n: usize| held.contains(&them[n].device.device_key());
+        let holds = |n: usize| held.contains(&them[n].device().device_key());
         assert_eq!([holds(0), holds(1), holds(2)], [false, true, true]);
     }
 
@@ -2165,7 +2169,11 @@ pub(crate) mod tests {
         };
         assert_eq!(asked(&mut r, 1..4), [3, 2, 1]);
         assert_eq!(asked(&mut r, 1..6), [5, 4]);
-        r.e.slots.get_mut(&channel).unwrap().no_welcome.clear();
+        r.e.slots_mut()
+            .get_mut(&channel)
+            .unwrap()
+            .no_welcome
+            .clear();
         assert_eq!(asked(&mut r, 1..3), [2, 1]);
     }
 
@@ -2178,10 +2186,10 @@ pub(crate) mod tests {
         let mut readers = r.e.current_readers(channel).unwrap();
         readers.head.sequence += 2;
         readers.head.hash = [7; 32];
-        let device = &them[0].device;
+        let device = them[0].device();
         let mut group = device.create_group(channel, 0, readers.head).unwrap();
-        let package = r.e.device.key_package().unwrap();
-        let mine = r.e.device.device_key();
+        let package = r.e.device().key_package().unwrap();
+        let mine = r.e.device().device_key();
         let packages = |d: &PublicKey| (*d == mine).then(|| package.clone());
         let commit = device
             .reconcile(&mut group, &readers, &packages, true)
@@ -2252,14 +2260,14 @@ pub(crate) mod tests {
         let channel = r.channel;
         let _ = asked_by_a_reader(&mut r, &them);
         for n in 0..30 {
-            r.e.set_time(r.e.now_ms + 1_000);
+            r.e.set_time(r.e.now_ms() + 1_000);
             r.admit(&SigningKey::generate());
             let head = r.e.current_readers(channel).unwrap().head.sequence;
-            r.e.slots.get_mut(&channel).unwrap().lease = Some(head);
+            r.e.slots_mut().get_mut(&channel).unwrap().lease = Some(head);
             r.e.sync_slot(channel);
             r.e.pump();
             r.requests();
-            let group = r.e.slots[&channel].group.as_ref().unwrap();
+            let group = r.e.slots()[&channel].group.as_ref().unwrap();
             let (epoch, head_sequence) = (group.epoch(), group.head().unwrap().sequence);
             r.answer(
                 |p| matches!(p, Pending::Commits { .. }),
@@ -2275,7 +2283,7 @@ pub(crate) mod tests {
         // Each is taken, and the group is where it was.
         let mut went = 0;
         for _ in 0..30 {
-            r.e.set_time(r.e.now_ms + 1_000);
+            r.e.set_time(r.e.now_ms() + 1_000);
             let change = pb::SubmitCommit {
                 channel,
                 ..Default::default()
@@ -2298,13 +2306,13 @@ pub(crate) mod tests {
             let (mut r, them) = four();
             let channel = r.channel;
             let (_, ask) = asked_by_a_reader(&mut r, &them);
-            let asker = &them[0].device;
+            let asker = them[0].device();
             let key = asker.device_key();
             let always = asker.last_resort_key_package().unwrap();
-            let epoch = |r: &Read| r.e.slots[&channel].group.as_ref().unwrap().epoch();
+            let epoch = |r: &Read| r.e.slots()[&channel].group.as_ref().unwrap().epoch();
 
             // One that reads nothing there isn't.
-            r.e.asked_to_add_anew(&ask(engine().device.device_key()));
+            r.e.asked_to_add_anew(&ask(engine().device().device_key()));
             r.e.pump();
             assert!(r.requests().is_empty());
 
@@ -2318,7 +2326,7 @@ pub(crate) mod tests {
             let package = vec![7; 100];
             let damaged = Reply::KeyPackage(pb::KeyPackage { package });
             for unusable in [none, damaged] {
-                r.e.set_time(r.e.now_ms + HOUR_MS);
+                r.e.set_time(r.e.now_ms() + HOUR_MS);
                 r.e.asked_to_add_anew(&ask(key));
                 r.e.pump();
                 assert_eq!(claims_in_step(&mut r, channel), [key.to_vec()]);
@@ -2332,7 +2340,7 @@ pub(crate) mod tests {
 
             for (hours, added) in [(1, true), (0, false), (1, true)] {
                 let before = epoch(&r);
-                r.e.set_time(r.e.now_ms + hours * HOUR_MS);
+                r.e.set_time(r.e.now_ms() + hours * HOUR_MS);
                 r.e.asked_to_add_anew(&ask(key));
                 r.e.pump();
                 if !added {
@@ -2362,8 +2370,8 @@ pub(crate) mod tests {
         let channel = r.channel;
         let readers = r.e.current_readers(channel).unwrap();
         let (mut theirs, ask) = asked_by_a_reader(&mut r, &them);
-        let asker = them[0].device.device_key();
-        let package = them[0].device.last_resort_key_package().unwrap();
+        let asker = them[0].device().device_key();
+        let package = them[0].device().last_resort_key_package().unwrap();
         // Their package stood there before, so the leaf stays the same.
         for asked in [false, true] {
             if asked {
@@ -2377,7 +2385,7 @@ pub(crate) mod tests {
                 if_added: [asker].into(),
                 ..Default::default()
             };
-            let (own, epoch) = (&them[1].device, theirs.epoch());
+            let (own, epoch) = (them[1].device(), theirs.epoch());
             let packages = |_: &PublicKey| Some(package.clone());
             let commit = own
                 .reconcile_renewing(&mut theirs, &readers, &renew, &packages, false)
@@ -2400,7 +2408,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 }),
             );
-            let group = r.e.slots[&channel].group.as_ref().unwrap();
+            let group = r.e.slots()[&channel].group.as_ref().unwrap();
             assert_eq!(group.epoch(), epoch + 1);
             let claims =
                 |(_, request): &(u64, Request)| matches!(request, Request::ClaimKeyPackage(_));
@@ -2415,7 +2423,7 @@ pub(crate) mod tests {
         r.requests();
         r.e.take();
         // Event { 999: "" } in a ServerFrame.
-        let (event, now) = ([0x1a, 3, 0xba, 0x3e, 0], r.e.now_ms);
+        let (event, now) = ([0x1a, 3, 0xba, 0x3e, 0], r.e.now_ms());
         let frame = pb::ServerFrame::decode(event.as_slice()).unwrap();
         let unknown = moose_proto::v1::server_frame::Frame::Event(pb::Event { event: None });
         assert_eq!(frame.frame, Some(unknown));
@@ -2464,8 +2472,8 @@ pub(crate) mod tests {
         let mut engines = vec![];
         for other in them {
             let mut o = r.beside(other).e;
-            o.assignment = Assignment::new(GroupMode::PerChannel);
-            for entry in &r.e.log {
+            o.set_assignment(Assignment::new(GroupMode::PerChannel));
+            for entry in r.e.log() {
                 o.take_entry(entry);
             }
             engines.push(o);
@@ -2486,11 +2494,11 @@ pub(crate) mod tests {
         }
         assert_eq!(firsts.len(), 4);
         // Nobody waits for someone who isn't there.
-        r.e.presence_known = true;
-        r.e.online = [people[0]].into_iter().collect();
+        r.e.set_presence_known(true);
+        r.e.set_online([people[0]].into_iter().collect());
         assert!((1..40).all(|at| turn(&r.e, at) <= SENDERS_TURN_MS + START_TURN_MS));
         assert!((1..40).any(|at| turn(&r.e, at) == SENDERS_TURN_MS + START_TURN_MS));
-        r.e.send_text(slot, "hello", r.e.now_ms);
+        r.e.send_text(slot, "hello", r.e.now_ms());
         assert!((1..40).all(|at| turn(&r.e, at) < SENDERS_TURN_MS));
     }
 
@@ -2498,7 +2506,7 @@ pub(crate) mod tests {
     fn a_device_let_in_by_a_commit_past_the_page_finds_it() {
         let (mut r, _) = four();
         let channel = r.channel;
-        r.e.slots.entry(channel).or_default().group = None;
+        r.e.slots_mut().entry(channel).or_default().group = None;
         r.e.sync_slot(channel);
         r.e.pump();
         let mut page = |commits: Vec<pb::GroupCommit>| {
@@ -2543,7 +2551,7 @@ pub(crate) mod tests {
 
     /// How often the person was told that a group broke.
     fn told_broken(e: &Engine) -> Vec<usize> {
-        let told = e.events.iter().filter_map(|e| match e {
+        let told = e.events().iter().filter_map(|e| match e {
             Event::Broken { times, .. } => Some(*times),
             _ => None,
         });
@@ -2557,10 +2565,10 @@ pub(crate) mod tests {
             std::mem::take(&mut state.groups_noted),
             std::mem::take(&mut state.channel_stays),
         );
-        for s in r.e.slots.values_mut() {
+        for s in r.e.slots_mut().values_mut() {
             (s.outside, s.alone_with) = Default::default();
         }
-        for ch in r.e.channels.values_mut() {
+        for ch in r.e.channels_mut().values_mut() {
             ch.groups.stays = Default::default();
         }
         r.e.restore_noted(&noted);
@@ -2578,13 +2586,13 @@ pub(crate) mod tests {
         let (mut r, them) = four();
         let (channel, by) = (r.channel, them[0].identity());
         r.e.set_packages_dated(LONG);
-        r.e.server_clock.heard(r.e.now, r.e.now);
+        r.e.hear_server_clock(r.e.now(), r.e.now());
         set(&mut r.e);
-        r.e.events.clear();
+        r.e.events_mut().clear();
         for epoch in [5, 9] {
             let head = r.e.current_readers(channel).unwrap().head;
-            let group = r.e.device.create_group(channel, epoch - 1, head).unwrap();
-            let slot = r.e.slots.entry(channel).or_default();
+            let group = r.e.device().create_group(channel, epoch - 1, head).unwrap();
+            let slot = r.e.slots_mut().entry(channel).or_default();
             (slot.group, slot.busy) = (Some(group), true);
             let mut commit = vec![0, 1, 0, 2, 16];
             commit.extend(moose_e2ee::encryption::group_id(channel, epoch));
@@ -2619,7 +2627,7 @@ pub(crate) mod tests {
                 }),
             );
         }
-        let s = &r.e.slots[&channel];
+        let s = &r.e.slots()[&channel];
         let noted = s.outside.breaks().len();
         assert_eq!(told_broken(&r.e).len(), noted / 2);
         (noted, s.unreadable_at.is_some())
@@ -2643,7 +2651,7 @@ pub(crate) mod tests {
             (60 * day, 150 * day, false),
         ] {
             let dated = |e: &mut Engine| {
-                let at = |days| e.now.saturating_add_signed(days);
+                let at = |days| e.now().saturating_add_signed(days);
                 e.set_packages_dated(Some((at(from), at(until))));
             };
             assert_eq!(left_out_twice(false, dated), (2, sure), "{from}");
@@ -2651,8 +2659,8 @@ pub(crate) mod tests {
         // Its clock is off, so its packages may be dated wrongly.
         for off in [-400_i64, 400] {
             let clock = |e: &mut Engine| {
-                let server = e.now.saturating_add_signed(off);
-                e.server_clock.heard(server, e.now);
+                let server = e.now().saturating_add_signed(off);
+                e.hear_server_clock(server, e.now());
             };
             assert_eq!(left_out_twice(false, clock), (2, false));
         }
@@ -2671,8 +2679,8 @@ pub(crate) mod tests {
         let keys = [them[0].identity(), them[1].identity()];
         for epoch in [5, 9] {
             let head = r.e.current_readers(channel).unwrap().head;
-            let group = r.e.device.create_group(channel, epoch - 1, head).unwrap();
-            let slot = r.e.slots.entry(channel).or_default();
+            let group = r.e.device().create_group(channel, epoch - 1, head).unwrap();
+            let slot = r.e.slots_mut().entry(channel).or_default();
             (slot.group, slot.busy) = (Some(group), true);
             // As on another connection: the same numbers come again a day on.
             slot.no_welcome.clear();
@@ -2728,7 +2736,7 @@ pub(crate) mod tests {
             let mut told = vec![];
             broken_and_left_out(&mut r, &them, true, |r| {
                 told.extend(told_broken(&r.e));
-                r.e.events.clear();
+                r.e.events_mut().clear();
                 if reopens {
                     reopened(r);
                 }
@@ -2736,9 +2744,13 @@ pub(crate) mod tests {
             });
             // Each time is two: a change, and a group.
             assert_eq!(told, [2, 4]);
-            r.e.now_ms += DAY_MS;
+            r.e.advance_now_ms(DAY_MS);
             broken_and_left_out(&mut r, &them, false, |_| {});
-            assert_eq!(r.e.slots[&r.channel].outside.breaks().len(), 2, "a day on");
+            assert_eq!(
+                r.e.slots()[&r.channel].outside.breaks().len(),
+                2,
+                "a day on"
+            );
         }
     }
 
@@ -2748,8 +2760,8 @@ pub(crate) mod tests {
         let (mut r, them) = four();
         let [by, other] = [0, 1].map(|n| them[n].identity());
         let head = r.e.current_readers(r.channel).unwrap().head;
-        let group = r.e.device.create_group(r.channel, 4, head).unwrap();
-        let slot = r.e.slots.entry(r.channel).or_default();
+        let group = r.e.device().create_group(r.channel, 4, head).unwrap();
+        let slot = r.e.slots_mut().entry(r.channel).or_default();
         let start = group.start();
         slot.alone_with = Some(AloneWith {
             start,
@@ -2760,7 +2772,7 @@ pub(crate) mod tests {
             r.e.heard_beside(r.channel, heard);
             reopened(&mut r);
             r.e.note_broken(r.channel, None, 0, 5 + n as u64, true);
-            let noted = r.e.slots[&r.channel].unreadable_at;
+            let noted = r.e.slots()[&r.channel].unreadable_at;
             assert_eq!(noted, (n == 1).then_some(6));
         }
     }
@@ -2773,16 +2785,17 @@ pub(crate) mod tests {
         let by = them[0].identity();
         let days = 60 * DAY_MS;
         let fast = |r: &mut Read| {
-            let out = &mut r.e.slots.get_mut(&r.channel).unwrap().outside;
+            let now = r.e.now_ms();
+            let out = &mut r.e.slots_mut().get_mut(&r.channel).unwrap().outside;
             out.broken.iter_mut().for_each(|b| b.at += days);
-            out.taken = vec![(by, r.e.now_ms + days, 1), (by, r.e.now_ms + days, 2)];
+            out.taken = vec![(by, now + days, 1), (by, now + days, 2)];
         };
         fast(&mut r);
         reopened(&mut r);
-        r.e.events.clear();
+        r.e.events_mut().clear();
         r.e.note_broken(r.channel, None, 0, 20, true);
         r.e.note_meddling(r.channel, by, r.log().head_sequence, 20);
-        let out = &r.e.slots[&r.channel].outside;
+        let out = &r.e.slots()[&r.channel].outside;
         assert_eq!((out.broken.len(), out.taken.len()), (1, 1));
         assert_eq!(told_broken(&r.e), [0; 0]);
         assert_eq!(out.untold, None);
@@ -2792,28 +2805,28 @@ pub(crate) mod tests {
     #[test]
     fn whoever_starts_a_group_asks_for_every_devices_packages() {
         let (mut r, them) = four();
-        let (channel, now) = (r.channel, r.e.now_ms);
+        let (channel, now) = (r.channel, r.e.now_ms());
         let [unusable, had_none, had_none_long_ago] =
-            them.each_ref().map(|o| o.device.device_key());
+            them.each_ref().map(|o| o.device().device_key());
         for (device, at, none) in [
             (unusable, now, false),
             (had_none, now, true),
             (had_none_long_ago, now - HAD_NONE_MS, true),
         ] {
             let found = Unclaimable { at, times: 9, none };
-            r.e.unclaimable.insert(device, found);
+            r.e.unclaimable_mut().insert(device, found);
         }
         for (at, unordered, asked) in [
             (4, true, vec![unusable, had_none_long_ago]),
             (8, false, vec![]),
         ] {
             let head = r.e.current_readers(channel).unwrap().head;
-            let group = r.e.device.create_group(channel, at, head).unwrap();
-            let slot = r.e.slots.entry(channel).or_default();
+            let group = r.e.device().create_group(channel, at, head).unwrap();
+            let slot = r.e.slots_mut().entry(channel).or_default();
             (slot.group, slot.unordered, slot.busy) = (Some(group), unordered, true);
             slot.claims.clear();
             r.e.follow_log(channel).unwrap();
-            let claims: BTreeSet<_> = r.e.slots[&channel].claims.keys().copied().collect();
+            let claims: BTreeSet<_> = r.e.slots()[&channel].claims.keys().copied().collect();
             assert_eq!(claims, asked.into_iter().collect());
         }
     }
@@ -2826,8 +2839,8 @@ pub(crate) mod tests {
         let real = real.unwrap().as_millis() as u64;
         r.e.set_time(real);
         let channel = r.channel;
-        r.e.server_clock.heard(r.e.now, r.e.now);
-        r.e.server_clock.ahead = None;
+        r.e.hear_server_clock(r.e.now(), r.e.now());
+        r.e.server_clock_mut().ahead = None;
         let readers = r.e.current_readers(channel).unwrap();
         for (n, wait) in [
             CLOCK_UNHEARD_WAIT_MS,
@@ -2837,25 +2850,29 @@ pub(crate) mod tests {
         .into_iter()
         .enumerate()
         {
-            r.e.events.clear();
-            let device = &r.e.device;
+            r.e.events_mut().clear();
+            let device = &r.e.device();
             let [old, new] = [0, 4]
                 .map(|at| 8 * n as u64 + at)
                 .map(|at| device.create_group(channel, at, readers.head));
-            let slot = r.e.slots.entry(channel).or_default();
+            let made = r.e.now() + 86_400;
+            let slot = r.e.slots_mut().entry(channel).or_default();
             (slot.previous, slot.group) = (Some(old.unwrap()), Some(new.unwrap()));
             (slot.unordered, slot.busy) = (true, true);
-            let made = r.e.now + 86_400;
             for other in &them {
-                let package = other.device.key_package_dated(made, made + 90 * 86_400);
-                slot.claims.insert(other.device.device_key(), Some(package));
+                let package = other.device().key_package_dated(made, made + 90 * 86_400);
+                slot.claims
+                    .insert(other.device().device_key(), Some(package));
             }
             r.e.commit(channel, &readers).unwrap();
-            let asks = r.e.events.iter().any(|e| matches!(e, Event::TimeUnheard));
-            let tells = r.e.events.iter().any(|e| matches!(e, Event::Failed { .. }));
+            let asks = r.e.events().iter().any(|e| matches!(e, Event::TimeUnheard));
+            let tells =
+                r.e.events()
+                    .iter()
+                    .any(|e| matches!(e, Event::Failed { .. }));
             assert_eq!((asks, tells), (n == 0, n == 1), "{n}");
-            let at = r.e.slots[&channel].held_until();
-            assert_eq!(at - r.e.now_ms, wait);
+            let at = r.e.slots()[&channel].held_until();
+            assert_eq!(at - r.e.now_ms(), wait);
         }
     }
 
@@ -2865,10 +2882,10 @@ pub(crate) mod tests {
         let (mut r, them) = four();
         let channel = r.channel;
         let head = r.e.current_readers(channel).unwrap().head;
-        let group = r.e.device.create_group(channel, 4, head).unwrap();
-        let slot = r.e.slots.entry(channel).or_default();
+        let group = r.e.device().create_group(channel, 4, head).unwrap();
+        let slot = r.e.slots_mut().entry(channel).or_default();
         (slot.group, slot.unordered, slot.busy) = (Some(group), true, true);
-        let device = them[0].device.device_key();
+        let device = them[0].device().device_key();
         r.e.claimed(channel, device, vec![1]).unwrap();
         r.e.pump();
         assert_eq!(commits(&mut r), 0);
@@ -2879,7 +2896,7 @@ pub(crate) mod tests {
     fn packages_a_device_holds_no_secrets_of_are_not_ones_it_can_be_added_by() {
         let (mut r, _) = four();
         let of = |e: &Engine| {
-            let package = e.device.last_resort_key_package().unwrap();
+            let package = e.device().last_resort_key_package().unwrap();
             moose_e2ee::encryption::key_package_ref(&package).unwrap()
         };
         // Packages are dated by the real time.
@@ -2900,7 +2917,7 @@ pub(crate) mod tests {
     #[test]
     fn dates_of_a_package_count_against_whoever_added_it_by_both_clocks_only() {
         let (mut r, _) = four();
-        let now = r.e.now;
+        let now = r.e.now();
         let their = |e: &Engine, error| e.is_their_doing(&error);
         let (early, late) = (
             |from| EncryptionError::NotValidYet(from),
@@ -2908,16 +2925,16 @@ pub(crate) mod tests {
         );
         // Not before the server said what time it is.
         assert!(!their(&r.e, early(now + 60)));
-        r.e.server_clock.heard(now, now);
+        r.e.hear_server_clock(now, now);
         assert!(their(&r.e, early(now + 60)) && their(&r.e, late(now - 60)));
         assert!(their(&r.e, EncryptionError::Malformed));
         // Two minutes slow, and two minutes fast.
-        r.e.server_clock.heard(now + 120, now);
+        r.e.hear_server_clock(now + 120, now);
         assert!(!their(&r.e, early(now + 60)));
-        r.e.server_clock.heard(now - 120, now);
+        r.e.hear_server_clock(now - 120, now);
         assert!(!their(&r.e, late(now - 60)));
         // Over an hour slow.
-        r.e.server_clock.heard(now + 4_300, now);
+        r.e.hear_server_clock(now + 4_300, now);
         assert!(!their(&r.e, early(now + 60)) && !their(&r.e, early(now + 9_000)));
     }
 
@@ -2927,18 +2944,18 @@ pub(crate) mod tests {
     #[test]
     fn no_clock_a_little_off_complains_of_a_package_the_server_handed_out() {
         let (mut r, _) = four();
-        let server = r.e.now;
+        let server = r.e.now();
         let margin = moose_e2ee::encryption::CLOCKS_OFF;
         for off in [0i64, 1, 2, 30, 200, 270] {
             for off in [off, -off] {
                 for late in [0, 1, 30] {
                     // It heard the time `late` seconds after it was told.
-                    r.e.now = server.saturating_add_signed(off);
-                    r.e.server_clock.heard(server - late, r.e.now);
+                    r.e.set_now(server.saturating_add_signed(off));
+                    r.e.hear_server_clock(server - late, r.e.now());
                     for from in [server - margin, server - margin - 1] {
                         let refused = EncryptionError::NotValidYet(from);
                         assert!(!r.e.is_their_doing(&refused), "{off} {late}");
-                        assert!(from <= r.e.now, "it isn't even refused");
+                        assert!(from <= r.e.now(), "it isn't even refused");
                     }
                     let refused = EncryptionError::NotValidYet(server + 1);
                     assert!(r.e.is_their_doing(&refused), "{off} {late}");
@@ -2969,32 +2986,33 @@ pub(crate) mod tests {
             let real = real.unwrap().as_millis() as u64;
             r.e.set_time(real);
             let channel = r.channel;
-            let server = r.e.now.saturating_add_signed(ahead);
-            r.e.server_clock.heard(server, r.e.now);
+            let server = r.e.now().saturating_add_signed(ahead);
+            r.e.hear_server_clock(server, r.e.now());
             if !heard {
-                r.e.server_clock.ahead = None;
+                r.e.server_clock_mut().ahead = None;
             }
             let readers = r.e.current_readers(channel).unwrap();
-            let device = &r.e.device;
+            let device = &r.e.device();
             let [old, new] = [0, 4].map(|at| device.create_group(channel, at, readers.head));
-            let slot = r.e.slots.entry(channel).or_default();
+            let made = r.e.now().saturating_add_signed(made) - 3_600;
+            let slot = r.e.slots_mut().entry(channel).or_default();
             (slot.previous, slot.group) = (Some(old.unwrap()), Some(new.unwrap()));
             (slot.unordered, slot.busy) = (true, true);
-            let made = r.e.now.saturating_add_signed(made) - 3_600;
             for other in &them {
-                let package = other.device.key_package_dated(made, made + 90 * 86_400);
-                slot.claims.insert(other.device.device_key(), Some(package));
+                let package = other.device().key_package_dated(made, made + 90 * 86_400);
+                slot.claims
+                    .insert(other.device().device_key(), Some(package));
             }
             r.e.commit(channel, &readers).unwrap();
             r.e.pump();
             let sent = |(_, q): (_, Request)| matches!(q, Request::SubmitCommit(_));
             assert_eq!(r.requests().into_iter().any(sent), starts);
-            let slot = &r.e.slots[&channel];
+            let slot = &r.e.slots()[&channel];
             assert_eq!(
                 slot.group.as_ref().unwrap().start(),
                 if starts { 4 } else { 0 }
             );
-            assert_eq!(slot.held_until() > r.e.now_ms, !starts);
+            assert_eq!(slot.held_until() > r.e.now_ms(), !starts);
         }
     }
 
@@ -3002,7 +3020,7 @@ pub(crate) mod tests {
     fn a_page_that_lacks_the_newest_commit_is_asked_for_again_before_a_group_is_started() {
         let (mut r, _) = four();
         let channel = r.channel;
-        let slot = r.e.slots.entry(channel).or_default();
+        let slot = r.e.slots_mut().entry(channel).or_default();
         (slot.busy, slot.seen) = (true, (4, 5));
         r.e.look_through(channel, true);
         let from = |r: &mut Read| {
@@ -3022,10 +3040,10 @@ pub(crate) mod tests {
         };
         r.e.pump();
         assert_eq!(from(&mut r), Some(4));
-        assert!(!r.e.slots[&channel].unordered);
+        assert!(!r.e.slots()[&channel].unordered);
         assert_eq!(from(&mut r), Some(4));
         // Gone, not only late.
-        assert!(r.e.slots[&channel].unordered);
+        assert!(r.e.slots()[&channel].unordered);
     }
 
     /// One by one they would use up what a large group's change may ask for.
@@ -3033,8 +3051,8 @@ pub(crate) mod tests {
     fn packages_of_many_that_were_refused_are_asked_for_together_again() {
         let (mut r, them) = four();
         let slot = r.channel;
-        let devices: Vec<PublicKey> = them.iter().map(|o| o.device.device_key()).collect();
-        let s = r.e.slots.entry(slot).or_default();
+        let devices: Vec<PublicKey> = them.iter().map(|o| o.device().device_key()).collect();
+        let s = r.e.slots_mut().entry(slot).or_default();
         s.busy = true;
         s.claims = devices.iter().map(|d| (*d, None)).collect();
         let device_keys = devices.iter().map(|d| d.to_vec()).collect();
@@ -3053,9 +3071,9 @@ pub(crate) mod tests {
         );
         r.e.pump();
         assert!(r.requests().is_empty());
-        let s = &r.e.slots[&slot];
+        let s = &r.e.slots()[&slot];
         assert!(!s.busy && s.claims.is_empty());
-        assert_eq!(s.turn_at, Some(r.e.now_ms + CLAIMS_AGAIN_MS));
+        assert_eq!(s.turn_at, Some(r.e.now_ms() + CLAIMS_AGAIN_MS));
     }
 
     #[test]
@@ -3063,36 +3081,37 @@ pub(crate) mod tests {
         let (mut r, mut them) = four();
         // In the order they are added: with one of the last two gone, what
         // stands above them would be too.
-        them.sort_by_key(|o| o.device.device_key());
+        them.sort_by_key(|o| o.device().device_key());
         let channel = r.channel;
         let readers = r.e.current_readers(channel).unwrap();
         assert_eq!(readers.devices.len(), 4);
-        let device = &r.e.device;
+        let device = &r.e.device();
         let start = device.create_group(channel, 0, readers.head).unwrap();
-        let others = them.each_ref().map(|o| &o.device);
+        let others = them.each_ref().map(|o| o.device());
         let group = nobody_can_change(device, start, others, &readers);
         let epoch = group.epoch();
 
         // One of them leaves, which only a new group follows.
-        let gone = SigningKey::from_seed(&them[0].keys.identity.to_seed());
+        let gone = SigningKey::from_seed(&them[0].keys().identity.to_seed());
         r.write(&gone, Change::Leave(pb::Leave {}), None);
-        let slot = r.e.slots.entry(channel).or_default();
+        let now = r.e.now_ms();
+        let slot = r.e.slots_mut().entry(channel).or_default();
         (slot.group, slot.busy) = (Some(group), true);
         // The third within the hour waits.
-        slot.rounds.over(r.e.now_ms);
-        slot.rounds.over(r.e.now_ms);
+        slot.rounds.over(now);
+        slot.rounds.over(now);
         let readers = r.e.current_readers(channel).unwrap();
         r.e.commit(channel, &readers).unwrap();
         r.e.pump();
         assert!(r.requests().is_empty());
-        let at = r.e.slots[&channel].turn_at.unwrap();
-        assert!(at >= r.e.now_ms + ROUND_WAITS_MS[2] + SENDERS_TURN_MS);
-        assert!(at <= r.e.now_ms + 60_000);
-        assert!(!r.e.slots[&channel].unordered);
+        let at = r.e.slots()[&channel].turn_at.unwrap();
+        assert!(at >= r.e.now_ms() + ROUND_WAITS_MS[2] + SENDERS_TURN_MS);
+        assert!(at <= r.e.now_ms() + 60_000);
+        assert!(!r.e.slots()[&channel].unordered);
         r.e.set_time(at);
         r.e.commit(channel, &readers).unwrap();
         r.e.pump();
-        let slot = &r.e.slots[&channel];
+        let slot = &r.e.slots()[&channel];
         assert!(slot.unordered && slot.previous.is_some());
         let claims = r.requests().into_iter();
         let claims = claims.filter_map(|(_, request)| match request {
@@ -3102,9 +3121,9 @@ pub(crate) mod tests {
         let claims: BTreeSet<_> = claims.collect();
         assert_eq!(claims.len(), 2);
         for other in &them[1..] {
-            let device = other.device.device_key();
+            let device = other.device().device_key();
             assert!(claims.contains(&device.to_vec()));
-            let package = other.device.key_package().unwrap();
+            let package = other.device().key_package().unwrap();
             r.answer(
                 |p| matches!(p, Pending::Claim { device: d, .. } if *d == device),
                 Reply::KeyPackage(pb::KeyPackage { package }),

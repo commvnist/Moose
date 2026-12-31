@@ -1081,11 +1081,11 @@ mod tests {
             sequence: 4,
             hash: [0; 32],
         };
-        let group = e.device.create_group(7, 0, head).unwrap();
-        e.slots.entry(7).or_default().group = Some(group);
+        let group = e.device().create_group(7, 0, head).unwrap();
+        e.slots_mut().entry(7).or_default().group = Some(group);
         e.restore_stays(&[]);
-        let key = e.slots[&7].group.as_ref().unwrap().key_now(7).unwrap();
-        let stays = &e.channels[&7].groups.stays;
+        let key = e.slots()[&7].group.as_ref().unwrap().key_now(7).unwrap();
+        let stays = &e.channels()[&7].groups.stays;
         assert_eq!((key.0, stays.under(&id_of(&key))), (0, Some(head)));
     }
 }

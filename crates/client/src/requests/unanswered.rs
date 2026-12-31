@@ -879,7 +879,7 @@ mod tests {
     fn on_its_way(change: Change) -> (Read, Signed) {
         let mut r = Read::owned();
         r.requests();
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         assert!(r.e.change(change, now));
         let sent = submitted(&mut r).expect("it went out");
         r.e.disconnected();
@@ -902,7 +902,7 @@ mod tests {
         r.e.caught_up();
         r.e.pump();
         let mut told = None;
-        r.e.events.retain(|e| match e {
+        r.e.events_mut().retain(|e| match e {
             Event::ChangeLost { message } if told.is_none() => {
                 told = Some(message.clone());
                 false
@@ -932,7 +932,7 @@ mod tests {
         let channel = Read::owned().channel;
         for (minutes, goes) in [(1, true), (5, false)] {
             let (mut r, sent) = on_its_way(slow(channel, 5));
-            r.e.set_time(r.e.now_ms + minutes * 60_000);
+            r.e.set_time(r.e.now_ms() + minutes * 60_000);
             let (again, told) = back(&mut r);
             assert_eq!(again, goes.then_some(sent));
             assert_eq!(told.is_some(), !goes, "after {minutes} minutes");
@@ -974,7 +974,7 @@ mod tests {
             let mut r = Read::owned();
             r.admit(&member);
             r.requests();
-            let now = r.e.now_ms;
+            let now = r.e.now_ms();
             assert!(r.e.change(mine.clone(), now));
             let sent = submitted(&mut r).expect("it went out");
             r.e.disconnected();
@@ -1107,7 +1107,7 @@ mod tests {
                     }),
                     "timeout" => Change::Timeout(pb::Timeout {
                         member: me.clone(),
-                        until: r.e.now + 9_999,
+                        until: r.e.now() + 9_999,
                         ..Default::default()
                     }),
                     "roles" => roles(&[lowest]),
@@ -1130,7 +1130,7 @@ mod tests {
                         Change::UpdateIdentity(pb::UpdateIdentity { document })
                     }
                 };
-                let now = r.e.now_ms;
+                let now = r.e.now_ms();
                 if let Change::UpdateIdentity(u) = &mine {
                     r.e.set_document(u.document.clone().unwrap(), now);
                 } else {
@@ -1238,7 +1238,7 @@ mod tests {
                 "given the role anew" => (of(&cara, &[]), vec![of(&cara, &[]), of(&cara, &[low])]),
                 _ => (edit(low, send), vec![edit(low, attach)]),
             };
-            let now = r.e.now_ms;
+            let now = r.e.now_ms();
             assert!(r.e.change(mine, now), "{kind}");
             assert!(submitted(&mut r).is_some());
             r.e.disconnected();
@@ -1271,7 +1271,7 @@ mod tests {
         let channel = Read::owned().channel;
         let mut r = Read::owned();
         r.requests();
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         assert!(r.e.change(slow(channel, 5), now));
         let sent = submitted(&mut r).expect("it went out");
         let e = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
@@ -1321,7 +1321,7 @@ mod tests {
         let owner = r.owner_key();
         r.write(&owner, ban(&member), None);
         r.requests();
-        let (now, channel) = (r.e.now_ms, r.channel);
+        let (now, channel) = (r.e.now_ms(), r.channel);
         assert!(r.e.change(slow(channel, 5), now));
         assert!(r.e.change(unban(&member), now));
         let sent = submitted(&mut r).expect("the first went out");
@@ -1340,7 +1340,7 @@ mod tests {
         let (mut r, member, _) = two_changes();
         r.e.disconnected();
         banned_anew(&mut r, &member);
-        r.e.set_time(r.e.now_ms + 8 * 3_600_000);
+        r.e.set_time(r.e.now_ms() + 8 * 3_600_000);
         let (sent, told) = back(&mut r);
         assert_eq!(sent, None);
         let told = told.expect("they are told");
@@ -1348,7 +1348,7 @@ mod tests {
             told.contains("your change to a channel and the end of a ban"),
             "{told}"
         );
-        let notices = r.e.events.iter();
+        let notices = r.e.events().iter();
         let notices = notices.filter(|e| matches!(e, Event::ChangeLost { .. }));
         assert_eq!(notices.count(), 0, "one notice, taken above");
         assert_eq!(r.e.changes_waiting(), 0);
@@ -1374,13 +1374,13 @@ mod tests {
             answered(&mut r, Some(ErrorCode::StaleHead));
             r.e.disconnected();
             if closed {
-                let now = r.e.now_ms;
+                let now = r.e.now_ms();
                 let e = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
                 r = r.beside(e);
                 r.e.set_time(now);
             }
             banned_anew(&mut r, &member);
-            r.e.set_time(r.e.now_ms + 8 * 3_600_000);
+            r.e.set_time(r.e.now_ms() + 8 * 3_600_000);
             let (sent, told) = back(&mut r);
             assert_eq!(sent, None, "closed: {closed}");
             let both = "your change to a channel and the end of a ban";
@@ -1405,12 +1405,12 @@ mod tests {
     fn the_time_a_change_is_still_meant_counts_from_when_it_was_made() {
         let (mut r, sent) = on_its_way(slow(Read::owned().channel, 5));
         let owner = r.owner_key();
-        r.e.set_time(r.e.now_ms + 3 * 60_000);
+        r.e.set_time(r.e.now_ms() + 3 * 60_000);
         r.write(&owner, category("a"), None);
         let anew = back(&mut r).0.expect("nobody touched it");
         assert_ne!(anew, sent);
         r.e.disconnected();
-        r.e.set_time(r.e.now_ms + 3 * 60_000);
+        r.e.set_time(r.e.now_ms() + 3 * 60_000);
         let (sent, told) = back(&mut r);
         assert_eq!(sent, None);
         assert!(told.is_some());
@@ -1422,7 +1422,7 @@ mod tests {
         let owner = r.owner_key();
         r.write(&owner, category("before"), None);
         r.requests();
-        let (now, channel) = (r.e.now_ms, r.channel);
+        let (now, channel) = (r.e.now_ms(), r.channel);
         assert!(r.e.change(slow(channel, 5), now));
         r.e.disconnected();
         let mut state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
@@ -1444,7 +1444,7 @@ mod tests {
     fn what_was_queued_outlasts_the_app() {
         for minutes in [1, 5] {
             let (r, member, sent) = two_changes();
-            let now = r.e.now_ms;
+            let now = r.e.now_ms();
             let e = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
             let mut closed = r.beside(e);
             assert_eq!(closed.e.changes_waiting(), 2);
@@ -1468,7 +1468,7 @@ mod tests {
         for closed in [false, true] {
             let mut r = Read::owned();
             r.requests();
-            let (now, channel, owner) = (r.e.now_ms, r.channel, r.owner_key());
+            let (now, channel, owner) = (r.e.now_ms(), r.channel, r.owner_key());
             assert!(r.e.change(slow(channel, 5), now));
             assert!(r.e.change(renamed(channel, "plans"), now));
             assert!(r.e.change(renamed(channel, "other plans"), now));
@@ -1493,10 +1493,10 @@ mod tests {
 
     /// What is said once the entry in flight was refused.
     fn refused(r: &mut Read, code: ErrorCode) -> (Vec<String>, Vec<String>) {
-        r.e.events.clear();
+        r.e.events_mut().clear();
         answered(r, Some(code));
         let (mut failed, mut lost) = (Vec::new(), Vec::new());
-        for e in &r.e.events {
+        for e in r.e.events() {
             match e {
                 Event::Failed { message, .. } => failed.push(message.clone()),
                 Event::ChangeLost { message } => lost.push(message.clone()),
@@ -1516,7 +1516,7 @@ mod tests {
         };
         for code in [ErrorCode::NotPermitted, ErrorCode::Internal] {
             let (mut r, member, _) = two_changes();
-            let (now, channel) = (r.e.now_ms, r.channel);
+            let (now, channel) = (r.e.now_ms(), r.channel);
             assert!(r.e.change(renamed(channel, "plans"), now));
             assert!(r.e.change(deletion(channel), now));
             let (failed, lost) = refused(&mut r, code);
@@ -1720,7 +1720,7 @@ mod tests {
             let mut c = r.log().clone();
             for change in [first, then] {
                 let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-                let entry = sign_entry(&owner, next, head, r.e.now, change.clone());
+                let entry = sign_entry(&owner, next, head, r.e.now(), change.clone());
                 c.check_new(&entry).ok()?;
                 c.apply(&entry).ok()?;
             }
@@ -1778,7 +1778,7 @@ mod tests {
         r.write(&owner, role, None);
         let role = r.log().head_sequence;
         r.requests();
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         let closed = rights(Target::Category(a), Subject::Role(0), true);
         assert!(r.e.change(closed, now));
         assert!(submitted(&mut r).is_some());
@@ -1794,17 +1794,17 @@ mod tests {
     fn a_change_too_old_by_the_servers_clock_is_signed_anew_once() {
         for refusals in [1, 2] {
             let (mut r, sent) = on_its_way(slow(Read::owned().channel, 5));
-            r.e.set_time(r.e.now_ms + 3 * 60_000);
+            r.e.set_time(r.e.now_ms() + 3 * 60_000);
             assert_eq!(back(&mut r), (Some(sent.clone()), None));
             let told = refused(&mut r, ErrorCode::Clock);
             assert_eq!(told, (vec![], vec![]));
             let anew = submitted(&mut r).expect("it goes once more");
             assert_eq!(open_change(&anew), open_change(&sent));
-            assert_eq!(decode_entry(&anew).unwrap().created_at, r.e.now);
+            assert_eq!(decode_entry(&anew).unwrap().created_at, r.e.now());
             if refusals == 1 {
                 answered(&mut r, None);
             } else {
-                r.e.set_time(r.e.now_ms + 60_000);
+                r.e.set_time(r.e.now_ms() + 60_000);
                 let (failed, _) = refused(&mut r, ErrorCode::Clock);
                 assert_eq!(failed.len(), 1);
                 assert_eq!(submitted(&mut r), None);
@@ -1820,7 +1820,7 @@ mod tests {
         for code in [ErrorCode::Clock, ErrorCode::EntryRefused] {
             let (mut r, sent) = on_its_way(category("plans"));
             assert_eq!(back(&mut r).0.as_ref(), Some(&sent));
-            r.e.set_time(r.e.now_ms + 60_000);
+            r.e.set_time(r.e.now_ms() + 60_000);
             r.e.take_entry(&sent);
             let (failed, lost) = refused(&mut r, code);
             assert_eq!((failed.len(), lost.len()), (1, 0), "{code:?}");
@@ -1830,7 +1830,7 @@ mod tests {
         for code in [ErrorCode::Clock, ErrorCode::EntryRefused] {
             let (mut r, sent) = on_its_way(category("plans"));
             assert_eq!(back(&mut r).0.as_ref(), Some(&sent));
-            r.e.set_time(r.e.now_ms + 60_000);
+            r.e.set_time(r.e.now_ms() + 60_000);
             assert_eq!(refused(&mut r, code), (vec![], vec![]));
             if code == ErrorCode::Clock {
                 assert!(submitted(&mut r).is_some_and(|anew| anew != sent));
@@ -1851,7 +1851,7 @@ mod tests {
         r.admit(&member);
         r.admit(&friend);
         r.requests();
-        let (now, channel) = (r.e.now_ms, r.channel);
+        let (now, channel) = (r.e.now_ms(), r.channel);
         let let_in = Change::SetOverwrite(pb::SetOverwrite {
             target: Some(set_overwrite::Target::Channel(channel)),
             subject: Some(set_overwrite::Subject::Member(friend.public().to_vec())),
@@ -1868,7 +1868,7 @@ mod tests {
         });
         let timeout = Change::Timeout(pb::Timeout {
             member: member.public().to_vec(),
-            until: r.e.now + 9_999,
+            until: r.e.now() + 9_999,
             ..Default::default()
         });
         assert!(r.e.change(slow(channel, 5), now));
@@ -1887,7 +1887,7 @@ mod tests {
         let sent = sent.and_then(|s| open_change(&s));
         assert!(matches!(sent, Some(Change::Ban(_))), "{sent:?}");
         r.e.disconnected();
-        r.e.set_time(r.e.now_ms + 8 * 3_600_000);
+        r.e.set_time(r.e.now_ms() + 8 * 3_600_000);
         let (sent, told) = back(&mut r);
         assert_eq!(sent.and_then(|s| open_change(&s)), Some(deletion));
         assert!(told.is_some_and(|t| t.contains("a member's timeout")));

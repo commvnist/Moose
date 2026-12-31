@@ -78,7 +78,7 @@ fn joins(r: &mut Read, key: &SigningKey, recovery: &RecoveryKey, bound: Vec<u8>)
     };
     let c = r.log();
     let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
-    let entry = sign_entry_with(key, next, head, r.e.now, Change::Join(join), None, bound);
+    let entry = sign_entry_with(key, next, head, r.e.now(), Change::Join(join), None, bound);
     r.e.take_entry(&entry);
     assert_eq!(r.log().head_hash, entry_hash(&entry));
 }
@@ -89,7 +89,7 @@ pub(crate) fn binding(r: &Read, member: &SigningKey, who: &SigningKey) -> pb::Si
     let change = Change::BindIdentity(pb::BindIdentity {});
     let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
     let bound = commitment(member, who);
-    sign_entry_with(member, next, head, r.e.now, change, None, bound)
+    sign_entry_with(member, next, head, r.e.now(), change, None, bound)
 }
 
 pub(crate) fn binds(r: &mut Read, member: &SigningKey, who: &SigningKey) {
@@ -102,7 +102,7 @@ pub(crate) fn binds(r: &mut Read, member: &SigningKey, who: &SigningKey) {
 
 pub(crate) fn reads(e: &mut Engine, member: &SigningKey, plain: &[u8]) {
     let written = Written {
-        server_time: e.now,
+        server_time: e.now(),
         head: None,
     };
     e.offer_profile(&member.public(), plain, &[], &written);
@@ -133,7 +133,8 @@ pub(crate) fn from_before(e: &Engine) -> Engine {
     let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
     state.behind_keys.clear();
     let mut before = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
-    (before.now, before.now_ms) = (e.now, e.now_ms);
+    before.set_now(e.now());
+    before.set_now_ms(e.now_ms());
     before
 }
 
@@ -364,16 +365,16 @@ fn a_text_that_cant_be_checked_gives_a_name_only_from_before_the_key_was_bound()
         } else {
             comes(&mut r, &key);
         }
-        let head = r.e.log.last().cloned().unwrap();
-        r.e.now += 1_000;
+        let head = r.e.log().last().cloned().unwrap();
+        r.e.advance_now(1_000);
         if !joined_bound {
             binds(&mut r, &key, &ada);
         }
         (r, key, head)
     };
     let (mut r, key, before) = read_first(false);
-    let bound = r.e.log.last().cloned().unwrap();
-    let at = r.e.now;
+    let bound = r.e.log().last().cloned().unwrap();
+    let at = r.e.now();
     // What the server's clock says, and what the sender signed.
     for (of, server_time, head, what) in [
         ("before", at - 900, Some(&before), unconfirmed),
@@ -462,7 +463,7 @@ fn whoever_comes_after_the_update_is_warned_of_nobody() {
     for (key, _) in &members {
         comes(&mut r, key);
     }
-    let (sent, head) = (r.e.now, r.e.log.last().cloned());
+    let (sent, head) = (r.e.now(), r.e.log().last().cloned());
     // One who was here all along read it then.
     let texts = |e: &mut Engine, first: &names::NamesKey| {
         for (key, who) in &members {
@@ -476,7 +477,7 @@ fn whoever_comes_after_the_update_is_warned_of_nobody() {
     let mut there = restarted(&r);
     texts(&mut there, &r.first);
     there = from_before(&there);
-    r.e.now += 86_400;
+    r.e.advance_now(86_400);
     for (key, who) in &members {
         let entry = binding(&r, key, who);
         r.e.take_entry(&entry);
@@ -515,13 +516,13 @@ fn a_member_is_never_in_doubt_about_themselves() {
 
 /// An engine whose own member takes part under a member key, unbound as yet.
 pub(crate) fn member() -> (Read, SigningKey) {
-    let of = engine().keys;
-    let me = SigningKey::from_seed(&of.identity.to_seed());
-    let device = member::device_key(&me, &of.device.public());
+    let engine = engine();
+    let me = SigningKey::from_seed(&engine.keys().identity.to_seed());
+    let device = member::device_key(&me, &engine.keys().device.public());
     let keys = Keys {
         certificate: issue_device_certificate(&me, device.public(), "", 0),
-        document: member_document(&me, &verify_document(&of.document).unwrap()),
-        identity: of.identity,
+        document: member_document(&me, &verify_document(&engine.keys().document).unwrap()),
+        identity: SigningKey::from_seed(&me.to_seed()),
         device,
     };
     let e = Engine::new(keys, "chat.example", Intent::SignIn).unwrap();
@@ -530,7 +531,7 @@ pub(crate) fn member() -> (Read, SigningKey) {
 
 /// The entries sent once `ms` have passed.
 fn after(r: &mut Read, ms: u64) -> Vec<pb::CommunityEntry> {
-    let now = r.e.now_ms + ms;
+    let now = r.e.now_ms() + ms;
     r.e.tick(now);
     r.e.pump();
     let requests = r.requests().into_iter();
@@ -542,7 +543,7 @@ fn after(r: &mut Read, ms: u64) -> Vec<pb::CommunityEntry> {
 }
 
 fn refuses(r: &mut Read, code: ErrorCode) {
-    r.e.events.clear();
+    r.e.events_mut().clear();
     r.answer(
         |p| matches!(p, Pending::Submit(_)),
         Reply::Error(pb::Error {
@@ -551,7 +552,7 @@ fn refuses(r: &mut Read, code: ErrorCode) {
         }),
     );
     let failed = |e: &Event| matches!(e, Event::Failed { .. });
-    assert!(!r.e.events.iter().any(failed), "{:?}", r.e.events);
+    assert!(!r.e.events().iter().any(failed), "{:?}", r.e.events());
 }
 
 fn accepts(r: &mut Read) {
@@ -573,7 +574,7 @@ fn an_app_binds_its_members_key_once_and_not_all_at_the_same_time() {
         let (mut r, me) = member();
         let who = SigningKey::generate();
         r.e.set_member_profile(says(&who, 1, &me));
-        let at = r.e.binding_wakeup().expect("it is planned") - r.e.now_ms;
+        let at = r.e.binding_wakeup().expect("it is planned") - r.e.now_ms();
         assert!(at < BIND_WITHIN_MS);
         times.insert(at / 1_000);
         if at > 0 {
@@ -654,7 +655,7 @@ fn any_entry_a_member_writes_binds_their_key_and_none_follows() {
         nickname: "Bee".into(),
         ..Default::default()
     });
-    let now = r.e.now_ms;
+    let now = r.e.now_ms();
     assert!(r.e.change(nickname, now));
     let entries = after(&mut r, 1);
     assert_eq!(entries.len(), 1);
@@ -667,7 +668,7 @@ fn any_entry_a_member_writes_binds_their_key_and_none_follows() {
         nickname: "Bea".into(),
         ..Default::default()
     });
-    let now = r.e.now_ms;
+    let now = r.e.now_ms();
     assert!(r.e.change(nickname, now));
     assert!(after(&mut r, 1)[0].identity_commitment.is_empty());
 }
@@ -700,7 +701,7 @@ fn no_app_binds_a_key_where_its_member_may_not_write_or_seems_offline() {
 /// itself shows nobody anything.
 #[test]
 fn an_app_binds_the_key_of_one_who_appears_offline_as_they_write_and_not_before() {
-    let text = |r: &mut Read| r.e.send_text(r.channel, "hello", r.e.now_ms);
+    let text = |r: &mut Read| r.e.send_text(r.channel, "hello", r.e.now_ms());
     let reaction = |quiet: bool| {
         move |r: &mut Read| {
             let kind = pb::content::Kind::Reaction(pb::Reaction {
@@ -710,7 +711,7 @@ fn an_app_binds_the_key_of_one_who_appears_offline_as_they_write_and_not_before(
                 ..Default::default()
             });
             let content = pb::Content { kind: Some(kind) };
-            let now = r.e.now_ms;
+            let now = r.e.now_ms();
             if quiet {
                 r.e.send_quietly(r.channel, content, now);
             } else {
@@ -722,7 +723,7 @@ fn an_app_binds_the_key_of_one_who_appears_offline_as_they_write_and_not_before(
         send(r);
         let head = r.log().head_sequence;
         r.send_queued(head).expect("it goes out");
-        r.accept(id, r.e.now);
+        r.accept(id, r.e.now());
     };
     let offline = || {
         let (mut r, me) = member();
@@ -759,8 +760,8 @@ fn an_app_binds_the_key_of_one_who_appears_offline_as_they_write_and_not_before(
         );
         // Another entry landed first: it goes again as soon.
         refuses(&mut r, ErrorCode::StaleHead);
-        let soon = r.e.now_ms + BIND_AGAIN_WITHIN_MS;
-        assert!(r.e.bind_at.is_some_and(|at| at <= soon), "{what}");
+        let soon = r.e.now_ms() + BIND_AGAIN_WITHIN_MS;
+        assert!(r.e.bind_at().is_some_and(|at| at <= soon), "{what}");
     }
     let (mut r, _) = offline();
     taken(&mut r, &reaction(true), 50);
@@ -769,12 +770,12 @@ fn an_app_binds_the_key_of_one_who_appears_offline_as_they_write_and_not_before(
     }
     // Nor does the app look every few seconds whether they still do, where
     // another server took over and the key is to be bound soon.
-    let c = r.e.community.as_mut().unwrap();
+    let c = r.e.community_mut().as_mut().unwrap();
     c.failover_base = Some(std::sync::Arc::new(c.clone()));
     r.e.plan_binding();
-    let (until, mut looks) = (r.e.now_ms + 3_600_000, 0);
+    let (until, mut looks) = (r.e.now_ms() + 3_600_000, 0);
     while let Some(at) = r.e.binding_wakeup().filter(|at| *at < until) {
-        let wait = at - r.e.now_ms;
+        let wait = at - r.e.now_ms();
         assert_eq!(after(&mut r, wait), []);
         looks += 1;
     }
@@ -794,10 +795,10 @@ fn shows_to_all_but(channel: Id, who: &SigningKey, hides: bool) -> Change {
 
 fn sends(r: &mut Read, channel: Id, id: u64) {
     let public = std::mem::replace(&mut r.channel, channel);
-    r.e.send_text(channel, "hello", r.e.now_ms);
+    r.e.send_text(channel, "hello", r.e.now_ms());
     let head = r.log().head_sequence;
     r.send_queued(head).expect("it goes out");
-    r.accept(id, r.e.now);
+    r.accept(id, r.e.now());
     r.channel = public;
 }
 
@@ -873,22 +874,22 @@ fn what_is_written_before_it_is_known_whether_one_appears_offline_waits_for_that
         let who = SigningKey::generate();
         r.e.set_member_profile(says(&who, 1, &me));
         // No time drawn gets in between.
-        r.e.bind_at = Some(r.e.now_ms + BIND_WITHIN_MS);
+        r.e.set_bind_at(Some(r.e.now_ms() + BIND_WITHIN_MS));
         r.e.seem_undecided();
         let public = r.channel;
         sends(&mut r, public, 50);
         (r, commitment(&me, &who))
     };
     let (mut r, _) = undecided();
-    let drawn = r.e.bind_at;
+    let drawn = r.e.bind_at();
     for _ in 0..3 {
         assert_eq!(after(&mut r, crate::presence::UNDECIDED_MS), []);
     }
-    assert_eq!((r.e.appears_offline(), r.e.bind_at), (Some(false), drawn));
+    assert_eq!((r.e.appears_offline(), r.e.bind_at()), (Some(false), drawn));
 
     let (mut r, bound) = undecided();
     assert_eq!(after(&mut r, 1_000), []);
-    assert_eq!(r.e.bind_at, drawn_far(&r));
+    assert_eq!(r.e.bind_at(), drawn_far(&r));
     r.e.seem_offline();
     // It is looked at with the next tick, and binds within seconds.
     let mut sent = after(&mut r, 1);
@@ -898,8 +899,8 @@ fn what_is_written_before_it_is_known_whether_one_appears_offline_waits_for_that
 
 /// Still the time that [`BIND_WITHIN_MS`] gave.
 fn drawn_far(r: &Read) -> Option<u64> {
-    r.e.bind_at
-        .filter(|at| *at > r.e.now_ms + BIND_AGAIN_WITHIN_MS)
+    r.e.bind_at()
+        .filter(|at| *at > r.e.now_ms() + BIND_AGAIN_WITHIN_MS)
 }
 
 /// A ban holds for a member key, so none is dropped on leaving.
@@ -949,7 +950,7 @@ fn a_doubt_ends_for_everybody_as_the_member_changes_their_keys_and_not_as_they_l
         let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
         let change = Change::RotateIdentity(rotation);
         let bound = commitment(&fresh, &later);
-        let entry = sign_entry_with(&fresh, next, head, r.e.now, change, None, bound);
+        let entry = sign_entry_with(&fresh, next, head, r.e.now(), change, None, bound);
         r.e.take_entry(&entry);
         assert_eq!(r.log().head_hash, entry_hash(&entry));
         let members = &r.log().members;
@@ -958,13 +959,13 @@ fn a_doubt_ends_for_everybody_as_the_member_changes_their_keys_and_not_as_they_l
 
         // Everybody there, after a start, and one who comes only now.
         let mut newcomer = r.beside(engine());
-        newcomer.e.community = r.e.community.clone();
+        newcomer.e.set_community(r.e.community().cloned());
         for mut e in [restarted(&r), newcomer.e] {
             reads(&mut e, &fresh, &says(&later, 2, &fresh));
             assert_eq!(seen(&e, &fresh), (Some(later.public()), false, true));
             // Who still has the old one can't bind the new one.
             assert_eq!(
-                e.community.as_ref().unwrap().bound[&fresh.public()].to_vec(),
+                e.community().unwrap().bound[&fresh.public()].to_vec(),
                 commitment(&fresh, &later)
             );
         }
@@ -1028,7 +1029,7 @@ fn a_member_learns_that_somebody_else_may_be_using_their_key() {
     assert!(!r.e.own_key_taken());
     reads(&mut r.e, &me, &says(&eve, 1, &me));
     let mut again = restarted(&r);
-    again.keys.identity = SigningKey::from_seed(&me.to_seed());
+    again.keys_mut().identity = SigningKey::from_seed(&me.to_seed());
     again.set_member(true);
     again.set_member_profile(says(&ada, 1, &me));
     assert!(again.own_key_taken());

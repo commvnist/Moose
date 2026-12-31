@@ -4996,13 +4996,13 @@ mod tests {
     }
 
     fn has_a_group(r: &mut Read, channel: Id) {
-        let slot = r.e.slots.entry(channel).or_default();
-        if slot.group.is_none() {
+        if r.e.slots_mut().entry(channel).or_default().group.is_none() {
             let head = moose_e2ee::encryption::Head {
                 sequence: 1,
                 hash: [0; 32],
             };
-            slot.group = Some(r.e.device.create_group(channel, 0, head).unwrap());
+            let group = r.e.device().create_group(channel, 0, head).unwrap();
+            r.e.slots_mut().entry(channel).or_default().group = Some(group);
         }
     }
 
@@ -5049,16 +5049,23 @@ mod tests {
             send_id: [u8; 16],
         ) {
             has_a_group(r, r.channel);
-            let slot = r.e.slots.get_mut(&r.channel).unwrap();
-            let group = slot.group.as_mut().unwrap();
+            let group =
+                r.e.slots_mut()
+                    .get_mut(&r.channel)
+                    .unwrap()
+                    .group
+                    .take()
+                    .unwrap();
             // Who wrote before a failover held no entry from it on.
             let later =
                 |e: &&Signed| is_failover(e) && decode_entry(e).is_some_and(|e| e.created_at >= at);
-            let held = r.e.log.iter().take_while(|e| !later(e));
+            let held = r.e.log().iter().take_while(|e| !later(e));
             let gossip = held.last().cloned();
-            let device = &mut r.e.device;
-            let sealed = device.seal_once(group, r.channel, content, gossip, at, send_id);
+            let sealed =
+                r.e.device()
+                    .seal_once(&group, r.channel, content, gossip, at, send_id);
             let epoch = group.epoch();
+            r.e.slots_mut().get_mut(&r.channel).unwrap().group = Some(group);
             self.holds(r, id, at);
             let row = self.rows.get_mut(&id).unwrap();
             row.envelope = sealed.unwrap();
@@ -5132,7 +5139,7 @@ mod tests {
             self.signs_in(r);
             for &channel in channels {
                 has_a_group(r, channel);
-                r.e.channels.entry(channel).or_default().ready = true;
+                r.e.channels_mut().entry(channel).or_default().ready = true;
                 r.e.ask_newest(channel);
             }
             self.answers(r)
@@ -5158,7 +5165,7 @@ mod tests {
                         frame: Some(Frame::Response(response)),
                         space: frame.space,
                     };
-                    let now = r.e.now_ms;
+                    let now = r.e.now_ms();
                     r.e.receive(&answer.encode_to_vec(), now).unwrap();
                     (answered, self.asked) = (true, self.asked + 1);
                 }
@@ -5167,7 +5174,7 @@ mod tests {
                         .iter()
                         .any(|(_, _, q)| matches!(q, Request::GetHistory(_)));
                 let next = match r.e.divergence.unsettled.wakeup() {
-                    _ if answered || waits => r.e.now_ms + 200,
+                    _ if answered || waits => r.e.now_ms() + 200,
                     // For keys to come.
                     Some(until) => until,
                     None => break,
@@ -5188,7 +5195,7 @@ mod tests {
                 frame: Some(Frame::Event(event)),
                 space,
             };
-            let now = r.e.now_ms;
+            let now = r.e.now_ms();
             r.e.receive(&frame.encode_to_vec(), now).unwrap();
         }
     }
@@ -5225,10 +5232,15 @@ mod tests {
     }
 
     fn note(r: &mut Read, id: u64, text: Queued, taken_at: u64) {
-        r.e.sent.push_back(SentText {
-            hub: r.e.hub_name().to_owned(),
-            space: r.e.hub_space(),
-            since: r.e.divergence.stay.unwrap_or(0),
+        let (hub, space, since) = (
+            r.e.hub_name().to_owned(),
+            r.e.hub_space(),
+            r.e.divergence.stay.unwrap_or(0),
+        );
+        r.e.sent_mut().push_back(SentText {
+            hub,
+            space,
+            since,
             id,
             channel: r.channel,
             text,
@@ -5239,7 +5251,7 @@ mod tests {
     }
 
     fn waiting(r: &Read) -> Vec<String> {
-        let texts = r.e.channels[&r.channel]
+        let texts = r.e.channels()[&r.channel]
             .outbox
             .iter()
             .filter_map(|o| match o {
@@ -5337,7 +5349,7 @@ mod tests {
 
     /// The hub fails now, and `r` follows its conversation to `to`.
     fn fails_over(r: &mut Read, to: (&str, u64)) {
-        let (by, now) = (r.owner_key(), r.e.now);
+        let (by, now) = (r.owner_key(), r.e.now());
         let hub = r.e.hub_name().to_owned();
         let moved = failover_to(to, &by, r.log(), &hub, now);
         r.e.take_entry(&moved);
@@ -5363,7 +5375,7 @@ mod tests {
     const C: (&str, u64) = ("c.example", 5);
 
     fn restarts(r: &mut Read) {
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         let hub = r.e.hub_name().to_owned();
         r.e = Engine::restore(&r.e.snapshot(), &hub).unwrap();
         r.e.set_time(now);
@@ -5396,7 +5408,7 @@ mod tests {
         let talk = all.clone().find(|(_, c)| c.kind == ChannelKind::Voice);
         let talk = *talk.unwrap().0;
         r.e.set_sealed_sending(true);
-        r.e.device.carry_token_key([1; 32]);
+        r.e.device_mut().carry_token_key([1; 32]);
         fails_over(&mut r, HOME);
         r.e.set_signed_in(true);
         r.e.set_member(true);
@@ -5416,22 +5428,22 @@ mod tests {
     #[test]
     fn a_text_after_a_failover_tells_who_its_sender_is() {
         let mut r = with_copies();
-        r.e.own_profile = vec![5; 300];
+        r.e.set_own_profile(vec![5; 300]);
         let says = |r: &mut Read, id: u64| {
-            r.e.slots.entry(r.channel).or_default().busy = true;
-            let ch = r.e.channels.entry(r.channel).or_default();
+            r.e.slots_mut().entry(r.channel).or_default().busy = true;
+            let ch = r.e.channels_mut().entry(r.channel).or_default();
             let text = Queued::text("hello");
             ch.outbox.push_back(Outgoing::Text(text));
             let head = r.log().head_sequence;
             let (_, opened) = r.send_queued(head).expect("a message");
-            r.accept(id, r.e.now);
+            r.accept(id, r.e.now());
             opened.profile.len()
         };
         assert_ne!(says(&mut r, 1), 0);
-        let group = r.e.slots.get_mut(&r.channel).unwrap().group.take();
-        group.unwrap().delete(&r.e.device).unwrap();
+        let group = r.e.slots_mut().get_mut(&r.channel).unwrap().group.take();
+        group.unwrap().delete(r.e.device()).unwrap();
         fails_over(&mut r, HOME);
-        let (mut hub, now) = (Hub::default(), r.e.now);
+        let (mut hub, now) = (Hub::default(), r.e.now());
         hub.takes(&mut r, 90, text("there"), now - HOUR);
         hub.read(&mut r);
         assert_ne!(says(&mut r, 1_000), 0);
@@ -5446,7 +5458,7 @@ mod tests {
         r.e.set_profile_key(vec![7; 32]);
         r.e.set_member_profile(vec![8]);
         r.e.stop_while_away(true);
-        r.e.set_relaying(false, r.e.now_ms);
+        r.e.set_relaying(false, r.e.now_ms());
         r.e.set_open_channel(Some(r.channel));
         let side = pb::Superseded {
             entries: vec![r.signed(&by, channel("theirs"), None)],
@@ -5454,16 +5466,16 @@ mod tests {
         };
         assert!(r.e.give_way(side));
         assert!(r.e.seals_in(r.channel) && r.e.strict_away());
-        assert_eq!(r.e.profile_key, [7; 32]);
-        assert_eq!(r.e.own_profile, [8]);
-        assert_eq!(r.e.open_channel, Some(r.channel));
+        assert_eq!(r.e.profile_key().as_slice(), [7; 32]);
+        assert_eq!(r.e.own_profile().as_slice(), [8]);
+        assert_eq!(r.e.open_channel(), Some(r.channel));
         assert!(!r.e.relays_posts());
     }
 
     #[test]
     fn a_lost_text_goes_again_unless_it_was_deleted_is_over_or_from_long_ago() {
         let mut r = with_copies();
-        let now = r.e.now;
+        let now = r.e.now();
         let lasting = |body: &str, after| {
             let mut text = Queued::text(body);
             text.lasting = Lasting::text(after);
@@ -5489,7 +5501,7 @@ mod tests {
         assert_eq!(given_back(&events), ["from long ago"]);
         // Once: what is at the hub that counts now stays noted for it alone.
         let noted: Vec<_> = {
-            let sent = r.e.sent.iter();
+            let sent = r.e.sent().iter();
             sent.map(|t| (t.id, t.hub.clone(), t.space)).collect()
         };
         assert_eq!(noted, [(5, HOME.0.to_owned(), HOME.1)]);
@@ -5499,7 +5511,7 @@ mod tests {
     #[test]
     fn a_text_below_a_message_that_cant_be_opened_is_for_the_person_to_decide() {
         let mut r = with_copies();
-        let now = r.e.now;
+        let now = r.e.now();
         sent(&mut r, 9, "perhaps deleted", now - 600);
         sent(&mut r, 12, "lost", now - 600);
         fails_over(&mut r, HOME);
@@ -5518,14 +5530,14 @@ mod tests {
     fn nobody_can_have_others_lost_texts_pass_for_copied() {
         let mut r = Read::owned();
         let by = r.owner_key();
-        let old = r.e.log[1].clone();
+        let old = r.e.log()[1].clone();
         let lost = r.signed(&by, channel("lost"), None);
         r.write(&by, channel("moved"), None);
         let left = Left {
             from: 2,
             signed_at: 1_000,
         };
-        let log = &r.e.log;
+        let log = &r.e.log();
         assert!(left.before(900, &old, log));
         // Its sender held a change the copy lacked.
         assert!(left.before(900, &lost, log));
@@ -5537,9 +5549,13 @@ mod tests {
     #[test]
     fn a_move_made_while_the_hub_was_there_reads_and_sends_nothing_again() {
         let mut r = with_copies();
-        let (channel, by, now) = (r.channel, r.owner_key(), r.e.now);
+        let (channel, by, now) = (r.channel, r.owner_key(), r.e.now());
         sent(&mut r, 9, "taken", now);
-        r.e.channels.entry(channel).or_default().seen.insert(9);
+        r.e.channels_mut()
+            .entry(channel)
+            .or_default()
+            .seen
+            .insert(9);
         let base = r.log().head_sequence;
         let moved = Change::HubMove(pb::HubMove {
             space: 7,
@@ -5554,9 +5570,9 @@ mod tests {
         r.e.settling_starts();
         assert!(!r.e.take().1.contains(&Event::ReadAnew));
         assert!(!r.e.divergence.unsettled.holds(channel) && r.e.unsettled_channels().is_empty());
-        let ch = &r.e.channels[&channel];
+        let ch = &r.e.channels()[&channel];
         assert!(ch.seen.contains(&9) && ch.outbox.is_empty());
-        let t = &r.e.sent[0];
+        let t = &r.e.sent()[0];
         assert_eq!((t.id, t.hub.as_str(), t.space), (9, "b.example", 7));
     }
 
@@ -5573,7 +5589,7 @@ mod tests {
             if moved {
                 fails_over(&mut r, HOME);
                 let mut hub = Hub::default();
-                let since = r.e.now - HOUR;
+                let since = r.e.now() - HOUR;
                 hub.takes(&mut r, 1_000, text("there"), since);
                 hub.read(&mut r);
                 r.e.copied_through_kept(r.channel);
@@ -5599,12 +5615,12 @@ mod tests {
     #[test]
     fn what_a_moderator_deleted_or_is_kept_no_longer_isnt_sent_again() {
         let mut r = with_copies();
-        let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+        let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
         sent(&mut r, 108, "deleted", now - 600);
         sent(&mut r, 109, "lost", now - 600);
         sent(&mut r, 110, "too old to keep", now - 86_400);
         r.write(&by, deletes(108, channel), None);
-        r.e.community.as_mut().unwrap().retention_days = 1;
+        r.e.community_mut().as_mut().unwrap().retention_days = 1;
         fails_over(&mut r, HOME);
         let mut hub = Hub::default();
         hub.takes(&mut r, 100, text("there"), now - HOUR);
@@ -5617,7 +5633,7 @@ mod tests {
     #[test]
     fn a_text_lost_to_the_first_of_two_failovers_goes_again() {
         let mut r = with_copies();
-        let now = r.e.now;
+        let now = r.e.now();
         sent(&mut r, 100, "lost", now - 60);
         fails_over(&mut r, B);
         restarts(&mut r);
@@ -5641,7 +5657,7 @@ mod tests {
     #[test]
     fn a_text_sent_to_a_hub_whose_failover_doesnt_count_goes_again() {
         let mut r = with_copies();
-        let (now, by) = (r.e.now, r.owner_key());
+        let (now, by) = (r.e.now(), r.owner_key());
         let before = r.log().clone();
         let old = r.e.hub_name().to_owned();
         let mut hub = Hub::default();
@@ -5678,7 +5694,7 @@ mod tests {
         let eve = SigningKey::generate();
         admits(&mut r, &eve);
         copies(&mut r);
-        let (now, by) = (r.e.now, r.owner_key());
+        let (now, by) = (r.e.now(), r.owner_key());
         let base = r.log().clone();
         let kick = Change::Kick(pb::Kick {
             member: eve.public().to_vec(),
@@ -5717,7 +5733,7 @@ mod tests {
         let eve = SigningKey::generate();
         admits(&mut r, &eve);
         copies(&mut r);
-        let (now, by) = (r.e.now, r.owner_key());
+        let (now, by) = (r.e.now(), r.owner_key());
         let base = r.log().clone();
         let member = eve.public().to_vec();
         let kick = Change::Kick(pb::Kick {
@@ -5744,7 +5760,7 @@ mod tests {
     #[test]
     fn what_a_moderator_deleted_before_the_failover_stays_gone() {
         let mut r = with_copies();
-        let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+        let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
         let base = r.log().clone();
         let mut hub = Hub::default();
         hub.takes(&mut r, 8, text("deleted"), now - HOUR);
@@ -5776,7 +5792,7 @@ mod tests {
     #[test]
     fn what_its_sender_deleted_before_the_failover_stays_gone() {
         let mut r = with_copies();
-        let now = r.e.now;
+        let now = r.e.now();
         let id = random_bytes();
         let of = message_ref(&r.e.identity(), &id);
         let mut hub = Hub::default();
@@ -5797,7 +5813,7 @@ mod tests {
     #[test]
     fn an_app_closed_before_a_channel_was_settled_is_told_after_all() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         fails_over(&mut r, HOME);
         let mut hub = Hub::default();
         hub.takes(&mut r, 6, text("there"), now - HOUR);
@@ -5826,7 +5842,7 @@ mod tests {
     fn where_the_copy_ended_is_found_below_thousands_of_messages_sent_since() {
         for before in [0, 1, 40, 4_321] {
             let mut r = with_copies();
-            let now = r.e.now;
+            let now = r.e.now();
             sent(&mut r, before + 1, "lost", now - 60);
             fails_over(&mut r, HOME);
             let mut hub = Hub::default();
@@ -5856,7 +5872,7 @@ mod tests {
     #[test]
     fn where_nothing_says_how_far_the_copy_went_the_app_hears_that_once() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         fails_over(&mut r, HOME);
         let mut hub = Hub {
             refuses: true,
@@ -5882,7 +5898,7 @@ mod tests {
     #[test]
     fn a_person_hears_of_texts_lost_that_this_device_no_longer_has() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         for id in 101..=305 {
             // What else it asks isn't answered here.
             r.e.clear_queued_requests();
@@ -5891,8 +5907,8 @@ mod tests {
             r.send_queued(head).unwrap();
             r.accept(id, now + 5 * id);
         }
-        let group = r.e.slots.get_mut(&channel).unwrap().group.take();
-        group.unwrap().delete(&r.e.device).unwrap();
+        let group = r.e.slots_mut().get_mut(&channel).unwrap().group.take();
+        group.unwrap().delete(r.e.device()).unwrap();
         fails_over(&mut r, HOME);
         restarts(&mut r);
         let mut hub = Hub::default();
@@ -5909,7 +5925,7 @@ mod tests {
     #[test]
     fn what_was_queued_after_following_goes_as_it_is() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         fails_over(&mut r, HOME);
         let mut hub = Hub::default();
         hub.takes(&mut r, 90, text("there"), now - HOUR);
@@ -5929,7 +5945,7 @@ mod tests {
     #[test]
     fn what_was_queued_before_goes_to_its_message_or_back_to_the_person() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         for id in [80, 95] {
             let of = [id as u8; 16];
             r.e.send_content(
@@ -5953,7 +5969,7 @@ mod tests {
     #[test]
     fn a_reaction_to_a_message_that_came_while_it_read_anew_goes() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         fails_over(&mut r, HOME);
         let mut hub = Hub::default();
         hub.takes(&mut r, 90, text("there"), now - HOUR);
@@ -5980,7 +5996,7 @@ mod tests {
     #[test]
     fn a_disappearing_text_sent_again_keeps_the_time_it_began_with() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         let day = u64::from(DAY);
         for (id, body, after) in [(101, "ten days", 10 * DAY), (102, "three days", 3 * DAY)] {
             let mut text = Queued::text(body);
@@ -6007,32 +6023,32 @@ mod tests {
         );
         // And once more, should that hub fail too.
         r.accept(200, now + day);
-        r.e.server_clock
+        r.e.server_clock_mut()
             .heard(now + 15 * day / 2, now + 15 * day / 2);
         r.e.tick((now + 15 * day / 2) * 1_000);
-        assert!(r.e.sent.iter().all(|t| t.id != 200), "{channel}");
+        assert!(r.e.sent().iter().all(|t| t.id != 200), "{channel}");
     }
 
     #[test]
     fn a_text_seen_in_history_before_its_answer_came_is_noted_as_sent() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         r.e.send_text(channel, "seen", now * 1_000);
         r.send_queued(1).unwrap();
-        r.e.channels.get_mut(&channel).unwrap().seen.insert(9);
+        r.e.channels_mut().get_mut(&channel).unwrap().seen.insert(9);
         r.accept(9, now);
-        assert_eq!(r.e.sent.iter().map(|t| t.id).collect::<Vec<_>>(), [9]);
+        assert_eq!(r.e.sent().iter().map(|t| t.id).collect::<Vec<_>>(), [9]);
     }
 
     /// A server's processes may store a number after a higher one was copied.
     #[test]
     fn a_text_missing_below_where_the_copy_ended_goes_again() {
         let mut r = with_copies();
-        let now = r.e.now;
+        let now = r.e.now();
         for (id, body) in [(120, "far below"), (197, "passed over"), (199, "there")] {
             sent(&mut r, id, body, now - HOUR);
         }
-        let there = r.e.sent[2].text.send_id;
+        let there = r.e.sent()[2].text.send_id;
         fails_over(&mut r, HOME);
         let mut hub = Hub::default();
         for id in [100, 196, 200] {
@@ -6046,7 +6062,7 @@ mod tests {
     #[test]
     fn a_state_of_0_17_2_settles_the_failover_it_followed() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         sent(&mut r, 100, "lost", now - 60);
         r.e.send_text(channel, "waits", now * 1_000);
         fails_over(&mut r, HOME);
@@ -6080,8 +6096,9 @@ mod tests {
     #[test]
     fn a_failover_by_somebody_removed_wins_against_no_log_that_says_so() {
         let mut e = crate::tests::engine();
-        let bob = crate::tests::engine().keys;
-        let by = SigningKey::from_seed(&e.keys.identity.to_seed());
+        let bob_engine = crate::tests::engine();
+        let bob = bob_engine.keys();
+        let by = SigningKey::from_seed(&e.keys().identity.to_seed());
         let now = 1_700_000_000;
         let code = b"for bob".to_vec();
         let changes = [
@@ -6089,7 +6106,7 @@ mod tests {
                 &by,
                 Change::Found(pb::Found {
                     name: "Chat".into(),
-                    owner_document: Some(e.keys.document.clone()),
+                    owner_document: Some(e.keys().document.clone()),
                     kind: pb::SpaceKind::Group.into(),
                     ..Default::default()
                 }),
@@ -6126,7 +6143,7 @@ mod tests {
         state.log = log;
         state.space = 3;
         e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
-        let copied = Community::replay(&e.log[..3]).unwrap();
+        let copied = Community::replay(&e.log()[..3]).unwrap();
         let theirs = failover(&bob.identity, &copied, "chat.example", now);
         assert!(copied.clone().apply(&theirs).is_ok(), "the copy takes it");
         assert!(e.failover_wins(&copied, &theirs).is_err());
@@ -6147,7 +6164,7 @@ mod tests {
             let mut r = with_copies();
             let by = r.owner_key();
             let copied = r.log().clone();
-            let (hub, now) = (r.e.hub_name().to_owned(), r.e.now);
+            let (hub, now) = (r.e.hub_name().to_owned(), r.e.now());
             let theirs = if explained {
                 failover(&by, &copied, &hub, now)
             } else {
@@ -6157,8 +6174,10 @@ mod tests {
             r.requests();
             r.e.take_entry(&theirs);
             r.e.pump();
-            assert!(!std::mem::take(&mut r.e.events).contains(&Event::Restored(Restored::Differs)));
-            let mut entries = r.e.log[1..].to_vec();
+            assert!(
+                !std::mem::take(r.e.events_mut()).contains(&Event::Restored(Restored::Differs))
+            );
+            let mut entries = r.e.log()[1..].to_vec();
             *entries.last_mut().unwrap() = theirs.clone();
             let head = pb::Head {
                 sequence: entries.len() as u64,
@@ -6171,11 +6190,11 @@ mod tests {
                     head: Some(head),
                 }),
             );
-            let events = std::mem::take(&mut r.e.events);
+            let events = std::mem::take(r.e.events_mut());
             let differs = events.contains(&Event::Restored(Restored::Differs));
             let won = events.iter().any(|e| matches!(e, Event::Superseded { .. }));
             assert_eq!((differs, won), (!explained, explained));
-            assert_eq!(r.e.log.last() == Some(&theirs), explained);
+            assert_eq!(r.e.log().last() == Some(&theirs), explained);
         }
     }
 
@@ -6186,7 +6205,7 @@ mod tests {
             let mut r = with_copies();
             let by = r.owner_key();
             let copied = r.log().clone();
-            let (hub, now) = (r.e.hub_name().to_owned(), r.e.now);
+            let (hub, now) = (r.e.hub_name().to_owned(), r.e.now());
             let who = if made_up {
                 SigningKey::generate()
             } else {
@@ -6197,7 +6216,7 @@ mod tests {
             r.requests();
             r.e.found_to_differ();
             r.e.pump();
-            let mut entries = r.e.log[1..].to_vec();
+            let mut entries = r.e.log()[1..].to_vec();
             *entries.last_mut().unwrap() = theirs;
             let mut pages = 0;
             while r
@@ -6220,7 +6239,7 @@ mod tests {
                 };
                 r.answer(|p| matches!(p, Pending::Split), Reply::Entries(page));
                 pages += 1;
-                let next = r.e.now_ms + 1_000;
+                let next = r.e.now_ms() + 1_000;
                 r.e.set_time(next);
                 r.e.pump();
             }
@@ -6236,7 +6255,7 @@ mod tests {
         let mut r = with_copies();
         let by = r.owner_key();
         let copied = r.log().clone();
-        let (hub, now) = (r.e.hub_name().to_owned(), r.e.now);
+        let (hub, now) = (r.e.hub_name().to_owned(), r.e.now());
         let theirs = failover(&by, &copied, &hub, now);
         r.write(&by, channel("ours"), None);
         r.e.fetch_entries();
@@ -6248,7 +6267,7 @@ mod tests {
     #[test]
     fn a_server_slow_to_show_its_log_doesnt_keep_the_warning_back() {
         let mut r = with_copies();
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.found_to_differ();
         assert!(!r.e.take().1.contains(&Event::Restored(Restored::Differs)));
         assert!(r.e.next_wakeup().unwrap() <= now + 30_000);
@@ -6292,7 +6311,7 @@ mod tests {
     fn a_moderators_deletion_that_waited_hits_no_other_message() {
         for mut hub in both() {
             let mut r = with_copies();
-            let (channel, now) = (r.channel, r.e.now);
+            let (channel, now) = (r.channel, r.e.now());
             r.e.set_member(true);
             r.e.set_signed_in(true);
             for id in [80, 95] {
@@ -6318,7 +6337,7 @@ mod tests {
     fn what_is_hidden_by_number_hides_no_other_message_after_the_next_failover() {
         for says in [false, true] {
             let mut r = with_copies();
-            let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+            let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
             let base = r.log().clone();
             r.write(&by, deletes(95, channel), None);
             r.write(&by, deletes(80, channel), None);
@@ -6366,7 +6385,7 @@ mod tests {
     fn a_lost_deletion_is_made_again_wherever_the_message_is() {
         for (says, late) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut r = with_copies();
-            let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+            let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
             let base = r.log().clone();
             r.write(&by, deletes(97, channel), None);
             let old = r.e.hub_name().to_owned();
@@ -6402,7 +6421,7 @@ mod tests {
                 hub.says = vec![90, 90];
             }
             let mut r = with_copies();
-            let (now, by) = (r.e.now, r.owner_key());
+            let (now, by) = (r.e.now(), r.owner_key());
             let role = pb::CreateRole {
                 name: "helpers".into(),
                 permissions: Permissions::MANAGE_MESSAGES.0,
@@ -6478,7 +6497,7 @@ mod tests {
             let eve = SigningKey::generate();
             admits(&mut r, &eve);
             copies(&mut r);
-            let (now, by) = (r.e.now, r.owner_key());
+            let (now, by) = (r.e.now(), r.owner_key());
             let base = r.log().clone();
             let m = eve.public().to_vec();
             let lost = match case.split([',', ' ']).next().unwrap() {
@@ -6545,7 +6564,7 @@ mod tests {
     fn a_way_in_closed_just_before_the_failover_is_closed_again() {
         for carried in [false, true] {
             let mut r = with_copies();
-            let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+            let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
             for n in [1, 2] {
                 let hook = pb::CreateWebhook {
                     channel,
@@ -6580,17 +6599,17 @@ mod tests {
                 }),
                 policy(pb::JoinPolicy::InviteOnly),
             ];
-            let from = r.e.log.len();
+            let from = r.e.log().len();
             for end in &ends {
                 r.write(&by, end.clone(), None);
             }
-            let lost = r.e.log[from..].to_vec();
+            let lost = r.e.log()[from..].to_vec();
             let old = r.e.hub_name().to_owned();
             let first = failover_to(B, &by, &base, &old, now);
             if carried {
                 // This device never heard of them.
-                r.e.log.truncate(from);
-                r.e.community = Some(base);
+                r.e.log_mut().truncate(from);
+                r.e.set_community(Some(base));
                 r.e.take_entry(&first);
                 r.e.move_to(B.0, B.1).unwrap();
                 let entries = Change::LostBranch(pb::LostBranch { entries: lost });
@@ -6640,12 +6659,12 @@ mod tests {
     /// `change`, by `by`, is in this device's log alone as the hub fails over
     /// to b.example.
     fn loses(r: &mut Read, by: &SigningKey, changes: &[Change]) -> Vec<Signed> {
-        let (base, now, owner) = (r.log().clone(), r.e.now, r.owner_key());
-        let from = r.e.log.len();
+        let (base, now, owner) = (r.log().clone(), r.e.now(), r.owner_key());
+        let from = r.e.log().len();
         for change in changes {
             r.write(by, change.clone(), None);
         }
-        let lost = r.e.log[from..].to_vec();
+        let lost = r.e.log()[from..].to_vec();
         let old = r.e.hub_name().to_owned();
         let moved = failover_to(B, &owner, &base, &old, now);
         assert!(r.e.took_over_a_shorter_log(&moved));
@@ -6678,7 +6697,7 @@ mod tests {
             let mut r = Read::owned();
             comes(&mut r, &key);
             copies(&mut r);
-            let (base, time, owner) = (r.log().clone(), r.e.now, r.owner_key());
+            let (base, time, owner) = (r.log().clone(), r.e.now(), r.owner_key());
             if let Some(who) = lost {
                 binds(&mut r, &key, who);
             }
@@ -6702,17 +6721,17 @@ mod tests {
             assert_eq!(seen(&r.e, &key), here, "{what:?}");
             // One who comes only now, and reads the same.
             let mut late = r.beside(crate::tests::engine());
-            late.e.community = r.e.community.clone();
+            late.e.set_community(r.e.community().cloned());
             reads(&mut late.e, &key, &says(&ada, 1, &key));
             assert_eq!(seen(&late.e, &key), newcomer, "{what:?}");
             // Their app binds it again where that was lost.
             let mut own = member().0;
-            own.e.keys.identity = SigningKey::from_seed(&key.to_seed());
-            own.e.community = r.e.community.clone();
+            own.e.keys_mut().identity = SigningKey::from_seed(&key.to_seed());
+            own.e.set_community(r.e.community().cloned());
             own.e.set_member_profile(says(&ada, 1, &key));
             assert_eq!(own.e.own_commitment().is_empty(), now.is_some());
             // At once: whoever else has the key could be first.
-            let at = own.e.binding_wakeup().map(|at| at - own.e.now_ms);
+            let at = own.e.binding_wakeup().map(|at| at - own.e.now_ms());
             assert_eq!(at.is_some(), now.is_none(), "{what:?}");
             assert!(at.is_none_or(|at| at < 5_000), "{at:?}");
             // And who was too late learns it.
@@ -6758,9 +6777,9 @@ mod tests {
             let role = r.log().head_sequence;
             r.write(&by, PeopleRun::roles(&key, &[role]), None);
             copies(&mut r);
-            let (unbound, at) = (r.log().clone(), r.e.now);
-            let head = r.e.log.last().cloned();
-            r.e.now += 1_000;
+            let (unbound, at) = (r.log().clone(), r.e.now());
+            let head = r.e.log().last().cloned();
+            r.e.advance_now(1_000);
             match n {
                 1 | 2 => {}
                 7 => binds(&mut r, &key, &eve),
@@ -6789,7 +6808,7 @@ mod tests {
                 2 => {
                     old(&mut r, at);
                     r.e = from_before(&r.e);
-                    r.e.now = at + 1_000;
+                    r.e.set_now(at + 1_000);
                     "in a state of 0.17.2"
                 }
                 3 => {
@@ -6846,7 +6865,7 @@ mod tests {
         type Event = (&'static str, fn(&mut Now));
         let settle_nothing: [Event; 8] = [
             ("a start", |_| {}),
-            ("a year", |n| n.r.e.now += 365 * 86_400),
+            ("a year", |n| n.r.e.advance_now(365 * 86_400)),
             ("leaving", |n| {
                 n.r.write(&n.key, Change::Leave(pb::Leave {}), None);
             }),
@@ -6881,18 +6900,18 @@ mod tests {
                 let owner = self.r.owner_key();
                 // Long after the one before, whatever a start made of the time.
                 self.at += 10 * FAILOVER_AFTER_SECONDS;
-                let now = self.r.e.now.max(self.at);
+                let now = self.r.e.now().max(self.at);
                 let base = self.unbound.clone();
                 let hub = base.hub.as_ref().map(|hub| hub.domain.to_string());
                 let old = hub.unwrap_or_else(|| "chat.example".to_owned());
                 let to = if old == B.0 { C } else { B };
                 let moved = failover_to(to, &owner, &base, &old, now);
-                self.r.e.now = now;
+                self.r.e.set_now(now);
                 if !self.r.e.took_over_a_shorter_log(&moved) {
                     self.r.e.take_entry(&moved);
                 }
                 assert_eq!(self.r.log().head_hash, entry_hash(&moved));
-                self.r.e.now = now;
+                self.r.e.set_now(now);
                 assert!(self.r.log().bound.is_empty());
                 self.unbound = self.r.log().clone();
             }
@@ -6945,9 +6964,9 @@ mod tests {
                     now.key.public(),
                     now.r.log().members[&now.key.public()].clone(),
                 );
-                assert!(!member.roles.is_empty() && now.at < now.r.e.now);
+                assert!(!member.roles.is_empty() && now.at < now.r.e.now());
                 if owns {
-                    now.r.e.community.as_mut().unwrap().owner = old;
+                    now.r.e.community_mut().as_mut().unwrap().owner = old;
                 }
                 let [fresh, later] = people();
                 let statement =
@@ -6969,7 +6988,7 @@ mod tests {
                     &fresh,
                     next,
                     head,
-                    now.r.e.now,
+                    now.r.e.now(),
                     Change::RotateIdentity(rotation),
                     None,
                     binding.to_vec(),
@@ -7112,7 +7131,7 @@ mod tests {
         let (key, ada) = (SigningKey::generate(), SigningKey::generate());
         comes(&mut r, &key);
         copies(&mut r);
-        let (base, now, owner) = (r.log().clone(), r.e.now, r.owner_key());
+        let (base, now, owner) = (r.log().clone(), r.e.now(), r.owner_key());
         let lost = binding(&r, &key, &ada);
         r.e.take_entry(&lost);
         assert_eq!(r.log().bound.len(), 1);
@@ -7206,11 +7225,11 @@ mod tests {
             "no key",
         ] {
             let mut r = with_copies();
-            let (now, by, first) = (r.e.now, r.owner_key(), r.channel);
+            let (now, by, first) = (r.e.now(), r.owner_key(), r.channel);
             r.write(&by, channel("old plans"), None);
             let plans = r.log().head_sequence;
             sent(&mut r, 80, "of old", now - 60);
-            r.e.sent.back_mut().unwrap().channel = plans;
+            r.e.sent_mut().back_mut().unwrap().channel = plans;
             let deletion = Change::DeleteChannel(pb::DeleteChannel { channel: plans });
             loses(&mut r, &by, std::slice::from_ref(&deletion));
             r.e.set_time((now + 60) * 1_000);
@@ -7242,7 +7261,7 @@ mod tests {
             assert!(said.iter().all(|s| s.contains("old plans")), "{said:?}");
             assert_eq!(r.e.divergence.lost_before.is_empty(), !again);
             // It was meant to be gone.
-            assert!(r.e.sent.iter().all(|t| t.channel != plans));
+            assert!(r.e.sent().iter().all(|t| t.channel != plans));
             assert!(given_back(&events).is_empty());
             if !again {
                 continue;
@@ -7354,10 +7373,11 @@ mod tests {
         let (mut r, eve, _) = with_an_admin();
         r.e.set_signed_in(true);
         r.e.set_member(true);
-        let now = r.e.now;
+        let now = r.e.now();
         loses(&mut r, &eve, &[self::channel("plans")]);
         // As an app started with its clock behind.
-        (r.e.now, r.e.now_ms) = (now - 7_200, (now - 7_200) * 1_000);
+        r.e.set_now(now - 7_200);
+        r.e.set_now_ms((now - 7_200) * 1_000);
         r.e.take();
         r.e.carry_lost_branch();
         r.e.submit_next();
@@ -7419,14 +7439,14 @@ mod tests {
                     })
                 };
                 let role = role_of(&r, &eve);
-                let (base, now) = (r.log().clone(), r.e.now);
-                let from = r.e.log.len();
+                let (base, now) = (r.log().clone(), r.e.now());
+                let from = r.e.log().len();
                 if !first {
                     r.write(&by, kick(&people[0]), None);
                 }
                 r.write(&eve, kick(&people[1]), None);
                 r.write(&by, kick(&people[2]), None);
-                let lost = r.e.log[from..].to_vec();
+                let lost = r.e.log()[from..].to_vec();
                 let old = r.e.hub_name().to_owned();
                 let moved = failover_to(B, &by, &base, &old, now);
                 assert!(r.e.took_over_a_shorter_log(&moved));
@@ -7457,7 +7477,7 @@ mod tests {
                     // By another invite than the one used up.
                     let who = &people[1];
                     let key = who.public();
-                    let joined = r.e.log.iter().filter_map(decode_entry);
+                    let joined = r.e.log().iter().filter_map(decode_entry);
                     let mut joined = joined.filter(|e| e.author == key.to_vec());
                     let Some(Change::Join(mut join)) = joined.next().and_then(|e| e.change) else {
                         panic!("they joined");
@@ -7618,7 +7638,7 @@ mod tests {
                 "{}",
                 open[0].text
             );
-            assert!(r.e.take_again(&open[0].id, r.e.now_ms));
+            assert!(r.e.take_again(&open[0].id, r.e.now_ms()));
             let again = asked(&r).into_iter().find(|c| matches!(c, Change::Kick(_)));
             r.write(&by, again.unwrap(), None);
             assert!(r.e.left_open().is_empty() && !r.log().is_member(&carol.public()));
@@ -7667,19 +7687,19 @@ mod tests {
                         member: member.clone(),
                     }),
                 ),
-                1 => (timeout(r.e.now + 86_400), timeout(0)),
+                1 => (timeout(r.e.now() + 86_400), timeout(0)),
                 _ => (
                     PeopleRun::roles(&carol, &[]),
                     PeopleRun::roles(&carol, &[run.regular]),
                 ),
             };
             let base = r.log().clone();
-            let from = r.e.log.len();
+            let from = r.e.log().len();
             r.write(&admin, takes, None);
             r.write(&owner, gives, None);
-            let lost: Vec<Signed> = r.e.log[from..].to_vec();
+            let lost: Vec<Signed> = r.e.log()[from..].to_vec();
             let old = r.e.hub_name().to_owned();
-            let moved = failover_to(B, &owner, &base, &old, r.e.now);
+            let moved = failover_to(B, &owner, &base, &old, r.e.now());
             assert!(r.e.took_over_a_shorter_log(&moved));
             (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
             r.write(&owner, PeopleRun::roles(&admin, &[]), None);
@@ -7740,7 +7760,7 @@ mod tests {
             };
             let fails = |r: &mut Read, base: &Community, to| {
                 let old = r.e.hub_name().to_owned();
-                let moved = failover_to(to, &owner, base, &old, r.e.now);
+                let moved = failover_to(to, &owner, base, &old, r.e.now());
                 assert!(r.e.took_over_a_shorter_log(&moved));
                 (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
             };
@@ -7749,24 +7769,24 @@ mod tests {
                     entries: entries.to_vec(),
                 })
             };
-            let (base, from) = (r.log().clone(), r.e.log.len());
+            let (base, from) = (r.log().clone(), r.e.log().len());
             r.write(&admin, takes, None);
             r.write(by, gives, None);
-            let first: Vec<Signed> = r.e.log[from..].to_vec();
+            let first: Vec<Signed> = r.e.log()[from..].to_vec();
             fails(r, &base, B);
-            let (base, from) = (r.log().clone(), r.e.log.len());
+            let (base, from) = (r.log().clone(), r.e.log().len());
             let next = base.head_sequence + 1;
             let alone = carries(&first[..1]);
-            let alone = sign_entry(&dave, next, Some(base.head_hash), r.e.now, alone);
+            let alone = sign_entry(&dave, next, Some(base.head_hash), r.e.now(), alone);
             // Who had taken it could not there.
             let timeout = pb::Timeout {
                 member: admin.public().to_vec(),
-                until: r.e.now + 86_400,
+                until: r.e.now() + 86_400,
                 ..Default::default()
             };
             r.write(&owner, Change::Timeout(timeout), None);
             r.write(&owner, carries(&first), None);
-            let real: Vec<Signed> = r.e.log[from..].to_vec();
+            let real: Vec<Signed> = r.e.log()[from..].to_vec();
             fails(r, &base, C);
             r.write(&owner, carries(&[alone]), None);
             assert!(r.e.left_open().is_empty(), "{nth}");
@@ -7784,7 +7804,7 @@ mod tests {
             r.e.divergence.given_before = None;
             r.e.looks_for_given();
             assert_eq!(r.e.left_open(), open);
-            assert_eq!(r.e.take_again(&open[0].id, r.e.now_ms), nth < 2);
+            assert_eq!(r.e.take_again(&open[0].id, r.e.now_ms()), nth < 2);
             match nth {
                 0 => assert_eq!(asked(r), [unbans]),
                 1 => {
@@ -7869,7 +7889,7 @@ mod tests {
         assert_eq!(takes.member.unwrap().0, carol.public());
         assert_eq!(takes.roles, [(regular, "regulars".to_owned())]);
         assert!(!open[0].let_in_again && open.len() == 1);
-        assert!(r.e.take_again(&open[0].id, r.e.now_ms));
+        assert!(r.e.take_again(&open[0].id, r.e.now_ms()));
         assert_eq!(asked(r), [PeopleRun::roles(&carol, &[more])]);
         // Taken and given again since, it is the owner's own doing.
         r.write(&owner, PeopleRun::roles(&carol, &[more]), None);
@@ -7885,7 +7905,7 @@ mod tests {
         let admin = SigningKey::from_seed(&run.people[0].to_seed());
         let there = SigningKey::from_seed(&[77; 32]);
         let here = run.people[1].public();
-        let now = run.r.e.now;
+        let now = run.r.e.now();
         let recovery = PeopleRun::recovery(1);
         let statement = moose_core::identity::sign_rotation(&recovery, here, there.public(), now);
         let rotates = Change::RotateIdentity(pb::RotateIdentity {
@@ -7893,14 +7913,14 @@ mod tests {
             new_document: Some(PeopleRun::document(1, &there)),
         });
         let (base, owner) = (run.r.log().clone(), run.r.owner_key());
-        let from = run.r.e.log.len();
+        let from = run.r.e.log().len();
         run.r.write(&there, rotates, None);
         let kick = Change::Kick(pb::Kick {
             member: there.public().to_vec(),
             ..Default::default()
         });
         run.r.write(&admin, kick, None);
-        let entries = run.r.e.log[from..].to_vec();
+        let entries = run.r.e.log()[from..].to_vec();
         let old = run.r.e.hub_name().to_owned();
         let moved = failover_to(B, &owner, &base, &old, now);
         assert!(run.r.e.took_over_a_shorter_log(&moved));
@@ -7943,7 +7963,7 @@ mod tests {
             "{}",
             open[0].text
         );
-        assert!(run.r.e.take_again(&open[0].id.clone(), run.r.e.now_ms));
+        assert!(run.r.e.take_again(&open[0].id.clone(), run.r.e.now_ms()));
         let asked = asked(&run.r);
         assert!(matches!(&asked[..], [Change::Kick(k)] if k.member == here.to_vec()));
     }
@@ -7958,7 +7978,7 @@ mod tests {
             let open = run.r.e.left_open();
             assert_eq!(open.len(), 1, "{left}");
             run.r.e.clear_changes_and_submitted();
-            assert!(run.r.e.take_again(&open[0].id, run.r.e.now_ms));
+            assert!(run.r.e.take_again(&open[0].id, run.r.e.now_ms()));
             let [again] = &asked(&run.r)[..] else {
                 panic!("one at a time");
             };
@@ -8000,7 +8020,7 @@ mod tests {
             let lost = passed_over_of(r, &admin, vec![kick]);
             r.e.divergence.unsettled.left_open.clear();
             r.e.divergence.unsettled.told.clear();
-            r.e.now += days * 86_400;
+            r.e.advance_now(days * 86_400);
             let passed = lost.clone();
             r.e.lost_were_carried(&lost, &passed);
             r.e.make_lost_changes_again();
@@ -8013,7 +8033,7 @@ mod tests {
     #[test]
     fn a_side_that_carried_a_full_part_is_carried_over_whole() {
         let mut run = PeopleRun::new(1);
-        let (owner, now) = (run.r.owner_key(), run.r.e.now);
+        let (owner, now) = (run.r.owner_key(), run.r.e.now());
         let r = &mut run.r;
         let topic = |n: usize, length: usize| {
             Change::CreateChannel(pb::CreateChannel {
@@ -8023,12 +8043,12 @@ mod tests {
             })
         };
         let base = r.log().clone();
-        let from = r.e.log.len();
+        let from = r.e.log().len();
         r.write(&owner, topic(0, 900), None);
-        let one = moose_proto::Message::encoded_len(&r.e.log[from]);
+        let one = moose_proto::Message::encoded_len(&r.e.log()[from]);
         let each = (LOST_PART - one) / 11 - (one - 900);
         (1..12).for_each(|n| r.write(&owner, topic(n, each), None));
-        let first = r.e.log[from..].to_vec();
+        let first = r.e.log()[from..].to_vec();
         let size: usize = first.iter().map(moose_proto::Message::encoded_len).sum();
         assert!((LOST_PART - 100..=LOST_PART).contains(&size), "{size}");
         let old = r.e.hub_name().to_owned();
@@ -8041,10 +8061,10 @@ mod tests {
             ..Default::default()
         });
         // By another, as this app makes its own again.
-        let (base, from) = (r.log().clone(), r.e.log.len());
+        let (base, from) = (r.log().clone(), r.e.log().len());
         r.write(&owner, carries, None);
         r.write(&run.people[0], kick, None);
-        assert!(moose_proto::Message::encoded_len(&r.e.log[from]) > LOST_PART);
+        assert!(moose_proto::Message::encoded_len(&r.e.log()[from]) > LOST_PART);
         let old = r.e.hub_name().to_owned();
         assert!(r.e.took_over_a_shorter_log(&failover_to(B, &owner, &base, &old, now)));
         while run.reads() {}
@@ -8059,15 +8079,15 @@ mod tests {
     #[test]
     fn an_app_that_starts_with_no_log_asks_for_the_posts_that_wait() {
         let (r, _, webhook) = with_an_admin();
-        let (channel, log) = (r.channel, r.e.log.clone());
+        let (channel, log) = (r.channel, r.e.log().to_vec());
         let keys = crate::Keys {
             identity: r.owner_key(),
-            device: SigningKey::from_seed(&r.e.keys.device.to_seed()),
-            document: r.e.keys.document.clone(),
-            certificate: r.e.keys.certificate.clone(),
+            device: SigningKey::from_seed(&r.e.keys().device.to_seed()),
+            document: r.e.keys().document.clone(),
+            certificate: r.e.keys().certificate.clone(),
         };
         let mut e = Engine::new(keys, r.e.hub_name(), crate::Intent::SignIn).unwrap();
-        e.set_time(r.e.now_ms);
+        e.set_time(r.e.now_ms());
         let posts = |e: &mut Engine| {
             e.pump();
             let asks = |p: &Pending| matches!(p, Pending::WebhookPosts);
@@ -8096,7 +8116,7 @@ mod tests {
             content: "build failed".into(),
             received_at: 0,
         }]);
-        assert_eq!(e.channels[&channel].outbox.len(), 1);
+        assert_eq!(e.channels()[&channel].outbox.len(), 1);
     }
 
     /// Each of many things lost is told of, and stays until it is read.
@@ -8127,12 +8147,12 @@ mod tests {
     #[test]
     fn a_text_sent_again_says_when_it_was_first_sent() {
         let mut r = with_copies();
-        let first = r.e.now - 600;
+        let first = r.e.now() - 600;
         sent(&mut r, 100, "lost", first);
         for to in [HOME, B] {
             fails_over(&mut r, to);
             Hub::default().read(&mut r);
-            let ch = &r.e.channels[&r.channel];
+            let ch = &r.e.channels()[&r.channel];
             let Some(Outgoing::Text(t)) = ch.outbox.front() else {
                 panic!("it goes again");
             };
@@ -8141,11 +8161,11 @@ mod tests {
             };
             assert_eq!(text.first_sent_at, first);
             let again = Queued {
-                queued_at: r.e.now,
+                queued_at: r.e.now(),
                 ..t.clone()
             };
             let mut hub = Hub::default();
-            let now = r.e.now;
+            let now = r.e.now();
             hub.takes(&mut r, 150, again.content.clone(), now);
             let events = hub.read(&mut r);
             let shown = events.iter().find_map(|e| match e {
@@ -8153,7 +8173,11 @@ mod tests {
                 _ => None,
             });
             assert_eq!(shown, Some(first));
-            r.e.channels.get_mut(&r.channel).unwrap().outbox.clear();
+            r.e.channels_mut()
+                .get_mut(&r.channel)
+                .unwrap()
+                .outbox
+                .clear();
             note(&mut r, 160, again, now);
         }
     }
@@ -8162,7 +8186,7 @@ mod tests {
     #[test]
     fn a_number_the_new_hub_gives_itself_was_never_copied() {
         let mut r = with_copies();
-        let now = r.e.now;
+        let now = r.e.now();
         sent(&mut r, 150, "lost", now - 60);
         fails_over(&mut r, HOME);
         let entry = r.e.failovers()[0];
@@ -8265,7 +8289,7 @@ mod tests {
                 "the owner" | "out of order" => &by,
                 _ => &SigningKey::generate(),
             };
-            let (base, now) = (r.log().clone(), r.e.now);
+            let (base, now) = (r.log().clone(), r.e.now());
             let open = pb::JoinPolicy::InviteOnly.into();
             let changes = [
                 Change::RotateWebhook(pb::RotateWebhook {
@@ -8336,7 +8360,7 @@ mod tests {
     #[test]
     fn a_deletion_on_the_side_that_lost_hits_nothing_on_the_other() {
         let mut r = with_copies();
-        let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+        let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
         let (base, old) = (r.log().clone(), r.e.hub_name().to_owned());
         let ours = failover_to(B, &by, &base, &old, now);
         let theirs = (0..200)
@@ -8380,15 +8404,15 @@ mod tests {
     fn a_text_whose_deletion_lands_while_it_waits_isnt_sent() {
         for with_server in [false, true] {
             let mut r = with_copies();
-            let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+            let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
             let queued = Queued::text("waits");
             let id = queued.send_id;
-            let ch = r.e.channels.entry(channel).or_default();
+            let ch = r.e.channels_mut().entry(channel).or_default();
             (ch.ready, ch.newest_read) = (true, true);
             let mut hub = Hub::default();
             hub.takes_as(&mut r, 95, text("waits"), now, id);
             hub.read(&mut r);
-            let ch = r.e.channels.entry(channel).or_default();
+            let ch = r.e.channels_mut().entry(channel).or_default();
             ch.outbox.push_back(Outgoing::Text(queued));
             if with_server {
                 r.send_queued(r.log().head_sequence).unwrap();
@@ -8410,7 +8434,7 @@ mod tests {
     #[test]
     fn an_edit_of_a_text_the_hub_had_all_the_same_is_given_back() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         let first = Queued::text("first words");
         let of = r.e.reference_of(&first);
         note(&mut r, 100, first, now - 5);
@@ -8427,7 +8451,7 @@ mod tests {
         Hub::default().read(&mut r);
         assert_eq!(waiting(&r), ["last words"]);
         restarts(&mut r);
-        let send_id = match r.e.channels[&channel].outbox.front() {
+        let send_id = match r.e.channels()[&channel].outbox.front() {
             Some(Outgoing::Text(t)) => t.send_id,
             _ => panic!("it waits"),
         };
@@ -8443,7 +8467,7 @@ mod tests {
                 }
                 r.send_queued(r.log().head_sequence).unwrap();
                 r.accept(400, now + if told { 60 } else { 5 });
-                assert!(r.e.channels[&channel].outbox.is_empty());
+                assert!(r.e.channels()[&channel].outbox.is_empty());
                 let mut hub = Hub::default();
                 hub.takes_as(&mut r, 400, text(words), now - 5, send_id);
                 if closes {
@@ -8473,7 +8497,7 @@ mod tests {
     #[test]
     fn a_text_the_hub_had_all_the_same_keeps_the_words_of_a_later_edit() {
         let mut r = with_copies();
-        let now = r.e.now;
+        let now = r.e.now();
         let first = Queued::text("first words");
         let of = r.e.reference_of(&first);
         note(&mut r, 100, first, now - 5);
@@ -8484,7 +8508,7 @@ mod tests {
         note(&mut r, 101, edited, now - 4);
         fails_over(&mut r, B);
         Hub::default().read(&mut r);
-        let send_id = match r.e.channels[&r.channel].outbox.front() {
+        let send_id = match r.e.channels()[&r.channel].outbox.front() {
             Some(Outgoing::Text(t)) => t.send_id,
             _ => panic!("it waits"),
         };
@@ -8495,10 +8519,10 @@ mod tests {
         let newer = edit(400, of, "newer words");
         hub.takes_as(&mut r, 401, newer, now + 61, random_bytes());
         hub.read(&mut r);
-        assert!(r.e.sent.iter().any(|t| t.id == 400 && t.unread));
+        assert!(r.e.sent().iter().any(|t| t.id == 400 && t.unread));
         hub.takes_as(&mut r, 400, text("first words"), now - 5, send_id);
         let events = hub.read(&mut r);
-        assert!(r.e.sent.iter().all(|t| !t.unread));
+        assert!(r.e.sent().iter().all(|t| !t.unread));
         assert!(edits_back(&events).is_empty());
         fails_over(&mut r, HOME);
         r.e.set_time((now + 7_200) * 1_000);
@@ -8513,13 +8537,13 @@ mod tests {
         for kind in [0, 1] {
             for moved in [true, false] {
                 let mut r = with_copies();
-                let (channel, now) = (r.channel, r.e.now);
+                let (channel, now) = (r.channel, r.e.now());
                 let send_id = random_bytes();
                 let of = message_ref(&r.e.identity(), &send_id);
                 let mut mine = Queued::placed(change_of(kind, 90, of, 1), None);
                 (mine.tried, mine.queued_at) = (true, now - 50);
                 let change = mine.send_id;
-                let ch = r.e.channels.entry(channel).or_default();
+                let ch = r.e.channels_mut().entry(channel).or_default();
                 ch.outbox.push_back(Outgoing::Text(mine));
                 fails_over(&mut r, B);
                 r.e.set_time((now + 60) * 1_000);
@@ -8546,7 +8570,7 @@ mod tests {
         for flood in [false, true] {
             for kind in [None, Some(0), Some(1)] {
                 let mut r = with_copies();
-                let (channel, now) = (r.channel, r.e.now);
+                let (channel, now) = (r.channel, r.e.now());
                 let me = r.e.identity();
                 let send_id = random_bytes();
                 let of = message_ref(&me, &send_id);
@@ -8603,7 +8627,7 @@ mod tests {
     fn a_change_made_twice_is_told_of_once_the_one_that_stood_is_lost() {
         for kind in [0, 1] {
             let mut r = with_copies();
-            let now = r.e.now;
+            let now = r.e.now();
             let send_id = random_bytes();
             let of = message_ref(&r.e.identity(), &send_id);
             let mut hub = Hub::default();
@@ -8637,7 +8661,7 @@ mod tests {
         // More than this device keeps the words of, too.
         for (edits, copied) in [(2, 0), (2, 1), (2, 2), (7, 0), (7, 1), (7, 5)] {
             let mut r = with_copies();
-            let now = r.e.now;
+            let now = r.e.now();
             let first = Queued::text("first");
             let (send_id, of) = (first.send_id, r.e.reference_of(&first));
             let mut hub = Hub::default();
@@ -8704,7 +8728,7 @@ mod tests {
         let mut said = Queued::text("words 7");
         said.edited_in = 160;
         note(&mut r, 80, said, 0);
-        let mut t = r.e.sent.pop_back().unwrap();
+        let mut t = r.e.sent_mut().pop_back().unwrap();
         for block in [50, 150] {
             reading.blocks.insert(block);
             assert!(!reading.begins_again(&mut t), "{block}");
@@ -8735,12 +8759,12 @@ mod tests {
     #[test]
     fn an_edit_that_waits_isnt_dropped_for_another_message_with_its_number() {
         let mut r = with_copies();
-        let (channel, by, now) = (r.channel, r.owner_key(), r.e.now);
+        let (channel, by, now) = (r.channel, r.owner_key(), r.e.now());
         let send_id = random_bytes();
         let of = message_ref(&r.e.identity(), &send_id);
         let mut mine = Queued::placed(change_of(0, 90, of, 1), None);
         mine.queued_at = now - 50;
-        let ch = r.e.channels.entry(channel).or_default();
+        let ch = r.e.channels_mut().entry(channel).or_default();
         ch.outbox.push_back(Outgoing::Text(mine));
         let hub_name = r.e.hub_name().to_owned();
         let moved = failover_to(B, &by, r.log(), &hub_name, now);
@@ -8759,7 +8783,7 @@ mod tests {
         for moved in [false, true] {
             for deleted in [90, 91] {
                 let mut r = with_copies();
-                let (channel, by, now) = (r.channel, r.owner_key(), r.e.now);
+                let (channel, by, now) = (r.channel, r.owner_key(), r.e.now());
                 sent(&mut r, 90, "mine", now - 60);
                 if moved {
                     hub_is(&mut r, B);
@@ -8782,7 +8806,7 @@ mod tests {
     #[test]
     fn a_text_isnt_taken_for_one_deleted_on_a_side_that_lost() {
         let (mut r, eve, _) = with_an_admin();
-        let (channel, by, now) = (r.channel, r.owner_key(), r.e.now);
+        let (channel, by, now) = (r.channel, r.owner_key(), r.e.now());
         let (base, hub_name) = (r.log().clone(), r.e.hub_name().to_owned());
         // The lower hash counts: the highest of many has one below it.
         let ours = (0..50)
@@ -8802,7 +8826,7 @@ mod tests {
         }));
         assert_eq!(r.e.hub_name(), C.0);
         moves(&mut r, B);
-        let now = r.e.now;
+        let now = r.e.now();
         sent(&mut r, 90, "mine", now);
         fails_over(&mut r, HOME);
         r.e.set_time((now + 60) * 1_000);
@@ -8814,12 +8838,12 @@ mod tests {
     #[test]
     fn an_edited_reply_whose_thread_was_lost_is_given_back_once() {
         let mut r = with_copies();
-        let now = r.e.now;
+        let now = r.e.now();
         let mut hub = Hub::default();
         hub.takes(&mut r, 80, text("root"), now - HOUR);
         let hash = {
             let row = hub.rows[&80].clone();
-            let group = r.e.slots.get_mut(&r.channel).unwrap().group.as_mut();
+            let group = r.e.slots_mut().get_mut(&r.channel).unwrap().group.as_mut();
             let opened = group.unwrap().open_history(&row.envelope, row.epoch);
             opened.unwrap().id
         };
@@ -8845,14 +8869,14 @@ mod tests {
     #[test]
     fn a_deleted_reply_that_comes_again_before_all_is_settled_is_marked() {
         let (mut r, eve, _) = with_an_admin();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         let mut hub = Hub::default();
         hub.takes(&mut r, 80, text("root"), now - HOUR);
         let send_id = random_bytes();
         hub.takes_as(&mut r, 90, text("rude"), now - 60, send_id);
         hub.rows.get_mut(&90).unwrap().thread = 80;
         let opens = |hub: &mut Hub, r: &mut Read| {
-            r.e.channels.entry(channel).or_default().ready = true;
+            r.e.channels_mut().entry(channel).or_default().ready = true;
             r.e.load_thread(channel, 80, 0);
             hub.answers(r);
         };
@@ -8876,7 +8900,7 @@ mod tests {
     #[test]
     fn a_text_goes_again_with_what_another_device_made_of_it() {
         let mut r = with_copies();
-        let now = r.e.now;
+        let now = r.e.now();
         let first = Queued::text("first");
         let (send_id, of) = (first.send_id, r.e.reference_of(&first));
         let mut hub = Hub::default();
@@ -8899,14 +8923,14 @@ mod tests {
     fn a_text_tried_on_the_side_that_lost_may_have_been_deleted_on_the_other() {
         for deleted in [true, false] {
             let mut r = with_copies();
-            let (channel, by, now) = (r.channel, r.owner_key(), r.e.now);
+            let (channel, by, now) = (r.channel, r.owner_key(), r.e.now());
             let base = r.log().clone();
             for name in ["one", "two", "three", "four"] {
                 r.write(&by, self::channel(name), None);
             }
             let mut mine = Queued::text("unanswered");
             (mine.tried, mine.tried_at) = (true, r.log().head_sequence);
-            let ch = r.e.channels.entry(channel).or_default();
+            let ch = r.e.channels_mut().entry(channel).or_default();
             ch.outbox.push_back(Outgoing::Text(mine));
             let old = r.e.hub_name().to_owned();
             let moved = failover_to(B, &by, &base, &old, now);
@@ -8915,7 +8939,7 @@ mod tests {
                 r.write(&by, deletes(85, channel), None);
             }
             assert!(r.log().head_sequence <= base.head_sequence + 4);
-            let Some(Outgoing::Text(mine)) = r.e.channels[&channel].outbox.front() else {
+            let Some(Outgoing::Text(mine)) = r.e.channels()[&channel].outbox.front() else {
                 panic!("it waits");
             };
             assert_eq!(r.e.deleted_unanswered(channel, mine), deleted);
@@ -8927,7 +8951,7 @@ mod tests {
     fn a_lost_reaction_to_an_own_deleted_message_is_not_told_of() {
         for deleted in [true, false] {
             let mut r = with_copies();
-            let (channel, now, me) = (r.channel, r.e.now, r.e.identity());
+            let (channel, now, me) = (r.channel, r.e.now(), r.e.identity());
             let of = message_ref(&me, &random_bytes::<16>());
             if deleted {
                 r.e.heard_deletion(channel, 120, (90, of), &me);
@@ -8953,14 +8977,14 @@ mod tests {
             (Some("before"), true, true),
         ] {
             let mut r = with_copies();
-            let (channel, by, now) = (r.channel, r.owner_key(), r.e.now);
+            let (channel, by, now) = (r.channel, r.owner_key(), r.e.now());
             let mut hub = Hub::default();
             hub.takes(&mut r, 80, text("another's"), now - 60);
             hub.live(&mut r, 80);
             if deleted == Some("before") {
                 r.write(&by, deletes(70, channel), None);
             }
-            let ch = r.e.channels.entry(channel).or_default();
+            let ch = r.e.channels_mut().entry(channel).or_default();
             ch.outbox
                 .push_back(Outgoing::Text(Queued::text("unanswered")));
             r.send_queued(r.log().head_sequence).unwrap();
@@ -8977,7 +9001,7 @@ mod tests {
             r.e.take();
             let sent = r.send_queued(r.log().head_sequence);
             assert_eq!(sent.is_some(), goes, "{deleted:?} {moves}");
-            assert_eq!(r.e.channels[&channel].outbox.is_empty(), !goes);
+            assert_eq!(r.e.channels()[&channel].outbox.is_empty(), !goes);
         }
     }
 
@@ -8986,7 +9010,7 @@ mod tests {
     #[test]
     fn a_deleted_reply_that_is_there_again_is_deleted_again() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         let id = random_bytes();
         let of = message_ref(&r.e.identity(), &id);
         let mut hub = Hub::default();
@@ -8999,7 +9023,7 @@ mod tests {
         r.e.take();
         fails_over(&mut r, HOME);
         assert_eq!(shown(&hub.read(&mut r)), ["root"]);
-        let queued = r.e.channels[&channel].outbox.iter();
+        let queued = r.e.channels()[&channel].outbox.iter();
         let deletes = queued.filter_map(|o| match o {
             Outgoing::Text(t) => Some(t.deletes.clone()),
             _ => None,
@@ -9012,7 +9036,7 @@ mod tests {
     #[test]
     fn a_deleted_text_sent_again_before_this_device_came_is_deleted_again() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         let id = random_bytes();
         let of = message_ref(&r.e.identity(), &id);
         let mut old = Hub::default();
@@ -9023,7 +9047,7 @@ mod tests {
         let mut hub = Hub::default();
         hub.takes_as(&mut r, 2_000, text("deleted"), now - HOUR, id);
         assert!(shown(&hub.read(&mut r)).is_empty());
-        let queued = r.e.channels[&channel].outbox.iter();
+        let queued = r.e.channels()[&channel].outbox.iter();
         let deletes = queued.filter_map(|o| match o {
             Outgoing::Text(t) => Some(t.deletes.clone()),
             _ => None,
@@ -9040,7 +9064,7 @@ mod tests {
             (true, pb::ErrorCode::Internal, true),
         ] {
             let mut r = with_copies();
-            let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+            let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
             let id = random_bytes();
             let of = message_ref(&r.e.identity(), &id);
             let mut hub = Hub::default();
@@ -9067,7 +9091,7 @@ mod tests {
                 ..Default::default()
             });
             let waits = |r: &Read| {
-                let all = r.e.channels[&channel].outbox.iter();
+                let all = r.e.channels()[&channel].outbox.iter();
                 all.filter(|o| matches!(o, Outgoing::Text(t) if !t.deletes.is_empty()))
                     .count()
             };
@@ -9087,7 +9111,7 @@ mod tests {
                 // It asks the log first whether that says why.
                 for _ in 0..2 {
                     r.e.set_fetching_entries(false);
-                    let queued = r.e.channels[&channel].outbox.front();
+                    let queued = r.e.channels()[&channel].outbox.front();
                     let Some(Outgoing::Text(t)) = queued else {
                         panic!("no deletion waits")
                     };
@@ -9140,7 +9164,7 @@ mod tests {
     #[test]
     fn a_deletion_that_waits_is_not_made_a_second_time() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         let id = random_bytes();
         let of = message_ref(&r.e.identity(), &id);
         let mut hub = Hub::default();
@@ -9152,7 +9176,7 @@ mod tests {
         fails_over(&mut r, HOME);
         for start in 0..4 {
             assert!(shown(&hub.read(&mut r)).is_empty());
-            let queued = r.e.channels[&channel].outbox.iter();
+            let queued = r.e.channels()[&channel].outbox.iter();
             let deletes = queued.filter_map(|o| match o {
                 Outgoing::Text(t) => Some(t.deletes.clone()),
                 _ => None,
@@ -9167,7 +9191,7 @@ mod tests {
     fn a_text_that_waits_is_given_back_once_its_number_is_deleted() {
         for id in [100, 101] {
             let mut r = with_copies();
-            let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+            let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
             sent(&mut r, 100, "perhaps deleted", now - 5);
             fails_over(&mut r, B);
             let mut hub = Hub::default();
@@ -9189,7 +9213,7 @@ mod tests {
     fn a_deletion_that_met_nothing_is_told_of_where_the_next_hub_may_have_it() {
         for closed in [false, true] {
             let mut r = with_copies();
-            let (channel, now) = (r.channel, r.e.now);
+            let (channel, now) = (r.channel, r.e.now());
             r.e.delete_as_moderator(channel, 100, Some([4; 16]), now * 1_000);
             fails_over(&mut r, B);
             let events = Hub::default().read(&mut r);
@@ -9211,7 +9235,7 @@ mod tests {
     fn a_deletion_never_goes_by_what_the_hub_says_of_its_numbers() {
         for named in [false, true] {
             let mut r = with_copies();
-            let (channel, now) = (r.channel, r.e.now);
+            let (channel, now) = (r.channel, r.e.now());
             let of = named.then_some([4; 16]);
             r.e.delete_as_moderator(channel, 120, of, now * 1_000);
             fails_over(&mut r, HOME);
@@ -9238,12 +9262,12 @@ mod tests {
             let mut r = with_copies();
             fails_over(&mut r, B);
             let mut hub = Hub::default();
-            let since = r.e.now - HOUR;
+            let since = r.e.now() - HOUR;
             hub.takes(&mut r, 80, text("there before"), since);
             hub.read(&mut r);
             r.e.copied_through_kept(r.channel);
-            r.e.set_time((r.e.now + 2_000) * 1_000);
-            let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+            r.e.set_time((r.e.now() + 2_000) * 1_000);
+            let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
             sent(&mut r, 95, "lost", now - 60);
             r.e.disconnected();
             assert!(r.e.change(deletes(96, channel), now * 1_000));
@@ -9251,9 +9275,9 @@ mod tests {
             // This device is away for both.
             let hubs = [B.0.to_owned(), HOME.0.to_owned()];
             for (to, from) in [HOME, B].into_iter().zip(&hubs) {
-                let moved = failover_to(to, &by, r.log(), from, r.e.now);
+                let moved = failover_to(to, &by, r.log(), from, r.e.now());
                 r.e.take_entry(&moved);
-                r.e.set_time((r.e.now + 2_000) * 1_000);
+                r.e.set_time((r.e.now() + 2_000) * 1_000);
             }
             assert!(r.e.moved_away().is_none());
             if restarted {
@@ -9261,7 +9285,7 @@ mod tests {
             }
             let mut hub = Hub::default();
             hub.takes(&mut r, 90, text("there"), now - HOUR);
-            let since = r.e.now - 5;
+            let since = r.e.now() - 5;
             for id in [95, 96] {
                 hub.takes(&mut r, id, text("another's"), since);
             }
@@ -9281,7 +9305,7 @@ mod tests {
         for landed in [false, true] {
             for restarted in [false, true] {
                 let mut r = with_copies();
-                let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+                let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
                 let mut hub = Hub::default();
                 let id = random_bytes();
                 hub.takes_as(&mut r, 95, text("deleted"), now - 60, id);
@@ -9318,7 +9342,7 @@ mod tests {
     #[test]
     fn a_deletion_one_hub_had_no_message_for_is_made_at_the_next() {
         let mut r = with_copies();
-        let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+        let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
         let mut hub = Hub::default();
         let id = random_bytes();
         hub.takes_as(&mut r, 95, text("deleted"), now - 60, id);
@@ -9350,7 +9374,7 @@ mod tests {
     #[test]
     fn a_deletion_of_a_number_given_anew_leaves_what_had_it_before() {
         let mut r = with_copies();
-        let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+        let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
         sent(&mut r, 100, "lost", now - 60);
         let id = (80, [9; 16]);
         note(
@@ -9363,7 +9387,7 @@ mod tests {
         r.write(&by, deletes(100, channel), None);
         r.write(&by, deletes(80, channel), None);
         // Nothing says that these numbers named the same there.
-        assert_eq!(r.e.sent.len(), 2);
+        assert_eq!(r.e.sent().len(), 2);
         r.e.set_time((now + 60) * 1_000);
         fails_over(&mut r, B);
         let mut hub = Hub::default();
@@ -9376,7 +9400,7 @@ mod tests {
     #[test]
     fn what_a_number_names_is_known_after_a_move_and_not_after_a_failover() {
         let mut r = with_copies();
-        let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+        let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
         let mut hub = Hub::default();
         let id = random_bytes();
         hub.takes_as(&mut r, 95, text("one"), now - 60, id);
@@ -9420,7 +9444,7 @@ mod tests {
     #[test]
     fn of_a_deletion_refused_for_one_message_the_others_are_deleted() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         let named = [(94, [7; 16]), (95, [8; 16])];
         r.e.delete_message(channel, &named, None, Signing::Known, now * 1_000);
         let head = r.log().head_sequence;
@@ -9450,7 +9474,7 @@ mod tests {
     #[test]
     fn a_deletion_in_the_log_is_said_of_no_number_a_later_hub_may_give() {
         let mut r = with_copies();
-        let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+        let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
         r.write(&by, deletes(80, channel), None);
         r.write(&by, deletes(95, channel), None);
         fails_over(&mut r, HOME);
@@ -9477,7 +9501,7 @@ mod tests {
         for mut hub in both() {
             for copied in [true, false] {
                 let mut r = with_copies();
-                let (channel, now) = (r.channel, r.e.now);
+                let (channel, now) = (r.channel, r.e.now());
                 let id = random_bytes();
                 let of = message_ref(&r.e.identity(), &id);
                 r.e.delete_message(channel, &[(80, of)], None, Signing::Known, now * 1_000);
@@ -9491,7 +9515,7 @@ mod tests {
                 let sends = |p: &Pending| matches!(p, Pending::Send { .. });
                 r.answer(sends, Reply::MessageAccepted(accepted));
                 // The deletion was lost.
-                r.e.sent.clear();
+                r.e.sent_mut().clear();
                 r.e.take();
                 fails_over(&mut r, HOME);
                 hub.rows.clear();
@@ -9515,13 +9539,13 @@ mod tests {
     fn a_deletion_carried_over_may_be_of_a_text_from_the_hub_before() {
         for mut hub in both() {
             let mut r = with_copies();
-            let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+            let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
             sent(&mut r, 100, "lost", now - 60);
             let hubs = [r.e.hub_name().to_owned(), B.0.to_owned()];
             for (to, from) in [B, HOME].into_iter().zip(&hubs) {
-                let moved = failover_to(to, &by, r.log(), from, r.e.now);
+                let moved = failover_to(to, &by, r.log(), from, r.e.now());
                 r.e.take_entry(&moved);
-                r.e.set_time((r.e.now + 2_000) * 1_000);
+                r.e.set_time((r.e.now() + 2_000) * 1_000);
             }
             // Away for both.
             r.e.move_to(HOME.0, HOME.1).unwrap();
@@ -9542,13 +9566,13 @@ mod tests {
     fn a_text_in_a_thread_that_was_copied_isnt_missed() {
         for mut hub in both() {
             let mut r = with_copies();
-            let now = r.e.now;
+            let now = r.e.now();
             let mut reply = Queued::text("with a file");
             hub.rows.clear();
             hub.takes(&mut r, 80, text("root"), now - HOUR);
             let hash = {
                 let row = hub.rows[&80].clone();
-                let group = r.e.slots.get_mut(&r.channel).unwrap().group.as_mut();
+                let group = r.e.slots_mut().get_mut(&r.channel).unwrap().group.as_mut();
                 let opened = group.unwrap().open_history(&row.envelope, row.epoch);
                 opened.unwrap().id
             };
@@ -9564,7 +9588,7 @@ mod tests {
             let events = hub.read(&mut r);
             assert!(waiting(&r).is_empty() && told(&events).is_empty());
             assert!(given_back(&events).is_empty());
-            assert_eq!((r.e.sent.len(), r.e.sent[0].space), (1, HOME.1));
+            assert_eq!((r.e.sent().len(), r.e.sent()[0].space), (1, HOME.1));
         }
     }
 
@@ -9574,11 +9598,11 @@ mod tests {
             for changed in [true, false] {
                 hub.rows.clear();
                 let mut r = with_copies();
-                let now = r.e.now;
+                let now = r.e.now();
                 hub.takes(&mut r, 80, text("root"), now - HOUR);
                 let hash = {
                     let row = hub.rows[&80].clone();
-                    let group = r.e.slots.get_mut(&r.channel).unwrap().group.as_mut();
+                    let group = r.e.slots_mut().get_mut(&r.channel).unwrap().group.as_mut();
                     let opened = group.unwrap().open_history(&row.envelope, row.epoch);
                     opened.unwrap().id
                 };
@@ -9608,12 +9632,12 @@ mod tests {
     fn a_channel_deleted_since_keeps_nothing_open() {
         for mut hub in both() {
             let mut r = with_copies();
-            let (by, now) = (r.owner_key(), r.e.now);
+            let (by, now) = (r.owner_key(), r.e.now());
             r.write(&by, channel("short-lived"), None);
             let all = r.log().channels.keys().copied();
             let other = all.filter(|c| *c != r.channel).max().unwrap();
             sent(&mut r, 95, "of old", now - 60);
-            r.e.sent.back_mut().unwrap().channel = other;
+            r.e.sent_mut().back_mut().unwrap().channel = other;
             fails_over(&mut r, HOME);
             let gone = pb::DeleteChannel { channel: other };
             r.write(&by, Change::DeleteChannel(gone), None);
@@ -9623,7 +9647,7 @@ mod tests {
             r.e.copied_through_kept(r.channel);
             r.e.copied_through_kept(other);
             assert!(r.e.unsettled_channels().is_empty());
-            assert!(r.e.divergence.unsettled.left.is_empty() && r.e.sent.is_empty());
+            assert!(r.e.divergence.unsettled.left.is_empty() && r.e.sent().is_empty());
         }
     }
 
@@ -9632,7 +9656,7 @@ mod tests {
     fn a_deletion_in_the_log_is_said_only_of_a_number_that_still_names_it() {
         for mut hub in both() {
             let mut r = with_copies();
-            let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+            let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
             r.write(&by, deletes(80, channel), None);
             r.write(&by, deletes(95, channel), None);
             assert_eq!(r.e.deleted_by_log().len(), 2);
@@ -9655,11 +9679,11 @@ mod tests {
     #[test]
     fn what_the_copy_had_above_its_promised_end_stands() {
         let mut r = with_copies();
-        let now = r.e.now;
+        let now = r.e.now();
         for (id, body) in [(95, "copied too"), (96, "lost")] {
             sent(&mut r, id, body, now - 60);
         }
-        let there = r.e.sent[0].text.send_id;
+        let there = r.e.sent()[0].text.send_id;
         fails_over(&mut r, HOME);
         let mut hub = both().into_iter().nth(1).unwrap();
         hub.takes(&mut r, 90, text("there"), now - HOUR);
@@ -9685,13 +9709,13 @@ mod tests {
     fn a_reply_goes_without_a_message_that_was_lost_and_a_pin_is_told_of() {
         for mut hub in both() {
             let mut r = with_copies();
-            let (channel, now) = (r.channel, r.e.now);
+            let (channel, now) = (r.channel, r.e.now());
             let mut reply = Queued::text("an answer");
             if let Some(pb::content::Kind::Text(t)) = &mut reply.content.kind {
                 t.reply_to = 95u64.to_be_bytes().to_vec();
                 t.reply_ref = vec![5; 16];
             }
-            let ch = r.e.channels.entry(channel).or_default();
+            let ch = r.e.channels_mut().entry(channel).or_default();
             ch.outbox.push_back(Outgoing::Text(reply));
             let pins = pb::content::Kind::Pins(pb::PinList::default());
             let pins = pb::Content { kind: Some(pins) };
@@ -9701,7 +9725,7 @@ mod tests {
             hub.takes(&mut r, 90, text("there"), now - HOUR);
             let events = hub.read(&mut r);
             assert_eq!(told(&events), [QUOTE_LOST]);
-            let ch = &r.e.channels[&channel];
+            let ch = &r.e.channels()[&channel];
             assert_eq!(ch.outbox.len(), 1);
             let Some(Outgoing::Text(t)) = ch.outbox.front() else {
                 panic!("it waits");
@@ -9717,20 +9741,20 @@ mod tests {
     fn a_failover_the_hub_says_nothing_of_is_read_from_the_messages() {
         for known in [0, 1] {
             let mut r = with_copies();
-            let now = r.e.now;
+            let now = r.e.now();
             sent(&mut r, 95, "lost", now - 60);
             let hubs = [r.e.hub_name().to_owned(), B.0.to_owned()];
             let by = r.owner_key();
             for (to, from) in [B, HOME].into_iter().zip(&hubs) {
-                let moved = failover_to(to, &by, r.log(), from, r.e.now);
+                let moved = failover_to(to, &by, r.log(), from, r.e.now());
                 r.e.take_entry(&moved);
-                r.e.set_time((r.e.now + 2_000) * 1_000);
+                r.e.set_time((r.e.now() + 2_000) * 1_000);
             }
             r.e.move_to(HOME.0, HOME.1).unwrap();
             let mut hub = Hub::default();
             hub.takes(&mut r, 90, text("there"), now - HOUR);
             hub.takes(&mut r, 95, text("another's"), now + 5);
-            r.e.set_time((r.e.now + 60) * 1_000);
+            r.e.set_time((r.e.now() + 60) * 1_000);
             let entry = r.e.failovers()[known];
             let says = pb::Takeover {
                 entry,
@@ -9741,7 +9765,7 @@ mod tests {
             r.e.divergence.unsettled.hub_says(&[says]);
             r.e.settling_starts();
             assert!(r.e.divergence.unsettled.said_through().is_none());
-            r.e.channels.entry(r.channel).or_default().ready = true;
+            r.e.channels_mut().entry(r.channel).or_default().ready = true;
             r.e.ask_newest(r.channel);
             let events = hub.answers(&mut r);
             assert_eq!(copied(&events), [(r.channel, Some(90))]);
@@ -9754,7 +9778,7 @@ mod tests {
     #[test]
     fn a_reader_of_the_copy_settles_nothing_before_it_opens_it_again() {
         let mut r = with_copies();
-        let (now, by) = (r.e.now, r.owner_key());
+        let (now, by) = (r.e.now(), r.owner_key());
         sent(&mut r, 95, "lost", now - 60);
         let old = r.e.hub_name().to_owned();
         r.e.read_at(HOME.0, HOME.1).unwrap();
@@ -9782,10 +9806,10 @@ mod tests {
     fn a_change_of_a_message_the_hub_lacks_is_held_back_here() {
         for mut hub in both() {
             let mut r = with_copies();
-            let (channel, now) = (r.channel, r.e.now);
+            let (channel, now) = (r.channel, r.e.now());
             for content in [edit(95, [5; 16], "edited"), reaction(95, [5; 16])] {
                 let queued = Queued::placed(content, None);
-                let ch = r.e.channels.entry(channel).or_default();
+                let ch = r.e.channels_mut().entry(channel).or_default();
                 ch.outbox.push_back(Outgoing::Text(queued));
             }
             fails_over(&mut r, HOME);
@@ -9808,7 +9832,7 @@ mod tests {
     #[test]
     fn a_deletion_of_what_the_hub_lacks_is_done() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         let named = [(94, [7; 16])];
         r.e.delete_message(channel, &named, None, Signing::Known, now * 1_000);
         let head = r.log().head_sequence;
@@ -9832,7 +9856,7 @@ mod tests {
     #[test]
     fn a_moderators_deletion_the_hub_finds_nothing_for_is_over() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         assert!(r.e.change(deletes(95, channel), now * 1_000));
         fails_over(&mut r, HOME);
         let mut hub = both().into_iter().nth(1).unwrap();
@@ -9857,7 +9881,7 @@ mod tests {
     #[test]
     fn numbers_that_arent_true_lose_nothing_and_hit_nothing() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         assert!(r.e.change(deletes(120, channel), now * 1_000));
         sent(&mut r, 95, "lost", now - 60);
         fails_over(&mut r, HOME);
@@ -9882,12 +9906,12 @@ mod tests {
     #[test]
     fn asking_for_keys_doesnt_wait_until_it_is_known_what_the_hub_holds() {
         let mut r = with_copies();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         sent(&mut r, 95, "lost", now - 60);
-        let ch = r.e.channels.entry(channel).or_default();
+        let ch = r.e.channels_mut().entry(channel).or_default();
         ch.outbox.push_back(Outgoing::Text(Queued::text("queued")));
         fails_over(&mut r, HOME);
-        let ch = r.e.channels.entry(channel).or_default();
+        let ch = r.e.channels_mut().entry(channel).or_default();
         let nothing = pb::Content::default();
         ch.outbox.push_back(Outgoing::Control(nothing));
         r.e.set_signed_in(true);
@@ -9928,9 +9952,9 @@ mod tests {
                 let by = r.owner_key();
                 r.write(&by, channel("old plans"), None);
                 let (plans, first) = (r.log().head_sequence, r.channel);
-                let now = r.e.now;
+                let now = r.e.now();
                 sent(&mut r, 80, "of old", now - 60);
-                r.e.sent.back_mut().unwrap().channel = plans;
+                r.e.sent_mut().back_mut().unwrap().channel = plans;
                 let copies = |add: &[&str], remove: &[&str]| {
                     let all = |of: &[&str]| of.iter().map(|h| (*h).to_owned()).collect();
                     Change::ReplicaSet(pb::ReplicaSet {
@@ -9996,7 +10020,7 @@ mod tests {
                 assert_eq!(Vec::from_iter(open), expected, "{way}");
                 // The text sent there isn't dropped without a word.
                 let back = given_back(&events).contains(&"of old".to_owned());
-                let waits = r.e.channels.get(&plans);
+                let waits = r.e.channels().get(&plans);
                 let waits = waits.is_some_and(|ch| ch.outbox.len() == 1);
                 assert!(back || waits, "{way}");
             }
@@ -10008,7 +10032,7 @@ mod tests {
     fn a_message_somebody_else_deleted_is_shown_to_whoever_may_delete_it_again() {
         for held in [true, false] {
             let (mut r, eve, _) = with_an_admin();
-            let (channel, now) = (r.channel, r.e.now);
+            let (channel, now) = (r.channel, r.e.now());
             let deletion = deletes(90, channel);
             let mut hub = Hub::default();
             hub.takes(&mut r, 90, text("rude"), now - 60);
@@ -10090,7 +10114,7 @@ mod tests {
                 _ => {
                     // This device is a member's without rights from now on.
                     let plain = SigningKey::generate();
-                    r.e.keys.identity = plain;
+                    r.e.keys_mut().identity = plain;
                 }
             }
             assert!(ways(&r).is_empty(), "{how}");
@@ -10102,7 +10126,7 @@ mod tests {
     fn a_channel_with_texts_from_after_the_failover_isnt_deleted_again() {
         for ahead in [0, 10 * 365 * 86_400] {
             let mut r = with_copies();
-            let (now, by, first) = (r.e.now, r.owner_key(), r.channel);
+            let (now, by, first) = (r.e.now(), r.owner_key(), r.channel);
             r.write(&by, channel("old plans"), None);
             let plans = r.log().head_sequence;
             let (base, old) = (r.log().clone(), r.e.hub_name().to_owned());
@@ -10141,7 +10165,7 @@ mod tests {
     #[test]
     fn a_post_of_a_webhook_that_is_gone_is_nobodys_own_words() {
         let (mut r, _, webhook) = with_an_admin();
-        let (by, now) = (r.owner_key(), r.e.now);
+        let (by, now) = (r.owner_key(), r.e.now());
         let mut hub = Hub::default();
         hub.takes(&mut r, 90, post_of(webhook, "news"), now - 60);
         hub.takes(&mut r, 91, post_of(999, "made up"), now - 60);
@@ -10178,7 +10202,7 @@ mod tests {
     fn a_webhooks_post_lost_to_a_failover_is_passed_on_again() {
         for old in [false, true] {
             let (mut r, _, webhook) = with_an_admin();
-            let (channel, now) = (r.channel, r.e.now);
+            let (channel, now) = (r.channel, r.e.now());
             let post = Queued {
                 relay: Some((webhook, 5)),
                 queued_at: now - 5,
@@ -10186,7 +10210,7 @@ mod tests {
             };
             let days = if old { SENDS_AGAIN_SECONDS } else { 0 };
             note(&mut r, 100, post, now - 5 - days);
-            assert_eq!(r.e.sent.back().unwrap().channel, channel);
+            assert_eq!(r.e.sent().back().unwrap().channel, channel);
             fails_over(&mut r, B);
             let events = Hub::default().read(&mut r);
             assert!(given_back(&events).is_empty(), "nobody here wrote it");
@@ -10214,7 +10238,7 @@ mod tests {
         has_a_group(&mut r, channel);
         r.e.set_signed_in(true);
         r.e.set_member(true);
-        let (began, mut id, mut passed_on) = (r.e.now_ms, 0, 0);
+        let (began, mut id, mut passed_on) = (r.e.now_ms(), 0, 0);
         r.e.ask_posts();
         for second in 0..3_600 {
             r.e.tick(began + second * 1_000);
@@ -10238,7 +10262,7 @@ mod tests {
                 let asks = |p: &Pending| matches!(p, Pending::WebhookPosts);
                 r.answer(asks, Reply::WebhookPosts(posts));
                 id += 20;
-                let outbox = &mut r.e.channels.get_mut(&channel).unwrap().outbox;
+                let outbox = &mut r.e.channels_mut().get_mut(&channel).unwrap().outbox;
                 passed_on += std::mem::take(outbox).len();
                 r.e.news();
                 r.e.relayed_one();
@@ -10261,8 +10285,8 @@ mod tests {
                 sequence: r.log().head_sequence,
                 hash: r.log().head_hash,
             };
-            let group = r.e.device.create_group(slot, 0, head).unwrap();
-            r.e.slots.entry(slot).or_default().group = Some(group);
+            let group = r.e.device().create_group(slot, 0, head).unwrap();
+            r.e.slots_mut().entry(slot).or_default().group = Some(group);
             match how {
                 0 => {}
                 1 => fails_over(&mut r, B),
@@ -10273,13 +10297,13 @@ mod tests {
             if differs {
                 r.e.found_to_differ();
             }
-            let group = r.e.slots[&slot].group.as_ref().unwrap();
+            let group = r.e.slots()[&slot].group.as_ref().unwrap();
             let (epoch, id) = (group.epoch(), group.group_id());
             let mut commit = vec![0, 1, 0, 2, 16];
             commit.extend(id);
             commit.extend(epoch.to_be_bytes());
             commit.extend([3, 0, 0, 0]);
-            r.e.slots.get_mut(&slot).unwrap().busy = false;
+            r.e.slots_mut().get_mut(&slot).unwrap().busy = false;
             r.e.get_commits(slot, epoch, 0, false);
             r.e.pump();
             let page = pb::Commits {
@@ -10298,7 +10322,7 @@ mod tests {
                 |p| matches!(p, Pending::Commits { .. }),
                 Reply::Commits(page),
             );
-            let noted = r.e.slots[&slot].outside.breaks().len();
+            let noted = r.e.slots()[&slot].outside.breaks().len();
             assert_eq!(noted, usize::from(how != 1 && !differs), "{how}");
         }
     }
@@ -10338,7 +10362,7 @@ mod tests {
         for ((theirs, why), ahead) in { there }.into_iter().flat_map(|t| [(t, 0), (t, 5_000)]) {
             for kind in [0, 1] {
                 let mut r = with_copies();
-                let now = r.e.now;
+                let now = r.e.now();
                 let mut hub = Hub::default();
                 let send_id = random_bytes();
                 hub.takes_as(&mut r, 80, text("first"), now - 100, send_id);
@@ -10390,7 +10414,7 @@ mod tests {
         ] {
             for again in [false, true] {
                 let mut r = with_copies();
-                let (channel, now) = (r.channel, r.e.now);
+                let (channel, now) = (r.channel, r.e.now());
                 let mut hub = Hub::default();
                 let mut first = Queued::text("first");
                 first.queued_at = now - 60;
@@ -10409,7 +10433,7 @@ mod tests {
                     hub.live(&mut r, 90);
                 }
                 if own.is_none() {
-                    let ch = r.e.channels.entry(channel).or_default();
+                    let ch = r.e.channels_mut().entry(channel).or_default();
                     ch.outbox.push_back(Outgoing::Text(mine));
                 }
                 hub.rows.clear();
@@ -10429,13 +10453,13 @@ mod tests {
         for kind in [0, 1] {
             for changed in [false, true] {
                 let mut r = with_copies();
-                let (channel, now) = (r.channel, r.e.now);
+                let (channel, now) = (r.channel, r.e.now());
                 let mut hub = Hub::default();
                 let send_id = random_bytes();
                 hub.takes_as(&mut r, 80, text("first"), now - 100, send_id);
                 let of = message_ref(&r.e.identity(), &send_id);
                 let mine = Queued::placed(change_of(kind, 80, of, 1), None);
-                let ch = r.e.channels.entry(channel).or_default();
+                let ch = r.e.channels_mut().entry(channel).or_default();
                 ch.outbox.push_back(Outgoing::Text(mine));
                 fails_over(&mut r, B);
                 r.e.set_time((now + 60) * 1_000);
@@ -10456,7 +10480,7 @@ mod tests {
     #[test]
     fn a_lost_edit_names_its_text_where_another_device_sent_it_again() {
         let mut r = with_copies();
-        let now = r.e.now;
+        let now = r.e.now();
         let mut hub = Hub::default();
         let send_id = random_bytes();
         let of = message_ref(&r.e.identity(), &send_id);
@@ -10481,7 +10505,7 @@ mod tests {
         for held in [true, false] {
             for live in [true, false] {
                 let (mut r, eve, _) = with_an_admin();
-                let (channel, now) = (r.channel, r.e.now);
+                let (channel, now) = (r.channel, r.e.now());
                 let mut hub = Hub::default();
                 let ids = [random_bytes(), random_bytes()];
                 for (n, send_id) in ids.into_iter().enumerate() {
@@ -10531,7 +10555,7 @@ mod tests {
     fn many_lost_deletions_are_told_of_once_for_each_channel() {
         for held in [true, false] {
             let (mut r, eve, _) = with_an_admin();
-            let (channel, now) = (r.channel, r.e.now);
+            let (channel, now) = (r.channel, r.e.now());
             let mut hub = Hub::default();
             for id in 100..140 {
                 hub.takes(&mut r, id, text(&format!("rude {id}")), now - 60);
@@ -10557,12 +10581,12 @@ mod tests {
     #[test]
     fn who_gets_the_right_later_is_told_of_what_was_lost() {
         let (mut r, eve, webhook) = with_an_admin();
-        let (channel, now, by) = (r.channel, r.e.now, r.owner_key());
+        let (channel, now, by) = (r.channel, r.e.now(), r.owner_key());
         r.write(&by, self::channel("old plans"), None);
         let plans = r.log().head_sequence;
         let me = SigningKey::generate();
         admits(&mut r, &me);
-        r.e.keys.identity = SigningKey::from_seed(&me.to_seed());
+        r.e.keys_mut().identity = SigningKey::from_seed(&me.to_seed());
         let mut hub = Hub::default();
         hub.takes(&mut r, 90, text("rude"), now - 60);
         hub.live(&mut r, 90);
@@ -10663,7 +10687,7 @@ mod tests {
         };
         let timeout = pb::Timeout {
             member: member.clone(),
-            until: r.e.now + 600,
+            until: r.e.now() + 600,
             ..Default::default()
         };
         let edit = pb::EditRole {
@@ -10700,10 +10724,10 @@ mod tests {
             (&by, Change::SetOverwrite(denies), 0),
         ];
         for (who, change, count) in lost {
-            let (base, from) = (r.log().clone(), r.e.log.len());
+            let (base, from) = (r.log().clone(), r.e.log().len());
             r.write(who, change.clone(), None);
-            r.e.divergence.unsettled.left_open = r.e.log.split_off(from);
-            r.e.community = Some(base);
+            r.e.divergence.unsettled.left_open = r.e.log_mut().split_off(from);
+            r.e.set_community(Some(base));
             let open = r.e.left_open();
             assert_eq!(open.len(), count, "{change:?} {open:?}");
             for open in open {
@@ -10754,17 +10778,17 @@ mod tests {
             let (mut r, ..) = with_an_admin();
             r.e.set_signed_in(true);
             r.e.set_member(true);
-            r.e.posts_until = r.e.now_ms + (crate::POSTS_AT_ONCE + 2) * crate::POST_MS;
+            r.e.set_posts_until(r.e.now_ms() + (crate::POSTS_AT_ONCE + 2) * crate::POST_MS);
             r.e.ask_posts();
-            let at = r.e.posts_at.unwrap();
+            let at = r.e.posts_at().unwrap();
             match how {
-                0 => r.e.asking_posts = true,
+                0 => r.e.set_asking_posts(true),
                 1 => r.e.set_signed_in(false),
                 2 => r.e.set_relays(false),
                 _ => {}
             }
             r.e.tick(at);
-            assert_eq!(r.e.posts_at, None, "{how}");
+            assert_eq!(r.e.posts_at(), None, "{how}");
             let mut asked = r.requests().into_iter();
             let posts = |(_, q): (_, Request)| matches!(q, Request::GetWebhookPosts(_));
             assert_eq!(asked.any(posts), how == 3);
@@ -10776,12 +10800,12 @@ mod tests {
     fn a_wait_that_is_over_wakes_the_app_once() {
         for how in 0..4 {
             let mut r = with_copies();
-            let (channel, now) = (r.channel, r.e.now);
+            let (channel, now) = (r.channel, r.e.now());
             sent(&mut r, 100, "said", now - 60);
             fails_over(&mut r, B);
             r.e.set_signed_in(true);
             r.e.set_fetching_entries(false);
-            let at = r.e.now_ms + 1_000;
+            let at = r.e.now_ms() + 1_000;
             r.e.divergence.unsettled.wait_until = Some(at);
             match how {
                 0 => r.e.set_fetching_entries(true),
@@ -10915,13 +10939,13 @@ mod tests {
             // At the log's head: else nothing is opened as it comes.
             let head = moose_e2ee::encryption::Head::of(r.log());
             for channel in channels {
-                let group = r.e.device.create_group(channel, 0, head).unwrap();
-                r.e.slots.entry(channel).or_default().group = Some(group);
+                let group = r.e.device().create_group(channel, 0, head).unwrap();
+                r.e.slots_mut().entry(channel).or_default().group = Some(group);
             }
             let at = (r.e.hub_name().to_owned(), r.e.hub_space());
             let second = Engine::restore(&r.e.snapshot(), &at.0).unwrap();
             let mut other = r.beside(second);
-            other.e.set_time(r.e.now_ms);
+            other.e.set_time(r.e.now_ms());
             other.e.set_signed_in(true);
             other.e.set_member(true);
             let mut hub = Hub::default();
@@ -10960,7 +10984,7 @@ mod tests {
         }
 
         fn later(&mut self, seconds: u64) {
-            let next = (self.r.e.now + seconds) * 1_000;
+            let next = (self.r.e.now() + seconds) * 1_000;
             self.r.e.set_time(next);
         }
 
@@ -10977,14 +11001,14 @@ mod tests {
             std::mem::swap(&mut self.events, &mut self.others);
             self.which ^= 1;
             self.story.push(format!("device {}", self.which));
-            self.r.e.set_time(self.other.e.now_ms);
+            self.r.e.set_time(self.other.e.now_ms());
             if self.any(3) == 0 {
                 let off = [0, 40, 600, 40_000_000, -40, -600, -100_000];
                 self.off[self.which] = off[self.any(7) as usize];
                 self.story.push(format!("off by {}", self.off[self.which]));
             }
-            let known = self.r.e.log.len();
-            for entry in &self.other.e.log[known..] {
+            let known = self.r.e.log().len();
+            for entry in &self.other.e.log()[known..] {
                 self.r.e.take_entry(entry);
             }
             assert!(self.r.log().head_hash == self.other.log().head_hash);
@@ -10994,16 +11018,16 @@ mod tests {
         /// The other device is at this server, and hears of `id`.
         fn hears_too(&mut self, id: u64) {
             let e = &self.other.e;
-            let there = e.log.len() == self.r.e.log.len()
+            let there = e.log().len() == self.r.e.log().len()
                 && e.moved_away().is_none()
                 && e.divergence.stay.unwrap_or(0) == e.log_stay().since;
             if there && self.any(3) != 0 {
-                self.other.e.set_time(self.r.e.now_ms);
+                self.other.e.set_time(self.r.e.now_ms());
                 self.hub.live(&mut self.other, id);
                 self.others.extend(self.other.e.take().1);
                 let of = self.ids[&id];
                 let said = &self.all[&of];
-                let opened = self.other.e.channels[&said.channel].seen.contains(&id);
+                let opened = self.other.e.channels()[&said.channel].seen.contains(&id);
                 if opened && !said.closed {
                     self.knows[self.which ^ 1].insert(of);
                 }
@@ -11012,7 +11036,7 @@ mod tests {
 
         /// The hub stores a message as `content`, in the thread of `root`.
         fn stores(&mut self, send_id: [u8; 16], content: pb::Content, root: u64) -> u64 {
-            let (id, now) = (self.next, self.r.e.now);
+            let (id, now) = (self.next, self.r.e.now());
             self.next += 1 + self.any(3);
             self.all.get_mut(&send_id).unwrap().again = !self.stored.insert(send_id);
             let first = self.r.channel;
@@ -11059,7 +11083,14 @@ mod tests {
 
         fn thread_of(&mut self, channel: Id, id: u64) -> ThreadRef {
             let row = self.hub.rows[&id].clone();
-            let group = self.r.e.slots.get_mut(&channel).unwrap().group.as_mut();
+            let group = self
+                .r
+                .e
+                .slots_mut()
+                .get_mut(&channel)
+                .unwrap()
+                .group
+                .as_mut();
             let opened = group.unwrap().open_history(&row.envelope, row.epoch);
             let hash = opened.unwrap().id;
             ThreadRef { id, hash }
@@ -11131,13 +11162,13 @@ mod tests {
                 }
             }
             queued.send_id = random_bytes();
-            queued.queued_at = self.r.e.now;
+            queued.queued_at = self.r.e.now();
             if mine {
-                queued.queued_at = self.r.e.now.saturating_add_signed(self.off[self.which]);
+                queued.queued_at = self.r.e.now().saturating_add_signed(self.off[self.which]);
             }
             // Taken without an answer, never taken, or not sent yet, as behind
             // one of those.
-            let ch = self.r.e.channels.entry(channel).or_default();
+            let ch = self.r.e.channels_mut().entry(channel).or_default();
             let behind = mine && !ch.outbox.is_empty();
             let waits = match self.any(8) {
                 _ if behind => 2,
@@ -11179,7 +11210,7 @@ mod tests {
                     self.hears_too(id);
                 }
                 self.story.push(line);
-                let ch = self.r.e.channels.entry(channel).or_default();
+                let ch = self.r.e.channels_mut().entry(channel).or_default();
                 ch.outbox.push_back(Outgoing::Text(queued));
                 return;
             }
@@ -11203,11 +11234,11 @@ mod tests {
 
         fn notes(&mut self, id: u64, channel: Id, mut queued: Queued) {
             self.knows[self.which].insert(queued.send_id);
-            let now = self.r.e.now;
+            let now = self.r.e.now();
             // As `Engine::note_sent_at` does.
             (queued.edit, queued.edited_in) = (None, 0);
             note(&mut self.r, id, queued, now);
-            self.r.e.sent.back_mut().unwrap().channel = channel;
+            self.r.e.sent_mut().back_mut().unwrap().channel = channel;
         }
 
         /// `of` is meant to be gone, and with it what is of it.
@@ -11263,7 +11294,7 @@ mod tests {
                     return;
                 }
             }
-            let waits = self.r.e.channels[&channel].outbox.iter();
+            let waits = self.r.e.channels()[&channel].outbox.iter();
             let waits = waits
                 .filter(|o| matches!(o, Outgoing::Text(t) if t.send_id == of))
                 .count();
@@ -11285,7 +11316,7 @@ mod tests {
                 self.r.e.set_signed_in(false);
                 let me = self.r.e.identity();
                 let of = knows.then(|| message_ref(&me, &of));
-                let now = self.r.e.now_ms;
+                let now = self.r.e.now_ms();
                 self.r.e.delete_as_moderator(channel, id, of, now);
             }
             self.heard();
@@ -11348,7 +11379,7 @@ mod tests {
             if root.is_some_and(|of| self.hers_was_lost(&self.all[&of])) {
                 return true;
             }
-            let held = |hash| self.r.e.log.iter().any(|e| entry_hash(e) == hash);
+            let held = |hash| self.r.e.log().iter().any(|e| entry_hash(e) == hash);
             said.by_eve.is_some_and(|hash| !held(hash))
         }
 
@@ -11362,7 +11393,7 @@ mod tests {
                 let first = first || said.thread && root && self.is_here();
                 let waits = self.waits.contains(*send_id);
                 // Her app goes by a deletion that the log still has.
-                let held = |hash| self.r.e.log.iter().any(|e| entry_hash(e) == hash);
+                let held = |hash| self.r.e.log().iter().any(|e| entry_hash(e) == hash);
                 self.hers_was_lost(said)
                     && !said.by_eve.is_some_and(held)
                     && first
@@ -11427,7 +11458,7 @@ mod tests {
         /// The hub fails, with a copy at `to`; or it moves there.
         fn goes_to(&mut self, to: (&str, u64), fails: bool) {
             self.later(if fails { 2_000 } else { 5 });
-            let (by, now) = (self.r.owner_key(), self.r.e.now);
+            let (by, now) = (self.r.owner_key(), self.r.e.now());
             let moved = if fails {
                 failover_to(to, &by, self.r.log(), &self.at.0, now)
             } else {
@@ -11459,7 +11490,7 @@ mod tests {
         /// at `loses` until it hears that `wins` counts.
         fn splits(&mut self, loses: (&str, u64), wins: (&str, u64)) {
             self.later(2_000);
-            let (by, now) = (self.r.owner_key(), self.r.e.now);
+            let (by, now) = (self.r.owner_key(), self.r.e.now());
             let (base, hub) = (self.r.log().clone(), self.at.0.clone());
             let ours = failover_to(loses, &by, &base, &hub, now);
             let theirs = (0..200)
@@ -11541,7 +11572,7 @@ mod tests {
                     &self.eve,
                     base.head_sequence + 1,
                     Some(base.head_hash),
-                    self.r.e.now + years,
+                    self.r.e.now() + years,
                     change,
                 );
                 if base.apply(&entry).is_ok() {
@@ -11604,7 +11635,7 @@ mod tests {
                 "waits: {:?} {:?}",
                 self.channels.map(|channel| {
                     self.r.channel = channel;
-                    self.r.e.channels.entry(channel).or_default();
+                    self.r.e.channels_mut().entry(channel).or_default();
                     waiting(&self.r)
                 }),
                 asked_deletions(&self.r)
@@ -11641,7 +11672,7 @@ mod tests {
                 if self.r.e.divergence.unsettled.holds(channel) {
                     continue;
                 }
-                let ch = self.r.e.channels.entry(channel).or_default();
+                let ch = self.r.e.channels_mut().entry(channel).or_default();
                 let texts = std::mem::take(&mut ch.outbox).into_iter();
                 let texts: Vec<Queued> = texts
                     .filter_map(|o| match o {
@@ -12121,7 +12152,7 @@ mod tests {
             }
             self.rotated += 1;
             let new = SigningKey::from_seed(&[self.rotated; 32]);
-            let (recovery, now) = (Self::recovery(nth), self.r.e.now);
+            let (recovery, now) = (Self::recovery(nth), self.r.e.now());
             let statement = moose_core::identity::sign_rotation(&recovery, old, new.public(), now);
             let change = Change::RotateIdentity(pb::RotateIdentity {
                 statement: Some(statement),
@@ -12142,12 +12173,12 @@ mod tests {
         /// The community was taken over before, and some of what was lost is
         /// yet to be carried.
         fn taken_over_before(&mut self) -> Vec<Signed> {
-            let (base, now, owner) = (self.r.log().clone(), self.r.e.now, self.r.owner_key());
-            let (from, people) = (self.r.e.log.len(), Self::copy(&self.people));
+            let (base, now, owner) = (self.r.log().clone(), self.r.e.now(), self.r.owner_key());
+            let (from, people) = (self.r.e.log().len(), Self::copy(&self.people));
             for _ in 0..1 + self.any(5) {
                 self.step("before");
             }
-            let lost = self.r.e.log[from..].to_vec();
+            let lost = self.r.e.log()[from..].to_vec();
             if lost.is_empty() {
                 return lost;
             }
@@ -12203,7 +12234,7 @@ mod tests {
             let nth = 1 + self.any(4);
             let who = SigningKey::from_seed(&self.people[nth].to_seed());
             let member = who.public().to_vec();
-            let until = self.r.e.now + 100_000 * (1 + self.any(3) as u64);
+            let until = self.r.e.now() + 100_000 * (1 + self.any(3) as u64);
             let timeout = |member, until| {
                 Change::Timeout(pb::Timeout {
                     member,
@@ -12308,7 +12339,7 @@ mod tests {
             if also {
                 let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
                 let carries = Change::LostBranch(pb::LostBranch { entries: left });
-                let carries = sign_entry(&liar, next, head, self.r.e.now, carries);
+                let carries = sign_entry(&liar, next, head, self.r.e.now(), carries);
                 c.apply(&carries).unwrap();
                 entries.push(carries);
                 self.story
@@ -12317,7 +12348,7 @@ mod tests {
             if self.any(3) > 0 {
                 let (next, head) = (c.head_sequence + 1, Some(c.head_hash));
                 let leaves = Change::Leave(pb::Leave {});
-                entries.push(sign_entry(&liar, next, head, self.r.e.now, leaves));
+                entries.push(sign_entry(&liar, next, head, self.r.e.now(), leaves));
             }
             if entries.is_empty() {
                 return false;
@@ -12341,8 +12372,8 @@ mod tests {
                 0 => self.taken_over_before(),
                 _ => Vec::new(),
             };
-            let (base, now, owner) = (self.r.log().clone(), self.r.e.now, self.r.owner_key());
-            let from = self.r.e.log.len();
+            let (base, now, owner) = (self.r.log().clone(), self.r.e.now(), self.r.owner_key());
+            let from = self.r.e.log().len();
             let people = Self::copy(&self.people);
             for _ in 0..1 + self.any(12) {
                 self.step("there");
@@ -12354,7 +12385,7 @@ mod tests {
                         .push("there: the rest of before is carried".into());
                 }
             }
-            let lost = self.r.e.log[from..].to_vec();
+            let lost = self.r.e.log()[from..].to_vec();
             if lost.is_empty() {
                 return [0; 3];
             }
@@ -12363,7 +12394,7 @@ mod tests {
             let old = self.r.e.hub_name().to_owned();
             let moved = failover_to(B, &owner, &base, &old, now);
             assert!(self.r.e.took_over_a_shorter_log(&moved));
-            let since = self.r.e.log.len();
+            let since = self.r.e.log().len();
             let quiet = self.any(2) == 0;
             // What didn't count there may where another side has it.
             let mut early = false;
@@ -12415,7 +12446,7 @@ mod tests {
                 .collect();
             let told = |what: &str| self.said.iter().any(|said| said.contains(what));
             let told = told("had been let in again") || told(MORE_LOST);
-            let decided: Vec<_> = { self.r.e.log[since..].iter() }
+            let decided: Vec<_> = { self.r.e.log()[since..].iter() }
                 .filter_map(decides_on)
                 .collect();
             let mut went = [0, 0, open.len()];
@@ -12448,7 +12479,7 @@ mod tests {
                 let known = known || early && bans.1;
                 assert!(known, "{nth} is banned there, here: {bans:?}");
                 if let (true, Some(was), Some(there), Some(now)) = (quiet, was, there, now) {
-                    if was.timeout_until <= self.r.e.now && !early {
+                    if was.timeout_until <= self.r.e.now() && !early {
                         assert_eq!(there.timeout_until, now.timeout_until, "{nth}");
                     }
                     let had = &was.roles;

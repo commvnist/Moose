@@ -1130,7 +1130,7 @@ mod tests {
     fn however_many_messages_one_member_sends_a_few_are_read_in_an_hour() {
         let mut r = Place::owned();
         let (by, device, channel) = (member(), member(), r.channel);
-        let me = r.e.device.device_key();
+        let me = r.e.device().device_key();
         let mut id = 0;
         for hour in 0..3 {
             for _ in 0..500 {
@@ -1150,7 +1150,7 @@ mod tests {
                     keys.sealed = vec![told::seal(&steps, &[(me, 0)]).0];
                 }
                 let kind = pb::content::Kind::KeysTold(keys);
-                let at = r.e.now + hour * HOUR;
+                let at = r.e.now() + hour * HOUR;
                 r.e.keys_said(channel, (id, at), (device, by, 0), &kind);
             }
         }
@@ -1235,10 +1235,10 @@ mod tests {
         r.write(&by, Change::CreateInvite(invite), None);
         let join = pb::Join {
             invite_code: code,
-            identity_document: Some(new.keys.document.clone()),
+            identity_document: Some(new.keys().document.clone()),
             ..Default::default()
         };
-        let who = SigningKey::from_seed(&new.keys.identity.to_seed());
+        let who = SigningKey::from_seed(&new.keys().identity.to_seed());
         r.write(&who, Change::Join(join), None);
         new
     }
@@ -1248,11 +1248,11 @@ mod tests {
     fn stands_at(r: &mut Place, epoch: u64, others: &[&Engine]) -> Step {
         let readers = r.e.current_readers(r.channel).unwrap();
         let package = |d: &PublicKey| {
-            let of = others.iter().find(|e| e.device.device_key() == *d)?;
-            Some(of.device.last_resort_key_package().unwrap())
+            let of = others.iter().find(|e| e.device().device_key() == *d)?;
+            Some(of.device().last_resort_key_package().unwrap())
         };
-        let (slot, device) = (r.e.slots.entry(r.channel).or_default(), &r.e.device);
-        let old = slot.group.take();
+        let old = r.e.slots_mut().entry(r.channel).or_default().group.take();
+        let device = r.e.device();
         let keys = old.as_ref().map(|old| old.channel_keys(r.channel));
         old.into_iter().for_each(|old| old.delete(device).unwrap());
         let mut group = device
@@ -1264,6 +1264,7 @@ mod tests {
         assert_eq!(group.epoch(), epoch);
         group.adopt_channel_keys(r.channel, keys.unwrap_or_default());
         let key = group.key_now(r.channel).unwrap();
+        let slot = r.e.slots_mut().entry(r.channel).or_default();
         slot.group = Some(group);
         r.e.stands_in_another(r.channel, r.channel);
         key
@@ -1281,7 +1282,7 @@ mod tests {
         // The server was put back, and the group counts on from before.
         let second = stands_at(&mut r, 5, &[&there, &later]);
         let next = stands_at(&mut r, 6, &[&there, &later]);
-        let [there, later] = [&there, &later].map(|e| e.device.device_key());
+        let [there, later] = [&there, &later].map(|e| e.device().device_key());
         assert!(first.0 == second.0 && first.1 != second.1);
         let keys = [first, second, next];
         let reach =
@@ -1296,7 +1297,13 @@ mod tests {
         // Nor does anybody get it by asking for it.
         let readers = r.e.current_readers(r.channel).unwrap();
         let now = at(1_000);
-        let telling = &mut r.e.channels.entry(r.channel).or_default().groups.telling;
+        let telling = &mut r
+            .e
+            .channels_mut()
+            .entry(r.channel)
+            .or_default()
+            .groups
+            .telling;
         telling.tell(
             vec![first, second],
             1_000,
@@ -1317,10 +1324,10 @@ mod tests {
     fn a_key_from_a_side_given_up_goes_to_nobody_who_came_in_on_the_other() {
         let (mut r, there) = hides_its_past();
         let by = r.owner_key();
-        let (before, base) = (r.e.snapshot(), r.e.log.len());
+        let (before, base) = (r.e.snapshot(), r.e.log().len());
         let new = comes_in(&mut r);
         r.write(&by, channel("theirs"), None);
-        let entries = r.e.log[base..].to_vec();
+        let entries = r.e.log()[base..].to_vec();
         r.e = Engine::restore(&before, "chat.example").unwrap();
         for name in ["one", "two", "three"] {
             r.write(&by, channel(name), None);
@@ -1333,18 +1340,24 @@ mod tests {
             Some(Reach::All)
         );
         // The group goes with the side, and its keys stay.
-        let old = r.e.slots.get_mut(&r.channel).unwrap().group.take().unwrap();
-        old.delete(&r.e.device).unwrap();
+        let old =
+            r.e.slots_mut()
+                .get_mut(&r.channel)
+                .unwrap()
+                .group
+                .take()
+                .unwrap();
+        old.delete(r.e.device()).unwrap();
         let side = pb::Superseded {
             entries,
             ..Default::default()
         };
         assert!(r.e.go_on_with(side, Default::default()));
         let now = r.e.current_readers(r.channel).unwrap();
-        let is_in = |e: &Engine| now.devices.contains_key(&e.device.device_key());
+        let is_in = |e: &Engine| now.devices.contains_key(&e.device().device_key());
         assert!(is_in(&there) && is_in(&new));
         stands_at(&mut r, 6, &[&there, &new]);
-        let stays = &r.e.channels[&r.channel].groups.stays;
+        let stays = &r.e.channels()[&r.channel].groups.stays;
         assert_eq!(
             stays.under(&id_of(&key)).unwrap().sequence,
             now.head.sequence
@@ -1366,17 +1379,17 @@ mod tests {
     fn a_request_is_answered_whenever_it_is_read() {
         for (fast, ago) in [(0, 0), (2 * HOUR, 0), (0, 30 * 24 * HOUR)] {
             let mut r = Place::owned();
-            let clock = r.e.now - fast;
-            r.e.server_clock.heard(clock, r.e.now);
+            let clock = r.e.now() - fast;
+            r.e.hear_server_clock(clock, r.e.now());
             let head = moose_e2ee::encryption::Head {
                 sequence: 1,
                 hash: [0; 32],
             };
-            let mut group = r.e.device.create_group(r.channel, 5, head).unwrap();
+            let mut group = r.e.device().create_group(r.channel, 5, head).unwrap();
             let (epoch, key) = (4, [2; 32]);
             let held = moose_e2ee::encryption::HeldKey::confirmed(epoch, key);
             group.adopt_channel_keys(r.channel, vec![held]);
-            r.e.slots.entry(r.channel).or_default().group = Some(group);
+            r.e.slots_mut().entry(r.channel).or_default().group = Some(group);
             let text = pb::MarkedText {
                 epoch,
                 nonce: vec![1; 24],
@@ -1386,7 +1399,7 @@ mod tests {
             let kind = pb::content::Kind::KeysWanted(wanted);
             let by = (member(), member(), 5);
             r.e.keys_said(r.channel, (1, clock - ago), by, &kind);
-            let due = r.e.channels[&r.channel].groups.telling.due.keys();
+            let due = r.e.channels()[&r.channel].groups.telling.due.keys();
             assert_eq!(due.collect::<Vec<_>>(), [&(epoch, key)]);
         }
     }

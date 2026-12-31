@@ -96,7 +96,7 @@ fn sign_in(r: &mut crate::names_keys::Read, now: u64) -> Vec<(u64, Request)> {
 
 fn add_caller(r: &mut crate::names_keys::Read) -> (SigningKey, PublicKey) {
     let other = engine();
-    let who = SigningKey::from_seed(&other.keys.identity.to_seed());
+    let who = SigningKey::from_seed(&other.keys().identity.to_seed());
     let by = r.owner_key();
     let code = who.public().to_vec();
     r.write(
@@ -111,12 +111,12 @@ fn add_caller(r: &mut crate::names_keys::Read) -> (SigningKey, PublicKey) {
         &who,
         Change::Join(pb::Join {
             invite_code: code,
-            identity_document: Some(other.keys.document.clone()),
+            identity_document: Some(other.keys().document.clone()),
             ..Default::default()
         }),
         None,
     );
-    (who, other.device.device_key())
+    (who, other.device().device_key())
 }
 
 #[test]
@@ -126,8 +126,8 @@ fn late_key_reply_does_not_affect_a_rejoined_call() {
         let channel = voice(&mut r);
         let other = voice(&mut r);
         let (_, peer) = add_caller(&mut r);
-        let room = [r.e.device.device_key(), peer];
-        let now = r.e.now_ms;
+        let room = [r.e.device().device_key(), peer];
+        let now = r.e.now_ms();
         let sends =
             |id| move |q: &Request| matches!(q, Request::SendCallKeys(k) if k.channel == id);
         r.e.join_call(other, "", now);
@@ -219,7 +219,7 @@ fn call_recovers_after_transport_reconnect() {
     let mut r = crate::names_keys::Read::owned();
     let channel = voice(&mut r);
     let queued = voice(&mut r);
-    let now = r.e.now_ms;
+    let now = r.e.now_ms();
     let joins = |id| move |q: &Request| matches!(q, Request::JoinVoice(j) if j.channel == id);
     r.e.join_call(channel, "", now);
     let before = request_id(&mut r, joins(channel));
@@ -260,8 +260,8 @@ fn removed_member_gets_no_later_call_keys() {
     let (who, peer) = add_caller(&mut r);
     let (_, stays) = add_caller(&mut r);
     let by = r.owner_key();
-    let now = r.e.now_ms;
-    let room = [r.e.device.device_key(), peer, stays];
+    let now = r.e.now_ms();
+    let room = [r.e.device().device_key(), peer, stays];
     let sends = |q: &Request| matches!(q, Request::SendCallKeys(k) if k.channel == channel);
     let told = |q: &Request, device: PublicKey| match q {
         Request::SendCallKeys(k) => k.to.iter().any(|to| to.device == device.to_vec()),
@@ -310,8 +310,8 @@ fn removed_member_gets_no_later_call_keys() {
 fn restored_engine_starts_with_no_calls() {
     let mut r = crate::names_keys::Read::owned();
     let channel = voice(&mut r);
-    let device = r.e.device.device_key();
-    let now = r.e.now_ms;
+    let device = r.e.device().device_key();
+    let now = r.e.now_ms();
     let joined = |q: &Request| matches!(q, Request::JoinVoice(j) if j.channel == channel);
     r.e.join_call(channel, "", now);
     r.e.call_room(channel, &[device], now);
@@ -335,8 +335,8 @@ fn removal_from_the_log_ends_this_devices_call() {
     let channel = voice(&mut r);
     let by = r.owner_key();
     let me = r.e.identity();
-    let device = r.e.device.device_key();
-    let now = r.e.now_ms;
+    let device = r.e.device().device_key();
+    let now = r.e.now_ms();
     r.e.join_call(channel, "", now);
     r.e.call_room(channel, &[device], now);
     assert!(r.e.take().1.iter().any(|event| matches!(
@@ -375,7 +375,7 @@ fn whoever_is_let_in_against_the_rules_gets_no_key_and_the_call_goes_on() {
     let (mut r, by, mallory) = private();
     let channel = r.channel;
     let them = engine();
-    let eve = SigningKey::from_seed(&them.keys.identity.to_seed());
+    let eve = SigningKey::from_seed(&them.keys().identity.to_seed());
     let invite = pb::CreateInvite {
         code_hash: invite_code_hash(b"eve").to_vec(),
         ..Default::default()
@@ -383,21 +383,21 @@ fn whoever_is_let_in_against_the_rules_gets_no_key_and_the_call_goes_on() {
     r.write(&by, Change::CreateInvite(invite), None);
     let join = pb::Join {
         invite_code: b"eve".to_vec(),
-        identity_document: Some(them.keys.document.clone()),
+        identity_document: Some(them.keys().document.clone()),
         ..Default::default()
     };
     r.write(&eve, Change::Join(join), None);
     r.write(&mallory, sight(channel, member(&eve), true), None);
-    let device = them.device.device_key();
-    let all = Readers::of_call(r.log(), channel, &|_| None, r.e.now);
+    let device = them.device().device_key();
+    let all = Readers::of_call(r.log(), channel, &|_| None, r.e.now());
     assert!(all.devices.contains_key(&device));
     let mine = r.e.call_readers_with_me(channel).unwrap();
     assert!(!mine.devices.contains_key(&device));
 
     r.e.calls.calls.insert(channel, Call::default());
-    let me = r.e.device.device_key();
+    let me = r.e.device().device_key();
     let _ = r.e.take();
-    let now = r.e.now_ms;
+    let now = r.e.now_ms();
     r.e.call_room(channel, &[me, device], now);
     r.e.call_room(channel, &[me, device], now + keys::UNHEARD_MS);
     let (_, told) = r.e.take();
@@ -423,10 +423,10 @@ fn whoever_joins_while_the_connection_is_gone_gets_in_once_it_is_back() {
         println!("joined before it went: {joined_before}");
         let mut r = crate::names_keys::Read::owned();
         let channel = r.channel;
-        let held = r.e.community.as_mut().unwrap();
+        let held = r.e.community_mut().as_mut().unwrap();
         held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;
         r.e.set_signed_in(joined_before);
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.join_call(channel, "", now);
         assert_eq!(asked(&r.e), usize::from(joined_before));
         r.e.disconnected();
@@ -466,7 +466,7 @@ fn a_device_shut_out_of_a_call_leaves_it_and_asks_no_more() {
         assert!(e.calls.calls.is_empty(), "{code:?}");
         assert_eq!(e.calls_wakeup(), None);
         let left = |event: &Event| matches!(event, Event::CallLeft { channel: 7, .. });
-        assert!(e.events.iter().any(left));
+        assert!(e.events().iter().any(left));
     }
 }
 
@@ -476,13 +476,13 @@ fn a_device_shut_out_of_a_call_leaves_it_and_asks_no_more() {
 fn whoever_joins_a_call_anew_is_given_all_keys_anew() {
     let mut r = crate::names_keys::Read::owned();
     let channel = r.channel;
-    let held = r.e.community.as_mut().unwrap();
+    let held = r.e.community_mut().as_mut().unwrap();
     held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;
     r.e.set_signed_in(true);
-    let me = r.e.device.device_key();
+    let me = r.e.device().device_key();
     let mut keys = vec![];
     for _ in 0..2 {
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.join_call(channel, "", now);
         r.e.call_room(channel, &[me], now);
         let (_, told) = r.e.take();
@@ -501,11 +501,11 @@ fn whoever_joins_a_call_anew_is_given_all_keys_anew() {
 fn a_call_is_due_only_while_something_can_be_done_for_it() {
     let mut r = crate::names_keys::Read::owned();
     let channel = r.channel;
-    let held = r.e.community.as_mut().unwrap();
+    let held = r.e.community_mut().as_mut().unwrap();
     held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;
     r.e.set_signed_in(true);
-    let me = r.e.device.device_key();
-    let mut now = r.e.now_ms;
+    let me = r.e.device().device_key();
+    let mut now = r.e.now_ms();
     r.e.join_call(channel, "", now);
     r.e.call_room(channel, &[me], now);
     let _ = r.e.take();

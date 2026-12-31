@@ -1157,7 +1157,7 @@ mod tests {
     fn sender(seconds: u64) -> (Read, u64) {
         let mut r = Read::joined();
         r.e.outbox.sealing.on = true;
-        let hour = tokens::period(r.e.now) + 1;
+        let hour = tokens::period(r.e.now()) + 1;
         at(&mut r, hour, seconds);
         (r, hour)
     }
@@ -1191,7 +1191,7 @@ mod tests {
                 r.e.outbox.sealing.rights_fetch_ms,
             ) = (None, None);
             r.e.sealing_tick();
-            let after = r.e.outbox.sealing.fetch_at.unwrap() - r.e.now_ms;
+            let after = r.e.outbox.sealing.fetch_at.unwrap() - r.e.now_ms();
             a_minute[usize::try_from(after / 60_000).unwrap()] += 1;
         }
         let even = |n: &i32| (850..1150).contains(n);
@@ -1249,7 +1249,7 @@ mod tests {
         answer(&mut r, key, hour, rights);
         at(&mut r, hour + 1, 0);
         r.e.outbox.sealing.hourly = Some(hour + 1);
-        r.e.outbox.sealing.fetch_at = Some(r.e.now_ms + 100_000);
+        r.e.outbox.sealing.fetch_at = Some(r.e.now_ms() + 100_000);
         (r, hour + 1)
     }
 
@@ -1272,14 +1272,14 @@ mod tests {
         let (mut r, hour) = holds_tokens_as_the_hour_turns(&key);
         let ch = r.channel;
         at(&mut r, hour, 99);
-        r.e.server_clock.heard(r.e.now - 600, r.e.now);
+        r.e.hear_server_clock(r.e.now() - 600, r.e.now());
         assert_eq!(r.e.sealed_plan(ch), Some(true));
         at(&mut r, hour, 100);
         assert_eq!(r.e.sealed_plan(ch), Some(false), "before a tick");
         let (mut r, hour) = holds_tokens_as_the_hour_turns(&key);
-        r.e.server_clock.heard(r.e.now - 600, r.e.now);
+        r.e.hear_server_clock(r.e.now() - 600, r.e.now());
         r.e.tick((hour * tokens::PERIOD_SECONDS + 100) * 1000);
-        assert!(r.e.sealing_wakeup().is_some_and(|at| at > r.e.now_ms));
+        assert!(r.e.sealing_wakeup().is_some_and(|at| at > r.e.now_ms()));
         assert_eq!(r.e.sealed_plan(ch), Some(false), "after one");
     }
 
@@ -1292,7 +1292,7 @@ mod tests {
         // Those of the new hour are due before they come.
         at(&mut r, hour + 1, 2);
         r.e.outbox.sealing.hourly = Some(hour + 1);
-        r.e.outbox.sealing.fetch_at = Some(r.e.now_ms);
+        r.e.outbox.sealing.fetch_at = Some(r.e.now_ms());
         answer(&mut r, &key, hour, rights);
         assert_eq!(r.e.sealed_plan(ch), None);
         answer(&mut r, &key, hour + 1, rights);
@@ -1304,14 +1304,14 @@ mod tests {
         let (mut r, _) = sender(3500);
         r.e.set_signed_in(true);
         r.e.set_member(true);
-        let now = r.e.now;
-        r.e.server_clock.heard(now + 200, now);
+        let now = r.e.now();
+        r.e.hear_server_clock(now + 200, now);
         assert_eq!(r.e.sealed_plan(r.channel), Some(false));
         assert!(r.e.outbox.sealing.fetching.is_none());
-        assert_eq!(r.e.sealing_wakeup(), Some(r.e.now_ms + 100_000));
+        assert_eq!(r.e.sealing_wakeup(), Some(r.e.now_ms() + 100_000));
         // A clock that is behind: at the server's hour.
-        r.e.server_clock.heard(now - 3550, now);
-        assert_eq!(r.e.sealing_wakeup(), Some(r.e.now_ms + 50_000));
+        r.e.hear_server_clock(now - 3550, now);
+        assert_eq!(r.e.sealing_wakeup(), Some(r.e.now_ms() + 50_000));
     }
 
     #[test]
@@ -1320,7 +1320,7 @@ mod tests {
         let (mut r, hour) = sender(1800);
         let ch = r.channel;
         // For rights older than the log's.
-        r.e.community.as_mut().unwrap().rights = 7;
+        r.e.community_mut().as_mut().unwrap().rights = 7;
         assert_eq!(r.e.sealed_plan(ch), None);
         answer(&mut r, &key, hour, 6);
         assert_eq!(r.e.sealed_plan(ch), Some(false));
@@ -1347,7 +1347,7 @@ mod tests {
             frame: Some(Frame::Response(response)),
             space: 0,
         };
-        r.e.receive(&frame.encode_to_vec(), r.e.now_ms).unwrap();
+        r.e.receive(&frame.encode_to_vec(), r.e.now_ms()).unwrap();
     }
 
     #[test]
@@ -1366,8 +1366,8 @@ mod tests {
         // Nothing else is due.
         r.e.outbox.sealing.hourly = Some(hour);
         assert_eq!(r.e.sealed_plan(ch), None);
-        r.e.tick(r.e.now_ms);
-        let asked = r.e.now_ms;
+        r.e.tick(r.e.now_ms());
+        let asked = r.e.now_ms();
         let tokens = |r: &Read| {
             let mut sent = r.e.inflight_requests().iter();
             sent.find(|(_, (p, _))| matches!(p, Pending::Tokens))
@@ -1378,7 +1378,7 @@ mod tests {
 
         // The connection may be gone: the server is asked something else.
         r.e.tick(asked + TOKENS_WAIT_MS);
-        assert!(r.e.sealing_wakeup().is_some_and(|at| at > r.e.now_ms));
+        assert!(r.e.sealing_wakeup().is_some_and(|at| at > r.e.now_ms()));
         assert_eq!(r.e.sealed_plan(ch), None);
         let overdue = |p: &Pending| matches!(p, Pending::TokensOverdue(_));
         hears(&mut r, overdue, Reply::Head(pb::Head::default()));
@@ -1391,8 +1391,8 @@ mod tests {
         // Nor in the next hour, while it asks again.
         at(&mut r, hour + 1, 600);
         assert_eq!(r.e.sealed_plan(random), Some(false), "an hour on");
-        r.e.tick(r.e.now_ms);
-        r.e.tick(r.e.now_ms + WINDOW_MS);
+        r.e.tick(r.e.now_ms());
+        r.e.tick(r.e.now_ms() + WINDOW_MS);
         assert!(r.e.outbox.sealing.fetching.is_some());
         assert_eq!(r.e.sealed_plan(ch), Some(false), "without waiting");
 

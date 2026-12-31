@@ -471,4 +471,10 @@ impl Engine {
     pub(crate) fn sent_at(&mut self, channel: Id, server_time: u64) {
         self.with_outbox(|outbox, host| outbox.sent_at(host, channel, server_time));
     }
+
+    /// When this identity's last text in `channel` was stored, for tests.
+    #[cfg(test)]
+    pub(crate) fn last_sent_in(&self, channel: Id) -> Option<u64> {
+        self.outbox.last_sent_in(channel)
+    }
 }

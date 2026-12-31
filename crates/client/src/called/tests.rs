@@ -209,13 +209,13 @@ fn a_member_key_stays_one_whatever_address_it_names_later() {
         is_so(&r, now);
         assert_ne!(r.e.who(&id), "Ada");
         // The same where only a log that lost knew of the change.
-        let log = r.e.log.clone();
-        r.e.log.pop();
-        r.e.community = Some(Community::replay(&r.e.log).unwrap());
+        let log = r.e.log().to_vec();
+        r.e.log_mut().pop();
+        r.e.set_community(Some(Community::replay(r.e.log()).unwrap()));
         r.e.names_in_lost([&lost]);
         is_so(&r, "nobody");
-        r.e.log = log;
-        r.e.community = Some(Community::replay(&r.e.log).unwrap());
+        r.e.set_log(log);
+        r.e.set_community(Some(Community::replay(r.e.log()).unwrap()));
         reads(&mut r.e, &fresh, &says_as("Ada", &ada, &fresh));
         assert_eq!(shown(&r.e, &id), "Ada (not confirmed yet)");
         before = fresh;
@@ -247,6 +247,6 @@ fn the_name_and_nickname_the_log_last_gave_stay_with_whoever_left() {
     r.write(&key, Change::Leave(pb::Leave {}), None);
     assert_eq!(said(&r), all("Bob", ""));
     // Another log took the place of that one.
-    r.e.log.truncate(2);
+    r.e.log_mut().truncate(2);
     assert!(r.e.last_said(&key.public()).is_none());
 }

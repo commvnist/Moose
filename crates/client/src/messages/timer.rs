@@ -347,26 +347,26 @@ mod tests {
     fn a_clock_set_anew_ends_nothing_until_the_server_says_its_time_again() {
         let (year, sent) = (31_536_000, 1_750_000_000);
         let mut r = timed();
-        let (channel, now) = (r.channel, r.e.now);
+        let (channel, now) = (r.channel, r.e.now());
         r.e.steady(now * 1_000, 5_000);
-        r.e.server_clock.heard(now, now);
+        r.e.hear_server_clock(now, now);
         r.e.send_text(channel, "hello", now * 1_000);
         r.send_queued(9).unwrap();
         r.accept(1, now);
         // Minutes pass, on both; then this device's is set a year on.
         r.e.steady((now + 900) * 1_000, 905_000);
-        assert_eq!(r.e.server_clock.ahead, Some(0));
+        assert_eq!(r.e.server_clock().ahead, Some(0));
         let jumped = (now + 900 + year) * 1_000;
         r.e.steady(jumped, 905_000);
-        assert_eq!(r.e.server_clock.ahead, None);
+        assert_eq!(r.e.server_clock().ahead, None);
         r.e.tick(jumped);
-        assert_eq!(r.e.sent.len(), 1);
+        assert_eq!(r.e.sent().len(), 1);
         // The server's word is what counts from here.
-        r.e.server_clock.heard(now + 901, now + 900 + year);
+        r.e.hear_server_clock(now + 901, now + 900 + year);
         r.e.steady(jumped + 60_000, 965_000);
-        assert_eq!(r.e.server_clock.ahead, Some(1 - year.cast_signed()));
+        assert_eq!(r.e.server_clock().ahead, Some(1 - year.cast_signed()));
         r.e.tick(jumped + 60_000);
-        assert_eq!(r.e.sent.len(), 1);
+        assert_eq!(r.e.sent().len(), 1);
         // Set back, it is as unknown.
         let mut clock = ServerClock::default();
         clock.runs(sent * 1_000, 0);
@@ -381,10 +381,10 @@ mod tests {
         let year = 31_536_000;
         let mut r = timed();
         let channel = r.channel;
-        let server = r.e.now;
+        let server = r.e.now();
         r.e.set_time((server + year) * 1_000);
-        r.e.server_clock.heard(server, r.e.now);
-        let now = r.e.now_ms;
+        r.e.hear_server_clock(server, r.e.now());
+        let now = r.e.now_ms();
         r.e.send_text(channel, "hello", now);
         r.send_queued(9).unwrap();
         r.accept(1, server);
@@ -402,15 +402,15 @@ mod tests {
             server_time,
             ..Default::default()
         };
-        let group = r.e.slots.get_mut(&channel).unwrap().group.as_mut();
+        let group = r.e.slots_mut().get_mut(&channel).unwrap().group.as_mut();
         let opened = group.unwrap().open(&sent.envelope).unwrap();
         assert!(opened.sent_at >= server + year);
         r.e.opened_content(&stored(2, server), &opened, false)
             .unwrap();
-        assert_eq!(r.e.server_clock.newest_sent, 0);
-        assert_eq!(r.e.server_clock.first, None);
+        assert_eq!(r.e.server_clock().newest_sent, 0);
+        assert_eq!(r.e.server_clock().first, None);
         r.e.tick(now + u64::from(DAY) * 1_000 - 1_000);
-        assert_eq!(r.e.sent.len(), 2);
+        assert_eq!(r.e.sent().len(), 2);
 
         // Each message that comes says what time the server has.
         let live = |id, server_time| {
@@ -421,9 +421,9 @@ mod tests {
             let frame = Some(pb::server_frame::Frame::Event(event));
             pb::ServerFrame { space: 0, frame }.encode_to_vec()
         };
-        let now = r.e.now_ms;
+        let now = r.e.now_ms();
         r.e.receive(&live(3, server + 50), now).unwrap();
-        assert_eq!(r.e.server_clock.at(r.e.now), server + 50);
+        assert_eq!(r.e.server_clock().at(r.e.now()), server + 50);
     }
 
     fn set(seconds: u32) -> pb::community_entry::Change {
@@ -473,7 +473,7 @@ mod tests {
     #[test]
     fn a_text_keeps_the_lifetime_the_timer_gave_it_as_it_was_queued() {
         let mut r = timed();
-        let (channel, now) = (r.channel, r.e.now_ms);
+        let (channel, now) = (r.channel, r.e.now_ms());
         r.e.send_text(channel, "hello", now);
         assert_eq!(r.e.queued()[0].disappears_after, DAY);
         // Longer from now on, and restarted before it went.
@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn a_text_sent_again_keeps_what_its_first_try_said() {
         let mut r = timed();
-        let (channel, now) = (r.channel, r.e.now_ms);
+        let (channel, now) = (r.channel, r.e.now_ms());
         let sending = Sending {
             send_id: Some([3; 16]),
             again: true,
@@ -515,9 +515,9 @@ mod tests {
     #[test]
     fn an_edit_says_its_messages_lifetime_to_readers_and_what_is_left_of_it_to_the_server() {
         let mut r = timed();
-        let (channel, now) = (r.channel, r.e.now_ms / 1_000);
+        let (channel, now) = (r.channel, r.e.now_ms() / 1_000);
         // The server's clock is an hour ahead of this device's.
-        r.e.server_clock.heard(now + 3_600, now);
+        r.e.hear_server_clock(now + 3_600, now);
         let of = |lasting| Sending {
             lasting,
             ..Sending::new(edit("better"))
@@ -541,8 +541,8 @@ mod tests {
     #[test]
     fn an_edit_of_a_message_gone_by_now_is_not_sent() {
         let mut r = timed();
-        let (channel, now) = (r.channel, r.e.now_ms / 1_000);
-        r.e.server_clock.heard(now, now);
+        let (channel, now) = (r.channel, r.e.now_ms() / 1_000);
+        r.e.hear_server_clock(now, now);
         let sending = Sending {
             lasting: Some(Lasting {
                 after: DAY,
@@ -556,14 +556,14 @@ mod tests {
         // Its group is formed only now.
         assert!(r.send_queued(9).is_none());
         assert!(r.e.edits_queued().is_empty());
-        assert!(r.e.queued.iter().any(|q| q.done));
+        assert!(r.e.queued_since().iter().any(|q| q.done));
     }
 
     #[test]
     fn a_sent_text_is_forgotten_once_it_is_due() {
         let mut r = timed();
-        let (channel, now) = (r.channel, r.e.now_ms / 1_000);
-        r.e.server_clock.heard(now, now);
+        let (channel, now) = (r.channel, r.e.now_ms() / 1_000);
+        r.e.hear_server_clock(now, now);
         for (id, seconds) in [(1, DAY), (2, 0)] {
             let sending = Sending {
                 lasting: Some(Lasting::text(seconds)),
@@ -573,7 +573,7 @@ mod tests {
             r.send_queued(9).unwrap();
             r.accept(id, now);
         }
-        let left = |e: &Engine| e.sent.iter().map(|t| t.id).collect::<Vec<_>>();
+        let left = |e: &Engine| e.sent().iter().map(|t| t.id).collect::<Vec<_>>();
         let due = now + u64::from(DAY);
         r.e.tick((due - 1) * 1_000);
         assert_eq!(left(&r.e), [1, 2]);
@@ -581,7 +581,7 @@ mod tests {
         // Started again, it first hears what time its server has.
         kept.tick(due * 1_000);
         assert_eq!(left(&kept), [1, 2]);
-        kept.server_clock.heard(due, due);
+        kept.server_clock_mut().heard(due, due);
         for e in [&mut r.e, &mut kept] {
             e.tick(due * 1_000);
             assert_eq!(left(e), [2]);

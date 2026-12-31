@@ -807,7 +807,7 @@ mod tests {
             sequence: 0,
             hash: [0; 32],
         };
-        let mut group = e.device.create_group(7, 2000, head).unwrap();
+        let mut group = e.device().create_group(7, 2000, head).unwrap();
         group.adopt_channel_keys(7, vec![HeldKey::confirmed(2000, [1; 32])]);
         let mut missing = MissingKeys::default();
         // More than one request names.
@@ -820,7 +820,7 @@ mod tests {
                 wrong_key: None,
                 failed_from: BTreeSet::new(),
             };
-            let Ok(ask) = missing.ask(1, &group, 7, reasons, e.device.device_key()) else {
+            let Ok(ask) = missing.ask(1, &group, 7, reasons, e.device().device_key()) else {
                 break;
             };
             assert_eq!(ask.not_from, BTreeSet::new());
@@ -849,7 +849,7 @@ mod tests {
             sequence: 0,
             hash: [0; 32],
         };
-        let mut group = e.device.create_group(7, 6, head).unwrap();
+        let mut group = e.device().create_group(7, 6, head).unwrap();
         group.adopt_channel_keys(7, vec![HeldKey::confirmed(6, [1; 32])]);
         let mut missing = MissingKeys::default();
         missing.note(1, 5, false);
@@ -859,7 +859,7 @@ mod tests {
                 wrong_key: None,
                 failed_from: BTreeSet::new(),
             };
-            missing.ask(1, &group, 7, reasons, e.device.device_key())
+            missing.ask(1, &group, 7, reasons, e.device().device_key())
         };
         let first = ask(&mut missing, false).ok().unwrap();
         assert_eq!((first.epochs, first.not_from), (vec![5], [].into()));
@@ -882,8 +882,8 @@ mod tests {
             sequence: 0,
             hash: [0; 32],
         };
-        let group = e.device.create_group(7, 5, head).unwrap();
-        let me = e.device.device_key();
+        let group = e.device().create_group(7, 5, head).unwrap();
+        let me = e.device().device_key();
         let mut missing = MissingKeys::default();
         missing.note(1, 3, false);
         let (mut asked, mut told) = (Vec::new(), None);
@@ -936,8 +936,8 @@ mod tests {
             sequence: 0,
             hash: [0; 32],
         };
-        let group = e.device.create_group(7, 5, head).unwrap();
-        let me = e.device.device_key();
+        let group = e.device().create_group(7, 5, head).unwrap();
+        let me = e.device().device_key();
         let ask = |missing: &mut MissingKeys, now| {
             let reasons = Reasons {
                 missing_older: false,
@@ -977,7 +977,7 @@ mod tests {
         };
         let member = moose_core::keys::SigningKey::generate().public();
         for (opens, asks) in [(true, 12), (false, 4)] {
-            let mut group = e.device.create_group(7, 100, head).unwrap();
+            let mut group = e.device().create_group(7, 100, head).unwrap();
             let mut missing = MissingKeys::default();
             let mut asked = 0;
             for n in 0..12 {
@@ -988,7 +988,7 @@ mod tests {
                     wrong_key: None,
                     failed_from: BTreeSet::new(),
                 };
-                let me = e.device.device_key();
+                let me = e.device().device_key();
                 if missing.ask(now, &group, 7, reasons, me).is_err() {
                     continue;
                 }
@@ -1007,7 +1007,7 @@ mod tests {
                 }
             }
             assert_eq!(asked, asks);
-            group.delete(&e.device).unwrap();
+            group.delete(e.device()).unwrap();
         }
     }
 
@@ -1018,7 +1018,7 @@ mod tests {
             sequence: 0,
             hash: [0; 32],
         };
-        let mut group = e.device.create_group(7, 5, head).unwrap();
+        let mut group = e.device().create_group(7, 5, head).unwrap();
         let offered = HeldKey {
             epoch: 3,
             key: [1; 32],
@@ -1047,13 +1047,13 @@ mod tests {
             sequence: 0,
             hash: [0; 32],
         };
-        let group = e.device.create_group(7, 0, head).unwrap();
-        let (_, ask) = e.device.keyring_request_for(None, &[], &[named]);
+        let group = e.device().create_group(7, 0, head).unwrap();
+        let (_, ask) = e.device().keyring_request_for(None, &[], &[named]);
         let Some(pb::content::Kind::KeyringRequest(asked)) = &ask.kind else {
             unreachable!()
         };
         let answer = pb::KeyringDelivery {
-            device_key: e.device.device_key().to_vec(),
+            device_key: e.device().device_key().to_vec(),
             request_seal_key: asked.seal_key.clone(),
             ..Default::default()
         };
@@ -1061,10 +1061,10 @@ mod tests {
             device_key: named.to_vec(),
             ..answer.clone()
         };
-        let request = e.device.seal(&group, ask, None, 1).unwrap();
+        let request = e.device().seal(&group, ask, None, 1).unwrap();
         let request = group.open(&request).unwrap();
         e.set_signed_in(true);
-        let ch = e.channels.entry(7).or_default();
+        let ch = e.channels_mut().entry(7).or_default();
         ch.ready = true;
         let late = &mut ch.groups.late_answers;
         late.keep(3, &request, 9);
@@ -1075,7 +1075,7 @@ mod tests {
         let at = late.next().expect("answered late");
         assert!((1_000..=1_000 + LATE_ANSWER_MS).contains(&at));
         assert_eq!(e.missing_keys_wakeup(), Some(at));
-        let late = &mut e.channels.get_mut(&7).unwrap().groups.late_answers;
+        let late = &mut e.channels_mut().get_mut(&7).unwrap().groups.late_answers;
         late.answered(&answer, &other);
         assert_eq!(late.next(), None);
         // Another's answer may come before the server's word on the claim.
