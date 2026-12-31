@@ -85,7 +85,7 @@ import init, {
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { paddedSize } from "./files";
 import { FilesGone, FilesService, TIDY_AFTER_MS, type ArrivedFile, type Upload } from "./worker/files";
-import { cleaned, personName, thingName, visible } from "./shared/clean";
+import { personName, thingName, visible } from "./shared/clean";
 import { createPrivate, keepClosed } from "./shared/privateChannel";
 import { recentOf, remove, type Hands } from "./shared/removal";
 import type {
@@ -158,7 +158,6 @@ import {
   shownInline,
   REPORTED,
 } from "./shared/protocol";
-import { Sent } from "./shared/changes";
 import { ForumReading, type Answer as PostsAnswer } from "./forum";
 import { ThreadReading, type ThreadAnswer } from "./thread";
 import { isRow, Reading } from "./shared/reading";
@@ -166,11 +165,11 @@ import { deletionKey, disappeared, emptied } from "./shared/deletions";
 import { copyWaits, openCopies, openCopy, passwordOf, sealCopies, sealCopy, signInsIn, type RecoveryCopy, type SignInKey } from "./shared/recoveryCopy";
 import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./shared/expiry";
 import { editsMessage, isSentAgain, namingNow, numberOf } from "./shared/rich";
-import { asksByWriting, hasRoom, isDiskFull, isInUse, isUnread, opensNothing, isTorn, lastFree, mayOpen, mayStore, needsRoom, saysFull, setApp, setChecking, setStuck } from "./shared/disk";
+import { hasRoom, isDiskFull, isInUse, isUnread, isTorn, lastFree, mayOpen, mayStore, saysFull, setApp } from "./shared/disk";
 import { dayOf } from "./shared/dates";
 import { leavingBy, leavingNoted, leavingOver, nextNumber, noteLeaving, type Leaving } from "./shared/leaving";
 import { judgeStarts, risen } from "./shared/starts";
-import { SEALED_PLACEHOLDERS, checkedAs, claimedName, hasUnread, lacksNames, readable, shownName, unnamedGroup, withNames } from "./shared/names";
+import { SEALED_PLACEHOLDERS, checkedAs, claimedName, hasUnread, lacksNames, shownName, unnamedGroup, withNames } from "./shared/names";
 import { oneLess, replyCounts, takesNaming } from "./shared/threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./shared/vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
@@ -249,8 +248,7 @@ import {
   StorageService,
   type KeptEdit,
 } from "./worker/storage";
-import { Views } from "./views";
-import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } from "./shared/status";
+import { type Presence, type StatusEntry } from "./shared/status";
 import { Helpers, type HelperEntry } from "./shared/helpers";
 import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./shared/strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
@@ -267,7 +265,7 @@ import { P } from "./shared/permissions";
 import { noAnswer, refusalOf } from "./shared/refusal";
 import { SignIns, type Ordered } from "./shared/signins";
 import { ONE_AT_A_TIME } from "./shared/turns";
-import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./shared/ways";
+import { ShutOut, anyDoorOf, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, spare, takeWays, waysOf } from "./shared/ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.
