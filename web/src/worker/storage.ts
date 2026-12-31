@@ -23,6 +23,7 @@ import type { Draft, Push } from "../shared/protocol";
 import { NoRoom, StorageClosed, isFull, storageFailed, wasAborted, type History, type KeptUnsent } from "../shared/store";
 import { freeUp, type KeyStoreAnswer, type KeyStoreCall } from "../shared/keyStore";
 import { Problem } from "../problem";
+import type { Conn } from "./conn";
 
 /// This member's edits not taken yet (each with the tab whose engine sends
 /// it) or not at all (with `why`), by `editKey`, each with its message's ref,
@@ -38,16 +39,6 @@ export interface KeptEdit {
   tab?: string;
 }
 
-/// A connection as the storage service checks it after storing works again.
-export interface StorageConn {
-  socket: WebSocket | null;
-  retryTimer: ReturnType<typeof setTimeout> | null;
-  closed: boolean;
-  halted: boolean;
-  screen: { notice: string | null };
-  spaces: Map<string, { screen: { notice: string | null } }>;
-}
-
 /// What the storage service asks of the worker around it.
 export interface StorageHost {
   history(): History | null;
@@ -59,8 +50,8 @@ export interface StorageHost {
   opened(): boolean;
   lookAgain(): void;
   dropForKeys(): void;
-  connections(): StorageConn[];
-  reconnect(c: StorageConn): void;
+  connections(): Conn[];
+  reconnect(c: Conn): void;
   giveUp(key: string, kept: KeptUnsent | KeptEdit): void;
   post(message: Push): void;
   reportError(error: unknown): void;

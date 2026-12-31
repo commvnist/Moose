@@ -10,19 +10,19 @@ import type { PendingMessage } from "../shared/protocol/files";
 import type { FoundMessage, SearchReply } from "../shared/protocol/search";
 import type { History, KeptMessage, Place, Saved, SearchHit, SearchPlace, ConversationEntry } from "../shared/store";
 import type { Session } from "../wasm/moose_wasm.js";
+import type { Keeper } from "./conn";
 
-/// What the search service asks of the worker around it. The keeper it is
-/// handed back by `keeper` is opaque here: the host's other calls read it.
+/// What the search service asks of the worker around it.
 export interface SearchHost {
-  keeper(where: string, conversation: boolean): unknown | null;
-  view(k: unknown): View | null;
-  pending(k: unknown): PendingMessage[];
-  session(k: unknown): Session | null;
-  placeOf(where: string, k: unknown): Place | null;
-  sidesOf(where: string, k: unknown, channel: number | null, place: Place): Place[];
-  numbered(k: unknown, h: SearchHit, m: KeptMessage): boolean;
-  wentAs(k: unknown, byLog: Set<string>, channel: number, id: number, m: KeptMessage): unknown;
-  isGivenAgain(k: unknown, m: KeptMessage): boolean;
+  keeper(where: string, conversation: boolean): Keeper | null | undefined;
+  view(k: Keeper): View | null;
+  pending(k: Keeper): PendingMessage[];
+  session(k: Keeper): Session | null;
+  placeOf(where: string, k: Keeper): Place | null;
+  sidesOf(where: string, k: Keeper, channel: number | null, place: Place): Place[];
+  numbered(k: Keeper, h: SearchHit, m: KeptMessage): boolean;
+  wentAs(k: Keeper, byLog: Set<string>, channel: number, id: number, m: KeptMessage): unknown;
+  isGivenAgain(k: Keeper, m: KeptMessage): boolean;
   deletedByLog(where: string, session: Session | null): Set<string>;
   conversation(where: string): ConversationEntry | undefined;
   conversationTitle(where: string): string;

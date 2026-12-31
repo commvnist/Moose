@@ -12,23 +12,7 @@ import { type Former, type Member, type Screen, type ThreadRef, type View, type 
 import type { Saved, SavedNotify, Store, KeptMessage, ConversationEntry } from "../shared/store";
 import type { StrictChoice } from "../shared/strict";
 import type { Session } from "../wasm/moose_wasm.js";
-
-/// A place whose server can wake this device: the fields notices reads and
-/// writes on a connection, a conversation or a kept place.
-export interface NoticeKeeper {
-  session: Session | null;
-  screen: { view: View | null };
-  wakeAsked?: "due" | WakeLevel | "failed";
-  wakeTries?: number;
-  wakeName?: string;
-}
-
-/// A connection as the notices service sees it.
-export interface NoticeConn extends NoticeKeeper {
-  host: string;
-  community: NoticeKeeper | null;
-  spaces: Map<string, NoticeKeeper & { key: string; of: string | null }>;
-}
+import type { Conn, Keeper, Space } from "./conn";
 
 /// What the notices service asks of the worker around it.
 export interface NoticesHost {
@@ -37,14 +21,14 @@ export interface NoticesHost {
   strict(choice: StrictChoice): boolean;
   dnd(): boolean;
   blocked(): Set<string>;
-  serverNow(k: NoticeKeeper): number;
-  sessionIn(k: NoticeKeeper): Session | null;
-  follows(place: string, k: NoticeKeeper, channel: number, root: ThreadRef): boolean;
-  threadStarter(place: string, k: NoticeKeeper, channel: number, root: ThreadRef): Promise<string | null>;
+  serverNow(k: Keeper): number;
+  sessionIn(k: Keeper): Session | null;
+  follows(place: string, k: Keeper, channel: number, root: ThreadRef): boolean;
+  threadStarter(place: string, k: Keeper, channel: number, root: ThreadRef): Promise<string | null>;
   hasThreadStarter(key: string): boolean;
   startingThread(key: string): boolean;
   wroteIn(place: string, m: KeptMessage): void;
-  formerOf(k: NoticeKeeper, id: string): Former | undefined;
+  formerOf(k: Keeper, id: string): Former | undefined;
   formerly<T extends Former>(who: T): T;
   relayedAs(view: View | null, m: KeptMessage): string | null;
   conversationTitle(where: string): string | null;
@@ -52,9 +36,9 @@ export interface NoticesHost {
   serverName(host: string): string;
   shownName(who: Pick<Member, "name" | "nickname" | "keysChanged" | "keysTold">): string;
   blockedIn(entry: ConversationEntry): unknown;
-  allConns(): NoticeConn[];
-  after(c: NoticeKeeper): void;
-  afterSpace(c: NoticeKeeper, s: NoticeKeeper): void;
+  allConns(): Conn[];
+  after(c: Conn): void;
+  afterSpace(c: Conn, s: Space): void;
   persist(): Promise<void>;
   authed(token: string, method: string, path: string, body?: unknown, headers?: Record<string, string>): Promise<Response>;
   changePushNames(change: (names: IDBObjectStore) => void): Promise<void>;
@@ -119,7 +103,7 @@ export class NoticesService {
   /// the place's level asks for it (`levelOf`). A message automod holds back,
   /// or from someone blocked, notifies no one: it shows hidden. The page
   /// shows it only while it isn't looked at.
-  notifyOf(place: string, k: NoticeKeeper, m: KeptMessage, conversation: boolean) {
+  notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolean) {
     const saved = this.host.saved();
     const notify = saved?.notify;
     const view = k.screen.view;
@@ -181,14 +165,14 @@ export class NoticesService {
   /// Asks for the wake of `place` as soon as its server would grant one: at
   /// the sign-in, or when the log lists this device, after a join, a founding
   /// or a link. Keeps the place's name up to date from then on.
-  wakeDue(place: string, k: NoticeKeeper, conversation: boolean) {
+  wakeDue(place: string, k: Keeper, conversation: boolean) {
     const named = k.wakeName !== undefined && k.wakeName !== this.wakeNameOf(place, k, conversation);
     // Once the events at hand are dealt with, as it goes through the session.
     if (k.wakeAsked === "due" || named) queueMicrotask(() => void this.wake(place, k, conversation));
   }
 
   /// Signed in: the wake is to be asked for.
-  wakeAgain(k: NoticeKeeper) {
+  wakeAgain(k: Keeper) {
     k.wakeAsked = "due";
     k.wakeTries = 0;
   }
@@ -196,7 +180,7 @@ export class NoticesService {
   /// The server of `place` refused this device's wake: for good, or `again`,
   /// as a move there hasn't landed yet, which takes seconds. Then it is asked
   /// again after 1 s, 2 s and so on, for about two minutes.
-  wakeFailed(place: string, k: NoticeKeeper, conversation: boolean, again: boolean) {
+  wakeFailed(place: string, k: Keeper, conversation: boolean, again: boolean) {
     k.wakeAsked = "failed";
     const tries = (k.wakeTries = (k.wakeTries ?? 0) + 1);
     if (!again || tries > WAKE_TRIES) {
@@ -216,7 +200,7 @@ export class NoticesService {
   /// notifications off or the level "none", takes it away. Asks once per
   /// sign-in and level. A token is made once per place and kept, so a
   /// reconnection renews the same one.
-  async wake(place: string, k: NoticeKeeper, conversation: boolean) {
+  async wake(place: string, k: Keeper, conversation: boolean) {
     const saved = this.host.saved();
     const notify = saved?.notify;
     const session = k.session;
@@ -256,7 +240,7 @@ export class NoticesService {
   }
 
   /// What a push from `place` calls it.
-  wakeNameOf(place: string, k: NoticeKeeper, conversation: boolean): string {
+  wakeNameOf(place: string, k: Keeper, conversation: boolean): string {
     if (!conversation) return k.screen.view?.community?.name ?? this.host.serverName(place);
     return this.host.conversationTitle(place) ?? "a conversation";
   }
@@ -265,7 +249,7 @@ export class NoticesService {
   /// service worker reads it (it has no other way to know). Where the person
   /// hides what notifications say, or the app is locked and message text is
   /// off, no name is kept, so a locked phone shows none.
-  async nameToken(token: string, place: string, k: NoticeKeeper, conversation: boolean) {
+  async nameToken(token: string, place: string, k: Keeper, conversation: boolean) {
     const name = (k.wakeName = this.wakeNameOf(place, k, conversation));
     const hidden = this.hidesNames();
     const id = pushId(token);

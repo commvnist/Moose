@@ -5,11 +5,12 @@
 // end handlers of sockets. It may depend on the pure ways and link helpers
 // and the shared protocol, never on the page.
 
-import type { Connection, Screen } from "../shared/protocol";
+import type { Connection } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";
 import { ShutOut, afterFailing, asksFirst, doorOf, enter, shutOut, socketAt } from "../shared/ways";
 import { serverName } from "../shared/links";
 import { StaleKey, storageFailed } from "../shared/store";
+import type { Conn } from "./conn";
 
 /// How long a server may say nothing while a connection is made and signed in.
 const SIGN_IN_MS = 45_000;
@@ -21,59 +22,29 @@ const OUT_WAITS_MS = 15 * 60_000;
 /// again and again. What is due later is looked at again then.
 export const LONGEST_WAIT_MS = 2 ** 31 - 1;
 
-export interface TransportJoining {
-  until: number;
-}
-
-/// A connection as transport reads and changes it.
-export interface TransportConn {
-  host: string;
-  session: Session | null;
-  screen: Screen;
-  socket: WebSocket | null;
-  backoff: number;
-  wakeTimer: ReturnType<typeof setTimeout> | null;
-  retryTimer: ReturnType<typeof setTimeout> | null;
-  closed: boolean;
-  halted: boolean;
-  joining: TransportJoining | null;
-  reached: boolean;
-  signedIn: boolean;
-  turnedAway: boolean;
-  failedAt: number;
-  awayUntil: number;
-  spaces: { size: number };
-  community: unknown | null;
-  via: string | null;
-  gaveUpAfter: number;
-  waiting: (() => void)[];
-  heard: number;
-  heardAt: number;
-}
-
 /// What the transport service asks of the worker around it.
 export interface TransportHost {
   push(): void;
   storageOffline(): boolean;
   keysUnsettled(): boolean;
-  sessionsOf(c: TransportConn): Session[];
+  sessionsOf(c: Conn): Session[];
   apart(place: string, session: Session, act: (session: Session) => void): boolean;
   beginStatus(session: Session): void;
-  awaitsMuch(c: TransportConn): boolean;
-  after(c: TransportConn): void;
+  awaitsMuch(c: Conn): boolean;
+  after(c: Conn): void;
   afterKept(act: () => void): void;
-  noticeMessage(c: TransportConn, frame: Uint8Array): void;
-  connectionEnded(c: TransportConn, wasSignedIn: boolean): void;
-  endWaits(c: TransportConn): void;
-  spacesOffline(c: TransportConn): void;
+  noticeMessage(c: Conn, frame: Uint8Array): void;
+  connectionEnded(c: Conn, wasSignedIn: boolean): void;
+  endWaits(c: Conn): void;
+  spacesOffline(c: Conn): void;
   savedHome(): string | null;
-  isOut(c: TransportConn): boolean;
-  unreachable(c: TransportConn, offline: () => void): void;
-  copyUnreached(c: TransportConn): void;
-  readReplicasLater(c: TransportConn): void;
-  unrelayLater(c: TransportConn): void;
+  isOut(c: Conn): boolean;
+  unreachable(c: Conn, offline: () => void): void;
+  copyUnreached(c: Conn): void;
+  readReplicasLater(c: Conn): void;
+  unrelayLater(c: Conn): void;
   isThere(host: string): Promise<boolean>;
-  fail(c: TransportConn, message: string, code?: string): void;
+  fail(c: Conn, message: string, code?: string): void;
   stale(): void;
 }
 
@@ -87,12 +58,12 @@ export class TransportService {
   /// The connections closed as what rested on them couldn't be stored.
   private readonly closedUnstored = new WeakSet<WebSocket>();
   /// Connections waiting for their server's word on its door.
-  private readonly entering = new WeakSet<TransportConn>();
+  private readonly entering = new WeakSet<Conn>();
 
   constructor(private readonly host: TransportHost) {}
 
   /// Sets the connection state shown and tells the page.
-  setConnection(c: TransportConn, connection: Connection) {
+  setConnection(c: Conn, connection: Connection) {
     c.screen.connection = connection;
     this.host.push();
   }
@@ -113,7 +84,7 @@ export class TransportService {
   }
 
   /// Connects `c` again at once where a door was found that lets this device in.
-  private async lookForDoor(c: TransportConn) {
+  private async lookForDoor(c: Conn) {
     const found = await afterFailing(c.host);
     if (found === "out") this.host.push();
     if (found !== "in" || c.socket || c.closed || c.halted) return;
@@ -124,7 +95,7 @@ export class TransportService {
   /// A server says its door as a member signs in, and `c` joined after it had:
   /// signs in there again, or this device doesn't get in once the server is
   /// private. The home says its own (`askHomesDoor`).
-  hearDoorSoon(c: TransportConn) {
+  hearDoorSoon(c: Conn) {
     const { socket } = c;
     if (!socket || c.community || c.host === this.host.savedHome() || doorOf(c.host)) return;
     setTimeout(() => {
@@ -134,7 +105,7 @@ export class TransportService {
     }, HEAR_DOOR_MS);
   }
 
-  connect(c: TransportConn) {
+  connect(c: Conn) {
     if (!c.session || c.closed) return;
     c.retryTimer = null;
     c.turnedAway = false;
@@ -252,7 +223,7 @@ export class TransportService {
   /// `busy`: it closed the connection for those signing in from everywhere,
   /// not for this network's. `anew`: the app closed it itself, so nobody else is
   /// in the way.
-  async keepJoining(c: TransportConn, joining: NonNullable<TransportConn["joining"]>, busy: boolean, anew: boolean) {
+  async keepJoining(c: Conn, joining: NonNullable<Conn["joining"]>, busy: boolean, anew: boolean) {
     // Where too many are signing in at once it refuses the connection, which
     // looks here as if it were away: its card tells the two apart.
     const there = c.turnedAway || busy || (await this.host.isThere(c.host));
@@ -291,7 +262,7 @@ export class TransportService {
     if (ws) this.hangUp(ws);
   }
 
-  schedule(c: TransportConn) {
+  schedule(c: Conn) {
     if (c.wakeTimer) clearTimeout(c.wakeTimer);
     c.wakeTimer = null;
     const at = c.session?.next_wakeup();
