@@ -1715,7 +1715,7 @@ impl Engine {
             ch.early.clear();
             ch.late.clear();
             ch.empty = None;
-            ch.missing = Default::default();
+            ch.groups.forget_missing();
             ch.pins = None;
             // One in step already begins anew.
             (ch.ready, ch.newest_read, ch.whole) = (false, false, None);

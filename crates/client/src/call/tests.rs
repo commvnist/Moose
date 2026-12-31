@@ -1,5 +1,5 @@
 use super::*;
-use crate::opened::tests::{member, private, sight};
+use crate::groups::opened::tests::{member, private, sight};
 use crate::tests::engine;
 use moose_core::community::invite_code_hash;
 use moose_core::keys::SigningKey;

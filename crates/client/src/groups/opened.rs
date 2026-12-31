@@ -16,7 +16,12 @@ use moose_core::community::{Community, EVERYONE, Effect, Id, Joined, LetIn, Open
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Signed};
 
-use crate::{Engine, Event, Outgoing};
+#[cfg(test)]
+use crate::Engine;
+use crate::{Event, Keep, Outgoing};
+
+use super::Groups;
+use super::host::{GroupsHost, GroupsView};
 
 /// Whether entries are judged so at all. Off, nothing is judged or kept, and
 /// nothing waits: the server's own refusal is what there is.
@@ -45,7 +50,7 @@ impl Opening {
         self.let_in.roles.contains(&EVERYONE)
     }
 
-    /// Stands for whom it is open to, for [`Engine::send_anyway`]: another
+    /// Stands for whom it is open to, for [`crate::Engine::send_anyway`]: another
     /// once that is anyone else. A page holds it exactly.
     pub fn mark(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
@@ -249,12 +254,17 @@ fn adds_or_drops(entry: &pb::CommunityEntry) -> bool {
 /// The state an entry finds, where it takes that to judge it.
 pub(crate) struct Judged(Option<Box<Community>>);
 
-impl Engine {
+impl Groups {
     /// Judges `signed`, the next of the log, before it is applied; `entry`
     /// is what it holds.
-    pub(crate) fn judge_opening(&self, signed: &Signed, entry: &pb::CommunityEntry) -> Judged {
+    pub(super) fn judge_opening(
+        &self,
+        view: &GroupsView<'_>,
+        signed: &Signed,
+        entry: &pb::CommunityEntry,
+    ) -> Judged {
         let judges = self.openings.judges(entry.sequence);
-        let community = self.community.as_ref().filter(|_| judges);
+        let community = view.community().filter(|_| judges);
         let before = community.filter(|c| match &self.openings.shadow {
             None => c.breaks_sight(signed),
             Some(shadow) => {
@@ -265,17 +275,18 @@ impl Engine {
         Judged(before.map(|c| Box::new(c.clone())))
     }
 
-    /// After an entry, with what [`Engine::judge_opening`] made of it.
+    /// After an entry, with what [`Groups::judge_opening`] made of it.
     /// Answers the channels where nothing waits any longer.
-    pub(crate) fn openings_after(
+    pub(super) fn openings_after(
         &mut self,
+        host: &mut GroupsHost<'_>,
         entry: &pb::CommunityEntry,
         effect: &Effect,
         Judged(before): Judged,
     ) -> Vec<Id> {
-        let me = self.identity();
+        let me = host.identity();
         let openings = &mut *self.openings;
-        let Some(c) = &self.community else {
+        let Some(c) = host.community() else {
             return Vec::new();
         };
         if !openings.judges(entry.sequence) {
@@ -316,35 +327,43 @@ impl Engine {
     }
 
     /// Whether `next`, queued in `channel`, waits for the person, or for
-    /// somebody in charge ([`Engine::owner_away`]): words they wrote. A
-    /// deletion takes words away, an edit of a message deleted
+    /// somebody in charge ([`crate::Engine::waits_for_owner`]): words they
+    /// wrote. A deletion takes words away, an edit of a message deleted
     /// since says none, and the rest carries none.
-    pub(crate) fn waits_for_person(&self, channel: Id, next: &Outgoing) -> bool {
-        (self.opening(channel).is_some() || self.waits_for_owner(channel))
+    pub(super) fn waits_for_person(
+        &self,
+        view: &GroupsView<'_>,
+        channel: Id,
+        next: &Outgoing,
+    ) -> bool {
+        (self.opening(channel).is_some() || view.waits_for_owner(channel))
             && matches!(next, Outgoing::Text(text)
-                if text.deletes.is_empty() && !self.says_nothing(channel, text))
+                if text.deletes.is_empty() && !view.says_nothing(channel, text))
     }
 
     /// Whether `next` waits for the person, or until it is known what a
     /// failover left of the messages it may name. Asking for keys doesn't:
     /// they tell that.
-    pub(crate) fn waits(&self, channel: Id, next: &Outgoing) -> bool {
+    pub(super) fn waits(&self, view: &GroupsView<'_>, channel: Id, next: &Outgoing) -> bool {
         let names_others = matches!(next, Outgoing::Text(_) | Outgoing::Pins(_));
-        (names_others && self.unsettled.holds(channel)) || self.waits_for_person(channel, next)
+        (names_others && view.unsettled().holds(channel))
+            || self.waits_for_person(view, channel, next)
     }
 
     /// Puts what doesn't wait before what does in `channel`'s queue, each in
     /// its order.
-    pub(crate) fn pass_waiting(&mut self, channel: Id) {
-        let Some(ch) = self.channels.get(&channel) else {
+    pub(super) fn pass_waiting(&mut self, host: &mut GroupsHost<'_>, channel: Id) {
+        let Some(ch) = host.channels().get(&channel) else {
             return;
         };
         let queued = ch.outbox.iter();
-        let waits: Vec<bool> = queued.map(|o| self.waits(channel, o)).collect();
+        let waits: Vec<bool> = queued
+            .map(|o| self.waits(&host.view(), channel, o))
+            .collect();
         if waits.is_sorted() {
             return;
         }
-        let ch = self.channels.get_mut(&channel).expect("as above");
+        let ch = host.channels_mut().get_mut(&channel).expect("as above");
         let mut waits = waits.into_iter();
         let (held, next): (Vec<_>, Vec<_>) =
             (ch.outbox.drain(..)).partition(|_| waits.next().expect("one for each"));
@@ -354,23 +373,26 @@ impl Engine {
     /// The channels where a text waits as they are open against the rules,
     /// with what each's [`Opening::mark`] is: for a program, which has nobody
     /// to ask, to say so.
-    pub fn texts_waiting(&self) -> Vec<(Id, u64)> {
+    pub(super) fn texts_waiting(&self, view: &GroupsView<'_>) -> Vec<(Id, u64)> {
         let open = self.openings.open.iter();
         let waits = open.filter(|&(channel, _)| {
-            let outbox = self.channels.get(channel).map(|ch| &ch.outbox);
-            outbox.is_some_and(|o| o.iter().any(|next| self.waits_for_person(*channel, next)))
+            let outbox = view.channels().get(channel).map(|ch| &ch.outbox);
+            outbox.is_some_and(|o| {
+                o.iter()
+                    .any(|next| self.waits_for_person(view, *channel, next))
+            })
         });
         waits.map(|(channel, o)| (*channel, o.mark())).collect()
     }
 
     /// How `channel` is open against the rules, where what is written there
     /// waits for that.
-    pub fn opening(&self, channel: Id) -> Option<&Opening> {
+    pub(super) fn opening(&self, channel: Id) -> Option<&Opening> {
         self.openings.open.get(&channel)
     }
 
     /// Whether `member` is in `channel` only as it was opened so.
-    pub(crate) fn let_in(&self, channel: Id, member: &PublicKey) -> bool {
+    pub(super) fn let_in(&self, channel: Id, member: &PublicKey) -> bool {
         let opening = self.opening(channel);
         opening.is_some_and(|o| o.let_in.people.contains(member))
     }
@@ -378,12 +400,17 @@ impl Engine {
     /// Whether `member` gets no keys of what was said in `channel` before:
     /// they see it only as it was opened so, also where the person sends to
     /// them anyway.
-    pub(crate) fn gets_no_keys(&self, channel: Id, member: &PublicKey) -> bool {
+    pub(super) fn gets_no_keys(
+        &self,
+        view: &GroupsView<'_>,
+        channel: Id,
+        member: &PublicKey,
+    ) -> bool {
         let openings = &self.openings;
         let accepted = openings.accepted.contains_key(&channel);
         let shadow = openings.shadow.as_ref().filter(|_| accepted);
-        let all = (shadow.zip(self.community.as_ref()))
-            .map(|(shadow, c)| shadow.let_in(c, &BTreeMap::new()));
+        let all =
+            (shadow.zip(view.community())).map(|(shadow, c)| shadow.let_in(c, &BTreeMap::new()));
         let anyway = all.and_then(|mut open| open.remove(&channel));
         self.let_in(channel, member) || anyway.is_some_and(|o| o.people.contains(member))
     }
@@ -391,10 +418,16 @@ impl Engine {
     /// The person chose to send in `channel` though it is open to those
     /// [`Opening::mark`] stood for; anyone else let in there is asked for
     /// again.
-    pub fn send_anyway(&mut self, channel: Id, mark: u64, now_ms: u64) {
-        self.set_time(now_ms);
-        self.news();
-        let Some(c) = &self.community else {
+    pub(super) fn send_anyway(
+        &mut self,
+        host: &mut GroupsHost<'_>,
+        channel: Id,
+        mark: u64,
+        now_ms: u64,
+    ) {
+        host.set_time(self, now_ms);
+        host.news();
+        let Some(head) = host.community().map(|c| c.head_sequence) else {
             return;
         };
         let asked = self.openings.open.get(&channel);
@@ -403,13 +436,12 @@ impl Engine {
         }
         let opening = self.openings.open.remove(&channel).expect("as above");
         let accepted = self.openings.accepted.entry(channel).or_default();
-        accepted.at = c.head_sequence;
+        accepted.at = head;
         accepted.let_in.people.extend(opening.let_in.people);
         accepted.let_in.roles.extend(opening.let_in.roles);
-        self.keep(crate::Keep::State);
-        self.events.push(Event::CommunityChanged);
-        self.sync_channel(channel);
-        self.pump();
+        host.keep(Keep::State);
+        host.event(Event::CommunityChanged);
+        host.sync_channel(self, channel);
     }
 }
 
@@ -464,7 +496,7 @@ pub(crate) mod tests {
         r.write(&by, given, None);
         r.write(&by, sight(r.channel, Subject::Role(EVERYONE), false), None);
         let head = r.log().head_sequence;
-        r.e.openings.start(head);
+        r.e.groups.openings.start(head);
         // Nothing waits for word of the moderators.
         r.e.stored_attestations(pb::Attestations::default());
         (r, by, mallory)
@@ -919,7 +951,7 @@ pub(crate) mod tests {
             if kicked_first {
                 r.write(&by, kicks(&mallory), None);
                 assert_eq!(r.e.opening(channel), None);
-                assert!(r.e.openings.shadow.is_some());
+                assert!(r.e.groups.openings.shadow.is_some());
             }
             r.write(&by, view(seen), None);
             if kicked_first {
@@ -1025,10 +1057,10 @@ pub(crate) mod tests {
         assert!(r.e.opening(channel).is_some());
         // What an app that held it kept is left out as well.
         let kept = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
-        *r.e.openings = Openings::restored_as(false, &kept);
+        *r.e.groups.openings = Openings::restored_as(false, &kept);
         assert_eq!(r.e.opening(channel), None);
         let head = r.log().head_sequence;
-        r.e.openings.start(head);
+        r.e.groups.openings.start(head);
         r.write(
             &mallory,
             sight(channel, Subject::Role(EVERYONE), true),
@@ -1047,12 +1079,12 @@ pub(crate) mod tests {
     fn what_was_opened_before_this_app_judged_is_left_alone() {
         let (mut r, _, mallory) = private();
         let (channel, head) = (r.channel, r.log().head_sequence);
-        r.e.openings.judges_from = head + 2;
+        r.e.groups.openings.judges_from = head + 2;
         r.write(&mallory, sight(channel, member(&mallory), true), None);
         assert_eq!(r.e.opening(channel), None);
         // Nor does knowing the log further move where it began.
-        r.e.openings.start(head + 9);
-        assert_eq!(r.e.openings.judges_from, head + 2);
+        r.e.groups.openings.start(head + 9);
+        assert_eq!(r.e.groups.openings.judges_from, head + 2);
     }
 
     /// [`Read::write`], and the state kept is what judging the whole log
@@ -1069,14 +1101,17 @@ pub(crate) mod tests {
                 state.judges_from = 1;
             }
             let other = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
-            assert_eq!(other.openings.open, r.e.openings.open);
-            assert_eq!(other.openings.accepted, r.e.openings.accepted);
-            assert_eq!(other.openings.judges_from, r.e.openings.judges_from);
+            assert_eq!(other.groups.openings.open, r.e.groups.openings.open);
+            assert_eq!(other.groups.openings.accepted, r.e.groups.openings.accepted);
+            assert_eq!(
+                other.groups.openings.judges_from,
+                r.e.groups.openings.judges_from
+            );
         }
         let mut other = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
         other.switch_mode(true).unwrap();
-        assert_eq!(other.openings.open, r.e.openings.open);
-        assert_eq!(other.openings.accepted, r.e.openings.accepted);
+        assert_eq!(other.groups.openings.open, r.e.groups.openings.open);
+        assert_eq!(other.groups.openings.accepted, r.e.groups.openings.accepted);
     }
 
     fn admitted<const N: usize>(r: &mut Read) -> [SigningKey; N] {
@@ -1159,7 +1194,7 @@ pub(crate) mod tests {
         );
         says(&mut r, "secret");
         // Which shows it to nobody yet.
-        assert!(r.e.openings.shadow.is_some());
+        assert!(r.e.groups.openings.shadow.is_some());
         assert_eq!(r.e.opening(channel), None);
         gives(&mut r, &by, &nina, vec![guests]);
         step(&mut r, &by, sight(channel, member(&bob), true));
@@ -1256,7 +1291,7 @@ pub(crate) mod tests {
         step(&mut r, &mallory, sight(channel, everyone.clone(), true));
         waits_for(&mut r, &[&mallory, &bob, &eve]);
         step(&mut r, &by, sight(channel, everyone.clone(), false));
-        assert!(r.e.openings.shadow.is_none());
+        assert!(r.e.groups.openings.shadow.is_none());
         gives(&mut r, &by, &bob, vec![staff]);
         agrees(&r);
         assert_eq!(r.e.opening(channel), None);
@@ -1517,7 +1552,7 @@ pub(crate) mod tests {
                 in_category(rooms, Subject::Role(EVERYONE), false),
             );
             step(&mut r, &mallory, in_category(rooms, member(&eve), true));
-            assert!(r.e.openings.open.is_empty());
+            assert!(r.e.groups.openings.open.is_empty());
             if moved {
                 let channel = r.channel;
                 step(&mut r, &by, moves(channel, Some(rooms), true));
@@ -1543,7 +1578,7 @@ pub(crate) mod tests {
             step(&mut r, &by, clear_in_category(rooms, member(&eve)));
             assert!(r.e.let_in(r.channel, &eve.public()));
             step(&mut r, &by, clear(channel, member(&eve)));
-            assert!(r.e.openings.shadow.is_none());
+            assert!(r.e.groups.openings.shadow.is_none());
         }
     }
 
@@ -1606,7 +1641,7 @@ pub(crate) mod tests {
         // One for another that sees as much, as the rules allow.
         gives(&mut r, &mallory, &dana, vec![new]);
         step(&mut r, &by, clear(channel, member(&mallory)));
-        assert!(r.e.openings.shadow.is_none());
+        assert!(r.e.groups.openings.shadow.is_none());
 
         let (mut r, by, mallory) = private();
         let (channel, [dana]) = (r.channel, admitted(&mut r));
@@ -1624,7 +1659,7 @@ pub(crate) mod tests {
         assert_eq!(r.e.opening(channel), None);
         assert!(r.e.let_in(other, &dana.public()));
         gives(&mut r, &by, &dana, vec![]);
-        assert!(r.e.openings.shadow.is_none());
+        assert!(r.e.groups.openings.shadow.is_none());
         gives(&mut r, &mallory, &dana, vec![old]);
         agrees(&r);
         waits_for(&mut r, &[&dana]);
@@ -1688,9 +1723,9 @@ pub(crate) mod tests {
         let keepers = r.log().head_sequence;
         gives(&mut r, &by, &me, vec![keepers]);
         r.write(&by, sight(channel, Subject::Role(EVERYONE), false), None);
-        r.e.openings.start(r.log().head_sequence);
+        r.e.groups.openings.start(r.log().head_sequence);
         r.write(&me, sight(channel, member(&me), true), None);
-        assert!(r.e.openings.shadow.is_some());
+        assert!(r.e.groups.openings.shadow.is_some());
         assert_eq!(r.e.opening(channel), None);
         // By the rules, as she sees it now, but not without the first.
         r.write(&me, sight(channel, member(&eve), true), None);

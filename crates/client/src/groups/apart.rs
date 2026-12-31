@@ -2,7 +2,7 @@
 //! group that nobody else is in, and nothing there shows that: what others
 //! write doesn't open, as what anybody makes up doesn't either. So whoever comes
 //! into another group tells the keys of where it was alone, and asks for those
-//! of what it couldn't open there ([`crate::told_keys`], where the rules are that
+//! of what it couldn't open there ([`super::told_keys`], where the rules are that
 //! this keeps to as well).
 
 use moose_core::told::{MARK, Step};
@@ -10,8 +10,11 @@ use moose_e2ee::encryption::{EpochKey, Group, Head, is_marked, key_mark};
 use moose_proto::Message as _;
 
 use crate::outbox::sealed::random_below;
-use crate::told_keys::{ASKED_IN_A_MESSAGE, HOUR, TOGETHER};
-use crate::{BTreeMap, BTreeSet, Engine, Id, PublicKey, pb};
+use crate::{BTreeMap, BTreeSet, Id, PublicKey, pb};
+
+use super::Groups;
+use super::host::{GroupsHost, GroupsView};
+use super::told_keys::{ASKED_IN_A_MESSAGE, HOUR, TOGETHER};
 
 /// Of how many keys of one step it is kept where this device had them from, also
 /// if its group doesn't hold them: twice as many as a group holds.
@@ -61,7 +64,7 @@ pub(crate) struct Unopened {
     nonce: Vec<u8>,
     mark: Vec<u8>,
     /// No key of its step is held, or none that is known to be right: it is
-    /// asked for with the others that are lacking ([`crate::missing_keys`]).
+    /// asked for with the others that are lacking ([`super::missing_keys`]).
     pub(crate) lacking: bool,
     /// The group isn't at its step yet: it is read again there. Where the server
     /// was put back to a backup, that may be long after.
@@ -126,7 +129,7 @@ impl Asked {
 
     /// Another member asked for the same. That puts this device's own request
     /// off once, as the answer may be for them alone. Once a second one asks, it
-    /// is for all who may have the key ([`crate::told_keys`]), so this device's
+    /// is for all who may have the key ([`super::told_keys`]), so this device's
     /// would bring nothing more, if that one is `believed`.
     fn by_another(&mut self, by: PublicKey, at: u64, believed: bool) {
         match self.by {
@@ -547,87 +550,101 @@ impl Stays {
     }
 }
 
-impl Engine {
+impl Groups {
     /// The slot's group carries `channel` from here on, or is another one:
     /// others may lack the keys of where this device was, as it does theirs.
-    pub(crate) fn stands_in_another(&mut self, slot: Id, channel: Id) {
-        let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
+    pub(super) fn stands_in_another(&mut self, host: &mut GroupsHost<'_>, slot: Id, channel: Id) {
+        let (clock, ms) = (host.server_clock().at(host.now()), host.now_ms());
+        let (channels, slots) = host.channels_and_slots_mut();
+        let group = slots.get(&slot).and_then(|s| s.group.as_ref());
         let Some(group) = group.filter(|g| g.channel_epoch(channel).is_some()) else {
             return;
         };
-        let now = self.now_in(channel);
-        let ch = self.channels.entry(channel).or_default();
-        let alone = own_keys(group, channel, ch.stays.moved());
-        ch.telling.moved(alone, now);
-        ch.missing.moved(self.now_ms);
-        self.stepped_in(slot, channel);
-        let ch = self.channels.entry(channel).or_default();
-        ch.stays.ask_soon(now);
+        let now = Now {
+            clock,
+            ms,
+            among: group.members().len(),
+        };
+        let ch = channels.entry(channel).or_default();
+        let alone = own_keys(group, channel, ch.groups.stays.moved());
+        ch.groups.telling.moved(alone, now);
+        ch.groups.missing.moved(ms);
+        self.stepped_in(host, slot, channel);
+        let ch = host.channels_mut().entry(channel).or_default();
+        ch.groups.stays.ask_soon(now);
     }
 
     /// Keeps the key that the slot's group gives `channel` now.
-    fn stepped_in(&mut self, slot: Id, channel: Id) {
-        let Some(s) = self.slots.get(&slot) else {
+    fn stepped_in(&mut self, host: &mut GroupsHost<'_>, slot: Id, channel: Id) {
+        let (channels, slots) = host.channels_and_slots_mut();
+        let Some(s) = slots.get(&slot) else {
             return;
         };
         let group = s.group.as_ref();
         if let Some((key, head, held)) = group.and_then(|g| gives(g, channel)) {
-            let ch = self.channels.entry(channel).or_default();
-            (ch.stays).stepped(id_of(&key), head, s.alone_with.is_some(), &held);
+            let ch = channels.entry(channel).or_default();
+            (ch.groups.stays).stepped(id_of(&key), head, s.alone_with.is_some(), &held);
         }
-        self.open_with_told(channel);
+        self.open_with_told(host, channel);
     }
 
-    pub(crate) fn now_in(&self, channel: Id) -> Now {
-        let slot = self.slot_of(channel).and_then(|slot| self.slots.get(&slot));
+    pub(super) fn now_in(&self, view: &GroupsView<'_>, channel: Id) -> Now {
+        let slot = view
+            .slot_of(channel)
+            .and_then(|slot| view.slots().get(&slot));
         let group = slot.and_then(|s| s.group.as_ref());
         Now {
-            clock: self.server_clock.at(self.now),
-            ms: self.now_ms,
+            clock: view.server_clock().at(view.now()),
+            ms: view.now_ms(),
             among: group.map_or(0, |g| g.members().len()),
         }
     }
 
     /// The slot's group took a step.
-    pub(crate) fn stepped(&mut self, slot: Id) {
-        let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
-        let channels = group.map(Group::channels).unwrap_or_default();
+    pub(super) fn stepped(&mut self, host: &mut GroupsHost<'_>, slot: Id) {
+        let channels = {
+            let slots = host.slots();
+            let group = slots.get(&slot).and_then(|s| s.group.as_ref());
+            group.map(Group::channels).unwrap_or_default()
+        };
         for channel in channels {
-            self.stepped_in(slot, channel);
+            self.stepped_in(host, slot, channel);
         }
     }
 
-    pub(crate) fn stays_saved(&self) -> Vec<pb::ChannelStay> {
-        let all = self.channels.iter();
-        all.filter_map(|(channel, ch)| ch.stays.saved(*channel, &ch.telling.untold()))
+    pub(super) fn stays_saved(&self, view: &GroupsView<'_>) -> Vec<pb::ChannelStay> {
+        let all = view.channels().iter();
+        all.filter_map(|(channel, ch)| ch.groups.stays.saved(*channel, &ch.groups.telling.untold()))
             .collect()
     }
 
     /// Of a group held of which nothing was saved, where it stands now is
     /// all that is known.
-    pub(crate) fn restore_stays(&mut self, stays: &[pb::ChannelStay]) {
+    pub(super) fn restore_stays(&mut self, host: &mut GroupsHost<'_>, stays: &[pb::ChannelStay]) {
         let mut untold = BTreeMap::new();
         for s in stays {
-            let ch = self.channels.entry(s.channel).or_default();
+            let ch = host.channels_mut().entry(s.channel).or_default();
             let (stays, left) = Stays::restored(s);
-            ch.stays = stays;
+            ch.groups.stays = stays;
             untold.insert(s.channel, left);
         }
-        for s in self.slots.values() {
+        let (channels, slots) = host.channels_and_slots_mut();
+        for s in slots.values() {
             let Some(group) = &s.group else {
                 continue;
             };
             for channel in group.channels() {
-                let ch = self.channels.entry(channel).or_default();
-                if ch.stays.stood.is_empty()
+                let ch = channels.entry(channel).or_default();
+                if ch.groups.stays.stood.is_empty()
                     && let Some((key, head, held)) = gives(group, channel)
                 {
-                    (ch.stays).stepped(id_of(&key), head, s.alone_with.is_some(), &held);
+                    (ch.groups.stays).stepped(id_of(&key), head, s.alone_with.is_some(), &held);
                 }
                 let untold = untold.remove(&channel).unwrap_or_default();
-                ch.telling
+                ch.groups
+                    .telling
                     .moved(own_keys(group, channel, untold), Now::default());
-                ch.telling.interrupted();
+                ch.groups.telling.interrupted();
             }
         }
     }
@@ -1068,7 +1085,7 @@ mod tests {
         e.slots.entry(7).or_default().group = Some(group);
         e.restore_stays(&[]);
         let key = e.slots[&7].group.as_ref().unwrap().key_now(7).unwrap();
-        let stays = &e.channels[&7].stays;
+        let stays = &e.channels[&7].groups.stays;
         assert_eq!((key.0, stays.under(&id_of(&key))), (0, Some(head)));
     }
 }

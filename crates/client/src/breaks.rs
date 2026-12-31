@@ -2033,7 +2033,7 @@ impl World {
         group.merge_own_commit(device).unwrap();
         group.adopt_channel_keys(channel, keys);
         assert_eq!(group.epoch(), epoch);
-        slot.alone_with = Some(crate::place::AloneWith::nobody(group.start()));
+        slot.alone_with = Some(crate::groups::place::AloneWith::nobody(group.start()));
         slot.group = Some(group);
         e.stands_in_another(channel, channel);
         self.notes_key(n);

@@ -11,7 +11,7 @@
 //!    checked that by itself, to the end. A key counts as told to those who are
 //!    sure to open it ([`told::told`]) of a message that they are sure to read.
 //!    A request counts if it is for the very text that waits here, and puts this
-//!    device's own off once, for a bounded time ([`crate::apart`]).
+//!    device's own off once, for a bounded time ([`super::apart`]).
 //! 2. Nothing that others can fill pushes out what is real. A list has a share
 //!    for each member, or, where nobody can tell whose something is, makes room
 //!    at random where most is; a told key is tried before it goes, and what went
@@ -31,9 +31,14 @@ use moose_core::keys::PublicKey;
 use moose_core::told::{self, Step};
 use moose_e2ee::encryption::{EpochKey, Head, MAX_CIPHERTEXT_BYTES, Readers};
 
-use crate::apart::{KeyId, Now, TextKey, Unopened, id_of};
 use crate::outbox::sealed::random_below;
-use crate::{BTreeMap, BTreeSet, Engine, Id, Keep, MAX_PINS, Outgoing, pb};
+use crate::{BTreeMap, BTreeSet, Id, Keep, MAX_PINS, Outgoing, pb};
+
+use super::Groups;
+use super::apart::{KeyId, Now, TextKey, Unopened, id_of};
+use super::host::{GroupsHost, GroupsView};
+#[cfg(test)]
+use crate::Engine;
 
 /// The most keys one message tells; one with more tells none.
 const IN_A_MESSAGE: usize = 64;
@@ -629,74 +634,109 @@ fn step_of(k: &pb::EpochKey) -> Option<Step> {
     Some((k.epoch, k.key.as_slice().try_into().ok()?))
 }
 
-impl Engine {
-    pub(crate) fn told_keys_wakeup(&self) -> Option<u64> {
-        if self.is_reading() || !self.signed_in {
+impl Groups {
+    pub(super) fn told_keys_wakeup(&self, view: &GroupsView<'_>) -> Option<u64> {
+        if view.is_reading() || !view.signed_in() {
             return None;
         }
-        let ready = self.channels.values().filter(|c| c.ready);
+        let ready = view.channels().values().filter(|c| c.ready);
         ready
-            .flat_map(|c| [c.telling.next(), c.stays.ask_at()])
+            .flat_map(|c| [c.groups.telling.next(), c.groups.stays.ask_at()])
             .flatten()
             .min()
     }
 
     /// Tells and asks for what is due.
-    pub(crate) fn told_keys_tick(&mut self) {
-        if self.told_keys_wakeup().is_none_or(|at| self.now_ms < at) {
+    pub(super) fn told_keys_tick(&mut self, host: &mut GroupsHost<'_>) {
+        if self
+            .told_keys_wakeup(&host.view())
+            .is_none_or(|at| host.now_ms() < at)
+        {
             return;
         }
-        let ready = self.channels.iter().filter(|(_, c)| c.ready);
-        let ready: Vec<Id> = ready.map(|(channel, _)| *channel).collect();
+        let ready: Vec<Id> = {
+            let channels = host.channels();
+            channels
+                .iter()
+                .filter(|(_, c)| c.ready)
+                .map(|(&channel, _)| channel)
+                .collect()
+        };
         for channel in ready {
-            let now = self.now_in(channel);
-            let me = self.identity();
+            let now = self.now_in(&host.view(), channel);
+            let me = host.identity();
             let full = (self.told.asks).is_full(me, channel, now.clock, ASKS);
-            let ch = self.channels.entry(channel).or_default();
-            ch.telling.choose(now);
-            if ch.stays.ask_at().is_some_and(|at| now.ms >= at) {
-                match may_ask_at(&ch.telling.asked_at, now.ms) {
-                    until if until > now.ms => ch.stays.put_off(until),
-                    _ if full => ch.stays.put_off(now.ms + HOUR_MS / 4),
-                    _ => self.ask_due(channel, now),
+            let ask = {
+                let ch = host.channels_mut().entry(channel).or_default();
+                ch.groups.telling.choose(now);
+                let mut ask = false;
+                if ch.groups.stays.ask_at().is_some_and(|at| now.ms >= at) {
+                    match may_ask_at(&ch.groups.telling.asked_at, now.ms) {
+                        until if until > now.ms => ch.groups.stays.put_off(until),
+                        _ if full => ch.groups.stays.put_off(now.ms + HOUR_MS / 4),
+                        _ => ask = true,
+                    }
+                }
+                ask
+            };
+            if ask {
+                self.ask_due(host, channel, now);
+            }
+            let mut sync = false;
+            {
+                let ch = host.channels_mut().entry(channel).or_default();
+                if ch.groups.telling.next().is_some_and(|at| now.ms >= at)
+                    && ch.groups.telling.begin(now.ms)
+                {
+                    sync = true;
                 }
             }
-            let ch = self.channels.entry(channel).or_default();
-            if ch.telling.next().is_some_and(|at| now.ms >= at) && ch.telling.begin(now.ms) {
-                self.sync_channel(channel);
+            if sync {
+                host.sync_channel(self, channel);
             }
         }
     }
 
-    fn ask_due(&mut self, channel: Id, now: Now) {
-        let ch = self.channels.entry(channel).or_default();
-        let texts = ch.stays.ask(now);
-        if texts.is_empty() {
-            // Put off meanwhile, or told.
-            return ch.stays.ask_soon(now);
+    fn ask_due(&mut self, host: &mut GroupsHost<'_>, channel: Id, now: Now) {
+        let ask = {
+            let ch = host.channels_mut().entry(channel).or_default();
+            let texts = ch.groups.stays.ask(now);
+            if texts.is_empty() {
+                // Put off meanwhile, or told.
+                ch.groups.stays.ask_soon(now);
+                false
+            } else {
+                let asked = &mut ch.groups.telling.asked_at;
+                asked.retain(|at| now.ms < at + HOUR_MS);
+                asked.push(now.ms);
+                let wanted = pb::KeysWanted { texts };
+                let kind = Some(pb::content::Kind::KeysWanted(wanted));
+                ch.outbox.push_back(Outgoing::Control(pb::Content { kind }));
+                true
+            }
+        };
+        if ask {
+            host.sync_channel(self, channel);
         }
-        let asked = &mut ch.telling.asked_at;
-        asked.retain(|at| now.ms < at + HOUR_MS);
-        asked.push(now.ms);
-        let wanted = pb::KeysWanted { texts };
-        let kind = Some(pb::content::Kind::KeysWanted(wanted));
-        ch.outbox.push_back(Outgoing::Control(pb::Content { kind }));
-        self.sync_channel(channel);
     }
 
     /// The message to send now in `channel` that tells keys, if it is this
     /// device's turn: it counts from here on.
-    pub(crate) fn tells_next(&mut self, channel: Id) -> Option<pb::Content> {
-        let now = self.now_in(channel);
-        let ch = self.channels.get(&channel)?;
-        let turn = ch.telling.turn.as_ref()?;
+    pub(super) fn tells_next(
+        &mut self,
+        host: &mut GroupsHost<'_>,
+        channel: Id,
+    ) -> Option<pb::Content> {
+        let now = self.now_in(&host.view(), channel);
+        let ch = host.channels().get(&channel)?;
+        let turn = ch.groups.telling.turn.as_ref()?;
         let (over, steps) = (turn.left == 0, turn.keys.clone());
-        let me = self.identity();
+        let me = host.identity();
         let full = (self.told.tells).is_full(me, channel, now.clock, TELLS);
-        let reach = self.reach(channel, steps.iter());
-        let readers = self.current_readers(channel);
-        let ch = self.channels.get_mut(&channel)?;
-        let telling = &mut ch.telling;
+        let reach = self.reach(&host.view(), channel, steps.iter());
+        let readers = host.current_readers(channel);
+        let ch = host.channels_mut().get_mut(&channel)?;
+        let telling = &mut ch.groups.telling;
         let (Some(reach), Some(readers)) = (reach, readers) else {
             telling.again(now.ms + BEHIND_MS);
             return None;
@@ -717,7 +757,7 @@ impl Engine {
             telling.again(chosen(now, false) + wait);
             return None;
         }
-        let stays = &ch.stays;
+        let stays = &ch.groups.stays;
         let said = telling.message(&reach, |step| stays.under(&id_of(step)), &readers);
         let Some((told, says)) = said else {
             telling.again(0);
@@ -731,25 +771,34 @@ impl Engine {
     }
 
     /// The server took `content` as message `id` at `at`.
-    pub(crate) fn said(&mut self, channel: Id, content: &pb::Content, (id, at): (u64, u64)) {
-        let now = self.now_in(channel);
-        let me = self.identity();
+    pub(super) fn said(
+        &mut self,
+        host: &mut GroupsHost<'_>,
+        channel: Id,
+        content: &pb::Content,
+        (id, at): (u64, u64),
+    ) {
+        let now = self.now_in(&host.view(), channel);
+        let me = host.identity();
         match &content.kind {
             Some(pb::content::Kind::KeysWanted(w)) => {
                 self.told.asks.take(me, channel, id, at, ASKS);
-                let ch = self.channels.entry(channel).or_default();
-                ch.stays.asked_for(&w.texts, None, at, now);
+                let ch = host.channels_mut().entry(channel).or_default();
+                ch.groups.stays.asked_for(&w.texts, None, at, now);
             }
             Some(pb::content::Kind::KeysTold(_)) => {
                 self.told.tells.take(me, channel, id, at, TELLS);
-                let ch = self.channels.entry(channel).or_default();
-                let says = ch
-                    .telling
-                    .turn
-                    .as_mut()
-                    .map(|t| std::mem::take(&mut t.says));
-                self.was_told(channel, says.unwrap_or_default(), at, None);
-                let telling = &mut self.channels.entry(channel).or_default().telling;
+                let says = {
+                    let ch = host.channels_mut().entry(channel).or_default();
+                    ch.groups
+                        .telling
+                        .turn
+                        .as_mut()
+                        .map(|t| std::mem::take(&mut t.says))
+                };
+                self.was_told(host, channel, says.unwrap_or_default(), at, None);
+                let ch = host.channels_mut().entry(channel).or_default();
+                let telling = &mut ch.groups.telling;
                 let done = |t: &Turn| !t.keys.iter().any(|key| telling.due.contains_key(key));
                 if telling.turn.as_ref().is_some_and(done) {
                     telling.turn = None;
@@ -757,22 +806,28 @@ impl Engine {
             }
             _ => return,
         }
-        self.keep(Keep::Soon);
+        host.keep(Keep::Soon);
     }
 
     /// The server didn't take `content`, and it isn't sent again; as this device
     /// was `behind`, or for good.
-    pub(crate) fn unsaid(&mut self, channel: Id, content: &pb::Content, behind: bool) {
-        let now = self.now_in(channel);
-        let ch = self.channels.entry(channel).or_default();
+    pub(super) fn unsaid(
+        &mut self,
+        host: &mut GroupsHost<'_>,
+        channel: Id,
+        content: &pb::Content,
+        behind: bool,
+    ) {
+        let now = self.now_in(&host.view(), channel);
+        let ch = host.channels_mut().entry(channel).or_default();
         match content.kind {
-            Some(pb::content::Kind::KeysWanted(_)) => ch.stays.ask_soon(now),
+            Some(pb::content::Kind::KeysWanted(_)) => ch.groups.stays.ask_soon(now),
             Some(pb::content::Kind::KeysTold(_)) if behind => {
                 // Nobody got it.
-                ch.telling.said.pop();
-                ch.telling.again(now.ms + BEHIND_MS);
+                ch.groups.telling.said.pop();
+                ch.groups.telling.again(now.ms + BEHIND_MS);
             }
-            Some(pb::content::Kind::KeysTold(_)) => ch.telling.again(0),
+            Some(pb::content::Kind::KeysTold(_)) => ch.groups.telling.again(0),
             _ => {}
         }
     }
@@ -781,23 +836,24 @@ impl Engine {
     /// group isn't at the log's newest change of who reads.
     fn reach<'a>(
         &self,
+        view: &GroupsView<'_>,
         channel: Id,
         keys: impl Iterator<Item = &'a Step>,
     ) -> Option<BTreeMap<Step, Option<Reach>>> {
-        let slot = self.slot_of(channel)?;
-        let head = self.slots.get(&slot)?.group.as_ref()?.head()?;
-        if head.sequence < self.slot_newest(slot) {
+        let slot = view.slot_of(channel)?;
+        let head = view.slots().get(&slot)?.group.as_ref()?.head()?;
+        if head.sequence < view.slot_newest(slot) {
             return None;
         }
-        let now = self.current_readers(channel)?;
-        let me = self.device.device_key();
-        let stays = &self.channels.get(&channel)?.stays;
+        let now = view.current_readers(channel)?;
+        let me = view.device().device_key();
+        let stays = &view.channels().get(&channel)?.groups.stays;
         let mut at = BTreeMap::new();
         let mut of = |key: &Step| {
             let under = stays.under(&id_of(key));
             let entry = under.map(|head| (head.sequence, head.hash));
             let reach = at.entry(entry).or_insert_with(|| {
-                let then = under.and_then(|head| self.readers_under(channel, head));
+                let then = under.and_then(|head| self.readers_under(view, channel, head));
                 Reach::of(&now, then.as_ref(), &me)
             });
             (*key, reach.clone())
@@ -809,15 +865,16 @@ impl Engine {
     /// read it know.
     fn was_told(
         &mut self,
+        host: &mut GroupsHost<'_>,
         channel: Id,
         mut said: Vec<(Step, To)>,
         at: u64,
         who: Option<&BTreeSet<PublicKey>>,
     ) {
-        let now = self.now_in(channel);
-        let reach = self.reach(channel, said.iter().map(|(key, _)| key));
+        let now = self.now_in(&host.view(), channel);
+        let reach = self.reach(&host.view(), channel, said.iter().map(|(key, _)| key));
         let reach = reach.unwrap_or_default();
-        if let Some(readers) = self.current_readers(channel) {
+        if let Some(readers) = host.current_readers(channel) {
             if let Some(who) = who.filter(|who| !readers.devices.keys().all(|d| who.contains(d))) {
                 for (_, to) in &mut said {
                     match to {
@@ -826,16 +883,17 @@ impl Engine {
                     }
                 }
             }
-            let ch = self.channels.entry(channel).or_default();
-            ch.telling.told(said, at, now, &reach, &readers);
+            let ch = host.channels_mut().entry(channel).or_default();
+            ch.groups.telling.told(said, at, now, &reach, &readers);
         }
     }
 
     /// Reads what message `id`, which `device` of member `by` sent at `at`, says
     /// of keys: some it tells, or some it asks for. What others pass over, this
     /// device does too, also of its own.
-    pub(crate) fn keys_said(
+    pub(super) fn keys_said(
         &mut self,
+        host: &mut GroupsHost<'_>,
         channel: Id,
         (id, at): (u64, u64),
         (device, by, epoch): (PublicKey, PublicKey, u64),
@@ -849,15 +907,15 @@ impl Engine {
                     && told.keys.len() + sealed <= IN_A_MESSAGE
                     && self.told.tells.take(by, channel, id, at, TELLS)
                 {
-                    self.keys_told(channel, (device, by, epoch), at, told);
+                    self.keys_told(host, channel, (device, by, epoch), at, told);
                 }
             }
             pb::content::Kind::KeysWanted(wanted)
                 if wanted.texts.len() <= ASKED_IN_A_MESSAGE
                     && self.told.asks.take(by, channel, id, at, ASKS)
-                    && device != self.device.device_key() =>
+                    && device != host.device().device_key() =>
             {
-                self.keys_wanted(channel, by, at, &wanted.texts);
+                self.keys_wanted(host, channel, by, at, &wanted.texts);
             }
             _ => {}
         }
@@ -865,39 +923,51 @@ impl Engine {
 
     fn keys_told(
         &mut self,
+        host: &mut GroupsHost<'_>,
         channel: Id,
         (device, by, epoch): (PublicKey, PublicKey, u64),
         at: u64,
         told: &pb::KeysTold,
     ) {
-        let reads = self.reads_history(channel);
-        let mine = (told.sealed.iter()).filter_map(|s| told::open(&self.keys.device, s));
-        let keys: Vec<Step> = (told.keys.iter().filter_map(step_of))
-            .chain(mine.flatten())
-            .collect();
-        let slot = self.slot_of(channel).and_then(|slot| self.slots.get(&slot));
-        let group = slot.and_then(|s| s.group.as_ref());
-        let is_held = |(epoch, key): &Step| {
-            let held = |g: &moose_e2ee::encryption::Group| g.holds_key(channel, *epoch, key);
-            group.is_some_and(held)
+        let reads = self.reads_history(&host.view(), channel);
+        let keys: Vec<Step> = {
+            let keys = host.keys();
+            let mine = (told.sealed.iter()).filter_map(|s| told::open(&keys.device, s));
+            (told.keys.iter().filter_map(step_of))
+                .chain(mine.flatten())
+                .collect()
         };
-        let (held, new): (Vec<Step>, Vec<Step>) = keys.into_iter().partition(is_held);
+        let (held, new): (Vec<Step>, Vec<Step>) = {
+            let slot = host.slot_of(channel);
+            let slots = host.slots();
+            let group = slot
+                .and_then(|slot| slots.get(&slot))
+                .and_then(|s| s.group.as_ref());
+            let is_held = |(epoch, key): &Step| {
+                let held = |g: &moose_e2ee::encryption::Group| g.holds_key(channel, *epoch, key);
+                group.is_some_and(held)
+            };
+            keys.into_iter().partition(is_held)
+        };
         let mut said: Vec<(Step, To)> = Vec::new();
         if told.sealed.is_empty() {
             said.extend(held.into_iter().map(|key| (key, None)));
         }
         for sealed in &told.sealed {
-            said.extend(self.told_to_some(channel, device, sealed));
+            said.extend(self.told_to_some(&host.view(), channel, device, sealed));
         }
-        let stays = self.channels.get(&channel).map(|ch| &ch.stays);
-        if !said.is_empty() && stays.is_some_and(|stays| stays.all_read(&by, at)) {
-            let who = self.could_read(channel, epoch);
-            self.was_told(channel, said, at, Some(&who));
+        let all_read = host
+            .channels()
+            .get(&channel)
+            .is_some_and(|ch| ch.groups.stays.all_read(&by, at));
+        if !said.is_empty() && all_read {
+            let who = self.could_read(&host.view(), channel, epoch);
+            self.was_told(host, channel, said, at, Some(&who));
         }
-        let ch = self.channels.entry(channel).or_default();
+        let ch = host.channels_mut().entry(channel).or_default();
         for (epoch, key) in new {
-            if reads || ch.stays.stood_at(epoch) {
-                ch.stays.told(epoch, &key, by);
+            if reads || ch.groups.stays.stood_at(epoch) {
+                ch.groups.stays.told(epoch, &key, by);
                 self.told.keep(ToldKey {
                     channel,
                     epoch,
@@ -907,23 +977,23 @@ impl Engine {
                 });
             }
         }
-        self.open_with_told(channel);
+        self.open_with_told(host, channel);
     }
 
     /// The readers of `channel` at the log entry `head`, if the log still holds
     /// it: another may stand in its place since the log gave way to another side.
-    fn readers_under(&self, channel: Id, head: Head) -> Option<Readers> {
-        let readers = self.readers_at(channel, head.sequence);
+    fn readers_under(&self, view: &GroupsView<'_>, channel: Id, head: Head) -> Option<Readers> {
+        let readers = view.readers_at(channel, head.sequence);
         readers.filter(|readers| readers.head == head)
     }
 
     /// The devices that could read the channel where this device was at `epoch`:
     /// what was sealed there opens for no other.
-    fn could_read(&self, channel: Id, epoch: u64) -> BTreeSet<PublicKey> {
-        let stays = self.channels.get(&channel).map(|ch| &ch.stays);
+    fn could_read(&self, view: &GroupsView<'_>, channel: Id, epoch: u64) -> BTreeSet<PublicKey> {
+        let stays = view.channels().get(&channel).map(|ch| &ch.groups.stays);
         let heads = stays.map_or_else(Vec::new, |stays| stays.heads_at(epoch));
         let all = heads.into_iter().map(|head| {
-            let readers = self.readers_under(channel, head);
+            let readers = self.readers_under(view, channel, head);
             readers.map_or_else(BTreeSet::new, |r| r.devices.keys().copied().collect())
         });
         all.reduce(|a, b| &a & &b).unwrap_or_default()
@@ -933,22 +1003,25 @@ impl Engine {
     /// tell, it can check who got them.
     fn told_to_some(
         &self,
+        view: &GroupsView<'_>,
         channel: Id,
         device: PublicKey,
         sealed: &pb::SealedKeys,
     ) -> Vec<(Step, To)> {
-        let slot = self.slot_of(channel).and_then(|slot| self.slots.get(&slot));
+        let slot = view
+            .slot_of(channel)
+            .and_then(|slot| view.slots().get(&slot));
         let (Some(group), Some(ch), Some(now)) = (
             slot.and_then(|s| s.group.as_ref()),
-            self.channels.get(&channel),
-            self.current_readers(channel),
+            view.channels().get(&channel),
+            view.current_readers(channel),
         ) else {
             return Vec::new();
         };
         let held = |epoch, nonce: &[u8], mark: &[u8]| group.key_told(channel, epoch, nonce, mark);
         let due = |step: &pb::SealedStep| {
             let key = held(step.epoch, &sealed.nonce, &step.mark);
-            key.is_some_and(|key| ch.telling.due.contains_key(&(step.epoch, key)))
+            key.is_some_and(|key| ch.groups.telling.due.contains_key(&(step.epoch, key)))
         };
         if !sealed.steps.iter().any(due) {
             return Vec::new();
@@ -962,42 +1035,65 @@ impl Engine {
         all.map(|(i, key)| (key, Some(from(i)))).collect()
     }
 
-    fn keys_wanted(&mut self, channel: Id, by: PublicKey, at: u64, texts: &[pb::MarkedText]) {
-        let now = self.now_in(channel);
-        let ch = self.channels.entry(channel).or_default();
-        ch.stays.asked_for(texts, Some(by), at, now);
-        let slot = self.slot_of(channel).and_then(|slot| self.slots.get(&slot));
-        let Some(group) = slot.and_then(|s| s.group.as_ref()) else {
+    fn keys_wanted(
+        &mut self,
+        host: &mut GroupsHost<'_>,
+        channel: Id,
+        by: PublicKey,
+        at: u64,
+        texts: &[pb::MarkedText],
+    ) {
+        let now = self.now_in(&host.view(), channel);
+        {
+            let ch = host.channels_mut().entry(channel).or_default();
+            ch.groups.stays.asked_for(texts, Some(by), at, now);
+        }
+        let Some(slot) = host.slot_of(channel) else {
             return;
         };
-        let held = |t: &pb::MarkedText| {
-            let key = group.key_told(channel, t.epoch, &t.nonce, &t.key_mark)?;
-            Some((t.epoch, key))
+        let keys = {
+            let slots = host.slots();
+            let Some(group) = slots.get(&slot).and_then(|s| s.group.as_ref()) else {
+                return;
+            };
+            let held = |t: &pb::MarkedText| {
+                let key = group.key_told(channel, t.epoch, &t.nonce, &t.key_mark)?;
+                Some((t.epoch, key))
+            };
+            texts.iter().filter_map(held).collect()
         };
-        let keys = texts.iter().filter_map(held).collect();
-        let ch = self.channels.entry(channel).or_default();
-        ch.telling.tell(keys, at, Some(by), now);
+        let ch = host.channels_mut().entry(channel).or_default();
+        ch.groups.telling.tell(keys, at, Some(by), now);
     }
 
     /// Reads again what a told key may open. The step this device's own group is
     /// at waits until it is over: its key is this device's to make.
-    pub(crate) fn open_with_told(&mut self, channel: Id) {
-        let slot = self.slot_of(channel).and_then(|slot| self.slots.get(&slot));
-        let now = slot
-            .and_then(|s| s.group.as_ref())
-            .and_then(|g| g.channel_epoch(channel));
-        let (Some(now), Some(ch)) = (now, self.channels.get(&channel)) else {
+    pub(super) fn open_with_told(&mut self, host: &mut GroupsHost<'_>, channel: Id) {
+        let Some(slot) = host.slot_of(channel) else {
             return;
         };
-        let ids = ch.stays.may_open(now);
+        let now = host
+            .slots()
+            .get(&slot)
+            .and_then(|s| s.group.as_ref())
+            .and_then(|g| g.channel_epoch(channel));
+        let Some(now) = now else {
+            return;
+        };
+        let ids = {
+            let Some(ch) = host.channels().get(&channel) else {
+                return;
+            };
+            ch.groups.stays.may_open(now)
+        };
         if ids.is_empty() {
             return;
         }
         for ids in ids.chunks(MAX_PINS) {
-            self.load_messages(channel, ids.to_vec());
+            host.load_messages(channel, ids.to_vec());
         }
-        self.unsettled.keys_came(channel);
-        self.ask_deletions(channel);
+        host.unsettled_mut().keys_came(channel);
+        host.ask_deletions(channel);
     }
 }
 
@@ -1058,9 +1154,9 @@ mod tests {
                 r.e.keys_said(channel, (id, at), (device, by, 0), &kind);
             }
         }
-        let read = &r.e.told.tells.0[&(by, channel)];
+        let read = &r.e.groups.told.tells.0[&(by, channel)];
         assert_eq!(read.len(), 2 * TELLS);
-        assert_eq!(r.e.told.keys.len(), KEPT_OF_ONE);
+        assert_eq!(r.e.groups.told.keys.len(), KEPT_OF_ONE);
         // Not the same one twice, nor one with more keys than one tells.
         let mut read = Read::default();
         assert!(read.take(by, 1, 7, 0, TELLS) && !read.take(by, 1, 7, 0, TELLS));
@@ -1089,8 +1185,8 @@ mod tests {
             let id = (n as u64, 0);
             r.e.keys_said(channel, id, (device, other, 0), &kind);
         }
-        assert!(!r.e.told.tells.0.contains_key(&(other, channel)));
-        assert!(r.e.told.keys.iter().all(|k| k.from != other));
+        assert!(!r.e.groups.told.tells.0.contains_key(&(other, channel)));
+        assert!(r.e.groups.told.keys.iter().all(|k| k.from != other));
     }
 
     /// One of them was away as the first came, so that it read one more.
@@ -1188,7 +1284,10 @@ mod tests {
         let [there, later] = [&there, &later].map(|e| e.device.device_key());
         assert!(first.0 == second.0 && first.1 != second.1);
         let keys = [first, second, next];
-        let reach = r.e.reach(r.channel, keys.iter()).unwrap();
+        let reach =
+            r.e.groups
+                .reach(&GroupsView::new(&r.e), r.channel, keys.iter())
+                .unwrap();
         assert_eq!(reach[&first], only(&[there]));
         assert_eq!(
             (&reach[&second], &reach[&next]),
@@ -1197,7 +1296,7 @@ mod tests {
         // Nor does anybody get it by asking for it.
         let readers = r.e.current_readers(r.channel).unwrap();
         let now = at(1_000);
-        let telling = &mut r.e.channels.entry(r.channel).or_default().telling;
+        let telling = &mut r.e.channels.entry(r.channel).or_default().groups.telling;
         telling.tell(
             vec![first, second],
             1_000,
@@ -1228,7 +1327,9 @@ mod tests {
         }
         let key = stands_at(&mut r, 5, &[&there]);
         assert_eq!(
-            r.e.reach(r.channel, [key].iter()).unwrap()[&key],
+            r.e.groups
+                .reach(&GroupsView::new(&r.e), r.channel, [key].iter())
+                .unwrap()[&key],
             Some(Reach::All)
         );
         // The group goes with the side, and its keys stay.
@@ -1243,13 +1344,21 @@ mod tests {
         let is_in = |e: &Engine| now.devices.contains_key(&e.device.device_key());
         assert!(is_in(&there) && is_in(&new));
         stands_at(&mut r, 6, &[&there, &new]);
-        let stays = &r.e.channels[&r.channel].stays;
+        let stays = &r.e.channels[&r.channel].groups.stays;
         assert_eq!(
             stays.under(&id_of(&key)).unwrap().sequence,
             now.head.sequence
         );
-        assert_eq!(r.e.reach(r.channel, [key].iter()).unwrap()[&key], None);
-        assert_eq!(r.e.could_read(r.channel, 5), [].into());
+        assert_eq!(
+            r.e.groups
+                .reach(&GroupsView::new(&r.e), r.channel, [key].iter())
+                .unwrap()[&key],
+            None
+        );
+        assert_eq!(
+            r.e.groups.could_read(&GroupsView::new(&r.e), r.channel, 5),
+            [].into()
+        );
     }
 
     /// However long ago, and whatever this device's own clock says.
@@ -1277,7 +1386,7 @@ mod tests {
             let kind = pb::content::Kind::KeysWanted(wanted);
             let by = (member(), member(), 5);
             r.e.keys_said(r.channel, (1, clock - ago), by, &kind);
-            let due = r.e.channels[&r.channel].telling.due.keys();
+            let due = r.e.channels[&r.channel].groups.telling.due.keys();
             assert_eq!(due.collect::<Vec<_>>(), [&(epoch, key)]);
         }
     }

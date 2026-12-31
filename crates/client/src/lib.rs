@@ -10,7 +10,6 @@
 //! readable text channel in step with it, and seals and opens messages.
 //! The web app runs it in a worker; tests run it against a real server.
 
-mod apart;
 mod asking;
 mod behind;
 pub use behind::Unsure;
@@ -24,21 +23,18 @@ mod catch_up;
 mod failed;
 mod group_names;
 use group_names::{GroupNames, RETRY_MAX_MS as NAMES_RETRY_MAX_MS};
+mod groups;
 mod lacking;
 mod leaving;
 mod lost;
 mod messages;
-mod missing_keys;
-mod opened;
 mod outbox;
-mod place;
 mod presence;
 mod restore;
 mod restored;
 mod split;
 mod taken_over;
 mod telling;
-mod told_keys;
 mod trust;
 mod unanswered;
 
@@ -58,14 +54,13 @@ use telling::Telling;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use catch_up::Gossip;
+pub use groups::opened::{HOLDS_OPENED, Opening};
+use groups::place::{AloneWith, Anew, Looked, OutAt, Outside, Restarts, Rounds, Seek, Started};
+pub use groups::place::{Awaits, Place};
+use groups::{apart, missing_keys, opened, told_keys};
 pub use lacking::{Again, MissingChange, WentOn};
 pub use messages::moderation::{Report, Reported};
-use missing_keys::{Answered, LateAnswers, MissingKeys};
 pub use moose_core::gossip::Trust;
-use opened::Openings;
-pub use opened::{HOLDS_OPENED, Opening};
-use place::{AloneWith, Anew, Looked, OutAt, Outside, Restarts, Rounds, Seek, Started};
-pub use place::{Awaits, Place};
 pub use restored::Restored;
 use restored::Restoring;
 pub use taken_over::{LeftOpen, StillThere, Takes, Taking, WayIn};
@@ -84,8 +79,8 @@ use moose_core::permissions::Permissions;
 use moose_core::tokens::Class;
 use moose_e2ee::encryption::{
     Assignment, AssignmentChange, Device, EncryptionError, Group, GroupMode, Head, HeldKey,
-    KeyringSecret, LeavingChannel, Opened, ReaderTracker, Readers, WelcomedNamesKeys, commit_frame,
-    group_id, parse_group_id,
+    LeavingChannel, Opened, ReaderTracker, Readers, WelcomedNamesKeys, commit_frame, group_id,
+    parse_group_id,
 };
 use moose_proto::COMMIT_PART_BYTES;
 use moose_proto::Message as _;
@@ -1853,9 +1848,9 @@ struct Channel {
     /// change, or those of a group too large for this device to start
     /// again ([`Engine::taken_out`]), kept until a group holds this device.
     kept_keys: Vec<HeldKey>,
-    /// Where this device stood, which others may not have.
-    stays: apart::Stays,
-    telling: told_keys::Telling,
+    /// This channel's place in its group, the keys it lacks and what it
+    /// waits for.
+    groups: groups::ChannelGroups,
     /// `kept_keys` came from before a key change or from a large group: they
     /// open history, but don't make this device start a group of its own,
     /// since the members add it as they would any new device.
@@ -1872,21 +1867,6 @@ struct Channel {
     /// The longest run of rows read that show nothing: from below the first
     /// id down to the second.
     empty: Option<(u64, u64)>,
-    /// The secrets that open the answers to this device's keyring
-    /// requests on this connection, at most [`missing_keys::SAVED_UP`]: an
-    /// answer to an earlier request may come after a later one is made.
-    keyring: Vec<KeyringSecret>,
-    /// What it lacks keys for, and the asking.
-    missing: MissingKeys,
-    /// What the app was told it waits for ([`Event::Awaits`]).
-    awaits: Option<Awaits>,
-    /// Whether the app was told so ([`Event::LacksKeys`]).
-    lacks_told: bool,
-    /// Keyring requests this device claimed on this connection, so one
-    /// seen again in history isn't answered twice.
-    keyring_claimed: BTreeSet<u64>,
-    /// Requests this device may still answer later.
-    late_answers: LateAnswers,
     /// Messages that arrived before the group could open them.
     early: Vec<pb::StoredMessage>,
     /// Messages that came after a change they were written before, to be read
@@ -1904,11 +1884,6 @@ struct Channel {
     written_at: u64,
     /// The last text the server refused, for which the log was fetched.
     refused: Option<Vec<u8>>,
-    /// What the person was last told keeps this device out of it.
-    place: Place,
-    /// How long this device was out of it, up to the end of the last
-    /// connection ([`Outside`]).
-    out_ms: u64,
     /// Message ids already shown.
     seen: BTreeSet<u64>,
     /// The ids of the messages opened ([`Opened::body_id`]), each with the
@@ -2197,9 +2172,6 @@ pub struct Engine {
     offered_fork: Option<[u8; 32]>,
     gossip: Gossip,
     restoring: Restoring,
-    /// The requests for keys this device answered lately, by who asked.
-    answered: Answered,
-    told: told_keys::Told,
     attestations: Attestations,
     away: AwayAnswers,
     /// The round trips the member devices shared, to place the hub by.
@@ -2213,7 +2185,7 @@ pub struct Engine {
     hub_clears: bool,
     max_file: u64,
     door: String,
-    openings: Box<Openings>,
+    groups: groups::Groups,
     statuses: Box<Statuses>,
     server_clock: ServerClock,
     /// How each request under way through the home is dated.
@@ -2423,8 +2395,6 @@ impl Engine {
             offered_fork: None,
             gossip: Gossip::default(),
             restoring: Restoring::default(),
-            answered: Answered::default(),
-            told: told_keys::Told::default(),
             attestations: Attestations::default(),
             away: AwayAnswers::default(),
             measured: presence::Measured::default(),
@@ -2432,7 +2402,7 @@ impl Engine {
             hub_clears: false,
             max_file: 0,
             door: String::new(),
-            openings: Box::default(),
+            groups: Default::default(),
             statuses: Box::default(),
             server_clock: ServerClock::default(),
             relay_dated: BTreeMap::new(),
@@ -3435,7 +3405,7 @@ impl Engine {
                 .collect(),
             ..Default::default()
         };
-        self.openings.save(&mut state);
+        self.groups.save(&mut state);
         self.away.save(&mut state);
         self.save_unsettled(&mut state);
         state.last_sent = self.outbox.save(self.server_clock.at(self.now));
@@ -3492,7 +3462,7 @@ impl Engine {
             ..Default::default()
         };
         let outbox = outbox::Outbox::restored(std::mem::take(&mut state.last_sent));
-        let openings = Openings::restored(&state);
+        let groups = groups::Groups::restored(&state);
         let away = AwayAnswers::restored(&state);
         let seed = |bytes: &[u8]| -> Result<SigningKey, ClientError> {
             let seed: [u8; 32] = bytes.try_into().map_err(|_| ClientError::Malformed)?;
@@ -3540,14 +3510,16 @@ impl Engine {
             .device
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
         engine.statuses.introduced = state.introduced;
-        *engine.openings = openings;
+        engine.groups = groups;
         engine.away = away;
-        engine.openings.replay();
+        engine.groups.replay_openings();
         for entry in &state.log {
             let _ = engine.take_entry(entry);
         }
         let me = engine.identity();
-        (engine.openings).replayed(engine.community.as_ref(), &me);
+        engine
+            .groups
+            .replayed_openings(engine.community.as_ref(), &me);
         // Restore the remaining state against the replayed community.
         engine.fetching_entries = false;
         engine.statuses_were_seen(&state.statuses_seen);
@@ -3751,13 +3723,15 @@ impl Engine {
             } else {
                 (keys, g.inherited, g.left_out)
             };
+            let mut channel_groups = groups::ChannelGroups::default();
+            channel_groups.set_out_ms(g.waited_seconds.saturating_mul(1000));
             engine.channels.insert(
                 g.channel,
                 Channel {
                     kept_keys,
                     inherited,
                     left_out,
-                    out_ms: g.waited_seconds.saturating_mul(1000),
+                    groups: channel_groups,
                     outbox: { g.queued.into_iter() }
                         .map(|q| {
                             let send_id = q
@@ -4390,12 +4364,7 @@ impl Engine {
             channel
                 .outbox
                 .retain(|o| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_)));
-            channel.keyring.clear();
-            channel.missing.reconnected();
-            channel.stays.disconnected();
-            channel.telling.interrupted();
-            channel.keyring_claimed.clear();
-            channel.late_answers = LateAnswers::default();
+            channel.groups.disconnected();
         }
         self.unsettled.disconnected();
     }
@@ -6932,7 +6901,7 @@ impl Engine {
             (Pending::ControlRows { channel }, Reply::Messages(m)) => {
                 let ch = self.channels.entry(channel).or_default();
                 let more = m.messages.len() >= BACK_PAGE as usize;
-                ch.stays.rows_read(&m.messages, more);
+                ch.groups.stays_rows_read(&m.messages, more);
                 self.read_page(channel, m.messages);
             }
             (
@@ -6984,7 +6953,7 @@ impl Engine {
                 Reply::Ok(_),
             ) => {
                 let ch = self.channels.entry(channel).or_default();
-                ch.late_answers.drop_request(message);
+                ch.groups.late_answers_drop_request(message);
                 ch.outbox.push_back(Outgoing::Control(*answer));
                 self.sync_channel(channel);
             }
@@ -7387,16 +7356,16 @@ impl Engine {
                 let ch = self.channels.entry(channel).or_default();
                 let taken = code == ErrorCode::AlreadyDone;
                 if taken && unclaimed {
-                    ch.late_answers.drop_request(message);
+                    ch.groups.late_answers_drop_request(message);
                     ch.outbox.push_back(Outgoing::Control(*answer));
                     self.sync_channel(channel);
                 } else {
                     if taken {
-                        ch.late_answers.refused(message, self.now_ms);
+                        ch.groups.late_answers_refused(message, self.now_ms);
                     } else {
-                        ch.late_answers.drop_request(message);
+                        ch.groups.late_answers_drop_request(message);
                     }
-                    self.answered.take_back(&asker, channel);
+                    self.groups.answered_take_back(&asker, channel);
                 }
             }
             Pending::Claim { slot, device } => {
@@ -8820,7 +8789,7 @@ impl Engine {
             return self.all_outside_ended();
         }
         self.removed = false;
-        self.openings.start(head);
+        self.groups.start_openings(head);
         self.carry_lost_branch();
         self.looks_for_given();
         self.settling_starts();
@@ -9253,7 +9222,7 @@ impl Engine {
             });
             self.deletion_landed(channel, id);
             if let Some(ch) = self.channels.get_mut(&channel) {
-                ch.missing.done_with(id);
+                ch.groups.missing_done_with(id);
             }
             self.events.push(Event::MessageDeleted { channel, id });
         }
@@ -11788,12 +11757,12 @@ impl Engine {
         self.tracker = ReaderTracker::with_history();
         self.assignment = Assignment::new(mode);
         self.group_names.reset_checkpoint();
-        self.openings.replay();
+        self.groups.replay_openings();
         for entry in &log {
             let _ = self.take_entry(entry);
         }
         let me = self.identity();
-        self.openings.replayed(self.community.as_ref(), &me);
+        self.groups.replayed_openings(self.community.as_ref(), &me);
         self.events.truncate(events);
         Ok(())
     }
@@ -11847,7 +11816,7 @@ impl Engine {
         };
         let mut unopened = apart::Unopened::of(group, &m);
         if let Some(text) = &mut unopened {
-            text.key = self.told.find(channel, text);
+            text.key = self.groups.told_find(channel, text);
         }
         let opened = match group.open_live(&m.envelope, newest) {
             Ok(opened) => Ok(opened),
@@ -11865,9 +11834,9 @@ impl Engine {
                     ch.seen.insert(m.id);
                     return;
                 }
-                ch.missing.note(m.id, e, false);
+                ch.groups.missing_note(m.id, e, false);
                 if let Some(text) = unopened {
-                    ch.stays.unopened(m.id, text, true);
+                    ch.groups.stays_unopened(m.id, text, true);
                     self.open_with_told(channel);
                 }
                 return self.ask_keyring(channel, false, None, BTreeSet::new());
@@ -11882,9 +11851,9 @@ impl Engine {
                     && may_lack_key(group, channel, &m) =>
             {
                 let from = group.vouchers(channel, m.epoch);
-                ch.missing.note(m.id, m.epoch, true);
+                ch.groups.missing_note(m.id, m.epoch, true);
                 if let Some(text) = unopened {
-                    ch.stays.unopened(m.id, text, true);
+                    ch.groups.stays_unopened(m.id, text, true);
                     self.open_with_told(channel);
                 }
                 return self.ask_keyring(channel, false, Some(m.epoch), from);
@@ -11927,7 +11896,7 @@ impl Engine {
             Ok(opened) => {
                 ch.seen.insert(m.id);
                 if m.control {
-                    ch.stays.row_came(m.id);
+                    ch.groups.stays_row_came(m.id);
                 }
                 self.unsettled
                     .read(&m, Some(&opened), &self.keys.identity.public(), &self.log);
@@ -11991,11 +11960,11 @@ impl Engine {
                 ch.deletions_caught_up &= !m.deletion;
                 // Somebody may tell the key it is marked with, and the history has
                 // it where there is no more room for it.
-                let keeps = |text| ch.stays.unopened(m.id, text, may_read_history);
+                let keeps = |text| ch.groups.stays_unopened(m.id, text, may_read_history);
                 if unopened.is_some_and(keeps) {
                     let now = self.now_in(channel);
                     let ch = self.channels.entry(channel).or_default();
-                    ch.stays.ask_soon(now);
+                    ch.groups.stays_ask_soon(now);
                     self.open_with_told(channel);
                 } else {
                     ch.seen.insert(m.id);
@@ -12067,26 +12036,26 @@ impl Engine {
             return;
         };
         if let Some(pb::content::Kind::KeyringDelivery(d)) = &opened.content.kind {
-            ch.late_answers.answered(d, &opened.identity);
+            ch.groups.late_answers_answered(d, &opened.identity);
         }
         match &opened.content.kind {
             Some(pb::content::Kind::KeyringRequest(_))
-                if opened.device != mine && !let_in && !ch.keyring_claimed.contains(&id) =>
+                if opened.device != mine && !let_in && !ch.groups.keyring_claimed(id) =>
             {
                 // Not entitled, behind the log, or named as a member whose
                 // keys failed: another reader answers, or the requester
                 // asks again later.
                 if let Ok(answer) = self.device.answer_keyring(group, opened, &readers, newest) {
-                    ch.keyring_claimed.insert(id);
+                    ch.groups.claim_keyring(id);
                     let unclaimed = self.device.answers_claimed_request(opened, &readers);
                     let reading = |m: &&PublicKey| readers.history.contains(*m);
                     let among = readers.devices.values().filter(reading).count();
-                    ch.late_answers.keep(id, opened, among);
+                    ch.groups.late_answers_keep(id, opened, among);
                     let (asker, now) = (opened.identity, self.now_ms);
                     if asker != self.keys.identity.public()
-                        && let Err(at) = self.answered.count(asker, channel, now)
+                        && let Err(at) = self.groups.answered_count(asker, channel, now)
                     {
-                        return ch.late_answers.put_off(id, at);
+                        return ch.groups.late_answers_put_off(id, at);
                     }
                     self.request(
                         Pending::KeyringClaim {
@@ -12107,16 +12076,21 @@ impl Engine {
                 // One addressed to this device that can't be used brought no
                 // key: others take whoever sent it to have answered. An
                 // answer to a request forgotten says nothing of anybody.
-                let Some(i) = ch.keyring.iter().position(|s| s.asked_for(d)) else {
+                let Some(i) = ch.groups.keyring_position(d) else {
                     return;
                 };
-                let newest_request = i + 1 == ch.keyring.len();
+                let newest_request = i + 1 == ch.groups.keyring_len();
                 let taken = self
                     .device
-                    .accept_keyring_page(group, &ch.keyring[i], opened, &readers)
+                    .accept_keyring_page(
+                        group,
+                        ch.groups.keyring_at(i).expect("seen above"),
+                        opened,
+                        &readers,
+                    )
                     .unwrap_or_default();
-                ch.missing
-                    .answered(opened.identity, newest_request, &taken, group, channel);
+                ch.groups
+                    .missing_answered(opened.identity, newest_request, &taken, group, channel);
                 if taken.added == 0 {
                     // Whoever answered lacks what was asked for.
                     if newest_request {
@@ -12138,8 +12112,10 @@ impl Engine {
         let Some(group) = slot.and_then(|s| s.group.as_ref()) else {
             return;
         };
-        let missing = self.channels.get(&channel).map(|ch| &ch.missing);
-        let opens = missing.map_or_else(Vec::new, |m| m.may_open(group, channel));
+        let opens = self
+            .channels
+            .get(&channel)
+            .map_or_else(Vec::new, |ch| ch.groups.missing_may_open(group, channel));
         for ids in opens.chunks(MAX_PINS) {
             self.load_messages(channel, ids.to_vec());
         }
@@ -12410,8 +12386,8 @@ impl Engine {
             }
             let mut marked = apart::Unopened::of(group, &m);
             if let Some(text) = &mut marked {
-                text.key = match ch.stays.key_of(m.id) {
-                    apart::TextKey::Unknown => self.told.find(channel, text),
+                text.key = match ch.groups.stays_key_of(m.id) {
+                    apart::TextKey::Unknown => self.groups.told_find(channel, text),
                     known => known,
                 };
             }
@@ -12421,7 +12397,7 @@ impl Engine {
                 Some(told @ &mut apart::TextKey::Told(key, from)) => {
                     let opened = group.open_told(&m.envelope, m.epoch, &key, from);
                     if opened.is_ok() && group.holds_key(channel, m.epoch, &key) {
-                        self.told.done_with(channel, m.epoch, &key);
+                        self.groups.told_done_with(channel, m.epoch, &key);
                     }
                     if matches!(opened, Err(EncryptionError::BadMessage)) {
                         // No other key opens what is marked with this one.
@@ -12432,14 +12408,14 @@ impl Engine {
                 _ => group.open_history(&m.envelope, m.epoch),
             };
             match marked {
-                Some(text) if opened.is_err() => _ = ch.stays.unopened(m.id, text, reads),
-                _ => ch.stays.done_with(m.id),
+                Some(text) if opened.is_err() => _ = ch.groups.stays_unopened(m.id, text, reads),
+                _ => ch.groups.stays_done_with(m.id),
             }
             let o = match opened {
                 // Sealed in another channel of the same group: the server
                 // moved it.
                 Ok(o) if o.channel != channel || !sent_by_member(community, &o, m.server_time) => {
-                    ch.missing.done_with(m.id);
+                    ch.groups.missing_done_with(m.id);
                     continue;
                 }
                 Ok(o) => o,
@@ -12452,7 +12428,7 @@ impl Engine {
                         missing_older = true;
                     }
                     if !m.pins && now_epoch.is_some_and(|now| epoch < now) {
-                        ch.missing.note(m.id, epoch, false);
+                        ch.groups.missing_note(m.id, epoch, false);
                     }
                     unopened = true;
                     shown += 1;
@@ -12466,11 +12442,11 @@ impl Engine {
                         wrong_key = wrong_key.max(Some(m.epoch));
                         failed_from.extend(group.vouchers(channel, m.epoch));
                         if !m.pins {
-                            ch.missing.note(m.id, m.epoch, true);
+                            ch.groups.missing_note(m.id, m.epoch, true);
                         }
                     } else {
                         // No key a keyring brings opens it.
-                        ch.missing.done_with(m.id);
+                        ch.groups.missing_done_with(m.id);
                     }
                     unopened = true;
                     shown += 1;
@@ -12484,7 +12460,7 @@ impl Engine {
                 }
             };
             ch.seen.insert(m.id);
-            ch.missing.opened(m.id, self.now_ms);
+            ch.groups.missing_opened(m.id, self.now_ms);
             self.unsettled.read(&m, Some(&o), &own, &self.log);
             let opening = FirstOpening::of(&o, m.id, stay);
             if !first_opening(ch, &mut self.opened_recent, channel, o.body_id, opening) {
@@ -12553,7 +12529,7 @@ impl Engine {
         }
         let now = self.now_in(channel);
         let ch = self.channels.entry(channel).or_default();
-        ch.stays.ask_soon(now);
+        ch.groups.stays_ask_soon(now);
         self.ask_keyring(channel, missing_older, wrong_key, failed_from);
         PageRead {
             pins_counted,
@@ -16179,7 +16155,7 @@ mod tests {
         e.slots.get_mut(&channel).unwrap().unordered = false;
         // The key a member offered for it is a wrong one.
         e.arrived(text(4, 3), true);
-        assert!(e.channels[&channel].missing.remembers(4));
+        assert!(e.channels[&channel].groups.missing_remembers(4));
         assert!(e.events.is_empty(), "{:?}", e.events);
 
         // Nothing to come opens these: the group has been there, and no

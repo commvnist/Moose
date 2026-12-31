@@ -8,7 +8,10 @@ use moose_core::permissions::Permissions;
 use moose_e2ee::encryption::{Group, KeyringTaken, MAX_EPOCHS_ASKED};
 
 use crate::outbox::sealed::random_below;
-use crate::{BTreeMap, BTreeSet, Engine, Event, Id, MAX_PINS, Opened, Outgoing, PublicKey, pb};
+use crate::{BTreeMap, BTreeSet, Event, Id, MAX_PINS, Opened, Outgoing, PublicKey, pb};
+
+use super::Groups;
+use super::host::{GroupsHost, GroupsView};
 
 /// Messages remembered per channel; past this the oldest are forgotten
 /// (reading back to them finds them again).
@@ -542,13 +545,13 @@ impl LateAnswers {
     }
 }
 
-impl Engine {
+impl Groups {
     /// Whether this member may read `channel`'s history in the log as
     /// replayed so far.
-    pub(crate) fn reads_history(&self, channel: Id) -> bool {
-        let me = self.identity();
-        self.community.as_ref().is_some_and(|c| {
-            c.channel_permissions(&me, channel, self.now)
+    pub(super) fn reads_history(&self, view: &GroupsView<'_>, channel: Id) -> bool {
+        let me = view.identity();
+        view.community().is_some_and(|c| {
+            c.channel_permissions(&me, channel, view.now())
                 .contains(Permissions::READ_MESSAGE_HISTORY)
         })
     }
@@ -558,193 +561,231 @@ impl Engine {
     /// up to epoch `wrong_key`, whose keys from the members `failed_from`
     /// opened nothing; and those of the messages in [`MissingKeys`]. One
     /// request is out at a time.
-    pub(crate) fn ask_keyring(
+    pub(super) fn ask_keyring(
         &mut self,
+        host: &mut GroupsHost<'_>,
         channel: Id,
         missing_older: bool,
         wrong_key: Option<u64>,
         failed_from: BTreeSet<PublicKey>,
     ) {
         // A replica takes no request: they are made anew at the hub.
-        if self.is_reading() || !self.reads_history(channel) {
+        if host.is_reading() || !self.reads_history(&host.view(), channel) {
             return;
         }
-        let now = self.now_ms;
-        let Some(group) = self
-            .slot_of(channel)
-            .and_then(|slot| self.slots.get(&slot))
-            .and_then(|s| s.group.as_ref())
-        else {
-            return;
-        };
-        let ch = self.channels.entry(channel).or_default();
+        let now = host.now_ms();
         let reasons = Reasons {
             missing_older,
             wrong_key,
             failed_from,
         };
-        let me = self.device.device_key();
-        let ask = match ch.missing.ask(now, group, channel, reasons, me) {
+        let me = host.device().device_key();
+        let Some(slot) = host.slot_of(channel) else {
+            return;
+        };
+        let ask = {
+            let (channels, slots) = host.channels_mut_and_slots();
+            let Some(group) = slots.get(&slot).and_then(|s| s.group.as_ref()) else {
+                return;
+            };
+            let ch = channels.entry(channel).or_default();
+            ch.groups.missing.ask(now, group, channel, reasons, me)
+        };
+        let ask = match ask {
             Ok(ask) => ask,
             Err(told) => {
                 if told {
-                    self.fail(Some(channel), IN_VAIN);
+                    host.fail(Some(channel), IN_VAIN);
                 }
                 return;
             }
         };
         let not_from: Vec<_> = ask.not_from.into_iter().collect();
-        self.ask_for_keyring(channel, ask.below, &ask.epochs, &not_from, false);
+        self.ask_for_keyring(host, channel, ask.below, &ask.epochs, &not_from, false);
     }
 
     /// The hub answered a request for the messages `ids` with those that
     /// `came`: no key is waited for to open one it no longer has.
-    pub(crate) fn no_longer_there(&mut self, channel: Id, ids: &[u64], came: &pb::Messages) {
+    pub(super) fn no_longer_there(
+        &mut self,
+        host: &mut GroupsHost<'_>,
+        channel: Id,
+        ids: &[u64],
+        came: &pb::Messages,
+    ) {
         // A copy may only be behind.
-        if self.is_reading() {
+        if host.is_reading() {
             return;
         }
-        let Some(ch) = self.channels.get_mut(&channel) else {
+        let Some(ch) = host.channels_mut().get_mut(&channel) else {
             return;
         };
         let shown = |m: &&pb::StoredMessage| m.deleted_hash.is_empty();
         let there: BTreeSet<u64> = (came.messages.iter().filter(shown).map(|m| m.id)).collect();
         for id in ids.iter().filter(|id| !there.contains(id)) {
-            ch.missing.done_with(*id);
-            ch.stays.done_with(*id);
+            ch.groups.missing.done_with(*id);
+            ch.groups.stays.done_with(*id);
         }
     }
 
     /// Asks `channel`'s readers but `not_from` for its keys of `epochs` and
     /// those below `below`, or for the newest; or (`for_names`) for the names
     /// keys that come with them.
-    pub(crate) fn ask_for_keyring(
+    pub(super) fn ask_for_keyring(
         &mut self,
+        host: &mut GroupsHost<'_>,
         channel: Id,
         below: Option<u64>,
         epochs: &[u64],
         not_from: &[PublicKey],
         for_names: bool,
     ) {
-        let (secret, mut request) = self.device.keyring_request_for(below, epochs, not_from);
+        let (secret, mut request) = host.device().keyring_request_for(below, epochs, not_from);
         if let Some(pb::content::Kind::KeyringRequest(r)) = &mut request.kind {
             r.for_names = for_names;
         }
-        let ch = self.channels.entry(channel).or_default();
-        if ch.keyring.len() == SAVED_UP {
-            ch.keyring.remove(0);
+        let ch = host.channels_mut().entry(channel).or_default();
+        if ch.groups.keyring.len() == SAVED_UP {
+            ch.groups.keyring.remove(0);
         }
-        ch.keyring.push(secret);
+        ch.groups.keyring.push(secret);
         ch.outbox.push_back(Outgoing::Control(request));
-        self.sync_channel(channel);
+        host.sync_channel(self, channel);
     }
 
     /// Tells the app of each channel where messages began or ceased to wait
     /// for keys. Where this member may not read history, nobody sends those,
     /// so it is never told to wait.
-    pub(crate) fn tell_lacking(&mut self) {
-        let differs = |(&channel, ch): (&Id, &crate::Channel)| {
-            let lacks = ch.missing.lacks_any() && self.reads_history(channel);
-            (lacks != ch.lacks_told).then_some((channel, lacks))
+    pub(super) fn tell_lacking(&mut self, host: &mut GroupsHost<'_>) {
+        let changed: Vec<(Id, bool)> = {
+            let channels = host.channels();
+            channels
+                .iter()
+                .filter_map(|(&channel, ch)| {
+                    let lacks =
+                        ch.groups.missing.lacks_any() && self.reads_history(&host.view(), channel);
+                    (lacks != ch.groups.lacks_told).then_some((channel, lacks))
+                })
+                .collect()
         };
-        let changed: Vec<(Id, bool)> = self.channels.iter().filter_map(differs).collect();
         for (channel, lacks) in changed {
-            let ch = self.channels.entry(channel).or_default();
-            ch.lacks_told = lacks;
+            let first = host.now_ms() + SILENCE_MS;
+            let ch = host.channels_mut().entry(channel).or_default();
+            ch.groups.lacks_told = lacks;
             if lacks {
-                let first = self.now_ms + SILENCE_MS;
-                ch.missing.look_at.get_or_insert(first);
+                ch.groups.missing.look_at.get_or_insert(first);
             }
-            self.events.push(Event::LacksKeys { channel, lacks });
+            host.event(Event::LacksKeys { channel, lacks });
         }
     }
 
-    pub(crate) fn missing_keys_wakeup(&self) -> Option<u64> {
-        let all = self.channels.values().filter(|c| c.ready);
-        let reads = self.is_reading();
+    pub(super) fn missing_keys_wakeup(&self, view: &GroupsView<'_>) -> Option<u64> {
+        let all = view.channels().values().filter(|c| c.ready);
+        let reads = view.is_reading();
         let look_at = |c: &crate::Channel| {
-            let looks = !reads && !c.missing.messages.is_empty();
-            c.missing.look_at.filter(|_| looks)
+            let looks = !reads && !c.groups.missing.messages.is_empty();
+            c.groups.missing.look_at.filter(|_| looks)
         };
-        all.flat_map(|c| [c.missing.ask_at, look_at(c), c.late_answers.next()])
-            .flatten()
-            .min()
+        all.flat_map(|c| {
+            [
+                c.groups.missing.ask_at,
+                look_at(c),
+                c.groups.late_answers.next(),
+            ]
+        })
+        .flatten()
+        .min()
     }
 
     /// Answers the requests nobody else answered in time, if this device
     /// still may.
-    fn answer_late(&mut self) {
-        let now = self.now_ms;
+    fn answer_late(&mut self, host: &mut GroupsHost<'_>) {
+        let now = host.now_ms();
         let mut due = Vec::new();
-        for (&channel, ch) in self.channels.iter_mut().filter(|(_, c)| c.ready) {
-            due.extend(
-                ch.late_answers
-                    .take_due(now)
-                    .into_iter()
-                    .map(|r| (channel, r)),
-            );
-        }
-        for (channel, mut late) in due {
-            let Some(slot) = self.slot_of(channel) else {
-                continue;
-            };
-            let newest = self.slot_newest(slot);
-            let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
-            let (Some(group), Some(readers)) = (group, self.current_readers(channel)) else {
-                continue;
-            };
-            let request = &late.request;
-            if self.gets_no_keys(channel, &request.identity) {
-                continue;
+        {
+            let channels = host.channels_mut();
+            for (&channel, ch) in channels.iter_mut().filter(|(_, c)| c.ready) {
+                due.extend(
+                    ch.groups
+                        .late_answers
+                        .take_due(now)
+                        .into_iter()
+                        .map(|r| (channel, r)),
+                );
             }
-            if let Ok(answer) = self.device.answer_keyring(group, request, &readers, newest) {
+        }
+        let mine = host.keys().identity.public();
+        for (channel, mut late) in due {
+            let Some(slot) = host.slot_of(channel) else {
+                continue;
+            };
+            let newest = host.slot_newest(slot);
+            let request = &late.request;
+            let answer = {
+                let group = host.slots().get(&slot).and_then(|s| s.group.as_ref());
+                let (Some(group), Some(readers)) = (group, host.current_readers(channel)) else {
+                    continue;
+                };
+                if self.gets_no_keys(&host.view(), channel, &request.identity) {
+                    continue;
+                }
+                host.device()
+                    .answer_keyring(group, request, &readers, newest)
+                    .ok()
+            };
+            if let Some(answer) = answer {
                 let asker = request.identity;
-                let ch = self.channels.entry(channel).or_default();
-                if asker != self.keys.identity.public()
+                if asker != mine
                     && let Err(at) = self.answered.count(asker, channel, now)
                 {
                     late.at = Some(at);
-                    ch.late_answers.0.push(late);
+                    let ch = host.channels_mut().entry(channel).or_default();
+                    ch.groups.late_answers.0.push(late);
                     continue;
                 }
+                let ch = host.channels_mut().entry(channel).or_default();
                 ch.outbox.push_back(Outgoing::Control(answer));
-                self.sync_channel(channel);
+                host.sync_channel(self, channel);
             }
         }
     }
 
-    pub(crate) fn missing_keys_tick(&mut self) {
-        self.answer_late();
-        let now = self.now_ms;
-        let due: Vec<Id> = self
-            .channels
-            .iter()
-            .filter(|(_, c)| c.ready && c.missing.ask_at.is_some_and(|at| now >= at))
-            .map(|(&channel, _)| channel)
-            .collect();
+    pub(super) fn missing_keys_tick(&mut self, host: &mut GroupsHost<'_>) {
+        self.answer_late(host);
+        let now = host.now_ms();
+        let due: Vec<Id> = {
+            let channels = host.channels();
+            channels
+                .iter()
+                .filter(|(_, c)| c.ready && c.groups.missing.ask_at.is_some_and(|at| now >= at))
+                .map(|(&channel, _)| channel)
+                .collect()
+        };
         for channel in due {
-            if let Some(ch) = self.channels.get_mut(&channel) {
-                ch.missing.ask_at = None;
+            if let Some(ch) = host.channels_mut().get_mut(&channel) {
+                ch.groups.missing.ask_at = None;
             }
-            self.ask_keyring(channel, false, None, BTreeSet::new());
+            self.ask_keyring(host, channel, false, None, BTreeSet::new());
         }
-        self.look_for_messages();
+        self.look_for_messages(host);
     }
 
     /// Looks whether the server still has the messages that wait for a key.
-    fn look_for_messages(&mut self) {
+    fn look_for_messages(&mut self, host: &mut GroupsHost<'_>) {
         // A copy may only be behind.
-        if self.is_reading() || !self.signed_in {
+        if host.is_reading() || !host.signed_in() {
             return;
         }
-        let now = self.now_ms;
-        let ready = self.channels.iter_mut().filter(|(_, c)| c.ready);
-        let due: Vec<(Id, Vec<u64>)> = ready
-            .map(|(&channel, c)| (channel, c.missing.look(now)))
-            .collect();
+        let now = host.now_ms();
+        let due: Vec<(Id, Vec<u64>)> = {
+            let ready = host.channels_mut().iter_mut().filter(|(_, c)| c.ready);
+            ready
+                .map(|(&channel, c)| (channel, c.groups.missing.look(now)))
+                .collect()
+        };
         for (channel, all) in due {
             for ids in all.chunks(MAX_PINS) {
-                self.load_messages(channel, ids.to_vec());
+                host.load_messages(channel, ids.to_vec());
             }
         }
     }
@@ -1025,7 +1066,7 @@ mod tests {
         e.signed_in = true;
         let ch = e.channels.entry(7).or_default();
         ch.ready = true;
-        let late = &mut ch.late_answers;
+        let late = &mut ch.groups.late_answers;
         late.keep(3, &request, 9);
         assert_eq!(late.next(), None);
         late.refused(3, 1_000);
@@ -1034,7 +1075,7 @@ mod tests {
         let at = late.next().expect("answered late");
         assert!((1_000..=1_000 + LATE_ANSWER_MS).contains(&at));
         assert_eq!(e.missing_keys_wakeup(), Some(at));
-        let late = &mut e.channels.get_mut(&7).unwrap().late_answers;
+        let late = &mut e.channels.get_mut(&7).unwrap().groups.late_answers;
         late.answered(&answer, &other);
         assert_eq!(late.next(), None);
         // Another's answer may come before the server's word on the claim.

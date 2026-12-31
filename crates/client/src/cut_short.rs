@@ -444,7 +444,7 @@ fn a_message_the_server_no_longer_has_waits_for_no_key() {
     let general = r.channel;
     let ch = r.e.channels.entry(general).or_default();
     for id in [4, 5, 6] {
-        ch.missing.note(id, 1, false);
+        ch.groups.missing_note(id, 1, false);
     }
     let lacks = |r: &mut Read| {
         r.e.tell_lacking();
@@ -475,7 +475,7 @@ fn a_message_the_server_no_longer_has_waits_for_no_key() {
         );
     };
     answer(&mut r, vec![4, 5], &[4]);
-    let held = |r: &Read, id| r.e.channels[&general].missing.remembers(id);
+    let held = |r: &Read, id| r.e.channels[&general].groups.missing_remembers(id);
     assert!(held(&r, 4) && !held(&r, 5) && held(&r, 6));
     assert_eq!(lacks(&mut r), None);
     // Deleted by a moderator.
@@ -497,7 +497,7 @@ fn what_waits_for_a_key_is_looked_for_though_none_is_asked_for() {
     let (general, now) = (r.channel, r.e.now_ms);
     let ch = r.e.channels.entry(general).or_default();
     ch.ready = true;
-    ch.missing.note(4, 1, false);
+    ch.groups.missing_note(4, 1, false);
     r.e.take();
     r.requests();
     r.e.tick(now + 4 * 60_000);
@@ -516,7 +516,7 @@ fn what_waits_for_a_key_is_looked_for_though_none_is_asked_for() {
         |p| matches!(p, Pending::History { .. }),
         Reply::Messages(pb::Messages::default()),
     );
-    assert!(!r.e.channels[&general].missing.remembers(4));
+    assert!(!r.e.channels[&general].groups.missing_remembers(4));
     assert_eq!(r.e.missing_keys_wakeup(), None);
 }
 
