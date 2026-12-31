@@ -64,7 +64,7 @@ impl Engine {
         let statuses = std::mem::take(&mut ready.statuses);
         self.statuses_ready(statuses, ready.hidden);
         if self.session.signed_in_only() {
-            self.events.push(Event::SignedIn { member: false });
+            self.out.tell(Event::SignedIn { member: false });
             return;
         }
         if let Some(side) = ready.superseded.take()
@@ -213,7 +213,7 @@ impl Engine {
         }
         self.set_member(ready.member);
         self.tell_restored();
-        self.events.push(Event::SignedIn {
+        self.out.tell(Event::SignedIn {
             member: ready.member,
         });
         if ready.member {
@@ -237,10 +237,10 @@ impl Engine {
             Intent::Start { kind, name, .. } if ready.needs_founding => {
                 self.found(name, Some(kind.into()), String::new());
             }
-            Intent::Found { .. } => self.events.push(Event::AdmissionRefused {
+            Intent::Found { .. } => self.out.tell(Event::AdmissionRefused {
                 message: "This server is already set up. Ask its owner for an invite.".into(),
             }),
-            Intent::Start { .. } => self.events.push(Event::AdmissionRefused {
+            Intent::Start { .. } => self.out.tell(Event::AdmissionRefused {
                 message: "This conversation was already set up.".into(),
             }),
             Intent::Join { .. } | Intent::Rotate { .. } => {

@@ -287,7 +287,7 @@ impl Engine {
         for channel in shown {
             engine.groups.channels.entry(channel).or_default();
         }
-        engine.events.clear();
+        engine.out.drop_events();
         let mut outbox = outbox;
         for (channel, queue) in std::mem::take(&mut engine.outbox.queues) {
             outbox.queues.entry(channel).or_insert(queue);

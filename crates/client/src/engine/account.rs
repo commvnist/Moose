@@ -258,7 +258,7 @@ impl Engine {
         }
         if self.wrong_root(&head.root_hash) {
             self.mark_wrong_community();
-            return self.events.push(Event::AdmissionRefused {
+            return self.out.tell(Event::AdmissionRefused {
                 message: WRONG_COMMUNITY.into(),
             });
         }
@@ -614,13 +614,13 @@ impl Engine {
         let own = self.document_version();
         if d.version > own && d.version > self.offered_version() {
             self.set_offered_version(d.version);
-            self.events.push(Event::OwnDocument { document });
+            self.out.tell(Event::OwnDocument { document });
         } else if d.version == own
             && document != self.keys.document
             && self.offered_fork() != Some(d.digest)
         {
             self.set_offered_fork(Some(d.digest));
-            self.events.push(Event::OwnDocument { document });
+            self.out.tell(Event::OwnDocument { document });
         }
     }
 }

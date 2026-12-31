@@ -362,7 +362,7 @@ impl Engine {
         };
         self.done_with(channel, text);
         self.keep_secrets(text.files(), &text.secrets);
-        self.events.push(Event::Failed {
+        self.out.tell(Event::Failed {
             channel: Some(channel),
             message: why.into(),
             unsent: Some(Box::new(Unsent { wait, ..unsent })),
@@ -628,7 +628,7 @@ impl Engine {
             self.queued.append(&mut gone);
             self.keep(Keep::Queued);
             if self.waits_for_owner(channel) {
-                self.events.push(Event::CommunityChanged);
+                self.out.tell(Event::CommunityChanged);
             }
         }
     }
@@ -786,7 +786,7 @@ impl Engine {
             .push_back(Outgoing::Text(text));
         if self.waits_for_owner(channel) {
             // The person is asked, now that something waits.
-            self.events.push(Event::CommunityChanged);
+            self.out.tell(Event::CommunityChanged);
         }
         self.look_unlisted();
         self.send_waiting(channel);
@@ -885,7 +885,7 @@ impl Engine {
             return;
         }
         if let Some(edit) = text.as_edit(channel) {
-            return self.events.push(Event::EditRefused {
+            return self.out.tell(Event::EditRefused {
                 edit: Box::new(edit),
                 message: why.into(),
             });
@@ -894,7 +894,7 @@ impl Engine {
             return self.fail(Some(channel), POST_LOST);
         }
         let unsent = self.as_unsent(channel, text).map(Box::new);
-        self.events.push(Event::Failed {
+        self.out.tell(Event::Failed {
             channel: Some(channel),
             message: why.into(),
             unsent,
@@ -912,12 +912,12 @@ impl Engine {
                 send_id: deletion.send_id,
                 queued_at: deletion.queued_at,
             };
-            self.events.push(Event::EditRefused {
+            self.out.tell(Event::EditRefused {
                 edit: Box::new(edit),
                 message: EDIT_HELD.into(),
             });
         }
-        self.events.push(Event::DeletionRefused {
+        self.out.tell(Event::DeletionRefused {
             channel,
             id: deletion.deletes[0].0,
             message: why.into(),

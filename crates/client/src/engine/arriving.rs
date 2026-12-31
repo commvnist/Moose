@@ -78,13 +78,13 @@ impl Engine {
                             self.somebody_may_add_anew();
                         }
                         self.online_changed();
-                        self.events.push(Event::CommunityChanged);
+                        self.out.tell(Event::CommunityChanged);
                     }
                 }
             }
             Some(E::VoiceChanged(v)) => {
                 self.calls.voice_changed(v, true, self.clock_ms());
-                self.events.push(Event::CommunityChanged);
+                self.out.tell(Event::CommunityChanged);
             }
             Some(E::Message(m)) => {
                 self.session
@@ -94,15 +94,14 @@ impl Engine {
                 self.arrived(m, true);
                 self.ask_late(channel);
             }
-            Some(E::InboxChanged(_)) => self.events.push(Event::InboxChanged),
+            Some(E::InboxChanged(_)) => self.out.tell(Event::InboxChanged),
             Some(E::StatusChanged(s)) => {
                 if let Some(row) = s.row {
                     self.status_changed(row);
                 }
             }
             Some(E::AccountActivity(a)) => {
-                self.events
-                    .push(Event::AccountActivity { active: a.active });
+                self.out.tell(Event::AccountActivity { active: a.active });
             }
             Some(E::ReportsChanged(_)) => self.fetch_reports(true),
             Some(E::WebhookPostsWaiting(_)) => self.ask_posts(),
@@ -111,7 +110,7 @@ impl Engine {
                 let own = moose_core::identity::verify_document(&document)
                     .is_ok_and(|d| d.identity_key == self.keys.identity.public());
                 if own {
-                    self.events.push(Event::OwnDocument { document });
+                    self.out.tell(Event::OwnDocument { document });
                 }
             }
             Some(E::Attestation(a)) => {
@@ -342,7 +341,7 @@ impl Engine {
                         &message.text,
                     );
                     self.seen_from(&message.sender);
-                    self.events.push(Event::Message(Box::new(message)));
+                    self.out.tell(Event::Message(Box::new(message)));
                 }
             }
             Err(true) if wait => {

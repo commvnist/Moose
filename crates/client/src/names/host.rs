@@ -135,7 +135,7 @@ impl<'a> NamesHost<'a> {
     }
 
     pub(super) fn event(&mut self, event: Event) {
-        self.engine.events.push(event);
+        self.engine.out.tell(event);
     }
 
     pub(super) fn keep(&mut self, what: Keep) {

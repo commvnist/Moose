@@ -27,7 +27,7 @@ impl Engine {
                     moderators,
                 },
                 Reply::Ok(_),
-            ) => self.events.push(Event::Reported {
+            ) => self.out.tell(Event::Reported {
                 channel,
                 message,
                 reached,
@@ -89,7 +89,7 @@ impl Engine {
                     let ch = self.messages.channels.entry(channel).or_default();
                     if ch.pins.is_none() {
                         ch.pins = Some((0, Vec::new()));
-                        self.events.push(Event::Pins {
+                        self.out.tell(Event::Pins {
                             channel,
                             pins: Vec::new(),
                             by: None,
@@ -128,7 +128,7 @@ impl Engine {
                     self.newest_was_read(channel, true, false);
                 }
             }
-            Pending::Posts { channel, before } => self.events.push(Event::PostsRead {
+            Pending::Posts { channel, before } => self.out.tell(Event::PostsRead {
                 channel,
                 before,
                 next: None,
@@ -138,7 +138,7 @@ impl Engine {
                 channel,
                 root,
                 before,
-            } => self.events.push(Event::ThreadRead {
+            } => self.out.tell(Event::ThreadRead {
                 channel,
                 root,
                 before,

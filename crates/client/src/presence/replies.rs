@@ -19,7 +19,7 @@ impl Engine {
                     .collect();
                 self.online.known = true;
                 self.online_changed();
-                self.events.push(Event::CommunityChanged);
+                self.out.tell(Event::CommunityChanged);
             }
             (
                 Pending::Statuses {
@@ -35,7 +35,7 @@ impl Engine {
             (Pending::Idle, Reply::Ok(_)) => {}
             (Pending::Voice, Reply::Voice(v)) => {
                 self.calls.voice_listed(v.rooms, self.clock_ms());
-                self.events.push(Event::CommunityChanged);
+                self.out.tell(Event::CommunityChanged);
             }
             _ => return Err(ClientError::Malformed),
         }

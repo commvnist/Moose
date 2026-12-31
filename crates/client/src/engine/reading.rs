@@ -94,7 +94,7 @@ impl Engine {
             _ => 0,
         };
         self.history(channel, messages);
-        self.events.push(Event::ThreadRead {
+        self.out.tell(Event::ThreadRead {
             channel,
             root,
             before,
@@ -153,7 +153,7 @@ impl Engine {
         } else {
             0
         };
-        self.events.push(Event::PostsRead {
+        self.out.tell(Event::PostsRead {
             channel,
             before,
             next: Some(next),
@@ -614,7 +614,7 @@ impl Engine {
                     .entry(channel)
                     .or_default()
                     .newest_read = true;
-                self.events.push(Event::HistoryRead {
+                self.out.tell(Event::HistoryRead {
                     channel,
                     newest: back.newest,
                 });
@@ -628,7 +628,7 @@ impl Engine {
     pub(crate) fn history(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> PageRead {
         let newest = messages.iter().map(|m| m.id).max();
         let read = self.take_history(channel, messages);
-        self.events.push(Event::HistoryRead { channel, newest });
+        self.out.tell(Event::HistoryRead { channel, newest });
         read
     }
 
@@ -708,7 +708,7 @@ impl Engine {
             }
             if let Ok(hash) = <[u8; 32]>::try_from(m.deleted_hash.as_slice()) {
                 shown += 1;
-                self.events.push(Event::DeletedRoot {
+                self.out.tell(Event::DeletedRoot {
                     channel,
                     id: m.id,
                     hash,
@@ -941,7 +941,7 @@ impl Engine {
                     self.automod_hold_post(&message.sender, channel, &message.title, &message.text);
                 self.seen_from(&message.sender);
                 shown += 1;
-                self.events.push(Event::Message(Box::new(message)));
+                self.out.tell(Event::Message(Box::new(message)));
             }
         }
         for keys in carried_keys {
@@ -1002,7 +1002,7 @@ impl Engine {
                 if self.forget_sent(m.channel, &reference)
                     && let rich::Kind::Deletion { target } = shown.kind
                 {
-                    self.events.push(Event::DeletionKept {
+                    self.out.tell(Event::DeletionKept {
                         channel: m.channel,
                         id: target,
                     });
@@ -1116,7 +1116,7 @@ impl Engine {
             return true;
         }
         ch.pins = Some((id, pins.clone()));
-        self.events.push(Event::Pins {
+        self.out.tell(Event::Pins {
             channel,
             pins,
             by: Some(sender),

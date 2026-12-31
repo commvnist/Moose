@@ -82,7 +82,7 @@ impl Engine {
                 {
                     let left = queued.deletes.iter().any(|(id, _)| !a.deleted.contains(id));
                     if left {
-                        self.events.push(Event::DeletionKept { channel, id });
+                        self.out.tell(Event::DeletionKept { channel, id });
                     }
                     let deletes = queued.deletes.clone();
                     self.forget_sent(channel, &deletes[0].1);
@@ -97,7 +97,7 @@ impl Engine {
                     && self.messages.channels[&channel].seen.contains(&a.id)
                 {
                     let reference = self.reference_of(queued);
-                    self.events.push(Event::Stored { channel, reference });
+                    self.out.tell(Event::Stored { channel, reference });
                 }
                 // Stored by an earlier try, whose answer didn't arrive, and
                 // deleted since: never sent again, and shown no more.
@@ -152,13 +152,12 @@ impl Engine {
                             }
                         }
                         self.seen_from(&message.sender);
-                        self.events.push(Event::Message(Box::new(message)));
+                        self.out.tell(Event::Message(Box::new(message)));
                     }
                     if deleted {
                         // Shown first, so the app's copy waiting to be sent
                         // goes with it.
-                        self.events
-                            .push(Event::MessageDeleted { channel, id: a.id });
+                        self.out.tell(Event::MessageDeleted { channel, id: a.id });
                     }
                     if queued.relay.is_some() {
                         self.relayed_one();
@@ -169,7 +168,7 @@ impl Engine {
             (Pending::Tokens, Reply::SendTokens(t)) => self.tokens_came(t),
             (Pending::Upload { handle, .. }, Reply::UploadReady(u)) => {
                 self.uploaded(&u.blob, u.attach_secret.clone());
-                self.events.push(Event::UploadReady {
+                self.out.tell(Event::UploadReady {
                     handle,
                     blob: u.blob,
                     token: u.token,
@@ -192,7 +191,7 @@ impl Engine {
             Pending::TokensOverdue(asked) => self.tokens_unanswered(asked),
             Pending::Upload { handle, sealed } => {
                 if !sealed.is_some_and(|upload| self.sealed_upload_refused(*upload, code)) {
-                    self.events.push(Event::UploadRefused {
+                    self.out.tell(Event::UploadRefused {
                         handle,
                         message: e.message,
                     });
@@ -321,7 +320,7 @@ impl Engine {
                                         && let Some(Event::Failed {
                                             unsent: Some(unsent),
                                             ..
-                                        }) = self.events.last_mut()
+                                        }) = self.out.last_event_mut()
                                     {
                                         unsent.files_missing = true;
                                     }

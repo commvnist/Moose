@@ -33,8 +33,6 @@ pub struct Engine {
     pub(crate) divergence: divergence::Divergence,
     /// Names keys and what members are called.
     pub(crate) names: names::Names,
-    /// What changed and what went out since [`Engine::take_keep`].
-    pub(crate) keep: Keep,
     /// The texts queued, and those done with, since [`Engine::take_queued`].
     pub(crate) queued: Vec<pb::QueuedSince>,
     pub(crate) online: presence::Online,
@@ -68,8 +66,6 @@ pub struct Engine {
     pub(crate) statuses: Box<Statuses>,
     /// The clock, and what goes out.
     pub(crate) out: Out,
-    pub(crate) frames: Vec<Vec<u8>>,
-    pub(crate) events: Vec<Event>,
     /// An entry joined the log since [`Engine::take_log_moved`] last
     /// answered: the app saves the engine then, so a reload while the
     /// community's servers can't be reached finds the log it showed.
@@ -93,7 +89,6 @@ impl Engine {
             session: session::Session::new(server_name, intent),
             divergence: Default::default(),
             names: Default::default(),
-            keep: Keep::default(),
             queued: Vec::new(),
             online: Default::default(),
             moderation: Default::default(),
@@ -115,8 +110,6 @@ impl Engine {
             groups: Default::default(),
             statuses: Box::default(),
             out: Default::default(),
-            frames: Vec::new(),
-            events: Vec::new(),
             log_moved: false,
         })
     }
@@ -130,10 +123,7 @@ impl Engine {
     pub fn take(&mut self) -> (Vec<Vec<u8>>, Vec<Event>) {
         self.names_checked_for_take();
         self.tell_lacking();
-        (
-            std::mem::take(&mut self.frames),
-            std::mem::take(&mut self.events),
-        )
+        self.out.take()
     }
 
     /// The channel the person looks at, if any: what it needs isn't kept
@@ -153,11 +143,11 @@ impl Engine {
     /// What the app must save, and whether before sending what
     /// [`Engine::take`] gave since the last call.
     pub fn take_keep(&mut self) -> Keep {
-        std::mem::take(&mut self.keep)
+        self.out.take_keep()
     }
 
     pub(crate) fn keep(&mut self, what: Keep) {
-        self.keep = self.keep.max(what);
+        self.out.keep(what);
     }
 
     /// The community's log as replayed so far, oldest first.

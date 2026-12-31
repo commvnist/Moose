@@ -15,7 +15,7 @@ impl Engine {
                     Ok(pb::move_state::State::Moved) => MoveStage::Moved,
                     _ => MoveStage::Copying,
                 };
-                self.events.push(Event::MoveProgress {
+                self.out.tell(Event::MoveProgress {
                     from,
                     space,
                     stage,
@@ -28,7 +28,7 @@ impl Engine {
                     Ok(pb::replica_state::State::Hub) => MoveStage::Moved,
                     _ => MoveStage::Copying,
                 };
-                self.events.push(Event::ReplicaProgress {
+                self.out.tell(Event::ReplicaProgress {
                     from,
                     space,
                     stage,
@@ -44,7 +44,7 @@ impl Engine {
             (Pending::LeaveReport, Reply::Ok(_)) => {}
             (Pending::KeepOpen, _) => {}
             (Pending::CreateSpace, Reply::SpaceCreated(created)) => {
-                self.events.push(Event::SpaceCreated {
+                self.out.tell(Event::SpaceCreated {
                     space: created.space,
                 })
             }
@@ -52,7 +52,7 @@ impl Engine {
             (Pending::Publish, Reply::Ok(_)) => self.newest_set_held(),
             (Pending::PublishIdentity, Reply::Ok(_)) => {}
             (Pending::HostState | Pending::AskHost, Reply::HostState(h)) => {
-                self.events.push(Event::HostState(h));
+                self.out.tell(Event::HostState(h));
             }
             (Pending::SetWake, Reply::Ok(_)) => {}
             _ => return Err(ClientError::Malformed),
@@ -67,12 +67,12 @@ impl Engine {
     ) -> Result<(), ClientError> {
         let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
         match pending {
-            Pending::CreateSpace => self.events.push(Event::SpaceRefused { message: e.message }),
-            Pending::MoveSpace { .. } => self.events.push(Event::MoveRefused {
+            Pending::CreateSpace => self.out.tell(Event::SpaceRefused { message: e.message }),
+            Pending::MoveSpace { .. } => self.out.tell(Event::MoveRefused {
                 message: e.message,
                 again: false,
             }),
-            Pending::KeepReplica { from, space } => self.events.push(Event::ReplicaRefused {
+            Pending::KeepReplica { from, space } => self.out.tell(Event::ReplicaRefused {
                 from,
                 space,
                 message: e.message,
@@ -101,7 +101,7 @@ impl Engine {
             }
             // A server that doesn't take it (an older one) gives this
             // device no wakes until it connects again.
-            Pending::SetWake => self.events.push(Event::WakeRefused {
+            Pending::SetWake => self.out.tell(Event::WakeRefused {
                 message: e.message,
                 again: matches!(code, ErrorCode::SpaceMoved | ErrorCode::SpaceMoving),
             }),
@@ -111,7 +111,7 @@ impl Engine {
                 if let Some(document) = e.newest_document {
                     self.offer_document(document);
                 }
-                self.events.push(Event::DeviceRevoked);
+                self.out.tell(Event::DeviceRevoked);
                 self.fail(None, e.message);
             }
             // A community moved before this device joined it: joined at
@@ -122,7 +122,7 @@ impl Engine {
                     && !e.moved_domain.is_empty() =>
             {
                 self.set_submitting(false);
-                self.events.push(Event::JoinMoved {
+                self.out.tell(Event::JoinMoved {
                     domain: e.moved_domain,
                     space: e.moved_space,
                 });

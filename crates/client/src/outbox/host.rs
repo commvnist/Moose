@@ -52,7 +52,7 @@ impl<'a> OutboxHost<'a> {
     }
 
     pub(super) fn event(&mut self, event: Event) {
-        self.0.events.push(event);
+        self.0.out.tell(event);
     }
 
     pub(super) fn request(&mut self, pending: Pending, request: Request) {

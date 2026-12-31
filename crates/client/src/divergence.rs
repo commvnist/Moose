@@ -333,13 +333,11 @@ impl Engine {
         next.set_fetching_entries(false);
         next.keep_what_the_app_set(self);
         next.gave_way(&self.here(), &self.moves(), base as u64 + 1, &lost);
-        let mut events = std::mem::take(&mut self.events);
-        events.append(&mut next.events);
-        events.push(Event::Superseded {
+        next.out.tell_after(&mut self.out);
+        next.out.tell(Event::Superseded {
             domain: to_domain,
             space: to_space,
         });
-        next.events = events;
         let chosen = chosen.unwrap_or_default();
         for again in chosen.again {
             let mut again = next.made_now(again);
@@ -351,7 +349,7 @@ impl Engine {
             next.changes_mut().push_back(again);
         }
         for message in chosen.left {
-            next.events.push(Event::ChangeLost { message });
+            next.out.tell(Event::ChangeLost { message });
         }
         next.keep(Keep::State);
         *self = next;

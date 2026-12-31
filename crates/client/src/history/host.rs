@@ -76,7 +76,7 @@ impl<'a> HistoryHost<'a> {
     }
 
     pub(super) fn event(&mut self, event: Event) {
-        self.0.events.push(event);
+        self.0.out.tell(event);
     }
 
     pub(super) fn keep(&mut self, what: Keep) {

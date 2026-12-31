@@ -747,7 +747,7 @@ impl Engine {
     /// Whether what names are shown by, or an event not yet taken, may have
     /// changed what is shown since the last `take`.
     pub fn view_may_have_moved(&self) -> bool {
-        self.names.names_moved || !self.events.is_empty()
+        self.names.names_moved || self.out.has_events()
     }
 
     /// The community with its names as members see them: sealed names opened

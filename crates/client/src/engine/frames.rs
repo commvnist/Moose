@@ -15,7 +15,7 @@ impl Engine {
         });
         lost.extend(asked);
         for handle in lost {
-            self.events.push(Event::UploadRefused {
+            self.out.tell(Event::UploadRefused {
                 handle,
                 message: "The connection dropped before the upload began. Try again.".into(),
             });
@@ -27,7 +27,7 @@ impl Engine {
         self.clear_request_connection();
         self.clear_relay_dates();
         // The next connection takes nothing before it signed in.
-        self.frames.clear();
+        self.out.drop_frames();
         self.clear_before_switch();
         self.clear_submitted();
         // An announcement may have been missed while away.
@@ -124,7 +124,7 @@ impl Engine {
     /// a dropped connection.
     pub(crate) fn relay_ended(&mut self, reason: String) {
         self.disconnected();
-        self.events.push(Event::RelayEnded { reason });
+        self.out.tell(Event::RelayEnded { reason });
     }
 
     fn take_frame(&mut self, frame: Option<Frame>) -> Result<(), ClientError> {
@@ -276,7 +276,7 @@ impl Engine {
                 request: Some(signed),
                 ..Default::default()
             });
-            self.frames.push(whole);
+            self.out.frame(whole);
         } else {
             let bytes = signed.encode_to_vec();
             let count = bytes.len().div_ceil(COMMIT_PART_BYTES);
@@ -291,7 +291,9 @@ impl Engine {
                     })
                 })
                 .collect();
-            self.frames.extend(parts);
+            for part in parts {
+                self.out.frame(part);
+            }
         }
         self.insert_inflight_request(id, pending, request);
     }
@@ -309,7 +311,7 @@ impl Engine {
         let start = index * COMMIT_PART_BYTES;
         let part = bytes[start..(start + COMMIT_PART_BYTES).min(bytes.len())].to_vec();
         let id = self.allocate_request_id();
-        self.frames.push(
+        self.out.frame(
             pb::ClientFrame {
                 request_id: id,
                 space: self.space(),
@@ -337,11 +339,7 @@ impl Engine {
     }
 
     pub(crate) fn fail(&mut self, channel: Option<Id>, message: impl Into<String>) {
-        self.events.push(Event::Failed {
-            channel,
-            message: message.into(),
-            unsent: None,
-        });
+        self.out.fail(channel, message);
     }
 
     fn challenged(&mut self, c: pb::Challenge) -> Result<(), ClientError> {

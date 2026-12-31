@@ -41,7 +41,7 @@ impl Engine {
         self.set_time(now_ms);
         if verified_at.is_some_and(|at| now_ms >= at) {
             // The member may send now; nothing else marks the change.
-            self.events.push(Event::CommunityChanged);
+            self.out.tell(Event::CommunityChanged);
         }
         self.catch_up_tick();
         self.restoring_tick();

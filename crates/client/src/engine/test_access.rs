@@ -79,11 +79,11 @@ impl Engine {
     }
 
     pub(crate) fn events(&self) -> &Vec<Event> {
-        &self.events
+        self.out.events()
     }
 
     pub(crate) fn events_mut(&mut self) -> &mut Vec<Event> {
-        &mut self.events
+        self.out.events_mut()
     }
 
     pub(crate) fn sent(&self) -> &VecDeque<SentText> {

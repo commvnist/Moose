@@ -710,7 +710,7 @@ impl Engine {
                     .time_unheard;
                 *waits += 1;
                 match *waits {
-                    1 => self.events.push(Event::TimeUnheard),
+                    1 => self.out.tell(Event::TimeUnheard),
                     2 => {
                         let message = "Your device's clock was changed, and this server hasn't said what time it is since. This channel's encryption can't be repaired until it does. Check your clock, then close Moose and open it again.";
                         self.fail(Some(channel), message.to_owned());

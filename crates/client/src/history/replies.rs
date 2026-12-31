@@ -63,7 +63,7 @@ impl Engine {
                 self.set_submitting(false);
                 self.set_retried(false);
                 self.fail_over_again(&entry);
-                self.events.push(Event::MoveRefused {
+                self.out.tell(Event::MoveRefused {
                     message: e.message,
                     again: code == ErrorCode::SpaceMoving || code == ErrorCode::StaleHead,
                 });
@@ -77,7 +77,7 @@ impl Engine {
                     && !e.moved_domain.is_empty() =>
             {
                 self.set_submitting(false);
-                self.events.push(Event::JoinMoved {
+                self.out.tell(Event::JoinMoved {
                     domain: e.moved_domain,
                     space: e.moved_space,
                 });
@@ -226,7 +226,7 @@ impl Engine {
                         if let Some((channel, id)) = deletes.filter(|_| refuses_for_good(code))
                             && self.stays_undeleted(channel, id)
                         {
-                            self.events.push(Event::DeletionRefused {
+                            self.out.tell(Event::DeletionRefused {
                                 channel,
                                 id,
                                 message: e.message,
@@ -256,7 +256,7 @@ impl Engine {
                         } else {
                             e.message
                         };
-                        self.events.push(Event::AdmissionRefused { message });
+                        self.out.tell(Event::AdmissionRefused { message });
                     } else {
                         self.fail(None, e.message);
                     }

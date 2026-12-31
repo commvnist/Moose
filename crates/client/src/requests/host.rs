@@ -54,7 +54,7 @@ impl<'a> RequestsHost<'a> {
     }
 
     pub(super) fn event(&mut self, event: Event) {
-        self.0.events.push(event);
+        self.0.out.tell(event);
     }
 
     pub(super) fn keep(&mut self, what: Keep) {
@@ -66,7 +66,7 @@ impl<'a> RequestsHost<'a> {
     }
 
     pub(super) fn push_frame(&mut self, frame: Vec<u8>) {
-        self.0.frames.push(frame);
+        self.0.out.frame(frame);
     }
 
     pub(super) fn fetch_entries(&mut self, state: &mut Requests) {

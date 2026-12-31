@@ -497,7 +497,7 @@ impl Engine {
             None => match Community::found(entry) {
                 Ok((c, _)) if self.wrong_root(&c.root_hash) => {
                     self.mark_wrong_community();
-                    self.events.push(Event::AdmissionRefused {
+                    self.out.tell(Event::AdmissionRefused {
                         message: WRONG_COMMUNITY.into(),
                     });
                     return Vec::new();
@@ -547,7 +547,7 @@ impl Engine {
         if let LogEffect::IdentityRotated { old, new } = &effect
             && *old != self.identity()
         {
-            self.events.push(Event::MemberKeysChanged {
+            self.out.tell(Event::MemberKeysChanged {
                 old: *old,
                 new: *new,
             });
@@ -559,7 +559,7 @@ impl Engine {
                 ..
             })) = decoded.change.clone()
         {
-            self.events.push(Event::KeysChanged { statement });
+            self.out.tell(Event::KeysChanged { statement });
         }
         if let LogEffect::MessageDeleted {
             channel,
@@ -591,7 +591,7 @@ impl Engine {
             if let Some(ch) = self.groups.channels.get_mut(&channel) {
                 ch.groups.missing_done_with(id);
             }
-            self.events.push(Event::MessageDeleted { channel, id });
+            self.out.tell(Event::MessageDeleted { channel, id });
         }
         if let Some(Change::LostBranch(carried)) = &decoded.change {
             let c = self.community.as_ref();
@@ -606,7 +606,7 @@ impl Engine {
         if let LogEffect::HubMoved(_) = &effect
             && let Some(hub) = self.moved_away()
         {
-            self.events.push(Event::Moved {
+            self.out.tell(Event::Moved {
                 domain: hub.domain.to_string(),
                 space: hub.space,
             });
@@ -632,7 +632,7 @@ impl Engine {
                 }
             }
         }
-        self.events.push(Event::CommunityChanged);
+        self.out.tell(Event::CommunityChanged);
         // What waited there goes on.
         changed.extend(settled);
         changed
@@ -887,7 +887,7 @@ impl Engine {
             ch.ready = false;
         }
         let log = std::mem::take(&mut self.log);
-        let events = self.events.len();
+        let events = self.out.events_waiting();
         self.community = None;
         self.reset_names_keys_named();
         self.tracker = ReaderTracker::with_history();
@@ -899,7 +899,7 @@ impl Engine {
         }
         let me = self.identity();
         self.groups.replayed_openings(self.community.as_ref(), &me);
-        self.events.truncate(events);
+        self.out.forget_events_after(events);
         Ok(())
     }
 }

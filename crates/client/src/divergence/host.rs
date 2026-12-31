@@ -171,7 +171,7 @@ impl<'a> DivergenceHost<'a> {
     }
 
     pub(super) fn event(&mut self, event: Event) {
-        self.0.events.push(event);
+        self.0.out.tell(event);
     }
 
     pub(super) fn keep(&mut self, state: &mut Divergence, what: Keep) {

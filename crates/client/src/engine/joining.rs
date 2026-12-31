@@ -493,7 +493,7 @@ impl Engine {
             let ch = self.messages.channels.entry(channel).or_default();
             if !ch.ready {
                 (ch.ready, ch.newest_read, ch.whole) = (true, false, None);
-                self.events.push(Event::ChannelReady { channel });
+                self.out.tell(Event::ChannelReady { channel });
                 self.ask_newest(channel);
                 self.ask_pins(channel, 0, 1);
                 self.forget_old_packages();
