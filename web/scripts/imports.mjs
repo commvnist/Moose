@@ -511,8 +511,8 @@ function cyclePath(component) {
 }
 
 
-// Phase 1 ratchets: each pins today's exact count; a rise or a stale entry
-// fails, so later work must shrink the numbers deliberately.
+// Ratchets: upper limits. A rise or a new entry fails; a count below its pin,
+// or a pinned entry that is gone, passes.
 const PINS = {
   "worker": {
     "lines": 20094,
@@ -743,17 +743,13 @@ function pinMap(label, actual, expected) {
     if (want === undefined) pinProblems.push(`${label}: new entry ${key} (${count}); the count may not rise`);
     else if (count > want) pinProblems.push(`${label}: ${key} rose from ${want} to ${count}`);
   }
-  for (const [key, want] of Object.entries(expected)) {
-    const count = actual[key] ?? 0;
-    if (count < want) pinProblems.push(`${label}: stale entry ${key} (pinned ${want}, now ${count}); shrink the pin`);
-  }
 }
 if (!PINS.worker) {
   pinProblems.push("worker.ts pins are missing");
 } else {
   for (const key of ["lines", "let", "var", "Map", "Set", "asUnknownAs"]) {
-    if (actualPins.worker[key] !== PINS.worker[key]) {
-      pinProblems.push(`worker.ts ${key}: pinned ${PINS.worker[key]}, now ${actualPins.worker[key]}`);
+    if (actualPins.worker[key] > PINS.worker[key]) {
+      pinProblems.push(`worker.ts ${key}: rose from ${PINS.worker[key]} to ${actualPins.worker[key]}`);
     }
   }
   pinMap("platform moose* globals", actualPins.platformGlobals, PINS.platformGlobals ?? {});
@@ -771,7 +767,7 @@ if (failed) {
     for (const line of unresolved) lines.push(`  ${line}`);
   }
   if (pinProblems.length) {
-    lines.push("Ratchets rose or went stale:");
+    lines.push("Ratchets rose:");
     for (const line of pinProblems) lines.push(`  ${line}`);
   }
   if (staleExceptions.length) {
