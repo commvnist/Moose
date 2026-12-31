@@ -23,9 +23,9 @@ impl<'a> RequestsHost<'a> {
     }
 
     fn with_state<T>(&mut self, state: &mut Requests, f: impl FnOnce(&mut Engine) -> T) -> T {
-        std::mem::swap(&mut self.0.requests, state);
+        std::mem::swap(&mut self.0.out.requests, state);
         let result = f(self.0);
-        std::mem::swap(&mut self.0.requests, state);
+        std::mem::swap(&mut self.0.out.requests, state);
         result
     }
 

@@ -2,6 +2,7 @@
 
 use moose_core::community::Id;
 
+use crate::requests::Requests;
 use crate::{Event, Keep};
 
 /// The time as last given.
@@ -20,6 +21,8 @@ pub(crate) struct Clock {
 /// The engine's way out.
 #[derive(Default)]
 pub(crate) struct Out {
+    /// Requests: ids, queue and rate, retries, and changes awaiting answers.
+    pub(crate) requests: Requests,
     pub(crate) clock: Clock,
     /// What the app is told, oldest first.
     events: Vec<Event>,

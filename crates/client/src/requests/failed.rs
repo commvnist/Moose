@@ -165,7 +165,7 @@ pub(crate) mod tests {
             |p| matches!(p, Pending::Head),
             Reply::Head(pb::Head::default()),
         );
-        assert!(r.e.requests.server_failed.is_empty());
+        assert!(r.e.out.requests.server_failed.is_empty());
     }
 
     #[test]

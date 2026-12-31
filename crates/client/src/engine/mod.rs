@@ -50,8 +50,6 @@ pub struct Engine {
     pub(crate) group_names: GroupNames,
     /// Per-channel message state, and the openings a snapshot keeps.
     pub(crate) messages: messages::Messages,
-    /// Requests: ids, queue and rate, retries, and changes awaiting answers.
-    pub(crate) requests: requests::Requests,
     pub(crate) uploads: u64,
     /// Devices whose key package request found none, or none that can be
     /// used, with when (ms).
@@ -64,7 +62,7 @@ pub struct Engine {
     pub(crate) measured: presence::Measured,
     pub(crate) groups: groups::Groups,
     pub(crate) statuses: Box<Statuses>,
-    /// The clock, and what goes out.
+    /// The clock, the requests, and what goes out.
     pub(crate) out: Out,
     /// An entry joined the log since [`Engine::take_log_moved`] last
     /// answered: the app saves the engine then, so a reload while the
@@ -101,7 +99,6 @@ impl Engine {
             assignment: Assignment::new(GroupMode::PerChannel),
             group_names: GroupNames::default(),
             messages: Default::default(),
-            requests: Default::default(),
             uploads: 0,
             unclaimable: BTreeMap::new(),
             open_channel: None,

@@ -338,9 +338,9 @@ impl Engine {
     // call functions that enter Requests again, so never call this while
     // Requests is already borrowed.
     fn with_requests<T>(&mut self, f: impl FnOnce(&mut Requests, &mut RequestsHost<'_>) -> T) -> T {
-        let mut requests = std::mem::take(&mut self.requests);
+        let mut requests = std::mem::take(&mut self.out.requests);
         let result = f(&mut requests, &mut RequestsHost::new(self));
-        self.requests = requests;
+        self.out.requests = requests;
         result
     }
 
@@ -356,7 +356,7 @@ impl Engine {
 
     /// When the next request waits for the rate allowance (ms), if any.
     pub(crate) fn requests_wakeup(&self) -> Option<u64> {
-        self.requests.wakeup()
+        self.out.requests.wakeup()
     }
 
     /// How long a request refused as too fast waits, and note the refusal.
@@ -365,44 +365,56 @@ impl Engine {
     }
 
     pub(crate) fn part_succeeded(&mut self) {
-        self.requests.part_succeeded();
+        self.out.requests.part_succeeded();
     }
 
     pub(crate) fn request_succeeded(&mut self, request: &Request) {
-        self.requests.request_succeeded(request);
+        self.out.requests.request_succeeded(request);
     }
 
     pub(crate) fn allocate_request_id(&mut self) -> u64 {
-        let id = self.requests.next_id;
-        self.requests.next_id += 1;
+        let id = self.out.requests.next_id;
+        self.out.requests.next_id += 1;
         id
     }
 
     pub(crate) fn insert_inflight_request(&mut self, id: u64, pending: Pending, request: Request) {
-        self.requests.requests.insert(id, (pending, request));
+        self.out.requests.requests.insert(id, (pending, request));
     }
 
     pub(crate) fn take_inflight_request(&mut self, id: u64) -> Option<(Pending, Request)> {
-        self.requests.requests.remove(&id)
+        self.out.requests.requests.remove(&id)
     }
 
     pub(crate) fn queue_request_at(&mut self, at: u64, pending: Pending, request: Request) {
-        self.requests.queue.push_back((at, pending, request));
+        self.out.requests.queue.push_back((at, pending, request));
     }
 
     pub(crate) fn pending_requests(&self) -> impl Iterator<Item = &Pending> {
-        let sent = self.requests.requests.values().map(|(pending, _)| pending);
-        let queued = self.requests.queue.iter().map(|(_, pending, _)| pending);
+        let sent = self
+            .out
+            .requests
+            .requests
+            .values()
+            .map(|(pending, _)| pending);
+        let queued = self
+            .out
+            .requests
+            .queue
+            .iter()
+            .map(|(_, pending, _)| pending);
         sent.chain(queued)
     }
 
     pub(crate) fn pending_requests_mut(&mut self) -> impl Iterator<Item = &mut Pending> {
         let sent = self
+            .out
             .requests
             .requests
             .values_mut()
             .map(|(pending, _)| pending);
         let queued = self
+            .out
             .requests
             .queue
             .iter_mut()
@@ -412,11 +424,13 @@ impl Engine {
 
     pub(crate) fn outstanding_requests(&self) -> impl Iterator<Item = (&Pending, &Request)> {
         let sent = self
+            .out
             .requests
             .requests
             .values()
             .map(|(pending, request)| (pending, request));
         let queued = self
+            .out
             .requests
             .queue
             .iter()
@@ -458,11 +472,11 @@ impl Engine {
     }
 
     pub(crate) fn inflight_requests(&self) -> &BTreeMap<u64, (Pending, Request)> {
-        &self.requests.requests
+        &self.out.requests.requests
     }
 
     pub(crate) fn queued_requests(&self) -> &VecDeque<(u64, Pending, Request)> {
-        &self.requests.queue
+        &self.out.requests.queue
     }
 
     pub(crate) fn take_queued_request(
@@ -470,49 +484,55 @@ impl Engine {
         mut which: impl FnMut(&Pending) -> bool,
     ) -> Option<(u64, Pending, Request)> {
         let at = self
+            .out
             .requests
             .queue
             .iter()
             .position(|(_, pending, _)| which(pending))?;
-        self.requests.queue.remove(at)
+        self.out.requests.queue.remove(at)
     }
 
     pub(crate) fn clear_pending_requests(&mut self) {
-        self.requests.requests.clear();
-        self.requests.queue.clear();
+        self.out.requests.requests.clear();
+        self.out.requests.queue.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn clear_inflight_requests(&mut self) {
-        self.requests.requests.clear();
+        self.out.requests.requests.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn clear_queued_requests(&mut self) {
-        self.requests.queue.clear();
+        self.out.requests.queue.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn take_queued_requests(&mut self) -> VecDeque<(u64, Pending, Request)> {
-        std::mem::take(&mut self.requests.queue)
+        std::mem::take(&mut self.out.requests.queue)
     }
 
     #[cfg(test)]
     pub(crate) fn retain_inflight_requests(&mut self, mut keep: impl FnMut(&Pending) -> bool) {
-        self.requests
+        self.out
+            .requests
             .requests
             .retain(|_, (pending, _)| keep(pending));
     }
 
     pub(crate) fn retain_pending_requests(&mut self, mut keep: impl FnMut(&Pending) -> bool) {
-        self.requests
+        self.out
+            .requests
             .requests
             .retain(|_, (pending, _)| keep(pending));
-        self.requests.queue.retain(|(_, pending, _)| keep(pending));
+        self.out
+            .requests
+            .queue
+            .retain(|(_, pending, _)| keep(pending));
     }
 
     pub(crate) fn clear_request_connection(&mut self) {
-        let requests = &mut self.requests;
+        let requests = &mut self.out.requests;
         requests.requests.clear();
         requests.queue.clear();
         requests.server_failed.clear();
@@ -530,138 +550,138 @@ impl Engine {
     }
 
     pub(crate) fn has_unanswered(&self) -> bool {
-        self.requests.unanswered.is_some()
+        self.out.requests.unanswered.is_some()
     }
 
     pub(crate) fn clear_unanswered(&mut self) {
-        self.requests.unanswered = None;
+        self.out.requests.unanswered = None;
     }
 
     pub(crate) fn changes_landed_saved(&self) -> Vec<u64> {
-        self.requests.changes_landed.iter().copied().collect()
+        self.out.requests.changes_landed.iter().copied().collect()
     }
 
     pub(crate) fn restore_changes_landed(&mut self, landed: Vec<u64>) {
-        self.requests.changes_landed = landed.into_iter().collect();
+        self.out.requests.changes_landed = landed.into_iter().collect();
     }
 
     pub(crate) fn clear_changes_landed(&mut self) {
-        self.requests.changes_landed.clear();
+        self.out.requests.changes_landed.clear();
     }
 
     pub(crate) fn changes(&self) -> &VecDeque<Asked> {
-        &self.requests.changes
+        &self.out.requests.changes
     }
 
     pub(crate) fn changes_mut(&mut self) -> &mut VecDeque<Asked> {
-        &mut self.requests.changes
+        &mut self.out.requests.changes
     }
 
     pub(crate) fn clear_changes(&mut self) {
-        self.requests.changes.clear();
+        self.out.requests.changes.clear();
     }
 
     pub(crate) fn submitted(&self) -> Option<&Asked> {
-        self.requests.submitted.as_ref()
+        self.out.requests.submitted.as_ref()
     }
 
     pub(crate) fn submitted_mut(&mut self) -> &mut Option<Asked> {
-        &mut self.requests.submitted
+        &mut self.out.requests.submitted
     }
 
     pub(crate) fn clear_submitted(&mut self) {
-        self.requests.submitted = None;
+        self.out.requests.submitted = None;
     }
 
     #[cfg(test)]
     pub(crate) fn clear_changes_and_submitted(&mut self) {
-        self.requests.changes.clear();
-        self.requests.submitted = None;
+        self.out.requests.changes.clear();
+        self.out.requests.submitted = None;
     }
 
     pub(crate) fn submitting(&self) -> bool {
-        self.requests.submitting
+        self.out.requests.submitting
     }
 
     pub(crate) fn set_submitting(&mut self, submitting: bool) {
-        self.requests.submitting = submitting;
+        self.out.requests.submitting = submitting;
     }
 
     pub(crate) fn retried(&self) -> bool {
-        self.requests.retried
+        self.out.requests.retried
     }
 
     pub(crate) fn set_retried(&mut self, retried: bool) {
-        self.requests.retried = retried;
+        self.out.requests.retried = retried;
     }
 
     pub(crate) fn take_retried(&mut self) -> bool {
-        std::mem::take(&mut self.requests.retried)
+        std::mem::take(&mut self.out.requests.retried)
     }
 
     pub(crate) fn races(&self) -> u32 {
-        self.requests.races
+        self.out.requests.races
     }
 
     pub(crate) fn set_races(&mut self, races: u32) {
-        self.requests.races = races;
+        self.out.requests.races = races;
     }
 
     pub(crate) fn offered(&self) -> Option<&pb::PublishKeyPackages> {
-        self.requests.offered.as_ref()
+        self.out.requests.offered.as_ref()
     }
 
     pub(crate) fn set_offered(&mut self, offered: Option<pb::PublishKeyPackages>) {
-        self.requests.offered = offered;
+        self.out.requests.offered = offered;
     }
 
     pub(crate) fn take_offered(&mut self) -> Option<pb::PublishKeyPackages> {
-        self.requests.offered.take()
+        self.out.requests.offered.take()
     }
 
     pub(crate) fn clear_offered(&mut self) {
-        self.requests.offered = None;
+        self.out.requests.offered = None;
     }
 
     pub(crate) fn joins_late(&self) -> bool {
-        self.requests.joins_late
+        self.out.requests.joins_late
     }
 
     #[cfg(test)]
     pub(crate) fn set_joins_late(&mut self, late: bool) {
-        self.requests.joins_late = late;
+        self.out.requests.joins_late = late;
     }
 
     pub(crate) fn replace_joins_late(&mut self, late: bool) -> bool {
-        std::mem::replace(&mut self.requests.joins_late, late)
+        std::mem::replace(&mut self.out.requests.joins_late, late)
     }
 
     pub(crate) fn joins_waited(&self) -> usize {
-        self.requests.joins_waited
+        self.out.requests.joins_waited
     }
 
     pub(crate) fn set_joins_waited(&mut self, waited: usize) {
-        self.requests.joins_waited = waited;
+        self.out.requests.joins_waited = waited;
     }
 
     #[cfg(test)]
     pub(crate) fn spend_tokens(&mut self) {
-        self.requests.tokens = 0.0;
+        self.out.requests.tokens = 0.0;
     }
 
     #[cfg(test)]
     pub(crate) fn set_tokens(&mut self, tokens: f64) {
-        self.requests.tokens = tokens;
+        self.out.requests.tokens = tokens;
     }
 
     #[cfg(test)]
     pub(crate) fn set_refilled_ms(&mut self, refilled_ms: u64) {
-        self.requests.refilled_ms = refilled_ms;
+        self.out.requests.refilled_ms = refilled_ms;
     }
 
     #[cfg(test)]
     pub(crate) fn too_fast(&self) -> (u32, u64) {
-        self.requests.too_fast
+        self.out.requests.too_fast
     }
 
     /// When `request` may go, having been asked before: 0 for at once.
@@ -689,7 +709,8 @@ impl Engine {
     /// it does no harm twice. Those that a person made or that have waits of
     /// their own aren't.
     pub(crate) fn goes_again(&self, pending: &Pending, request: &Request, e: &pb::Error) -> bool {
-        self.requests
+        self.out
+            .requests
             .goes_again(&RequestsView::new(self), pending, request, e)
     }
 
@@ -701,7 +722,7 @@ impl Engine {
     /// makes by itself, or the app repeats (joining, leaving, and a
     /// conversation's invites), that alone.
     pub(crate) fn made_now(&self, change: Change) -> Asked {
-        self.requests.made_now(&RequestsView::new(self), change)
+        self.out.requests.made_now(&RequestsView::new(self), change)
     }
 
     /// Takes the person's deletions as a moderator that wait, made before
@@ -732,7 +753,9 @@ impl Engine {
 
     /// Whether the log holds `entry`, whatever the server says of it now.
     pub(crate) fn is_in_the_log(&self, entry: &Signed) -> bool {
-        self.requests.is_in_the_log(&RequestsView::new(self), entry)
+        self.out
+            .requests
+            .is_in_the_log(&RequestsView::new(self), entry)
     }
 
     /// `asked` goes once more in place of `entry`, which was refused.
@@ -768,7 +791,7 @@ impl Engine {
     }
 
     pub(crate) fn unanswered_saved(&self) -> Vec<pb::UnansweredChange> {
-        self.requests.unanswered_saved(&RequestsView::new(self))
+        self.out.requests.unanswered_saved(&RequestsView::new(self))
     }
 
     pub(crate) fn restore_unanswered(&mut self, saved: Vec<pb::UnansweredChange>) {
