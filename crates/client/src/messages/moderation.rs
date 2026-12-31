@@ -22,7 +22,8 @@ use moose_core::wait;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, client_frame::Request};
 
-use crate::{Engine, Event, Pending};
+use super::host::{MessagesHost, MessagesView};
+use crate::{Event, Pending};
 
 /// The member who wrote the sealed message `sealed`, by the key they hold
 /// now: they may have changed it since.
@@ -116,13 +117,11 @@ impl Moderation {
             ..Default::default()
         }
     }
-}
 
-impl Engine {
     /// Why this member may not send a text in `channel` now under its slow
     /// mode, if they may not.
-    pub(crate) fn slowmode_refusal(&self, channel: Id) -> Option<String> {
-        let wait = self.slowmode_wait(channel, self.now);
+    pub(super) fn slowmode_refusal(&self, view: &MessagesView<'_>, channel: Id) -> Option<String> {
+        let wait = self.slowmode_wait(view, channel, view.now());
         (wait > 0).then(|| {
             format!(
                 "Slow mode is on here. You can send again {}.",
@@ -136,9 +135,14 @@ impl Engine {
     /// since a rule may have come meanwhile; slow mode is not, because a
     /// text resent after a lost answer may already be stored, and the
     /// server takes that one again by its send id before judging slow mode.
-    pub(crate) fn automod_refusal(&self, channel: Id, text: &str) -> Option<String> {
-        let c = self.community.as_ref()?;
-        let rule = c.automod_match(&self.identity(), channel, text)?;
+    pub(super) fn automod_refusal(
+        &self,
+        view: &MessagesView<'_>,
+        channel: Id,
+        text: &str,
+    ) -> Option<String> {
+        let c = view.community()?;
+        let rule = c.automod_match(&view.identity(), channel, text)?;
         Some(format!(
             "This message wasn't sent: it matches this server's rule \"{rule}\"."
         ))
@@ -148,74 +152,78 @@ impl Engine {
     /// under its slow mode at `now` (this device's clock, Unix seconds); 0
     /// when they may send. The engine's own time stands still while nothing is
     /// asked of it.
-    pub fn slowmode_wait(&self, channel: Id, now: u64) -> u64 {
-        let now = self.server_clock.at(now);
-        let held = self.moderation.held.get(&channel);
+    pub(super) fn slowmode_wait(&self, view: &MessagesView<'_>, channel: Id, now: u64) -> u64 {
+        let now = view.server_clock_at(now);
+        let held = self.held.get(&channel);
         // Before it began, a clock was set back since: it says nothing more.
-        let held = held.filter(|(at, as_of)| at.contains(&now) && *as_of == self.log_head());
+        let held = held.filter(|(at, as_of)| at.contains(&now) && *as_of == view.log_head());
         let held = held.map_or(0, |(at, _)| at.end - now);
-        held.max(self.slowmode_here(channel, now))
+        held.max(self.slowmode_here(view, channel, now))
     }
 
     /// The same by the log and what this device saw alone, `now` being the
     /// server's time.
-    fn slowmode_here(&self, channel: Id, now: u64) -> u64 {
-        let last = self.moderation.last_sent.get(&channel);
-        self.community.as_ref().zip(last).map_or(0, |(c, &last)| {
-            c.slowmode_wait(&self.identity(), channel, last, now)
+    fn slowmode_here(&self, view: &MessagesView<'_>, channel: Id, now: u64) -> u64 {
+        let last = self.last_sent.get(&channel);
+        view.community().zip(last).map_or(0, |(c, &last)| {
+            c.slowmode_wait(&view.identity(), channel, last, now)
         })
     }
 
     /// Notes that slow mode lets this member write in `channel` in `wait`
     /// seconds, as the server just said: another of their devices may have
     /// written there, or this one's clock be wrong.
-    pub(crate) fn held_by_slow_mode(&mut self, channel: Id, wait: u64) {
+    pub(super) fn held_by_slow_mode(
+        &mut self,
+        host: &mut MessagesHost<'_>,
+        channel: Id,
+        wait: u64,
+    ) {
         // It may count more than the log here says yet, but never more than a
         // channel can be set to.
         let wait = wait.min(MAX_SLOWMODE_SECONDS.into());
-        let now = self.server_clock.at(self.now);
-        let interval = self
-            .community
-            .as_ref()
+        let now = host.server_now();
+        let interval = host
+            .community()
             .and_then(|c| c.channels.get(&channel))
             .map_or(0, |c| u64::from(c.slowmode_seconds));
         if wait <= interval {
-            self.sent_at(channel, now.saturating_add(wait) - interval.min(now));
+            self.sent_at(host, channel, now.saturating_add(wait) - interval.min(now));
         }
-        if self.slowmode_here(channel, now) < wait {
+        if self.slowmode_here(&host.view(), channel, now) < wait {
             let until = now.saturating_add(wait);
-            let held = (now..until, self.log_head());
-            self.moderation.held.insert(channel, held);
+            let held = (now..until, host.log_head());
+            self.held.insert(channel, held);
         }
     }
 
     /// Seconds until the wait verification level stops holding this
     /// member back; 0 when it doesn't hold them back.
-    pub fn verification_wait(&self) -> u64 {
-        let Some(c) = &self.community else { return 0 };
-        let me = self.identity();
-        if c.verification != Verification::Wait || !c.is_unverified(&me, self.now) {
+    pub(super) fn verification_wait(&self, view: &MessagesView<'_>) -> u64 {
+        let Some(c) = view.community() else { return 0 };
+        let me = view.identity();
+        if c.verification != Verification::Wait || !c.is_unverified(&me, view.now()) {
             return 0;
         }
         c.members.get(&me).map_or(0, |m| {
             m.joined_at
                 .saturating_add(VERIFICATION_WAIT_SECONDS)
-                .saturating_sub(self.now)
+                .saturating_sub(view.now())
         })
     }
 
     /// When (Unix ms) the wait level stops holding this member back, so
     /// the view is shown again then; None when it doesn't hold them back.
-    pub(crate) fn verification_wakeup(&self) -> Option<u64> {
-        let wait = self.verification_wait();
-        (wait > 0).then(|| (self.now + wait) * 1000)
+    pub(super) fn verification_wakeup(&self, view: &MessagesView<'_>) -> Option<u64> {
+        let wait = self.verification_wait(view);
+        (wait > 0).then(|| (view.now() + wait) * 1000)
     }
 
     /// Notes a text of this identity's stored at `server_time`. One noted for
     /// later than now, before a clock was set back, gives way to any other.
-    pub(crate) fn sent_at(&mut self, channel: Id, server_time: u64) {
-        let now = self.server_clock.at(self.now);
-        let last = self.moderation.last_sent.entry(channel).or_default();
+    pub(super) fn sent_at(&mut self, host: &mut MessagesHost<'_>, channel: Id, server_time: u64) {
+        let now = host.server_now();
+        let last = self.last_sent.entry(channel).or_default();
         if *last > now {
             *last = 0;
         }
@@ -224,9 +232,14 @@ impl Engine {
 
     /// The automod rule a text from `sender` in `channel` matches, if any:
     /// such a text is hidden until someone chooses to show it.
-    pub fn automod_hold(&self, sender: &PublicKey, channel: Id, text: &str) -> Option<String> {
-        self.community
-            .as_ref()?
+    pub(super) fn automod_hold(
+        &self,
+        view: &MessagesView<'_>,
+        sender: &PublicKey,
+        channel: Id,
+        text: &str,
+    ) -> Option<String> {
+        view.community()?
             .automod_match(sender, channel, text)
             .map(str::to_owned)
     }
@@ -234,63 +247,64 @@ impl Engine {
     /// The automod rule a message matches, if any: its forum post title
     /// (empty for none) judged apart from its body, so no term matches
     /// across the two.
-    pub fn automod_hold_post(
+    pub(super) fn automod_hold_post(
         &self,
+        view: &MessagesView<'_>,
         sender: &PublicKey,
         channel: Id,
         title: &str,
         body: &str,
     ) -> Option<String> {
-        self.automod_hold(sender, channel, title)
-            .or_else(|| self.automod_hold(sender, channel, body))
+        self.automod_hold(view, sender, channel, title)
+            .or_else(|| self.automod_hold(view, sender, channel, body))
     }
 
     /// Publishes this device's report key, once per connection.
-    pub(crate) fn publish_report_key(&mut self) {
+    pub(super) fn publish_report_key(&mut self, host: &mut MessagesHost<'_>) {
         // One's own server passes on nothing of reports.
-        if self.moderation.key_sent || self.is_relayed() {
+        if self.key_sent || host.is_relayed() {
             return;
         }
-        self.moderation.key_sent = true;
-        let key = report::report_key(&self.keys.device);
-        self.request(
+        self.key_sent = true;
+        let key = report::report_key(host.device_signing_key());
+        host.request(
             Pending::ReportKey,
             Request::SetReportKey(pb::SetReportKey { key: Some(key) }),
         );
     }
 
     /// Whether this member holds Manage Messages in any channel now.
-    pub fn moderates(&self) -> bool {
-        let Some(c) = &self.community else {
+    pub(super) fn moderates(&self, view: &MessagesView<'_>) -> bool {
+        let Some(c) = view.community() else {
             return false;
         };
-        let me = self.identity();
+        let me = view.identity();
         c.channels.keys().any(|&ch| {
-            c.channel_permissions(&me, ch, self.now)
+            c.channel_permissions(&me, ch, view.now())
                 .contains(Permissions::MANAGE_MESSAGES)
         })
     }
 
     /// Asks for the open reports this device holds a copy of, once per
     /// connection unless `again`; they come as [`Event::Reports`].
-    pub fn fetch_reports(&mut self, again: bool) {
-        if !self.signed_in || !self.moderates() || (self.moderation.reports_asked && !again) {
+    pub(super) fn fetch_reports(&mut self, host: &mut MessagesHost<'_>, again: bool) {
+        if !host.signed_in() || !self.moderates(&host.view()) || (self.reports_asked && !again) {
             return;
         }
-        if self.is_relayed() && !again {
+        if host.is_relayed() && !again {
             return;
         }
-        self.moderation.reports_asked = true;
-        self.request(
+        self.reports_asked = true;
+        host.request(
             Pending::Reports,
             Request::GetReports(pb::GetReports { closed: true }),
         );
     }
 
     /// Closes a report for every moderator.
-    pub fn close_report(&mut self, id: u64, now_ms: u64) {
-        self.set_time(now_ms);
-        self.request(
+    pub(super) fn close_report(&self, host: &mut MessagesHost<'_>, id: u64, now_ms: u64) {
+        host.set_time(now_ms);
+        host.request(
             Pending::CloseReport,
             Request::CloseReport(pb::CloseReport { id }),
         );
@@ -298,18 +312,19 @@ impl Engine {
 
     /// Reports message `message` of `channel` to the channel's moderators.
     /// Answers [`Event::Reported`], or a failure for the channel.
-    pub fn report(
-        &mut self,
+    pub(super) fn report(
+        &self,
+        host: &mut MessagesHost<'_>,
         channel: Id,
         message: u64,
         reason: pb::ReportReason,
         comment: &str,
         now_ms: u64,
     ) {
-        self.set_time(now_ms);
-        self.news();
+        host.set_time(now_ms);
+        host.news();
         if comment.chars().count() > MAX_COMMENT {
-            return self.fail(
+            return host.fail(
                 Some(channel),
                 format!("Keep the reason under {MAX_COMMENT} characters."),
             );
@@ -323,7 +338,7 @@ impl Engine {
         // The message as stored, to carry its sealed bytes: asked by id,
         // so a reply in a thread is found too (a server that predates ids
         // answers by `before`, which finds top-level messages).
-        self.request(
+        host.request(
             Pending::ReportMessage(filing),
             Request::GetHistory(pb::GetHistory {
                 channel,
@@ -337,26 +352,31 @@ impl Engine {
 
     /// The reported message came: its sealed bytes are opened with the
     /// channel's keys, then the moderators' keys asked for.
-    pub(crate) fn report_message(&mut self, filing: Filing, messages: Vec<pb::StoredMessage>) {
+    pub(super) fn report_message(
+        &self,
+        host: &mut MessagesHost<'_>,
+        filing: Filing,
+        messages: Vec<pb::StoredMessage>,
+    ) {
         let stored = messages.into_iter().find(|m| {
             m.id == filing.message && m.channel == filing.channel && !m.control && !m.pins
         });
         let sealed = stored.and_then(|m| {
-            let slot = self.slot_of(filing.channel)?;
-            let s = self.slots.get(&slot)?;
+            let slot = host.slot_of(filing.channel)?;
+            let s = host.slots().get(&slot)?;
             [s.group.as_ref(), s.previous.as_ref()]
                 .into_iter()
                 .flatten()
                 .find_map(|g| g.sealed_plaintext(&m.envelope).ok())
         });
         let Some(sealed) = sealed else {
-            return self.fail(
+            return host.fail(
                 Some(filing.channel),
                 "This message can't be reported from this device: it isn't stored here any more, or this device can't open it.",
             );
         };
         let channel = filing.channel;
-        self.request(
+        host.request(
             Pending::ReportKeys(filing, sealed),
             Request::GetReportKeys(pb::GetReportKeys { channel }),
         );
@@ -366,8 +386,14 @@ impl Engine {
     /// this device's own replay shows are moderators' devices here, one
     /// device per moderator first (their newest), then more up to 50.
     /// Who wrote the message isn't one of them.
-    pub(crate) fn report_to(&mut self, filing: Filing, sealed: Vec<u8>, keys: Vec<pb::Signed>) {
-        let Some(c) = &self.community else { return };
+    pub(super) fn report_to(
+        &self,
+        host: &mut MessagesHost<'_>,
+        filing: Filing,
+        sealed: Vec<u8>,
+        keys: Vec<pb::Signed>,
+    ) {
+        let Some(c) = host.community() else { return };
         let author = author_now(c, &sealed);
         let mut by_moderator: BTreeMap<PublicKey, Vec<(u64, PublicKey, [u8; 32])>> =
             BTreeMap::new();
@@ -386,7 +412,7 @@ impl Engine {
                 continue;
             };
             if Some(member) != author
-                && c.channel_permissions(&member, filing.channel, self.now)
+                && c.channel_permissions(&member, filing.channel, host.now())
                     .contains(Permissions::MANAGE_MESSAGES)
             {
                 by_moderator
@@ -397,10 +423,10 @@ impl Engine {
         }
         if by_moderator.is_empty() {
             let alone = author.is_some_and(|a| {
-                c.channel_permissions(&a, filing.channel, self.now)
+                c.channel_permissions(&a, filing.channel, host.now())
                     .contains(Permissions::MANAGE_MESSAGES)
             });
-            return self.fail(
+            return host.fail(
                 Some(filing.channel),
                 if alone { "No moderator but who wrote this message can receive reports here yet, so this wasn't sent." } else { "No moderator here can receive reports yet, so this wasn't sent." },
             );
@@ -412,7 +438,7 @@ impl Engine {
             .keys()
             .filter(|m| {
                 Some(**m) != author
-                    && c.channel_permissions(m, filing.channel, self.now)
+                    && c.channel_permissions(m, filing.channel, host.now())
                         .contains(Permissions::MANAGE_MESSAGES)
             })
             .count();
@@ -452,7 +478,7 @@ impl Engine {
             })
             .collect();
         let (channel, message) = (filing.channel, filing.message);
-        self.request(
+        host.request(
             Pending::Report {
                 channel,
                 message,
@@ -470,16 +496,16 @@ impl Engine {
     /// Whether this community's log shows `identity` holding `device`, now
     /// or while they were a member: a report outlives a ban. The log was
     /// checked as it was applied, so its entries are only decoded here.
-    fn ever_held(&self, identity: &PublicKey, device: &PublicKey) -> bool {
+    fn ever_held(&self, view: &MessagesView<'_>, identity: &PublicKey, device: &PublicKey) -> bool {
         use moose_proto::v1::community_entry::Change;
-        let Some(c) = &self.community else {
+        let Some(c) = view.community() else {
             return false;
         };
         if let Some(m) = c.members.get(identity) {
             let d = m.identity.document();
             return d.devices.iter().any(|x| x.device_key == *device) || d.revoked.contains(device);
         }
-        self.log().iter().any(|signed| {
+        view.log().iter().any(|signed| {
             let document = crate::decode_entry(signed)
                 .and_then(|e| match e.change? {
                     Change::Found(f) => f.owner_document,
@@ -503,8 +529,8 @@ impl Engine {
     /// checked against the server's record of the message it names. One of
     /// this member's own message is left out: an older app may have sealed
     /// a copy to them all the same.
-    pub(crate) fn reports(&mut self, listed: Vec<pb::Report>) {
-        let me = self.identity();
+    pub(super) fn reports(&self, host: &mut MessagesHost<'_>, listed: Vec<pb::Report>) {
+        let me = host.identity();
         let reports = listed
             .into_iter()
             .filter_map(|r| {
@@ -520,14 +546,14 @@ impl Engine {
                     closed: (r.closed_at > 0)
                         .then(|| (r.closed_at, PublicKey::from_bytes(&r.closed_by).ok())),
                 };
-                let body = match report::open(&self.keys.device, &r.sealed) {
+                let body = match report::open(host.device_signing_key(), &r.sealed) {
                     Ok(body) => body,
                     Err(e) => {
                         report.problem = Some(e.to_string());
                         return Some(report);
                     }
                 };
-                let c = self.community.as_ref();
+                let c = host.community();
                 if c.and_then(|c| author_now(c, &body.sealed_message)) == Some(me) {
                     return None;
                 }
@@ -542,7 +568,7 @@ impl Engine {
                 // A message stored sealed has no sending device on record:
                 // this device opens the stored envelope itself.
                 let verified = if r.sender_device.is_empty() {
-                    self.verify_sealed_report(&body, &r)
+                    self.verify_sealed_report(&host.view(), &body, &r)
                 } else {
                     report::verify(&body, &listed).map_err(|e| e.to_string())
                 };
@@ -551,7 +577,9 @@ impl Engine {
                     // signature, so the author is the one this community's
                     // log shows holding that device, never the certificate's
                     // word alone.
-                    Ok(checked) if !self.ever_held(&checked.identity, &checked.device) => {
+                    Ok(checked)
+                        if !self.ever_held(&host.view(), &checked.identity, &checked.device) =>
+                    {
                         report.problem = Some(
                             "Who sent this can't be confirmed: nobody who is or was a member here holds the device that signed it."
                                 .into(),
@@ -587,7 +615,7 @@ impl Engine {
                 Some(report)
             })
             .collect();
-        self.events.push(Event::Reports(reports));
+        host.event(Event::Reports(reports));
     }
 
     /// Checks a report of a message stored sealed (decision record 0006):
@@ -596,6 +624,7 @@ impl Engine {
     /// device at the same epoch.
     fn verify_sealed_report(
         &self,
+        view: &MessagesView<'_>,
         body: &pb::ReportBody,
         listed: &pb::Report,
     ) -> Result<VerifiedSealed, String> {
@@ -603,9 +632,9 @@ impl Engine {
             return Err(report::ReportError::Mismatch.to_string());
         }
         let copy = verify_sealed(&body.sealed_message).map_err(|e| e.to_string())?;
-        let group = self
+        let group = view
             .slot_of(listed.channel)
-            .and_then(|slot| self.slots.get(&slot))
+            .and_then(|slot| view.slots().get(&slot))
             .and_then(|s| s.group.as_ref());
         if listed.envelope.is_empty() {
             return Err(

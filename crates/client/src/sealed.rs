@@ -26,7 +26,8 @@ use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 
 #[cfg(doc)]
 use crate::Message;
-use crate::{Engine, Event, Notice, Outgoing, Pending, mentions};
+use crate::messages::mentions;
+use crate::{Engine, Event, Notice, Outgoing, Pending};
 
 /// Batches one fetch may ask for.
 const MAX_BATCHES: usize = 8;

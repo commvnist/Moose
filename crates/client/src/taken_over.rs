@@ -42,7 +42,7 @@ use moose_proto::v1::{
     Stay, client_frame::Request, community_entry::Change,
 };
 
-use crate::own_changes::says_the_same;
+use crate::messages::own_changes::says_the_same;
 use crate::{
     BACK_PAGE, Engine, Event, Keep, MAX_PINS, Outgoing, Pending, Queued, SentText, Signing,
     ThreadRef, decode_entry, rich, unanswered::Asked,
@@ -4681,9 +4681,9 @@ mod tests {
 
     use super::*;
     use crate::is_failover;
+    use crate::messages::timer::Lasting;
     use crate::names_keys::{Read, channel};
     use crate::restored::Restored;
-    use crate::timer::Lasting;
     use crate::{Pending, Reply};
 
     const HOUR: u64 = 3_600;

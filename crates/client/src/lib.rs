@@ -27,43 +27,41 @@ use group_names::{GroupNames, RETRY_MAX_MS as NAMES_RETRY_MAX_MS};
 mod lacking;
 mod leaving;
 mod lost;
-pub mod mentions;
+mod messages;
 mod missing_keys;
-mod moderation;
 mod opened;
-mod own_changes;
 mod place;
 mod presence;
 mod renewing;
 pub use renewing::RENEWED;
 mod restore;
 mod restored;
-pub mod rich;
 mod sealed;
 mod split;
 mod taken_over;
 mod telling;
-mod timer;
 mod told_keys;
 mod trust;
 mod unanswered;
 
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
 pub use catch_up::MAX_MEMBER_ENTRIES;
+pub use messages::timer::{Lasting, ServerClock};
+pub use messages::{mentions, rich};
+use messages::{moderation, timer};
 pub use moose_core::status::Status;
 use presence::Statuses;
 pub use presence::{Source, Wish};
 pub use sealed::Signing;
 use sealed::{DeletionPlan, Pay, TextPlan};
 use telling::Telling;
-pub use timer::{Lasting, ServerClock};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use catch_up::Gossip;
 pub use lacking::{Again, MissingChange, WentOn};
+pub use messages::moderation::{Report, Reported};
 use missing_keys::{Answered, LateAnswers, MissingKeys};
-pub use moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
 use opened::Openings;
 pub use opened::{HOLDS_OPENED, Opening};
@@ -1679,7 +1677,8 @@ struct SentText {
     /// When that was heard, by this device's clock.
     taken_at: u64,
     /// The words it had before each edit it says now, and the number of the
-    /// edit that gave it those, oldest first, at most [`own_changes::WORDS_KEPT`].
+    /// edit that gave it those, oldest first, at most
+    /// [`messages::own_changes::WORDS_KEPT`].
     earlier: Vec<(u64, pb::Edit)>,
     /// The hub had it from an earlier try, which may name another message or
     /// say other words: it is still to be read ([`Engine::read_what_was_there`]).

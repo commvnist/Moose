@@ -139,7 +139,7 @@ mod tests {
     /// The page's test reads the same table.
     #[test]
     fn what_ends_everyone_is_what_the_page_marks() {
-        let table = include_str!("../../../web/tests/data/after-everyone.txt");
+        let table = include_str!("../../../../web/tests/data/after-everyone.txt");
         let mut rows = 0;
         for line in table.lines().filter(|l| !l.starts_with('#')) {
             let (code, goes) = line.split_once(' ').unwrap();
