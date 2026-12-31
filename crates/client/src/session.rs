@@ -26,6 +26,7 @@ use host::{SessionHost, SessionView};
 
 mod dates;
 mod host;
+mod replies;
 
 /// One engine's session: sign-in and the server and space it follows.
 pub(crate) struct Session {

@@ -23,6 +23,7 @@ mod host;
 pub mod mentions;
 pub mod moderation;
 pub(crate) mod own_changes;
+mod replies;
 pub mod rich;
 pub mod timer;
 

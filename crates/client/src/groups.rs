@@ -29,6 +29,7 @@ mod host;
 pub(crate) mod missing_keys;
 pub(crate) mod opened;
 pub(crate) mod place;
+mod replies;
 pub(crate) mod told_keys;
 
 /// One engine's groups: the openings judged, the keys told, and the answers

@@ -36,6 +36,7 @@ use taken_over::{Ask, LeftOpen, Move, StillThere};
 
 pub(crate) mod host;
 pub(crate) mod lacking;
+mod replies;
 pub(crate) mod restored;
 pub(crate) mod split;
 pub(crate) mod taken_over;

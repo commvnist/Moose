@@ -20,6 +20,7 @@ use moose_core::call_keys::{Party, Place as CallPlace};
 
 mod host;
 pub(crate) mod keys;
+mod replies;
 
 /// Why this device left its calls when the log no longer listed it.
 const UNLISTED: &str = "Your account stopped listing this device, so it left the call. If it still belongs to you, join again in a moment.";

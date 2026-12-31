@@ -24,6 +24,7 @@ use trust::{Attestations, Away, AwayAnswers, InCharge};
 
 pub(crate) mod catch_up;
 mod host;
+mod replies;
 pub(crate) mod trust;
 
 /// Whether `next` is words the person wrote that wait for the person, or for
