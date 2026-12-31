@@ -66,13 +66,12 @@ pub struct DeviceSigner<'a>(pub &'a SigningKey);
 impl Signer for DeviceSigner<'_> {
     fn sign(&self, payload: &[u8]) -> Result<Vec<u8>, SignerError> {
         // MLS signs a SignContent: first the label, its length in one byte
-        // below 64, itself beginning "MLS 1.0 " ([`SigningKey::sign_raw`]).
-        let labelled = matches!(payload.split_first(),
-            Some((&length, rest)) if length < 64 && rest.starts_with(b"MLS 1.0 "));
-        if !labelled {
-            return Err(SignerError::SigningError);
-        }
-        Ok(self.0.sign_raw(payload).to_vec())
+        // below 64, itself beginning "MLS 1.0 ". `sign_mls` checks that and
+        // keeps raw arbitrary signing inside moose-crypto.
+        self.0
+            .sign_mls(payload)
+            .map(|signature| signature.to_vec())
+            .ok_or(SignerError::SigningError)
     }
 
     fn signature_scheme(&self) -> SignatureScheme {

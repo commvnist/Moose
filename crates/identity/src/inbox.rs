@@ -89,8 +89,7 @@ impl Item {
         if self.sealed_door.is_empty() {
             return None;
         }
-        let secret = recipient.agreement_secret();
-        let plain = sealed_box::open(DOOR_LABEL, &secret, &self.sealed_door).ok()?;
+        let plain = sealed_box::open_for(DOOR_LABEL, recipient, &self.sealed_door).ok()?;
         let home = pb::HomeDoor::decode(plain.as_slice()).ok()?;
         (home.sender == self.sender_key().as_bytes()
             && home.item == self.id
@@ -138,8 +137,7 @@ pub fn sign_item_with_door(
                 item: id.to_vec(),
                 host: verify_document(&document).ok()?.address.host().to_string(),
             };
-            let key = recipient.agreement_key()?;
-            Some(sealed_box::seal(DOOR_LABEL, &key, &home.encode_to_vec()))
+            sealed_box::seal_to(DOOR_LABEL, &recipient, &home.encode_to_vec())
         })
         .unwrap_or_default();
     let kind = match kind {

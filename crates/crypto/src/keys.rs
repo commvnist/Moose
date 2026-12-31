@@ -142,7 +142,7 @@ impl PublicKey {
     /// The X25519 key that seals to whoever holds this key: the same point,
     /// as X25519 writes it. None for the few points of small order, whose
     /// boxes anybody opens.
-    pub fn agreement_key(&self) -> Option<[u8; 32]> {
+    pub(crate) fn agreement_key(&self) -> Option<[u8; 32]> {
         let key = ed25519_dalek::VerifyingKey::from_bytes(&self.0)
             .expect("PublicKey holds only valid points");
         (!key.is_weak()).then(|| key.to_montgomery().to_bytes())
@@ -268,18 +268,23 @@ impl SigningKey {
         PublicKey(self.0.verifying_key().to_bytes())
     }
 
-    /// The secret half of [`PublicKey::agreement_key`].
-    pub fn agreement_secret(&self) -> x25519_dalek::StaticSecret {
+    /// The secret half of [`PublicKey::agreement_key`]. Kept private to
+    /// moose-crypto; identity and e2ee use `sealed_box`'s narrow agreement
+    /// helpers instead, and `sealed_box` is not re-exported by moose-core.
+    pub(crate) fn agreement_secret(&self) -> x25519_dalek::StaticSecret {
         x25519_dalek::StaticSecret::from(self.0.to_scalar_bytes())
     }
 
-    /// Signs bytes as they are, with no context string: only for a protocol
-    /// that binds its own labels into what it signs. MLS signs a TLS-encoded
-    /// SignContent whose first byte is the short length prefix of
-    /// `"MLS 1.0 " || label`, never the 'c' (0x63) every context string here
-    /// begins with.
-    pub fn sign_raw(&self, message: &[u8]) -> [u8; 64] {
-        self.0.sign(message).to_bytes()
+    /// Signs an MLS `SignContent`, whose first byte is the short length
+    /// prefix of `"MLS 1.0 " || label` and so never the 'c' (0x63) every
+    /// context string here begins with. Public only for `moose-mls-wire`'s
+    /// OpenMLS signer; anything not labelled as MLS is refused, so this
+    /// cannot sign arbitrary bytes through the shared `moose_core::keys`
+    /// re-export.
+    pub fn sign_mls(&self, payload: &[u8]) -> Option<[u8; 64]> {
+        let labelled = matches!(payload.split_first(),
+            Some((&length, rest)) if length < 64 && rest.starts_with(b"MLS 1.0 "));
+        labelled.then(|| self.0.sign(payload).to_bytes())
     }
 
     pub fn sign(&self, purpose: Purpose, body: Vec<u8>) -> Signed {

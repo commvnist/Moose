@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::encryption::{EpochKey, key_mark};
 use moose_crypto::keys::{PublicKey, SigningKey, random_bytes};
+use moose_crypto::sealed_box;
 
 const LINK_LABEL: &[u8] = b"moose.v1 told-link";
 const KEY_LABEL: &[u8] = b"moose.v1 told-key";
@@ -48,7 +49,7 @@ pub fn size(steps: usize, devices: usize) -> usize {
 
 /// Whether anything can be sealed to `device`.
 pub fn can_be_told(device: &PublicKey) -> bool {
-    device.agreement_key().is_some()
+    sealed_box::agreement_key(device).is_some()
 }
 
 /// The links of a chain of steps, each made of what it leads to.
@@ -139,7 +140,7 @@ pub fn seal(steps: &[Step], to: &[(PublicKey, usize)]) -> (pb::SealedKeys, BTree
         let (secret, mut out) = (secret_of(&links[i]), step_of(&nonce, step, &links[i..]));
         let by = x25519_dalek::PublicKey::from(&secret).to_bytes();
         for (device, _) in to.iter().filter(|(_, from)| *from == i) {
-            let Some(key) = device.agreement_key() else {
+            let Some(key) = sealed_box::agreement_key(device) else {
                 continue;
             };
             if named.insert(name(device)) {
@@ -207,7 +208,7 @@ pub fn told<'a>(
         let Some((i, link)) = picks.get(named.as_slice()) else {
             continue;
         };
-        let (Some(at), Some(key)) = (i.checked_sub(first), device.agreement_key()) else {
+        let (Some(at), Some(key)) = (i.checked_sub(first), sealed_box::agreement_key(device)) else {
             continue;
         };
         let (secret, by) = secrets.entry(at).or_insert_with(|| {
@@ -231,8 +232,8 @@ pub fn open(device: &SigningKey, sealed: &pb::SealedKeys) -> Option<Vec<Step>> {
     let me = device.public();
     let (at, link) = *picks(sealed).get(name(&me).as_slice())?;
     let by: [u8; 32] = sealed.steps[at].by.as_slice().try_into().ok()?;
-    let shared = device.agreement_secret().diffie_hellman(&by.into());
-    let mut link = Some(for_device(shared.as_bytes(), &by, &me, link));
+    let shared = sealed_box::agree_bytes(device, &by);
+    let mut link = Some(for_device(&shared, &by, &me, link));
     let (mut steps, mut links) = (Vec::new(), Vec::new());
     for step in &sealed.steps[at..] {
         let this = link.take()?;

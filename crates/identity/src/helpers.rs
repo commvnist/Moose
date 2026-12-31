@@ -117,7 +117,7 @@ impl HelperSet {
         let mut shares = Zeroizing::new(Vec::new());
         let mut slots = Vec::new();
         for (slot, helper) in helpers.iter().enumerate() {
-            let to = helper.agreement_key().ok_or(HelperError::BadKey)?;
+            let to = sealed_box::agreement_key(helper).ok_or(HelperError::BadKey)?;
             let share: Zeroizing<[u8; 32]> = Zeroizing::new(random_bytes());
             let answer: Zeroizing<[u8; 32]> = Zeroizing::new(random_bytes());
             let sealed = |label, plain: &[u8; 32]| {
@@ -190,14 +190,11 @@ pub fn token(
     owner: &PublicKey,
     address: &Address,
 ) -> Result<Zeroizing<[u8; 32]>, HelperError> {
-    let other = other.agreement_key().ok_or(HelperError::BadKey)?;
-    let shared = own
-        .agreement_secret()
-        .diffie_hellman(&x25519_dalek::PublicKey::from(other));
+    let shared = sealed_box::agree(own, other).ok_or(HelperError::BadKey)?;
     let mut info = TOKEN.to_vec();
     info.extend_from_slice(owner.as_bytes());
     info.extend_from_slice(address.to_string().as_bytes());
-    Ok(expand(shared.as_bytes(), &info))
+    Ok(expand(&*shared, &info))
 }
 
 /// The id of the request whose holder has `token`: nobody else can make a
@@ -333,7 +330,7 @@ pub fn open_answer(
 ) -> Result<Zeroizing<[u8; 32]>, HelperError> {
     opened(
         &bound(ANSWER, address, id, slot),
-        &own.agreement_secret(),
+        own,
         sealed,
     )
 }
@@ -354,7 +351,7 @@ pub fn pass_on(
 ) -> Result<Vec<u8>, HelperError> {
     let share = opened(
         &bound(SHARE, address, id, slot),
-        &own.agreement_secret(),
+        own,
         sealed,
     )?;
     let mut plain = Zeroizing::new([0u8; 64]);
@@ -492,10 +489,10 @@ fn passing(address: &Address, id: &SetId, slot: u8, tie: &[u8; 32]) -> Vec<u8> {
 
 fn opened(
     label: &[u8],
-    secret: &x25519_dalek::StaticSecret,
+    secret: &SigningKey,
     sealed: &[u8],
 ) -> Result<Zeroizing<[u8; 32]>, HelperError> {
-    let plain = sealed_box::open(label, secret, sealed).map_err(|_| HelperError::Unopened)?;
+    let plain = sealed_box::open_for(label, secret, sealed).map_err(|_| HelperError::Unopened)?;
     let mut key: [u8; 32] = plain
         .as_slice()
         .try_into()

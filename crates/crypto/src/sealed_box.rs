@@ -13,6 +13,7 @@ use hkdf::Hkdf;
 use rand_core::RngCore;
 
 use crate::chance::OsRng;
+use crate::keys::{PublicKey, SigningKey};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -20,6 +21,46 @@ const KEY: usize = 32;
 const NONCE: usize = 24;
 
 const TAG: usize = 16;
+
+/// The X25519 public half of a validated key, or None for a low-order point.
+/// Used across crates by identity and e2ee; this module is deliberately not
+/// re-exported by the `moose-core` compatibility crate.
+pub fn agreement_key(public: &PublicKey) -> Option<[u8; KEY]> {
+    public.agreement_key()
+}
+
+/// Seals `plaintext` to `recipient` under `label`, or None when the key has
+/// no usable X25519 half.
+pub fn seal_to(
+    label: &[u8],
+    recipient: &PublicKey,
+    plaintext: &[u8],
+) -> Option<Vec<u8>> {
+    Some(seal(label, &recipient.agreement_key()?, plaintext))
+}
+
+/// Opens a box sealed to the signing key `secret`'s agreement half.
+pub fn open_for(
+    label: &[u8],
+    secret: &SigningKey,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, Unopened> {
+    open(label, &secret.agreement_secret(), sealed)
+}
+
+/// The X25519 shared secret between `secret` and `public`, or None when
+/// `public` has no usable agreement half.
+pub fn agree(secret: &SigningKey, public: &PublicKey) -> Option<Zeroizing<[u8; KEY]>> {
+    Some(agree_bytes(secret, &public.agreement_key()?))
+}
+
+/// The X25519 shared secret between `secret` and an X25519 public key.
+pub fn agree_bytes(secret: &SigningKey, public: &[u8; KEY]) -> Zeroizing<[u8; KEY]> {
+    let shared = secret
+        .agreement_secret()
+        .diffie_hellman(&x25519_dalek::PublicKey::from(*public));
+    Zeroizing::new(*shared.as_bytes())
+}
 
 /// Why a box did not open.
 #[derive(Debug, PartialEq, Eq)]
