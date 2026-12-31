@@ -245,6 +245,7 @@ import type {
   Unsettled,
 } from "./worker/conn";
 import { b64, unb64 } from "./shared/bytes";
+import { conns, history, identityConns, memberConns, saved, setHistory, setSaved, setStore, store } from "./worker/state";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
 import { ViewsService } from "./worker/views";
@@ -590,18 +591,13 @@ async function askHomesDoor() {
 
 // -- State ------------------------------------------------------------------
 
-let store: Store | null = null;
-
 function globalStore(): Store {
   if (!store) throw new Problem("The app's storage isn't open yet.");
   return store;
 }
-/// The messages this device keeps; null while the app flag is off.
-let history: History | null = null;
 /// What is received while no history opens, kept beside the account for
 /// the next start's.
 let held: Held | null = null;
-let saved: Saved | null = null;
 /// Set where the account's keys change, or are about to: the next save says
 /// so to the other tabs, which start again from it.
 let keysAnew: object | null = null;
@@ -1798,24 +1794,10 @@ function named(home: Conn, state: HostState): HostState {
   return { ...state, goesOnAt: state.goesOnAt.map((g) => ({ ...g, name: name(g.space) })) };
 }
 
-const conns = new Map<string, Conn>();
-
-/// Connections signed in with the identity, for conversations hosted on a
-/// server whose community this account takes part in under a member key:
-/// that community's connection, in `conns`, signs in with the member key,
-/// so the server never sees the two keys on one connection.
-const identityConns = new Map<string, Conn>();
-
 /// The connection the conversations hosted on `host` use.
 function spaceConn(host: string): Conn | undefined {
   return identityConns.get(host) ?? conns.get(host);
 }
-
-/// Connections signed in with a community's member key at another server
-/// than the community's own: its hub once it moved, or a server keeping a
-/// copy, asked for it or read while the hub can't be reached. By
-/// `memberConnKey`. Such a server sees the member key, never the identity.
-const memberConns = new Map<string, Conn>();
 
 function memberConnKey(community: string, host: string): string {
   return `${community} ${host}`;
@@ -11931,7 +11913,7 @@ async function repairMessages(): Promise<number | null> {
   if (history) {
     await history.idle();
     held = globalStore().holdInstead();
-    history = null;
+    setHistory(null);
   }
   return globalStore().repairHistory(othersRun);
 }
@@ -13651,7 +13633,7 @@ let removing: Promise<void> | null = null;
 /// stored for it.
 async function stopAll() {
   const noted = store && noteLeaves(store.leaves(), "left").noted;
-  saved = null;
+  setSaved(null);
   copies = [];
   signedWith = null;
   for (const c of allConns()) close(c);
@@ -13662,7 +13644,7 @@ async function stopAll() {
   saver.forget();
   await within(saver.settled(), LAST_WRITE_MS);
   await noted;
-  history = null;
+  setHistory(null);
   held = null;
 }
 
@@ -17313,13 +17295,13 @@ const readyForAccount = async () => {
 async function finishAccount(state: Saved, session: { token: string }) {
   if (!saved && !KEEP_HISTORY) await globalStore().begin().catch(staleThrows);
   if (!saved && KEEP_HISTORY) {
-    history = await globalStore().newHistory(openHistory).catch(staleThrows);
+    setHistory(await globalStore().newHistory(openHistory).catch(staleThrows));
     keepWarning = history ? null : KEEPS_NONE;
     // What waits beside the account saved before is another account's.
     if (!history) held = await globalStore().hold(false);
   }
   state.token = session.token;
-  saved = state;
+  setSaved(state);
   whoAmI(state);
   await persist();
   void proveSession();
@@ -17439,11 +17421,11 @@ async function mendNew(): Promise<void> {
 }
 
 async function openStore() {
-  store = await Store.open();
-  store.room = (took) => storageSvc.needRoom(took);
-  store.onClosed = (error) => saved && storageSvc.notStored(error);
+  setStore(await Store.open());
+  store!.room = (took) => storageSvc.needRoom(took);
+  store!.onClosed = (error) => saved && storageSvc.notStored(error);
   // A start or an unlock that ends a repair cut short may take a while.
-  store.onPuttingBack = (part) => postMessage({ type: "puttingBack", part } satisfies Push);
+  store!.onPuttingBack = (part) => postMessage({ type: "puttingBack", part } satisfies Push);
 }
 
 /// How often the account is read before the page says that it can't be, and how
@@ -17528,12 +17510,12 @@ async function openAccount(step?: string): Promise<Opened> {
     );
     if (forgotten) {
       let failed: unknown = null;
-      history = await (raw ? openHistory() : within(openHistory(), HISTORY_WAIT_MS)).catch((error: unknown) => {
+      setHistory(await (raw ? openHistory() : within(openHistory(), HISTORY_WAIT_MS)).catch((error: unknown) => {
         if (error instanceof StaleKey) throw error;
         console.error("moose: couldn't open the kept messages:", error);
         failed = error;
         return null;
-      });
+      }));
       // The account goes on without them, and what comes waits beside it.
       // Making an account here deletes one that is damaged.
       if (raw && history) opensWell();
@@ -17556,13 +17538,13 @@ async function openAccount(step?: string): Promise<Opened> {
   }
   await loaded();
   saver.found(await store.loadQueued());
-  saved = { ...socialDefaults(), ...raw };
-  if (saved.recovery && !unsavedRecovery()) {
-    const of = recovery_public(saved.recovery);
-    const said = saved.recoverySaid?.of === of ? saved.recoverySaid.is : null;
-    if (said !== "held" && said !== "typed") saved.recoverySaid = { of, is: "gone" };
+  setSaved({ ...socialDefaults(), ...raw });
+  if (saved!.recovery && !unsavedRecovery()) {
+    const of = recovery_public(saved!.recovery);
+    const said = saved!.recoverySaid?.of === of ? saved!.recoverySaid.is : null;
+    if (said !== "held" && said !== "typed") saved!.recoverySaid = { of, is: "gone" };
   }
-  saved.recovery = unsavedRecovery();
+  saved!.recovery = unsavedRecovery();
   await copiesHere().catch(copyFailed);
   noteOwnKey(
     store.way("account")
@@ -17578,19 +17560,19 @@ async function openAccount(step?: string): Promise<Opened> {
       .dropStale(homeLock())
       .catch((error: unknown) => console.error("moose: old device-lock shares not dropped:", error));
   }
-  takeWays(saved.doors ?? {});
-  for (const { server, door } of present(saved.list)) if (door) spare(server.split("!")[0], door);
+  takeWays(saved!.doors ?? {});
+  for (const { server, door } of present(saved!.list)) if (door) spare(server.split("!")[0], door);
   doorsOfFriends();
   // On a full disk what is here shows all the same, with why nothing comes.
   await persist().catch((error: unknown) => {
     if (!isFull(error) && !saysFull(error)) throw error;
   });
   void dropForKeys();
-  active = saved.home;
-  whoAmI(saved);
+  active = saved!.home;
+  whoAmI(saved!);
   placesChanged();
   const kept = desk && returnToDesk(desk, step);
-  postMessage({ type: "emoji", used: saved.emoji ?? [] } satisfies Push);
+  postMessage({ type: "emoji", used: saved!.emoji ?? [] } satisfies Push);
   unsent.clear();
   typed.clear();
   keptEdits.clear();
