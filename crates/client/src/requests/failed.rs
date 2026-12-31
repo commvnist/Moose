@@ -106,7 +106,7 @@ pub(crate) mod tests {
     use moose_proto::v1::ErrorCode;
 
     use super::*;
-    use crate::names_keys::Read;
+    use crate::names::names_keys::Read;
     use crate::{
         Change, Event, KEYS_TRIES, MOVING_RETRY_MS, Outgoing, Pending, Queued, Reply, Request,
     };

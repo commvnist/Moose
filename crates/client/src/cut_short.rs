@@ -6,7 +6,7 @@ use moose_core::encryption::Head;
 use moose_core::keys::{Purpose, SigningKey};
 
 use super::*;
-use crate::names_keys::{Read, channel};
+use crate::names::names_keys::{Read, channel};
 use crate::requests::failed::tests::{failure, told};
 use crate::tests::engine;
 

@@ -6,8 +6,10 @@ use std::collections::BTreeSet;
 use moose_core::community::{invite_code_hash, open_entry, sign_entry_with};
 use moose_core::encryption::Head;
 
-use super::*;
+use crate::names::telling;
 use crate::tests::engine;
+use crate::*;
+use moose_core::names::{self, NamesKey, NamesKeys};
 
 const T0: u64 = 1_750_000_000;
 
@@ -1526,7 +1528,11 @@ fn a_text_is_as_long_from_a_member_with_a_profile_as_from_one_without() {
         let mut r = Read::joined();
         if with_profile {
             let key = SigningKey::from_seed(&r.e.keys().identity.to_seed());
-            r.e.set_member_profile(crate::behind::tests::says(&SigningKey::generate(), 1, &key));
+            r.e.set_member_profile(crate::names::behind::tests::says(
+                &SigningKey::generate(),
+                1,
+                &key,
+            ));
             r.e.set_profile_key(vec![7; 32]);
         }
         let head = r.log().head_sequence;
@@ -1586,7 +1592,7 @@ fn who_a_member_is_is_read_from_what_was_there_before_every_text_told_it() {
     let sealed = names::seal(&r.first, names::Field::Profile, &saved);
     let now = Some(people[0].public());
     let is = |e: &Engine| e.member_profile(&member).map(|p| p.identity_key);
-    let written = crate::behind::Written {
+    let written = crate::names::behind::Written {
         server_time: 1,
         head: None,
     };
@@ -1595,7 +1601,7 @@ fn who_a_member_is_is_read_from_what_was_there_before_every_text_told_it() {
 
     let state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
     assert_eq!(state.member_profiles, [saved]);
-    let mut e = crate::behind::tests::from_before(&r.e);
+    let mut e = crate::names::behind::tests::from_before(&r.e);
     assert!(is(&e) == now && !e.doubted(&member));
     e.offer_profile(&member, &profile_of(&people[1], 1, &member), &[], &written);
     assert!(is(&e).is_none() && e.doubted(&member));
@@ -1965,7 +1971,7 @@ fn whoever_asks_for_the_names_is_answered_though_the_newest_key_never_came() {
     for held in [&none, &one, &same] {
         assert!(r.e.leaves_names_ask(held, true));
     }
-    r.e.set_time(r.e.now_ms() + crate::lost::KEY_WAIT_MS);
+    r.e.set_time(r.e.now_ms() + crate::names::lost::KEY_WAIT_MS);
     assert!(!r.e.leaves_names_ask(&none, true));
     assert!(!r.e.leaves_names_ask(&one, true));
     // Who holds the same gains nothing by it.
@@ -1985,7 +1991,7 @@ fn a_key_is_told_on_though_a_newer_one_is_told_nobody() {
 
 #[test]
 fn two_keys_named_while_this_device_was_away_say_nothing_of_who_named_them() {
-    let wait = crate::lost::KEY_WAIT_MS;
+    let wait = crate::names::lost::KEY_WAIT_MS;
     let ready = |r: &mut Read| {
         r.e.set_signed_in(true);
         r.e.names_keys_may_come();

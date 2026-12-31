@@ -564,8 +564,8 @@ impl Engine {
             .changes
             .iter()
             .chain(self.requests.submitted.iter());
-        self.anew
-            .retain(|c| waiting.clone().any(|a| a.change == *c));
+        let keep: Vec<_> = waiting.map(|a| a.change.clone()).collect();
+        self.keep_anew(&keep);
     }
 
     pub(crate) fn submitted(&self) -> Option<&Asked> {

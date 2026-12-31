@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn only_a_saved_map_for_the_reconstructed_checkpoint_is_used() {
-        let read = crate::names_keys::Read::owned();
+        let read = crate::names::names_keys::Read::owned();
         let sequence = read.log().head_sequence;
         let channel = read.channel;
         for (saved_at, saved_channel, pending) in [

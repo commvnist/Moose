@@ -872,7 +872,7 @@ mod tests {
     use moose_proto::v1::ErrorCode;
 
     use super::*;
-    use crate::names_keys::Read;
+    use crate::names::names_keys::Read;
     use crate::{Engine, Reply, Request};
 
     /// A change made here, and gone out as the connection dropped.
@@ -1126,7 +1126,7 @@ mod tests {
                         bot: bot.public().to_vec(),
                     }),
                     _ => {
-                        let document = Some(crate::names_keys::two_devices(&r.e, 2));
+                        let document = Some(crate::names::names_keys::two_devices(&r.e, 2));
                         Change::UpdateIdentity(pb::UpdateIdentity { document })
                     }
                 };

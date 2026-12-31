@@ -1630,8 +1630,8 @@ mod tests {
     use moose_core::keys::SigningKey;
 
     use super::*;
-    use crate::names_keys::document_for;
-    use crate::names_keys::{Read, channel};
+    use crate::names::names_keys::document_for;
+    use crate::names::names_keys::{Read, channel};
 
     const A: Permissions = Permissions::SEND_MESSAGES;
     const B: Permissions = Permissions::ATTACH_FILES;
@@ -2094,7 +2094,7 @@ mod tests {
     fn joins(who: &SigningKey, code: &[u8]) -> Change {
         Change::Join(pb::Join {
             invite_code: code.to_vec(),
-            identity_document: Some(crate::names_keys::document_of(who, 1)),
+            identity_document: Some(crate::names::names_keys::document_of(who, 1)),
             ..Default::default()
         })
     }
@@ -2693,7 +2693,7 @@ mod tests {
     /// a server that has the key for somebody else is followed by nobody unasked.
     #[test]
     fn a_member_key_is_nobody_elses_unasked_on_a_server_put_back() {
-        use crate::behind::tests::{binding, binds, comes, people};
+        use crate::names::behind::tests::{binding, binds, comes, people};
         let [key, ada, eve] = people();
         for (theirs, follows) in [(None, true), (Some(&ada), true), (Some(&eve), false)] {
             let mut r = Read::owned();
@@ -2727,7 +2727,7 @@ mod tests {
     /// done to them.
     #[test]
     fn members_of_other_servers_are_named_by_what_they_wrote() {
-        use crate::behind::tests::{binds, comes, people, reads, says_as};
+        use crate::names::behind::tests::{binds, comes, people, reads, says_as};
         let mut r = Read::owned();
         let owner = r.owner_key();
         let [ada, dee, one] = people();

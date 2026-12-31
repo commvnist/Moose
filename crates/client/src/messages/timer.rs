@@ -247,7 +247,7 @@ mod tests {
     use moose_proto::v1 as pb;
 
     use super::*;
-    use crate::names_keys::Read;
+    use crate::names::names_keys::Read;
     use crate::{Engine, Event, Sending};
 
     const DAY: u32 = 86_400;

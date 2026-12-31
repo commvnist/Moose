@@ -166,7 +166,7 @@ mod tests {
     use moose_proto::v1::{ErrorCode, client_frame::Request};
 
     use super::*;
-    use crate::names_keys::Read;
+    use crate::names::names_keys::Read;
     use crate::requests::failed::tests::failure;
     use crate::{Pending, Reply, Signing};
 
@@ -286,7 +286,7 @@ mod tests {
         }));
         assert!(goes_after(&mut r, |r| r.e.set_pins(channel, vec![], now)));
         assert!(goes_after(&mut r, |r| {
-            r.e.change(crate::names_keys::channel("second"), now);
+            r.e.change(crate::names::names_keys::channel("second"), now);
         }));
         assert!(goes_after(&mut r, |r| r.e.send_anyway(channel, 0, now)));
         assert!(goes_after(&mut r, |r| {
@@ -312,7 +312,7 @@ mod tests {
     fn a_change_the_server_took_is_a_reason_to_ask() {
         let mut r = Read::owned();
         let now = r.e.now_ms();
-        assert!(r.e.change(crate::names_keys::channel("second"), now));
+        assert!(r.e.change(crate::names::names_keys::channel("second"), now));
         r.requests();
         assert!(goes_after(&mut r, |r| r.answer(
             |p| matches!(p, Pending::Submit(_)),

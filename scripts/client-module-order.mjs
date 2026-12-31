@@ -20,9 +20,9 @@ const ROOT = fileURLToPath(new URL("../crates/client/src/", import.meta.url));
 /// Modules from the bottom layer (0) upward. A reference may only go to the
 /// same or a lower layer.
 const LAYERS = [
-  ["group_names", "leaving", "outbox", "telling"],
-  ["groups", "messages", "requests"],
-  ["behind", "call", "called", "history", "lost"],
+  ["group_names", "outbox"],
+  ["groups", "messages", "names", "requests"],
+  ["call", "history"],
   ["divergence", "presence", "restore", "session"],
 ];
 

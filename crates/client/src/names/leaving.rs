@@ -16,7 +16,8 @@ use moose_core::permissions::Permissions;
 use moose_proto::v1::Signed;
 use moose_proto::v1::community_entry::Change;
 
-use crate::Engine;
+use super::Names;
+use super::host::{NamesHost, NamesView};
 use crate::outbox::sealed::random_below;
 
 /// Several who leave together are answered with one key.
@@ -28,15 +29,15 @@ const WINDOW_MS: (u64, u64) = (30_000, 600_000);
 /// don't fill the log.
 const APART_SECONDS: u64 = 600;
 
-impl Engine {
+impl Names {
     /// Draws when to name a new key, if one is due that this app may name.
-    pub(crate) fn plan_names_key(&mut self) {
-        self.look_for_names_key();
-        let c = self.community.as_ref();
-        if !c.is_some_and(|c| c.names_key_due || self.names_keys_parted(c)) {
+    pub(crate) fn plan_names_key(&mut self, host: &mut NamesHost<'_>) {
+        self.look_for_names_key(host);
+        let c = host.community();
+        if !c.is_some_and(|c| c.names_key_due || self.names_keys_parted(&host.view(), c)) {
             self.names_key_put_off_by.clear();
         }
-        let Some(c) = c.filter(|c| self.may_renew_names_key(c)) else {
+        let Some(c) = c.filter(|c| self.may_renew_names_key(&host.view(), c)) else {
             self.names_key_due_at = None;
             return;
         };
@@ -55,11 +56,11 @@ impl Engine {
         let step = newest.and_then(|id| c.names_steps.get(&names::check_of(&id)));
         let apart = step.map_or(0, |s| {
             let ready = s.at.saturating_add(APART_SECONDS);
-            ready.saturating_sub(self.now).min(APART_SECONDS)
+            ready.saturating_sub(host.now()).min(APART_SECONDS)
         });
         let (least, most) = WINDOW_MS;
         let window = (c.members.len() as u64 * 1000).clamp(least, most);
-        let drawn = self.now_ms + LEAST_MS + random_below(window);
+        let drawn = host.now_ms() + LEAST_MS + random_below(window);
         // A plan put off has waited for its distance already: a key named
         // since only gives its own time to come.
         self.names_key_due_at = Some(match planned {
@@ -72,29 +73,29 @@ impl Engine {
 
     /// Not where the member appears offline: the entry would show they
     /// aren't.
-    fn may_renew_names_key(&self, c: &Community) -> bool {
-        let me = self.identity();
-        (c.names_key_due || self.names_keys_parted(c))
-            && self.signed_in()
-            && self.member()
-            && !self.is_reading()
-            && self.appears_offline() != Some(true)
+    fn may_renew_names_key(&self, view: &NamesView<'_>, c: &Community) -> bool {
+        let me = view.identity();
+        (c.names_key_due || self.names_keys_parted(view, c))
+            && view.signed_in()
+            && view.member()
+            && !view.is_reading()
+            && view.appears_offline() != Some(true)
             && c.members.len() > 1
             && !self.names_keys.roots().is_empty()
             && c.base_permissions(&me)
                 .contains(Permissions::CHANGE_NICKNAME)
-            && self.names_key_reaches(c)
+            && self.names_key_reaches(view, c)
     }
 
     /// Whether this device holds names keys that nobody has joined: no one
     /// it holds opens the others. Where it lacks the newest and the log says
     /// that one opens them, it only has yet to hear of it, for a while.
-    fn names_keys_parted(&self, c: &Community) -> bool {
+    fn names_keys_parted(&self, view: &NamesView<'_>, c: &Community) -> bool {
         let roots = self.names_keys.roots();
         let Some(newest) = c.names_key_newest.filter(|_| roots.len() > 1) else {
             return false;
         };
-        if self.names_keys.get(&newest).is_some() || self.newest_never_came() {
+        if self.names_keys.get(&newest).is_some() || self.newest_never_came(view) {
             return true;
         }
         let mut linked: BTreeSet<KeyId> = [newest].into();
@@ -114,54 +115,62 @@ impl Engine {
         !roots.iter().all(is_linked)
     }
 
-    pub(crate) fn names_key_due_wakeup(&self) -> Option<u64> {
+    pub(crate) fn names_key_due_wakeup(&self, view: &NamesView<'_>) -> Option<u64> {
         // Where this device waits for a key that would join those it holds.
         let doubts = || {
             let missing = self.newest_missing.as_ref()?;
             let parted = self.names_keys.roots().len() > 1;
-            Some(missing.until()).filter(|&at| parted && self.now_ms < at)
+            Some(missing.until()).filter(|&at| parted && view.now_ms() < at)
         };
-        (self.names_key_due_at.or_else(doubts)).filter(|_| self.signed_in())
+        (self.names_key_due_at.or_else(doubts)).filter(|_| view.signed_in())
     }
 
-    pub(crate) fn names_key_due_tick(&mut self) {
-        if self.names_key_due_at.is_none() && self.newest_never_came() {
-            self.plan_names_key();
+    pub(crate) fn names_key_due_tick(&mut self, host: &mut NamesHost<'_>) {
+        if self.names_key_due_at.is_none() && self.newest_never_came(&host.view()) {
+            self.plan_names_key(host);
         }
         if !self
-            .names_key_due_wakeup()
-            .is_some_and(|at| self.now_ms >= at)
+            .names_key_due_wakeup(&host.view())
+            .is_some_and(|at| host.now_ms() >= at)
         {
             return;
         }
         self.names_key_due_at = None;
         // Any change of the member's own names one just as well.
-        let waits = self.submitting() || !self.changes().is_empty();
-        let c = self.community.as_ref();
-        let c = c.filter(|c| !waits && self.may_renew_names_key(c));
-        // Whether they appear offline may not be known yet.
-        let again = c.filter(|_| self.appears_offline().is_some());
-        let change = again.and_then(|c| self.nickname_again(c));
+        let waits = host.submitting() || !host.changes().is_empty();
+        let change = {
+            let view = host.view();
+            let c = view.community();
+            let c = c.filter(|c| !waits && self.may_renew_names_key(&view, c));
+            // Whether they appear offline may not be known yet.
+            let again = c.filter(|_| view.appears_offline().is_some());
+            again.and_then(|c| self.nickname_again(&view, c))
+        };
         if let Some(change) = change {
-            self.changes_mut().push_back(change.into());
-            self.submit_next();
-        } else if waits || again.is_none() {
-            self.plan_names_key();
+            host.changes_mut().push_back(change.into());
+            host.submit_next(self);
+        } else if waits || {
+            let view = host.view();
+            let c = view.community();
+            let c = c.filter(|c| self.may_renew_names_key(&view, c));
+            c.filter(|_| view.appears_offline().is_some()).is_none()
+        } {
+            self.plan_names_key(host);
         }
     }
 
-    /// Whether `change` is one [`Engine::names_key_due_tick`] made: the only
+    /// Whether `change` is one `names_key_due_tick` made: the only
     /// one queued with its name sealed.
-    pub(crate) fn renews_names_key(&self, change: &Change) -> bool {
+    pub(crate) fn renews_names_key(&self, view: &NamesView<'_>, change: &Change) -> bool {
         matches!(change, Change::SetNickname(n)
-            if n.member == self.identity().as_bytes() && !n.sealed_nickname.is_empty())
+            if n.member == view.identity().as_bytes() && !n.sealed_nickname.is_empty())
     }
 
     /// The change that names a key on top of `c` and shows nobody another
     /// name; none where it is needed no more.
-    pub(crate) fn nickname_again(&self, c: &Community) -> Option<Change> {
-        let due = c.names_key_due || self.names_keys_parted(c);
-        due.then(|| names::nickname_again(c, &self.names_keys, &self.identity()))?
+    pub(crate) fn nickname_again(&self, view: &NamesView<'_>, c: &Community) -> Option<Change> {
+        let due = c.names_key_due || self.names_keys_parted(view, c);
+        due.then(|| names::nickname_again(c, &self.names_keys, &view.identity()))?
     }
 
     /// Whether `entry`, made of such a change, does what it is for.

@@ -140,7 +140,7 @@ mod tests {
     use moose_proto::v1::event::Event as E;
 
     use super::*;
-    use crate::names_keys::Read;
+    use crate::names::names_keys::Read;
     use crate::{Pending, Reply, Request, open_change};
 
     /// The server asks, and the wait passes: the changes then submitted.

@@ -354,13 +354,7 @@ impl Engine {
     /// goes on as `before` had it.
     pub(crate) fn keep_what_the_app_set(&mut self, before: &mut Self) {
         self.profile_key = std::mem::take(&mut before.profile_key);
-        self.own_profile = std::mem::take(&mut before.own_profile);
-        self.own_former = std::mem::take(&mut before.own_former);
-        self.behind = std::mem::take(&mut before.behind);
-        self.binds_refused = before.binds_refused;
-        self.lost_bindings = std::mem::take(&mut before.lost_bindings);
-        let bound = before.community.as_ref().map(|c| c.bound.clone());
-        self.all_bound_now(&bound.unwrap_or_default());
+        self.keep_app_set_names(before);
         let relays = before.relays_posts();
         self.set_relays(relays);
         self.open_channel = before.open_channel;

@@ -19,8 +19,10 @@ use moose_core::permissions::Permissions;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, Signed};
 
+use super::Names;
+use super::host::{NamesHost, NamesView};
 use crate::outbox::sealed::random_below;
-use crate::{Engine, Id, Keep, Outgoing};
+use crate::{Id, Keep, Outgoing};
 
 /// How long after one such message the next waits, where the key sealed no
 /// more than why someone went.
@@ -89,37 +91,37 @@ pub(crate) fn text_channels(c: &Community) -> impl Iterator<Item = Id> + '_ {
         .map(|(id, _)| id)
 }
 
-impl Engine {
+impl Names {
     /// The names key this device is to tell: the newest of those this
     /// identity made that no other key held opens; else the log's newest, or
     /// the newest it holds, where it heard that from someone. Not one it is done with, nor the
     /// log's first, which every message carries.
-    pub(crate) fn names_key_to_tell(&self) -> Option<KeyId> {
-        let c = self.community.as_ref()?;
+    pub(crate) fn names_key_to_tell(&self, view: &NamesView<'_>) -> Option<KeyId> {
+        let c = view.community()?;
         let held = self.names_keys.roots().iter();
         let ids = held.filter_map(|key| c.names_key(&names::check(key)));
         let untold =
             ids.filter(|id| c.names_key_id != Some(*id) && !self.names_keys_told.contains(id));
         let (mine, others): (Vec<_>, Vec<_>) =
-            untold.partition(|id| names::recover(&self.keys.identity, id).is_some());
+            untold.partition(|id| names::recover(&view.keys().identity, id).is_some());
         let order = |id: &KeyId| c.names_steps.get(&names::check_of(id)).map(|s| s.order);
         let heard = self.names_key_telling.as_ref().map(|t| t.id);
-        let newest = |id: &KeyId| self.is_newest_to_tell(id) && heard == Some(*id);
+        let newest = |id: &KeyId| self.is_newest_to_tell(view, id) && heard == Some(*id);
         let mine = mine.into_iter().max_by_key(order);
         mine.or_else(|| others.into_iter().find(newest))
     }
 
-    /// Has [`Engine::telling_tick`] look in `after` ms, or sooner where it
+    /// Has `telling_tick` look in `after` ms, or sooner where it
     /// will already, where a key is still to be told.
-    pub(crate) fn plan_telling(&mut self, after: u64) {
-        if self.is_reading() {
+    pub(crate) fn plan_telling(&mut self, host: &mut NamesHost<'_>, after: u64) {
+        if host.is_reading() {
             return;
         }
-        let Some(id) = self.names_key_to_tell() else {
+        let Some(id) = self.names_key_to_tell(&host.view()) else {
             self.names_key_telling = None;
             return;
         };
-        let at = self.now_ms + after;
+        let at = host.now_ms() + after;
         let telling = self.names_key_telling.take().filter(|t| t.id == id);
         let telling = telling.unwrap_or_else(|| Telling::new(id));
         self.names_key_telling = Some(Telling {
@@ -132,11 +134,13 @@ impl Engine {
     /// before its names were sealed: a key it names, or that seals a name it
     /// writes, is told at once; one that seals only why someone went, with
     /// what follows shortly.
-    pub(crate) fn named_names_key(&mut self, entry: &Signed, plain: Option<&Change>) {
-        let conversation = self
-            .community
-            .as_ref()
-            .is_some_and(Community::is_conversation);
+    pub(crate) fn named_names_key(
+        &mut self,
+        host: &mut NamesHost<'_>,
+        entry: &Signed,
+        plain: Option<&Change>,
+    ) {
+        let conversation = host.community().is_some_and(Community::is_conversation);
         let removes = matches!(plain, Some(Change::Kick(_) | Change::Ban(_)));
         let writes = !removes && plain.is_some_and(|c| names::writes_name(c, !conversation));
         if !writes && decode_entry(&entry.body).is_none_or(|e| e.names_key.is_none()) {
@@ -146,47 +150,58 @@ impl Engine {
         let wait = if writes {
             0
         } else {
-            next.saturating_sub(self.now_ms)
+            next.saturating_sub(host.now_ms())
         };
-        self.plan_telling(wait);
-        self.telling_tick();
+        self.plan_telling(host, wait);
+        self.telling_tick(host);
     }
 
-    pub(crate) fn telling_wakeup(&self) -> Option<u64> {
+    pub(crate) fn telling_wakeup(&self, view: &NamesView<'_>) -> Option<u64> {
         let telling = self.names_key_telling.as_ref();
-        let telling = telling.filter(|_| self.signed_in() && self.member())?;
+        let telling = telling.filter(|_| view.signed_in() && view.member())?;
         let turns = telling.turns.values().copied().filter(|&at| at != 0);
         telling.at.into_iter().chain(turns).min()
     }
 
-    pub(crate) fn telling_tick(&mut self) {
-        if self.telling_wakeup().is_none_or(|at| self.now_ms < at) {
+    pub(crate) fn telling_tick(&mut self, host: &mut NamesHost<'_>) {
+        if self
+            .telling_wakeup(&host.view())
+            .is_none_or(|at| host.now_ms() < at)
+        {
             return;
         }
-        let Some(telling) = &mut self.names_key_telling else {
-            return;
+        let now = host.now_ms();
+        let turns = {
+            let Some(telling) = &mut self.names_key_telling else {
+                return;
+            };
+            let looks = telling.at.is_some_and(|at| now >= at);
+            let due = |at: &u64| *at != 0 && now >= *at;
+            let turns = telling.turns.iter().filter(|(_, at)| due(at));
+            let turns: Vec<Id> = turns.map(|(slot, _)| *slot).collect();
+            for slot in &turns {
+                telling.turns.remove(slot);
+            }
+            (looks, turns)
         };
-        let now = self.now_ms;
-        let looks = telling.at.is_some_and(|at| now >= at);
-        let due = |at: &u64| *at != 0 && now >= *at;
-        let turns = telling.turns.iter().filter(|(_, at)| due(at));
-        let turns: Vec<Id> = turns.map(|(slot, _)| *slot).collect();
-        for slot in &turns {
-            telling.turns.remove(slot);
-        }
+        let (looks, turns) = turns;
         for slot in turns {
-            self.tell_in(slot);
-            self.sync_slot(slot);
+            self.tell_in(host, slot);
+            host.sync_slot(self, slot);
         }
         if looks {
-            self.tell_names_key();
+            self.tell_names_key(host);
         }
     }
 
     /// Before `entry`, just come: the members who see no text channel, where
     /// it may let them into one and there is a newer names key to have.
-    pub(crate) fn members_in_no_channel(&self, entry: &pb::CommunityEntry) -> BTreeSet<PublicKey> {
-        let Some(c) = &self.community else {
+    pub(crate) fn members_in_no_channel(
+        &self,
+        view: &NamesView<'_>,
+        entry: &pb::CommunityEntry,
+    ) -> BTreeSet<PublicKey> {
+        let Some(c) = view.community() else {
             return BTreeSet::new();
         };
         let lets_in = matches!(
@@ -200,7 +215,7 @@ impl Engine {
                     | Change::CreateChannel(_)
             )
         );
-        let live = self.signed_in() && self.member() && !self.fetching_entries();
+        let live = view.signed_in() && view.member() && !view.fetching_entries();
         if !lets_in || !live || c.names_key_newest == c.names_key_id {
             return BTreeSet::new();
         }
@@ -219,12 +234,12 @@ impl Engine {
     /// After an entry: those of `blind` who see a channel now are told the
     /// newest key there, though it was told before; and where a group it
     /// waits for can't take it any more, another is looked for.
-    pub(crate) fn telling_after(&mut self, blind: &BTreeSet<PublicKey>) {
+    pub(crate) fn telling_after(&mut self, host: &mut NamesHost<'_>, blind: &BTreeSet<PublicKey>) {
         let waits = self.names_key_telling.as_ref().map(|t| &t.waits);
-        if waits.is_some_and(|w| w.iter().any(|&slot| !self.may_tell_in(slot))) {
-            self.plan_telling(0);
+        if waits.is_some_and(|w| w.iter().any(|&slot| !self.may_tell_in(&host.view(), slot))) {
+            self.plan_telling(host, 0);
         }
-        let Some(c) = self.community.as_ref().filter(|_| !blind.is_empty()) else {
+        let Some(c) = host.community().filter(|_| !blind.is_empty()) else {
             return;
         };
         let (gained, others): (BTreeSet<Id>, BTreeSet<Id>) =
@@ -242,7 +257,7 @@ impl Engine {
                 telling.newcomers = true;
             }
             // This one tells its own first.
-            Some(telling) if names::recover(&self.keys.identity, &telling.id).is_some() => return,
+            Some(telling) if names::recover(&host.keys().identity, &telling.id).is_some() => return,
             telling => {
                 let mut new = Telling::new(id);
                 new.told = others;
@@ -251,18 +266,18 @@ impl Engine {
             }
         }
         let (least, most) = RELAY_MS;
-        self.plan_telling(least + random_below(most - least));
+        self.plan_telling(host, least + random_below(most - least));
     }
 
     /// Whether the group in `slot` can take the key, now or once this device
     /// moved it: whoever went must be out of it first.
-    fn may_tell_in(&self, slot: Id) -> bool {
-        self.takes_key(slot) || self.may_commit(slot)
+    fn may_tell_in(&self, view: &NamesView<'_>, slot: Id) -> bool {
+        self.takes_key(view, slot) || view.may_commit(slot)
     }
 
-    fn takes_key(&self, slot: Id) -> bool {
-        let newest = self.slot_newest(slot);
-        let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
+    fn takes_key(&self, view: &NamesView<'_>, slot: Id) -> bool {
+        let newest = view.slot_newest(slot);
+        let group = view.slots().get(&slot).and_then(|s| s.group.as_ref());
         group
             .and_then(crate::Group::head)
             .is_some_and(|head| head.sequence >= newest)
@@ -270,12 +285,12 @@ impl Engine {
 
     /// Tells the key in the groups that reach whoever it hasn't, and is
     /// done with it once it reached everyone it can.
-    fn tell_names_key(&mut self) {
-        let slots = self.slots_to_tell();
+    fn tell_names_key(&mut self, host: &mut NamesHost<'_>) {
+        let slots = self.slots_to_tell(&host.view());
         let telling = self.names_key_telling.as_ref();
-        let relays = telling.is_some_and(|t| self.is_others(&t.id));
+        let relays = telling.is_some_and(|t| self.is_others(&host.view(), &t.id));
         let later: Vec<Id> = (slots.iter().copied())
-            .filter(|&slot| relays && !self.takes_key(slot))
+            .filter(|&slot| relays && !self.takes_key(&host.view(), slot))
             .collect();
         let Some(telling) = &mut self.names_key_telling else {
             return;
@@ -290,20 +305,21 @@ impl Engine {
             self.names_key_telling = None;
             self.names_keys_told.insert(id);
             // One that another opens is told no more.
-            let c = self.community.as_ref();
+            let c = host.community();
             let held = self.names_keys.roots().iter();
             let ids = held.filter_map(|key| c?.names_key(&names::check(key)));
             let roots: BTreeSet<KeyId> = ids.collect();
             self.names_keys_told.retain(|id| roots.contains(id));
-            self.keep(Keep::State);
+            host.keep(Keep::State);
             // Two who name one at the same time each have to tell theirs.
-            self.plan_telling(0);
-            return self.telling_tick();
+            self.plan_telling(host, 0);
+            return self.telling_tick(host);
         }
         for slot in slots {
-            self.names_key_row_at = Some(self.now_ms);
-            self.tell_in(slot);
-            self.sync_slot(slot);
+            let now_ms = host.now_ms();
+            self.names_key_row_at = Some(now_ms);
+            self.tell_in(host, slot);
+            host.sync_slot(self, slot);
         }
     }
 
@@ -312,36 +328,36 @@ impl Engine {
     /// comes; one it is in already before one it isn't. One that can't take
     /// the key, nor be moved by this device, is chosen only for whom no other
     /// reaches, and reaches nobody while it waits.
-    fn slots_to_tell(&self) -> Vec<Id> {
-        let (Some(c), Some(telling)) = (&self.community, &self.names_key_telling) else {
+    fn slots_to_tell(&self, view: &NamesView<'_>) -> Vec<Id> {
+        let (Some(c), Some(telling)) = (view.community(), &self.names_key_telling) else {
             return Vec::new();
         };
-        let me = self.identity();
+        let me = view.identity();
         let mut reached = BTreeSet::from([me]);
         for &channel in &telling.told {
-            reached.extend(self.members_reading(channel));
+            reached.extend(self.members_reading(view, channel));
         }
-        for &slot in telling.waits.iter().filter(|&&s| self.may_tell_in(s)) {
-            reached.extend(self.members_reading(self.lead(slot)));
+        for &slot in telling.waits.iter().filter(|&&s| self.may_tell_in(view, s)) {
+            reached.extend(self.members_reading(view, view.lead(slot)));
         }
         let step = c.names_steps.get(&names::check_of(&telling.id));
         let by = step.map(|s| s.by).filter(|by| *by != me);
         if let Some(by) = by.filter(|_| !telling.newcomers) {
             for channel in text_channels(c) {
-                let may = c.channel_permissions(&by, channel, self.now);
+                let may = c.channel_permissions(&by, channel, view.now());
                 if may.contains(Permissions::VIEW_CHANNEL) {
-                    reached.extend(self.members_reading(channel));
+                    reached.extend(self.members_reading(view, channel));
                 }
             }
         }
-        let texts = self.text_channel_ids().into_iter();
-        let slots: BTreeSet<Id> = texts.filter_map(|ch| self.slot_of(ch)).collect();
+        let texts = view.text_channel_ids().into_iter();
+        let slots: BTreeSet<Id> = texts.filter_map(|ch| view.slot_of(ch)).collect();
         let slots = slots.into_iter().filter(|s| !telling.waits.contains(s));
         let mut groups: Vec<((bool, bool), Id, BTreeSet<PublicKey>)> = slots
             .map(|slot| {
-                let inside = self.slots.get(&slot).is_some_and(|s| s.group.is_some());
-                let order = (self.may_tell_in(slot), inside);
-                (order, slot, self.members_reading(self.lead(slot)))
+                let inside = view.slots().get(&slot).is_some_and(|s| s.group.is_some());
+                let order = (self.may_tell_in(view, slot), inside);
+                (order, slot, self.members_reading(view, view.lead(slot)))
             })
             .collect();
         let mut chosen = Vec::new();
@@ -360,34 +376,34 @@ impl Engine {
         chosen
     }
 
-    fn members_reading(&self, channel: Id) -> BTreeSet<PublicKey> {
-        let c = self.community.as_ref();
+    fn members_reading(&self, view: &NamesView<'_>, channel: Id) -> BTreeSet<PublicKey> {
+        let c = view.community();
         c.map_or_else(BTreeSet::new, |c| c.channel_viewers(channel))
     }
 
     /// Whether this device could tell anyone a new key: it reads a text
     /// channel with someone else, or `c` has nobody else.
-    pub(crate) fn names_key_reaches(&self, c: &Community) -> bool {
-        let me = self.identity();
+    pub(crate) fn names_key_reaches(&self, view: &NamesView<'_>, c: &Community) -> bool {
+        let me = view.identity();
         let sees = |who: &PublicKey, channel| {
-            let may = c.channel_permissions(who, channel, self.now);
+            let may = c.channel_permissions(who, channel, view.now());
             may.contains(Permissions::VIEW_CHANNEL)
         };
-        let mut texts = self.text_channel_ids().into_iter();
+        let mut texts = view.text_channel_ids().into_iter();
         c.members.len() < 2 || texts.any(|ch| c.members.keys().any(|m| *m != me && sees(m, ch)))
     }
 
     /// Queues the message that tells the key in the group in `slot`, if it
     /// is to be told there, none is waiting, and whoever went is out of it.
-    pub(crate) fn tell_in(&mut self, slot: Id) {
+    pub(crate) fn tell_in(&mut self, host: &mut NamesHost<'_>, slot: Id) {
         let telling = self.names_key_telling.as_ref();
         if !telling.is_some_and(|t| t.waits.contains(&slot)) {
             return;
         }
-        if !self.takes_key(slot) {
+        if !self.takes_key(&host.view(), slot) {
             return;
         }
-        let now = self.now_ms;
+        let now = host.now_ms();
         let telling = self.names_key_telling.as_mut();
         if let Some(turn) = telling.and_then(|t| t.turns.get_mut(&slot)) {
             if *turn == 0 {
@@ -395,38 +411,40 @@ impl Engine {
             }
             return;
         }
-        let Some(group) = self.slots.get(&slot).and_then(|s| s.group.as_ref()) else {
+        let Some(group) = host.slots().get(&slot).and_then(|s| s.group.as_ref()) else {
             return;
         };
-        let channels = self.slot_channels(slot);
+        let channels = host.slot_channels(slot);
         let queued = |ch: &Id| {
-            let outbox = self.channels.get(ch).map(|ch| &ch.outbox);
+            let outbox = host.channels().get(ch).map(|ch| &ch.outbox);
             outbox.is_some_and(|o| o.iter().any(|o| matches!(o, Outgoing::NamesKey)))
         };
         if channels.iter().any(queued) {
             return;
         }
-        let carried = |ch: &&Id| group.channel_epoch(**ch).is_some() && self.reads_texts(**ch);
+        let carried = |ch: &&Id| group.channel_epoch(**ch).is_some() && host.reads_texts(**ch);
         if let Some(&channel) = channels.iter().find(carried) {
-            let ch = self.channels.entry(channel).or_default();
+            let ch = host.channels_mut().entry(channel).or_default();
             ch.outbox.push_back(Outgoing::NamesKey);
         }
     }
 
     /// The server took a message of the group in `slot` that carried the
     /// names key `id`.
-    pub(crate) fn told_names_key(&mut self, slot: Id, id: KeyId) {
-        let channels = self.slot_channels(slot);
-        let Some(telling) = self.names_key_telling.as_mut().filter(|t| t.id == id) else {
-            return;
+    pub(crate) fn told_names_key(&mut self, host: &mut NamesHost<'_>, slot: Id, id: KeyId) {
+        let channels = host.slot_channels(slot);
+        let done = {
+            let Some(telling) = self.names_key_telling.as_mut().filter(|t| t.id == id) else {
+                return;
+            };
+            telling.told.extend(channels);
+            let waited = telling.waits.remove(&slot);
+            telling.turns.remove(&slot);
+            waited && telling.waits.is_empty() && telling.at.is_none()
         };
-        telling.told.extend(channels);
-        let waited = telling.waits.remove(&slot);
-        telling.turns.remove(&slot);
-        let done = waited && telling.waits.is_empty() && telling.at.is_none();
-        self.keep(Keep::State);
+        host.keep(Keep::State);
         if done {
-            self.tell_names_key();
+            self.tell_names_key(host);
         }
     }
 
@@ -440,35 +458,35 @@ impl Engine {
     }
 
     /// A message in `channel` carried the names key `id`.
-    pub(crate) fn heard_names_key(&mut self, channel: Id, id: KeyId) {
-        let Some(slot) = self.slot_of(channel) else {
+    pub(crate) fn heard_names_key(&mut self, host: &mut NamesHost<'_>, channel: Id, id: KeyId) {
+        let Some(slot) = host.slot_of(channel) else {
             return;
         };
-        let c = self.community.as_ref();
+        let c = host.community();
         let step = c.and_then(|c| c.names_steps.get(&names::check_of(&id)));
-        let fresh = step.is_some_and(|s| self.now < s.at.saturating_add(RELAY_DAYS * 86_400));
-        let newest = self.is_newest_to_tell(&id);
-        let of_another = names::recover(&self.keys.identity, &id).is_none();
+        let fresh = step.is_some_and(|s| host.now() < s.at.saturating_add(RELAY_DAYS * 86_400));
+        let newest = self.is_newest_to_tell(&host.view(), &id);
+        let of_another = names::recover(&host.keys().identity, &id).is_none();
         if fresh
             && newest
             && of_another
             && !self.names_keys_told.contains(&id)
             && self
-                .names_key_to_tell()
-                .is_none_or(|t| t != id && self.is_others(&t))
+                .names_key_to_tell(&host.view())
+                .is_none_or(|t| t != id && self.is_others(&host.view(), &t))
         {
             self.names_key_telling = Some(Telling::new(id));
             let (least, most) = RELAY_MS;
-            self.plan_telling(least + random_below(most - least));
+            self.plan_telling(host, least + random_below(most - least));
         }
-        self.told_names_key(slot, id);
+        self.told_names_key(host, slot, id);
     }
 
     /// Whether `id` names the log's newest key, or where this device lacks
     /// that one the newest it holds: a key nobody is told keeps no other from
     /// being told on.
-    fn is_newest_to_tell(&self, id: &KeyId) -> bool {
-        let Some(c) = &self.community else {
+    fn is_newest_to_tell(&self, view: &NamesView<'_>, id: &KeyId) -> bool {
+        let Some(c) = view.community() else {
             return false;
         };
         let newest = c.names_key_newest;
@@ -477,7 +495,7 @@ impl Engine {
         (if lacked { held() } else { newest }) == Some(*id)
     }
 
-    fn is_others(&self, id: &KeyId) -> bool {
-        names::recover(&self.keys.identity, id).is_none()
+    fn is_others(&self, view: &NamesView<'_>, id: &KeyId) -> bool {
+        names::recover(&view.keys().identity, id).is_none()
     }
 }

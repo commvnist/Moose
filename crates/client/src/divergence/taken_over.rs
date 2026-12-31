@@ -4980,7 +4980,7 @@ mod tests {
     use crate::divergence::restored::Restored;
     use crate::is_failover;
     use crate::messages::timer::Lasting;
-    use crate::names_keys::{Read, channel};
+    use crate::names::names_keys::{Read, channel};
     use crate::{Pending, Reply};
 
     const HOUR: u64 = 3_600;
@@ -6521,7 +6521,7 @@ mod tests {
                 r.write(&by, Change::CreateInvite(invite), None);
                 let join = pb::Join {
                     invite_code: b"again".to_vec(),
-                    identity_document: Some(crate::names_keys::document_for(&r.e, &eve)),
+                    identity_document: Some(crate::names::names_keys::document_for(&r.e, &eve)),
                     ..Default::default()
                 };
                 r.write(&eve, Change::Join(join), None);
@@ -6677,7 +6677,7 @@ mod tests {
     /// only now has that log alone.
     #[test]
     fn who_is_behind_a_key_follows_the_log_that_counts() {
-        use crate::behind::tests::{binds, comes, member, people, reads, says, seen};
+        use crate::names::behind::tests::{binds, comes, member, people, reads, says, seen};
         let [key, ada, eve] = people();
         let (honest, made_up) = (Some(&ada), Some(&eve));
         let is = Some(ada.public());
@@ -6744,8 +6744,8 @@ mod tests {
     /// member's own app writes and by what they sign.
     #[test]
     fn a_name_is_as_certain_as_it_was_whatever_happens_to_its_key() {
-        use crate::behind::tests::*;
-        use crate::behind::{Unsure, Written};
+        use crate::names::behind::tests::*;
+        use crate::names::behind::{Unsure, Written};
         const ADA: &str = "Ada";
         const NEW: &str = "Ada (not confirmed yet)";
         const DOUBTED: &str = "Ada (may be someone else)";
@@ -7021,7 +7021,7 @@ mod tests {
     /// named by what they wrote, or by their key, with the word beside it.
     #[test]
     fn what_a_failure_undid_names_members_by_what_they_wrote_and_how_certain_that_is() {
-        use crate::behind::tests::*;
+        use crate::names::behind::tests::*;
         let mut run = PeopleRun::new(1);
         let admin = SigningKey::from_seed(&run.people[0].to_seed());
         let r = &mut run.r;
@@ -7075,7 +7075,7 @@ mod tests {
     /// back: what they wrote names them still.
     #[test]
     fn whoever_left_is_named_by_what_they_wrote_and_how_certain_that_is() {
-        use crate::behind::tests::*;
+        use crate::names::behind::tests::*;
         let mut r = Read::owned();
         let [ada, bo, cy, dee, one, two] = people();
         for key in [&ada, &bo, &cy, &dee] {
@@ -7126,7 +7126,7 @@ mod tests {
     /// Its member's app writes it again by itself.
     #[test]
     fn a_lost_entry_that_only_bound_a_member_key_is_nothing_to_tell() {
-        use crate::behind::tests::{binding, comes};
+        use crate::names::behind::tests::{binding, comes};
         let mut r = Read::owned();
         let (key, ada) = (SigningKey::generate(), SigningKey::generate());
         comes(&mut r, &key);
@@ -7172,7 +7172,7 @@ mod tests {
             after + 1,
             Some(theirs.head_hash),
             r.log().head_time,
-            crate::names_keys::channel("meanwhile"),
+            crate::names::names_keys::channel("meanwhile"),
         );
         theirs.apply(&meanwhile).unwrap();
         r.e.found_to_differ();

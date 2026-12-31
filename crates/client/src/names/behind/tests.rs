@@ -7,9 +7,9 @@ use moose_proto::Message as _;
 use moose_proto::v1::ErrorCode;
 
 use super::*;
-use crate::names_keys::{Read, channel, document_of};
+use crate::names::names_keys::{Read, channel, document_of};
 use crate::tests::engine;
-use crate::{Event, Intent, Keys, Pending, Reply, Request, decode_entry, entry_hash};
+use crate::{Engine, Event, Intent, Keys, Pending, Reply, Request, decode_entry, entry_hash};
 
 fn person(who: &SigningKey, version: u64) -> Document {
     verify_document(&document_of(who, version)).unwrap()

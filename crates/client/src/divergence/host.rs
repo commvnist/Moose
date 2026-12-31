@@ -365,7 +365,7 @@ impl<'a> DivergenceView<'a> {
     }
 
     pub(super) fn names_keys(&self) -> &NamesKeys {
-        &self.0.names_keys
+        self.0.names_keys()
     }
 
     pub(super) fn shown_community(&self) -> Option<Community> {

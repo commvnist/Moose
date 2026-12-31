@@ -456,7 +456,7 @@ pub(crate) mod tests {
 
     use super::*;
     const VIEW: Permissions = Permissions::VIEW_CHANNEL;
-    use crate::names_keys::{Read, document_for};
+    use crate::names::names_keys::{Read, document_for};
 
     fn sees(c: &Community, who: &PublicKey, channel: Id) -> bool {
         c.channel_permissions(who, channel, 0).contains(VIEW)

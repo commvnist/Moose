@@ -1658,7 +1658,7 @@ fn carried_document(entry: &Signed) -> Option<Document> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::names_keys::Read;
+    use crate::names::names_keys::Read;
     use crate::tests::{T0, engine};
     use moose_core::address::Address;
     use moose_core::community::invite_code_hash;

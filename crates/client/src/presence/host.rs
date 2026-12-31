@@ -2,7 +2,7 @@ use moose_core::community::Community;
 use moose_core::keys::{PublicKey, SigningKey};
 use moose_core::names::{NamesKey, NamesKeys};
 
-use crate::lost::Missing;
+use crate::names::lost::Missing;
 use crate::{Engine, Event, Keep, Pending, Request};
 
 /// Engine's synchronous inputs and effects for the status state machine.
@@ -81,7 +81,7 @@ impl<'a> PresenceView<'a> {
     }
 
     pub(super) fn names_keys(&self) -> &NamesKeys {
-        &self.0.names_keys
+        self.0.names_keys()
     }
 
     pub(super) fn device_signing_key(&self) -> &SigningKey {
@@ -93,7 +93,7 @@ impl<'a> PresenceView<'a> {
     }
 
     pub(super) fn newest_missing(&self) -> Option<&Missing> {
-        self.0.newest_missing.as_ref()
+        self.0.newest_missing()
     }
 
     pub(super) fn server_now(&self) -> u64 {

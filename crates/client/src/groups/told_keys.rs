@@ -1100,7 +1100,7 @@ impl Groups {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::names_keys::{Read as Place, channel};
+    use crate::names::names_keys::{Read as Place, channel};
     use moose_core::keys::SigningKey;
     use moose_core::permissions::Permissions;
     use moose_proto::v1::community_entry::Change;

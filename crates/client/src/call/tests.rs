@@ -4,7 +4,7 @@ use crate::tests::engine;
 use moose_core::community::invite_code_hash;
 use moose_core::keys::SigningKey;
 
-fn voice(r: &mut crate::names_keys::Read) -> Id {
+fn voice(r: &mut crate::names::names_keys::Read) -> Id {
     let by = r.owner_key();
     r.write(
         &by,
@@ -37,7 +37,7 @@ fn reply(e: &mut Engine, request_id: u64, result: Reply, now: u64) {
     );
 }
 
-fn request_id(r: &mut crate::names_keys::Read, is: impl Fn(&Request) -> bool) -> u64 {
+fn request_id(r: &mut crate::names::names_keys::Read, is: impl Fn(&Request) -> bool) -> u64 {
     r.requests()
         .into_iter()
         .find(|(_, request)| is(request))
@@ -46,7 +46,7 @@ fn request_id(r: &mut crate::names_keys::Read, is: impl Fn(&Request) -> bool) ->
 }
 
 /// Signs in again and returns every request the engine made while doing so.
-fn sign_in(r: &mut crate::names_keys::Read, now: u64) -> Vec<(u64, Request)> {
+fn sign_in(r: &mut crate::names::names_keys::Read, now: u64) -> Vec<(u64, Request)> {
     let server_name = r.e.server_name().to_owned();
     receive(
         &mut r.e,
@@ -94,7 +94,7 @@ fn sign_in(r: &mut crate::names_keys::Read, now: u64) -> Vec<(u64, Request)> {
     made
 }
 
-fn add_caller(r: &mut crate::names_keys::Read) -> (SigningKey, PublicKey) {
+fn add_caller(r: &mut crate::names::names_keys::Read) -> (SigningKey, PublicKey) {
     let other = engine();
     let who = SigningKey::from_seed(&other.keys().identity.to_seed());
     let by = r.owner_key();
@@ -122,7 +122,7 @@ fn add_caller(r: &mut crate::names_keys::Read) -> (SigningKey, PublicKey) {
 #[test]
 fn late_key_reply_does_not_affect_a_rejoined_call() {
     for (queued, stale_refused) in [(false, true), (true, true), (true, false), (false, false)] {
-        let mut r = crate::names_keys::Read::owned();
+        let mut r = crate::names::names_keys::Read::owned();
         let channel = voice(&mut r);
         let other = voice(&mut r);
         let (_, peer) = add_caller(&mut r);
@@ -216,7 +216,7 @@ fn late_key_reply_does_not_affect_a_rejoined_call() {
 
 #[test]
 fn call_recovers_after_transport_reconnect() {
-    let mut r = crate::names_keys::Read::owned();
+    let mut r = crate::names::names_keys::Read::owned();
     let channel = voice(&mut r);
     let queued = voice(&mut r);
     let now = r.e.now_ms();
@@ -255,7 +255,7 @@ fn call_recovers_after_transport_reconnect() {
 
 #[test]
 fn removed_member_gets_no_later_call_keys() {
-    let mut r = crate::names_keys::Read::owned();
+    let mut r = crate::names::names_keys::Read::owned();
     let channel = voice(&mut r);
     let (who, peer) = add_caller(&mut r);
     let (_, stays) = add_caller(&mut r);
@@ -308,7 +308,7 @@ fn removed_member_gets_no_later_call_keys() {
 
 #[test]
 fn restored_engine_starts_with_no_calls() {
-    let mut r = crate::names_keys::Read::owned();
+    let mut r = crate::names::names_keys::Read::owned();
     let channel = voice(&mut r);
     let device = r.e.device().device_key();
     let now = r.e.now_ms();
@@ -331,7 +331,7 @@ fn restored_engine_starts_with_no_calls() {
 
 #[test]
 fn removal_from_the_log_ends_this_devices_call() {
-    let mut r = crate::names_keys::Read::joined();
+    let mut r = crate::names::names_keys::Read::joined();
     let channel = voice(&mut r);
     let by = r.owner_key();
     let me = r.e.identity();
@@ -421,7 +421,7 @@ fn whoever_joins_while_the_connection_is_gone_gets_in_once_it_is_back() {
     let asked = |e: &Engine| called(e).into_iter().filter(|p| of(p)).count();
     for joined_before in [true, false] {
         println!("joined before it went: {joined_before}");
-        let mut r = crate::names_keys::Read::owned();
+        let mut r = crate::names::names_keys::Read::owned();
         let channel = r.channel;
         let held = r.e.community_mut().as_mut().unwrap();
         held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;
@@ -474,7 +474,7 @@ fn a_device_shut_out_of_a_call_leaves_it_and_asks_no_more() {
 /// more, and an answer to what it sent before counts for nothing.
 #[test]
 fn whoever_joins_a_call_anew_is_given_all_keys_anew() {
-    let mut r = crate::names_keys::Read::owned();
+    let mut r = crate::names::names_keys::Read::owned();
     let channel = r.channel;
     let held = r.e.community_mut().as_mut().unwrap();
     held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;
@@ -499,7 +499,7 @@ fn whoever_joins_a_call_anew_is_given_all_keys_anew() {
 
 #[test]
 fn a_call_is_due_only_while_something_can_be_done_for_it() {
-    let mut r = crate::names_keys::Read::owned();
+    let mut r = crate::names::names_keys::Read::owned();
     let channel = r.channel;
     let held = r.e.community_mut().as_mut().unwrap();
     held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;

@@ -1172,7 +1172,7 @@ impl Engine {
 mod tests {
     use std::collections::VecDeque;
 
-    use crate::lost::KEY_WAIT_MS;
+    use crate::names::lost::KEY_WAIT_MS;
     use moose_core::identity::{
         add_device, issue_device_certificate, next_document, revoke_device,
     };
@@ -1184,7 +1184,7 @@ mod tests {
     use moose_proto::v1::server_frame::Frame;
 
     use super::*;
-    use crate::names_keys::Read;
+    use crate::names::names_keys::Read;
 
     /// What a server does with statuses, for devices that are connected.
     #[derive(Clone, Default)]

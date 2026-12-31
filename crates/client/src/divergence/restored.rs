@@ -687,12 +687,12 @@ mod tests {
 
     #[test]
     fn another_side_of_a_split_says_nothing_of_where_a_device_was_out() {
-        let mut r = crate::names_keys::Read::owned();
+        let mut r = crate::names::names_keys::Read::owned();
         let (by, out) = (r.owner_key(), OutAt::of(&pb::GroupCommit::default()));
         r.e.slots_mut().entry(r.channel).or_default().out_at = Some(out);
         let kept = Engine::restore(&r.e.snapshot(), "chat.example").unwrap();
         assert_eq!(kept.slots()[&r.channel].out_at, Some(out));
-        let entry = r.signed(&by, crate::names_keys::channel("theirs"), None);
+        let entry = r.signed(&by, crate::names::names_keys::channel("theirs"), None);
         let side = pb::Superseded {
             entries: vec![entry],
             ..Default::default()
@@ -705,7 +705,7 @@ mod tests {
     /// connects.
     #[test]
     fn who_was_removed_gives_nothing_back_and_asks_no_more() {
-        let r = crate::names_keys::Read::owned();
+        let r = crate::names::names_keys::Read::owned();
         let length = r.e.log().len() as u64;
         for connects in [false, true] {
             let mut e = engine();
@@ -752,7 +752,7 @@ mod tests {
     fn a_log_that_is_kept_from_this_member_is_not_asked_for_again() {
         for code in [ErrorCode::NotAMember, ErrorCode::Banned] {
             for (member, removed) in [(true, false), (false, false), (false, true)] {
-                let r = crate::names_keys::Read::owned();
+                let r = crate::names::names_keys::Read::owned();
                 let mut e = engine();
                 e.set_log(r.e.log().to_vec());
                 e.set_community(Some(r.log().clone()));

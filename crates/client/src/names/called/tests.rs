@@ -3,9 +3,9 @@ use moose_core::identity::{DocumentContent, RecoveryKey, sign_document, sign_rot
 use moose_core::keys::SigningKey;
 
 use super::*;
-use crate::behind::tests::{binds, people, reads, says_as, shown};
 use crate::divergence::taken_over::GONE;
-use crate::names_keys::Read;
+use crate::names::behind::tests::{binds, people, reads, says_as, shown};
+use crate::names::names_keys::Read;
 
 /// Whoever `key` is, as they sign it: any name goes, also under a member key.
 fn document(key: &SigningKey, name: &str, address: &str, version: u64) -> Signed {
