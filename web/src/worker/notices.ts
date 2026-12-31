@@ -5,6 +5,7 @@
 // and the shared protocol, never on the page.
 
 import { APP } from "../shared/name";
+import { b64, unb64 } from "../shared/bytes";
 import { plain } from "../shared/markdown";
 import { FOR_GOOD, isMuted, levelIn, threadPlace, type PlaceEntry } from "../shared/levels";
 import { type Former, type Member, type Screen, type ThreadRef, type View, type WakeLevel } from "../shared/protocol";
@@ -66,29 +67,6 @@ const NOTIFY_FRESH_SECONDS = 120;
 
 /// How often a wake refused for a move that hasn't landed yet is asked again.
 const WAKE_TRIES = 7;
-
-/// The browser's own way to and from base64, as the worker has it.
-type Native = { toBase64?(how: { alphabet: "base64url"; omitPadding: true }): string };
-const fromNative = (Uint8Array as { fromBase64?(text: string, how: { alphabet: "base64url" }): Uint8Array<ArrayBuffer> }).fromBase64?.bind(Uint8Array);
-
-function b64(bytes: Uint8Array): string {
-  const native = (bytes as Native).toBase64?.({ alphabet: "base64url", omitPadding: true });
-  if (native !== undefined) return native;
-  const CHUNK = 0x8000;
-  let s = "";
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    s += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK) as unknown as number[]);
-  }
-  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function unb64(text: string): Uint8Array {
-  if (fromNative && !/[+/]/.test(text)) return fromNative(text, { alphabet: "base64url" });
-  const s = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
-  const out = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
-  return out;
-}
 
 /// What a push calls the place `token` is for.
 export const pushId = (token: string) => b64(unb64(token).slice(0, 8));

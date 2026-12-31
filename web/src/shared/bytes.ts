@@ -1,5 +1,6 @@
 // Reading files of pictures, films and sound as bytes, to take out of them
-// what they needn't say (photo.ts, film.ts, sound.ts).
+// what they needn't say (photo.ts, film.ts, sound.ts). And bytes to base64url
+// and back, for the worker and its services.
 
 export type Bytes = Uint8Array<ArrayBuffer>;
 
@@ -107,4 +108,34 @@ export function clearTimes(b: Uint8Array, box: Box) {
   const times = b[box.from] === 1 ? 16 : 8;
   need(box.from + 4 + times <= box.end);
   b.fill(0, box.from + 4, box.from + 4 + times);
+}
+
+/// The browser's own way to and from base64, where it has one: for the state
+/// of a large community it takes a tenth of the time.
+type Native = { toBase64?(how: { alphabet: "base64url"; omitPadding: true }): string };
+const fromNative = (Uint8Array as { fromBase64?(text: string, how: { alphabet: "base64url" }): Uint8Array<ArrayBuffer> }).fromBase64?.bind(Uint8Array);
+
+export function b64(bytes: Uint8Array): string {
+  const native = (bytes as Native).toBase64?.({ alphabet: "base64url", omitPadding: true });
+  if (native !== undefined) return native;
+  // In chunks: a string grown a character at a time made this most of the
+  // cost of saving an engine's state.
+  const CHUNK = 0x8000;
+  let s = "";
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    // `apply` takes any array-like; its declared type asks for a number[].
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK) as unknown as number[]);
+  }
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function unb64(text: string): Uint8Array {
+  // Plain base64 too, which the native way refuses as base64url.
+  if (fromNative && !/[+/]/.test(text)) return fromNative(text, { alphabet: "base64url" });
+  const s = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+  // A plain loop: through a function for each character this took most of
+  // the time of reading an engine's state.
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+  return out;
 }
