@@ -2830,6 +2830,83 @@ fn a_space_whose_opening_is_refused_as_too_fast_is_opened_a_second_later() {
     assert_eq!(again.request, Some(Request::OpenSpace(pb::OpenSpace {})));
 }
 
+/// Asks for one read and two things only the hub takes, and says what went
+/// out, those through the home unwrapped, and which upload was refused.
+fn asked_for_hub_things(e: &mut Engine) -> (Vec<Request>, Vec<Event>) {
+    e.request(Pending::Head, Request::GetHead(pb::GetHead::default()));
+    let upload = Pending::Upload {
+        handle: 7,
+        sealed: None,
+    };
+    let create = pb::CreateUpload::default();
+    e.request(upload, Request::CreateUpload(create));
+    e.request(Pending::SetWake, Request::SetWake(pb::SetWake::default()));
+    e.pump();
+    let (frames, events) = e.take();
+    (frames.iter().map(|f| unwrapped(f)).collect(), events)
+}
+
+fn unwrapped(frame: &[u8]) -> Request {
+    let frame = pb::ClientFrame::decode(frame).unwrap();
+    match frame.request.unwrap() {
+        Request::ToHub(to_hub) if to_hub.request.is_some() => {
+            let body = to_hub.request.unwrap().body;
+            let asked = pb::HubRequest::decode(body.as_slice()).unwrap();
+            asked.frame.unwrap().request.unwrap()
+        }
+        request => request,
+    }
+}
+
+#[test]
+fn what_only_the_hub_takes_is_not_asked_of_a_replica_but_goes_through_the_home() {
+    let mut e = engine();
+    let found = sign_entry(
+        &e.keys().identity,
+        0,
+        None,
+        T0 / 1000,
+        Change::Found(pb::Found {
+            names_key_id: Default::default(),
+            sealed_name: Default::default(),
+            name: "Chat".into(),
+            owner_document: Some(e.keys().document.clone()),
+            kind: pb::SpaceKind::Group.into(),
+        }),
+    );
+    let mut state = pb::ClientState::decode(e.snapshot().as_slice()).unwrap();
+    state.log = vec![found];
+    state.space = 3;
+    e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
+    e.tick(T0);
+    e.take();
+    let head = Request::GetHead(pb::GetHead::default());
+    let all = vec![
+        head.clone(),
+        Request::CreateUpload(pb::CreateUpload::default()),
+        Request::SetWake(pb::SetWake::default()),
+    ];
+    let refused = Event::UploadRefused {
+        handle: 7,
+        message: READING.into(),
+    };
+    let at_hub = (all.clone(), Vec::new());
+
+    assert_eq!(asked_for_hub_things(&mut e), at_hub);
+    e.read_at("home.example", 9).unwrap();
+    e.take();
+    assert_eq!(asked_for_hub_things(&mut e), (vec![head], vec![refused]));
+    assert!(e.back_to_hub());
+    e.take();
+    assert_eq!(asked_for_hub_things(&mut e), at_hub);
+    e.relay_through("home.example", 9).unwrap();
+    e.take();
+    assert_eq!(asked_for_hub_things(&mut e), at_hub);
+    assert!(e.back_to_hub());
+    e.take();
+    assert_eq!(asked_for_hub_things(&mut e), at_hub);
+}
+
 /// A server that takes a request dated within 5 minutes of `real`, and
 /// says the time is `says`: what it was asked, and after how many tries.
 fn relayed_at(e: &mut Engine, real: u64, clock: u64, steady: u64, says: u64) -> (u64, usize) {
