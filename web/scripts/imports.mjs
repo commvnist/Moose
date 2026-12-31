@@ -31,7 +31,9 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SRC = fileURLToPath(new URL("../src/", import.meta.url));
+const SRC = process.env.MOOSE_WEB_SRC
+  ? resolve(process.env.MOOSE_WEB_SRC) + "/"
+  : fileURLToPath(new URL("../src/", import.meta.url));
 
 /// Files that run off the page's thread.
 const WORKER = /^(?:worker|[a-z][A-Za-z0-9]*Worker|[A-Za-z0-9_-]+\.worker|noiseWorklet)\.ts$/;
@@ -567,7 +569,7 @@ const PINS = {
     "worker/transport.ts -> shared/ways.ts": 1
   },
   "platformReads": {
-    "App.tsx": 2,
+    "App.tsx": 15,
     "HelpFromFriends.tsx": 1,
     "HomeScreen.tsx": 1,
     "Passkeys.tsx": 1,
@@ -576,7 +578,7 @@ const PINS = {
     "Settings.tsx": 2,
     "Setup.tsx": 1,
     "WayIn.tsx": 1,
-    "client.ts": 1,
+    "client.ts": 4,
     "deviceLock.tsx": 2,
     "devices.tsx": 2,
     "keep.ts": 2,
@@ -656,6 +658,30 @@ function platformCounts(file, text) {
         }
       }
     }
+  }
+  // What was taken from `platform` under a name of its own asks it again at
+  // every use: `const { inApp } = platform` and `const x = platform.inApp`.
+  const names = new Map();
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].value !== "platform" || tokens[i - 1]?.value !== "=") continue;
+    if (tokens[i + 1]?.value === "." && PLATFORM_READ_FIELDS.has(tokens[i + 2]?.value) && tokens[i - 2]?.type === "id") {
+      names.set(tokens[i - 2].value, i - 2);
+    }
+    if (tokens[i - 2]?.value !== "}") continue;
+    for (let j = i - 3; j >= 0 && tokens[j].value !== "{"; j--) {
+      if (PLATFORM_READ_FIELDS.has(tokens[j].value) && tokens[j - 1]?.value !== ":") {
+        const renamed = tokens[j + 1]?.value === ":";
+        names.set(tokens[renamed ? j + 2 : j].value, renamed ? j + 2 : j);
+      }
+    }
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type !== "id" || !names.has(tok.value) || names.get(tok.value) === i) continue;
+    // Not a member of something else, nor the key of an object.
+    if (tokens[i - 1]?.value === "." && tokens[i - 2]?.value !== ".") continue;
+    if (tokens[i + 1]?.value === ":" && ["{", ","].includes(tokens[i - 1]?.value)) continue;
+    reads.push(tok.value);
   }
   return { globals, vite, reads };
 }

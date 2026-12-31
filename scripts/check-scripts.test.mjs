@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkTableWriters, stripTestModules } from "./table-writers.mjs";
 import { checkClientState, savedStatePins } from "./client-state.mjs";
@@ -100,6 +100,47 @@ test("client-module-order fails a bad fixture with an upward host/method call an
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+/// Runs a check on a tree of `files`, and gives what it printed as wrong.
+function rejects(script, variable, files) {
+  const root = mkdtempSync(join(tmpdir(), "moose-check-"));
+  try {
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, name)), { recursive: true });
+      writeFileSync(join(root, name), text);
+    }
+    const path = fileURLToPath(new URL(script, import.meta.url));
+    const result = spawnSync(process.execPath, [path], { encoding: "utf8", env: { ...process.env, [variable]: root } });
+    assert.notEqual(result.status, 0);
+    return result.stderr;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("server-order fails a new upward call, a new App field and a file of no service", () => {
+  const said = rejects("./server-order.mjs", "MOOSE_SERVER_SRC", {
+    "lib.rs": "pub mod config;\npub mod delivery;\npub struct App { pub pool: u8, pub extra: u8 }\n",
+    "operations/config.rs": "use crate::delivery::send;\nfn f(app: &App) { app.presence; }\n",
+    "delivery.rs": "pub fn send() {}\n",
+    "stray.rs": "\n",
+  });
+  assert.match(said, /App field count: pinned \d+, now 2/);
+  assert.match(said, /upward call: new entry config -> delivery/);
+  assert.match(said, /upward call: new entry config -> presence/);
+  assert.match(said, /stray\.rs belongs to no service/);
+});
+
+test("imports fails every use of what was taken from platform, and a worker service importing the router", () => {
+  const said = rejects("../web/scripts/imports.mjs", "MOOSE_WEB_SRC", {
+    "App.ts": 'import { platform } from "./platform/index";\nconst { inApp } = platform;\nconst phone = platform.inPhoneApp;\nexport const a = [inApp, inApp, phone];\n',
+    "platform/index.ts": "export const platform = { inApp: false, inPhoneApp: false };\n",
+    "worker.ts": "export const router = 1;\n",
+    "worker/files.ts": 'import { router } from "../worker";\nexport const f = router;\n',
+  });
+  assert.match(said, /platform field reads: new entry App\.ts \(5\)/);
+  assert.match(said, /worker services must not import the router/);
 });
 
 test("log-no-openmls rejects an OpenMLS production dependency or source use, ignoring dev-only", () => {

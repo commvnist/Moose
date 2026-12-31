@@ -171,10 +171,10 @@ function cleanRust(text) {
   return out;
 }
 
-/// Blanks inline `#[cfg(test)] mod ... { ... }` blocks.
+/// Blanks inline `#[cfg(test)]` modules and `impl` blocks, `{ ... }` and all.
 function stripTestModules(cleaned) {
   const chars = [...cleaned];
-  const marker = /#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/g;
+  const marker = /#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*|impl\b[^{;]*)\s*\{/g;
   for (;;) {
     const match = marker.exec(cleaned);
     if (!match) break;
@@ -284,6 +284,11 @@ function methodsIn(text) {
   }
   return names;
 }
+/// Top-level functions that take the engine: methods in all but name, so the
+/// ratchet counts them too. rustfmt keeps them, and only them, unindented.
+function freeEngineFunctions(text) {
+  return text.match(/^(?:pub(?:\([^)]*\))?\s+)?fn\s+[a-z_][a-z0-9_]*\s*(?:<[^>]*>)?\(\s*(?:mut\s+)?[a-z_]+\s*:\s*&\s*(?:'[a-z_]+\s+)?(?:mut\s+)?(?:crate::)?Engine\b/gm) ?? [];
+}
 const libText = stripTestModules(cleanRust(readFileSync(resolve(SRC, "lib.rs"), "utf8")));
 for (const name of methodsIn(libText)) libMethods.add(name);
 // Phase 1 ratchets: exact counts today; a rise or a stale entry fails.
@@ -307,7 +312,7 @@ const PINS = {
     "presence.rs": 25,
     "requests.rs": 75,
     "session.rs": 79,
-    "lib.rs": 307
+    "lib.rs": 251
   },
   "hostMembers": {
     "call": {
@@ -362,10 +367,11 @@ const PINS = {
 };
 const actualPins = { engineMethods: {}, hostMembers: {} };
 for (const [file, cleaned] of cleanedByFile) {
-  const count = methodsIn(cleaned).length;
+  const count = methodsIn(cleaned).length + freeEngineFunctions(cleaned).length;
   if (count) actualPins.engineMethods[file] = count;
 }
-if (methodsIn(libText).length) actualPins.engineMethods["lib.rs"] = methodsIn(libText).length;
+const inLib = methodsIn(libText).length + freeEngineFunctions(libText).length;
+if (inLib) actualPins.engineMethods["lib.rs"] = inLib;
 for (const [file, cleaned] of cleanedByFile) {
   if (!file.endsWith("/host.rs")) continue;
   const top = file.slice(0, file.indexOf("/"));

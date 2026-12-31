@@ -58,7 +58,7 @@ const PINS = {
     "accounts -> calls": 2,
     "accounts -> media": 1,
     "shared -> edge": 2,
-    "shared -> health": 5,
+    "shared -> health": 8,
     "shared -> delivery": 2,
     "shared -> notify": 4,
     "shared -> presence": 14,
@@ -201,7 +201,7 @@ function serviceOfFile(file) {
   if (first === "presence") return "presence";
   if (first === "reports") return "reports";
   if (first === "federation") return "federation";
-  if (["bus.rs", "db.rs", "error.rs", "told.rs", "turns.rs"].includes(file)) return "shared";
+  if (["bus.rs", "db.rs", "error.rs", "told.rs", "turns.rs"].includes(file) || first === "db") return "shared";
   if (["gateway.rs", "front.rs", "web.rs", "json.rs", "metered.rs", "hearing.rs", "requests.rs", "android.rs", "open_files.rs"].includes(file)) return "edge";
   if (["lib.rs", "main.rs", "fuzzing.rs"].includes(file)) return "root";
   return null;
@@ -282,9 +282,13 @@ function check() {
   };
 
   const references = [];
+  const unplaced = [];
   for (const [file, text] of fileTexts) {
     const from = serviceOfFile(file);
-    if (!from) continue;
+    if (!from) {
+      unplaced.push(`${file} belongs to no service: place it in serviceOfFile`);
+      continue;
+    }
     const addRef = (segments, index, via) => {
       const to = serviceFor(segments);
       if (!to) return;
@@ -322,7 +326,7 @@ function check() {
     process.exit(0);
   }
 
-  const problems = [];
+  const problems = [...unplaced];
   if (!PINS.appFields) problems.push("server pins are missing");
   else {
     if (actual.appFields !== PINS.appFields) {
