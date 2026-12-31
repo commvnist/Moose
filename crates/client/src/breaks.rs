@@ -1419,8 +1419,10 @@ impl World {
             let Some(slot) = app.slots_mut().get_mut(&self.channel) else {
                 return;
             };
-            let quiet = slot.sent_commit.is_none() && !slot.unordered;
-            let Some(group) = slot.group.take().filter(|_| quiet) else {
+            if slot.sent_commit.is_some() || slot.unordered {
+                return;
+            }
+            let Some(group) = slot.group.take() else {
                 return;
             };
             if group.epoch() != self.server.epoch || self.out_since.is_some() {
