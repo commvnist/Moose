@@ -30,13 +30,11 @@ mod lost;
 mod messages;
 mod missing_keys;
 mod opened;
+mod outbox;
 mod place;
 mod presence;
-mod renewing;
-pub use renewing::RENEWED;
 mod restore;
 mod restored;
-mod sealed;
 mod split;
 mod taken_over;
 mod telling;
@@ -50,10 +48,11 @@ pub use messages::timer::{Lasting, ServerClock};
 pub use messages::{mentions, rich};
 use messages::{moderation, timer};
 pub use moose_core::status::Status;
+pub use outbox::renewing::RENEWED;
+pub use outbox::sealed::Signing;
+use outbox::sealed::{DeletionPlan, Pay, TextPlan};
 use presence::Statuses;
 pub use presence::{Source, Wish};
-pub use sealed::Signing;
-use sealed::{DeletionPlan, Pay, TextPlan};
 use telling::Telling;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1209,7 +1208,7 @@ enum Pending {
     Upload {
         handle: u64,
         /// The file, where it was paid for with tokens.
-        sealed: Option<Box<sealed::Upload>>,
+        sealed: Option<Box<outbox::sealed::Upload>>,
     },
     RemoveUpload,
     SetWake,
@@ -1244,7 +1243,7 @@ enum Pending {
         from: Option<u64>,
     },
     /// Send tokens (decision record 0006); the blinded inputs wait in
-    /// [`sealed::Sealing`].
+    /// [`outbox::sealed::Sealing`].
     Tokens,
 }
 
@@ -1997,8 +1996,6 @@ pub struct Engine {
     /// unless another app has by then (Unix ms; [`leaving`]); and the newest
     /// key that links others, as that was drawn.
     names_key_due_at: Option<u64>,
-    /// The entry this app is to write that ends tokens ([`renewing`]).
-    renewing: Option<renewing::Renewing>,
     names_key_due_after: Option<KeyId>,
     /// Whose keys put that off already, each of them once.
     names_key_put_off_by: BTreeSet<PublicKey>,
@@ -2067,8 +2064,8 @@ pub struct Engine {
     /// The server answered that on this connection: `online` is known.
     presence_known: bool,
     moderation: moderation::Moderation,
-    /// Sealed sending: tokens and requests posted with no session.
-    sealing: sealed::Sealing,
+    /// The outbox: sealed sending, token renewal, and slow mode.
+    outbox: outbox::Outbox,
     /// The log, entry `i` at sequence `i`, and its replay.
     log: Vec<Signed>,
     community: Option<Community>,
@@ -2336,7 +2333,6 @@ impl Engine {
             names_keys_told: BTreeSet::new(),
             names_key_telling: None,
             names_key_due_at: None,
-            renewing: None,
             names_key_due_after: None,
             names_key_put_off_by: BTreeSet::new(),
             newest_missing: None,
@@ -2367,7 +2363,7 @@ impl Engine {
             presence_asked: false,
             presence_known: false,
             moderation: Default::default(),
-            sealing: Default::default(),
+            outbox: Default::default(),
             log: Vec::new(),
             community: None,
             // Readers matter only once this device is one: a device
@@ -3442,7 +3438,7 @@ impl Engine {
         self.openings.save(&mut state);
         self.away.save(&mut state);
         self.save_unsettled(&mut state);
-        state.last_sent = self.moderation.save(self.server_clock.at(self.now));
+        state.last_sent = self.outbox.save(self.server_clock.at(self.now));
         state.encode_to_vec()
     }
 
@@ -3495,7 +3491,7 @@ impl Engine {
             sent_before: std::mem::take(&mut state.sent_before),
             ..Default::default()
         };
-        let moderation = moderation::Moderation::restored(std::mem::take(&mut state.last_sent));
+        let outbox = outbox::Outbox::restored(std::mem::take(&mut state.last_sent));
         let openings = Openings::restored(&state);
         let away = AwayAnswers::restored(&state);
         let seed = |bytes: &[u8]| -> Result<SigningKey, ClientError> {
@@ -3815,7 +3811,7 @@ impl Engine {
             );
         }
         engine.events.clear();
-        engine.moderation = moderation;
+        engine.outbox = outbox;
         engine.restore_unsettled(unsettled);
         Ok(engine)
     }
@@ -5765,7 +5761,7 @@ impl Engine {
         self.set_time(now_ms);
         self.uploads += 1;
         let handle = self.uploads;
-        self.upload(sealed::Upload {
+        self.upload(outbox::sealed::Upload {
             handle,
             channel,
             size,
@@ -7205,7 +7201,7 @@ impl Engine {
                     self.submit_next();
                     return Ok(());
                 }
-                let ends_tokens = |a: &Asked| renewing::only_renews(&a.change);
+                let ends_tokens = |a: &Asked| outbox::renewing::only_renews(&a.change);
                 if submitted.as_ref().is_some_and(ends_tokens) {
                     // Nobody asked for it, so nobody is told.
                     self.renewing_over();
@@ -8180,7 +8176,7 @@ impl Engine {
             }),
             other => other,
         };
-        let ends_tokens = renewing::only_renews(&change);
+        let ends_tokens = outbox::renewing::only_renews(&change);
         if ends_tokens && !self.renewal_is_due() {
             self.renewing_over();
             return self.submit_next();
@@ -8597,7 +8593,7 @@ impl Engine {
         self.all_bound_now(&bound.unwrap_or_default());
         self.relays = before.relays;
         self.open_channel = before.open_channel;
-        self.sealing = std::mem::take(&mut before.sealing);
+        self.outbox.goes_on_as(&mut before.outbox);
         self.away.goes_on_as(&before.away);
         self.statuses.goes_on_as(&before.statuses);
     }

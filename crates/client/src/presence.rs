@@ -25,7 +25,7 @@ use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::member_status::State;
 use moose_proto::v1::{self as pb, ErrorCode};
 
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 use crate::{Engine, Event, Keep, Pending};
 use host::{PresenceHost, PresenceView};
 pub(crate) use placement::Measured;

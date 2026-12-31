@@ -1,7 +1,7 @@
-//! The messages side of the engine: moderation before and after sending,
-//! edits and reactions a person makes on several devices, how long a message
-//! stays and when a request is dated, what a message carries beyond its text,
-//! and mentions.
+//! The messages side of the engine: automod and reports, edits and reactions
+//! a person makes on several devices, how long a message stays and when a
+//! request is dated, what a message carries beyond its text, and mentions.
+//! Slow mode belongs to [`crate::outbox`].
 //!
 //! The moderation state and the timer values are private here, and [`rich`]
 //! and [`mentions`] are the public paths they always were. What those rules
@@ -43,13 +43,6 @@ impl Engine {
         result
     }
 
-    /// Why this member may not send a text in `channel` now under its slow
-    /// mode, if they may not.
-    pub(crate) fn slowmode_refusal(&self, channel: Id) -> Option<String> {
-        self.moderation
-            .slowmode_refusal(&MessagesView::new(self), channel)
-    }
-
     /// Why `text` may not be sent in `channel` under the automod rules
     /// now, if it may not. Checked again before a queued text is sealed,
     /// since a rule may have come meanwhile; slow mode is not, because a
@@ -58,45 +51,6 @@ impl Engine {
     pub(crate) fn automod_refusal(&self, channel: Id, text: &str) -> Option<String> {
         self.moderation
             .automod_refusal(&MessagesView::new(self), channel, text)
-    }
-
-    /// Seconds this member must still wait to send text in `channel`
-    /// under its slow mode at `now` (this device's clock, Unix seconds); 0
-    /// when they may send. The engine's own time stands still while nothing is
-    /// asked of it.
-    pub fn slowmode_wait(&self, channel: Id, now: u64) -> u64 {
-        self.moderation
-            .slowmode_wait(&MessagesView::new(self), channel, now)
-    }
-
-    /// Notes that slow mode lets this member write in `channel` in `wait`
-    /// seconds, as the server just said: another of their devices may have
-    /// written there, or this one's clock be wrong.
-    pub(crate) fn held_by_slow_mode(&mut self, channel: Id, wait: u64) {
-        self.with_moderation(|moderation, host| {
-            moderation.held_by_slow_mode(host, channel, wait);
-        });
-    }
-
-    /// Seconds until the wait verification level stops holding this
-    /// member back; 0 when it doesn't hold them back.
-    pub fn verification_wait(&self) -> u64 {
-        self.moderation.verification_wait(&MessagesView::new(self))
-    }
-
-    /// When (Unix ms) the wait level stops holding this member back, so
-    /// the view is shown again then; None when it doesn't hold them back.
-    pub(crate) fn verification_wakeup(&self) -> Option<u64> {
-        self.moderation
-            .verification_wakeup(&MessagesView::new(self))
-    }
-
-    /// Notes a text of this identity's stored at `server_time`. One noted for
-    /// later than now, before a clock was set back, gives way to any other.
-    pub(crate) fn sent_at(&mut self, channel: Id, server_time: u64) {
-        self.with_moderation(|moderation, host| {
-            moderation.sent_at(host, channel, server_time);
-        });
     }
 
     /// The automod rule a text from `sender` in `channel` matches, if any:

@@ -3,7 +3,7 @@
 //! group again, and how often it may.
 
 use super::*;
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 
 /// The most devices a group may have for one that waited in vain to start
 /// it again while somebody who could add it is online: past this, everyone

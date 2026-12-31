@@ -29,7 +29,7 @@ use moose_core::names;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
 use super::{Called, Engine, Id, Keep, Queued, decode_entry, entry_hash};
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 
 /// Within this of signing in, each at another time, as everybody's app is new
 /// at once after an update. Any entry the member writes meanwhile does it too.

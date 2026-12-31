@@ -19,7 +19,7 @@ use moose_core::permissions::Permissions;
 use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::{self as pb, Signed};
 
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 use crate::{Engine, Id, Keep, Outgoing};
 
 /// How long after one such message the next waits, where the key sealed no

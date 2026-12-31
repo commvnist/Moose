@@ -9,7 +9,7 @@ use moose_core::told::{MARK, Step};
 use moose_e2ee::encryption::{EpochKey, Group, Head, is_marked, key_mark};
 use moose_proto::Message as _;
 
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 use crate::told_keys::{ASKED_IN_A_MESSAGE, HOUR, TOGETHER};
 use crate::{BTreeMap, BTreeSet, Engine, Id, PublicKey, pb};
 

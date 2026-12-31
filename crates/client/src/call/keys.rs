@@ -20,7 +20,7 @@ use moose_core::keys::{PublicKey, SigningKey, random_bytes};
 use moose_proto::Message as _;
 use moose_proto::v1 as pb;
 
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 
 /// This device goes over to a key it gave out once all who hear it now have
 /// confirmed that, though not sooner than the first, so that their apps have put

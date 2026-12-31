@@ -8,7 +8,7 @@
 use moose_core::community::{Hash, entry_hash, key_replaced, sign_vouch};
 use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 use crate::{
     BTreeSet, Change, ClientError, ENTRIES_PAGE, Engine, Event, Id, Pending, commit_frame,
     decode_entry, parse_group_id, replaces,

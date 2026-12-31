@@ -36,7 +36,7 @@ use moose_core::permissions::Permissions;
 use moose_proto::v1 as pb;
 use moose_proto::v1::community_entry::Change;
 
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 use crate::telling::TELL_EVERY_MS;
 use crate::{CarriedNamesKeys, Engine, Id, Keep, Pending};
 

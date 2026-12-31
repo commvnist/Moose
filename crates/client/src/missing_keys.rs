@@ -7,7 +7,7 @@
 use moose_core::permissions::Permissions;
 use moose_e2ee::encryption::{Group, KeyringTaken, MAX_EPOCHS_ASKED};
 
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 use crate::{BTreeMap, BTreeSet, Engine, Event, Id, MAX_PINS, Opened, Outgoing, PublicKey, pb};
 
 /// Messages remembered per channel; past this the oldest are forgotten

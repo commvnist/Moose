@@ -13,8 +13,11 @@
 use moose_core::permissions::Permissions;
 use moose_proto::v1::{self as pb, community_entry::Change};
 
-use crate::sealed::random_below;
-use crate::{Engine, decode_entry};
+use crate::decode_entry;
+
+use super::Outbox;
+use super::host::{OutboxHost, OutboxView};
+use super::sealed::random_below;
 
 /// Each app asked waits between these, so that mostly one writes.
 const LEAST_MS: u64 = 1_000;
@@ -40,31 +43,31 @@ pub(crate) fn only_renews(change: &Change) -> bool {
     matches!(change, Change::SetCommunity(c) if *c == pb::SetCommunity::default())
 }
 
-impl Engine {
+impl Outbox {
     /// The server asks for one.
-    pub(crate) fn asked_to_renew_rights(&mut self) {
-        let Some(c) = self.community.as_ref().filter(|_| self.may_renew_rights()) else {
+    pub(super) fn asked_to_renew_rights(&mut self, view: &OutboxView<'_>) {
+        let Some(c) = view.community().filter(|_| self.may_renew_rights(view)) else {
             return;
         };
-        if self.renewing.is_some_and(|r| r.rights == c.rights) || self.renewed_enough() {
+        if self.renewing.is_some_and(|r| r.rights == c.rights) || self.renewed_enough(view) {
             return;
         }
         self.renewing = Some(Renewing {
-            at: self.now_ms + LEAST_MS + random_below(SPREAD_MS),
+            at: view.now_ms() + LEAST_MS + random_below(SPREAD_MS),
             rights: c.rights,
         });
     }
 
     /// Not where the member appears offline, for the entry would show they
     /// aren't. A locked device runs no engine.
-    fn may_renew_rights(&self) -> bool {
-        let me = self.identity();
-        self.signed_in
-            && self.member
-            && !self.is_reading()
-            && !self.log_differs()
-            && self.appears_offline() == Some(false)
-            && self.community.as_ref().is_some_and(|c| {
+    fn may_renew_rights(&self, view: &OutboxView<'_>) -> bool {
+        let me = view.identity();
+        view.signed_in()
+            && view.member()
+            && !view.is_reading()
+            && !view.log_differs()
+            && view.appears_offline() == Some(false)
+            && view.community().is_some_and(|c| {
                 c.kind == pb::SpaceKind::Community
                     && c.base_permissions(&me).contains(Permissions::MANAGE_SERVER)
             })
@@ -73,10 +76,10 @@ impl Engine {
     /// Whether the log holds as many of the last hour as it may. The log is
     /// what a person's devices share, and what a new connection doesn't
     /// change.
-    fn renewed_enough(&self) -> bool {
-        let since = self.now.saturating_sub(60 * 60);
+    fn renewed_enough(&self, view: &OutboxView<'_>) -> bool {
+        let since = view.now().saturating_sub(60 * 60);
         // Entries are in order of time.
-        let lately = self.log.iter().rev().map_while(|signed| {
+        let lately = view.log().iter().rev().map_while(|signed| {
             let entry = decode_entry(signed)?;
             (entry.created_at > since).then_some(entry)
         });
@@ -86,45 +89,46 @@ impl Engine {
 
     /// Whether one this app is about to write is still needed: nothing has
     /// ended tokens since it was asked.
-    pub(crate) fn renewal_is_due(&self) -> bool {
-        let rights = self.community.as_ref().map(|c| c.rights);
-        self.may_renew_rights()
+    pub(super) fn renewal_is_due(&self, view: &OutboxView<'_>) -> bool {
+        let rights = view.community().map(|c| c.rights);
+        self.may_renew_rights(view)
             && self.renewing.is_some_and(|r| Some(r.rights) == rights)
-            && !self.renewed_enough()
+            && !self.renewed_enough(view)
     }
 
-    pub(crate) fn renewing_wakeup(&self) -> Option<u64> {
+    pub(super) fn renewing_wakeup(&self, view: &OutboxView<'_>) -> Option<u64> {
         let r = self.renewing.filter(|r| r.at != u64::MAX)?;
         // What is under way may end them as well.
-        let waits = self.submitting || !self.changes.is_empty();
-        (!waits && self.signed_in).then_some(r.at)
+        let waits = view.submitting() || !view.changes_empty();
+        (!waits && view.signed_in()).then_some(r.at)
     }
 
-    pub(crate) fn renewing_tick(&mut self) {
-        if !self.renewing_wakeup().is_some_and(|at| self.now_ms >= at) {
-            return;
+    /// Sets up the entry, answering whether the engine should submit it.
+    pub(super) fn renewing_tick(&mut self, host: &mut OutboxHost<'_>) -> bool {
+        let wakeup = self.renewing_wakeup(&host.view());
+        if !wakeup.is_some_and(|at| host.now_ms() >= at) {
+            return false;
         }
-        if !self.renewal_is_due() {
+        if !self.renewal_is_due(&host.view()) {
             self.renewing = None;
-            return;
+            return false;
         }
         if let Some(r) = &mut self.renewing {
             r.at = u64::MAX;
         }
-        self.changes
-            .push_back(Change::SetCommunity(pb::SetCommunity::default()).into());
-        self.submit_next();
+        host.queue_renewal_change();
+        true
     }
 
     /// One not sent, or whose answer was lost, isn't kept for the next
     /// connection: the server asks again there if none landed.
-    pub(crate) fn renewing_disconnected(&mut self) {
+    pub(super) fn renewing_disconnected(&mut self, host: &mut OutboxHost<'_>) {
         self.renewing = None;
-        self.changes.retain(|asked| !only_renews(&asked.change));
+        host.drop_renewal_changes();
     }
 
     /// The entry was taken, or refused: the server asks again if it must.
-    pub(crate) fn renewing_over(&mut self) {
+    pub(super) fn renewing_over(&mut self) {
         self.renewing = None;
     }
 }

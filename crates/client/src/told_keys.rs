@@ -32,7 +32,7 @@ use moose_core::told::{self, Step};
 use moose_e2ee::encryption::{EpochKey, Head, MAX_CIPHERTEXT_BYTES, Readers};
 
 use crate::apart::{KeyId, Now, TextKey, Unopened, id_of};
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 use crate::{BTreeMap, BTreeSet, Engine, Id, Keep, MAX_PINS, Outgoing, pb};
 
 /// The most keys one message tells; one with more tells none.

@@ -572,7 +572,7 @@ impl Engine {
         let theirs = parted.onward.there();
         let mut found = Lacking::default();
         found.is.readable = true;
-        found.is.id = format!("{:x}", crate::sealed::random_below(u64::MAX));
+        found.is.id = format!("{:x}", crate::outbox::sealed::random_below(u64::MAX));
         let Some(ours) = &self.community else {
             return found;
         };

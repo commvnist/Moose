@@ -388,7 +388,7 @@ impl Engine {
             return change.into();
         };
         let by_itself = self.renews_names_key(&change)
-            || crate::renewing::only_renews(&change)
+            || crate::outbox::renewing::only_renews(&change)
             || match &change {
                 Change::Found(_)
                 | Change::Join(_)

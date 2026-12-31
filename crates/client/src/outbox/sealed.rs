@@ -27,7 +27,10 @@ use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 #[cfg(doc)]
 use crate::Message;
 use crate::messages::mentions;
-use crate::{Engine, Event, Notice, Outgoing, Pending};
+use crate::{Event, Notice, Pending};
+
+use super::Outbox;
+use super::host::{OutboxHost, OutboxView};
 
 /// Batches one fetch may ask for.
 const MAX_BATCHES: usize = 8;
@@ -244,35 +247,39 @@ pub(crate) fn random_below(bound: u64) -> u64 {
     }
 }
 
-impl Engine {
+impl Outbox {
     /// Sends texts sealed where the server allows it (decision record
     /// 0006), or stops; texts already queued follow the setting when sent.
-    pub fn set_sealed_sending(&mut self, on: bool) {
+    pub(super) fn set_sealed_sending(&mut self, on: bool) {
         self.sealing.on = on;
         if !on {
             self.sealing.fetch_at = None;
         }
-        self.pump();
     }
 
     /// Sealed requests for the app to post, each its request id and an
     /// encoded `ClientFrame`: POST each to `https://{server}/v1/sealed`
     /// and pass the answer's body to [`Engine::receive`], or call
     /// [`Engine::sealed_unposted`] when it couldn't be posted.
-    pub fn take_sealed(&mut self) -> Vec<(u64, Vec<u8>)> {
+    pub(super) fn take_sealed(&mut self) -> Vec<(u64, Vec<u8>)> {
         self.sealing.out.drain(..).collect()
     }
 
     /// The sealed request `id` couldn't be posted (no answer, or one that
     /// isn't a frame): it is tried again later, with the same tokens and
-    /// send id, so the server stores it once.
-    pub fn sealed_unposted(&mut self, id: u64, now_ms: u64) {
-        self.set_time(now_ms);
-        let Some((pending, request)) = self.requests.remove(&id) else {
-            return;
+    /// send id, so the server stores it once. Answers whether to pump.
+    pub(super) fn sealed_unposted(
+        &mut self,
+        host: &mut OutboxHost<'_>,
+        id: u64,
+        now_ms: u64,
+    ) -> bool {
+        host.set_time(now_ms);
+        let Some((pending, request)) = host.take_request(id) else {
+            return false;
         };
-        if self.taken_back_since(&pending) {
-            return self.pump();
+        if host.taken_back_since(&pending) {
+            return true;
         }
         let key = match &request {
             Request::SendMessage(m) => m.send_id.clone(),
@@ -283,57 +290,57 @@ impl Engine {
         let tries = self.sealing.tries.entry(key).or_insert(0);
         *tries += 1;
         let wait = (POST_RETRY_MS << (*tries).min(5)).min(POST_RETRY_MAX_MS);
-        self.queue.push_back((self.now_ms + wait, pending, request));
-        self.pump();
+        let at = host.now_ms() + wait;
+        host.requeue(at, pending, request);
+        true
     }
 
     /// The server has no sealed path (`/v1/sealed` answered not found: an
     /// older server, or one rolled back to it), so request `id` stored
     /// nothing: it and every later text go signed in on this connection.
-    pub fn sealed_not_served(&mut self, id: u64, now_ms: u64) {
-        self.set_time(now_ms);
+    /// Answers whether to pump.
+    pub(super) fn sealed_not_served(
+        &mut self,
+        host: &mut OutboxHost<'_>,
+        id: u64,
+        now_ms: u64,
+    ) -> bool {
+        host.set_time(now_ms);
         self.sealing.refused = true;
         self.sealing.clear_wallet();
-        let Some((pending, _)) = self.requests.remove(&id) else {
-            return;
+        let Some((pending, _)) = host.take_request(id) else {
+            return false;
         };
         match pending {
-            Pending::Send { slot, .. } => {
-                let s = self.slots.entry(slot).or_default();
-                s.busy = false;
-                s.again = true;
-                self.sync_slot(slot);
-            }
+            Pending::Send { slot, .. } => host.send_slot_again(slot),
             Pending::Upload {
                 sealed: Some(upload),
                 ..
             } => self.sealing.uploads.push_front(*upload),
             _ => {}
         }
-        self.pump();
+        true
     }
 
     /// Whether texts in `channel` may go sealed now, tokens aside.
-    pub(crate) fn seals_in(&self, channel: Id) -> bool {
-        self.seals_deletions(channel)
+    pub(super) fn seals_in(&self, view: &OutboxView<'_>, channel: Id) -> bool {
+        self.seals_deletions(view, channel)
             && !self.sealing.signed_only.contains(&channel)
-            && self
-                .community
-                .as_ref()
+            && view
+                .community()
                 .and_then(|c| c.channels.get(&channel))
                 .is_some_and(|ch| ch.slowmode_seconds == 0)
     }
 
     /// Whether a deletion in `channel` may go sealed now, tokens aside:
     /// wherever a text may, and in slow mode.
-    pub fn seals_deletions(&self, channel: Id) -> bool {
+    pub(super) fn seals_deletions(&self, view: &OutboxView<'_>, channel: Id) -> bool {
         let s = &self.sealing;
         s.on && !s.refused
-            && !self.relaying
-            && !self.is_reading()
-            && self
-                .community
-                .as_ref()
+            && !view.relaying()
+            && !view.is_reading()
+            && view
+                .community()
                 .filter(|c| !c.is_conversation())
                 .and_then(|c| c.channels.get(&channel))
                 .is_some_and(|ch| ch.kind == ChannelKind::Text)
@@ -341,28 +348,34 @@ impl Engine {
 
     /// How the deletion `text` goes out of `channel` now, passing over what
     /// was refused or can't be paid for.
-    pub(crate) fn deletion_plan(
+    pub(super) fn deletion_plan(
         &mut self,
+        host: &mut OutboxHost<'_>,
         channel: Id,
         pay: &mut Pay,
         signing: Signing,
     ) -> DeletionPlan {
         // In a conversation every message is sent signed in.
-        if self.community.as_ref().is_none_or(|c| c.is_conversation()) {
+        if host.view().community().is_none_or(|c| c.is_conversation()) {
             return DeletionPlan::Signed;
         }
         loop {
-            let class = match *pay {
-                Pay::Control if self.seals_deletions(channel) => Class::Control,
-                Pay::Send if self.seals_in(channel) && self.may_send(channel) => Class::Send,
-                Pay::Control | Pay::Send => {
-                    *pay = pay.next();
-                    continue;
+            let class = {
+                let view = host.view();
+                match *pay {
+                    Pay::Control if self.seals_deletions(&view, channel) => Class::Control,
+                    Pay::Send if self.seals_in(&view, channel) && view.may_send(channel) => {
+                        Class::Send
+                    }
+                    Pay::Control | Pay::Send => {
+                        *pay = pay.next();
+                        continue;
+                    }
+                    Pay::Signed if signing == Signing::Never => return DeletionPlan::Ask,
+                    Pay::Signed => return DeletionPlan::Signed,
                 }
-                Pay::Signed if signing == Signing::Never => return DeletionPlan::Ask,
-                Pay::Signed => return DeletionPlan::Signed,
             };
-            match self.held_plan(channel, class, 1) {
+            match self.held_plan(host, channel, class, 1) {
                 Some(true) => return DeletionPlan::Sealed(class),
                 Some(false) => *pay = pay.next(),
                 None => return DeletionPlan::Wait,
@@ -374,24 +387,23 @@ impl Engine {
     /// this device has replayed (the server may be ahead: its newer
     /// rights are kept, and spent once the replay reaches them), and for
     /// this hour, or right after its turn the one before.
-    fn wallet_current(&self) -> bool {
-        self.community
-            .as_ref()
+    fn wallet_current(&self, view: &OutboxView<'_>) -> bool {
+        view.community()
             .is_some_and(|c| c.rights <= self.sealing.rights)
-            && (self.sealing.period == tokens::period(self.now)
-                || self.of_hour_before(self.sealing.period))
+            && (self.sealing.period == tokens::period(view.now())
+                || self.of_hour_before(view, self.sealing.period))
     }
 
     /// Whether `period` is the hour before this one, which only just began,
     /// and this device hasn't asked for this one's tokens nor been due to.
     /// Once it asked, those of the hour before would tell a server that
     /// leaves only this device's fetch unanswered whose texts they pay for.
-    fn of_hour_before(&self, period: u64) -> bool {
-        let now = tokens::period(self.now);
+    fn of_hour_before(&self, view: &OutboxView<'_>, period: u64) -> bool {
+        let now = tokens::period(view.now());
         let due = self.sealing.hourly == Some(now)
-            && self.sealing.fetch_at.is_some_and(|at| self.now_ms >= at);
+            && self.sealing.fetch_at.is_some_and(|at| view.now_ms() >= at);
         period + 1 == now
-            && self.now % tokens::PERIOD_SECONDS < HOUR_BEFORE_SECONDS
+            && view.now() % tokens::PERIOD_SECONDS < HOUR_BEFORE_SECONDS
             && self.sealing.asked_in != now
             && !due
     }
@@ -400,16 +412,16 @@ impl Engine {
     /// is in. Where it isn't, tokens it issues are for another hour, which
     /// this device doesn't take ([`Engine::tokens_came`]), so none are asked
     /// for.
-    fn in_servers_hour(&self) -> bool {
-        tokens::period(self.server_clock.at(self.now)) == tokens::period(self.now)
+    fn in_servers_hour(&self, view: &OutboxView<'_>) -> bool {
+        tokens::period(view.server_clock_at(view.now())) == tokens::period(view.now())
     }
 
     /// How long `content` is once it is sealed, or a little longer, never less:
     /// a text that takes more tokens than it asked for would go signed in.
-    pub(crate) fn sealed_bytes(&self, content: &pb::Content) -> usize {
+    pub(super) fn sealed_bytes(&self, view: &OutboxView<'_>, content: &pb::Content) -> usize {
         // Keys, times, the signature and what frames them all, at most.
         const REST: usize = 360;
-        let head = self.log.last().map_or(0, |e| e.encoded_len());
+        let head = view.log().last().map_or(0, |e| e.encoded_len());
         let whole = content.encoded_len() + head + SENDER_BYTES + REST;
         padded_len(whole).unwrap_or(MAX_CIPHERTEXT_BYTES) + 64
     }
@@ -417,23 +429,24 @@ impl Engine {
     /// How a text of about `bytes` sealed goes out in `channel`, before it is
     /// sealed. `files`: it carries some, each uploaded sealed; `wake`: whom
     /// it names.
-    pub(crate) fn text_plan(
+    pub(super) fn text_plan(
         &mut self,
+        host: &mut OutboxHost<'_>,
         channel: Id,
         files: bool,
         wake: Option<&pb::Wake>,
         bytes: usize,
     ) -> TextPlan {
-        if !self.seals_in(channel) {
+        if !self.seals_in(&host.view(), channel) {
             return TextPlan::Signed;
         }
         let class = if files { Class::SendFiles } else { Class::Send };
         let mention = wake.map(|wake| {
-            let all = self
-                .community
-                .as_ref()
+            let view = host.view();
+            let all = view
+                .community()
                 .is_some_and(|c| mentions::needs_all(c, wake))
-                && self.may_name_all(channel);
+                && self.may_name_all(&view, channel);
             if all {
                 (channel, Class::MentionAll)
             } else {
@@ -443,7 +456,7 @@ impl Engine {
         let texts = (channel, class, tokens::tokens_for_message(bytes));
         let names = mention.map(|(channel, class)| (channel, class, 1));
         for (channel, class, count) in [Some(texts), names].into_iter().flatten() {
-            match self.held_plan(channel, class, count) {
+            match self.held_plan(host, channel, class, count) {
                 Some(true) => {}
                 Some(false) => return TextPlan::Signed,
                 None => return TextPlan::Wait,
@@ -453,26 +466,32 @@ impl Engine {
     }
 
     /// Whether this member may mention everyone in `channel`.
-    fn may_name_all(&self, channel: Id) -> bool {
-        self.community
-            .as_ref()
-            .is_some_and(|c| mentions::may_mention_everyone(c, &self.identity(), channel, self.now))
+    fn may_name_all(&self, view: &OutboxView<'_>, channel: Id) -> bool {
+        view.community().is_some_and(|c| {
+            mentions::may_mention_everyone(c, &view.identity(), channel, view.now())
+        })
     }
 
     /// Whether `count` tokens of `class` for `channel` are held:
     /// `Some(true)` go sealed, `Some(false)` go signed in, `None` wait for
     /// the tokens being fetched.
-    fn held_plan(&mut self, channel: Id, class: Class, count: usize) -> Option<bool> {
-        if !self.wallet_current() {
+    fn held_plan(
+        &mut self,
+        host: &mut OutboxHost<'_>,
+        channel: Id,
+        class: Class,
+        count: usize,
+    ) -> Option<bool> {
+        if !self.wallet_current(&host.view()) {
             self.sealing.clear_wallet();
         }
         // Tokens issued under rights this device's replay hasn't reached
         // are spent only once it does: a server could otherwise give each
         // member a rights value of its own and tell their sealed texts
         // apart by it. Meanwhile texts go signed in.
-        if self
-            .community
-            .as_ref()
+        if host
+            .view()
+            .community()
             .is_some_and(|c| c.rights < self.sealing.rights)
         {
             return Some(false);
@@ -491,26 +510,26 @@ impl Engine {
             return Some(false);
         }
         // An hour's refusal says nothing of the next.
-        let asked = self.sealing.period == tokens::period(self.now)
+        let asked = self.sealing.period == tokens::period(host.now())
             && self.sealing.unpaid.contains(&(channel, class));
-        if asked || self.sealing.withheld || !self.in_servers_hour() {
+        if asked || self.sealing.withheld || !self.in_servers_hour(&host.view()) {
             return Some(false);
         }
         if self.sealing.fetching.is_none() {
             let batches = (0..missing).step_by(tokens::MAX_BATCH);
             let batches = batches.map(|at| (channel, class, missing - at)).collect();
-            self.fetch_tokens(batches);
+            self.fetch_tokens(host, batches);
         }
         None
     }
 
     /// Announces the files waiting, each sealed where the wallet pays for it.
-    pub(crate) fn start_uploads(&mut self) {
+    pub(super) fn start_uploads(&mut self, host: &mut OutboxHost<'_>) {
         while let Some(upload) = self.sealing.uploads.front() {
             let (channel, count) = (upload.channel, tokens::tokens_for_upload(upload.size));
-            let tries = upload.refusals < UPLOAD_REFUSALS && self.seals_in(channel);
+            let tries = upload.refusals < UPLOAD_REFUSALS && self.seals_in(&host.view(), channel);
             let plan = if tries {
-                self.held_plan(0, Class::Upload, count)
+                self.held_plan(host, 0, Class::Upload, count)
             } else {
                 Some(false)
             };
@@ -527,13 +546,13 @@ impl Engine {
                 handle: upload.handle,
                 sealed: request.payment.is_some().then(|| Box::new(upload)),
             };
-            self.request(pending, Request::CreateUpload(request));
+            host.request(pending, Request::CreateUpload(request));
         }
     }
 
     /// The server refused `upload`'s tokens or, with another `code`, the file
     /// itself: whether it is announced again.
-    pub(crate) fn sealed_upload_refused(&mut self, mut upload: Upload, code: ErrorCode) -> bool {
+    pub(super) fn sealed_upload_refused(&mut self, mut upload: Upload, code: ErrorCode) -> bool {
         match code {
             ErrorCode::StaleToken => self.sealing.clear_wallet(),
             ErrorCode::NotPermitted | ErrorCode::Malformed => {}
@@ -545,25 +564,25 @@ impl Engine {
     }
 
     /// Queues a file to announce.
-    pub(crate) fn upload(&mut self, upload: Upload) {
+    pub(super) fn upload(&mut self, upload: Upload) {
         self.sealing.uploads.push_back(upload);
     }
 
     /// The files that wait for tokens, which are forgotten.
-    pub(crate) fn uploads_dropped(&mut self) -> Vec<u64> {
+    pub(super) fn uploads_dropped(&mut self) -> Vec<u64> {
         let waiting = self.sealing.uploads.drain(..);
         waiting.map(|u| u.handle).collect()
     }
 
     /// The server took a file; `secret` is empty for one uploaded signed in.
-    pub(crate) fn uploaded(&mut self, blob: &[u8], secret: Vec<u8>) {
+    pub(super) fn uploaded(&mut self, blob: &[u8], secret: Vec<u8>) {
         if !secret.is_empty() {
             self.sealing.secrets.insert(blob.to_vec(), secret);
         }
     }
 
     /// The attach secret of each of `files`, empty for one uploaded signed in.
-    pub(crate) fn secrets_of(&self, files: &[pb::Attachment]) -> Vec<Vec<u8>> {
+    pub(super) fn secrets_of(&self, files: &[pb::Attachment]) -> Vec<Vec<u8>> {
         let secret = |f: &pb::Attachment| self.sealing.secrets.get(&f.blob).cloned();
         files
             .iter()
@@ -572,13 +591,13 @@ impl Engine {
     }
 
     #[cfg(test)]
-    pub(crate) fn sealing_secret(&mut self, blob: &[u8], secret: Vec<u8>) {
+    pub(super) fn sealing_secret(&mut self, blob: &[u8], secret: Vec<u8>) {
         self.sealing.secrets.insert(blob.to_vec(), secret);
     }
 
     /// Knows the attach secrets of `files` again, for a message of an earlier
     /// run that is to be sent anew.
-    pub(crate) fn keep_secrets(&mut self, files: &[pb::Attachment], secrets: &[Vec<u8>]) {
+    pub(super) fn keep_secrets(&mut self, files: &[pb::Attachment], secrets: &[Vec<u8>]) {
         for (file, secret) in files.iter().zip(secrets).filter(|(_, s)| !s.is_empty()) {
             let known = &mut self.sealing.secrets;
             known.insert(file.blob.clone(), secret.clone());
@@ -587,13 +606,13 @@ impl Engine {
 
     /// A file went with a message, or was given up: its secret, if it was
     /// uploaded sealed, which is forgotten.
-    pub(crate) fn secret_done(&mut self, blob: &[u8]) -> Option<Vec<u8>> {
+    pub(super) fn secret_done(&mut self, blob: &[u8]) -> Option<Vec<u8>> {
         self.sealing.secrets.remove(blob)
     }
 
     /// Takes `count` tokens of `class` for `channel`, if the wallet holds
     /// them all.
-    pub(crate) fn pay(
+    pub(super) fn pay(
         &mut self,
         channel: Id,
         class: Class,
@@ -620,7 +639,11 @@ impl Engine {
     /// Asks for `count` tokens of each `(channel, class)`, at most 8
     /// batches a request; one fetch at a time. Answers what is left to ask
     /// for.
-    fn fetch_tokens(&mut self, mut batches: Vec<(Id, Class, usize)>) -> Vec<(Id, Class, usize)> {
+    fn fetch_tokens(
+        &mut self,
+        host: &mut OutboxHost<'_>,
+        mut batches: Vec<(Id, Class, usize)>,
+    ) -> Vec<(Id, Class, usize)> {
         if batches.is_empty() || self.sealing.fetching.is_some() {
             return batches;
         }
@@ -640,10 +663,10 @@ impl Engine {
                 .collect(),
         };
         self.sealing.fetching = Some(blinded);
-        self.sealing.asked_in = tokens::period(self.now);
-        self.sealing.asked_ms = self.now_ms;
+        self.sealing.asked_in = tokens::period(host.now());
+        self.sealing.asked_ms = host.now_ms();
         self.sealing.overdue = false;
-        self.request(Pending::Tokens, Request::GetSendTokens(request));
+        host.request(Pending::Tokens, Request::GetSendTokens(request));
         left
     }
 
@@ -651,24 +674,24 @@ impl Engine {
     /// sealed in; for deletions, of each it reads; for files and mentions,
     /// wherever it may use them. All whether or not it ever does, so that
     /// fetching says nothing.
-    fn fixed_batches(&self) -> Vec<(Id, Class, usize)> {
+    fn fixed_batches(&self, view: &OutboxView<'_>) -> Vec<(Id, Class, usize)> {
         let mut batches = vec![(0, Class::Mention, FIXED_MENTION_BATCH)];
-        batches.extend(self.text_batches());
-        batches.extend(self.rare_batches());
+        batches.extend(self.text_batches(view));
+        batches.extend(self.rare_batches(view));
         batches
     }
 
     /// The fixed batches for files, and for mentioning everyone.
-    fn rare_batches(&self) -> Vec<(Id, Class, usize)> {
-        let me = self.identity();
-        let sends: Vec<Id> = self
+    fn rare_batches(&self, view: &OutboxView<'_>) -> Vec<(Id, Class, usize)> {
+        let me = view.identity();
+        let sends: Vec<Id> = view
             .text_channel_ids()
             .into_iter()
-            .filter(|&ch| self.seals_in(ch) && self.may_send(ch))
+            .filter(|&ch| self.seals_in(view, ch) && view.may_send(ch))
             .collect();
         let attaches = |&ch: &Id| {
-            self.community.as_ref().is_some_and(|c| {
-                c.channel_permissions(&me, ch, self.now)
+            view.community().is_some_and(|c| {
+                c.channel_permissions(&me, ch, view.now())
                     .contains(Permissions::ATTACH_FILES)
             })
         };
@@ -677,18 +700,21 @@ impl Engine {
         let files = files
             .into_iter()
             .map(|ch| (ch, Class::SendFiles, FIXED_RARE_BATCH));
-        let all = sends.into_iter().filter(|&ch| self.may_name_all(ch));
+        let all = sends.into_iter().filter(|&ch| self.may_name_all(view, ch));
         files
             .chain(upload)
             .chain(all.map(|ch| (ch, Class::MentionAll, FIXED_RARE_BATCH)))
             .collect()
     }
 
-    fn text_batches(&self) -> Vec<(Id, Class, usize)> {
-        let sends = |&ch: &Id| self.seals_in(ch) && self.may_send(ch);
-        let reads = self.text_channel_ids();
+    fn text_batches(&self, view: &OutboxView<'_>) -> Vec<(Id, Class, usize)> {
+        let sends = |&ch: &Id| self.seals_in(view, ch) && view.may_send(ch);
+        let reads = view.text_channel_ids();
         let texts = reads.iter().copied().filter(sends);
-        let deletions = reads.iter().copied().filter(|&ch| self.seals_deletions(ch));
+        let deletions = reads
+            .iter()
+            .copied()
+            .filter(|&ch| self.seals_deletions(view, ch));
         texts
             .map(|ch| (ch, Class::Send, FIXED_BATCH))
             .chain(deletions.map(|ch| (ch, Class::Control, FIXED_CONTROL_BATCH)))
@@ -696,44 +722,49 @@ impl Engine {
     }
 
     /// Whether this connection fetches tokens at all.
-    fn fetches_tokens(&self) -> bool {
+    fn fetches_tokens(&self, view: &OutboxView<'_>) -> bool {
         let sealing = &self.sealing;
-        let on = sealing.on && !sealing.refused && self.signed_in && self.member;
-        on && !self.relaying
-            && !self.is_reading()
-            && (self.community.as_ref()).map_or(self.space == 0, |c| !c.is_conversation())
+        let on = sealing.on && !sealing.refused && view.signed_in() && view.member();
+        on && !view.relaying()
+            && !view.is_reading()
+            && view
+                .community()
+                .map_or(view.space() == 0, |c| !c.is_conversation())
     }
 
     /// Schedules and makes the fixed fetches; called as time passes and
     /// as answers arrive.
-    pub(crate) fn sealing_tick(&mut self) {
-        if !self.fetches_tokens() {
+    pub(super) fn sealing_tick(&mut self, host: &mut OutboxHost<'_>) {
+        if !self.fetches_tokens(&host.view()) {
             return;
         }
-        if self.tokens_overdue_at().is_some_and(|at| self.now_ms >= at) {
+        if self
+            .tokens_overdue_at()
+            .is_some_and(|at| host.now_ms() >= at)
+        {
             // A connection that is gone without a word answers nothing: a
             // text sent on it signed in would have to stay so on the next.
             self.sealing.overdue = true;
             let asked = Pending::TokensOverdue(self.sealing.asked_ms);
-            self.request(asked, Request::GetHead(pb::GetHead::default()));
+            host.request(asked, Request::GetHead(pb::GetHead::default()));
         }
-        let period = tokens::period(self.now);
+        let period = tokens::period(host.now());
         if self.sealing.hourly != Some(period) {
             // A random moment in the first minutes of the hour, or soon
             // when the hour's window has passed (a device just online).
-            let start = self.waits_until(period * tokens::PERIOD_SECONDS * 1000);
-            let at = if self.now_ms < start + WINDOW_MS {
+            let start = host.waits_until(period * tokens::PERIOD_SECONDS * 1000);
+            let at = if host.now_ms() < start + WINDOW_MS {
                 start + random_below(WINDOW_MS)
             } else {
-                self.now_ms + random_below(WINDOW_MS)
+                host.now_ms() + random_below(WINDOW_MS)
             };
             self.sealing.hourly = Some(period);
             self.sealing.left.clear();
-            self.sealing.fetch_at = Some(at.max(self.now_ms));
+            self.sealing.fetch_at = Some(at.max(host.now_ms()));
         } else if !self.sealing.wallet.is_empty()
-            && self
-                .community
-                .as_ref()
+            && host
+                .view()
+                .community()
                 .is_some_and(|c| c.rights > self.sealing.rights)
         {
             // Rights narrowed: the wallet is stale. The fixed batches are
@@ -742,42 +773,44 @@ impl Engine {
             let recent = self
                 .sealing
                 .rights_fetch_ms
-                .is_some_and(|at| self.now_ms < at + RIGHTS_FETCH_EVERY_MS);
+                .is_some_and(|at| host.now_ms() < at + RIGHTS_FETCH_EVERY_MS);
             if !recent {
-                self.sealing.rights_fetch_ms = Some(self.now_ms);
+                self.sealing.rights_fetch_ms = Some(host.now_ms());
                 self.sealing.left.clear();
-                let at = self.now_ms + random_below(WINDOW_MS);
+                let at = host.now_ms() + random_below(WINDOW_MS);
                 self.sealing.fetch_at = Some(self.sealing.fetch_at.map_or(at, |f| f.min(at)));
             }
         }
-        if self.sealing.fetch_at.is_some_and(|at| self.now_ms >= at)
+        if self.sealing.fetch_at.is_some_and(|at| host.now_ms() >= at)
             && self.sealing.fetching.is_none()
         {
-            if !self.in_servers_hour() {
+            if !self.in_servers_hour(&host.view()) {
                 // At another random moment, so that not everyone asks as the
                 // server's hour turns.
                 self.sealing.asked_in = period;
                 self.sealing.left.clear();
-                self.sealing.fetch_at = Some(self.now_ms + 1 + random_below(WINDOW_MS));
+                self.sealing.fetch_at = Some(host.now_ms() + 1 + random_below(WINDOW_MS));
                 return;
             }
             let left = std::mem::take(&mut self.sealing.left);
-            let batches: Vec<(Id, Class, usize)> = self
-                .fixed_batches()
-                .into_iter()
-                .filter(|b| left.is_empty() || left.contains(b))
-                .filter(|&(ch, class, n)| {
-                    self.sealing
-                        .wallet
-                        .get(&(ch, class))
-                        .is_none_or(|t| t.len() < n)
-                        || !self.wallet_current()
-                        || self.sealing.period != period
-                })
-                .collect();
+            let batches: Vec<(Id, Class, usize)> = {
+                let view = host.view();
+                self.fixed_batches(&view)
+                    .into_iter()
+                    .filter(|b| left.is_empty() || left.contains(b))
+                    .filter(|&(ch, class, n)| {
+                        self.sealing
+                            .wallet
+                            .get(&(ch, class))
+                            .is_none_or(|t| t.len() < n)
+                            || !self.wallet_current(&view)
+                            || self.sealing.period != period
+                    })
+                    .collect()
+            };
             // The rest follow as each answer comes.
-            self.sealing.left = self.fetch_tokens(batches);
-            self.sealing.fetch_at = (!self.sealing.left.is_empty()).then_some(self.now_ms);
+            self.sealing.left = self.fetch_tokens(host, batches);
+            self.sealing.fetch_at = (!self.sealing.left.is_empty()).then_some(host.now_ms());
         }
     }
 
@@ -791,7 +824,7 @@ impl Engine {
     /// `asked_ms`: if those still haven't come they aren't waited for, and
     /// count for nothing when they do. Texts in every channel go signed in
     /// until a later fetch brings some.
-    pub(crate) fn tokens_unanswered(&mut self, asked_ms: u64) {
+    pub(super) fn tokens_unanswered(&mut self, host: &mut OutboxHost<'_>, asked_ms: u64) {
         let s = &self.sealing;
         if !s.overdue || s.asked_ms != asked_ms {
             return;
@@ -799,35 +832,32 @@ impl Engine {
         let Some(asked) = self.sealing.fetching.take() else {
             return;
         };
-        self.requests
-            .retain(|_, (pending, _)| !matches!(pending, Pending::Tokens));
-        self.queue
-            .retain(|(_, pending, _)| !matches!(pending, Pending::Tokens));
+        host.drop_token_pending();
         self.sealing.withheld = true;
-        self.fetch_later();
-        self.not_paid(asked);
+        self.fetch_later(host.now_ms());
+        self.not_paid(host, asked);
     }
 
     /// Fetches what is missing again in some minutes, or before if that is
     /// due anyway.
-    fn fetch_later(&mut self) {
+    fn fetch_later(&mut self, now_ms: u64) {
         self.sealing.left.clear();
-        let later = self.now_ms + WINDOW_MS;
-        let due = self.sealing.fetch_at.filter(|&at| at > self.now_ms);
+        let later = now_ms + WINDOW_MS;
+        let due = self.sealing.fetch_at.filter(|&at| at > now_ms);
         self.sealing.fetch_at = Some(due.map_or(later, |at| at.min(later)));
     }
 
     /// When [`Engine::sealing_tick`] next has work, Unix ms. One fetch is
     /// made at a time: the answer to it goes on with the next.
-    pub(crate) fn sealing_wakeup(&self) -> Option<u64> {
-        if !self.fetches_tokens() {
+    pub(super) fn sealing_wakeup(&self, view: &OutboxView<'_>) -> Option<u64> {
+        if !self.fetches_tokens(view) {
             return None;
         }
-        let next_hour = (tokens::period(self.now) + 1) * tokens::PERIOD_SECONDS * 1000;
-        let next_hour = self.waits_until(next_hour);
-        let servers_hour = (!self.in_servers_hour()).then(|| {
-            let at = self.server_clock.at(self.now);
-            self.now_ms + (tokens::PERIOD_SECONDS - at % tokens::PERIOD_SECONDS) * 1000
+        let next_hour = (tokens::period(view.now()) + 1) * tokens::PERIOD_SECONDS * 1000;
+        let next_hour = view.waits_until(next_hour);
+        let servers_hour = (!self.in_servers_hour(view)).then(|| {
+            let at = view.server_clock_at(view.now());
+            view.now_ms() + (tokens::PERIOD_SECONDS - at % tokens::PERIOD_SECONDS) * 1000
         });
         let fetch = self.sealing.fetch_at;
         fetch
@@ -843,12 +873,12 @@ impl Engine {
     /// and for rights as new as its log's are taken: a server could
     /// otherwise give one member tokens of another hour than everyone else,
     /// and know their texts by it.
-    pub(crate) fn tokens_came(&mut self, answer: pb::SendTokens) {
+    pub(super) fn tokens_came(&mut self, host: &mut OutboxHost<'_>, answer: pb::SendTokens) {
         let Some(asked) = self.sealing.fetching.take() else {
             return;
         };
         let Ok(key) = <[u8; 32]>::try_from(answer.key.as_slice()) else {
-            return self.not_paid(asked);
+            return self.not_paid(host, asked);
         };
         if self.sealing.key.is_some_and(|k| k != key) {
             // The server gave this device a new token key: its readers will
@@ -856,18 +886,20 @@ impl Engine {
             self.sealing.clear_wallet();
         }
         self.sealing.key = Some(key);
-        self.device.carry_token_key(key);
-        let this_hour = answer.period == tokens::period(self.now)
-            || answer.period == self.sealing.asked_in && self.of_hour_before(answer.period);
+        host.carry_token_key(key);
+        let this_hour = answer.period == tokens::period(host.now())
+            || answer.period == self.sealing.asked_in
+                && self.of_hour_before(&host.view(), answer.period);
         if !this_hour && answer.period == self.sealing.asked_in {
             // Asked for before the hour turned, and too late now.
-            return self.resume_sealed_texts();
+            self.resume_sealed_texts(host);
+            return;
         }
-        let rights = self.community.as_ref().map_or(0, |c| c.rights);
+        let rights = host.community().map_or(0, |c| c.rights);
         if !this_hour || answer.rights < rights {
             self.sealing.clear_wallet();
-            self.fetch_later();
-            return self.not_paid(asked);
+            self.fetch_later(host.now_ms());
+            return self.not_paid(host, asked);
         }
         if answer.rights != self.sealing.rights || answer.period != self.sealing.period {
             self.sealing.clear_wallet();
@@ -880,7 +912,7 @@ impl Engine {
                 unpaid.push((channel, class));
                 continue;
             }
-            let info = tokens::info(self.space, class, channel, answer.rights, answer.period);
+            let info = tokens::info(host.space(), class, channel, answer.rights, answer.period);
             match blinded.finish(&key, &info, &issued.evaluated, &issued.proof) {
                 Ok(got) => {
                     self.sealing.withheld = false;
@@ -898,25 +930,25 @@ impl Engine {
         }
         // Said last: of several batches alike, one may have been too many.
         self.sealing.unpaid.extend(unpaid);
-        self.resume_sealed_texts();
+        self.resume_sealed_texts(host);
     }
 
     /// The server refused a token fetch: one that predates sealed sending
     /// is not asked again on this connection; otherwise texts go signed in
     /// until the next fetch.
-    pub(crate) fn tokens_refused(&mut self, code: ErrorCode) {
+    pub(super) fn tokens_refused(&mut self, host: &mut OutboxHost<'_>, code: ErrorCode) {
         let asked = self.sealing.fetching.take().unwrap_or_default();
         if matches!(code, ErrorCode::Malformed | ErrorCode::Unspecified) {
             self.sealing.refused = true;
         }
-        self.not_paid(asked);
+        self.not_paid(host, asked);
     }
 
     /// No tokens came for what was `asked`: it goes signed in this hour, or
     /// until a later fetch brings some.
-    fn not_paid(&mut self, asked: Vec<(Id, Class, Blinded)>) {
-        let rights = self.community.as_ref().map_or(0, |c| c.rights);
-        let period = tokens::period(self.now);
+    fn not_paid(&mut self, host: &mut OutboxHost<'_>, asked: Vec<(Id, Class, Blinded)>) {
+        let rights = host.community().map_or(0, |c| c.rights);
+        let period = tokens::period(host.now());
         if self.sealing.period != period || self.sealing.rights < rights {
             self.sealing.clear_wallet();
             self.sealing.period = period;
@@ -925,13 +957,13 @@ impl Engine {
         for (channel, class, _) in asked {
             self.sealing.unpaid.insert((channel, class));
         }
-        self.resume_sealed_texts();
+        self.resume_sealed_texts(host);
     }
 
     /// A sealed text paid for with tokens of `paid` was refused with `code`:
     /// whether it goes again (its tokens were stale, or it must go signed
     /// in).
-    pub(crate) fn sealed_refused(
+    pub(super) fn sealed_refused(
         &mut self,
         channel: Id,
         paid: &[(Id, Class)],
@@ -961,47 +993,48 @@ impl Engine {
 
     /// The sealed deletion at the head of `channel`'s queue was refused
     /// with `code`: whether it goes again, paid for in the next way.
-    pub(crate) fn sealed_deletion_refused(&mut self, channel: Id, code: ErrorCode) -> bool {
+    pub(super) fn sealed_deletion_refused(
+        &mut self,
+        host: &mut OutboxHost<'_>,
+        channel: Id,
+        code: ErrorCode,
+    ) -> bool {
         if code == ErrorCode::StaleToken {
             self.sealing.clear_wallet();
             return true;
         }
-        let may_send = self.may_send(channel);
-        let Some(Outgoing::Text(text)) = self
-            .channels
-            .get_mut(&channel)
-            .and_then(|ch| ch.outbox.front_mut())
-        else {
-            return false;
-        };
-        match code {
+        let may_send = host.may_send(channel);
+        host.front_text_pay(channel, |pay| match code {
             // The server says it knows who sent it.
-            ErrorCode::SendSignedIn => text.pay = Pay::Signed,
+            ErrorCode::SendSignedIn => {
+                *pay = Pay::Signed;
+                true
+            }
             // It took nothing back, so it is a text, for those who may send
             // one.
-            ErrorCode::AlreadyDone if may_send => text.pay = text.pay.next(),
-            ErrorCode::NotPermitted | ErrorCode::Malformed => text.pay = text.pay.next(),
-            _ => return false,
-        }
-        true
+            ErrorCode::AlreadyDone if may_send => {
+                *pay = pay.next();
+                true
+            }
+            ErrorCode::NotPermitted | ErrorCode::Malformed => {
+                *pay = pay.next();
+                true
+            }
+            _ => false,
+        })
     }
 
     /// Texts waiting for tokens go on.
-    fn resume_sealed_texts(&mut self) {
-        let waiting: Vec<Id> = self
-            .slots
-            .iter()
-            .filter(|(_, s)| !s.busy)
-            .map(|(&slot, _)| slot)
-            .collect();
+    fn resume_sealed_texts(&mut self, host: &mut OutboxHost<'_>) {
+        let waiting = host.idle_slots();
         for slot in waiting {
-            self.sync_slot(slot);
+            host.sync_slot(slot);
         }
     }
 
     /// A message another member sealed named `key` as its server's token
     /// key: told once when it differs from the one this device was given.
-    pub(crate) fn token_key_heard(&mut self, key: Option<[u8; 32]>) {
+    pub(super) fn token_key_heard(&mut self, host: &mut OutboxHost<'_>, key: Option<[u8; 32]>) {
         let (Some(theirs), Some(mine)) = (key, self.sealing.key) else {
             return;
         };
@@ -1009,13 +1042,18 @@ impl Engine {
             && self.sealing.told.len() < MAX_OTHER_KEYS_TOLD
             && self.sealing.told.insert(theirs)
         {
-            self.events.push(Event::Notice(Notice::TrackingSenders));
+            host.event(Event::Notice(Notice::TrackingSenders));
         }
     }
 
     /// Routes a request to the sealed outbox if it is one; gives it back
     /// otherwise.
-    pub(crate) fn route_sealed(&mut self, id: u64, request: &Request) -> bool {
+    pub(super) fn route_sealed(
+        &mut self,
+        host: &mut OutboxHost<'_>,
+        id: u64,
+        request: &Request,
+    ) -> bool {
         let sealed = match request {
             Request::SendMessage(m) => m.payment.is_some(),
             Request::CreateUpload(c) => c.payment.is_some(),
@@ -1027,7 +1065,7 @@ impl Engine {
                 id,
                 pb::ClientFrame {
                     request_id: id,
-                    space: self.space,
+                    space: host.space(),
                     request: Some(request.clone()),
                 }
                 .encode_to_vec(),
@@ -1039,7 +1077,7 @@ impl Engine {
     /// Clears what a connection held: fetches and posts in flight, and a
     /// server's refusal of sealed sending, asked again on the next one
     /// (the server may have been upgraded meanwhile).
-    pub(crate) fn sealing_disconnected(&mut self) {
+    pub(super) fn sealing_disconnected(&mut self) {
         self.sealing.refused = false;
         self.sealing.withheld = false;
         self.sealing.fetching = None;
@@ -1050,23 +1088,23 @@ impl Engine {
 
     /// The community went on at another server, whose tokens and token key
     /// are its own. Members may name the key of the one before for a while.
-    pub(crate) fn sealing_moved(&mut self) {
+    pub(super) fn sealing_moved(&mut self, host: &mut OutboxHost<'_>) {
         let before = std::mem::take(&mut self.sealing);
         self.sealing.on = before.on;
         self.sealing.told = before.told;
         self.sealing.told.extend(before.key);
         self.sealing.uploads = before.uploads;
-        self.device.carry_no_token_key();
+        host.carry_no_token_key();
     }
 
     /// Signed in on a new connection: posts that failed before say nothing
     /// of the server now, so a text's next failure waits as its first did.
-    pub(crate) fn sealing_reached(&mut self) {
+    pub(super) fn sealing_reached(&mut self) {
         self.sealing.tries.clear();
     }
 
     /// A sealed message was accepted: its retries are forgotten.
-    pub(crate) fn sealed_accepted(&mut self, send_id: &[u8]) {
+    pub(super) fn sealed_accepted(&mut self, send_id: &[u8]) {
         self.sealing.tries.remove(send_id);
     }
 }
@@ -1079,6 +1117,7 @@ mod tests {
     use moose_proto::v1::community_entry::Change;
 
     use super::*;
+    use crate::Engine;
     use crate::names_keys::Read;
     use crate::tests::{T0, engine};
     use crate::{Frame, Reply};
@@ -1096,7 +1135,7 @@ mod tests {
 
     /// Answers the fetch under way with tokens for `period`.
     fn answer(r: &mut Read, key: &TokenKey, period: u64, rights: u64) {
-        let asked = r.e.sealing.fetching.as_ref().expect("it asked");
+        let asked = r.e.outbox.sealing.fetching.as_ref().expect("it asked");
         let batches = asked.iter().map(|(channel, class, blinded)| {
             let info = tokens::info(r.e.space, *class, *channel, rights, period);
             let issued = key.issue(&info, &blinded.blinded).unwrap();
@@ -1117,7 +1156,7 @@ mod tests {
     /// Someone who sends sealed, at `seconds` past the hour this gives too.
     fn sender(seconds: u64) -> (Read, u64) {
         let mut r = Read::joined();
-        r.e.sealing.on = true;
+        r.e.outbox.sealing.on = true;
         let hour = tokens::period(r.e.now) + 1;
         at(&mut r, hour, seconds);
         (r, hour)
@@ -1139,14 +1178,20 @@ mod tests {
         let by = r.owner_key();
         let empty = pb::SetCommunity::default();
         r.write(&by, Change::SetCommunity(empty), None);
-        let (wallet, asks) = (r.e.sealing.wallet.clone(), r.e.sealing.fetch_at);
+        let (wallet, asks) = (
+            r.e.outbox.sealing.wallet.clone(),
+            r.e.outbox.sealing.fetch_at,
+        );
         let mut a_minute = [0; 5];
         for _ in 0..5_000 {
-            r.e.sealing.hourly = Some(hour);
-            r.e.sealing.wallet = wallet.clone();
-            (r.e.sealing.fetch_at, r.e.sealing.rights_fetch_ms) = (None, None);
+            r.e.outbox.sealing.hourly = Some(hour);
+            r.e.outbox.sealing.wallet = wallet.clone();
+            (
+                r.e.outbox.sealing.fetch_at,
+                r.e.outbox.sealing.rights_fetch_ms,
+            ) = (None, None);
             r.e.sealing_tick();
-            let after = r.e.sealing.fetch_at.unwrap() - r.e.now_ms;
+            let after = r.e.outbox.sealing.fetch_at.unwrap() - r.e.now_ms;
             a_minute[usize::try_from(after / 60_000).unwrap()] += 1;
         }
         let even = |n: &i32| (850..1150).contains(n);
@@ -1161,7 +1206,7 @@ mod tests {
         assert_eq!(r.e.sealed_plan(ch), None);
         answer(&mut r, &key, hour - 1, rights);
         assert_eq!(r.e.sealed_plan(ch), Some(false));
-        assert!(r.e.sealing.fetching.is_none(), "it asks later");
+        assert!(r.e.outbox.sealing.fetching.is_none(), "it asks later");
 
         // The next hour starts anew.
         at(&mut r, hour + 1, 0);
@@ -1203,8 +1248,8 @@ mod tests {
         assert_eq!(r.e.sealed_plan(r.channel), None);
         answer(&mut r, key, hour, rights);
         at(&mut r, hour + 1, 0);
-        r.e.sealing.hourly = Some(hour + 1);
-        r.e.sealing.fetch_at = Some(r.e.now_ms + 100_000);
+        r.e.outbox.sealing.hourly = Some(hour + 1);
+        r.e.outbox.sealing.fetch_at = Some(r.e.now_ms + 100_000);
         (r, hour + 1)
     }
 
@@ -1216,7 +1261,7 @@ mod tests {
         r.e.tick((hour * tokens::PERIOD_SECONDS + 99) * 1000);
         assert_eq!(r.e.sealed_plan(ch), Some(true));
         r.e.tick((hour * tokens::PERIOD_SECONDS + 100) * 1000);
-        assert!(r.e.sealing.fetching.is_some());
+        assert!(r.e.outbox.sealing.fetching.is_some());
         // The server doesn't answer this one.
         for seconds in [100, 298] {
             at(&mut r, hour, seconds);
@@ -1246,8 +1291,8 @@ mod tests {
         assert_eq!(r.e.sealed_plan(ch), None);
         // Those of the new hour are due before they come.
         at(&mut r, hour + 1, 2);
-        r.e.sealing.hourly = Some(hour + 1);
-        r.e.sealing.fetch_at = Some(r.e.now_ms);
+        r.e.outbox.sealing.hourly = Some(hour + 1);
+        r.e.outbox.sealing.fetch_at = Some(r.e.now_ms);
         answer(&mut r, &key, hour, rights);
         assert_eq!(r.e.sealed_plan(ch), None);
         answer(&mut r, &key, hour + 1, rights);
@@ -1261,7 +1306,7 @@ mod tests {
         let now = r.e.now;
         r.e.server_clock.heard(now + 200, now);
         assert_eq!(r.e.sealed_plan(r.channel), Some(false));
-        assert!(r.e.sealing.fetching.is_none());
+        assert!(r.e.outbox.sealing.fetching.is_none());
         assert_eq!(r.e.sealing_wakeup(), Some(r.e.now_ms + 100_000));
         // A clock that is behind: at the server's hour.
         r.e.server_clock.heard(now - 3550, now);
@@ -1315,7 +1360,7 @@ mod tests {
         let random = r.log().head_sequence;
         let (ch, rights) = (r.channel, r.log().rights);
         // Nothing else is due.
-        r.e.sealing.hourly = Some(hour);
+        r.e.outbox.sealing.hourly = Some(hour);
         assert_eq!(r.e.sealed_plan(ch), None);
         r.e.tick(r.e.now_ms);
         let asked = r.e.now_ms;
@@ -1344,17 +1389,17 @@ mod tests {
         assert_eq!(r.e.sealed_plan(random), Some(false), "an hour on");
         r.e.tick(r.e.now_ms);
         r.e.tick(r.e.now_ms + WINDOW_MS);
-        assert!(r.e.sealing.fetching.is_some());
+        assert!(r.e.outbox.sealing.fetching.is_some());
         assert_eq!(r.e.sealed_plan(ch), Some(false), "without waiting");
 
         // Once tokens come it sends sealed, and waits for them again.
         answer(&mut r, &key, hour + 1, rights);
         assert_eq!(r.e.sealed_plan(ch), Some(true));
-        r.e.sealing.wallet.clear();
+        r.e.outbox.sealing.wallet.clear();
         assert_eq!(r.e.sealed_plan(random), None);
 
         // What one connection left out says nothing of the next.
-        r.e.sealing.withheld = true;
+        r.e.outbox.sealing.withheld = true;
         r.e.sealing_disconnected();
         assert_eq!(r.e.sealed_plan(random), None);
     }
@@ -1362,21 +1407,21 @@ mod tests {
     #[test]
     fn a_token_fetch_is_due_only_while_one_can_be_made() {
         let mut e = engine();
-        e.sealing.on = true;
+        e.outbox.sealing.on = true;
         e.signed_in = true;
         e.member = true;
         e.set_time(T0);
-        e.sealing.fetch_at = Some(T0);
+        e.outbox.sealing.fetch_at = Some(T0);
         assert_eq!(e.sealing_wakeup(), Some(T0));
 
         // The rest follows the answer awaited.
-        e.sealing.fetching = Some(Vec::new());
-        e.sealing.asked_ms = T0;
+        e.outbox.sealing.fetching = Some(Vec::new());
+        e.outbox.sealing.asked_ms = T0;
         let next = e.sealing_wakeup();
         assert!(next.is_some_and(|at| at > T0), "{next:?}");
 
         // A conversation's device fetches none.
-        e.sealing.fetching = None;
+        e.outbox.sealing.fetching = None;
         e.space = 5;
         assert_eq!(e.sealing_wakeup(), None);
     }

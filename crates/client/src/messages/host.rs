@@ -24,10 +24,6 @@ impl<'a> MessagesHost<'a> {
         self.0.now
     }
 
-    pub(super) fn server_now(&self) -> u64 {
-        self.0.server_clock.at(self.0.now)
-    }
-
     pub(super) fn identity(&self) -> PublicKey {
         self.0.identity()
     }
@@ -46,10 +42,6 @@ impl<'a> MessagesHost<'a> {
 
     pub(super) fn device_signing_key(&self) -> &SigningKey {
         &self.0.keys.device
-    }
-
-    pub(super) fn log_head(&self) -> u64 {
-        self.0.log_head()
     }
 
     pub(super) fn slot_of(&self, channel: Id) -> Option<Id> {
@@ -131,17 +123,8 @@ impl<'a> MessagesView<'a> {
         self.0.community.as_ref()
     }
 
-    /// The server's time where this device's is `now`.
-    pub(super) fn server_clock_at(&self, now: u64) -> u64 {
-        self.0.server_clock.at(now)
-    }
-
     pub(super) fn log(&self) -> &[Signed] {
         self.0.log()
-    }
-
-    pub(super) fn log_head(&self) -> u64 {
-        self.0.log_head()
     }
 
     pub(super) fn slot_of(&self, channel: Id) -> Option<Id> {

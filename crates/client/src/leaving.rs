@@ -17,7 +17,7 @@ use moose_proto::v1::Signed;
 use moose_proto::v1::community_entry::Change;
 
 use crate::Engine;
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 
 /// Several who leave together are answered with one key.
 const LEAST_MS: u64 = 5_000;

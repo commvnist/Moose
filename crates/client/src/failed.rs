@@ -5,7 +5,7 @@
 //! connection.
 
 use super::*;
-use crate::sealed::random_below;
+use crate::outbox::sealed::random_below;
 
 /// How long a request the server failed at waits to go again, by how often it
 /// failed in a row, and up to half as long more, so that not every app asks a
@@ -403,7 +403,7 @@ pub(crate) mod tests {
         // One noted for tomorrow doesn't hide that of just now.
         r.e.sent_at(channel, now + 86_400);
         r.e.sent_at(channel, now);
-        assert_eq!(r.e.moderation.last_sent_in(channel), Some(now));
+        assert_eq!(r.e.outbox.last_sent_in(channel), Some(now));
     }
 
     /// Until the log lists it, a device reads nothing.
