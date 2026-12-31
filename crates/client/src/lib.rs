@@ -30,7 +30,6 @@ mod presence;
 mod requests;
 mod restore;
 mod session;
-mod sign_in;
 
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
 pub use history::catch_up::MAX_MEMBER_ENTRIES;

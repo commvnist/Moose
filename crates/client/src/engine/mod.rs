@@ -11,7 +11,9 @@ mod log;
 mod reading;
 mod restore;
 mod sending;
+mod sign_in;
 mod slots;
+
 use crate::*;
 
 /// What signing in waits for where the server forms its groups the other way
