@@ -1,9 +1,10 @@
 //! What the engine puts out, and the clock it does so by.
 
 use moose_core::community::Id;
+use moose_proto::v1::client_frame::Request;
 
 use crate::requests::Requests;
-use crate::{Event, Keep};
+use crate::{Event, Keep, Pending};
 
 /// The time as last given.
 #[derive(Clone, Copy, Default)]
@@ -33,6 +34,18 @@ pub(crate) struct Out {
 }
 
 impl Out {
+    /// Queues a request; [`Engine::pump`] sends it within the rate.
+    pub(crate) fn ask(&mut self, pending: Pending, request: Request) {
+        if let Some(told) = self.requests.request(self.clock.now_ms, pending, request) {
+            self.tell(told);
+        }
+    }
+
+    /// Queues a request to go no earlier than `at` (ms).
+    pub(crate) fn ask_at(&mut self, at: u64, pending: Pending, request: Request) {
+        self.requests.queue_at(at, pending, request);
+    }
+
     /// Tells the app.
     pub(crate) fn tell(&mut self, event: Event) {
         self.events.push(event);

@@ -55,6 +55,12 @@ impl<'a> SessionHost<'a> {
         self.0.out.frame(frame);
     }
 
+    /// Says whether requests other than reads are to be dropped. Call it
+    /// wherever what [`Engine::is_reading`] answers may change.
+    pub(super) fn reads_only(&mut self, reads_only: bool) {
+        self.0.out.requests.set_reads_only(reads_only);
+    }
+
     pub(super) fn request(
         &mut self,
         state: &mut Session,

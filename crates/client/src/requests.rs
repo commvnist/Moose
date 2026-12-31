@@ -34,6 +34,10 @@ pub(crate) mod unanswered;
 /// One engine's requests: what it asks the server, how often it may, what
 /// awaits an answer and the changes waiting to be submitted.
 pub(crate) struct Requests {
+    /// A replica is read from and no relay leads on to the hub
+    /// ([`Engine::is_reading`]): only reads are asked. The session sets it as
+    /// it changes.
+    reads_only: bool,
     /// Requests sent since the last read of a channel's messages.
     since_read: u32,
     next_id: u64,
@@ -91,6 +95,7 @@ pub(crate) struct Requests {
 impl Default for Requests {
     fn default() -> Self {
         Self {
+            reads_only: false,
             since_read: 0,
             next_id: 1,
             requests: BTreeMap::new(),
@@ -131,12 +136,18 @@ impl Requests {
     }
 
     /// Queues a request; [`Engine::pump`] sends it within the rate.
-    fn request(&mut self, host: &mut RequestsHost<'_>, pending: Pending, request: Request) {
+    /// Returns what to tell the app where it isn't asked.
+    pub(crate) fn request(
+        &mut self,
+        now_ms: u64,
+        pending: Pending,
+        request: Request,
+    ) -> Option<Event> {
         // A replica serves reads only, and is no place to write to, but
         // for a failover to it and the reports one gathers.
         let failover = matches!(&request, Request::SubmitEntry(s)
             if s.entry.as_ref().is_some_and(crate::is_failover));
-        if host.is_reading()
+        if self.reads_only
             && !failover
             && !matches!(
                 request,
@@ -157,15 +168,25 @@ impl Requests {
             )
         {
             if let Pending::Upload { handle, .. } = pending {
-                host.event(Event::UploadRefused {
+                return Some(Event::UploadRefused {
                     handle,
                     message: READING.into(),
                 });
             }
-            return;
+            return None;
         }
-        let at = self.asks_at(host.now_ms(), &pending, &request);
+        let at = self.asks_at(now_ms, &pending, &request);
+        self.queue_at(at, pending, request);
+        None
+    }
+
+    /// Queues a request to go no earlier than `at` (ms), asked as it is.
+    pub(crate) fn queue_at(&mut self, at: u64, pending: Pending, request: Request) {
         self.queue.push_back((at, pending, request));
+    }
+
+    pub(crate) fn set_reads_only(&mut self, reads_only: bool) {
+        self.reads_only = reads_only;
     }
 
     /// How long a request refused as too fast waits. What was refused with it
@@ -262,6 +283,7 @@ impl Requests {
         host.statuses_due(self);
         host.sealing_tick(self);
         host.start_uploads(self);
+        debug_assert_eq!(self.reads_only, host.is_reading());
         self.refill(host.now_ms());
         while self.tokens >= 1.0 {
             let Some(i) = self.next_request(&host.view()) else {
@@ -346,7 +368,7 @@ impl Engine {
 
     /// Queues a request; [`Engine::pump`] sends it within the rate.
     pub(crate) fn request(&mut self, pending: Pending, request: Request) {
-        self.with_requests(|requests, host| requests.request(host, pending, request));
+        self.out.ask(pending, request);
     }
 
     /// Sends queued requests as the rate allows ([`Engine::next_request`]).
@@ -387,7 +409,7 @@ impl Engine {
     }
 
     pub(crate) fn queue_request_at(&mut self, at: u64, pending: Pending, request: Request) {
-        self.out.requests.queue.push_back((at, pending, request));
+        self.out.ask_at(at, pending, request);
     }
 
     pub(crate) fn pending_requests(&self) -> impl Iterator<Item = &Pending> {

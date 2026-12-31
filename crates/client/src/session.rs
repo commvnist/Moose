@@ -283,6 +283,7 @@ impl Session {
         let hub = std::mem::replace(&mut self.server_name, server_name.to_owned());
         let hub_space = std::mem::replace(&mut self.space, space);
         self.reading = Some((hub, hub_space));
+        host.reads_only(self.is_reading());
         Ok(())
     }
 
@@ -300,6 +301,7 @@ impl Session {
         }
         self.read_at(host, server_name, space)?;
         self.relaying = true;
+        host.reads_only(self.is_reading());
         Ok(())
     }
 
@@ -307,7 +309,9 @@ impl Session {
         let Some((hub, space)) = self.reading.take() else {
             return false;
         };
-        if std::mem::take(&mut self.relaying) {
+        let relayed = std::mem::take(&mut self.relaying);
+        host.reads_only(self.is_reading());
+        if relayed {
             host.push_frame(
                 pb::ClientFrame {
                     request_id: 0,
@@ -406,6 +410,7 @@ impl Session {
         let from = host.here(self);
         self.reading = None;
         self.relaying = false;
+        host.reads_only(self.is_reading());
         self.server_name = hub.domain.to_string();
         self.space = space;
         host.moved_from(self, &from);
@@ -1137,11 +1142,13 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn set_reading(&mut self, reading: Option<(String, u64)>) {
         self.session.reading = reading;
+        self.out.requests.set_reads_only(self.session.is_reading());
     }
 
     #[cfg(test)]
     pub(crate) fn set_relaying_state(&mut self, relaying: bool) {
         self.session.relaying = relaying;
+        self.out.requests.set_reads_only(self.session.is_reading());
     }
 
     pub(crate) fn set_relays(&mut self, relays: bool) {
