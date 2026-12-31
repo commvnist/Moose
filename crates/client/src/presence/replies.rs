@@ -34,17 +34,7 @@ impl Engine {
             }
             (Pending::Idle, Reply::Ok(_)) => {}
             (Pending::Voice, Reply::Voice(v)) => {
-                // As for presence: events before the answer are in it.
-                self.voice.clear();
-                // A call that went on while away keeps its start; one that
-                // ended is forgotten, and one begun meanwhile isn't dated.
-                let mut started = std::mem::take(&mut self.call_started);
-                for room in v.rooms {
-                    self.voice_changed(room, false);
-                }
-                started.retain(|channel, _| self.voice.contains_key(channel));
-                self.call_started = started;
-                self.voice_known = true;
+                self.calls.voice_listed(v.rooms, self.clock_ms());
                 self.events.push(Event::CommunityChanged);
             }
             _ => return Err(ClientError::Malformed),

@@ -97,13 +97,67 @@ pub(super) enum CallReply {
     },
 }
 
-/// The calls this device is in. A restored engine starts with none.
+/// The calls this device is in, and who the server says is in each
+/// channel's. A restored engine starts with none.
 #[derive(Default)]
 pub(super) struct Calls {
     calls: BTreeMap<Id, Call>,
+    /// Who LiveKit lists in each channel's call, as the server last said:
+    /// (identity, device) pairs.
+    pub(crate) voice: BTreeMap<Id, Vec<(PublicKey, PublicKey)>>,
+    /// When (Unix ms) each call in `voice` was seen to start: only a call
+    /// an event showed beginning on a connection whose calls were already
+    /// known, so one found on connecting is never taken as new.
+    pub(crate) call_started: BTreeMap<Id, u64>,
+    /// The server answered `GetVoice` on this connection.
+    voice_known: bool,
 }
 
 impl Calls {
+    /// `live`: an event, rather than the answer listing every call.
+    pub(crate) fn voice_changed(&mut self, v: pb::VoiceChanged, live: bool, clock_ms: u64) {
+        let participants: Vec<_> = v
+            .participants
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    PublicKey::from_bytes(&p.identity).ok()?,
+                    PublicKey::from_bytes(&p.device).ok()?,
+                ))
+            })
+            .collect();
+        if participants.is_empty() {
+            self.voice.remove(&v.channel);
+            self.call_started.remove(&v.channel);
+        } else {
+            if live && self.voice_known && !self.voice.contains_key(&v.channel) {
+                self.call_started.insert(v.channel, clock_ms);
+            }
+            self.voice.insert(v.channel, participants);
+        }
+    }
+
+    /// Every call, as the server lists them.
+    pub(crate) fn voice_listed(&mut self, rooms: Vec<pb::VoiceChanged>, clock_ms: u64) {
+        // As for presence: events before the answer are in it.
+        self.voice.clear();
+        // A call that went on while away keeps its start; one that ended is
+        // forgotten, and one begun meanwhile isn't dated.
+        let mut started = std::mem::take(&mut self.call_started);
+        for room in rooms {
+            self.voice_changed(room, false, clock_ms);
+        }
+        started.retain(|channel, _| self.voice.contains_key(channel));
+        self.call_started = started;
+        self.voice_known = true;
+    }
+
+    /// Who is in which call is asked for anew on the next connection.
+    pub(crate) fn voice_disconnected(&mut self) {
+        self.voice.clear();
+        self.voice_known = false;
+    }
+
     /// The time went on by `step` (ms) since the engine last looked at it.
     fn calls_slept(&mut self, step: u64, now: u64) {
         if step >= SLEPT_MS {

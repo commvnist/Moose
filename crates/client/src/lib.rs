@@ -1794,15 +1794,6 @@ pub struct Engine {
     deletions_missed: bool,
     /// Members with a device connected, as the server last said.
     online: BTreeSet<PublicKey>,
-    /// Who LiveKit lists in each channel's call, as the server last said:
-    /// (identity, device) pairs.
-    voice: BTreeMap<Id, Vec<(PublicKey, PublicKey)>>,
-    /// When (Unix ms) each call in `voice` was seen to start: only a call
-    /// an event showed beginning on a connection whose calls were already
-    /// known, so one found on connecting is never taken as new.
-    call_started: BTreeMap<Id, u64>,
-    /// The server answered `GetVoice` on this connection.
-    voice_known: bool,
     /// Who is online was asked on this connection.
     presence_asked: bool,
     /// The server answered that on this connection: `online` is known.
@@ -1926,9 +1917,6 @@ impl Engine {
             queued: Vec::new(),
             deletions_missed: false,
             online: BTreeSet::new(),
-            voice: BTreeMap::new(),
-            call_started: BTreeMap::new(),
-            voice_known: false,
             presence_asked: false,
             presence_known: false,
             moderation: Default::default(),
@@ -2680,37 +2668,14 @@ impl Engine {
     /// Who is in each channel's call now, as (identity, device) pairs, by
     /// the server's word. In a call, [`Event::CallPeople`] says who hears.
     pub fn voice(&self) -> &BTreeMap<Id, Vec<(PublicKey, PublicKey)>> {
-        &self.voice
+        &self.calls.voice
     }
 
     /// When (Unix ms) each channel's call began, for calls seen starting
     /// while this engine was connected and already knew the calls under
     /// way. A call found on connecting has no entry.
     pub fn call_started(&self) -> &BTreeMap<Id, u64> {
-        &self.call_started
-    }
-
-    /// `live`: an event, rather than the answer listing every call.
-    fn voice_changed(&mut self, v: pb::VoiceChanged, live: bool) {
-        let participants: Vec<_> = v
-            .participants
-            .iter()
-            .filter_map(|p| {
-                Some((
-                    PublicKey::from_bytes(&p.identity).ok()?,
-                    PublicKey::from_bytes(&p.device).ok()?,
-                ))
-            })
-            .collect();
-        if participants.is_empty() {
-            self.voice.remove(&v.channel);
-            self.call_started.remove(&v.channel);
-        } else {
-            if live && self.voice_known && !self.voice.contains_key(&v.channel) {
-                self.call_started.insert(v.channel, self.clock_ms());
-            }
-            self.voice.insert(v.channel, participants);
-        }
+        &self.calls.call_started
     }
 
     /// Members with a device connected now.
@@ -2788,8 +2753,7 @@ impl Engine {
         self.names_disconnected();
         self.clear_door();
         self.online.clear();
-        self.voice.clear();
-        self.voice_known = false;
+        self.calls.voice_disconnected();
         self.presence_asked = false;
         self.presence_known = false;
         self.moderation.disconnected();
@@ -6073,7 +6037,7 @@ impl Engine {
                 }
             }
             Some(E::VoiceChanged(v)) => {
-                self.voice_changed(v, true);
+                self.calls.voice_changed(v, true, self.clock_ms());
                 self.events.push(Event::CommunityChanged);
             }
             Some(E::Message(m)) => {
