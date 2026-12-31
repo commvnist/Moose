@@ -2,6 +2,7 @@
 //! they work together. Each file below holds one part of that.
 
 mod clock;
+mod frames;
 mod restore;
 use crate::*;
 
