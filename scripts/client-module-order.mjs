@@ -1,38 +1,70 @@
-// Checks that `crate::` references between modules of the client engine point
-// down the module order (or sideways within one layer), never up into a
-// higher layer.
+// Checks that references between modules of the client engine point down the
+// architecture design's module order, never up into a higher module.
 //
-// The layers follow the extraction plan's dependency order: the outbox and
-// small shared pieces at the bottom, then groups/messages/requests, then the
-// log/identity/call pieces, and at the top the modules that coordinate server
-// restoration, sessions, presence and divergence. A module may name modules in
-// its own layer or below; a reference upward is a layering violation. The
-// ALLOWED pairs below are existing sibling/host references between extracted
-// modules (mostly types and pure helpers exposed through host files) kept
-// until their interfaces are separated. Add one only with a reason; a new
-// module must be placed in LAYERS. Tests (inline #[cfg(test)] mod tests and
-// test-only submodules) are ignored: they may reach into any module.
+// The order is the one in "Moose: a modular architecture", lowest first:
+// session, requests, history, groups, names, outbox, messages, call, presence,
+// divergence. `group_names` (shared-group naming helpers, used by `names` and
+// `restore`) sits just above `names`; `restore` is the small pre-load
+// coordinator used only by `lib.rs`, above all of them. Each module has its
+// own layer, so cycles between modules fail as upward references do.
+//
+// The script scans the production Rust of each module, skipping inline and
+// file test modules, and counts:
+//   - `crate::module` paths, including nested `use crate::{...}` trees;
+//   - `super::module` paths that climb to the crate root;
+//   - calls to `Engine` methods owned by another module (through `self`,
+//     `self.0` or a host's `engine` parameter), so a host cannot reach up
+//     through an Engine method either.
+//
+// ALLOWED pins each existing upward pair to its exact number of references.
+// Adding a reference to an allowed pair fails, and so does leaving a stale
+// entry behind once references are removed: the list may only shrink. Add an
+// entry only with a reason.
 import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-const ROOT = fileURLToPath(new URL("../crates/client/src/", import.meta.url));
+const SRC = fileURLToPath(new URL("../crates/client/src/", import.meta.url));
 
-/// Modules from the bottom layer (0) upward. A reference may only go to the
-/// same or a lower layer.
+/// Modules from the bottom layer (0) upward, following the design order.
 const LAYERS = [
-  ["group_names", "outbox"],
-  ["groups", "messages", "names", "requests"],
-  ["call", "history"],
-  ["divergence", "presence", "restore", "session"],
+  ["session"],
+  ["requests"],
+  ["history"],
+  ["groups"],
+  ["names"],
+  ["group_names"],
+  ["outbox"],
+  ["messages"],
+  ["call"],
+  ["presence"],
+  ["divergence"],
+  ["restore"],
 ];
 
-/// Existing upward `crate::` references between sibling modules, by
-/// `from -> to` and the reason it has not moved down or through a host.
+/// Existing upward references between modules, by `from -> to`, pinned to the
+/// exact number of occurrences with the reason the seam exists.
 const ALLOWED = new Map([
-  ["groups -> divergence", "GroupsHost exposes divergence's Unsettled state through the host seam"],
-  ["messages -> divergence", "own_changes reuses taken_over's names/target helpers (known cycle)"],
-  ["outbox -> messages", "sealed sending reuses mentions' rules (known cycle with messages)"],
-  ["requests -> divergence", "unanswered calls taken_over::deleted_by to classify a lost deletion"],
+  ["groups -> divergence", { count: 6, reason: "GroupsHost exposes divergence's Unsettled state and Engine seams until passed as a fact" }],
+  ["groups -> presence", { count: 2, reason: "GroupsHost reads presence's offline/status facts through Engine until they are Context facts" }],
+  ["history -> groups", { count: 1, reason: "HistoryHost reads groups' opening state through Engine until it is passed as a fact" }],
+  ["history -> presence", { count: 3, reason: "HistoryHost reads presence's offline/status facts through Engine until they are Context facts" }],
+  ["messages -> divergence", { count: 3, reason: "own_changes reuses taken_over's names/target helpers (known cycle)" }],
+  ["names -> divergence", { count: 4, reason: "NamesHost reads divergence's giving-back/log-differs facts through Engine until they are Context facts" }],
+  ["names -> presence", { count: 3, reason: "NamesHost reads presence's offline/status facts through Engine until they are Context facts" }],
+  ["outbox -> divergence", { count: 1, reason: "OutboxHost reads divergence's log-differs fact through Engine until it is a Context fact" }],
+  ["outbox -> messages", { count: 1, reason: "sealed sending reuses mentions' rules (known cycle with messages)" }],
+  ["outbox -> presence", { count: 1, reason: "OutboxHost reads presence's offline fact through Engine until it is a Context fact" }],
+  ["requests -> divergence", { count: 5, reason: "unanswered calls taken_over::deleted_by to classify a lost deletion, and host read seams" }],
+  ["requests -> history", { count: 3, reason: "RequestsHost reads/dispatches history's catch-up seam through Engine until effects are returned" }],
+  ["requests -> names", { count: 2, reason: "RequestsHost asks names about renewed keys through Engine until facts/effects replace the seam" }],
+  ["requests -> outbox", { count: 3, reason: "RequestsHost dispatches outbox's sealing/upload work through Engine until effects are returned" }],
+  ["requests -> presence", { count: 1, reason: "RequestsHost dispatches statuses' due work through Engine until effects are returned" }],
+  ["session -> divergence", { count: 12, reason: "SessionHost reads and dispatches divergence's split/failover facts through Engine until facts/effects land" }],
+  ["session -> history", { count: 3, reason: "SessionHost dispatches history's catch-up work through Engine until effects are returned" }],
+  ["session -> names", { count: 1, reason: "SessionHost dispatches names work through Engine until effects are returned" }],
+  ["session -> outbox", { count: 1, reason: "SessionHost dispatches outbox work through Engine until effects are returned" }],
+  ["session -> presence", { count: 1, reason: "SessionHost dispatches presence's statuses work through Engine until effects are returned" }],
+  ["session -> requests", { count: 4, reason: "SessionHost queues and pumps requests through Engine until effects are returned" }],
 ]);
 
 const LAYER_OF = new Map();
@@ -152,6 +184,41 @@ function stripTestModules(cleaned) {
   return chars.join("");
 }
 
+function matchingBrace(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/// Adds the top-level module named first in a `use crate::{...}` tree part.
+function addUseTree(part, add, index) {
+  const trimmed = part.trim();
+  if (!trimmed) return;
+  const match = /^(?:pub(?:\([^)]*\))?\s+)?([a-z_][a-z0-9_]*)\s*(?:::|\{|$)/.exec(trimmed);
+  if (!match) return;
+  add(match[1], index);
+}
+
+function splitTopLevel(body) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === "{") depth++;
+    else if (c === "}") depth--;
+    else if (c === "," && depth === 0) {
+      parts.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(body.slice(start));
+  return parts;
+}
+
 const modules = productionModules();
 const known = new Set(modules);
 for (const module of modules) {
@@ -167,52 +234,127 @@ for (const module of LAYER_OF.keys()) {
   }
 }
 
-const files = filesUnder(ROOT);
-const references = [];
-for (const file of files) {
+const files = filesUnder(SRC);
+const isProductionFile = (file) => {
   const top = file.includes("/") ? file.slice(0, file.indexOf("/")) : file.replace(/\.rs$/, "");
-  if (!known.has(top)) continue;
-  // Test-only submodules live beside their module as tests.rs.
-  if (file === "tests.rs" || file.endsWith("/tests.rs") || file.includes("/tests/")) continue;
-  const cleaned = stripTestModules(cleanRust(readFileSync(new URL(file, new URL("../crates/client/src/", import.meta.url)), "utf8")));
-  const add = (target, index) => {
-    if (!known.has(target) || target === top) return;
-    const line = cleaned.slice(0, index).split("\n").length;
-    references.push({ from: top, to: target, file, line });
-  };
-  // Direct `crate::module` paths.
-  for (const match of cleaned.matchAll(/\bcrate::([a-z_][a-z0-9_]*)/g)) add(match[1], match.index);
-  // Module paths inside `use crate::{...}` groups, e.g. `requests::unanswered::Asked`.
-  for (const match of cleaned.matchAll(/\bcrate::\{/g)) {
-    let depth = 0;
-    let end = match.index + match[0].length - 1;
-    for (; end < cleaned.length; end++) {
-      if (cleaned[end] === "{") depth++;
-      else if (cleaned[end] === "}" && --depth === 0) break;
-    }
-    const body = cleaned.slice(match.index + match[0].length, end);
-    for (const nested of body.matchAll(/(?:^|,)\s*([a-z_][a-z0-9_]*)\s*::/g)) {
-      add(nested[1], match.index);
-    }
+  if (!known.has(top)) return false;
+  if (file === "tests.rs" || file.endsWith("/tests.rs") || file.includes("/tests/")) return false;
+  return true;
+};
+const cleanedByFile = new Map();
+for (const file of files) {
+  if (!isProductionFile(file)) continue;
+  cleanedByFile.set(file, stripTestModules(cleanRust(readFileSync(new URL(file, new URL("../crates/client/src/", import.meta.url)), "utf8"))));
+}
+
+/// Method names an `impl Engine` block in each module defines, and those
+/// lib.rs defines (those are the coordinator's own and never a layering
+/// violation to call).
+const methodOwner = new Map();
+const libMethods = new Set();
+function methodsIn(text) {
+  const names = [];
+  for (const match of text.matchAll(/impl(?:<[^>]*>)?\s+Engine\s*\{/g)) {
+    const open = text.indexOf("{", match.index);
+    const close = matchingBrace(text, open);
+    if (close < 0) continue;
+    const body = text.slice(open + 1, close);
+    for (const fn of body.matchAll(/\bfn\s+([a-z_][a-z0-9_]*)\s*[(<]/g)) names.push(fn[1]);
+  }
+  return names;
+}
+const libText = stripTestModules(cleanRust(readFileSync(new URL("lib.rs", new URL("../crates/client/src/", import.meta.url)), "utf8")));
+for (const name of methodsIn(libText)) libMethods.add(name);
+for (const [file, cleaned] of cleanedByFile) {
+  const top = file.includes("/") ? file.slice(0, file.indexOf("/")) : file.replace(/\.rs$/, "");
+  for (const name of methodsIn(cleaned)) {
+    if (!methodOwner.has(name)) methodOwner.set(name, new Set());
+    methodOwner.get(name).add(top);
   }
 }
 
-const upward = new Map();
+/// Code inside `impl Engine` blocks, where `self.method()` reaches Engine.
+function enginesOf(text) {
+  const chunks = [];
+  for (const match of text.matchAll(/impl(?:<[^>]*>)?\s+Engine\s*\{/g)) {
+    const open = text.indexOf("{", match.index);
+    const close = matchingBrace(text, open);
+    if (close >= 0) chunks.push(text.slice(open + 1, close));
+  }
+  return chunks.join("\n");
+}
+
+const references = [];
+for (const [file, cleaned] of cleanedByFile) {
+  const top = file.includes("/") ? file.slice(0, file.indexOf("/")) : file.replace(/\.rs$/, "");
+  const add = (target, index, via) => {
+    if (!known.has(target) || target === top) return;
+    const line = cleaned.slice(0, index).split("\n").length;
+    references.push({ from: top, to: target, file, line, via });
+  };
+  // Direct `crate::module` paths.
+  for (const match of cleaned.matchAll(/\bcrate::([a-z_][a-z0-9_]*)/g)) add(match[1], match.index, "crate");
+  // Module paths inside `use crate::{...}` trees, including nested braces.
+  for (const match of cleaned.matchAll(/\buse\s+crate::\{/g)) {
+    const open = cleaned.indexOf("{", match.index);
+    const close = matchingBrace(cleaned, open);
+    if (close < 0) continue;
+    for (const part of splitTopLevel(cleaned.slice(open + 1, close))) addUseTree(part, (target, at) => add(target, match.index + at + (open - match.index), "use"), 0);
+  }
+  // `super::...` paths that climb out of this file's top-level module.
+  const depth = file.replace(/\.rs$/, "").split("/").length;
+  for (const match of cleaned.matchAll(/((?:super::)+)([a-z_][a-z0-9_]*)/g)) {
+    const climbs = match[1].length / "super::".length;
+    if (climbs >= depth) add(match[2], match.index, "super");
+  }
+  // Calls to Engine methods owned by another module: hosts reach Engine as
+  // `engine` or `self.0`; code inside `impl Engine` reaches it as `self`.
+  const calls = [];
+  for (const match of cleaned.matchAll(/(?:\bself\.0|\bengine|\bhost\.0)\.([a-z_][a-z0-9_]*)\s*\(/g)) {
+    calls.push([match[1], match.index]);
+  }
+  for (const match of enginesOf(cleaned).matchAll(/\bself\.([a-z_][a-z0-9_]*)\s*\(/g)) {
+    calls.push([match[1], match.index]);
+  }
+  for (const [name, index] of calls) {
+    if (libMethods.has(name)) continue;
+    const owners = methodOwner.get(name);
+    if (!owners || owners.size !== 1) continue;
+    const owner = [...owners][0];
+    if (owner !== top) add(owner, index, `Engine::${name}`);
+  }
+}
+
+const actual = new Map();
 const violations = [];
 for (const ref of references) {
   const fromLayer = LAYER_OF.get(ref.from);
   const toLayer = LAYER_OF.get(ref.to);
   if (toLayer <= fromLayer) continue;
   const key = `${ref.from} -> ${ref.to}`;
-  upward.set(key, (upward.get(key) ?? 0) + 1);
-  if (!ALLOWED.has(key)) {
-    violations.push(`${ref.file}:${ref.line}: ${ref.from} (layer ${fromLayer}) references crate::${ref.to} (layer ${toLayer}: ${LAYERS[toLayer].join(", ")})`);
+  actual.set(key, (actual.get(key) ?? 0) + 1);
+  const allowed = ALLOWED.get(key);
+  if (!allowed) {
+    violations.push(`${ref.file}:${ref.line}: ${ref.from} (layer ${fromLayer}) references ${ref.to} (layer ${toLayer}: ${LAYERS[toLayer].join(", ")}) via ${ref.via}`);
+  }
+}
+const stale = [];
+for (const [key, entry] of ALLOWED) {
+  const count = actual.get(key) ?? 0;
+  if (count < entry.count) {
+    stale.push(`  ${key}: allowed ${entry.count}, found ${count}; shrink the pinned count or remove the entry`);
+  } else if (count > entry.count) {
+    violations.push(`${key}: allowed ${entry.count} upward reference(s), found ${count}; a new reference to an allowed pair is still an upward reference`);
   }
 }
 
-if (violations.length) {
-  console.error(`Client crate:: references point above their module layer:\n${violations.map((v) => `  ${v}`).join("\n")}`);
-  console.error("Move the shared piece to the lower module, pass it through the module's host/view, or add a deliberate ALLOWED entry with its reason.");
+if (violations.length || stale.length) {
+  if (violations.length) {
+    console.error(`Client module references point above their layer:\n${violations.map((v) => `  ${v}`).join("\n")}`);
+    console.error("Move the shared piece to the lower module, pass it through the module's host/view, or add a deliberate ALLOWED entry with its reason and pinned count.");
+  }
+  if (stale.length) console.error(`Stale ALLOWED entries (the list may only shrink):\n${stale.join("\n")}`);
   process.exit(1);
 }
-console.log(`Client crate:: references follow module order (${modules.length} modules, ${upward.size} allowed sibling reference(s)).`);
+const allowed = [...actual.entries()].map(([key, n]) => `${key} (${n})`).join(", ");
+console.log(`Client references follow module order (${modules.length} modules, ${actual.size} allowed upward pair(s)${allowed ? `: ${allowed}` : ""}).`);

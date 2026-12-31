@@ -100,23 +100,32 @@ function lex(text) {
   };
   const skipString = (quote) => {
     const start = i;
+    const startLine = line;
     i++;
     let value = "";
     while (i < text.length) {
       const c = text[i];
       if (c === "\\") {
         const next = text[i + 1];
+        // A backslash-newline continues a JS string, but never a JSX
+        // attribute or text quote; handle it only when a closing quote is
+        // found on the continued line.
         if (next === "\n") line++;
         value += next === "n" ? "\n" : next === "t" ? "\t" : next ?? "";
         i += 2;
         continue;
       }
       if (c === quote) { i++; return { value, start }; }
-      if (c === "\n") line++;
+      // A JS/TS string cannot contain a raw newline. JSX text can contain a
+      // lone apostrophe ("Don't"), so stop trying to read it as a string
+      // rather than swallowing the rest of the file and its imports.
+      if (c === "\n") { i = start; line = startLine; return null; }
       value += c;
       i++;
     }
-    return { value, start };
+    i = start;
+    line = startLine;
+    return null;
   };
   const skipTemplate = () => {
     i++;
@@ -164,8 +173,13 @@ function lex(text) {
     }
     if (c === '"' || c === "'") {
       const at = i;
-      const { value } = skipString(c);
-      push({ type: "str", value, line, at });
+      const str = skipString(c);
+      if (!str) {
+        push({ type: "punct", value: c, line, at });
+        i++;
+        continue;
+      }
+      push({ type: "str", value: str.value, line, at });
       continue;
     }
     if (c === "`") {
@@ -326,6 +340,24 @@ function scanImports(text) {
       }
     }
   }
+  // JSX text can still contain two apostrophes on one line ("Don't can't")
+  // that look like a string to the lexer. Scan the raw text for the two
+  // runtime forms the layer check cares about and add any the token scan
+  // missed (deduplicated by line, kind and specifier).
+  const seen = new Set(found.map((f) => `${f.line}:${f.kind}:${f.spec}:${f.spawn}`));
+  const rawDynamic = /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
+  for (const match of text.matchAll(rawDynamic)) {
+    const at = text.slice(0, match.index).split("\n").length;
+    const typeOnly = /\btypeof\s*$/.test(text.slice(Math.max(0, match.index - 16), match.index));
+    const key = `${at}:${typeOnly ? "type" : "runtime"}:${match[1]}:false`;
+    if (!seen.has(key)) { seen.add(key); found.push({ spec: match[1], kind: typeOnly ? "type" : "runtime", line: at, spawn: false }); }
+  }
+  const rawWorker = /new\s+Worker\s*\(\s*new\s+URL\s*\(\s*["']([^"']+)["']/g;
+  for (const match of text.matchAll(rawWorker)) {
+    const at = text.slice(0, match.index).split("\n").length;
+    if (found.some((f) => f.spawn && f.spec === match[1])) continue;
+    found.push({ spec: match[1], kind: "runtime", line: at, spawn: true });
+  }
   return found;
 }
 
@@ -376,6 +408,7 @@ for (const file of files) {
 }
 
 const violations = [];
+const usedExceptions = new Set();
 for (const edge of edges) {
   if (edge.spawn) {
     if (layerOf(edge.to) !== "worker") {
@@ -385,7 +418,9 @@ for (const edge of edges) {
   }
   const from = layerOf(edge.from);
   const to = layerOf(edge.to);
-  const exception = LAYER_EXCEPTIONS.get(`${edge.from} -> ${edge.to}`);
+  const exceptionKey = `${edge.from} -> ${edge.to}`;
+  const exception = LAYER_EXCEPTIONS.get(exceptionKey);
+  if (exception) usedExceptions.add(exceptionKey);
   if (from === "worker" && (to === "ui" || to === "page")) {
     violations.push(`${edge.from}:${edge.line} (worker) imports ${edge.to} (${to})`);
   } else if (from === "shared" && to !== "shared") {
@@ -439,6 +474,9 @@ for (const node of nodes) if (!index.has(node)) connect(node);
 
 const legacy = new Set(LEGACY_CYCLES.map((cycle) => [...cycle].sort().join("\n")));
 const newCycles = components.filter((component) => !legacy.has(component.join("\n")));
+const staleExceptions = [...LAYER_EXCEPTIONS.keys()].filter((key) => !usedExceptions.has(key));
+const componentKeys = new Set(components.map((component) => component.join("\n")));
+const staleCycles = LEGACY_CYCLES.map((cycle) => [...cycle].sort()).filter((cycle) => !componentKeys.has(cycle.join("\n")));
 
 // A short concrete path through a new cycle, to make the failure actionable.
 function cyclePath(component) {
@@ -465,12 +503,21 @@ function cyclePath(component) {
   return found ?? component.slice(0, 2).concat(component[0]);
 }
 
-const failed = violations.length > 0 || unresolved.length > 0 || newCycles.length > 0;
+const failed = violations.length > 0 || unresolved.length > 0 || newCycles.length > 0
+  || staleExceptions.length > 0 || staleCycles.length > 0;
 if (failed) {
   const lines = [];
   if (unresolved.length) {
     lines.push("Unresolved relative imports:");
     for (const line of unresolved) lines.push(`  ${line}`);
+  }
+  if (staleExceptions.length) {
+    lines.push("Stale LAYER_EXCEPTIONS entries (the edge or violation is gone; remove them):");
+    for (const key of staleExceptions) lines.push(`  ${key}: ${LAYER_EXCEPTIONS.get(key)}`);
+  }
+  if (staleCycles.length) {
+    lines.push("Stale LEGACY_CYCLES entries (the cycle is gone; remove them):");
+    for (const cycle of staleCycles) lines.push(`  ${cycle.join(" -> ")}`);
   }
   if (violations.length) {
     lines.push("Import layering violations (workers may not import UI/page; shared may only import shared; core may not import UI/page/worker; UI/page may not import a worker at runtime):");

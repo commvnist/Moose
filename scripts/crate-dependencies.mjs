@@ -28,6 +28,11 @@ const allowed = {
 const packages = JSON.parse(metadata.stdout).packages;
 let failed = false;
 for (const pkg of packages) {
+  if (pkg.name.startsWith("moose-") && !Object.hasOwn(allowed, pkg.name)) {
+    console.error(`${pkg.name} is a new Moose crate missing from the allowed dependency map; add it with its permitted lower-layer dependencies`);
+    failed = true;
+    continue;
+  }
   const allowedFor = allowed[pkg.name];
   if (!allowedFor) continue;
   for (const dep of pkg.dependencies) {

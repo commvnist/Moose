@@ -1,18 +1,24 @@
-// Checks that each SQL table in the server is written by one service.
+// Checks that each SQL table in the server is written by one owning service.
 //
 // A service is a top-level module of crates/server/src (`account`, `community`,
 // `delivery`, ...). A file in a service's directory belongs to that service
-// (`account/signin.rs` is `account`). Writes are the INSERT INTO, UPDATE,
-// DELETE FROM, TRUNCATE, COPY, MERGE INTO and REPLACE INTO statements in
-// production Rust string literals (inline `#[cfg(test)]` code is ignored).
+// (`account/signin.rs` is `account`). SQL under crates/server/migrations is
+// the historical `migrations` writer and is pinned separately in
+// HISTORICAL_SQL, so a new migration that writes another table must be
+// deliberate too.
 //
-// A table written by one service needs no entry: that service owns it. A
-// table written by more than one service must be listed in SHARED below with
-// its owner and each other writer's reason. Those are existing cross-cutting
-// operations (copying/moving a space, operator account deletion, expiry and
-// clock repair, cascading space deletion). A new table with two writers, or a
-// new writer for a shared table, fails: call the owner's Rust interface, or
-// add a deliberate SHARED entry explaining why the write belongs elsewhere.
+// Writes are INSERT INTO, UPDATE, DELETE FROM, TRUNCATE, COPY, MERGE INTO and
+// REPLACE INTO statements in production Rust string literals (inline
+// `#[cfg(test)]` code is ignored) and in `.sql` files (comments stripped).
+// SQL keywords and unquoted table names are matched case-insensitively.
+//
+// OWNERS pins the owning service of every table, so a table with one writer
+// cannot quietly move to another service when its writer file moves. A table
+// written by more than one service must be listed in SHARED with its owner
+// and each other writer's reason. A new table with two writers, a new writer
+// for a shared table, or an owner change fails: call the owner's Rust
+// interface, or add a deliberate SHARED/OWNERS entry explaining why the write
+// belongs elsewhere. Shared entries are also checked for stale writers.
 //
 // `{table}` placeholders are filled from arrays/computations the scanner
 // cannot see statically; DYNAMIC_TABLES names the tables each helper writes.
@@ -21,6 +27,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const ROOT = fileURLToPath(new URL("../crates/server/src/", import.meta.url));
+const SERVER = fileURLToPath(new URL("../crates/server/", import.meta.url));
 
 /// Tables written through a `{table}` SQL placeholder, by file. Keep in step
 /// with the table arrays beside each format! call.
@@ -35,8 +42,98 @@ const DYNAMIC_TABLES = {
   "account/signin.rs": ["account_notices", "account_notices_seen"],
 };
 
-/// Tables written by more than one service: owner, then each other writer and
-/// why it must write the table directly.
+/// Every SQL table and the one service that owns its writes.
+const OWNERS = {
+  account_admissions: "account",
+  account_member_keys: "account",
+  account_notices: "account",
+  account_notices_seen: "account",
+  account_sessions: "account",
+  account_settings: "directory",
+  announced_moves: "account",
+  attestations: "community",
+  ban_prefixes: "community",
+  blobs: "media",
+  call_commits: "migrations",
+  call_presence: "calls",
+  call_rooms: "calls",
+  call_servers: "calls",
+  ceremonies: "account",
+  claimed_key_packages: "delivery",
+  closed_identities: "account",
+  closed_names: "account",
+  commit_leases: "delivery",
+  commit_pace: "delivery",
+  commit_senders: "delivery",
+  deleted_sends: "delivery",
+  device_locks: "account",
+  doors: "account",
+  failover_notices: "federation",
+  founding_contact: "federation",
+  founding_superseded: "federation",
+  governance_log: "community",
+  group_commits: "delivery",
+  group_segments: "delivery",
+  groups: "delivery",
+  helper_answers: "account",
+  helper_given: "account",
+  helper_requests: "account",
+  helper_sets: "account",
+  helper_slots: "account",
+  home_accounts: "account",
+  host_asks: "operations",
+  host_troubles: "operations",
+  identities: "directory",
+  identity_rotations: "account",
+  inbox_contacts: "directory",
+  inbox_items: "directory",
+  key_packages: "delivery",
+  keyring_answers: "delivery",
+  link_messages: "account",
+  link_relays: "account",
+  listed_devices: "directory",
+  media_usage: "media",
+  member_presence: "community",
+  member_statuses: "presence",
+  messages: "delivery",
+  move_refusals: "federation",
+  moves_allowed: "account",
+  network_lists: "federation",
+  passkeys: "account",
+  password_requests: "account",
+  peer_contact: "federation",
+  peers: "federation",
+  profiles: "directory",
+  push_subscriptions: "notify",
+  push_tokens: "notify",
+  push_vapid: "notify",
+  push_waiting: "notify",
+  push_wakes: "notify",
+  reach_reports: "federation",
+  relay_nonces: "federation",
+  removed_devices: "account",
+  report_copies: "reports",
+  report_keys: "reports",
+  reports: "reports",
+  senders_forgotten: "delivery",
+  server_alive: "account",
+  server_key: "federation",
+  server_settings: "db",
+  sign_in_places: "account",
+  signed_out_devices: "account",
+  space_replicas: "community",
+  spaces: "community",
+  spent_tokens: "delivery",
+  takeovers: "community",
+  ticket_nonces: "calls",
+  token_key: "delivery",
+  vault_items: "account",
+  webhook_doors: "delivery",
+  webhook_posts: "delivery",
+};
+
+/// Tables written by more than one production service: owner, then each other
+/// writer and why it must write the table directly.
 const SHARED = {
   attestations: {
     owner: "community",
@@ -150,7 +247,6 @@ const SHARED = {
   reports: {
     owner: "reports",
     others: {
-      delivery: "deleting a message clears reports of it",
       federation: "copies set reported messages aside and move reports",
     },
   },
@@ -171,16 +267,37 @@ const SHARED = {
   },
 };
 
-const RESERVED = new Set([
-  "set", "skip", "locked", "of", "nowait", "only", "values", "select", "table", "where",
-  "returning", "into", "from",
+/// Tables historical `.sql` migrations write (service `migrations`). A new
+/// migration writing a table not listed here fails until it is added with the
+/// reason; a listed table no migration writes any more is stale.
+const HISTORICAL_SQL = new Set([
+  "account_sessions",
+  "call_commits",
+  "claimed_key_packages",
+  "failover_notices",
+  "group_segments",
+  "home_accounts",
+  "inbox_items",
+  "key_packages",
+  "media_usage",
+  "senders_forgotten",
+  "sign_in_places",
 ]);
 
-function filesUnder(dir) {
-  return readdirSync(dir, { recursive: true })
-    .filter((f) => f.endsWith(".rs"))
-    .map((f) => f.split("\\").join("/"))
-    .sort();
+const RESERVED = new Set([
+  "set", "skip", "locked", "of", "nowait", "only", "values", "select", "table", "where",
+  "returning", "into", "from", "cascade", "action",
+]);
+
+function filesUnder(dir, filter, base = "") {
+  const entries = readdirSync(dir, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    const rel = base ? `${base}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) files.push(...filesUnder(`${dir}/${entry.name}`, filter, rel));
+    else if (filter(entry.name)) files.push(rel.split("\\").join("/"));
+  }
+  return files;
 }
 
 /// Drops comments, strings, raw strings and character literals while keeping
@@ -265,13 +382,19 @@ function rustStrings(text, file) {
   return strings;
 }
 
+/// Strips SQL comments and keeps line breaks so prose isn't read as a write.
+function stripSqlComments(sql) {
+  return sql
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " "))
+    .replace(/--[^\n]*/g, "");
+}
+
 const IDENT = "(?:\"(?:[^\"]|\"\")+\"|`[^`]+`|[A-Za-z_{][\\w${}]*(?:\\s*\\.\\s*(?:\"(?:[^\"]|\"\")+\"|`[^`]+`|[A-Za-z_{][\\w${}]*))?)";
 const WRITE = "INSERT\\s+INTO|UPDATE|DELETE\\s+FROM|TRUNCATE(?:\\s+TABLE)?|COPY|MERGE\\s+INTO|REPLACE\\s+INTO";
-const STATEMENT = new RegExp(`^\\s*(${WRITE})\\s+(?:ONLY\\s+)?(${IDENT})`);
-const IN_WITH = new RegExp(`\\b(INSERT\\s+INTO|DELETE\\s+FROM|MERGE\\s+INTO|REPLACE\\s+INTO|UPDATE)\\s+(?:ONLY\\s+)?(${IDENT})`, "g");
+const STATEMENT = new RegExp(`^\\s*(${WRITE})\\s+(?:ONLY\\s+)?(${IDENT})`, "i");
+const IN_WITH = new RegExp(`\\b(${WRITE})\\s+(?:ONLY\\s+)?(${IDENT})`, "gi");
 
 function tableNames(raw) {
-  if (raw.includes("{")) return raw.trim();
   const parts = [];
   let current = "";
   let quote = null;
@@ -289,36 +412,54 @@ function tableNames(raw) {
     } else current += c;
   }
   parts.push(current);
-  return parts[parts.length - 1].trim().replace(/^["`]|["`]$/g, "");
+  return parts[parts.length - 1].trim().replace(/^["`]|["`]$/g, "").toLowerCase();
+}
+
+/// Whether the text after a matched verb and table looks like that SQL
+/// statement rather than a sentence such as "Update the app and try again".
+function sqlShape(verb, rest) {
+  const v = verb.replace(/\s+/g, " ").toUpperCase();
+  if (v === "UPDATE") return /\bSET\b/i.test(rest);
+  if (v === "DELETE FROM" || v === "TRUNCATE" || v === "TRUNCATE TABLE") {
+    return /^\s*(?:WHERE\b|USING\b|RETURNING\b|CASCADE\b|RESTART\b|CONTINUE\b|IDENTITY\b|;|$)/i.test(rest);
+  }
+  if (v === "INSERT INTO" || v === "REPLACE INTO" || v === "MERGE INTO") {
+    return /^\s*(?:\(|VALUES\b|SELECT\b|DEFAULT\b|OVERRIDING\b|WITH\b|;|$)/i.test(rest);
+  }
+  return true;
 }
 
 function writesIn(sql, file, line, add) {
-  for (const statement of sql.split(";")) {
+  const clean = stripSqlComments(sql);
+  for (const statement of clean.split(";")) {
     const trimmed = statement.trim();
     if (!trimmed) continue;
     let hits = [];
     const match = STATEMENT.exec(trimmed);
-    if (match) hits.push([match[1], match[2]]);
-    else if (/^WITH\b/.test(trimmed)) {
+    if (match) {
+      if (sqlShape(match[1], trimmed.slice(match[0].length))) hits.push([match[1], match[2]]);
+    } else if (/^WITH\b/i.test(trimmed)) {
       IN_WITH.lastIndex = 0;
       for (const m of trimmed.matchAll(IN_WITH)) {
-        if (/^(?:DO|FOR)\s+$/i.test(trimmed.slice(Math.max(0, m.index - 8), m.index))) continue;
+        const before = trimmed.slice(0, m.index);
+        // ON UPDATE CASCADE and DO UPDATE SET belong to another statement.
+        if (/(?:^|\W)(?:ON|DO|FOR)\s+$/i.test(before)) continue;
+        if (!sqlShape(m[1], trimmed.slice(m.index + m[0].length))) continue;
         hits.push([m[1], m[2]]);
       }
     }
     for (const [verb, rawTarget] of hits) {
       const target = tableNames(rawTarget);
-      const lower = target.toLowerCase();
-      if (RESERVED.has(lower)) continue;
-      if (lower.includes("{")) {
-        if (!lower.includes("{table}")) {
+      if (RESERVED.has(target)) continue;
+      if (target.includes("{")) {
+        if (!target.includes("{table}")) {
           throw new Error(`${file}:${line}: unknown SQL table placeholder ${rawTarget}`);
         }
         const targets = DYNAMIC_TABLES[file];
         if (!targets) {
           throw new Error(`${file}:${line}: SQL writes through {table}; add its tables to DYNAMIC_TABLES`);
         }
-        for (const table of targets) add(table, verb.toUpperCase(), file, line);
+        for (const table of targets) add(table.toLowerCase(), verb.toUpperCase(), file, line);
       } else {
         add(target, verb.toUpperCase(), file, line);
       }
@@ -330,12 +471,14 @@ const byTable = new Map();
 const addWrite = (table, verb, file, line) => {
   if (!byTable.has(table)) byTable.set(table, new Map());
   const services = byTable.get(table);
-  const service = file.split("/")[0].replace(/\.rs$/, "");
+  const service = file.startsWith("migrations/")
+    ? "migrations"
+    : file.split("/")[0].replace(/\.rs$/, "").replace(/\.sql$/, "");
   if (!services.has(service)) services.set(service, []);
   services.get(service).push({ file, line, verb });
 };
 
-for (const file of filesUnder(ROOT)) {
+for (const file of filesUnder(ROOT, (name) => name.endsWith(".rs"))) {
   let text = readFileSync(new URL(file, new URL("../crates/server/src/", import.meta.url)), "utf8");
   // Inline test modules are written last in each file; production code above them.
   const test = /(?:^|\n)#\[cfg\(test\)\]/.exec(text);
@@ -343,36 +486,81 @@ for (const file of filesUnder(ROOT)) {
   for (const { line, value } of rustStrings(text, file)) writesIn(value, file, line, addWrite);
 }
 
-const problems = [];
-for (const [table, config] of Object.entries(SHARED)) {
-  if (!byTable.has(table)) problems.push(`SHARED names table ${table}, but no SQL write names it`);
-  else if (!byTable.get(table).has(config.owner)) {
-    problems.push(`SHARED says ${table} is owned by ${config.owner}, but ${config.owner} no longer writes it`);
-  }
+const MIGRATIONS = fileURLToPath(new URL("../crates/server/migrations/", import.meta.url));
+for (const file of filesUnder(MIGRATIONS, (name) => name.endsWith(".sql"))) {
+  const text = readFileSync(new URL(file, new URL("../crates/server/migrations/", import.meta.url)), "utf8");
+  writesIn(text, `migrations/${file}`, 1, addWrite);
 }
+
+if (process.argv.includes("--print-owners")) {
+  const owners = {};
+  for (const [table, services] of [...byTable].sort(([a], [b]) => a.localeCompare(b))) {
+    const production = [...services.keys()].filter((s) => s !== "migrations");
+    owners[table] = production.length === 1 ? production[0] : (SHARED[table]?.owner ?? "?");
+  }
+  console.log(JSON.stringify(owners, null, 2));
+  process.exit(0);
+}
+
+const problems = [];
 for (const [table, services] of [...byTable].sort(([a], [b]) => a.localeCompare(b))) {
-  if (services.size <= 1) continue;
-  const entry = SHARED[table];
-  if (!entry) {
-    const writers = [...services].map(([service, writes]) => {
-      const where = writes.slice(0, 3).map((w) => `${w.file}:${w.line} (${w.verb})`).join(", ");
-      return `${service} (${where})`;
-    }).join(", ");
-    problems.push(`${table} is written by ${[...services.keys()].join(", ")}; assign one owner and list the justified cross-service writers in SHARED: ${writers}`);
+  const expected = OWNERS[table];
+  if (!expected) {
+    problems.push(`${table} is not in OWNERS; assign its owning service: written by ${[...services.keys()].join(", ")}`);
     continue;
   }
-  for (const [service, writes] of services) {
-    const allowed = service === entry.owner || Object.hasOwn(entry.others ?? {}, service);
-    if (allowed) continue;
-    const where = writes.slice(0, 3).map((w) => `${w.file}:${w.line} (${w.verb})`).join(", ");
-    const allowedNames = [entry.owner, ...Object.keys(entry.others ?? {})].join(", ");
-    problems.push(`${table} has an unexpected writer ${service} (${where}); owner/allowed: ${allowedNames}`);
+  if (expected === "migrations") {
+    if (!services.has("migrations")) problems.push(`OWNERS says ${table} is owned by migrations, but no .sql file writes it`);
+    if ([...services.keys()].some((s) => s !== "migrations")) {
+      problems.push(`${table} is owned by migrations but also written by ${[...services.keys()].filter((s) => s !== "migrations").join(", ")}`);
+    }
+    continue;
   }
+  if (!services.has(expected)) {
+    const who = [...services.keys()].join(", ");
+    problems.push(`${table} is owned by ${expected}, but only ${who} writes it (a table may not move to another service unnoticed)`);
+    continue;
+  }
+  const entry = SHARED[table];
+  const others = new Set(Object.keys(entry?.others ?? {}));
+  for (const [service, writes] of services) {
+    if (service === "migrations") {
+      if (!HISTORICAL_SQL.has(table)) {
+        problems.push(`migrations writes ${table} (${writes[0].file}:${writes[0].line}), which is not in HISTORICAL_SQL`);
+      }
+      continue;
+    }
+    if (service === expected) continue;
+    if (!entry) {
+      problems.push(`${table} is written by ${service} as well as owner ${expected}; list it in SHARED with its reason`);
+    } else if (!others.has(service)) {
+      const where = writes.slice(0, 3).map((w) => `${w.file}:${w.line} (${w.verb})`).join(", ");
+      problems.push(`${table} has an unexpected writer ${service} (${where}); owner/allowed: ${expected}, ${[...others].join(", ")}`);
+    }
+  }
+  if (entry) {
+    if (entry.owner !== expected) problems.push(`SHARED says ${table} is owned by ${entry.owner}, but OWNERS says ${expected}`);
+    for (const service of others) {
+      if (!services.has(service)) problems.push(`SHARED lists ${service} as a writer of ${table}, but it no longer writes it (stale entry)`);
+    }
+    if ([...services.keys()].filter((s) => s !== "migrations").length <= 1) {
+      problems.push(`SHARED lists ${table}, but only ${expected} still writes it (stale entry)`);
+    }
+  }
+}
+for (const table of Object.keys(OWNERS)) {
+  if (!byTable.has(table)) problems.push(`OWNERS names table ${table}, but no SQL write names it (stale entry)`);
+}
+for (const table of Object.keys(SHARED)) {
+  if (!OWNERS[table]) problems.push(`SHARED names table ${table}, but OWNERS does not`);
+}
+for (const table of HISTORICAL_SQL) {
+  if (!byTable.get(table)?.has("migrations")) problems.push(`HISTORICAL_SQL names ${table}, but no migration writes it (stale entry)`);
 }
 
 if (problems.length) {
   console.error(`SQL table writers cross service boundaries:\n${problems.map((p) => `  ${p}`).join("\n")}`);
   process.exit(1);
 }
-const shared = [...byTable.values()].filter((services) => services.size > 1).length;
-console.log(`Server SQL tables have one owning service (${byTable.size} tables, ${shared} with documented shared writers).`);
+const shared = [...byTable.values()].filter((services) => [...services.keys()].filter((s) => s !== "migrations").length > 1).length;
+console.log(`Server SQL tables have one owning service (${byTable.size} tables, ${shared} with documented shared writers, ${HISTORICAL_SQL.size} with historical migration writes).`);

@@ -1,118 +1,420 @@
-// Pins the fields of the shared ClientState snapshot.
+// Pins every field of the saved-state snapshot messages in client.proto.
 //
-// ClientState is the saved state shared by every client engine module. New
-// module state belongs in the module that owns it, saved in its own message
-// (or field of the module's private state), not added to this large shared
-// object. A new top-level field therefore fails here until the author either
-// keeps the state in its owning module or deliberately updates PINNED below
-// for a compatible saved-state change and explains why it belongs here.
+// ClientState and the messages nested in it are the saved format shared by
+// every client engine module. New module state belongs in the module that owns
+// it, saved in its own message (or field of the module's private state), not
+// added to this large shared object. A new field in any of these messages —
+// including `map<...>` fields and fields with `[options]` — fails here until
+// the author either keeps the state in its owning module or deliberately
+// updates PINNED for a compatible saved-state change and explains why it
+// belongs here. Field numbers, names, labels and types are all pinned, so a
+// nested message cannot change silently either.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const PROTO = fileURLToPath(new URL("../crates/proto/proto/moose/v1/client.proto", import.meta.url));
 
-/// Every field of ClientState: number, label, type and name. Keep sorted by
-/// field number; changing a type, number, name or label is also a saved-state
-/// compatibility change and must be deliberate.
-const PINNED = [
-  [1, "singular bytes identity_seed"],
-  [2, "singular bytes device_seed"],
-  [3, "singular Signed document"],
-  [4, "singular Signed certificate"],
-  [5, "repeated Signed log"],
-  [6, "repeated StoreEntry store"],
-  [7, "repeated ChannelGroup groups"],
-  [8, "singular bytes pinned_root"],
-  [9, "singular uint64 space"],
-  [10, "singular uint64 replay_from"],
-  [11, "repeated SavedGroup saved_groups"],
-  [12, "singular bool shared_groups"],
-  [13, "singular uint64 names_at"],
-  [14, "repeated GroupNames names"],
-  [15, "repeated KeptMeasurements measurements"],
-  [16, "repeated SentText sent"],
-  [30, "repeated bytes names_keys"],
-  [31, "repeated bytes member_profiles"],
-  [60, "repeated HeardDeletions deletions"],
-  [61, "singular bool deletions_kept"],
-  [62, "singular bool deletions_whole"],
-  [63, "repeated bytes names_key_told"],
-  [64, "singular uint64 judges_from"],
-  [65, "repeated OpenedAnyway opened_anyway"],
-  [66, "singular bool introduced"],
-  [67, "singular NamesKeyTelling names_key_telling"],
-  [68, "singular uint64 judged_to"],
-  [70, "repeated EmptyRows empty_rows"],
-  [71, "repeated StatusSeen statuses_seen"],
-  [72, "repeated UnansweredChange unanswered"],
-  [73, "singular uint64 names_lacked_since_ms"],
-  [74, "singular uint64 judged_first"],
-  [80, "repeated uint64 changes_landed"],
-  [81, "repeated bytes names_keys_from"],
-  [90, "repeated OpenedBody opened"],
-  [320, "repeated AwayAnswer away_answers"],
-  [321, "repeated GroupLeft groups_left"],
-  [322, "repeated GroupNoted groups_noted"],
-  [323, "repeated ChannelStay channel_stays"],
-  [330, "singular Unsettled unsettled"],
-  [331, "repeated DeletedByAuthor deleted_lately"],
-  [332, "repeated SentBefore sent_before"],
-  [333, "singular uint64 times_read_anew"],
-  [334, "optional uint64 stay_since"],
-  [340, "repeated BehindKey behind_keys"],
-  [341, "repeated LastSent last_sent"],
-];
+/// Every saved-state message in client.proto: field number and
+/// "label type name", sorted by field number. Keep sorted by message name and
+/// field number. Changing one is a saved-state compatibility change and must
+/// be deliberate.
+const PINNED = {
+  "AwayAnswer": [
+    [1, "singular uint64 channel"],
+    [2, "singular uint64 since"],
+    [3, "singular bool send"],
+    [4, "singular uint64 at"],
+  ],
+  "BehindKey": [
+    [1, "singular bytes member_key"],
+    [2, "singular bool uncounted"],
+    [3, "repeated bytes before"],
+    [4, "repeated bytes others"],
+    [5, "singular bool late"],
+    [6, "singular bool more"],
+    [7, "repeated bytes lost"],
+  ],
+  "CarriedChannel": [
+    [1, "singular uint64 channel"],
+    [2, "singular uint64 channel_start"],
+    [3, "singular uint64 group_start"],
+    [4, "repeated EpochKey epoch_keys"],
+    [91, "repeated HeldKey more_keys"],
+    [92, "singular bool keys_checked"],
+  ],
+  "ChannelGroup": [
+    [1, "singular uint64 channel"],
+    [2, "repeated EpochKey epoch_keys"],
+    [4, "singular bytes sent_commit"],
+    [5, "singular bool unordered"],
+    [6, "singular bool has_group"],
+    [7, "singular uint64 start"],
+    [8, "singular bool has_previous"],
+    [9, "singular uint64 previous_start"],
+    [10, "singular bool inherited"],
+    [11, "repeated QueuedText queued"],
+    [12, "singular bool left_out"],
+    [13, "singular uint64 waited_seconds"],
+    [91, "repeated HeldKey more_keys"],
+    [92, "singular bool keys_checked"],
+  ],
+  "ChannelStay": [
+    [1, "singular uint64 channel"],
+    [2, "repeated StoodUnder stood"],
+    [3, "repeated TextAsked asked"],
+    [4, "singular uint64 rows_to"],
+  ],
+  "ClientState": [
+    [1, "singular bytes identity_seed"],
+    [2, "singular bytes device_seed"],
+    [3, "singular Signed document"],
+    [4, "singular Signed certificate"],
+    [5, "repeated Signed log"],
+    [6, "repeated StoreEntry store"],
+    [7, "repeated ChannelGroup groups"],
+    [8, "singular bytes pinned_root"],
+    [9, "singular uint64 space"],
+    [10, "singular uint64 replay_from"],
+    [11, "repeated SavedGroup saved_groups"],
+    [12, "singular bool shared_groups"],
+    [13, "singular uint64 names_at"],
+    [14, "repeated GroupNames names"],
+    [15, "repeated KeptMeasurements measurements"],
+    [16, "repeated SentText sent"],
+    [30, "repeated bytes names_keys"],
+    [31, "repeated bytes member_profiles"],
+    [60, "repeated HeardDeletions deletions"],
+    [61, "singular bool deletions_kept"],
+    [62, "singular bool deletions_whole"],
+    [63, "repeated bytes names_key_told"],
+    [64, "singular uint64 judges_from"],
+    [65, "repeated OpenedAnyway opened_anyway"],
+    [66, "singular bool introduced"],
+    [67, "singular NamesKeyTelling names_key_telling"],
+    [68, "singular uint64 judged_to"],
+    [70, "repeated EmptyRows empty_rows"],
+    [71, "repeated StatusSeen statuses_seen"],
+    [72, "repeated UnansweredChange unanswered"],
+    [73, "singular uint64 names_lacked_since_ms"],
+    [74, "singular uint64 judged_first"],
+    [80, "repeated uint64 changes_landed"],
+    [81, "repeated bytes names_keys_from"],
+    [90, "repeated OpenedBody opened"],
+    [320, "repeated AwayAnswer away_answers"],
+    [321, "repeated GroupLeft groups_left"],
+    [322, "repeated GroupNoted groups_noted"],
+    [323, "repeated ChannelStay channel_stays"],
+    [330, "singular Unsettled unsettled"],
+    [331, "repeated DeletedByAuthor deleted_lately"],
+    [332, "repeated SentBefore sent_before"],
+    [333, "singular uint64 times_read_anew"],
+    [334, "optional uint64 stay_since"],
+    [340, "repeated BehindKey behind_keys"],
+    [341, "repeated LastSent last_sent"],
+  ],
+  "DeletedByAuthor": [
+    [1, "singular uint64 channel"],
+    [2, "singular Stay stay"],
+    [3, "singular uint64 at"],
+    [4, "singular bytes message_ref"],
+    [5, "singular bytes by"],
+    [6, "singular uint64 message_id"],
+  ],
+  "EarlierWords": [
+    [1, "singular uint64 edited_in"],
+    [2, "singular Edit words"],
+  ],
+  "EmptyRows": [
+    [1, "singular uint64 channel"],
+    [2, "singular uint64 before"],
+    [3, "singular uint64 oldest"],
+  ],
+  "FailoverEnd": [
+    [1, "singular uint64 from"],
+    [2, "singular uint64 copied"],
+  ],
+  "GoneMessage": [
+    [1, "singular uint64 channel"],
+    [2, "singular uint64 id"],
+    [3, "singular bytes message_ref"],
+    [4, "singular bytes by"],
+    [5, "singular bool again"],
+    [6, "singular Stay stay"],
+    [7, "singular bool held"],
+    [8, "singular bool untold"],
+  ],
+  "GroupBroke": [
+    [1, "singular uint64 at_ms"],
+    [2, "singular uint64 epoch"],
+    [3, "singular bytes by"],
+  ],
+  "GroupLeft": [
+    [1, "singular uint64 group"],
+    [2, "singular uint64 epoch"],
+    [3, "singular bytes commit_hash"],
+  ],
+  "GroupNames": [
+    [1, "singular uint64 group"],
+    [2, "repeated uint64 channels"],
+  ],
+  "GroupNoted": [
+    [1, "singular uint64 group"],
+    [2, "repeated GroupBroke broke"],
+    [3, "repeated GroupBroke taken"],
+    [4, "optional uint64 stood_at"],
+    [5, "singular uint64 noted_to"],
+    [6, "optional uint64 alone_since"],
+    [7, "singular bytes alone_with"],
+  ],
+  "HeardDeletions": [
+    [1, "singular uint64 channel"],
+    [2, "singular uint64 up_to"],
+    [3, "singular uint64 from"],
+  ],
+  "HeldKey": [
+    [1, "singular uint64 epoch"],
+    [2, "singular bytes key"],
+    [3, "repeated bytes vouched_by"],
+    [4, "singular bool unchecked"],
+  ],
+  "HubLeft": [
+    [1, "singular Stay stay"],
+    [2, "singular uint64 from"],
+    [3, "singular uint64 signed_at"],
+    [4, "singular uint64 copied"],
+    [5, "repeated bytes waiting"],
+    [6, "singular bool void"],
+    [7, "optional uint64 void_copied"],
+  ],
+  "KeptMeasurements": [
+    [1, "singular bytes device"],
+    [2, "singular Measurements measurements"],
+  ],
+  "LastSent": [
+    [1, "singular uint64 channel"],
+    [2, "singular uint64 at"],
+  ],
+  "NamesKeyTelling": [
+    [1, "singular bytes key_id"],
+    [2, "repeated uint64 told"],
+    [3, "singular bool newcomers"],
+  ],
+  "OpenedAnyway": [
+    [1, "singular uint64 channel"],
+    [2, "singular uint64 at"],
+    [3, "repeated bytes people"],
+    [4, "repeated uint64 roles"],
+  ],
+  "OpenedBody": [
+    [1, "singular uint64 channel"],
+    [2, "singular bytes body_id"],
+    [3, "singular uint64 message_id"],
+    [4, "singular bytes message_ref"],
+    [5, "singular uint64 since"],
+    [6, "singular uint64 last"],
+  ],
+  "QueuedDeletion": [
+    [1, "singular uint64 id"],
+    [2, "singular bytes message_ref"],
+  ],
+  "QueuedSince": [
+    [1, "singular uint64 channel"],
+    [2, "singular QueuedText text"],
+    [3, "singular bool done"],
+  ],
+  "QueuedText": [
+    [2, "singular bytes send_id"],
+    [4, "singular Content content"],
+    [5, "singular uint64 queued_at"],
+    [6, "singular bool tried"],
+    [7, "singular bool signed"],
+    [10, "singular uint64 thread"],
+    [11, "singular bytes thread_hash"],
+    [13, "singular uint32 disappears_after"],
+    [14, "singular uint64 target_time"],
+    [15, "repeated bytes attach_secrets"],
+    [40, "singular uint64 webhook"],
+    [41, "singular uint64 webhook_post"],
+    [60, "repeated QueuedDeletion deletes"],
+    [61, "singular uint32 signing"],
+    [62, "singular Edit edit"],
+    [63, "singular uint64 edited_in"],
+    [64, "singular uint64 tried_at"],
+  ],
+  "SavedGroup": [
+    [1, "singular uint64 name"],
+    [2, "singular uint64 start"],
+    [3, "repeated CarriedChannel channels"],
+    [4, "singular bool has_previous"],
+    [5, "singular uint64 previous_start"],
+    [6, "repeated CarriedChannel previous_channels"],
+    [7, "singular bytes sent_commit"],
+    [8, "singular bool unordered"],
+    [9, "singular uint64 head_sequence"],
+    [10, "singular bytes head_hash"],
+    [11, "singular uint64 previous_head_sequence"],
+    [12, "singular bytes previous_head_hash"],
+  ],
+  "SentAgain": [
+    [1, "singular uint64 channel"],
+    [2, "singular uint64 id"],
+    [3, "singular bytes send_id"],
+    [4, "singular Stay stay"],
+  ],
+  "SentBefore": [
+    [1, "singular uint64 channel"],
+    [2, "singular Stay stay"],
+    [3, "repeated uint64 ids"],
+  ],
+  "SentText": [
+    [1, "singular string hub"],
+    [2, "singular uint64 space"],
+    [3, "singular uint64 id"],
+    [4, "singular uint64 channel"],
+    [5, "singular QueuedText text"],
+    [6, "singular uint64 taken_at"],
+    [7, "optional uint64 since"],
+    [8, "repeated EarlierWords earlier"],
+    [9, "singular bool unread"],
+  ],
+  "SettlingChannel": [
+    [1, "singular uint64 channel"],
+    [2, "singular bool told"],
+    [3, "singular uint64 copied"],
+    [4, "singular uint64 newest"],
+  ],
+  "StatusSeen": [
+    [1, "singular bytes member"],
+    [2, "singular uint64 changed_at"],
+    [3, "singular bytes device"],
+  ],
+  "Stay": [
+    [1, "singular string hub"],
+    [2, "singular uint64 space"],
+    [3, "singular uint64 since"],
+  ],
+  "StoodUnder": [
+    [1, "singular uint64 epoch"],
+    [2, "singular bytes keys"],
+    [3, "singular uint64 head"],
+    [4, "singular bool alone"],
+    [5, "singular bool untold"],
+    [6, "singular bytes head_hash"],
+  ],
+  "StoreEntry": [
+    [1, "singular bytes key"],
+    [2, "singular bytes value"],
+  ],
+  "TextAsked": [
+    [1, "singular uint64 id"],
+    [2, "singular uint32 times"],
+    [3, "singular uint64 at"],
+    [4, "singular bytes by"],
+    [5, "singular uint64 by_at"],
+  ],
+  "UnansweredChange": [
+    [1, "singular Signed entry"],
+    [2, "singular CommunityEntry change"],
+    [3, "singular bool refused"],
+    [4, "singular uint64 made_at"],
+    [5, "singular uint64 made_on"],
+    [6, "singular bytes made_on_hash"],
+    [7, "singular bytes message_ref"],
+  ],
+  "Unsettled": [
+    [1, "repeated HubLeft left"],
+    [2, "repeated SettlingChannel channels"],
+    [3, "repeated Signed lost"],
+    [4, "repeated Signed lost_before"],
+    [5, "repeated GoneMessage gone"],
+    [6, "repeated GoneMessage to_delete"],
+    [7, "repeated SentAgain sent_again"],
+    [8, "repeated FailoverEnd ended"],
+    [9, "repeated Signed lost_carried"],
+    [11, "repeated bytes told"],
+    [12, "repeated Signed left_open"],
+    [13, "repeated GoneMessage still_there"],
+    [14, "repeated Signed for_rights"],
+  ],
+};
 
 function stripComments(text) {
   return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
 }
 
-function clientStateFields(proto) {
-  const clean = stripComments(proto);
-  const start = /\bmessage\s+ClientState\s*\{/.exec(clean);
-  if (!start) throw new Error("client.proto has no message ClientState");
-  let depth = 1;
-  let i = start.index + start[0].length;
-  const bodyStart = i;
-  for (; i < clean.length && depth > 0; i++) {
-    if (clean[i] === "{") depth++;
-    else if (clean[i] === "}") depth--;
+function matchingBrace(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}" && --depth === 0) return i;
   }
-  if (depth !== 0) throw new Error("client.proto: unterminated ClientState message");
-  const body = clean.slice(bodyStart, i - 1);
-  const fields = [];
-  const field = /^\s*(optional|repeated)?\s*([A-Za-z_][\w.]*)\s+([A-Za-z_]\w*)\s*=\s*(\d+)\s*;/gm;
-  for (const match of body.matchAll(field)) {
-    const label = match[1] ?? "singular";
-    fields.push({ number: Number(match[4]), signature: `${label} ${match[2]} ${match[3]}` });
-  }
-  const numbers = new Set();
-  const names = new Set();
-  for (const f of fields) {
-    if (numbers.has(f.number)) throw new Error(`client.proto: duplicate ClientState field number ${f.number}`);
-    if (names.has(f.signature.split(" ").at(-1))) throw new Error(`client.proto: duplicate ClientState field name in "${f.signature}"`);
-    numbers.add(f.number);
-    names.add(f.signature.split(" ").at(-1));
-  }
-  return fields.sort((a, b) => a.number - b.number);
+  return -1;
 }
 
-const actual = clientStateFields(readFileSync(PROTO, "utf8"));
-const actualByNumber = new Map(actual.map((f) => [f.number, f]));
-const pinnedByNumber = new Map(PINNED.map(([number, signature]) => [number, signature]));
+function savedMessages(proto) {
+  const clean = stripComments(proto);
+  const messages = new Map();
+  const marker = /\bmessage\s+([A-Za-z_]\w*)\s*\{/g;
+  for (const start of clean.matchAll(marker)) {
+    const open = clean.indexOf("{", start.index);
+    const close = matchingBrace(clean, open);
+    if (close < 0) throw new Error(`client.proto: unterminated message ${start[1]}`);
+    const body = clean.slice(open + 1, close);
+    const fields = [];
+    // optional/repeated or a map<K, V> type, then type, name, number and
+    // optional [options]; whitespace is tolerated anywhere around them.
+    const field = /^\s*(?:(optional|repeated)\s+)?(map\s*<[^>]+>|[A-Za-z_][\w.]*)\s+([A-Za-z_]\w*)\s*=\s*(\d+)\s*(?:\[[^\]]*\])?\s*;/gm;
+    for (const match of body.matchAll(field)) {
+      let label = match[1] ?? "singular";
+      let type = match[2];
+      if (type.startsWith("map")) {
+        label = "map";
+        type = type.replace(/\s+/g, "").replace(",", ", ");
+      }
+      fields.push({ number: Number(match[4]), signature: `${label} ${type} ${match[3]}` });
+    }
+    if (!fields.length) throw new Error(`client.proto: message ${start[1]} has no readable fields`);
+    const numbers = new Set();
+    const names = new Set();
+    for (const f of fields) {
+      if (numbers.has(f.number)) throw new Error(`client.proto: duplicate ${start[1]} field number ${f.number}`);
+      const name = f.signature.split(" ").at(-1);
+      if (names.has(name)) throw new Error(`client.proto: duplicate ${start[1]} field name "${name}"`);
+      numbers.add(f.number);
+      names.add(name);
+    }
+    fields.sort((a, b) => a.number - b.number);
+    messages.set(start[1], fields);
+  }
+  return messages;
+}
+
+const actual = savedMessages(readFileSync(PROTO, "utf8"));
+const expected = new Map(Object.entries(PINNED).map(([name, fields]) => [name, fields.map(([number, signature]) => ({ number, signature }))]));
 const changes = [];
-for (const f of actual) {
-  const pinned = pinnedByNumber.get(f.number);
-  if (pinned === undefined) changes.push(`  added field ${f.number}: ${f.signature}`);
-  else if (pinned !== f.signature) changes.push(`  changed field ${f.number}: ${pinned} -> ${f.signature}`);
+for (const [name, fields] of actual) {
+  const pinned = expected.get(name);
+  if (!pinned) {
+    changes.push(`  added message ${name}: ${fields.length} field(s)`);
+    continue;
+  }
+  const byNumber = new Map(pinned.map((f) => [f.number, f]));
+  const actualNumbers = new Set();
+  for (const f of fields) {
+    actualNumbers.add(f.number);
+    const p = byNumber.get(f.number);
+    if (!p) changes.push(`  ${name}: added field ${f.number}: ${f.signature}`);
+    else if (p.signature !== f.signature) changes.push(`  ${name}: changed field ${f.number}: ${p.signature} -> ${f.signature}`);
+  }
+  for (const p of pinned) if (!actualNumbers.has(p.number)) changes.push(`  ${name}: removed field ${p.number}: ${p.signature}`);
 }
-for (const [number, signature] of PINNED) {
-  if (!actualByNumber.has(number)) changes.push(`  removed field ${number}: ${signature}`);
-}
+for (const name of expected.keys()) if (!actual.has(name)) changes.push(`  removed message ${name}`);
+
 if (changes.length) {
-  console.error(`ClientState changed from its pinned shared snapshot:\n${changes.join("\n")}`);
+  console.error(`Saved client state changed from its pinned snapshot:\n${changes.join("\n")}`);
   console.error("Keep new state in the module that owns it (and its own saved message), not in this large shared object.");
   console.error("If this compatible saved-state addition is truly required, update PINNED in scripts/client-state.mjs deliberately.");
   process.exit(1);
 }
-console.log(`ClientState matches the pinned shared snapshot (${actual.length} fields).`);
+const fields = [...actual.values()].reduce((n, f) => n + f.length, 0);
+console.log(`ClientState and its ${actual.size - 1} nested saved messages match the pinned snapshot (${fields} fields, ${actual.get("ClientState").length} in ClientState).`);
