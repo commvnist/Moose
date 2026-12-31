@@ -6094,8 +6094,8 @@ mod tests {
     /// takes nobody along who knows it.
     #[test]
     fn a_failover_by_somebody_removed_wins_against_no_log_that_says_so() {
-        let mut e = crate::tests::engine();
-        let bob_engine = crate::tests::engine();
+        let mut e = crate::engine::tests::engine();
+        let bob_engine = crate::engine::tests::engine();
         let bob = bob_engine.keys();
         let by = SigningKey::from_seed(&e.keys().identity.to_seed());
         let now = 1_700_000_000;
@@ -6719,7 +6719,7 @@ mod tests {
             restarts(&mut r);
             assert_eq!(seen(&r.e, &key), here, "{what:?}");
             // One who comes only now, and reads the same.
-            let mut late = r.beside(crate::tests::engine());
+            let mut late = r.beside(crate::engine::tests::engine());
             late.e.set_community(r.e.community().cloned());
             reads(&mut late.e, &key, &says(&ada, 1, &key));
             assert_eq!(seen(&late.e, &key), newcomer, "{what:?}");

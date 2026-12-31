@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, ErrorCode, Signed};
 
+use crate::engine::tests::member;
 use crate::messages::moderation;
-use crate::tests::member;
 use crate::{Candidate, ClientError, Pending, Reply, Request, call, taken_over};
 
 /// Adding a variant of `Pending` fails to compile here, and then the test

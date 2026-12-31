@@ -1233,7 +1233,7 @@ mod tests {
 
     /// Somebody new, with a device.
     fn comes_in(r: &mut Place) -> Engine {
-        let (by, new) = (r.owner_key(), crate::tests::engine());
+        let (by, new) = (r.owner_key(), crate::engine::tests::engine());
         let code = new.identity().to_vec();
         let invite = pb::CreateInvite {
             code_hash: moose_core::community::invite_code_hash(&code).to_vec(),

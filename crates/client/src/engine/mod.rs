@@ -15,6 +15,8 @@ mod sign_in;
 mod slots;
 #[cfg(test)]
 mod test_access;
+#[cfg(test)]
+pub(crate) mod tests;
 
 use crate::*;
 

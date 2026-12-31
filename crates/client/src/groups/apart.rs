@@ -1076,7 +1076,7 @@ mod tests {
     #[test]
     fn a_group_from_before_an_update_is_where_it_stands() {
         assert_eq!(Stays::default().saved(1, &BTreeSet::new()), None);
-        let mut e = crate::tests::engine();
+        let mut e = crate::engine::tests::engine();
         let head = moose_e2ee::encryption::Head {
             sequence: 4,
             hash: [0; 32],

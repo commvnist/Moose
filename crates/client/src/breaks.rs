@@ -16,9 +16,9 @@ use moose_proto::v1::event::Event as E;
 use moose_proto::v1::server_frame::Frame;
 use moose_proto::v1::{self as pb, ErrorCode};
 
+use crate::engine::tests::engine;
 use crate::names::names_keys::Read;
 use crate::random_below;
-use crate::tests::engine;
 use crate::{Assignment, Engine, Event, GroupMode, Reply, Request};
 
 /// A frame's way to the server or back.

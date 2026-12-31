@@ -1110,8 +1110,8 @@ mod tests {
 
     use super::*;
     use crate::Engine;
+    use crate::engine::tests::{T0, engine};
     use crate::names::names_keys::Read;
-    use crate::tests::{T0, engine};
     use crate::{Frame, Reply};
 
     impl Engine {

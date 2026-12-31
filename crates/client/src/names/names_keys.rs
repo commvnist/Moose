@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use moose_core::community::{invite_code_hash, open_entry, sign_entry_with};
 use moose_core::encryption::Head;
 
+use crate::engine::tests::engine;
 use crate::names::telling;
-use crate::tests::engine;
 use crate::*;
 use moose_core::names::{self, NamesKey, NamesKeys};
 
@@ -28,7 +28,7 @@ impl Read {
     }
 
     pub(crate) fn owned_with(recovery: &moose_core::identity::RecoveryKey) -> Self {
-        let e = crate::tests::engine_of(recovery);
+        let e = crate::engine::tests::engine_of(recovery);
         let owner = SigningKey::from_seed(&e.keys().identity.to_seed());
         Self::of(e, owner)
     }

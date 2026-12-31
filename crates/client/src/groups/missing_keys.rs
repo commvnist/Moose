@@ -810,7 +810,7 @@ impl Groups {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::engine;
+    use crate::engine::tests::engine;
     use moose_e2ee::encryption::{Head, HeldKey, MAX_KEYRING_KEYS};
 
     /// A message lies further back than one answer reaches from where this

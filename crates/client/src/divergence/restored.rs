@@ -639,7 +639,7 @@ mod tests {
     use super::*;
     use crate::Engine;
     use crate::OutAt;
-    use crate::tests::{T0, engine};
+    use crate::engine::tests::{T0, engine};
 
     #[test]
     fn a_restore_is_over_once_nothing_is_left_to_wait_for() {
