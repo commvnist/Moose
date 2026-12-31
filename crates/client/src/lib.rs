@@ -1788,12 +1788,7 @@ pub struct Engine {
     keep: Keep,
     /// The texts queued, and those done with, since [`Engine::take_queued`].
     queued: Vec<pb::QueuedSince>,
-    /// Members with a device connected, as the server last said.
-    online: BTreeSet<PublicKey>,
-    /// Who is online was asked on this connection.
-    presence_asked: bool,
-    /// The server answered that on this connection: `online` is known.
-    presence_known: bool,
+    online: presence::Online,
     moderation: moderation::Moderation,
     /// The outbox: sealed sending, token renewal, and slow mode.
     outbox: outbox::Outbox,
@@ -1895,9 +1890,7 @@ impl Engine {
             names: Default::default(),
             keep: Keep::default(),
             queued: Vec::new(),
-            online: BTreeSet::new(),
-            presence_asked: false,
-            presence_known: false,
+            online: Default::default(),
             moderation: Default::default(),
             outbox: Default::default(),
             log: Vec::new(),
@@ -2653,7 +2646,7 @@ impl Engine {
 
     /// Members with a device connected now.
     pub fn online(&self) -> &BTreeSet<PublicKey> {
-        &self.online
+        &self.online.members
     }
 
     /// The text channels this identity may view, by position then id, with
@@ -2725,10 +2718,10 @@ impl Engine {
         self.set_signed_in(false);
         self.names_disconnected();
         self.clear_door();
-        self.online.clear();
+        self.online.members.clear();
         self.calls.voice_disconnected();
-        self.presence_asked = false;
-        self.presence_known = false;
+        self.online.asked = false;
+        self.online.known = false;
         self.moderation.disconnected();
         self.sealing_disconnected();
         self.set_submitting(false);
@@ -5269,8 +5262,8 @@ impl Engine {
             self.ask_posts();
         }
         self.names_caught_up(unnamed);
-        if !self.presence_asked && self.signed_in() {
-            self.presence_asked = true;
+        if !self.online.asked && self.signed_in() {
+            self.online.asked = true;
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
             self.request(Pending::Voice, Request::GetVoice(pb::GetVoice {}));
         }
@@ -6002,9 +5995,9 @@ impl Engine {
             Some(E::Presence(p)) => {
                 if let Ok(who) = PublicKey::from_bytes(&p.identity) {
                     let changed = if p.online {
-                        self.online.insert(who)
+                        self.online.members.insert(who)
                     } else {
-                        self.online.remove(&who)
+                        self.online.members.remove(&who)
                     };
                     if changed {
                         if p.online {
@@ -9675,11 +9668,11 @@ impl Engine {
     }
 
     pub(crate) fn online_mut(&mut self) -> &mut BTreeSet<PublicKey> {
-        &mut self.online
+        &mut self.online.members
     }
 
     pub(crate) fn set_online(&mut self, online: BTreeSet<PublicKey>) {
-        self.online = online;
+        self.online.members = online;
     }
 
     pub(crate) fn group_names(&self) -> &GroupNames {
@@ -9767,7 +9760,7 @@ impl Engine {
     }
 
     pub(crate) fn set_presence_known(&mut self, known: bool) {
-        self.presence_known = known;
+        self.online.known = known;
     }
 
     pub(crate) fn posts_at(&self) -> Option<u64> {

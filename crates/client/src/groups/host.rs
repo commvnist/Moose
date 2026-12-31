@@ -313,11 +313,11 @@ impl<'a> GroupsView<'a> {
     }
 
     pub(super) fn online(&self) -> &BTreeSet<PublicKey> {
-        &self.0.online
+        &self.0.online.members
     }
 
     pub(super) fn presence_known(&self) -> bool {
-        self.0.presence_known
+        self.0.online.known
     }
 
     pub(super) fn packages_dated(&self) -> Option<(u64, u64)> {

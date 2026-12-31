@@ -93,6 +93,17 @@ struct Row {
     opened: Option<Status>,
 }
 
+/// Who is online, as far as this connection knows.
+#[derive(Default)]
+pub(crate) struct Online {
+    /// Members with a device connected, as the server last said.
+    pub(crate) members: BTreeSet<PublicKey>,
+    /// Who is online was asked on this connection.
+    pub(crate) asked: bool,
+    /// The server answered that on this connection: `online` is known.
+    pub(crate) known: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct Statuses {
     /// The app shows and sets statuses ([`Engine::use_statuses`]).
