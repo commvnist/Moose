@@ -14,6 +14,8 @@
 mod breaks;
 mod call;
 mod divergence;
+mod engine;
+pub use engine::Engine;
 mod group_names;
 use group_names::{GroupNames, RETRY_MAX_MS as NAMES_RETRY_MAX_MS};
 mod groups;
@@ -1711,68 +1713,6 @@ pub(crate) type Channel = messages::channel::ChannelMessages;
 pub(crate) type ChannelKeys = groups::ChannelKeys;
 pub(crate) use messages::{FirstOpening, first_opening};
 
-/// What signing in waits for where the server forms its groups the other way
-/// now ([`Engine::settle_before_switch`]).
-pub struct Engine {
-    keys: Keys,
-    device: Device,
-    /// The calls this device is in, of which nothing reaches saved state.
-    calls: call::Calls,
-    /// Sign-in, the server and space followed, and replica/relay state.
-    session: session::Session,
-    /// What to do when two records of the log disagree.
-    divergence: divergence::Divergence,
-    /// Names keys and what members are called.
-    names: names::Names,
-    /// What changed and what went out since [`Engine::take_keep`].
-    keep: Keep,
-    /// The texts queued, and those done with, since [`Engine::take_queued`].
-    queued: Vec<pb::QueuedSince>,
-    online: presence::Online,
-    moderation: moderation::Moderation,
-    /// The outbox: sealed sending, token renewal, and slow mode.
-    outbox: outbox::Outbox,
-    /// The log, entry `i` at sequence `i`, and its replay.
-    log: Vec<Signed>,
-    community: Option<Community>,
-    /// Each channel's readers, and what each entry changed in them, so a
-    /// commit's readers can be found for the head it names.
-    tracker: ReaderTracker,
-    /// Each text channel's group, as the log replays.
-    assignment: Assignment,
-    group_names: GroupNames,
-    /// Per-channel message state, and the openings a snapshot keeps.
-    messages: messages::Messages,
-    /// Requests: ids, queue and rate, retries, and changes awaiting answers.
-    requests: requests::Requests,
-    uploads: u64,
-    /// Devices whose key package request found none, or none that can be
-    /// used, with when (ms).
-    unclaimable: BTreeMap<PublicKey, Unclaimable>,
-    /// The channel the person looks at ([`Engine::set_open_channel`]).
-    open_channel: Option<Id>,
-    /// The log held, its head, and trust in it: catch-up, attestations, away.
-    history: history::History,
-    /// The round trips the member devices shared, to place the hub by.
-    measured: presence::Measured,
-    groups: groups::Groups,
-    statuses: Box<Statuses>,
-    /// Unix seconds, as last given: what is signed is dated by it, and what
-    /// others dated held against it.
-    now: u64,
-    /// What waits count in, ms: it runs with the clock given and never goes
-    /// back, as whatever waits would wait for as long as that did.
-    now_ms: u64,
-    /// How far that is ahead of the clock given, once that was set back.
-    set_back_ms: u64,
-    out: Vec<Vec<u8>>,
-    events: Vec<Event>,
-    /// An entry joined the log since [`Engine::take_log_moved`] last
-    /// answered: the app saves the engine then, so a reload while the
-    /// community's servers can't be reached finds the log it showed.
-    log_moved: bool,
-}
-
 /// Whether a home relays `request` to the hub, which refuses any other as
 /// one it can't read.
 fn goes_by_relay(request: &Request) -> bool {
@@ -1812,52 +1752,6 @@ fn goes_by_relay(request: &Request) -> bool {
 }
 
 impl Engine {
-    /// An engine for this device on `server_name` (the domain it connects
-    /// to), set to `intent`.
-    pub fn new(mut keys: Keys, server_name: &str, intent: Intent) -> Result<Self, ClientError> {
-        keys.renew_certificate();
-        let device = Device::new(
-            SigningKey::from_seed(&keys.device.to_seed()),
-            keys.certificate.clone(),
-        )?;
-        let (identity, device_key) = (keys.identity.public(), keys.device.public());
-        Ok(Self {
-            keys,
-            device,
-            calls: call::Calls::default(),
-            session: session::Session::new(server_name, intent),
-            divergence: Default::default(),
-            names: Default::default(),
-            keep: Keep::default(),
-            queued: Vec::new(),
-            online: Default::default(),
-            moderation: Default::default(),
-            outbox: Default::default(),
-            log: Vec::new(),
-            community: None,
-            // Readers matter only once this device is one: a device
-            // joining a long log skips the work before it is listed.
-            tracker: ReaderTracker::with_history().waiting_for(identity, device_key, 0),
-            assignment: Assignment::new(GroupMode::PerChannel),
-            group_names: GroupNames::default(),
-            messages: Default::default(),
-            requests: Default::default(),
-            uploads: 0,
-            unclaimable: BTreeMap::new(),
-            open_channel: None,
-            history: Default::default(),
-            measured: presence::Measured::default(),
-            groups: Default::default(),
-            statuses: Box::default(),
-            now: 0,
-            now_ms: 0,
-            set_back_ms: 0,
-            out: Vec::new(),
-            events: Vec::new(),
-            log_moved: false,
-        })
-    }
-
     // -- Placement ------------------------------------------------------------
 
     /// Whether this device is due to share its round trips at `now_ms`:
