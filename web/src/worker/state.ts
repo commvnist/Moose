@@ -1,9 +1,12 @@
-// The account as this device holds it, and its connections: what the worker
-// and its features all read. A `let` is set only through its setter. Nothing
-// runs as this loads.
+// The account as this device holds it, and its connections, with what looks
+// things up in them: what the worker and its features all read. A `let` is set
+// only through its setter. Nothing runs as this loads.
 
+import { domainOf, hostNaming, parseHost } from "../shared/links";
+import { present } from "../shared/standing";
 import type { History, Saved, Store } from "../shared/store";
-import type { Conn } from "./conn";
+import { anyDoorOf } from "../shared/ways";
+import type { Conn, Space } from "./conn";
 
 export let store: Store | null = null;
 export function setStore(to: Store | null) {
@@ -35,3 +38,100 @@ export const identityConns = new Map<string, Conn>();
 /// copy, asked for it or read while the hub can't be reached. By
 /// `memberConnKey`. Such a server sees the member key, never the identity.
 export const memberConns = new Map<string, Conn>();
+
+/// Conversations read from a copy a server keeps for the hub's network,
+/// by key: that server's host and the copy's space there.
+const readCopies = new Map<string, { host: string; space: string }>();
+
+export function noteReadCopy(key: string, at: { host: string; space: string }) {
+  readCopies.set(key, at);
+}
+
+export function forgetReadCopy(key: string) {
+  readCopies.delete(key);
+}
+
+export function memberConnKey(community: string, host: string): string {
+  return `${community} ${host}`;
+}
+
+/// The connection the conversations hosted on `host` use.
+export function spaceConn(host: string): Conn | undefined {
+  return identityConns.get(host) ?? conns.get(host);
+}
+
+/// Every connection: communities' and conversations'.
+export function allConns(): Conn[] {
+  return [...conns.values(), ...identityConns.values(), ...memberConns.values()];
+}
+
+/// The community whose member key `s`, a community's session, is reached
+/// under: its key; null for a conversation, or a community this account
+/// takes part in with its identity.
+export function keyedOf(s: Space): string | null {
+  return s.of !== null && conns.get(s.of)?.member === true ? s.of : null;
+}
+
+/// The connection `s` is reached on now, if it is open.
+export function connOf(s: Space): Conn | undefined {
+  const keyed = keyedOf(s);
+  if (keyed === null) return spaceConn(s.host);
+  if (keyed === s.host) return conns.get(keyed);
+  return memberConns.get(memberConnKey(keyed, s.host));
+}
+
+/// Whether `c` is the connection `s` uses at `c`'s server.
+export function serves(c: Conn, s: Space): boolean {
+  const keyed = keyedOf(s);
+  if (keyed === null) return c.via === null && spaceConn(c.host) === c;
+  return keyed === c.host ? conns.get(keyed) === c : c.via === keyed;
+}
+
+export function findSpace(key: string): Space | null {
+  // A community hosted at another server is kept by its tab's key.
+  if (!key.includes("/")) return conns.get(key)?.community ?? null;
+  const replica = saved?.spaces[key]?.replica;
+  const copy = readCopies.get(key);
+  return (
+    spaceConn(hostOf(key))?.spaces.get(key) ??
+    (replica && spaceConn(replica.host)?.spaces.get(key)) ??
+    (copy && spaceConn(copy.host)?.spaces.get(key)) ??
+    null
+  );
+}
+
+/// The host of conversation `key` now: the one its key names, or the one
+/// its log moved it to.
+export function hostOf(key: string): string {
+  return saved?.spaces[key]?.at?.host ?? key.slice(0, key.lastIndexOf("/"));
+}
+
+/// The id conversation `key` has at its host.
+export function spaceOf(key: string): string {
+  return saved?.spaces[key]?.at?.space ?? key.slice(key.lastIndexOf("/") + 1);
+}
+
+/// The host this app reaches server `domain` at: one it already uses for
+/// that server (a development server answers at a port), else the domain.
+/// A community key naming a community hosted there is no such host.
+export function hostFor(domain: string): string | null {
+  return hostNaming([...conns.keys(), ...Object.keys(saved?.servers ?? {})], domain) ?? parseHost(domain);
+}
+
+/// A host of `domain`'s that this device deals with anyway: a server in its
+/// list, or a private one whose door it has, of a friend or somebody it asked
+/// to be one. Null for one that others named, which would learn this device's
+/// network address from being asked anything.
+export function knownHost(domain: string): string | null {
+  const joined = hostNaming(conns.keys(), domain);
+  if (joined) return joined;
+  return anyDoorOf(domain) && (homeOfFriend(domain) || homeOfAsked(domain)) ? domain : null;
+}
+
+export function homeOfFriend(domain: string): boolean {
+  return present(saved?.friends ?? []).some((f) => domainOf(f.address) === domain);
+}
+
+export function homeOfAsked(domain: string): boolean {
+  return Object.values(saved?.asked ?? {}).some((a) => domainOf(a.address) === domain);
+}

@@ -246,7 +246,34 @@ import type {
 } from "./worker/conn";
 import { join } from "./worker/hub";
 import { b64, unb64 } from "./shared/bytes";
-import { conns, history, identityConns, memberConns, saved, setHistory, setSaved, setStore, store } from "./worker/state";
+import {
+  allConns,
+  connOf,
+  conns,
+  findSpace,
+  forgetReadCopy,
+  history,
+  homeOfFriend,
+  hostFor,
+  hostOf,
+  identityConns,
+  keyedOf,
+  knownHost,
+  memberConnKey,
+  memberConns,
+  noteReadCopy,
+  saved,
+  serves,
+  setHistory,
+  setSaved,
+  setStore,
+  spaceConn,
+  spaceOf,
+  store,
+} from "./worker/state";
+import { hubOf, onItsOwn, readOnly } from "./worker/conn";
+import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
+import { present } from "./shared/standing";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
 import { ViewsService } from "./worker/views";
@@ -693,9 +720,6 @@ function giveUpUnstoredOne(key: string, kept: KeptUnsent | KeptEdit) {
   keepUnsent(where, row, sent.request);
 }
 
-/// Conversations read from a copy a server keeps for the hub's network,
-/// by key: that server's host and the copy's space there.
-const readCopies = new Map<string, { host: string; space: string }>();
 /// Conversations whose copy is being looked for on the servers their log
 /// names to keep copies, by key: the server asked now, and those left.
 const seeking = new Map<string, { at: string; left: string[] }>();
@@ -1798,20 +1822,6 @@ function named(home: Conn, state: HostState): HostState {
   return { ...state, goesOnAt: state.goesOnAt.map((g) => ({ ...g, name: name(g.space) })) };
 }
 
-/// The connection the conversations hosted on `host` use.
-function spaceConn(host: string): Conn | undefined {
-  return identityConns.get(host) ?? conns.get(host);
-}
-
-function memberConnKey(community: string, host: string): string {
-  return `${community} ${host}`;
-}
-
-/// Every connection: communities' and conversations'.
-function allConns(): Conn[] {
-  return [...conns.values(), ...identityConns.values(), ...memberConns.values()];
-}
-
 /// Every conversation open here.
 function allSpaces(): Space[] {
   return allConns().flatMap((c) => [...c.spaces.values()]);
@@ -1821,13 +1831,6 @@ function allSpaces(): Space[] {
 /// for conversations only, or for another community's member key.
 function keptOf(c: Conn): SavedServer | undefined {
   return identityConns.get(c.host) === c || c.via !== null ? undefined : saved?.servers[c.host];
-}
-
-/// The community whose member key `s`, a community's session, is reached
-/// under: its key; null for a conversation, or a community this account
-/// takes part in with its identity.
-function keyedOf(s: Space): string | null {
-  return s.of !== null && conns.get(s.of)?.member === true ? s.of : null;
 }
 
 /// The connection `s` uses at `host`: for a community known by a member
@@ -1844,21 +1847,6 @@ function connAt(s: Space, host: string): Conn {
     return c;
   }
   return memberConnFor(keyed, host);
-}
-
-/// The connection `s` is reached on now, if it is open.
-function connOf(s: Space): Conn | undefined {
-  const keyed = keyedOf(s);
-  if (keyed === null) return spaceConn(s.host);
-  if (keyed === s.host) return conns.get(keyed);
-  return memberConns.get(memberConnKey(keyed, s.host));
-}
-
-/// Whether `c` is the connection `s` uses at `c`'s server.
-function serves(c: Conn, s: Space): boolean {
-  const keyed = keyedOf(s);
-  if (keyed === null) return c.via === null && spaceConn(c.host) === c;
-  return keyed === c.host ? conns.get(keyed) === c : c.via === keyed;
 }
 
 /// The member key this account takes part in `host`'s community under, by
@@ -2596,10 +2584,6 @@ function callEvent(where: string, event: EngineEvent): boolean {
 
 // -- Choosing a call's server -------------------------------------------------
 
-/// Round trips timed per server; the median counts.
-const PROBES = 5;
-/// The whole of a server's card and probes, and a ticket's redeem.
-const CALL_SERVER_TIMEOUT_MS = 3_000;
 /// How much nearer another server must be than the conversation's host
 /// for the call to go there: within it, the host serves as before.
 const CALL_SERVER_MARGIN_MS = 10;
@@ -2607,34 +2591,6 @@ const CALL_SERVER_MARGIN_MS = 10;
 /// Calls whose ticket was refused once and were asked for again at their
 /// host, by `where#channel`.
 const callRetried = new Set<string>();
-
-/// What a server's card says it does for others, and the median of
-/// `PROBES` round trips to it, timed after reading the card over the same
-/// connection; null when it doesn't answer within the time allowed.
-async function timeServer(
-  origin: string,
-  domain: string,
-): Promise<{ ms: number; calls: boolean; members: boolean; card: Uint8Array } | null> {
-  const signal = AbortSignal.timeout(CALL_SERVER_TIMEOUT_MS);
-  try {
-    const response = await fetch(`${origin}/.well-known/moose/server`, { signal });
-    if (!response.ok) return null;
-    const card = new Uint8Array(await response.arrayBuffer());
-    const read = JSON.parse(server_card(card)) as { domain: string; calls: boolean; members: boolean };
-    if (read.domain !== domain) return null;
-    const times: number[] = [];
-    for (let i = 0; i < PROBES; i++) {
-      const start = performance.now();
-      const probe = await fetch(`${origin}/v1/probe`, { cache: "no-store", signal });
-      if (probe.status !== 204) return null;
-      times.push(performance.now() - start);
-    }
-    times.sort((a, b) => a - b);
-    return { ms: times[Math.floor(times.length / 2)], calls: read.calls, members: read.members, card };
-  } catch {
-    return null;
-  }
-}
 
 /// As `timeServer`, null too when the server doesn't run calls for
 /// others.
@@ -5868,7 +5824,7 @@ function followCommunity(c: Conn, domain: string, space: string) {
   c.moveSigned = null;
   if (s) {
     // Read from a copy, it follows a failover to that copy, now the hub.
-    readCopies.delete(s.key);
+    forgetReadCopy(s.key);
     s.reading = null;
     const from = connOf(s);
     from?.spaces.delete(s.key);
@@ -5928,7 +5884,7 @@ function giveWayCommunity(c: Conn, domain: string, space: string) {
   if (s) {
     // Kept from `stopCommunity`, which frees the session it stops.
     s.session = null;
-    readCopies.delete(s.key);
+    forgetReadCopy(s.key);
   }
   if (host === c.host && space === "0") {
     delete kept.at;
@@ -7747,19 +7703,6 @@ function spaceKey(host: string, space: string): string {
   return `${host}/${space}`;
 }
 
-function findSpace(key: string): Space | null {
-  // A community hosted at another server is kept by its tab's key.
-  if (!key.includes("/")) return conns.get(key)?.community ?? null;
-  const replica = saved?.spaces[key]?.replica;
-  const copy = readCopies.get(key);
-  return (
-    spaceConn(hostOf(key))?.spaces.get(key) ??
-    (replica && spaceConn(replica.host)?.spaces.get(key)) ??
-    (copy && spaceConn(copy.host)?.spaces.get(key)) ??
-    null
-  );
-}
-
 /// Starts the session of conversation `key` from what this device keeps.
 function openSpace(key: string) {
   if (!saved || findSpace(key)) return;
@@ -8705,10 +8648,6 @@ function hexOf(identity: string): string {
   return [...unb64(identity)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function present<T extends { addedAt: number; removedAt?: number }>(list: T[]): T[] {
-  return list.filter((e) => e.addedAt > (e.removedAt ?? 0));
-}
-
 /// Adds (or updates) the conversation `entry` in the shared list.
 function listConversation(entry: Omit<ConversationEntry, "addedAt" | "removedAt">) {
   if (!saved) return;
@@ -9173,24 +9112,6 @@ async function account(method: string, path: string, body?: unknown, headers: Re
     throw new Problem(`Your account moved to ${moved.address}. Sign in there to keep using it on this device.`);
   }
   return authed(token, method, path, body, headers);
-}
-
-/// A host of `domain`'s that this device deals with anyway: a server in its
-/// list, or a private one whose door it has, of a friend or somebody it asked
-/// to be one. Null for one that others named, which would learn this device's
-/// network address from being asked anything.
-function knownHost(domain: string): string | null {
-  const joined = hostNaming(conns.keys(), domain);
-  if (joined) return joined;
-  return anyDoorOf(domain) && (homeOfFriend(domain) || homeOfAsked(domain)) ? domain : null;
-}
-
-function homeOfFriend(domain: string): boolean {
-  return present(saved?.friends ?? []).some((f) => domainOf(f.address) === domain);
-}
-
-function homeOfAsked(domain: string): boolean {
-  return Object.values(saved?.asked ?? {}).some((a) => domainOf(a.address) === domain);
 }
 
 /// Reads under way through the home, and those waiting for a place: a
@@ -10264,13 +10185,6 @@ function otherHomes(s: Space): string[] {
   return [...new Set(homes)].sort();
 }
 
-/// The host this app reaches server `domain` at: one it already uses for
-/// that server (a development server answers at a port), else the domain.
-/// A community key naming a community hosted there is no such host.
-function hostFor(domain: string): string | null {
-  return hostNaming([...conns.keys(), ...Object.keys(saved?.servers ?? {})], domain) ?? parseHost(domain);
-}
-
 /// Follows conversation `s`, whose log names `domain` as its hub now, as
 /// `space` there: its session goes to that server's connection, its key
 /// stays.
@@ -10632,17 +10546,6 @@ async function placeConversation(c: Conn, s: Space, time: (domain: string) => Re
 
 setInterval(() => void placeConversations(), PLACEMENT_TICK_MS);
 
-/// The host of conversation `key` now: the one its key names, or the one
-/// its log moved it to.
-function hostOf(key: string): string {
-  return saved?.spaces[key]?.at?.host ?? key.slice(0, key.lastIndexOf("/"));
-}
-
-/// The id conversation `key` has at its host.
-function spaceOf(key: string): string {
-  return saved?.spaces[key]?.at?.space ?? key.slice(key.lastIndexOf("/") + 1);
-}
-
 // -- Replicas on members' homes -----------------------------------------------------
 
 /// How often this account's home is asked again to keep a conversation's
@@ -10935,13 +10838,6 @@ function readCommunityFromCopy(c: Conn) {
   seekCopy(c.community!);
 }
 
-/// Whether `s` is `c`'s own community, handed over to be read from a copy
-/// (`readCommunityFromCopy`) with none read yet. Its session signs in by
-/// itself, so it can do nothing on `c`, which is signed in already.
-function onItsOwn(c: Conn, s: Space): boolean {
-  return c.community === s && s.host === c.host && s.space === "0";
-}
-
 /// `c` is reached again while its community was read from a copy, or one
 /// was looked for: its session goes back to `c`, signing in there as
 /// before.
@@ -11108,7 +11004,7 @@ function copyAnswered(c: Conn, event: Extract<EngineEvent, { type: "replicaProgr
   const hub = connOf(s);
   if (event.type === "replicaProgress" && event.stage === "ready" && hub && !hub.signedIn) {
     seeking.delete(key);
-    readCopies.set(key, { host: c.host, space: event.to });
+    noteReadCopy(key, { host: c.host, space: event.to });
     readFrom(hub, s, { host: c.host, space: event.to });
   } else if (hub && !hub.signedIn) {
     nextCopy(key, sought.left);
@@ -11131,7 +11027,7 @@ function backToHub(hub: Conn) {
     for (const s of [...c.spaces.values()]) {
       if (s.reading?.host !== hub.host || s.relayed || !serves(hub, s) || !s.session?.back_to_hub()) continue;
       c.spaces.delete(s.key);
-      readCopies.delete(s.key);
+      forgetReadCopy(s.key);
       s.host = s.reading.host;
       s.space = s.reading.space;
       s.reading = null;
@@ -11154,17 +11050,6 @@ function backToHub(hub: Conn) {
 
 /// How long after relaying a conversation failed it is tried again.
 const RELAY_AGAIN_MS = 10 * 60 * 1000;
-
-/// Where conversation `s`'s hub is: the server and space of its
-/// connection, unless it is read from or relayed through the home.
-function hubOf(s: Space): { host: string; space: string } {
-  return s.reading ?? { host: s.host, space: s.space };
-}
-
-/// Whether conversation `s` is read from a replica, and sends nothing.
-function readOnly(s: Space): boolean {
-  return s.reading !== null && !s.relayed;
-}
 
 /// Reaches conversation `s` through this account's home, which keeps its
 /// replica, rather than at its hub: unless the device keeps a connection

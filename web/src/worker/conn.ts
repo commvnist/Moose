@@ -1,5 +1,6 @@
 // The shapes the worker and its services share: a connection, a conversation,
-// what keeps their messages, and what an engine tells of them. Types only.
+// what keeps their messages, and what an engine tells of them. Types, and what
+// can be told from them alone.
 
 import type {
   CallEvent,
@@ -428,3 +429,21 @@ export type ArrivedMessage = Omit<ChatMessage, "firstSentAt" | "attachments" | "
   edit: NonNullable<ChatMessage["edit"]> | null;
   deletion: NonNullable<ChatMessage["deletion"]> | null;
 };
+
+/// Where conversation `s`'s hub is: the server and space of its
+/// connection, unless it is read from or relayed through the home.
+export function hubOf(s: Space): { host: string; space: string } {
+  return s.reading ?? { host: s.host, space: s.space };
+}
+
+/// Whether conversation `s` is read from a replica, and sends nothing.
+export function readOnly(s: Space): boolean {
+  return s.reading !== null && !s.relayed;
+}
+
+/// Whether `s` is `c`'s own community, handed over to be read from a copy
+/// (`readCommunityFromCopy`) with none read yet. Its session signs in by
+/// itself, so it can do nothing on `c`, which is signed in already.
+export function onItsOwn(c: Conn, s: Space): boolean {
+  return c.community === s && s.host === c.host && s.space === "0";
+}
