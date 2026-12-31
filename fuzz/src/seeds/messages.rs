@@ -138,6 +138,7 @@ pub fn messages() -> Seeds {
     let newest: Signed = start(COMMUNITY).entries.last().expect("a log").clone();
     let carrying = sealed(pb::SealedBody {
         content: Some(text("hello")),
+        key_commitment: vec![1],
         gossip: Some(newest),
         names_key: vec![5; 32],
         newest_names_key: vec![7; 32],

@@ -351,7 +351,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     (
         "engine",
         "changed",
-        &["CommitAccepted", "CommitLease", "told CommunityChanged"],
+        &["CommitAccepted", "told CommunityChanged"],
     ),
     ("engine", "refused", &["told Failed"]),
     (
@@ -386,7 +386,6 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
             "changed Ready",
             "door",
             "told Restored",
-            "told Message",
         ],
     ),
     (
@@ -402,7 +401,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     (
         "engine",
         "changed on the way",
-        &["Welcome", "changed Commits"],
+        &["Welcome", "changed Statuses"],
     ),
     (
         "engine",
@@ -444,11 +443,7 @@ pub const REACHES: &[(&str, &str, &[&str])] = &[
     ),
     ("engine_lies", "unnamed", &["report shown"]),
     ("engine_lies", "keys wanted", &["MessageAccepted"]),
-    (
-        "engine_lies",
-        "never added",
-        &["CommitLease", "CommitAccepted"],
-    ),
+    ("engine_lies", "never added", &["CommitAccepted"]),
     ("engine_lies", "last numbers", &["changed Ready"]),
     ("engine_lies", "none kept", &["changed Statuses"]),
     ("engine_lies", "unfit status", &[]),
