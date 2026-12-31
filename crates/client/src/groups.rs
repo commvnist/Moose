@@ -4,10 +4,11 @@
 //! The group state is private here: the openings judged from the log, the
 //! keys told to the whole channel, the answers given to keyring requests, and
 //! each channel's place in its group, what it lacks and what it waits for.
-//! The engine reaches it through its own methods, and this module reaches the
-//! engine only through [`host::GroupsHost`], which gives the inputs the logic
-//! reads and the effects it asks for, and [`host::GroupsView`] where it only
-//! reads.
+//! The engine reaches it through its own methods, and the groups logic reads
+//! and changes engine state through [`host::GroupsHost`] (which gives the
+//! inputs it reads and the effects it asks for) and [`host::GroupsView`] where
+//! it only reads. The `impl Engine` wrappers in this file still have full
+//! access to the engine's fields.
 
 use std::collections::BTreeSet;
 
@@ -230,9 +231,9 @@ impl ChannelGroups {
 }
 
 impl Engine {
-    // Groups work can enqueue requests and events. It does not pump them, so
-    // it cannot enter Groups while it is borrowed here; the app-facing calls
-    // that pump do so after it is put back.
+    // Groups work can enqueue requests and events. Some host callbacks swap
+    // the state back into the engine and call functions that enter Groups
+    // again, so never call this while Groups is already borrowed here.
     fn with_groups<T>(&mut self, f: impl FnOnce(&mut Groups, &mut GroupsHost<'_>) -> T) -> T {
         let mut groups = std::mem::take(&mut self.groups);
         let result = f(&mut groups, &mut GroupsHost::new(self));
@@ -304,8 +305,10 @@ impl Engine {
     }
 
     pub fn send_anyway(&mut self, channel: Id, mark: u64, now_ms: u64) {
-        self.with_groups(|groups, host| groups.send_anyway(host, channel, mark, now_ms));
-        self.pump();
+        let changed = self.with_groups(|groups, host| groups.send_anyway(host, channel, mark, now_ms));
+        if changed {
+            self.pump();
+        }
     }
 
     pub(crate) fn reads_history(&self, channel: Id) -> bool {

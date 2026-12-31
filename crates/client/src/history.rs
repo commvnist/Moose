@@ -7,16 +7,17 @@
 //! in charge is seen.
 //!
 //! The catch-up state, the attestations and the away answers are private
-//! here. The engine reaches them through its own methods, and this module
-//! reaches the engine only through [`host::HistoryHost`], which gives the
-//! inputs the logic reads and the effects it asks for, and
-//! [`host::HistoryView`] where it only reads.
+//! here. The engine reaches them through its own methods, and the history
+//! logic reads and changes engine state through [`host::HistoryHost`] (which
+//! gives the inputs it reads and the effects it asks for) and
+//! [`host::HistoryView`] where it only reads. The `impl Engine` wrappers in
+//! this file still have full access to the engine's fields.
 
 use moose_core::community::Id;
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request};
 
-use crate::Engine;
+use crate::{Engine, Outgoing};
 use catch_up::Gossip;
 use host::{HistoryHost, HistoryView};
 use trust::{Attestations, Away, AwayAnswers, InCharge};
@@ -24,6 +25,21 @@ use trust::{Attestations, Away, AwayAnswers, InCharge};
 pub(crate) mod catch_up;
 mod host;
 pub(crate) mod trust;
+
+/// Whether `next` is words the person wrote that wait for the person, or for
+/// somebody in charge while a channel is open against the rules or the owner
+/// is away: a deletion takes words away, an edit of a message deleted since
+/// says none, and the rest carries none. Shared by history's owner-away
+/// question and groups' outbox ordering so both keep one rule.
+pub(crate) fn text_waits_for_person(
+    next: &Outgoing,
+    opening: bool,
+    waits_for_owner: bool,
+    says_nothing: bool,
+) -> bool {
+    (opening || waits_for_owner)
+        && matches!(next, Outgoing::Text(text) if text.deletes.is_empty() && !says_nothing)
+}
 
 /// One engine's history: the log it is catching up with, what moderators
 /// attested, and the person's choices while nobody in charge was seen.
@@ -106,9 +122,9 @@ impl History {
 }
 
 impl Engine {
-    // History callbacks can enqueue requests and events. They do not pump or
-    // submit, so they cannot enter History while it is borrowed here; the
-    // app-facing calls that pump do so after it is put back.
+    // History callbacks can enqueue requests and events. Some host callbacks
+    // swap the state back into the engine and call functions that enter
+    // History again, so never call this while History is already borrowed.
     fn with_history<T>(&mut self, f: impl FnOnce(&mut History, &mut HistoryHost<'_>) -> T) -> T {
         let mut history = std::mem::take(&mut self.history);
         let result = f(&mut history, &mut HistoryHost::new(self));

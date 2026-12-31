@@ -611,14 +611,16 @@ impl History {
     fn holds_own(&self, view: &HistoryView<'_>, channel: Id) -> bool {
         let queued = view.channels().get(&channel).into_iter();
         let own = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.relay.is_none());
-        let waiting = |o: &Outgoing| match o {
-            Outgoing::Text(text) => text.deletes.is_empty() && !view.says_nothing(channel, text),
-            _ => false,
-        };
+        let opening = view.opening_exists(channel);
+        let away = self.waits_for_owner(view, channel);
         queued.flat_map(|ch| &ch.outbox).any(|o| {
             own(o)
-                && (view.opening_exists(channel) || self.waits_for_owner(view, channel))
-                && waiting(o)
+                && crate::history::text_waits_for_person(
+                    o,
+                    opening,
+                    away,
+                    matches!(o, Outgoing::Text(text) if view.says_nothing(channel, text)),
+                )
         })
     }
 

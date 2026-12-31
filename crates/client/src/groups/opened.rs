@@ -336,9 +336,12 @@ impl Groups {
         channel: Id,
         next: &Outgoing,
     ) -> bool {
-        (self.opening(channel).is_some() || view.waits_for_owner(channel))
-            && matches!(next, Outgoing::Text(text)
-                if text.deletes.is_empty() && !view.says_nothing(channel, text))
+        crate::history::text_waits_for_person(
+            next,
+            self.opening(channel).is_some(),
+            view.waits_for_owner(channel),
+            matches!(next, Outgoing::Text(text) if view.says_nothing(channel, text)),
+        )
     }
 
     /// Whether `next` waits for the person, or until it is known what a
@@ -424,15 +427,15 @@ impl Groups {
         channel: Id,
         mark: u64,
         now_ms: u64,
-    ) {
+    ) -> bool {
         host.set_time(self, now_ms);
         host.news();
         let Some(head) = host.community().map(|c| c.head_sequence) else {
-            return;
+            return false;
         };
         let asked = self.openings.open.get(&channel);
         if asked.is_none_or(|o| o.mark() != mark) {
-            return;
+            return false;
         }
         let opening = self.openings.open.remove(&channel).expect("as above");
         let accepted = self.openings.accepted.entry(channel).or_default();
@@ -442,6 +445,7 @@ impl Groups {
         host.keep(Keep::State);
         host.event(Event::CommunityChanged);
         host.sync_channel(self, channel);
+        true
     }
 }
 
@@ -457,6 +461,7 @@ pub(crate) mod tests {
     use super::*;
     const VIEW: Permissions = Permissions::VIEW_CHANNEL;
     use crate::names::names_keys::{Read, document_for};
+    use crate::{Pending, Request};
 
     fn sees(c: &Community, who: &PublicKey, channel: Id) -> bool {
         c.channel_permissions(who, channel, 0).contains(VIEW)
@@ -536,6 +541,26 @@ pub(crate) mod tests {
         r.write(&by, sight(channel, member(&mallory), false), None);
         r.write(&mallory, sight(channel, member(&mallory), true), None);
         assert!(r.e.opening(channel).is_some());
+    }
+
+    #[test]
+    fn a_stale_send_anyway_does_not_pump_queued_requests() {
+        let (mut r, _by, _mallory) = private();
+        let channel = r.channel;
+        let stale = r.e.opening(channel).unwrap().mark() ^ 1;
+        let now = r.e.now_ms();
+        let ask = Request::GetEntries(pb::GetEntries {
+            after: 5,
+            ..Default::default()
+        });
+        r.e.request(Pending::Entries, ask.clone());
+        r.e.send_anyway(channel, stale, now);
+        assert!(r.e.queued_requests().iter().any(|(_, _, q)| *q == ask));
+        assert!(!r.e.inflight_requests().values().any(|(_, q)| *q == ask));
+        let _ = r.e.take();
+        let valid = r.e.opening(channel).unwrap().mark();
+        r.e.send_anyway(channel, valid, now);
+        assert!(!r.e.queued_requests().iter().any(|(_, _, q)| *q == ask));
     }
 
     #[test]
