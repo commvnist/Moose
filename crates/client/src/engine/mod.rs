@@ -1,6 +1,8 @@
 //! The engine: the one place that holds every module of it and knows how
 //! they work together. Each file below holds one part of that.
 
+mod clock;
+
 use crate::*;
 
 /// What signing in waits for where the server forms its groups the other way
