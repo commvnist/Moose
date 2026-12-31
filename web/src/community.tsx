@@ -4,9 +4,9 @@
 
 import { useState, useSyncExternalStore } from "react";
 import type { Client } from "./client";
-import { P } from "./permissions";
+import { P } from "./shared/permissions";
 import { say, wordsOf } from "./ui/Notice";
-import type { Action, Community, Member, Role } from "./protocol";
+import type { Action, Community, Member, Role } from "./shared/protocol";
 
 export type { Community };
 

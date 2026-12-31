@@ -4,7 +4,7 @@
 
 import { useSyncExternalStore } from "react";
 import { smallUrl } from "./paint";
-import type { Profile } from "./protocol";
+import type { Profile } from "./shared/protocol";
 
 /// What the store reads profiles from: the client's notification of them.
 interface ProfileSource {

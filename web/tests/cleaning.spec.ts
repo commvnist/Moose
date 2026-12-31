@@ -2,8 +2,8 @@
 // workers that answer when the test says so.
 
 import { test, expect } from "@playwright/test";
-import { Cleanings, secondsFor, type CleanCall } from "../src/cleaning";
-import { MOST, Uncleanable } from "../src/hidden";
+import { Cleanings, secondsFor, type CleanCall } from "../src/shared/cleaning";
+import { MOST, Uncleanable } from "../src/shared/hidden";
 import { watchConsole } from "./console";
 
 watchConsole();

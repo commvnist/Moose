@@ -4,7 +4,7 @@
 import { useEffect, type ReactNode } from "react";
 import { backupAsked, hostLines, updateAsked, type HostLine } from "./hostLines";
 import { Setting } from "./ui/Setting";
-import type { HostState } from "./protocol";
+import type { HostState } from "./shared/protocol";
 import { client } from "./session";
 import { useRun } from "./settingsState";
 import { CopyButton, useCopy } from "./ui/Copy";

@@ -18,10 +18,10 @@ import {
   saysFull,
   setChecking,
   setStuck,
-} from "../disk";
-import type { Draft, Push } from "../protocol";
-import { NoRoom, StorageClosed, isFull, storageFailed, wasAborted, type History, type KeptUnsent } from "../store";
-import { freeUp, type KeyStoreAnswer, type KeyStoreCall } from "../keyStore";
+} from "../shared/disk";
+import type { Draft, Push } from "../shared/protocol";
+import { NoRoom, StorageClosed, isFull, storageFailed, wasAborted, type History, type KeptUnsent } from "../shared/store";
+import { freeUp, type KeyStoreAnswer, type KeyStoreCall } from "../shared/keyStore";
 import { Problem } from "../problem";
 
 /// This member's edits not taken yet (each with the tab whose engine sends

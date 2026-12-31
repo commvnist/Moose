@@ -5,9 +5,9 @@
 import { expect, test } from "@playwright/test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { Helpers, HELP_WAIT_MS, type ChosenEntry, type HelperEntry, type HelpersHost, type HelperTrouble, type HelpingEntry } from "../src/helpers";
-import { sharedHome } from "../src/majority";
-import type { FriendEntry } from "../src/store";
+import { Helpers, HELP_WAIT_MS, type ChosenEntry, type HelperEntry, type HelpersHost, type HelperTrouble, type HelpingEntry } from "../src/shared/helpers";
+import { sharedHome } from "../src/shared/majority";
+import type { FriendEntry } from "../src/shared/store";
 import { helper_answer, helper_pass, helper_set, helper_token, initSync, new_recovery_key, public_key_of } from "../src/wasm/moose_wasm.js";
 
 test.beforeAll(() => void initSync({ module: readFileSync(`${process.cwd()}/src/wasm/moose_wasm_bg.wasm`) }));

@@ -6,8 +6,8 @@
 // may be writing, where it isn't known who the member is.
 
 import type { ReactNode } from "react";
-import { doubtOf, isDoubted, shownName } from "./names";
-import type { Member, View } from "./protocol";
+import { doubtOf, isDoubted, shownName } from "./shared/names";
+import type { Member, View } from "./shared/protocol";
 
 type Community = NonNullable<View["community"]>;
 

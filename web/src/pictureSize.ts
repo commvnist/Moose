@@ -3,7 +3,7 @@
 // makes room for what the same fields say, so what lies here lies to it as
 // well: where a file says it more than once, the largest counts.
 
-import { says, viewOf } from "./bytes";
+import { says, viewOf } from "./shared/bytes";
 
 export interface PictureSize {
   type: "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif" | "image/bmp";

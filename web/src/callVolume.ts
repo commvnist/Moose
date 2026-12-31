@@ -3,7 +3,7 @@
 // person's voice at that volume.
 
 import { localSettings } from "./localSettings";
-import { CALL_VOLUMES } from "./storageNames";
+import { CALL_VOLUMES } from "./shared/storageNames";
 
 export interface PersonVolume {
   /// 0 to 2: silent to twice as loud.

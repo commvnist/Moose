@@ -25,7 +25,7 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
       await page.evaluate(async (path) => {
         const { Store, systemPinSecret, sha256 } = await import(path);
         // As the worker does as it starts: until told, the store waits 3 s.
-        const disk = "/src/disk.ts";
+        const disk = "/src/shared/disk.ts";
         const { setApp } = await import(disk);
         setApp(() => Promise.resolve(undefined), () => Promise.resolve("done"));
         const secret = new Uint8Array(32).fill(7);
@@ -123,7 +123,7 @@ const test = base.extend<{ tab: () => Promise<Page> }>({
         };
         const store = await Store.open();
         Object.assign(globalThis, { store, is });
-      }, "/src/store.ts");
+      }, "/src/shared/store.ts");
       return page;
     }),
 });
@@ -271,7 +271,7 @@ test("after a failover the new server's messages take the place of those its cop
       const written = async () => {
         while (history.unwritten().length > 0) await new Promise((r) => setTimeout(r, 20));
       };
-      const { sideOf } = await import("/src/store.ts" as string);
+      const { sideOf } = await import("/src/shared/store.ts" as string);
       const [one, two] = [sideOf(place, 10), sideOf(place, 20)];
       for (const m of old) history.keep(place, m);
       for (const m of first) history.keep(one, m);
@@ -551,7 +551,7 @@ test("messages that can't be deleted as an account goes can't be read any more, 
     const page = await tab();
     const found = await page.evaluate(
       async ([place, m, locked]) => {
-        const { Store, Leftover, isHeld } = await import("/src/store.ts" as string);
+        const { Store, Leftover, isHeld } = await import("/src/shared/store.ts" as string);
         const history = await store.openHistory(() => {});
         await store.save({ home: "here.example" }, []);
         if (locked) await is.lock(history);
@@ -586,7 +586,7 @@ test("messages that can't be deleted as an account goes can't be read any more, 
     expect(found).toEqual({ of: found.of, said: [true, true], reads: false, account: [], left: false, marks: 0 });
     // Whoever comes next stays, whatever is still marked to go.
     const next = await page.evaluate(async (of) => {
-      const { Store } = await import("/src/store.ts" as string);
+      const { Store } = await import("/src/shared/store.ts" as string);
       await store.begin();
       await store.save({ home: "next.example" }, []);
       await Store.finishLeaving(of);
@@ -602,7 +602,7 @@ test("messages that can't be deleted as an account goes can't be read any more, 
 test("a second handing over after one with new keys is stored too", async ({ tab }) => {
   const page = await tab();
   const said = await page.evaluate(async () => {
-    const { Store } = await import("/src/store.ts" as string);
+    const { Store } = await import("/src/shared/store.ts" as string);
     await store.save({ home: "first" }, []);
     for (const home of ["second", "third"]) {
       const marks = await Store.saveFor(store.handOver({ home }, [], undefined, true));
@@ -680,7 +680,7 @@ test("what waits for a history keeps the newest received within its bound, and r
     held.drop(place, 1, 39);
     for (let id = 40; id <= 42; id++) held.keep(place, big(id));
     return held.unwritten().map((each: any) => ("keep" in each ? each.keep.id : `-${each.drop}`));
-  }, "/src/store.ts");
+  }, "/src/shared/store.ts");
   // 4,000,000 characters hold 39 of these; the one deleted makes room for one.
   expect(left).toEqual([...Array.from({ length: 36 }, (_, i) => i + 3), "-39", 40, 41, 42]);
 });
@@ -1135,7 +1135,7 @@ test("a picture goes with its message, whichever way that goes, and those shown 
   const found = await page.evaluate(
     async ([place, make, timed, reply]) => {
       const { messages: history, holds, sweep } = globalThis as any;
-      const { FILES_LIMIT } = await import("/src/store.ts" as string);
+      const { FILES_LIMIT } = await import("/src/shared/store.ts" as string);
       const file = (id: number) => ({ blob: `b${id}`, readSecret: "s", key: "k", name: "p.png", type: "image/png", size: 3 });
       const has = async (at = history) => {
         const kept = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8, 9].map(async (id) => ((await at.file(place, 1, id, 0, `b${id}`)) ? id : 0)));
@@ -1256,7 +1256,7 @@ test("the key from before a lock is gone from the browser's files once they are 
   try {
     const first = await start();
     await first.page.evaluate(async (key) => {
-      const { Store } = await import("/src/store.ts" as string);
+      const { Store } = await import("/src/shared/store.ts" as string);
       const { subtle } = crypto;
       const made = await subtle.importKey("raw", Uint8Array.from(key), "AES-GCM", false, ["encrypt", "decrypt"]);
       const generate = subtle.generateKey;
@@ -1280,7 +1280,7 @@ test("the key from before a lock is gone from the browser's files once they are 
       const { context, page } = await start();
       kept.push(
         await page.evaluate(async () => {
-          const { Store } = await import("/src/store.ts" as string);
+          const { Store } = await import("/src/shared/store.ts" as string);
           const store = await Store.open();
           await store.unlock({ kind: "pin", secret: new Uint8Array(32).fill(7) }, true, null);
           const before = await store.hasTraces();
@@ -1304,7 +1304,7 @@ test("the key from before a lock is gone from the browser's files once they are 
 test("a lock that a version before set, or a key made anew under one, has the files rid of the key before too", async ({ tab }) => {
   const page = await tab();
   const found = await page.evaluate(async () => {
-    const { Store } = await import("/src/store.ts" as string);
+    const { Store } = await import("/src/shared/store.ts" as string);
     // What is written for it is not looked at here.
     const random = crypto.getRandomValues.bind(crypto);
     crypto.getRandomValues = ((bytes: Uint8Array) => (bytes.length < 60_000 ? random(bytes as any) : bytes)) as any;
@@ -1358,7 +1358,7 @@ test("a lock that a version before set, or a key made anew under one, has the fi
 test("an account that is written back with its key after a new sign-in isn't opened, and goes", async ({ tab }) => {
   const page = await tab();
   const found = await page.evaluate(async () => {
-    const { Store } = await import("/src/store.ts" as string);
+    const { Store } = await import("/src/shared/store.ts" as string);
     const account = (deviceSeed: string, token: string) => ({ servers: {}, identity: JSON.stringify({ deviceSeed }), token });
     await store.save(account("one", "signed out"), []);
     const [, was] = (await is.records("account")).find(([name]: [string]) => name === "account");
@@ -1545,7 +1545,7 @@ test("no way out of a device leaves the names its notifications show", async ({ 
   for (const way of ["forget", "finish"]) {
     const page = await tab();
     const left = await page.evaluate(async (way) => {
-      const { Store } = await import("/src/store.ts" as string);
+      const { Store } = await import("/src/shared/store.ts" as string);
       // As the service worker of an earlier release leaves it: open.
       const held = await new Promise<IDBDatabase>((resolve) => {
         const asked = indexedDB.open("moose-push", 1);
@@ -1673,8 +1673,8 @@ test("after the browser closed the storage nothing is opened until there is room
       (error: DOMException) => error.name,
     );
     // The other databases share that log.
-    const tries = "/src/moveTries.ts";
-    const own = "/src/store.ts";
+    const tries = "/src/shared/moveTries.ts";
+    const own = "/src/shared/store.ts";
     const others = await Promise.allSettled([import(own).then((m) => m.changePushNames(() => {})), import(tries).then((m) => m.moveTries())]);
     return [said, others.map((o) => o.status), g.opened];
   });
@@ -1691,8 +1691,8 @@ test("after the browser closed the storage nothing is opened until there is room
         const opened = [], open = indexedDB.open.bind(indexedDB);
         indexedDB.open = (name, version) => (opened.push(name), open(name, version));
         if (location.search === "?false") Cache.prototype.put = () => Promise.reject(new DOMException("Unexpected internal error.", "UnknownError"));
-        const { Store } = await import("/src/store.ts");
-        await import("/src/ways.ts");
+        const { Store } = await import("/src/shared/store.ts");
+        await import("/src/shared/ways.ts");
         const said = await Store.open().then(() => "opened", (error) => error.name);
         await new Promise((done) => setTimeout(done, 200));
         postMessage([said, [...new Set(opened)].sort()]);`,
@@ -1725,10 +1725,10 @@ test("where the desktop app has no room to keep the broken files a second time, 
       body: `
         const opened = [], open = indexedDB.open.bind(indexedDB), asked = [];
         indexedDB.open = (name, version) => (opened.push(name), open(name, version));
-        const { setApp } = await import("/src/disk.ts");
+        const { setApp } = await import("/src/shared/disk.ts");
         let full = true;
         setApp(async () => 5e9, async (when) => (asked.push(when), full ? "full" : "done"));
-        const { Store } = await import("/src/store.ts");
+        const { Store } = await import("/src/shared/store.ts");
         const start = () => Store.open().then(() => "opened", (error) => error.name);
         const first = [await start(), [...opened]];
         full = false;
@@ -1754,9 +1754,9 @@ test("what the desktop app can't look at yet waits for it, but not for room wher
       body: `
         const opened = [], open = indexedDB.open.bind(indexedDB), asked = [];
         indexedDB.open = (name, version) => (opened.push(name), open(name, version));
-        const { setApp } = await import("/src/disk.ts");
+        const { setApp } = await import("/src/shared/disk.ts");
         setApp(async () => 1e6, async (when) => (asked.push([when, opened.length]), asked.length < 3 ? "later" : "whole"));
-        const { Store } = await import("/src/store.ts");
+        const { Store } = await import("/src/shared/store.ts");
         const was = await Store.open().then((store) => store.written("me"), (error) => ({ drafts: { [error.name]: 0 } }));
         postMessage([asked, [...new Set(opened)], Object.keys(was.drafts)]);`,
     }),
@@ -1776,10 +1776,10 @@ test("what a page hit the full disk with is mended before the worker opens anyth
     route.fulfill({
       contentType: "text/javascript",
       body: `
-        const { setApp } = await import("/src/disk.ts");
+        const { setApp } = await import("/src/shared/disk.ts");
         const opened = [], open = indexedDB.open.bind(indexedDB);
         setApp(async () => 5e9, async (when) => (opened.push(when), "done"));
-        const { Store, changePushNames } = await import("/src/store.ts");
+        const { Store, changePushNames } = await import("/src/shared/store.ts");
         await Store.open();
         await changePushNames(() => {});
         indexedDB.open = (name, version) => (opened.push(name), open(name, version));
@@ -1795,7 +1795,7 @@ test("what a page hit the full disk with is mended before the worker opens anyth
     const next = () => new Promise((done) => (worker.onmessage = ({ data }) => done(data)));
     await next();
     // As a page's own write does that the disk had no room for.
-    const [path, typed] = ["/src/disk.ts", "/src/moveTries.ts"];
+    const [path, typed] = ["/src/shared/disk.ts", "/src/shared/moveTries.ts"];
     const { mayOpen } = await import(path);
     await mayOpen();
     const { objectStore } = IDBTransaction.prototype;
@@ -1835,7 +1835,7 @@ test("a connection found closed before the browser says so counts as cut off by 
 test("with next to no room nothing is written, all is read, and no message goes for it", async ({ tab }) => {
   const said = await (await tab()).evaluate(
     async ([place, first]) => {
-      const path = "/src/disk.ts";
+      const path = "/src/shared/disk.ts";
       const { setApp } = await import(path);
       let free = 3e9;
       setApp(async () => free, async () => "done");
@@ -1881,7 +1881,7 @@ test("a locked device opens with next to no room, and nothing beside the account
   );
   await page.close();
   const next = await (await tab()).evaluate(async (place) => {
-    const [disk, own, tries] = ["/src/disk.ts", "/src/store.ts", "/src/moveTries.ts"];
+    const [disk, own, tries] = ["/src/shared/disk.ts", "/src/shared/store.ts", "/src/shared/moveTries.ts"];
     const { setApp } = await import(disk);
     let free: number | null = 20e6;
     setApp(async () => free, async () => "done");
@@ -1914,7 +1914,7 @@ test("a locked device opens with next to no room, and nothing beside the account
 test("whether there is room is tried in small steps that stop at the first refused, and give all of it back", async ({ tab }) => {
   test.skip(FIREFOX || WEBKIT, "only Chromium deletes what a full disk cut off");
   const said = await (await tab()).evaluate(async () => {
-    const path = "/src/disk.ts";
+    const path = "/src/shared/disk.ts";
     const { hasRoom } = await import(path);
     const { put } = Cache.prototype;
     const drop = CacheStorage.prototype.delete;
@@ -1953,7 +1953,7 @@ test("the browser's log is a new one from the first write of the mending on", as
     const page = await context.newPage();
     await page.goto(server.resolvedUrls!.local[0]);
     await page.evaluate(async () => {
-      const [own, disk] = ["/src/store.ts", "/src/disk.ts"];
+      const [own, disk] = ["/src/shared/store.ts", "/src/shared/disk.ts"];
       const { Store } = await import(own);
       const store = await Store.open();
       await store.changeWritten("me", { drafts: { before: { text: "before" } } });
@@ -2281,7 +2281,7 @@ test("remote wipe takes the account's secret as its second proof", async ({ tab 
     await is.keep(["system-pin", "account"]);
     await store.relock(is.proof("system-pin"), { "system-pin": "keep", account: "keep" }, false, home, home);
     const opens = async (kind: string, home: unknown) => {
-      const { Store } = await import("/src/store.ts" as string);
+      const { Store } = await import("/src/shared/store.ts" as string);
       const fresh = await Store.open();
       return fresh.unlock(is.proof(kind), false, home).then(() => "opened", (error: Error) => error.message);
     };
@@ -2349,7 +2349,7 @@ test("a finger has a proof of its own for remote wipe, and opens nothing once th
     await store.relock(is.proof("system-pin"), { ...store.asIs(), finger: is.way("finger") }, false, null, null);
     await store.relock(is.proof("system-pin"), { "system-pin": "keep", account: "keep" }, false, home, home);
     const opens = async (home: unknown) => {
-      const { Store } = await import("/src/store.ts" as string);
+      const { Store } = await import("/src/shared/store.ts" as string);
       const fresh = await Store.open();
       return fresh.unlock(is.proof("finger"), false, home).then(() => "opened", (error: Error) => error.message);
     };
@@ -2498,7 +2498,7 @@ test("what an account left is looked at and deleted with no other tab at the sam
   });
   const has = () => one.evaluate(async () => !!(await store.load()));
   await two.evaluate(async () => {
-    const { Store } = await import("/src/store.ts" as string);
+    const { Store } = await import("/src/shared/store.ts" as string);
     const g = globalThis as any;
     g.deleted = [];
     const { deleteDatabase } = IDBFactory.prototype;

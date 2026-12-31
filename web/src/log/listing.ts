@@ -3,10 +3,10 @@
 // that arrives costs the same however many are held.
 
 import { Folding } from "../folding";
-import type { ChatMessage, Span } from "../protocol";
-import { numberOf, type Shown } from "../rich";
-import { Made, patched } from "../sorted";
-import { apart, known } from "../threads";
+import type { ChatMessage, Span } from "../shared/protocol";
+import { numberOf, type Shown } from "../shared/rich";
+import { Made, patched } from "../shared/sorted";
+import { apart, known } from "../shared/threads";
 import { Rows } from "./rows";
 
 const idOf = (s: Shown) => s.message.id;

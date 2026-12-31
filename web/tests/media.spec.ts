@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, expect, chromium, type Page } from "@playwright/test";
-import { cameraKind, lookInto, plainName, Uncleanable, type Cleaner, withoutHidden } from "../src/hidden";
+import { cameraKind, lookInto, plainName, Uncleanable, type Cleaner, withoutHidden } from "../src/shared/hidden";
 import { watchConsole } from "./console";
 import { CHROMIUM, FIREFOX, RECORDS, WEBKIT } from "./engine";
 

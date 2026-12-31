@@ -3,7 +3,7 @@
 // page along, so each has what the other knows.
 
 import type { AppServers } from "./appServers";
-import type { KeyStoreError } from "./keyStore";
+import type { KeyStoreError } from "./shared/keyStore";
 
 export interface DesktopBridge {
   /// Makes `hotkey` (voice.ts) a shortcut that works across the whole

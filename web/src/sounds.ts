@@ -3,7 +3,7 @@
 // can turn them off (and the ring apart from them) in Settings.
 
 import { localSettings } from "./localSettings";
-import { SOUNDS } from "./storageNames";
+import { SOUNDS } from "./shared/storageNames";
 
 export type Sound =
   | "messageIn"

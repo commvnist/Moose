@@ -4,10 +4,10 @@
 // The worker keeps the choices with the account (worker.ts, `choosePlace`).
 
 import { useId, useRef, useState, useSyncExternalStore, type MouseEvent, type PointerEvent } from "react";
-import { time } from "./dates";
-import { BellIcon, BellOffIcon } from "./icons";
-import { channelPlace, FOR_GOOD, threadPlace } from "./levels";
-import type { Screen, WakeLevel } from "./protocol";
+import { time } from "./shared/dates";
+import { BellIcon, BellOffIcon } from "./icons/index";
+import { channelPlace, FOR_GOOD, threadPlace } from "./shared/levels";
+import type { Screen, WakeLevel } from "./shared/protocol";
 import { client } from "./session";
 import { sliceOf } from "./slice";
 import { openSettings } from "./settingsState";

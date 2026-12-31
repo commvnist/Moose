@@ -2,7 +2,7 @@
 // tens of thousands of line breaks would push all others out of reach.
 
 import { useMemo, useState } from "react";
-import type { Block, Inline } from "./markdown";
+import type { Block, Inline } from "./shared/markdown";
 
 /// Lines shown at first, and how many there may be before any are held back:
 /// nobody presses for two more.

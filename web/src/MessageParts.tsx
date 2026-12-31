@@ -11,14 +11,14 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { linkHost, visible, webLink } from "./clean";
+import { linkHost, visible, webLink } from "./shared/clean";
 import { DISAPPEARED } from "./Disappearing";
 import { useFolded } from "./foldText";
-import { parse, plain, type Inline } from "./markdown";
-import type { CustomEmoji, LinkPreview } from "./protocol";
-import type { Reacted } from "./rich";
+import { parse, plain, type Inline } from "./shared/markdown";
+import type { CustomEmoji, LinkPreview } from "./shared/protocol";
+import type { Reacted } from "./shared/rich";
 import { emojiUrl, forget, keep, library, previewUrl, shrink, validName } from "./emoji";
-import { CloseIcon } from "./icons";
+import { CloseIcon } from "./icons/index";
 import { MentionsIn } from "./mentions";
 import { Add } from "./ui/Add";
 import { FormEnd } from "./ui/FormEnd";

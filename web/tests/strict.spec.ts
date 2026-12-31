@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { isStrict, STRICT_CHOICES, strictOf } from "../src/strict";
+import { isStrict, STRICT_CHOICES, strictOf } from "../src/shared/strict";
 import { watchConsole } from "./console";
 
 watchConsole();

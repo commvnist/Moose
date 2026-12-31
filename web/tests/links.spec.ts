@@ -1,9 +1,9 @@
 // Which of the app's keys names a server itself.
 
 import { test, expect } from "@playwright/test";
-import { friendLink, hasDoor, hostNaming, joinLink, parseFriendLink, parseInvite, parseServer, parseServerLink, splitDoor, typedUrl } from "../src/links";
-import { claimedName, withNames } from "../src/names";
-import type { View } from "../src/protocol";
+import { friendLink, hasDoor, hostNaming, joinLink, parseFriendLink, parseInvite, parseServer, parseServerLink, splitDoor, typedUrl } from "../src/shared/links";
+import { claimedName, withNames } from "../src/shared/names";
+import type { View } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 
 watchConsole();

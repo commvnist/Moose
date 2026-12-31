@@ -1,7 +1,7 @@
 // Going on with what this device has, where the newest copy of some of the
 // account's saved lists is gone.
 
-import type { HomeScreen } from "../protocol";
+import type { HomeScreen } from "../shared/protocol";
 import { client } from "../session";
 import { ask } from "./ask";
 

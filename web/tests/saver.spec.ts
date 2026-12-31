@@ -1,7 +1,7 @@
 // What is on disk when a frame leaves, whatever the order things happen in.
 
 import { test, expect } from "@playwright/test";
-import { end, Saver, type Disk, type QueuedText } from "../src/saver";
+import { end, Saver, type Disk, type QueuedText } from "../src/shared/saver";
 import { watchConsole } from "./console";
 
 watchConsole();

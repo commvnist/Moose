@@ -3,11 +3,11 @@
 // as a small image sealed with the message, so readers need nothing from
 // the server or from anyone else to show it.
 
-import { APP } from "./name";
+import { APP } from "./shared/name";
 import { chosenPicture, EMOJI_SIDE, FACE_SIDE, smallData } from "./paint";
-import type { CustomEmoji } from "./protocol";
+import type { CustomEmoji } from "./shared/protocol";
 import { client } from "./session";
-import { OWN_EMOJI } from "./storageNames";
+import { OWN_EMOJI } from "./shared/storageNames";
 
 /// The emoji offered first when reacting or writing.
 export const COMMON = ["👍", "❤️", "😂", "😮", "😢", "🎉", "👀", "🙏", "🔥", "✅", "👏", "😅"];

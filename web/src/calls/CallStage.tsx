@@ -4,7 +4,7 @@
 
 import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { sameList } from "../callState";
-import { ChevronDownIcon, ChevronUpIcon, MaximizeIcon, MinimizeIcon } from "../icons";
+import { ChevronDownIcon, ChevronUpIcon, MaximizeIcon, MinimizeIcon } from "../icons/index";
 import { Avatar } from "../ui/Avatar";
 import { useBack } from "../ui/back";
 import { CallBar, CallControls, CallWords } from "./CallBar";

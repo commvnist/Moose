@@ -6,15 +6,15 @@
 
 import { useEffect, useReducer, useRef, useState, useSyncExternalStore } from "react";
 import { askToKeep, forgetHadAccount, forgetsUnvisited } from "./keep";
-import { clearPage } from "./leaving";
+import { clearPage } from "./shared/leaving";
 import { localSettings } from "./localSettings";
-import { forgetMoveTries } from "./moveTries";
-import { APP } from "./name";
+import { forgetMoveTries } from "./shared/moveTries";
+import { APP } from "./shared/name";
 import { useNotice } from "./notices";
 import { phonePush, type PhoneState, type PhoneSubscription, type PushWay } from "./phonePush";
 import type { Client, Notice } from "./client";
-import type { NotifyState, PushTaken, Screen, ServerTab, WakeLevel } from "./protocol";
-import { NOTIFY_OFFER } from "./storageNames";
+import type { NotifyState, PushTaken, Screen, ServerTab, WakeLevel } from "./shared/protocol";
+import { NOTIFY_OFFER } from "./shared/storageNames";
 import { inPhoneApp } from "./system";
 import { orSay, quietly, say } from "./ui/Notice";
 

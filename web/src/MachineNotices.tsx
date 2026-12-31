@@ -6,17 +6,17 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Client } from "./client";
 import { desktop } from "./desktop";
 import { forgetLeft, useLeft, wordsLeft, type Left } from "./drafts";
-import { putAway, stillAway, toTell } from "./host";
+import { putAway, stillAway, toTell } from "./shared/host";
 import { localSettings } from "./localSettings";
 import { sizeText } from "./log/opened";
 import { mentionNames, mentionsShown, withMentions } from "./mentions";
 import { useNotice } from "./notices";
-import type { HostState, Screen } from "./protocol";
+import type { HostState, Screen } from "./shared/protocol";
 import { client } from "./session";
 import { openSettings } from "./settingsState";
-import { unsentWords } from "./unsentWords";
+import { unsentWords } from "./shared/unsentWords";
 import { say } from "./ui/Notice";
-import { MACHINE } from "./storageNames";
+import { MACHINE } from "./shared/storageNames";
 
 const list = (saved: unknown) => (Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []);
 const settings = localSettings(MACHINE, (saved) => {

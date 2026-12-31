@@ -29,8 +29,8 @@ test.skip(!DISK || FIREFOX || WEBKIT, "needs a small disk (MOOSE_SMALL_DISK), an
 /// What it writes is small as a whole: a record of 64 KB goes into a file of
 /// its own, and a disk with no room for that breaks no log.
 const KEEPS = `
-  import { Store } from "/src/store.ts";
-  import { isTorn } from "/src/disk.ts";
+  import { Store } from "/src/shared/store.ts";
+  import { isTorn } from "/src/shared/disk.ts";
   let store;
   const some = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(3000))));
   const does = {

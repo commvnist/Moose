@@ -4,9 +4,9 @@
 
 import { test, expect, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
-import type { ConversationTab, Member, Screen, View } from "../src/protocol";
+import type { ConversationTab, Member, Screen, View } from "../src/shared/protocol";
 import { isIdle, type Use } from "../src/activity";
-import { chosenIn, DND_ENDINGS, isEmoji, LINE_ENDINGS, lineOf, stateOf, type OwnStatus, type StatusEntry } from "../src/status";
+import { chosenIn, DND_ENDINGS, isEmoji, LINE_ENDINGS, lineOf, stateOf, type OwnStatus, type StatusEntry } from "../src/shared/status";
 import { Statuses, type Place } from "../src/statuses";
 import { watchConsole } from "./console";
 import { baseScreen } from "./fake/screen";

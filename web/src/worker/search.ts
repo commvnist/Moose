@@ -3,12 +3,12 @@
 // the search's parts and calls the kept-message index through the history
 // the worker hands it.
 
-import { matches, terms, words } from "../search";
-import { plain } from "../markdown";
-import { conversationChannel, type Member, type View } from "../protocol";
-import type { PendingMessage } from "../protocol/files";
-import type { FoundMessage, SearchReply } from "../protocol/search";
-import type { History, KeptMessage, Place, Saved, SearchHit, SearchPlace, ConversationEntry } from "../store";
+import { matches, terms, words } from "../shared/search";
+import { plain } from "../shared/markdown";
+import { conversationChannel, type Member, type View } from "../shared/protocol";
+import type { PendingMessage } from "../shared/protocol/files";
+import type { FoundMessage, SearchReply } from "../shared/protocol/search";
+import type { History, KeptMessage, Place, Saved, SearchHit, SearchPlace, ConversationEntry } from "../shared/store";
 import type { Session } from "../wasm/moose_wasm.js";
 
 /// What the search service asks of the worker around it. The keeper it is

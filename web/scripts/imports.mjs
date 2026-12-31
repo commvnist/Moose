@@ -4,17 +4,21 @@
 // Layers (from the outside in):
 //   worker  worker.ts, worker/ services, *Worker.ts, *.worker.ts and
 //           noiseWorklet.ts: run in a worker or worklet, away from the page.
-//           They may import core and worker modules, never the page's glue
-//           or UI.
+//           They may import shared, core and worker modules, never the page's
+//           glue or UI.
 //   ui      .tsx files and src/ui, src/icons, src/calls and src/log. They may
 //           import anything, but may only import worker modules for their
 //           types (a worker belongs behind `new Worker(new URL(...))`).
 //   page    client.ts and session.ts: the page's bridge to the worker and the
-//           signed-in page state. Like UI, they may import core and UI.
-//   core    every other .ts file: logic and browser helpers. They may import
-//           core modules, never UI or page modules (the exceptions below are
-//           pre-existing and pinned so no new ones are added), and may launch
-//           a worker with `new Worker(new URL(...))` without importing it.
+//           signed-in page state. Like UI, they may import shared, core and UI.
+//   core    every other .ts file: page logic and browser helpers. They may
+//           import shared and core modules, never UI or page modules (the
+//           exceptions below are pre-existing and pinned so no new ones are
+//           added), and may launch a worker with `new Worker(new URL(...))`
+//           without importing it.
+//   shared  src/shared: pure code both the worker and the page import. It
+//           imports only shared modules (and may launch a worker by URL),
+//           never the worker, ui, page or core layers on either side.
 //
 // Cycles are checked over runtime edges only (value imports, dynamic
 // imports and worker launches). Type-only imports are erased at build time;
@@ -69,6 +73,7 @@ function layerOf(file) {
   const base = file.slice(file.lastIndexOf("/") + 1);
   if (file.startsWith("worker/")) return "worker";
   if (WORKER.test(base)) return "worker";
+  if (file.startsWith("shared/")) return "shared";
   if (file.endsWith(".tsx") || UI_DIRS.some((dir) => file.startsWith(dir))) return "ui";
   if (PAGE.has(file)) return "page";
   return "core";
@@ -383,6 +388,8 @@ for (const edge of edges) {
   const exception = LAYER_EXCEPTIONS.get(`${edge.from} -> ${edge.to}`);
   if (from === "worker" && (to === "ui" || to === "page")) {
     violations.push(`${edge.from}:${edge.line} (worker) imports ${edge.to} (${to})`);
+  } else if (from === "shared" && to !== "shared") {
+    violations.push(`${edge.from}:${edge.line} (shared) imports ${edge.to} (${to})`);
   } else if (from === "core" && (to === "ui" || to === "page" || to === "worker") && !exception) {
     violations.push(`${edge.from}:${edge.line} (core) imports ${edge.to} (${to})`);
   } else if ((from === "ui" || from === "page") && to === "worker" && edge.kind === "runtime") {
@@ -466,7 +473,7 @@ if (failed) {
     for (const line of unresolved) lines.push(`  ${line}`);
   }
   if (violations.length) {
-    lines.push("Import layering violations (workers may not import UI/page; core may not import UI/page/worker; UI/page may not import a worker at runtime):");
+    lines.push("Import layering violations (workers may not import UI/page; shared may only import shared; core may not import UI/page/worker; UI/page may not import a worker at runtime):");
     for (const line of violations) lines.push(`  ${line}`);
     lines.push("Move shared code down, pass it through the module's host, or add a deliberate LAYER_EXCEPTIONS entry with its reason.");
   }

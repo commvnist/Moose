@@ -3,7 +3,7 @@
 
 import { test, expect } from "@playwright/test";
 import { withoutStun } from "../src/callAddresses";
-import { evenly, evenMessage, evenPackets, evenTransformer, hush, opened, padded, silent } from "../src/callSound";
+import { evenly, evenMessage, evenPackets, evenTransformer, hush, opened, padded, silent } from "../src/shared/callSound";
 
 const ANSWER = [
   "v=0",

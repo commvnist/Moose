@@ -4,10 +4,10 @@
 // or it isn't shown.
 
 import { useLayoutEffect, useState, type RefObject } from "react";
-import { bytesOf } from "./bytes";
+import { bytesOf } from "./shared/bytes";
 import { desktop } from "./desktop";
 import { pictureSize, type PictureSize } from "./pictureSize";
-import { IMAGE_MAX } from "./protocol";
+import { IMAGE_MAX } from "./shared/protocol";
 
 /// The types painted from others: a browser runs nothing in any of them, as
 /// it does in SVG.

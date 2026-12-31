@@ -4,9 +4,9 @@
 // website has none.
 
 import { useSyncExternalStore } from "react";
-import { heardOfMending, setFree } from "./disk";
-import type { KeyStoreAnswer, KeyStoreCall } from "./keyStore";
-import { platform } from "./platform";
+import { heardOfMending, setFree } from "./shared/disk";
+import type { KeyStoreAnswer, KeyStoreCall } from "./shared/keyStore";
+import { platform } from "./platform/index";
 
 /// Whether this is one of the apps, not the website.
 export const inApp = platform.inApp;

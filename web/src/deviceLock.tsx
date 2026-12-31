@@ -3,14 +3,14 @@
 // asking the browser to keep what it stores.
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { APP } from "./name";
-import { dayOf } from "./dates";
+import { APP } from "./shared/name";
+import { dayOf } from "./shared/dates";
 import { askToKeep, atRisk, canAsk, firefox, forgetsUnvisited } from "./keep";
-import { freeUp, KEEPER, KEY_STORAGE, KEYRING_AWAY, likelyStore, upper, type KeyStoreKind } from "./keyStore";
+import { freeUp, KEEPER, KEY_STORAGE, KEYRING_AWAY, likelyStore, upper, type KeyStoreKind } from "./shared/keyStore";
 import { Cancelled, lockPasskeyPrf, lockSalt, makeLockPasskey, passkeysLikely } from "./passkey";
 import { phonePasskey } from "./phonePasskey";
 import { FingerprintLock } from "./phoneSettings";
-import type { KeyStoreState, LockState, Request, SystemState } from "./protocol";
+import type { KeyStoreState, LockState, Request, SystemState } from "./shared/protocol";
 import { client } from "./session";
 import { damagedCopy, deleteCopy, inApp, type DamagedCopy } from "./system";
 import { useStrict } from "./Stricter";

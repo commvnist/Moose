@@ -3,10 +3,10 @@
 // on the built app with a stand-in for its worker.
 
 import { expect, test, type Page } from "@playwright/test";
-import { CLOSED, hasUnread, namesClosed, readable } from "../src/names";
+import { CLOSED, hasUnread, namesClosed, readable } from "../src/shared/names";
 import { permissionsOf } from "./fake/permissions";
-import type { Channel, LockState, Member, Role, Screen, View } from "../src/protocol";
-import { judgeStarts, risen, startedOlder, type Rises } from "../src/starts";
+import type { Channel, LockState, Member, Role, Screen, View } from "../src/shared/protocol";
+import { judgeStarts, risen, startedOlder, type Rises } from "../src/shared/starts";
 import { watchConsole } from "./console";
 import { baseScreen } from "./fake/screen";
 

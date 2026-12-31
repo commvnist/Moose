@@ -3,8 +3,8 @@
 // and a server can go back whenever it likes, so the person decides.
 
 import { type ReactNode, useEffect, useState } from "react";
-import { dayOf } from "./dates";
-import type { MissingChange, View } from "./protocol";
+import { dayOf } from "./shared/dates";
+import type { MissingChange, View } from "./shared/protocol";
 import { client } from "./session";
 import { ask } from "./ui/ask";
 import { orSay, say } from "./ui/Notice";

@@ -4,8 +4,8 @@
 
 import { expect, test, type Page } from "@playwright/test";
 import { hostLines } from "../src/hostLines";
-import { heardState, putAway, stillAway, toTell, troubles } from "../src/host";
-import type { Action, Channel, HostState, Member, Role, Screen } from "../src/protocol";
+import { heardState, putAway, stillAway, toTell, troubles } from "../src/shared/host";
+import type { Action, Channel, HostState, Member, Role, Screen } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 import { NAMED } from "./engine";
 import { baseScreen } from "./fake/screen";

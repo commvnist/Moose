@@ -14,17 +14,17 @@ import {
   ReplyIcon,
   SmilePlusIcon,
   ThreadIcon,
-} from "../icons";
-import { bare, before, clock, full, iso, time } from "../dates";
-import { onlyEmoji } from "../markdown";
+} from "../icons/index";
+import { bare, before, clock, full, iso, time } from "../shared/dates";
+import { onlyEmoji } from "../shared/markdown";
 import { mentionsShown, withMentions } from "../mentions";
 import { DeleteButton } from "../Deleting";
 import { TimerMark } from "../Disappearing";
 import { EmojiPicker } from "../EmojiPicker";
 import { emojiMap, Markdown, Previews, Reactions, RepliedTo } from "../MessageParts";
 import { Queued } from "./Queued";
-import type { ChatMessage, CustomEmoji, LinkPreview, PendingMessage } from "../protocol";
-import type { Shown } from "../rich";
+import type { ChatMessage, CustomEmoji, LinkPreview, PendingMessage } from "../shared/protocol";
+import type { Shown } from "../shared/rich";
 import { leftBegan, leftEdit } from "../drafts";
 import { Avatar } from "../ui/Avatar";
 import { CopyButton, useCopy } from "../ui/Copy";

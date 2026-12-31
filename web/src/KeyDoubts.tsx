@@ -4,9 +4,9 @@
 
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { Setting } from "./ui/Setting";
-import { APP } from "./name";
+import { APP } from "./shared/name";
 import { useNotice } from "./notices";
-import type { HomeScreen, ShownDoubt } from "./protocol";
+import type { HomeScreen, ShownDoubt } from "./shared/protocol";
 import { client } from "./session";
 import { useStrict } from "./Stricter";
 import { CopyButton, useCopy } from "./ui/Copy";

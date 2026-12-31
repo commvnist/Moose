@@ -4,7 +4,7 @@
 // shows in real calls.
 
 import { test, expect } from "@playwright/test";
-import { Openings, UNOPENED_MS, type Opens } from "../src/callOpens";
+import { Openings, UNOPENED_MS, type Opens } from "../src/shared/callOpens";
 import { watchConsole } from "./console";
 
 watchConsole();

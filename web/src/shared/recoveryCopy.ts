@@ -3,7 +3,7 @@
 // the key that the home's answer gives with it, never by anything made from
 // the password alone, or a passkey's by what only that passkey puts out.
 
-import { unwrap_for_passkey, unwrap_for_password, vault_key, vault_open, vault_seal, wrap_for_passkey, wrap_for_password } from "./wasm/moose_wasm.js";
+import { unwrap_for_passkey, unwrap_for_password, vault_key, vault_open, vault_seal, wrap_for_passkey, wrap_for_password } from "../wasm/moose_wasm.js";
 
 export interface RecoveryCopy {
   /// The public half of the recovery key it holds.

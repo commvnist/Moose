@@ -2,7 +2,7 @@
 // that shows one made-up community.
 
 import { test, expect, type Page } from "@playwright/test";
-import type { Channel, LockState, Member, Screen } from "../src/protocol";
+import type { Channel, LockState, Member, Screen } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 import { comes, holdClock } from "./quick";
 import { readsClipboard, SAFARI, WEBKIT } from "./engine";

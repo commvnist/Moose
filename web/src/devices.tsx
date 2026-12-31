@@ -3,13 +3,13 @@
 
 import { useEffect, useState, type FormEvent } from "react";
 import { WorkerError } from "./client";
-import { date, onDay, sentence, time, when } from "./dates";
-import { ScanQrCodeIcon, TrashIcon } from "./icons";
+import { date, onDay, sentence, time, when } from "./shared/dates";
+import { ScanQrCodeIcon, TrashIcon } from "./icons/index";
 import { Setting } from "./ui/Setting";
 import { OpenElsewhere } from "./OpenElsewhere";
-import { APP } from "./name";
-import { claimedName } from "./names";
-import type { HomeScreen, Screen, SignedIn } from "./protocol";
+import { APP } from "./shared/name";
+import { claimedName } from "./shared/names";
+import type { HomeScreen, Screen, SignedIn } from "./shared/protocol";
 import { client } from "./session";
 import { inPhoneApp } from "./system";
 import { ask } from "./ui/ask";

@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { SignIns, type SignInKept } from "../src/signins";
+import { SignIns, type SignInKept } from "../src/shared/signins";
 import { watchConsole } from "./console";
 
 watchConsole();

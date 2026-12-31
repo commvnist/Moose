@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { canShareScreens } from "./call";
-import { APP } from "./name";
+import { APP } from "./shared/name";
 import { desktop } from "./desktop";
 import { LevelMeter, levelShare } from "./micLevel";
 import {

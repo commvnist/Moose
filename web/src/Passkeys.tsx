@@ -2,9 +2,9 @@
 // into the account besides this device, and every other device is told.
 
 import { useEffect, useState, type FormEvent } from "react";
-import { full } from "./dates";
+import { full } from "./shared/dates";
 import { Cancelled, makePasskey, passkeysLikely, type MadePasskey } from "./passkey";
-import type { HomeScreen, OwnPasskeys } from "./protocol";
+import type { HomeScreen, OwnPasskeys } from "./shared/protocol";
 import { client } from "./session";
 import { useRun } from "./settingsState";
 import { phonePasskey } from "./phonePasskey";

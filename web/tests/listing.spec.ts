@@ -7,10 +7,10 @@ import { test, expect } from "@playwright/test";
 import { Layout } from "../src/log/layout";
 import { Listing } from "../src/log/listing";
 import { foldBlocked, keepSame } from "../src/log/rows";
-import type { ChatMessage, Span } from "../src/protocol";
-import { fold, numberOf, type Shown } from "../src/rich";
-import { Places } from "../src/sorted";
-import { repliesOf, replyCounts } from "../src/threads";
+import type { ChatMessage, Span } from "../src/shared/protocol";
+import { fold, numberOf, type Shown } from "../src/shared/rich";
+import { Places } from "../src/shared/sorted";
+import { repliesOf, replyCounts } from "../src/shared/threads";
 import { watchConsole } from "./console";
 
 watchConsole();

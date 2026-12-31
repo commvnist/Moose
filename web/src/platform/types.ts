@@ -2,7 +2,7 @@
 // the Android app, asked as capabilities rather than as a platform name.
 // Features ask the page for these; the worker never calls a shell's bridge.
 
-import type { KeyStoreAnswer, KeyStoreCall } from "../keyStore";
+import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
 
 export interface Platform {
   /// Which of the three implementations this is, for diagnostics only.

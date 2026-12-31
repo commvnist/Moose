@@ -1,7 +1,7 @@
 // The Android app's platform: its WebView bridges (KeyBridge.java and the
 // others) supply the system's key store and the app's own behaviour.
 
-import type { KeyStoreAnswer, KeyStoreCall } from "../keyStore";
+import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
 import type { Platform } from "./types";
 
 export interface MooseKeys {

@@ -8,18 +8,18 @@ import { attachment_fetch_len, attachment_keys, attachment_sealed_len } from "..
 import type { Session } from "../wasm/moose_wasm.js";
 import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "../files";
 import { FileSecrets, FileTooLarge, Refused, WrongLength, fetchSealed, letGo, type FileSecret } from "../fileRead";
-import { Cleanings, type CleanAnswer, type CleanCall } from "../cleaning";
-import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable } from "../hidden";
+import { Cleanings, type CleanAnswer, type CleanCall } from "../shared/cleaning";
+import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable } from "../shared/hidden";
 import { roomFor } from "../pictures";
 import { legible } from "../legible";
-import { originOf } from "../links";
-import { reach } from "../ways";
-import { refusalOf } from "../refusal";
-import { numberOf } from "../rich";
-import { FILES_GONE, SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo, type PendingMessage, type UploadChip } from "../protocol/files";
-import type { View } from "../protocol";
-import type { History, Place, Store, StoredFile } from "../store";
-import type { KeyStoreAnswer, KeyStoreCall } from "../keyStore";
+import { originOf } from "../shared/links";
+import { reach } from "../shared/ways";
+import { refusalOf } from "../shared/refusal";
+import { numberOf } from "../shared/rich";
+import { FILES_GONE, SOUND_TYPES, VIDEO_TYPES, shownInline, type FileInfo, type PendingMessage, type UploadChip } from "../shared/protocol/files";
+import type { View } from "../shared/protocol";
+import type { History, Place, Store, StoredFile } from "../shared/store";
+import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
 import { Problem } from "../problem";
 
 /// A file as a message carries it, with what fetches and opens it.

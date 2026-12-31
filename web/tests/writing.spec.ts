@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { createServer, type ViteDevServer } from "vite";
-import type { Request } from "../src/protocol";
+import type { Request } from "../src/shared/protocol";
 import type { Fake } from "./fake/client";
 import { shippedPolicy } from "./fake/policy";
 import { watchConsole } from "./console";

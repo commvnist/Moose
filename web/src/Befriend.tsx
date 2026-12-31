@@ -5,7 +5,7 @@ import { useState } from "react";
 import { useBlocked } from "./Blocking";
 import { useBefriend } from "./KeyDoubts";
 import { Setting } from "./ui/Setting";
-import type { HomeScreen, Member } from "./protocol";
+import type { HomeScreen, Member } from "./shared/protocol";
 import { client } from "./session";
 import { Notice, orSay } from "./ui/Notice";
 

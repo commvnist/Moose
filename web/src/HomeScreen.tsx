@@ -5,8 +5,8 @@
 import { useState, type FormEvent } from "react";
 import { arrivedWith, openedAt } from "./arrive";
 import { forgetsUnvisited } from "./keep";
-import { behindDoor, splitDoor, typedUrl } from "./links";
-import { APP } from "./name";
+import { behindDoor, splitDoor, typedUrl } from "./shared/links";
+import { APP } from "./shared/name";
 import { inApp } from "./system";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Notice } from "./ui/Notice";

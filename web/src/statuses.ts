@@ -3,8 +3,8 @@
 // profile). It goes by the vault's list `status`, which every device of the
 // account shares (status.ts).
 
-import type { View } from "./protocol";
-import { chosenIn, fits, isAnyway, oneLine, type Choice, type Chosen, type OwnStatus, type StatusEntry } from "./status";
+import type { View } from "./shared/protocol";
+import { chosenIn, fits, isAnyway, oneLine, type Choice, type Chosen, type OwnStatus, type StatusEntry } from "./shared/status";
 import type { Session } from "./wasm/moose_wasm.js";
 
 /// A place with an engine: a community, a conversation, or a connection that

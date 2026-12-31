@@ -1,7 +1,7 @@
 // When a message that disappears is due, and what goes with it.
 
 import { test, expect } from "@playwright/test";
-import { clockBehind, dueAt, dueUntil, hadAt, hiddenUntil, isDue, strays, sweep, type Sweepable } from "../src/expiry";
+import { clockBehind, dueAt, dueUntil, hadAt, hiddenUntil, isDue, strays, sweep, type Sweepable } from "../src/shared/expiry";
 
 const DAY = 86_400;
 const YEAR = 365 * DAY;

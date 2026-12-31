@@ -54,8 +54,8 @@ const KEPT = {
   "web/src/App.tsx": [`"moose-move"`, `"moose-move-ready"`],
   "web/src/Settings.tsx": [`"moose-move"`, `"moose-move-ready"`],
   // In the browser: a new name opens an empty database, or forgets a choice.
-  "web/src/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`, `DUE = "due"`, `NAMES = "names"`, `ANSWERS = "answers"`, `LINKED = "linked"`, `RECOVERY_COPY = "recovery-copy"`],
-  "web/src/storageNames.ts": [
+  "web/src/shared/store.ts": [`"moose"`, `"moose-history"`, `"moose-search"`, `"moose-push"`, `"moose-search-index"`, `DUE = "due"`, `NAMES = "names"`, `ANSWERS = "answers"`, `LINKED = "linked"`, `RECOVERY_COPY = "recovery-copy"`],
+  "web/src/shared/storageNames.ts": [
     `HAD_ACCOUNT = "moose.hadAccount"`,
     `APPEARANCE = "moose.appearance"`,
     `SOUNDS = "moose.sounds"`,
@@ -72,7 +72,7 @@ const KEPT = {
     `DATA_SEEN = "moose.dataSeen"`,
     `ADMIN_SEEN = "moose.adminSeen"`,
   ],
-  "web/src/moveTries.ts": [`"moose-move-tries"`],
+  "web/src/shared/moveTries.ts": [`"moose-move-tries"`],
   "web/sw/sw.js": [`\`moose-\${RELEASE}\``, `startsWith("moose-")`, `"moose-push"`],
   "web/public/manifest.webmanifest": ['"id": "/"'],
   // The apps: another id is another app beside the first, without its data.

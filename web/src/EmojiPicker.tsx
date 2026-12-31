@@ -7,8 +7,8 @@ import { COMMON, emojiUrl, recent, used } from "./emoji";
 import type { EmojiGroup } from "./emojiData";
 import { useEmojiLibrary } from "./MessageParts";
 import { fetched } from "./fetched";
-import type { CustomEmoji } from "./protocol";
-import { EMOJI_TONE } from "./storageNames";
+import type { CustomEmoji } from "./shared/protocol";
+import { EMOJI_TONE } from "./shared/storageNames";
 import { Popover } from "./ui/Popover";
 
 interface Choice {

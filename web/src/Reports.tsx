@@ -4,16 +4,16 @@
 
 import { useEffect, useRef, useState } from "react";
 import { client } from "./session";
-import { full, time } from "./dates";
+import { full, time } from "./shared/dates";
 import { act, can, memberWith, type Community } from "./community";
-import { P } from "./permissions";
+import { P } from "./shared/permissions";
 import { nameOf } from "./unnamed";
 import { RemoveDialog, TimeoutDialog, deleting } from "./Moderate";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, orSay, Told, wordsOf } from "./ui/Notice";
-import type { ChatMessage, Member, Report, ReportReason, Screen } from "./protocol";
+import type { ChatMessage, Member, Report, ReportReason, Screen } from "./shared/protocol";
 
 const REASONS: [ReportReason, string][] = [
   ["spam", "Spam"],

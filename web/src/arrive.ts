@@ -4,7 +4,7 @@
 // on to the plain address (deploy/Caddyfile); the apps put it at the end of
 // the fragment (desktop/src/setup/routes.js).
 
-import { parseHost, splitDoor } from "./links";
+import { parseHost, splitDoor } from "./shared/links";
 import { client } from "./session";
 import { quietly } from "./ui/Notice";
 

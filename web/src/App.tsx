@@ -28,8 +28,8 @@ import { headingIn } from "./ui/focus";
 import { goToMessage, Keyboard, lastChannel, useChannelKeys, useWantedChannel } from "./Keyboard";
 import { Leaving, onceLeft, useLeaving, useOnceLeft, useStays } from "./Leaving";
 import { useTitle } from "./title";
-import { APP } from "./name";
-import { checkedAs, doubtOf, isDoubted, isLoading, isUnread, lacksNames } from "./names";
+import { APP } from "./shared/name";
+import { checkedAs, doubtOf, isDoubted, isLoading, isUnread, lacksNames } from "./shared/names";
 import { GroupNameUnread, NamedAnew, NameHere, NamesUnread } from "./NamesAnew";
 import { CallAround, OpenedNotice, type Around } from "./Opened";
 import { awayLately, OwnerAwayNotice } from "./OwnerAway";
@@ -38,7 +38,7 @@ import { NewPassword } from "./NewPassword";
 import { watchUse } from "./activity";
 import { showUnreadOnIcon, unreadCount } from "./appBadge";
 import { cameAnew, WorkerError } from "./client";
-import { PRESSED, STAYS } from "./storageNames";
+import { PRESSED, STAYS } from "./shared/storageNames";
 import { client, profiles } from "./session";
 import { takeBack } from "./Deleting";
 import { ErrorBoundary, Part, Row, type Retry } from "./ErrorBoundary";
@@ -100,12 +100,12 @@ import {
   ThreadIcon,
   TrashIcon,
   UsersIcon,
-} from "./icons";
+} from "./icons/index";
 import { play } from "./sounds";
 import { ProfileDetails, useProfile } from "./profiles";
 import { Foot, isDndNow, ownState, PeerStatus, RailFoot, StatusLine, StatusWords, useLine, useOwnStatus, useStateOf } from "./Status";
-import { stateOf, STATE_NAMES, type MemberStatus } from "./status";
-import { channelPlace } from "./levels";
+import { stateOf, STATE_NAMES, type MemberStatus } from "./shared/status";
+import { channelPlace } from "./shared/levels";
 import { MutedMark, PlaceBell, PlaceMenu, isQuiet, placeRow, type Target } from "./PlaceMenu";
 import { FriendSetting } from "./Befriend";
 import { useRestartable } from "./restart";
@@ -115,7 +115,7 @@ import { ChangeKeys } from "./changeKeys";
 import { CopyToo, useDamagedCopy } from "./deviceLock";
 import { LinkDevice } from "./devices";
 import { LOCK_CHANGED, openSettings, useRun } from "./settingsState";
-import { dayOf } from "./dates";
+import { dayOf } from "./shared/dates";
 import { InviteDialog } from "./Invites";
 import { LastSight, SetupCard } from "./Setup";
 import { keyHere } from "./recovery";
@@ -127,11 +127,11 @@ import { ReportDialog, ReportsDialog } from "./Reports";
 import { WaitingDialog, waitingIn } from "./Waiting";
 import { FriendLinkHere, KeyDoubtNotices, YourFriendLink, openedLink, useBefriend } from "./KeyDoubts";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
-import { P } from "./permissions";
-import type { MoveTry } from "./moveTries";
+import { P } from "./shared/permissions";
+import type { MoveTry } from "./shared/moveTries";
 import { moveUsed, sayMaking, sayUsed } from "./phoneMove";
-import { numberOf, type Shown } from "./rich";
-import { byId } from "./sorted";
+import { numberOf, type Shown } from "./shared/rich";
+import { byId } from "./shared/sorted";
 import { library, named } from "./emoji";
 import { ANSWERS_ANOTHER, answered, backTo, draftKey, keepDraft, keptDraft, store as storeDrafts } from "./drafts";
 import { Composer, type ComposerHandle, type Written } from "./log/Composer";
@@ -150,19 +150,19 @@ import { arrivedWith, forgetDoor, openedAt } from "./arrive";
 import { Grouped, useNamed } from "./memberGroups";
 import { stirred } from "./quiet";
 import { AT_FIRST, Run, useTogether } from "./ui/LongList";
-import { INVITE_AGAIN_MS, isRefusedInvite, isToWait } from "./refusal";
-import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseFriendLink, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./links";
+import { INVITE_AGAIN_MS, isRefusedInvite, isToWait } from "./shared/refusal";
+import { behindDoor, domainOf, invitedTo, isServer, joinLink, originOf, parseFriendLink, parseHost, parseInvite, parseServer, parseServerLink, serverName, typedUrl } from "./shared/links";
 import { JoinInApp, OfferApp, doorTo } from "./InApp";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
-import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./keyStore";
+import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./shared/keyStore";
 import { damagedCopy, deleteCopy, inApp, inPhoneApp, openAnyway, useKeyStoreSlow } from "./system";
 import { forgetOldNames, useTypedName } from "./typedName";
 import { finger, NoFinger } from "./finger";
 import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
-import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./protocol";
-import { holesIn, NEWEST } from "./ranges";
-import { pinned, refOf, repliesSaid } from "./threads";
+import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./shared/protocol";
+import { holesIn, NEWEST } from "./shared/ranges";
+import { pinned, refOf, repliesSaid } from "./shared/threads";
 import { nameExactly, nameInList, NameInList, nameOf } from "./unnamed";
 import type {
   Admission,
@@ -193,7 +193,7 @@ import type {
   Verification,
   Webhook,
   View,
-} from "./protocol";
+} from "./shared/protocol";
 
 showUnreadOnIcon(client);
 watchUse(client, () => calls.snapshot().call !== null);

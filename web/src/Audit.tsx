@@ -2,14 +2,14 @@
 
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { Client } from "./client";
-import { full, iso, time } from "./dates";
+import { full, iso, time } from "./shared/dates";
 import { useNamed } from "./memberGroups";
 import { RemoveDialog } from "./Moderate";
-import { P, PERMISSIONS } from "./permissions";
+import { P, PERMISSIONS } from "./shared/permissions";
 import { Notice } from "./ui/Notice";
 import { PersonChoice } from "./ui/PersonChoice";
 import { can, memberWith, type Community } from "./community";
-import type { AuditKind, AuditLine, AuditPage, AuditPart, Screen } from "./protocol";
+import type { AuditKind, AuditLine, AuditPage, AuditPart, Screen } from "./shared/protocol";
 import { nameInList, NameInList, nameOfBan } from "./unnamed";
 
 const PAGE = 50;

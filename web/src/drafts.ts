@@ -4,7 +4,7 @@
 // crash loses at most the last second of it.
 
 import { useSyncExternalStore } from "react";
-import type { ChatMessage, Draft } from "./protocol";
+import type { ChatMessage, Draft } from "./shared/protocol";
 import { client } from "./session";
 
 const drafts = new Map<string, Draft>();

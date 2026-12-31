@@ -1,4 +1,4 @@
-import { APP } from "./name";
+import { APP } from "./shared/name";
 import { Centered, Logo } from "./ui/Card";
 import { Component, type ErrorInfo, type ReactNode } from "react";
 

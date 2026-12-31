@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import type { Client } from "./client";
 import { finger, NoFinger } from "./finger";
 import { phonePasskey } from "./phonePasskey";
-import type { LockState } from "./protocol";
+import type { LockState } from "./shared/protocol";
 import { Setting } from "./ui/Setting";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";

@@ -1,7 +1,7 @@
 // Whether the browser keeps what the app stores here. One that runs low on
 // room may delete all of a site's databases, unless it said that it won't.
 
-import { HAD_ACCOUNT } from "./storageNames";
+import { HAD_ACCOUNT } from "./shared/storageNames";
 import { inApp } from "./system";
 
 const agent = typeof navigator === "undefined" ? "" : navigator.userAgent;

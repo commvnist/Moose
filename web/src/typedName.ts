@@ -5,7 +5,7 @@
 // only at the invite it was typed at. A password never is kept.
 
 import { useEffect, useRef, useState } from "react";
-import { mayStore, saysFull, tore } from "./disk";
+import { mayStore, saysFull, tore } from "./shared/disk";
 import { inPhoneApp } from "./system";
 
 const at = () => new Promise<IDBDatabase>((done, failed) => {

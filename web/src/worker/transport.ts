@@ -5,11 +5,11 @@
 // end handlers of sockets. It may depend on the pure ways and link helpers
 // and the shared protocol, never on the page.
 
-import type { Connection, Screen } from "../protocol";
+import type { Connection, Screen } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";
-import { ShutOut, afterFailing, asksFirst, doorOf, enter, shutOut, socketAt } from "../ways";
-import { serverName } from "../links";
-import { StaleKey, storageFailed } from "../store";
+import { ShutOut, afterFailing, asksFirst, doorOf, enter, shutOut, socketAt } from "../shared/ways";
+import { serverName } from "../shared/links";
+import { StaleKey, storageFailed } from "../shared/store";
 
 /// How long a server may say nothing while a connection is made and signed in.
 const SIGN_IN_MS = 45_000;

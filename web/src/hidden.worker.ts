@@ -3,8 +3,8 @@
 // time and memory holds up neither the account's worker nor the page
 // (cleaning.ts).
 
-import type { CleanAnswer, CleanAsk } from "./cleaning";
-import { lookInto, Uncleanable, withoutHidden } from "./hidden";
+import type { CleanAnswer, CleanAsk } from "./shared/cleaning";
+import { lookInto, Uncleanable, withoutHidden } from "./shared/hidden";
 
 onmessage = async ({ data: { file, name, songs } }: MessageEvent<CleanAsk>) => {
   let answer: CleanAnswer;

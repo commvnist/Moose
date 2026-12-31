@@ -3,13 +3,13 @@
 // opens, the screen diff and the pending push flag. It may depend on the pure
 // view helpers and the shared protocol, never on the page.
 
-import { cleaned, visible } from "../clean";
-import { readable } from "../names";
-import { isEmoji, oneLine, type MemberStatus } from "../status";
-import type { Push, Screen, View } from "../protocol";
+import { cleaned, visible } from "../shared/clean";
+import { readable } from "../shared/names";
+import { isEmoji, oneLine, type MemberStatus } from "../shared/status";
+import type { Push, Screen, View } from "../shared/protocol";
 import type { Session } from "../wasm/moose_wasm.js";
 import { Views } from "../views";
-import { Sent } from "../changes";
+import { Sent } from "../shared/changes";
 
 /// What the views service asks of the worker around it.
 export interface ViewsHost {

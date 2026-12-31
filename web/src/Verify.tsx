@@ -4,12 +4,12 @@
 // a different number on each side.
 
 import { useEffect, useState } from "react";
-import { APP } from "./name";
+import { APP } from "./shared/name";
 import { Client } from "./client";
 import { Setting } from "./ui/Setting";
 import { Dialog } from "./ui/Dialog";
-import { ScanQrCodeIcon, ShieldCheckIcon } from "./icons";
-import type { Contacts, KeyChange } from "./protocol";
+import { ScanQrCodeIcon, ShieldCheckIcon } from "./icons/index";
+import type { Contacts, KeyChange } from "./shared/protocol";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, orSay } from "./ui/Notice";
 import { canScan, Scanner } from "./ui/Scanner";

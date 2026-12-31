@@ -7,7 +7,7 @@ import { test, expect, type Locator, type Page } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
-import type { KeptUnsent, Saved } from "../src/store";
+import type { KeptUnsent, Saved } from "../src/shared/store";
 import type { Fake } from "./fake/client";
 import { shippedPolicy } from "./fake/policy";
 import { watchConsole } from "./console";
@@ -3346,7 +3346,7 @@ test("files chosen and not sent are asked for again once the page ended", async 
 test("drafts are kept sealed, open again after a first lock, and go with the account", async ({ page }) => {
   await page.goto(origin);
   const seen = await page.evaluate(async () => {
-    const { Store } = (await import("/src/store.ts" as string)) as typeof import("../src/store");
+    const { Store } = (await import("/src/shared/store.ts" as string)) as typeof import("../src/shared/store");
     const raw = () =>
       new Promise<Record<string, unknown>>((done, fail) => {
         const r = indexedDB.open("moose", 1);

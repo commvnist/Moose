@@ -2,7 +2,7 @@
 // supplies the system's key store and disk helpers.
 
 import type { DesktopBridge } from "../desktop";
-import type { KeyStoreAnswer } from "../keyStore";
+import type { KeyStoreAnswer } from "../shared/keyStore";
 import type { Platform } from "./types";
 
 /// How long a call from the desktop's key store may take before the page

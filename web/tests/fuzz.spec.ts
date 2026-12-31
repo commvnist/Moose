@@ -4,11 +4,11 @@
 
 import { test, expect } from "@playwright/test";
 import { fuzz, mutated, quickest } from "../../scripts/mutate.mjs";
-import { looks, visible, webLink } from "../src/clean";
-import { parseHost, parseInvite } from "../src/links";
-import { claimedName, readable, unnamedGroup, withNames } from "../src/names";
-import type { View } from "../src/protocol";
-import { MAX_FORMATTED, parse, type Inline } from "../src/markdown";
+import { looks, visible, webLink } from "../src/shared/clean";
+import { parseHost, parseInvite } from "../src/shared/links";
+import { claimedName, readable, unnamedGroup, withNames } from "../src/shared/names";
+import type { View } from "../src/shared/protocol";
+import { MAX_FORMATTED, parse, type Inline } from "../src/shared/markdown";
 
 const WRITTEN = [
   "**bold** __under *both*__ ~~gone~~ ||hidden|| _it_ `code` :wave: \\* https://example.com/a?b#c.",

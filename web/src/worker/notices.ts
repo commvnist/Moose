@@ -4,12 +4,12 @@
 // names it keeps for the service worker. It may depend on the pure level rules
 // and the shared protocol, never on the page.
 
-import { APP } from "../name";
-import { plain } from "../markdown";
-import { FOR_GOOD, isMuted, levelIn, threadPlace, type PlaceEntry } from "../levels";
-import { type Former, type Member, type Screen, type ThreadRef, type View, type WakeLevel } from "../protocol";
-import type { Saved, SavedNotify, Store, KeptMessage, ConversationEntry } from "../store";
-import type { StrictChoice } from "../strict";
+import { APP } from "../shared/name";
+import { plain } from "../shared/markdown";
+import { FOR_GOOD, isMuted, levelIn, threadPlace, type PlaceEntry } from "../shared/levels";
+import { type Former, type Member, type Screen, type ThreadRef, type View, type WakeLevel } from "../shared/protocol";
+import type { Saved, SavedNotify, Store, KeptMessage, ConversationEntry } from "../shared/store";
+import type { StrictChoice } from "../shared/strict";
 import type { Session } from "../wasm/moose_wasm.js";
 
 /// A place whose server can wake this device: the fields notices reads and

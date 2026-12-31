@@ -2,12 +2,12 @@
 // helping one of them, and asking for an account on a new device.
 
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
-import type { Asking, HelpDoubt, HelpersScreen } from "./helpers";
+import type { Asking, HelpDoubt, HelpersScreen } from "./shared/helpers";
 import { Setting } from "./ui/Setting";
 import { useNotice } from "./notices";
 import { KeepsAsking } from "./HomeScreen";
 import { NewPassword } from "./NewPassword";
-import type { Friend, HomeScreen, Screen } from "./protocol";
+import type { Friend, HomeScreen, Screen } from "./shared/protocol";
 import { laterFor } from "./savedKey";
 import { client } from "./session";
 import { NewRecoveryKey } from "./profiles";

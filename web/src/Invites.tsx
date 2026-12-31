@@ -4,11 +4,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Client } from "./client";
-import { dayOf, full, time } from "./dates";
+import { dayOf, full, time } from "./shared/dates";
 import { act, can, type Community } from "./community";
-import { splitDoor } from "./links";
+import { splitDoor } from "./shared/links";
 import { useNamed } from "./memberGroups";
-import { P } from "./permissions";
+import { P } from "./shared/permissions";
 import { listed } from "./Moderate";
 import { ask } from "./ui/ask";
 import { CopyButton, useCopy } from "./ui/Copy";
@@ -16,7 +16,7 @@ import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { LongList } from "./ui/LongList";
 import { Notice, Told } from "./ui/Notice";
-import type { Invite, Screen } from "./protocol";
+import type { Invite, Screen } from "./shared/protocol";
 import { nameOf } from "./unnamed";
 
 /// The community's invites as they are now, newest first; null until read.

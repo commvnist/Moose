@@ -2,7 +2,7 @@
 // size and the name: on the built app, with a stand-in for its worker.
 
 import { expect, test, type Page } from "@playwright/test";
-import type { Channel, ConversationTab, ConversationScreen, LockState, Member, Screen, View } from "../src/protocol";
+import type { Channel, ConversationTab, ConversationScreen, LockState, Member, Screen, View } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 import { FIREFOX, MOBILE } from "./engine";
 import { baseScreen } from "./fake/screen";

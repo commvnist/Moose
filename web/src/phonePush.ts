@@ -5,7 +5,7 @@
 // page doesn't run. So it is told what the
 // places are called that a push can name.
 
-import { mayOpen } from "./disk";
+import { mayOpen } from "./shared/disk";
 
 interface MoosePush {
   postMessage(message: string): void;

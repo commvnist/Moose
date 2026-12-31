@@ -22,19 +22,19 @@ import type {
 import { keepAwake } from "./awake";
 import { KeyQueue, SLOTS, type Keyring } from "./callKeys";
 import { mayPlay } from "./callMedia";
-import type { Opens } from "./callOpens";
+import type { Opens } from "./shared/callOpens";
 import { OFFLINE_LIMIT_MS, REJOIN_DELAYS_MS, RejoinTries, rejoins, waitToRejoin } from "./callReconnect";
 import { isSilenced, onPersonVolumes, personVolume, Playback } from "./callVolume";
 import { askNoOthers } from "./callAddresses";
 import { alsoByWeb, webPort } from "./callWeb";
-import { type Hush, sendEvenly } from "./callSound";
+import { type Hush, sendEvenly } from "./shared/callSound";
 import { CallStore, type CallEnd, type CallPlace, type CallState, type CallStats, type Quality } from "./callState";
 import type { Client } from "./client";
 import { fetched } from "./fetched";
 import { LevelMeter } from "./micLevel";
 import { NoiseFilter } from "./noise";
 import { replaced } from "./offline";
-import type { CallEvent, CallPerson } from "./protocol";
+import type { CallEvent, CallPerson } from "./shared/protocol";
 import { quietly } from "./ui/Notice";
 import { AUDIO_BITRATE, onDevice, onVoiceSettings, TALK_RELEASE_MS, voiceSettings, type AudioQuality, type ScreenQuality, type VoiceSettings } from "./voice";
 

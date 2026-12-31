@@ -2,7 +2,7 @@
 // chunk, uploading the sealed bytes with progress, and opening a fetched
 // file. The sealing itself is the shared core's (attachment_* in wasm).
 
-import { MOST_REFUSED, QUIET_MS, refusalIn } from "./refusal";
+import { MOST_REFUSED, QUIET_MS, refusalIn } from "./shared/refusal";
 import { attachment_chunk, attachment_open_chunk, attachment_padme, attachment_seal_chunk } from "./wasm/moose_wasm.js";
 
 export const UNOPENABLE = "This file couldn't be opened.";

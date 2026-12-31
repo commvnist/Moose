@@ -1,7 +1,7 @@
 // What a message may hold, said beside its field where it holds more: none of
 // it is cut off unsaid.
 
-import { MAX_LENGTH } from "../protocol";
+import { MAX_LENGTH } from "../shared/protocol";
 import { Notice } from "../ui/Notice";
 
 /// How many characters `text` is over what one message takes.

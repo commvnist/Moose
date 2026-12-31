@@ -5,10 +5,10 @@
 import { useEffect } from "react";
 import { calls } from "./calls/live";
 import { silence } from "./callVolume";
-import { date } from "./dates";
-import { BanIcon } from "./icons";
+import { date } from "./shared/dates";
+import { BanIcon } from "./icons/index";
 import { Setting } from "./ui/Setting";
-import type { Screen } from "./protocol";
+import type { Screen } from "./shared/protocol";
 import { client } from "./session";
 import { sliceOf } from "./slice";
 import { Avatar } from "./ui/Avatar";

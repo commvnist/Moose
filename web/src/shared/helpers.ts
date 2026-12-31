@@ -4,7 +4,7 @@
 // them; what this app must not rely on the home for, it does itself: the
 // wait before a share is passed on, the word to the person, and the code.
 
-import { helper_answer, helper_drop_digest, helper_give_back, helper_is_code, helper_pass, helper_request, helper_set, helper_tie, helper_token } from "./wasm/moose_wasm.js";
+import { helper_answer, helper_drop_digest, helper_give_back, helper_is_code, helper_pass, helper_request, helper_set, helper_tie, helper_token } from "../wasm/moose_wasm.js";
 import { date, full } from "./dates";
 import { majorityOf } from "./majority";
 import type { FriendEntry } from "./store";

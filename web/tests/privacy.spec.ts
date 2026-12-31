@@ -5,8 +5,8 @@
 import { expect, test, type Page } from "@playwright/test";
 import type { NoticeItem } from "../src/notices";
 import { checksOf, headline, type Facts } from "../src/protection";
-import type { KeyStoreState, Screen, SignedIn } from "../src/protocol";
-import { STRICT_CHOICES, strictOf } from "../src/strict";
+import type { KeyStoreState, Screen, SignedIn } from "../src/shared/protocol";
+import { STRICT_CHOICES, strictOf } from "../src/shared/strict";
 import { watchConsole } from "./console";
 import { NAMED } from "./engine";
 import { baseScreen } from "./fake/screen";

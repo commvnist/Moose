@@ -2,10 +2,10 @@
 // the friends-and-recovery screens share for asking the worker about them.
 
 import { useState } from "react";
-import { date } from "./dates";
-import type { HelpersRequest, HelpersScreen } from "./helpers";
-import { majorityOf, sharedHome } from "./majority";
-import type { HomeScreen, Screen } from "./protocol";
+import { date } from "./shared/dates";
+import type { HelpersRequest, HelpersScreen } from "./shared/helpers";
+import { majorityOf, sharedHome } from "./shared/majority";
+import type { HomeScreen, Screen } from "./shared/protocol";
 import { client } from "./session";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";

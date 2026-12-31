@@ -2,9 +2,9 @@
 
 import { useRef } from "react";
 import type { Client } from "./client";
-import type { ChatMessage } from "./protocol";
+import type { ChatMessage } from "./shared/protocol";
 import { DISAPPEARED } from "./Disappearing";
-import { TrashIcon } from "./icons";
+import { TrashIcon } from "./icons/index";
 import type { Removal } from "./log/MessageRow";
 import { Popover } from "./ui/Popover";
 import { ask } from "./ui/ask";

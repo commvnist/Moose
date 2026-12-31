@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { channelPlace, FOR_GOOD, levelIn, nextEnd, type PlaceEntry } from "../src/levels";
+import { channelPlace, FOR_GOOD, levelIn, nextEnd, type PlaceEntry } from "../src/shared/levels";
 import { watchConsole } from "./console";
 
 watchConsole();

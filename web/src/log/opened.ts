@@ -2,7 +2,7 @@
 // those opened, and saving one to the device.
 
 import { NotPainted, shownUrl, type Painted } from "../paint";
-import { SOUND_TYPES, VIDEO_TYPES } from "../protocol";
+import { SOUND_TYPES, VIDEO_TYPES } from "../shared/protocol";
 import { client } from "../session";
 import { say } from "../ui/Notice";
 

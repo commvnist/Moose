@@ -6,7 +6,7 @@
 // the member can do but enforce nothing themselves.
 
 import { useCallback, useEffect, useId, useMemo, useState, type FormEvent, type ReactNode } from "react";
-import { time } from "./dates";
+import { time } from "./shared/dates";
 import { act, can, channelName, roleName, useLocal, type Community } from "./community";
 import { Setting } from "./ui/Setting";
 import { Client } from "./client";
@@ -16,10 +16,10 @@ import { noTimerHere, TimerChoice } from "./Disappearing";
 import { CopyLink, Invites } from "./Invites";
 import { RolePlace } from "./RolePlace";
 import { RemoveDialog, TimeoutDialog } from "./Moderate";
-import { checkedAs, doubtOf, isDoubted, isUnread } from "./names";
+import { checkedAs, doubtOf, isDoubted, isUnread } from "./shared/names";
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { Choice } from "./VoiceSettings";
-import { P, PERMISSIONS } from "./permissions";
+import { P, PERMISSIONS } from "./shared/permissions";
 import { SLOWMODES } from "./slowmode";
 import { Add } from "./ui/Add";
 import { ask } from "./ui/ask";
@@ -33,7 +33,7 @@ import { Notice, Told } from "./ui/Notice";
 import { useLists, useWebhookLinks } from "./ui/webhookLinks";
 import { awayLately } from "./OwnerAway";
 import { useStateOf } from "./Status";
-import { STATE_NAMES } from "./status";
+import { STATE_NAMES } from "./shared/status";
 import type {
   AutomodRule,
   BotCard,
@@ -45,7 +45,7 @@ import type {
   Role,
   Screen,
   Verification,
-} from "./protocol";
+} from "./shared/protocol";
 import { nameInList, nameOf, nameOfBan } from "./unnamed";
 
 /// What a bot is granted in each channel picked for it: to read, answer

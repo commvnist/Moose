@@ -3,7 +3,7 @@
 // connection the test drives.
 
 import { test, expect, type Page } from "@playwright/test";
-import type { CallEvent, CallPerson, Channel, Member, Screen, View } from "../src/protocol";
+import type { CallEvent, CallPerson, Channel, Member, Screen, View } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 import { pressedAtOnce } from "./quick";
 import { FIREFOX, MOBILE } from "./engine";

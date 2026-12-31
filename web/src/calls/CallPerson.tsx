@@ -6,7 +6,7 @@ import { memo, useId, useRef, useState, useSyncExternalStore } from "react";
 import { useBlocked } from "../Blocking";
 import type { CallParticipant, CallStats, Quality } from "../callState";
 import { MAX_VOLUME, setPersonVolume, usePersonVolumes } from "../callVolume";
-import { MicOffIcon } from "../icons";
+import { MicOffIcon } from "../icons/index";
 import { client } from "../session";
 import { Avatar } from "../ui/Avatar";
 import { Popover } from "../ui/Popover";

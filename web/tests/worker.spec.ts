@@ -6,9 +6,9 @@ import { test, expect, type Browser, type BrowserContext, type Page, type Worker
 import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer, type ViteDevServer } from "vite";
-import type { ChatMessage } from "../src/protocol";
-import { fold } from "../src/rich";
-import { pinned, repliesOf } from "../src/threads";
+import type { ChatMessage } from "../src/shared/protocol";
+import { fold } from "../src/shared/rich";
+import { pinned, repliesOf } from "../src/shared/threads";
 import { snapshotOf, type Part } from "./fake/engine";
 import { chance } from "./nasty";
 import { watchConsole } from "./console";
@@ -48,7 +48,7 @@ globalThis.postMessage = (m, ...more) => (m?.type === "unnotify" && told.push(m.
 /// Put after it: what a test asks of it and looks at. `stores` is here as an
 /// import() from a test's own code in a worker crashes the page in Firefox.
 const INSIDE = `
-import * as stores from "./store";
+import * as stores from "./shared/store";
 globalThis.inside = { stores, fetchFile: (where, channel, message, index) => fileSvc.fetchFile(where, channel, message, index), goneThread, homeScreen, afterKept, startDms, saved: () => saved, serve, sessionOf, conns, spaceConn, saver, communityCards, finishAccount, readyForAccount, takeNewKeys, sweepDue, keptEdits, keepEdit, editKey, fileSecrets: { get: (...args) => fileSvc.getSecret(...args), set: (...args) => fileSvc.setSecret(...args), delete: (...args) => fileSvc.dropSecret(...args) }, signInWith, placeConversation, sealedLists, wipeTraces: () => fileSvc.wipeTraces(), spans: (room) => sessionOf(room).screen.spans, accountWarning, keepOpen, ended, owed, TAB, profiles, push, readProfile, storeProfile, kept: () => history, store: () => store, offer, tellFriends, enqueue, flushOutbox, doorFrom, doorsOfFriends, setFriend, enter, joinConversation, askHostState, askHost, forgetKept, lostIn, uploadsFor: (where) => fileSvc.uploadsFor(where), openListed, startConversation, joinAt, networkOf, learnProfileKey, syncInbox, lockToRecovery, profileKeys: () => saved.profileKeys ?? {} };
 /// Requests that wait, that the home was asked of a move, and an account a
 /// link sent.
@@ -68,9 +68,10 @@ inside.warn = (w) => {
 };`;
 
 test.beforeAll(async () => {
-  const asked = readdirSync(path("../src"))
-    .filter((f) => f.endsWith(".ts"))
-    .flatMap((f) => [...readFileSync(path(`../src/${f}`), "utf8").matchAll(/\{([^}]*)\} from "\.\/wasm\/moose_wasm\.js"/g)]);
+  const asked = readdirSync(path("../src"), { recursive: true })
+    .map((f) => String(f).replaceAll("\\", "/"))
+    .filter((f) => f.endsWith(".ts") && !f.startsWith("wasm/"))
+    .flatMap((f) => [...readFileSync(path(`../src/${f}`), "utf8").matchAll(/\{([^}]*)\} from "(?:\.\.?\/)+wasm\/moose_wasm\.js"/g)]);
   const names = new Set(asked.flatMap(([, list]) => list.split(",").flatMap((n) => n.trim() || [])));
   const made = readFileSync(path("./fake/engine.ts"), "utf8");
   const missing = [...names].filter((n) => !new RegExp(`export (const|class) ${n}\\b`).test(made));
@@ -95,7 +96,7 @@ test.beforeAll(async () => {
           // One file that takes for ever.
           if (id.includes("/src/hidden.worker.ts")) return `addEventListener("message", ({ data }) => { while (data.file.name === "endless.jpg"); });${code}`;
           // As in an installed app, for a worker named so.
-          if (id.includes("/src/disk.ts")) return code.replace(/import\.meta\.env\?\.VITE_MOOSE_PACKAGED === "1"/, 'location.search.includes("packaged")');
+          if (id.includes("/src/shared/disk.ts")) return code.replace(/import\.meta\.env\?\.VITE_MOOSE_PACKAGED === "1"/, 'location.search.includes("packaged")');
           if (id.includes("/src/worker.ts")) {
             const made = id.endsWith("?keeps-none") ? code.replace(/const KEEP_HISTORY = [^;]+;/, "const KEEP_HISTORY = false;") : code;
             return `${ALONE}globalThis.engineCut = ${cut.engine};${made}${INSIDE}`;
@@ -137,7 +138,7 @@ async function device(context: BrowserContext, followed = false, more: Record<st
       const { Store } = await import(store);
       const { snapshotOf } = await import(engine);
       // As the worker does as it starts: until told, the store waits 3 s.
-      const disk = "/src/disk.ts";
+      const disk = "/src/shared/disk.ts";
       const { setApp } = await import(disk);
       setApp(() => Promise.resolve(undefined), () => Promise.resolve("done"));
       const account = {
@@ -150,7 +151,7 @@ async function device(context: BrowserContext, followed = false, more: Record<st
       };
       await (await Store.open()).save(account, []);
     },
-    [HOME, [ROOM, OTHER], followed ? HUB : "", "/src/store.ts", "/tests/fake/engine.ts", more] as const,
+    [HOME, [ROOM, OTHER], followed ? HUB : "", "/src/shared/store.ts", "/tests/fake/engine.ts", more] as const,
   );
   await page.close();
 }
@@ -172,9 +173,9 @@ async function loaded(context: BrowserContext, script = "/src/worker.ts"): Promi
   await page.goto(origin);
   const started = page.waitForEvent("worker");
   await page.evaluate(async (url) => {
-    const cleaning = "/src/cleaning.ts";
+    const cleaning = "/src/shared/cleaning.ts";
     const { cleaners } = await import(cleaning);
-    const leaving = "/src/leaving.ts";
+    const leaving = "/src/shared/leaving.ts";
     const { leavingHere } = await import(leaving);
     const worker = new Worker(url, { type: "module" });
     const said = [] as string[];
@@ -3237,7 +3238,7 @@ async function keepMessage(context: BrowserContext) {
     const place = { where: "here", root: "r" };
     history.keep(place, { id: 1, channel: 1, sender: 2, sentAt: 1, serverTime: 1, text: "kept", held: null, attachments: [] });
     await history.newest(place, 1);
-  }, "/src/store.ts");
+  }, "/src/shared/store.ts");
   await page.close();
 }
 const messagesKept = ({ page }: Tab): Promise<number> =>
@@ -6461,7 +6462,7 @@ test.describe(() => {
             worker.onmessage = ({ data }) => done(data);
             worker.onerror = (e) => done(`failed: ${e.message}`);
           }),
-        `${origin}src/store.ts`,
+        `${origin}src/shared/store.ts`,
       );
       expect(opened, `round ${round}`).toBe("open");
       await page.waitForTimeout(Math.random() * 60);
@@ -6473,7 +6474,7 @@ test.describe(() => {
     await page.goto(origin);
     await page.evaluate(async () => {
       const g = globalThis as any;
-      const turns = "/src/turns.ts";
+      const turns = "/src/shared/turns.ts";
       const { begun, turnOn } = await import(turns);
       const db = await new Promise<IDBDatabase>((done) => {
         const opening = indexedDB.open("turns", 1);
@@ -8502,7 +8503,7 @@ for (const [what, silentOne] of [["refuses its storage", false], ["never answers
           new Promise((done) => later(done, 2_000, "nothing")),
         ]);
       },
-      ["/src/ways.ts", silentOne] as const,
+      ["/src/shared/ways.ts", silentOne] as const,
     );
     expect(answer).toBe("ok");
   });

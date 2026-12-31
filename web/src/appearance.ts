@@ -2,7 +2,7 @@
 // device. Loaded before the app draws, so nothing changes under the eye.
 
 import { localSettings } from "./localSettings";
-import { APPEARANCE } from "./storageNames";
+import { APPEARANCE } from "./shared/storageNames";
 
 /// The Android app's own windows and what is behind the system's bars
 /// follow the page (Themes.java); the desktop app looks by itself.

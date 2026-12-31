@@ -1,6 +1,6 @@
 // What ends a message that waits here for something before it goes.
 
-import type { PendingMessage } from "../protocol";
+import type { PendingMessage } from "../shared/protocol";
 import { slowmodeText } from "../slowmode";
 import { useLeftUntil } from "../ui/countdown";
 

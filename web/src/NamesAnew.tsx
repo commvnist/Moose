@@ -6,10 +6,10 @@
 import { useEffect, useId, useState } from "react";
 import type { Client } from "./client";
 import { act, can, channelName, type Community } from "./community";
-import { CLOSED, isUnread, namesClosed } from "./names";
-import { P } from "./permissions";
-import type { Action, ConversationScreen, Screen } from "./protocol";
-import { full, sentence, when } from "./dates";
+import { CLOSED, isUnread, namesClosed } from "./shared/names";
+import { P } from "./shared/permissions";
+import type { Action, ConversationScreen, Screen } from "./shared/protocol";
+import { full, sentence, when } from "./shared/dates";
 import { nameOf } from "./unnamed";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";

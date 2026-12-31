@@ -2,7 +2,7 @@
 // for each meaning, wherever it is shown.
 
 import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { REPORTED } from "../protocol";
+import { REPORTED } from "../shared/protocol";
 import { useClear } from "./clear";
 import { isPoppedUp } from "./Popover";
 

@@ -4,14 +4,14 @@
 // worker tells it (src/changes.ts). It answers only what a conversation
 // asks; whoever tests with it drives the rest through `window.fake`.
 
-import { strictOf } from "../../src/strict";
-import { apply, Sent, tell } from "../../src/changes";
-import type { Action, Channel, ChatMessage, Draft, FileInfo, Member, PendingMessage, Push, Request, Screen, UploadChip } from "../../src/protocol";
+import { strictOf } from "../../src/shared/strict";
+import { apply, Sent, tell } from "../../src/shared/changes";
+import type { Action, Channel, ChatMessage, Draft, FileInfo, Member, PendingMessage, Push, Request, Screen, UploadChip } from "../../src/shared/protocol";
 import { roomFor } from "../../src/pictures";
 import { ForumReading, type Answer } from "../../src/forum";
-import { entryOf, PostIndex, threadOf, type Cursor } from "../../src/postIndex";
-import { Reading } from "../../src/reading";
-import type { History, KeptMessage, KeptReplies } from "../../src/store";
+import { entryOf, PostIndex, threadOf, type Cursor } from "../../src/shared/postIndex";
+import { Reading } from "../../src/shared/reading";
+import type { History, KeptMessage, KeptReplies } from "../../src/shared/store";
 import { ThreadReading, type ThreadAnswer } from "../../src/thread";
 
 const asked = new URLSearchParams(location.search);

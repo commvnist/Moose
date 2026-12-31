@@ -4,8 +4,8 @@
 // composer shows "@Name" and sends the token; a message shows the name.
 
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { doubtOf, shownName } from "./names";
-import type { Member, Role } from "./protocol";
+import { doubtOf, shownName } from "./shared/names";
+import type { Member, Role } from "./shared/protocol";
 
 /// `text` in small letters, for two spellings of one name to be the same: an
 /// accent may be part of its letter or stand behind it, and a Greek word ends

@@ -101,7 +101,7 @@ const LOAD_AGAIN_MS = [500, 2_500];
 export function cleaners(answer: (id: string, answer: CleanAnswer) => void, unloaded: string): (call: CleanCall) => void {
   const at = new Map<string, Worker>();
   const start = (id: string, ask: CleanAsk, tries = 0) => {
-    const worker = new Worker(new URL("./hidden.worker.ts", import.meta.url), { type: "module" });
+    const worker = new Worker(new URL("../hidden.worker.ts", import.meta.url), { type: "module" });
     at.set(id, worker);
     worker.onmessage = ({ data }: MessageEvent<CleanAnswer>) => answer(id, data);
     worker.onerror = (event) => {

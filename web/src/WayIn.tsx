@@ -3,7 +3,7 @@
 
 import { useEffect, useState } from "react";
 import { Cancelled, passkeysLikely, usePasskey } from "./passkey";
-import type { WayIn } from "./protocol";
+import type { WayIn } from "./shared/protocol";
 import { client } from "./session";
 import { phonePasskey } from "./phonePasskey";
 import { inApp } from "./system";

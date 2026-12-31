@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { desktop } from "./desktop";
-import type { LockState } from "./protocol";
+import type { LockState } from "./shared/protocol";
 import { client } from "./session";
 import { LOCK_CHANGED } from "./lockChanged";
 

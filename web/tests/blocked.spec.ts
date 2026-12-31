@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "../src/blocked";
-import { fold } from "../src/rich";
-import type { ChatMessage } from "../src/protocol";
+import { fold } from "../src/shared/rich";
+import type { ChatMessage } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 
 watchConsole();

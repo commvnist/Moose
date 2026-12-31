@@ -2,8 +2,8 @@
 // open. Fakes spread it and set what their test reads, so a field added to
 // Screen is named by the type checker here instead of timing a test out.
 
-import type { Screen } from "../../src/protocol";
-import { strictOf } from "../../src/strict";
+import type { Screen } from "../../src/shared/protocol";
+import { strictOf } from "../../src/shared/strict";
 
 export function baseScreen(): Screen {
   return {

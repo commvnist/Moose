@@ -4,11 +4,11 @@ import { useMemo, useState } from "react";
 import { Client } from "./client";
 import { act, can, roleName, useLocal, type Community } from "./community";
 import { useNamed } from "./memberGroups";
-import { P, PERMISSIONS, rank, rankOf, roleBelow } from "./permissions";
+import { P, PERMISSIONS, rank, rankOf, roleBelow } from "./shared/permissions";
 import { ask } from "./ui/ask";
 import { Told } from "./ui/Notice";
 import { PersonChoice } from "./ui/PersonChoice";
-import type { Channel, Overwrite, Screen } from "./protocol";
+import type { Channel, Overwrite, Screen } from "./shared/protocol";
 import { nameInList } from "./unnamed";
 
 type Answer = "allow" | "inherit" | "deny";

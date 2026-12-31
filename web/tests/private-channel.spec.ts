@@ -2,10 +2,10 @@
 // stops: on a stand-in for the connection that can be cut after any change.
 
 import { test, expect } from "@playwright/test";
-import { P } from "../src/permissions";
-import { createPrivate, keepClosed } from "../src/privateChannel";
-import type { Hands } from "../src/removal";
-import type { Action, Overwrite, View } from "../src/protocol";
+import { P } from "../src/shared/permissions";
+import { createPrivate, keepClosed } from "../src/shared/privateChannel";
+import type { Hands } from "../src/shared/removal";
+import type { Action, Overwrite, View } from "../src/shared/protocol";
 import { watchConsole } from "./console";
 
 watchConsole();

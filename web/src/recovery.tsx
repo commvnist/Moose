@@ -3,9 +3,9 @@
 
 import { useEffect, useState, useSyncExternalStore, type FormEvent } from "react";
 import type { Client } from "./client";
-import { date } from "./dates";
+import { date } from "./shared/dates";
 import { Setting } from "./ui/Setting";
-import type { Screen } from "./protocol";
+import type { Screen } from "./shared/protocol";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice, quietly } from "./ui/Notice";

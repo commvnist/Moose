@@ -4,11 +4,11 @@
 
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
 import type { Client } from "./client";
-import type { Screen } from "./protocol";
+import type { Screen } from "./shared/protocol";
 import { Dialog } from "./ui/Dialog";
 import { Avatar } from "./ui/Avatar";
 import { chosenPicture, smallUrl } from "./paint";
-import { PROFILE_ABOUT_MAX, PROFILE_PICTURE_MAX } from "./protocol";
+import { PROFILE_ABOUT_MAX, PROFILE_PICTURE_MAX } from "./shared/protocol";
 import { FormEnd } from "./ui/FormEnd";
 import { Notice } from "./ui/Notice";
 import { SectionEnd } from "./ui/SettingsSurface";

@@ -4,8 +4,8 @@
 
 import type { Client } from "./client";
 import { desktop } from "./desktop";
-import type { Screen } from "./protocol";
-import { isDnd } from "./status";
+import type { Screen } from "./shared/protocol";
+import { isDnd } from "./shared/status";
 
 /// Unread mentions on the server rail and unread messages of conversations,
 /// but of muted ones; none at Do not disturb.

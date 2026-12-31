@@ -4,12 +4,12 @@
 // them, so the website and the Android app send links without previews.
 
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { parse, type Inline } from "./markdown";
+import { parse, type Inline } from "./shared/markdown";
 import { shrink } from "./emoji";
-import type { LinkPreview } from "./protocol";
+import type { LinkPreview } from "./shared/protocol";
 import { desktop } from "./desktop";
-import { hasDoor } from "./links";
-import { PREVIEWS } from "./storageNames";
+import { hasDoor } from "./shared/links";
+import { PREVIEWS } from "./shared/storageNames";
 
 /// Whether this app can make previews at all.
 export const canPreview = !!desktop;

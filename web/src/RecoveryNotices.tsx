@@ -2,17 +2,17 @@
 // isn't saved, that one is gone, and that this browser deletes what is here.
 
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { date } from "./dates";
+import { date } from "./shared/dates";
 import { forgetsUnvisited } from "./keep";
 import { localSettings } from "./localSettings";
-import { APP } from "./name";
+import { APP } from "./shared/name";
 import { notices, useNotice } from "./notices";
-import type { Screen } from "./protocol";
+import type { Screen } from "./shared/protocol";
 import { goesSoon, laterFor } from "./savedKey";
 import { client } from "./session";
 import { openSettings } from "./settingsState";
 import { SaveRecoveryKey } from "./Setup";
-import { FORGETS_TOLD } from "./storageNames";
+import { FORGETS_TOLD } from "./shared/storageNames";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /// Its dialog, with what is on the screen by then: another tab may have

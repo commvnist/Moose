@@ -2,10 +2,10 @@
 // looked, and where else to look.
 
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
-import { iso, time } from "./dates";
-import { fileName } from "./clean";
-import type { FoundMessage, SearchReply } from "./protocol";
-import { excerpt, terms } from "./search";
+import { iso, time } from "./shared/dates";
+import { fileName } from "./shared/clean";
+import type { FoundMessage, SearchReply } from "./shared/protocol";
+import { excerpt, terms } from "./shared/search";
 import { client } from "./session";
 import { Dialog } from "./ui/Dialog";
 import { Notice } from "./ui/Notice";

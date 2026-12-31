@@ -6,7 +6,7 @@
 // a call's frame keys, which go to the page: LiveKit's room needs WebRTC,
 // which workers lack.
 
-import { APP } from "./name";
+import { APP } from "./shared/name";
 import { Problem } from "./problem";
 import init, {
   lock_pin_cost,
@@ -85,9 +85,9 @@ import init, {
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
 import { paddedSize } from "./files";
 import { FilesGone, FilesService, TIDY_AFTER_MS, type ArrivedFile, type Upload } from "./worker/files";
-import { personName, thingName, visible } from "./clean";
-import { createPrivate, keepClosed } from "./privateChannel";
-import { recentOf, remove, type Hands } from "./removal";
+import { cleaned, personName, thingName, visible } from "./shared/clean";
+import { createPrivate, keepClosed } from "./shared/privateChannel";
+import { recentOf, remove, type Hands } from "./shared/removal";
 import type {
   AccountChange,
   AuditEntry,
@@ -147,7 +147,7 @@ import type {
   TakenBack,
   View,
   WakeLevel,
-} from "./protocol";
+} from "./shared/protocol";
 import {
   conversationChannel,
   GROUP_SIZE,
@@ -157,25 +157,26 @@ import {
   PROFILE_STATUS_MAX,
   shownInline,
   REPORTED,
-} from "./protocol";
+} from "./shared/protocol";
+import { Sent } from "./shared/changes";
 import { ForumReading, type Answer as PostsAnswer } from "./forum";
 import { ThreadReading, type ThreadAnswer } from "./thread";
-import { isRow, Reading } from "./reading";
-import { deletionKey, disappeared, emptied } from "./deletions";
-import { copyWaits, openCopies, openCopy, passwordOf, sealCopies, sealCopy, signInsIn, type RecoveryCopy, type SignInKey } from "./recoveryCopy";
-import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./expiry";
-import { editsMessage, isSentAgain, namingNow, numberOf } from "./rich";
-import { hasRoom, isDiskFull, isInUse, isUnread, isTorn, lastFree, mayOpen, mayStore, saysFull, setApp } from "./disk";
-import { dayOf } from "./dates";
-import { leavingBy, leavingNoted, leavingOver, nextNumber, noteLeaving, type Leaving } from "./leaving";
-import { judgeStarts, risen } from "./starts";
-import { SEALED_PLACEHOLDERS, checkedAs, claimedName, hasUnread, lacksNames, shownName, unnamedGroup, withNames } from "./names";
-import { oneLess, replyCounts, takesNaming } from "./threads";
-import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
+import { isRow, Reading } from "./shared/reading";
+import { deletionKey, disappeared, emptied } from "./shared/deletions";
+import { copyWaits, openCopies, openCopy, passwordOf, sealCopies, sealCopy, signInsIn, type RecoveryCopy, type SignInKey } from "./shared/recoveryCopy";
+import { clockBehind, dueUntil, hadAt, hiddenUntil, isDue, sweep, type Timed } from "./shared/expiry";
+import { editsMessage, isSentAgain, namingNow, numberOf } from "./shared/rich";
+import { asksByWriting, hasRoom, isDiskFull, isInUse, isUnread, opensNothing, isTorn, lastFree, mayOpen, mayStore, needsRoom, saysFull, setApp, setChecking, setStuck } from "./shared/disk";
+import { dayOf } from "./shared/dates";
+import { leavingBy, leavingNoted, leavingOver, nextNumber, noteLeaving, type Leaving } from "./shared/leaving";
+import { judgeStarts, risen } from "./shared/starts";
+import { SEALED_PLACEHOLDERS, checkedAs, claimedName, hasUnread, lacksNames, readable, shownName, unnamedGroup, withNames } from "./shared/names";
+import { oneLess, replyCounts, takesNaming } from "./shared/threads";
+import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./shared/vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
-import { channelPlace, isMuted, nextEnd, threadPlace, type PlaceEntry } from "./levels";
-import { type FriendLink, communityKey, domainOf, friendLink, hostNaming, originOf, parseCommunityKey, parseFriendLink, parseHost, serverName, splitDoor, typedUrl } from "./links";
-import { type Claim, type Compared, type HeldKey, KeyChecks, type Pin } from "./keyChecks";
+import { channelPlace, isMuted, nextEnd, threadPlace, type PlaceEntry } from "./shared/levels";
+import { type FriendLink, communityKey, domainOf, friendLink, hostNaming, originOf, parseCommunityKey, parseFriendLink, parseHost, serverName, splitDoor, typedUrl } from "./shared/links";
+import { type Claim, type Compared, type HeldKey, KeyChecks, type Pin } from "./shared/keyChecks";
 import {
   AuthMissing,
   History,
@@ -232,7 +233,7 @@ import {
   sideOf,
   takenOver,
   type HandedOver,
-} from "./store";
+} from "./shared/store";
 import { legible } from "./legible";
 import { SearchService } from "./worker/search";
 import { NoticesService, pushId } from "./worker/notices";
@@ -248,24 +249,25 @@ import {
   StorageService,
   type KeptEdit,
 } from "./worker/storage";
-import { type Presence, type StatusEntry } from "./status";
-import { Helpers, type HelperEntry } from "./helpers";
-import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./strict";
+import { Views } from "./views";
+import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } from "./shared/status";
+import { Helpers, type HelperEntry } from "./shared/helpers";
+import { isStrict, STRICT_CHOICES, strictOf, type Strict, type StrictChoice, type StrictEntry } from "./shared/strict";
 import { Statuses, type Place as StatusPlace } from "./statuses";
-import { unsentWords } from "./unsentWords";
+import { unsentWords } from "./shared/unsentWords";
 import { queuedText } from "./queuedText";
-import { end, Saver, type Keep } from "./saver";
-import { GIVEN, NO_PART, NOT_LOADED, NOT_WHOLE, type Given, type GivenFiles } from "./given";
-import { heardState } from "./host";
+import { end, Saver, type Keep } from "./shared/saver";
+import { GIVEN, NO_PART, NOT_LOADED, NOT_WHOLE, type Given, type GivenFiles } from "./shared/given";
+import { heardState } from "./shared/host";
 import { MIN_PASSWORD, giveCommon, passwordProblem } from "./password";
-import { KEY_STORES_OFFERED, freeUp, keeperFailed, mendFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./keyStore";
-import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./moveTries";
+import { KEY_STORES_OFFERED, freeUp, keeperFailed, mendFailed, type KeyStoreAnswer, type KeyStoreCall, type KeyStoreError, type KeyStoreKind, likelyStore } from "./shared/keyStore";
+import { dropTry, forgetMoveTries, moveTries, noteTry, type MoveTry } from "./shared/moveTries";
 import { brokenWords } from "./breaking";
-import { P } from "./permissions";
-import { noAnswer, refusalOf } from "./refusal";
-import { SignIns, type Ordered } from "./signins";
-import { ONE_AT_A_TIME } from "./turns";
-import { ShutOut, anyDoorOf, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, spare, takeWays, waysOf } from "./ways";
+import { P } from "./shared/permissions";
+import { noAnswer, refusalOf } from "./shared/refusal";
+import { SignIns, type Ordered } from "./shared/signins";
+import { ONE_AT_A_TIME } from "./shared/turns";
+import { ShutOut, afterFailing, anyDoorOf, asksFirst, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, socketAt, spare, takeWays, waysOf } from "./shared/ways";
 
 /// How long this device keeps a recovery key nobody has saved yet. After
 /// it, the account can never have one: replacing it takes the old one.

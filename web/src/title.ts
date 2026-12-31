@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { APP } from "./name";
+import { APP } from "./shared/name";
 
 /// The tab's title: what is shown, with the unread count before it, so a
 /// tab in the background says there is something new.

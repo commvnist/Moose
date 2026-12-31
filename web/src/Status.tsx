@@ -4,12 +4,12 @@
 
 import { useId, useRef, useState, type FormEvent, type RefObject } from "react";
 import { useBlocked } from "./Blocking";
-import { visible } from "./clean";
-import { time } from "./dates";
+import { visible } from "./shared/clean";
+import { time } from "./shared/dates";
 import { EmojiPicker } from "./EmojiPicker";
-import { CloseIcon, PencilIcon, SettingsIcon, SmileIcon } from "./icons";
+import { CloseIcon, PencilIcon, SettingsIcon, SmileIcon } from "./icons/index";
 import { useProfile } from "./profiles";
-import type { Member } from "./protocol";
+import type { Member } from "./shared/protocol";
 import { client, profiles } from "./session";
 import { openSettings } from "./settingsState";
 import { sliceOf } from "./slice";
@@ -27,7 +27,7 @@ import {
   type Ending,
   type Line,
   type OwnStatus,
-} from "./status";
+} from "./shared/status";
 import { Avatar } from "./ui/Avatar";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";

@@ -5,8 +5,8 @@
 import { useEffect, useId, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ErrorBoundary, Part } from "../ErrorBoundary";
-import { ChevronLeftIcon, CloseIcon } from "../icons";
-import { APP } from "../name";
+import { ChevronLeftIcon, CloseIcon } from "../icons/index";
+import { APP } from "../shared/name";
 import { useBack } from "./back";
 
 const FIELD =

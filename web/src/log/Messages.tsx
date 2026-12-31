@@ -19,19 +19,19 @@ import {
   type Ref,
 } from "react";
 import { BlockedMessages } from "../Blocking";
-import { fileName } from "../clean";
-import { day, full } from "../dates";
+import { fileName } from "../shared/clean";
+import { day, full } from "../shared/dates";
 import { ErrorBoundary } from "../ErrorBoundary";
 import { DeletedRow } from "../Deleting";
-import { ArrowDownIcon } from "../icons";
-import { plain } from "../markdown";
+import { ArrowDownIcon } from "../icons/index";
+import { plain } from "../shared/markdown";
 import { mentionNames } from "../mentions";
 import { editsLeftIn, leaveEdit, leftEdit, writeEdit } from "../drafts";
-import type { ChatMessage, Member, PendingMessage, Role, Span, StillThere, Webhook } from "../protocol";
+import type { ChatMessage, Member, PendingMessage, Role, Span, StillThere, Webhook } from "../shared/protocol";
 import type { Counts } from "../folding";
-import { repliesSaid } from "../threads";
-import type { Shown } from "../rich";
-import { changes, Made, patched, placeOf, Places } from "../sorted";
+import { repliesSaid } from "../shared/threads";
+import type { Shown } from "../shared/rich";
+import { changes, Made, patched, placeOf, Places } from "../shared/sorted";
 import { Log, type LogHandle } from "./Log";
 import { joined, MAY, MessageRow, removalOf, type Going, type RowActions, type State, wasNotSent } from "./MessageRow";
 import { stillThereOf } from "../TakenOver";

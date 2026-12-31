@@ -3,8 +3,8 @@
 
 import { useEffect, useState } from "react";
 import { client } from "./session";
-import type { HomeScreen, SignedIn } from "./protocol";
-import { claimedName } from "./names";
+import type { HomeScreen, SignedIn } from "./shared/protocol";
+import { claimedName } from "./shared/names";
 import { RemoveEarlier } from "./removeEarlier";
 import { useRun } from "./settingsState";
 import { ShutOut } from "./ShutOut";

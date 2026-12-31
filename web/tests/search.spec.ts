@@ -1,7 +1,7 @@
 // How message search folds and matches words.
 
 import { test, expect } from "@playwright/test";
-import { matches, terms, words } from "../src/search";
+import { matches, terms, words } from "../src/shared/search";
 import { watchConsole } from "./console";
 
 watchConsole();

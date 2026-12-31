@@ -4,19 +4,19 @@
 
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
-import { CopyIcon } from "./icons";
+import { CopyIcon } from "./icons/index";
 import { ShortcutsList } from "./Keyboard";
 import { desktop } from "./desktop";
-import { originOf, serverName, splitDoor } from "./links";
+import { originOf, serverName, splitDoor } from "./shared/links";
 import { Setting } from "./ui/Setting";
 import { CustomEmojiSettings } from "./MessageParts";
-import { APP } from "./name";
+import { APP } from "./shared/name";
 import { NotificationSettings, unsubscribe } from "./notify";
 import { useWayIn } from "./WayIn";
 import { phoneMove } from "./phoneMove";
 import { PrivacySettings } from "./Privacy";
 import { ProfileSettings } from "./profiles";
-import type { HomeScreen, Screen, ServerTab } from "./protocol";
+import type { HomeScreen, Screen, ServerTab } from "./shared/protocol";
 import { client, profiles } from "./session";
 import { inApp, inPhoneApp } from "./system";
 import { StatusRow } from "./Status";
