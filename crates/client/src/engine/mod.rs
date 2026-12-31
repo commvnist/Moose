@@ -66,15 +66,9 @@ pub struct Engine {
     pub(crate) measured: presence::Measured,
     pub(crate) groups: groups::Groups,
     pub(crate) statuses: Box<Statuses>,
-    /// Unix seconds, as last given: what is signed is dated by it, and what
-    /// others dated held against it.
-    pub(crate) now: u64,
-    /// What waits count in, ms: it runs with the clock given and never goes
-    /// back, as whatever waits would wait for as long as that did.
-    pub(crate) now_ms: u64,
-    /// How far that is ahead of the clock given, once that was set back.
-    pub(crate) set_back_ms: u64,
-    pub(crate) out: Vec<Vec<u8>>,
+    /// The clock, and what goes out.
+    pub(crate) out: Out,
+    pub(crate) frames: Vec<Vec<u8>>,
     pub(crate) events: Vec<Event>,
     /// An entry joined the log since [`Engine::take_log_moved`] last
     /// answered: the app saves the engine then, so a reload while the
@@ -120,10 +114,8 @@ impl Engine {
             measured: presence::Measured::default(),
             groups: Default::default(),
             statuses: Box::default(),
-            now: 0,
-            now_ms: 0,
-            set_back_ms: 0,
-            out: Vec::new(),
+            out: Default::default(),
+            frames: Vec::new(),
             events: Vec::new(),
             log_moved: false,
         })
@@ -139,7 +131,7 @@ impl Engine {
         self.names_checked_for_take();
         self.tell_lacking();
         (
-            std::mem::take(&mut self.out),
+            std::mem::take(&mut self.frames),
             std::mem::take(&mut self.events),
         )
     }
@@ -249,7 +241,7 @@ impl Engine {
             c.channels
                 .get(&channel)
                 .is_some_and(|ch| ch.kind == moose_core::community::ChannelKind::Text)
-                && c.channel_permissions(&self.identity(), channel, self.now)
+                && c.channel_permissions(&self.identity(), channel, self.out.clock.now)
                     .contains(Permissions::VIEW_CHANNEL)
         })
     }

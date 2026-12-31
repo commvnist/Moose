@@ -49,11 +49,11 @@ impl<'a> PresenceView<'a> {
     }
 
     pub(super) fn now_ms(&self) -> u64 {
-        self.0.now_ms
+        self.0.out.clock.now_ms
     }
 
     pub(super) fn now(&self) -> u64 {
-        self.0.now
+        self.0.out.clock.now
     }
 
     pub(super) fn signed_in(&self) -> bool {
@@ -97,7 +97,7 @@ impl<'a> PresenceView<'a> {
     }
 
     pub(super) fn server_now(&self) -> u64 {
-        self.0.session.server_clock.at(self.0.now)
+        self.0.session.server_clock.at(self.0.out.clock.now)
     }
 
     pub(super) fn is_reading(&self) -> bool {

@@ -627,7 +627,7 @@ impl Engine {
     }
 
     pub(crate) fn names_keys_may_come(&mut self) {
-        let now_ms = self.now_ms;
+        let now_ms = self.out.clock.now_ms;
         self.names.names_keys_may_come(now_ms);
     }
 

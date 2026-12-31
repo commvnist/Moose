@@ -356,7 +356,7 @@ impl Engine {
     /// Gives back a text for `channel` that slow mode refused. A message
     /// keeps its files.
     pub(crate) fn give_back_slowed(&mut self, channel: Id, text: &Queued, why: impl Into<String>) {
-        let wait = self.slowmode_wait(channel, self.now);
+        let wait = self.slowmode_wait(channel, self.out.clock.now);
         let Some(unsent) = self.as_unsent(channel, text) else {
             return self.give_up_text(channel, text, why);
         };
@@ -708,7 +708,7 @@ impl Engine {
         let sealed = self.community.as_ref().and_then(|c| {
             let card = c.bot(bot)?;
             let reads = c
-                .channel_permissions(bot, channel, self.now)
+                .channel_permissions(bot, channel, self.out.clock.now)
                 .contains(Permissions::VIEW_CHANNEL);
             (reads && card.commands.contains_key(name)).then(|| {
                 moose_core::bot_commands::seal(bot, &card.command_key, name, args, channel, &me)
@@ -772,7 +772,7 @@ impl Engine {
             text.lasting = waiting.lasting;
             text.edit = Some(Box::new(waiting.edit));
         }
-        text.queued_at = self.now.max(1);
+        text.queued_at = self.out.clock.now.max(1);
         text.secrets = self.secrets_of(text.files());
         if text.secrets.iter().all(Vec::is_empty) {
             text.secrets.clear();
@@ -1091,7 +1091,7 @@ impl Engine {
         }
         if self.is_removing() {
             // Whoever is on their way out is still in the group.
-            let look = self.now_ms + catch_up::RETRY_MS;
+            let look = self.out.clock.now_ms + catch_up::RETRY_MS;
             let s = self.groups.slots.entry(slot).or_default();
             s.turn_at = s.turn_at.or(Some(look));
             self.idle(slot);
@@ -1148,7 +1148,7 @@ impl Engine {
         if self.with_server(channel) {
             // One at a time: the next goes once that is answered, wherever
             // the channel was when it left.
-            let look = self.now_ms + catch_up::RETRY_MS;
+            let look = self.out.clock.now_ms + catch_up::RETRY_MS;
             let s = self.groups.slots.entry(slot).or_default();
             s.turn_at = s.turn_at.or(Some(look));
             self.idle(slot);
@@ -1164,11 +1164,16 @@ impl Engine {
                 Some(String::new())
             }
             Some(Outgoing::Text(text))
-                if !taken_back && text.lasting.is_over(self.session.server_clock.at(self.now)) =>
+                if !taken_back
+                    && text
+                        .lasting
+                        .is_over(self.session.server_clock.at(self.out.clock.now)) =>
             {
                 Some(DISAPPEARED.into())
             }
-            Some(Outgoing::Text(text)) if !taken_back && text.stays(self.now).is_none() => {
+            Some(Outgoing::Text(text))
+                if !taken_back && text.stays(self.out.clock.now).is_none() =>
+            {
                 Some(taken_over::TIME_LEFT.into())
             }
             Some(Outgoing::Text(text)) if !taken_back && self.deleted_unanswered(channel, text) => {
@@ -1363,22 +1368,27 @@ impl Engine {
         };
         let again = match next {
             // One sent again keeps the time it began with.
-            Outgoing::Text(text) if !text.content_is_of_another() => text.stays(self.now),
+            Outgoing::Text(text) if !text.content_is_of_another() => text.stays(self.out.clock.now),
             _ => None,
         };
         let lasting = again.map_or(lasting, Lasting::text);
-        let disappears_after = Some(lasting.told(self.session.server_clock.at(self.now)));
+        let disappears_after = Some(lasting.told(self.session.server_clock.at(self.out.clock.now)));
         self.device.disappear_after(lasting.after);
         // Every try of a person's message seals its send id as the body's
         // nonce, so its reference is the same whichever try is stored.
         let sealed = match next {
-            Outgoing::Text(text) => {
+            Outgoing::Text(text) => self.device.seal_once(
+                group,
+                channel,
+                content,
+                gossip,
+                self.out.clock.now,
+                text.send_id,
+            ),
+            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => {
                 self.device
-                    .seal_once(group, channel, content, gossip, self.now, text.send_id)
+                    .seal_in(group, channel, content, gossip, self.out.clock.now)
             }
-            Outgoing::Control(_) | Outgoing::Pins(_) | Outgoing::NamesKey => self
-                .device
-                .seal_in(group, channel, content, gossip, self.now),
         };
         self.device.carry_profile(Vec::new());
         self.device.carry_newest_names_key(None);

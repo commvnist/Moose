@@ -37,11 +37,11 @@ impl<'a> NamesHost<'a> {
     }
 
     pub(super) fn now(&self) -> u64 {
-        self.engine.now
+        self.engine.out.clock.now
     }
 
     pub(super) fn now_ms(&self) -> u64 {
-        self.engine.now_ms
+        self.engine.out.clock.now_ms
     }
 
     pub(super) fn clock_ms(&self) -> u64 {
@@ -212,11 +212,11 @@ impl<'a> NamesView<'a> {
     }
 
     pub(super) fn now(&self) -> u64 {
-        self.0.now
+        self.0.out.clock.now
     }
 
     pub(super) fn now_ms(&self) -> u64 {
-        self.0.now_ms
+        self.0.out.clock.now_ms
     }
 
     pub(super) fn clock_ms(&self) -> u64 {

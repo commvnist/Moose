@@ -27,7 +27,7 @@ impl Engine {
         self.clear_request_connection();
         self.clear_relay_dates();
         // The next connection takes nothing before it signed in.
-        self.out.clear();
+        self.frames.clear();
         self.clear_before_switch();
         self.clear_submitted();
         // An announcement may have been missed while away.
@@ -180,7 +180,7 @@ impl Engine {
                         // upload in parts waits longer each time no place is
                         // free, up to a minute, as each try sends 8 MiB.
                         let wait = self.rate_limited_wait(&request);
-                        let at = self.now_ms + wait;
+                        let at = self.out.clock.now_ms + wait;
                         if !self.taken_back_since(&pending) {
                             self.queue_request_at(at, pending, request);
                         }
@@ -276,7 +276,7 @@ impl Engine {
                 request: Some(signed),
                 ..Default::default()
             });
-            self.out.push(whole);
+            self.frames.push(whole);
         } else {
             let bytes = signed.encode_to_vec();
             let count = bytes.len().div_ceil(COMMIT_PART_BYTES);
@@ -291,7 +291,7 @@ impl Engine {
                     })
                 })
                 .collect();
-            self.out.extend(parts);
+            self.frames.extend(parts);
         }
         self.insert_inflight_request(id, pending, request);
     }
@@ -309,7 +309,7 @@ impl Engine {
         let start = index * COMMIT_PART_BYTES;
         let part = bytes[start..(start + COMMIT_PART_BYTES).min(bytes.len())].to_vec();
         let id = self.allocate_request_id();
-        self.out.push(
+        self.frames.push(
             pb::ClientFrame {
                 request_id: id,
                 space: self.space(),

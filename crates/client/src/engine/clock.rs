@@ -32,7 +32,7 @@ impl Engine {
             .chain(self.verification_wakeup().map(|at| self.waits_until(at)))
             .chain(self.sealing_wakeup())
             .min()
-            .map(|at| at.saturating_sub(self.set_back_ms))
+            .map(|at| at.saturating_sub(self.out.clock.set_back_ms))
     }
 
     /// Lets time pass: sends requests whose turn has come.
@@ -50,20 +50,24 @@ impl Engine {
         self.ask_for_names();
         self.attest_if_due();
         self.asking_tick();
-        if self.messages.posts_at.is_some_and(|at| self.now_ms >= at) {
+        if self
+            .messages
+            .posts_at
+            .is_some_and(|at| self.out.clock.now_ms >= at)
+        {
             self.ask_posts();
         }
         self.calls_tick();
-        if self.group_names.retry_due(self.now_ms) {
+        if self.group_names.retry_due(self.out.clock.now_ms) {
             self.ask_names();
         }
         self.telling_tick();
         self.settling_tick();
-        self.divergence_tick(self.now_ms);
+        self.divergence_tick(self.out.clock.now_ms);
         if self
             .session
             .unlisted_at
-            .is_some_and(|at| at != 0 && at <= self.now_ms)
+            .is_some_and(|at| at != 0 && at <= self.out.clock.now_ms)
         {
             self.session.unlisted_at = None;
             self.look_unlisted();
@@ -77,11 +81,11 @@ impl Engine {
         self.binding_tick();
         self.look_outside();
         // One that is due isn't sent again after a split that dropped it.
-        let (clock, now) = (self.session.server_clock, self.now);
+        let (clock, now) = (self.session.server_clock, self.out.clock.now);
         self.messages
             .sent
             .retain(|t| !clock.is_due(t.text.kept_from(t.taken_at), t.text.lasting.after, now));
-        let now_ms = self.now_ms;
+        let now_ms = self.out.clock.now_ms;
         let turns: Vec<Id> = self
             .groups
             .slots
@@ -99,22 +103,22 @@ impl Engine {
     }
 
     pub(crate) fn set_time(&mut self, now_ms: u64) {
-        let before = self.now_ms;
-        self.now_ms = self.waits_until(now_ms).max(before);
-        self.set_back_ms = self.now_ms - now_ms;
-        self.now = now_ms / 1000;
-        self.history.not_after(self.now);
-        self.calls_slept(self.now_ms - before);
-        self.time_passed(self.now_ms - before);
+        let before = self.out.clock.now_ms;
+        self.out.clock.now_ms = self.waits_until(now_ms).max(before);
+        self.out.clock.set_back_ms = self.out.clock.now_ms - now_ms;
+        self.out.clock.now = now_ms / 1000;
+        self.history.not_after(self.out.clock.now);
+        self.calls_slept(self.out.clock.now_ms - before);
+        self.time_passed(self.out.clock.now_ms - before);
     }
 
     /// The clock as last given, Unix ms.
     pub(crate) fn clock_ms(&self) -> u64 {
-        self.now_ms - self.set_back_ms
+        self.out.clock.now_ms - self.out.clock.set_back_ms
     }
 
     /// When the clock says `at` (Unix ms), as waits count (`now_ms`).
     pub(crate) fn waits_until(&self, at: u64) -> u64 {
-        at.saturating_add(self.set_back_ms)
+        at.saturating_add(self.out.clock.set_back_ms)
     }
 }

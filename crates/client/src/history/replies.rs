@@ -123,7 +123,7 @@ impl Engine {
                     self.set_joins_waited(self.joins_waited() + 1);
                     self.clear_submitted();
                     self.queue_request_at(
-                        self.now_ms + JOINS_AGAIN_MS,
+                        self.out.clock.now_ms + JOINS_AGAIN_MS,
                         Pending::Head,
                         Request::GetHead(self.head_request()),
                     );
@@ -135,7 +135,7 @@ impl Engine {
                 let submitted = self.submitted_mut().take();
                 if let Some(Change::LostBranch(lost)) = open_change(&entry) {
                     let mut lost_at = lost.entries.iter().filter_map(decode_entry);
-                    let ahead = lost_at.any(|e| e.created_at > self.now);
+                    let ahead = lost_at.any(|e| e.created_at > self.out.clock.now);
                     if code == ErrorCode::RateLimited || ahead && code == ErrorCode::NotPermitted {
                         self.carries_later(lost, ahead.then_some(e.message));
                         return Ok(());

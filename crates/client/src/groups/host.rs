@@ -64,11 +64,11 @@ impl<'a> GroupsHost<'a> {
     }
 
     pub(super) fn now(&self) -> u64 {
-        self.0.now
+        self.0.out.clock.now
     }
 
     pub(super) fn now_ms(&self) -> u64 {
-        self.0.now_ms
+        self.0.out.clock.now_ms
     }
 
     pub(super) fn signed_in(&self) -> bool {
@@ -285,11 +285,11 @@ impl<'a> GroupsView<'a> {
     }
 
     pub(super) fn now(&self) -> u64 {
-        self.0.now
+        self.0.out.clock.now
     }
 
     pub(super) fn now_ms(&self) -> u64 {
-        self.0.now_ms
+        self.0.out.clock.now_ms
     }
 
     pub(super) fn signed_in(&self) -> bool {

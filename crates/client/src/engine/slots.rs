@@ -165,7 +165,7 @@ impl Engine {
             s.again = true;
             return;
         }
-        if s.retry_at.is_some_and(|at| self.now_ms < at) {
+        if s.retry_at.is_some_and(|at| self.out.clock.now_ms < at) {
             s.turn_at = s.retry_at;
             return;
         }
@@ -214,7 +214,7 @@ impl Engine {
     /// the log: brings both in step and tries again, ever later while that
     /// brings nothing new.
     pub(crate) fn refused_as_behind(&mut self, slot: Id) {
-        let now = self.now_ms;
+        let now = self.out.clock.now_ms;
         let s = self.groups.slots.entry(slot).or_default();
         let wait = REFUSED_WAITS_MS[s.refusals.min(REFUSED_WAITS_MS.len() - 1)];
         s.refusals += 1;
@@ -225,7 +225,7 @@ impl Engine {
     /// Something new came that the slot's group may follow: a send or
     /// commit refused as behind is tried again now.
     pub(crate) fn moved_on(&mut self, slot: Id) {
-        let now = self.now_ms;
+        let now = self.out.clock.now_ms;
         if let Some(s) = self.groups.slots.get_mut(&slot) {
             (s.refusals, s.moving) = (0, 0);
             if s.retry_at.take().is_some() {
@@ -248,7 +248,7 @@ impl Engine {
     /// told what it waits for.
     pub(crate) fn offer_later(&mut self, slot: Id) {
         let s = self.groups.slots.entry(slot).or_default();
-        s.turn_at = Some(self.now_ms + MOVING_RETRY_MS);
+        s.turn_at = Some(self.out.clock.now_ms + MOVING_RETRY_MS);
         s.moving = s.moving.saturating_add(1);
         if s.moving == LEFT_TRIES {
             self.fail(Some(self.lead(slot)), STILL_MOVING);
@@ -279,7 +279,7 @@ impl Engine {
         let me = self.identity();
         self.can_read(channel)
             && self.community.as_ref().is_some_and(|c| {
-                c.channel_permissions(&me, channel, self.now)
+                c.channel_permissions(&me, channel, self.out.clock.now)
                     .contains(Permissions::SEND_MESSAGES)
             })
     }

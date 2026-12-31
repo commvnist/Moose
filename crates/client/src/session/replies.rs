@@ -91,7 +91,7 @@ impl Engine {
             Pending::Auth if self.relaying() => self.relay_ended(e.message),
             // Being moved here: opened once its move lands.
             Pending::Auth if code == ErrorCode::SpaceMoving => {
-                let at = self.now_ms + MOVING_RETRY_MS;
+                let at = self.out.clock.now_ms + MOVING_RETRY_MS;
                 let tries = self.moving_tries().saturating_add(1);
                 self.set_moving_tries(tries);
                 if tries == LEFT_TRIES {

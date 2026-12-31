@@ -87,7 +87,9 @@ impl Engine {
                 self.events.push(Event::CommunityChanged);
             }
             Some(E::Message(m)) => {
-                self.session.server_clock.heard(m.server_time, self.now);
+                self.session
+                    .server_clock
+                    .heard(m.server_time, self.out.clock.now);
                 let channel = m.channel;
                 self.arrived(m, true);
                 self.ask_late(channel);
@@ -396,7 +398,8 @@ impl Engine {
             }
             Some(pb::content::Kind::EntriesDelivery(d)) => self.entries_delivered(opened.device, d),
             Some(pb::content::Kind::Measurements(m)) => {
-                self.measured.take(opened.device, &m, server_time, self.now);
+                self.measured
+                    .take(opened.device, &m, server_time, self.out.clock.now);
             }
             Some(kind @ (pb::content::Kind::KeysTold(_) | pb::content::Kind::KeysWanted(_))) => {
                 let by = (opened.device, opened.identity, opened.epoch);
@@ -457,7 +460,7 @@ impl Engine {
                     let reading = |m: &&PublicKey| readers.history.contains(*m);
                     let among = readers.devices.values().filter(reading).count();
                     kept.groups.late_answers_keep(id, opened, among);
-                    let (asker, now) = (opened.identity, self.now_ms);
+                    let (asker, now) = (opened.identity, self.out.clock.now_ms);
                     if asker != self.keys.identity.public()
                         && let Err(at) = self.groups.answered.count(asker, channel, now)
                     {

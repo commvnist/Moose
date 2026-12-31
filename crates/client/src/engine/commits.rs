@@ -134,7 +134,7 @@ impl Engine {
                 // fetched again a few times, then the server is taken for
                 // hiding them. A fetch that brings them syncs the group at
                 // once; one still unanswered is waited for.
-                let now = self.now_ms;
+                let now = self.out.clock.now_ms;
                 let fetching = self.fetching_entries();
                 let hiding = self.hiding_changes();
                 let s = self.groups.slots.get_mut(&slot).expect("present");
@@ -360,7 +360,7 @@ impl Engine {
         if readers.devices.keys().eq([&me]) {
             return Turn::Now;
         }
-        let now = self.now_ms;
+        let now = self.out.clock.now_ms;
         let s = self.groups.slots.entry(slot).or_default();
         let group = s.group.as_ref();
         let present: Vec<PublicKey> = group.map_or_else(Vec::new, |g| {
@@ -517,7 +517,7 @@ impl Engine {
         commit: &pb::GroupCommit,
         page: &pb::Commits,
     ) -> Result<(), ClientError> {
-        let (now, log) = (self.now_ms, self.log_head());
+        let (now, log) = (self.out.clock.now_ms, self.log_head());
         let s = self.groups.slots.get_mut(&slot).expect("synced slot");
         s.rounds.over(now);
         s.out_at = Some(OutAt::of(commit));
@@ -668,7 +668,7 @@ impl Engine {
         let names_key = self.names_key_carried(slot, Some(readers.head));
         let wrong = !self.clocks_agree() && self.session.server_clock.told;
         let wrong = wrong.then(|| (self.server_ahead(), self.slot_newest(slot)));
-        let server_now = self.session.server_clock.at(self.now);
+        let server_now = self.session.server_clock.at(self.out.clock.now);
         let names_key = names_key.and_then(|id| self.names_key_held(&id));
         // A group that ended while an answer was out commits nothing.
         let Some(s) = self
@@ -697,7 +697,7 @@ impl Engine {
                 (None, 0 | 1) => CLOCK_UNHEARD_WAIT_MS,
                 _ => WRONG_CLOCK_WAIT_MS,
             };
-            let at = self.now_ms + wait;
+            let at = self.out.clock.now_ms + wait;
             (s.not_before, s.turn_at) = (Some((at, newest)), Some(at));
             self.drop_unordered(slot)?;
             self.idle(slot);

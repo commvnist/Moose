@@ -38,7 +38,7 @@ impl Engine {
                 .collect(),
             activity_weight: self.measured.weight(&device, at),
         };
-        if !self.measured.take(device, &m, at, self.now) {
+        if !self.measured.take(device, &m, at, self.out.clock.now) {
             return;
         }
         let content = pb::Content {
@@ -242,11 +242,11 @@ impl Engine {
             let latest = self
                 .session
                 .server_clock
-                .at(self.now)
+                .at(self.out.clock.now)
                 .saturating_add(LATEST_SECONDS);
-            latest.clamp(self.now, self.now + 2 * LATEST_SECONDS)
+            latest.clamp(self.out.clock.now, self.out.clock.now + 2 * LATEST_SECONDS)
         } else {
-            self.now
+            self.out.clock.now
         }
     }
 
@@ -314,7 +314,7 @@ impl Engine {
             &self.keys.identity,
             0,
             None,
-            self.now,
+            self.out.clock.now,
             found,
             None,
             commitment,
@@ -442,9 +442,9 @@ impl Engine {
         if !self.published() {
             self.set_published(true);
             let (reference, left) = self.packages_held();
-            let since = self.now.saturating_sub(KEY_PACKAGES_RENEW);
+            let since = self.out.clock.now.saturating_sub(KEY_PACKAGES_RENEW);
             let newest = (self.device)
-                .newest_set_is(reference, since, self.now)
+                .newest_set_is(reference, since, self.out.clock.now)
                 .unwrap_or(false);
             if newest && *left >= KEY_PACKAGES_LOW {
                 return self.newest_set_held();
@@ -460,7 +460,7 @@ impl Engine {
     /// packages and so make it publish more: [`SETS_KEPT_WAITING`] and
     /// [`SETS_KEPT_FOR`] bound what it keeps even then.
     pub(crate) fn newest_set_held(&mut self) {
-        self.set_packages_dated(self.device.newest_set_dates(self.now));
+        self.set_packages_dated(self.device.newest_set_dates(self.out.clock.now));
         self.set_old_packages(true);
         self.forget_packages(SETS_KEPT_WAITING);
         self.forget_old_packages();
@@ -483,8 +483,8 @@ impl Engine {
     }
 
     fn forget_packages(&mut self, sets: usize) {
-        let since = self.now.saturating_sub(SETS_KEPT_FOR);
-        match self.device.forget_packages(sets, since, self.now) {
+        let since = self.out.clock.now.saturating_sub(SETS_KEPT_FOR);
+        match self.device.forget_packages(sets, since, self.out.clock.now) {
             Ok(0) => {}
             Ok(_) => self.keep(Keep::Soon),
             Err(e) => self.fail(
@@ -545,7 +545,7 @@ impl Engine {
         let newer = moose_core::identity::verify_document(&document).is_ok_and(|d| {
             d.identity_key == self.keys.identity.public()
                 && d.version > self.document_version()
-                && !moose_core::identity::version_leaps(d.version, self.now)
+                && !moose_core::identity::version_leaps(d.version, self.out.clock.now)
                 && d.device(&self.keys.device.public()).is_ok()
         });
         if !newer {

@@ -32,7 +32,9 @@ impl Engine {
                 }
                 self.news();
                 self.moved_on(slot);
-                self.session.server_clock.heard(a.server_time, self.now);
+                self.session
+                    .server_clock
+                    .heard(a.server_time, self.out.clock.now);
                 if sealed
                     && let Some(Outgoing::Text(text)) =
                         self.outbox.queues.get(&channel).and_then(|q| q.front())
@@ -127,9 +129,9 @@ impl Engine {
                             id: a.id,
                             sender: self.keys.identity.public(),
                             device: self.keys.device.public(),
-                            sent_at: self.now,
+                            sent_at: self.out.clock.now,
                             server_time: a.server_time,
-                            disappears_after: queued.stays(self.now).unwrap_or(0),
+                            disappears_after: queued.stays(self.out.clock.now).unwrap_or(0),
                             nonce: queued.send_id.to_vec(),
                             hash,
                         };
@@ -282,7 +284,7 @@ impl Engine {
                     // Somebody waits for these keys, or to be given them.
                     ErrorCode::Internal | ErrorCode::Unavailable if keys && s.left < KEYS_TRIES => {
                         s.left += 1;
-                        s.turn_at = Some(self.now_ms + MOVING_RETRY_MS);
+                        s.turn_at = Some(self.out.clock.now_ms + MOVING_RETRY_MS);
                         self.idle(slot);
                     }
                     ErrorCode::SpaceMoved if s.left < LEFT_TRIES => {

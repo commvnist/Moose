@@ -12,7 +12,7 @@ impl<'a> CallHost<'a> {
     }
 
     pub(super) fn now_ms(&self) -> u64 {
-        self.0.now_ms
+        self.0.out.clock.now_ms
     }
 
     pub(super) fn signed_in(&self) -> bool {
@@ -43,7 +43,7 @@ impl<'a> CallHost<'a> {
         let presentation = pb::TicketPresentation {
             ticket: Some(ticket),
             via: via.into(),
-            time: self.0.now,
+            time: self.0.out.clock.now,
             nonce: moose_core::keys::random_bytes::<16>().to_vec(),
         };
         pb::RedeemTicket {

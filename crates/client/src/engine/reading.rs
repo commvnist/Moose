@@ -12,7 +12,7 @@ impl Engine {
         self.news();
         let me = self.identity();
         let may = self.community.as_ref().is_some_and(|c| {
-            c.channel_permissions(&me, channel, self.now)
+            c.channel_permissions(&me, channel, self.out.clock.now)
                 .contains(Permissions::MANAGE_MESSAGES)
         });
         if !self.reads_texts(channel) || !may {
@@ -430,15 +430,15 @@ impl Engine {
             self.messages.posts_again = true;
             return;
         }
-        if self.messages.posts_until > self.now_ms + 2 * POSTS_AT_ONCE * POST_MS {
+        if self.messages.posts_until > self.out.clock.now_ms + 2 * POSTS_AT_ONCE * POST_MS {
             // The clock was set back.
-            self.messages.posts_until = self.now_ms;
+            self.messages.posts_until = self.out.clock.now_ms;
         }
         let at = self
             .messages
             .posts_until
             .saturating_sub(POSTS_AT_ONCE * POST_MS);
-        self.messages.posts_at = (at > self.now_ms).then_some(at);
+        self.messages.posts_at = (at > self.out.clock.now_ms).then_some(at);
         if self.messages.posts_at.is_some() {
             return;
         }
@@ -458,7 +458,7 @@ impl Engine {
         let me = self.identity();
         let given = posts.len().min(WEBHOOK_POSTS_PAGE);
         self.messages.posts_until =
-            self.messages.posts_until.max(self.now_ms) + given as u64 * POST_MS;
+            self.messages.posts_until.max(self.out.clock.now_ms) + given as u64 * POST_MS;
         let since = self.stay_since().unwrap_or(0);
         let mut touched = BTreeSet::new();
         for post in posts.into_iter().take(given) {
@@ -471,7 +471,7 @@ impl Engine {
                 .is_some_and(|w| w.channel == post.channel)
                 && self.opening(post.channel).is_none()
                 && !self.waits_for_owner(post.channel)
-                && community.may_relay(&me, post.webhook, self.now);
+                && community.may_relay(&me, post.webhook, self.out.clock.now);
             if !ours {
                 continue;
             }
@@ -661,10 +661,10 @@ impl Engine {
         };
         let community = self.community.as_ref();
         let own = self.keys.identity.public();
-        let clock = self.session.server_clock.at(self.now);
+        let clock = self.session.server_clock.at(self.out.clock.now);
         let now_epoch = group.channel_epoch(channel);
         let reads = community.is_some_and(|c| {
-            c.channel_permissions(&own, channel, self.now)
+            c.channel_permissions(&own, channel, self.out.clock.now)
                 .contains(Permissions::READ_MESSAGE_HISTORY)
         });
         let ch = self.messages.channels.entry(channel).or_default();
@@ -756,7 +756,8 @@ impl Engine {
                             answered.push((d.clone(), o.identity));
                         }
                         Some(pb::content::Kind::Measurements(r)) => {
-                            self.measured.take(o.device, r, m.server_time, self.now);
+                            self.measured
+                                .take(o.device, r, m.server_time, self.out.clock.now);
                         }
                         Some(
                             kind @ (pb::content::Kind::KeysTold(_)
@@ -892,7 +893,7 @@ impl Engine {
                 .entry(channel)
                 .or_default()
                 .groups
-                .missing_opened(m.id, self.now_ms);
+                .missing_opened(m.id, self.out.clock.now_ms);
             self.divergence
                 .read_unsettled(&m, Some(&o), &own, &self.log);
             let opening = FirstOpening::of(&o, m.id, stay);
@@ -1094,7 +1095,7 @@ impl Engine {
         list: &pb::PinList,
     ) -> bool {
         let may = self.community.as_ref().is_some_and(|c| {
-            c.channel_permissions(&sender, channel, self.now)
+            c.channel_permissions(&sender, channel, self.out.clock.now)
                 .contains(Permissions::MANAGE_MESSAGES)
         });
         let pins: Option<Vec<ThreadRef>> = list

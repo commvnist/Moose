@@ -28,11 +28,11 @@ impl<'a> SessionHost<'a> {
     }
 
     pub(super) fn now(&self) -> u64 {
-        self.0.now
+        self.0.out.clock.now
     }
 
     pub(super) fn now_ms(&self) -> u64 {
-        self.0.now_ms
+        self.0.out.clock.now_ms
     }
 
     pub(super) fn identity(&self) -> PublicKey {
@@ -52,7 +52,7 @@ impl<'a> SessionHost<'a> {
     }
 
     pub(super) fn push_frame(&mut self, frame: Vec<u8>) {
-        self.0.out.push(frame);
+        self.0.frames.push(frame);
     }
 
     pub(super) fn request(
@@ -140,7 +140,7 @@ pub(super) struct SessionView<'a>(&'a Engine);
 
 impl<'a> SessionView<'a> {
     pub(super) fn now(&self) -> u64 {
-        self.0.now
+        self.0.out.clock.now
     }
 
     pub(super) fn community(&self) -> Option<&Community> {

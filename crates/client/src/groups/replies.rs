@@ -156,7 +156,8 @@ impl Engine {
                     self.sync_channel(channel);
                 } else {
                     if taken {
-                        ch.groups.late_answers_refused(message, self.now_ms);
+                        ch.groups
+                            .late_answers_refused(message, self.out.clock.now_ms);
                     } else {
                         ch.groups.late_answers_drop_request(message);
                     }
@@ -177,7 +178,7 @@ impl Engine {
                     self.drop_unordered(slot)?;
                 }
                 let s = self.groups.slots.entry(slot).or_default();
-                s.turn_at = Some(self.now_ms + CLAIMS_AGAIN_MS);
+                s.turn_at = Some(self.out.clock.now_ms + CLAIMS_AGAIN_MS);
                 self.idle(slot);
             }
             // It may have been ordered all the same: the group's commits say,
@@ -211,7 +212,8 @@ impl Engine {
                         self.refused_as_behind(slot);
                     }
                     ErrorCode::RateLimited => {
-                        let at = self.now_ms + u64::from(e.wait_ms).min(NOT_BEFORE_MOST_MS);
+                        let at =
+                            self.out.clock.now_ms + u64::from(e.wait_ms).min(NOT_BEFORE_MOST_MS);
                         // One that followed an entry is told to wait once that
                         // allowance is used up as well.
                         let newest = self.slot_newest(slot);
@@ -245,7 +247,7 @@ impl Engine {
             {
                 let (channel, group) = of.map_or_else(|| (self.lead(slot), slot), |c| (c, 0));
                 let s = self.groups.slots.get_mut(&slot).expect("checked above");
-                let at = self.now_ms + SEGMENTS_FAILED_WAITS_MS[s.segments_failed];
+                let at = self.out.clock.now_ms + SEGMENTS_FAILED_WAITS_MS[s.segments_failed];
                 s.segments_failed += 1;
                 self.queue_request_at(
                     at,
@@ -270,7 +272,7 @@ impl Engine {
                 // Another device holds the change, or made it: the sync
                 // fetches a commit made, and the claim is tried for again.
                 ErrorCode::AlreadyDone => {
-                    let until = self.now_ms + LEASE_AGAIN_MS;
+                    let until = self.out.clock.now_ms + LEASE_AGAIN_MS;
                     let s = self.groups.slots.entry(slot).or_default();
                     s.lease_held_until = Some(until);
                     s.again = true;
@@ -302,7 +304,7 @@ impl Engine {
             // doubles with each refusal (a process behind another's head
             // refuses a sequence past its own).
             Pending::Groups => {
-                if self.group_names.refused(self.now_ms) {
+                if self.group_names.refused(self.out.clock.now_ms) {
                     self.fail(
                                     None,
                                     format!("This server hasn't said how this community's encryption is grouped, so nothing new shows yet ({}). Trying again.", e.message),

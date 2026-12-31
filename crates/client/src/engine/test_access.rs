@@ -7,27 +7,27 @@ use crate::*;
 /// its accessor delegates to that module's interface so tests stay put.
 impl Engine {
     pub(crate) fn now(&self) -> u64 {
-        self.now
+        self.out.clock.now
     }
 
     pub(crate) fn set_now(&mut self, now: u64) {
-        self.now = now;
+        self.out.clock.now = now;
     }
 
     pub(crate) fn advance_now(&mut self, by: u64) {
-        self.now += by;
+        self.out.clock.now += by;
     }
 
     pub(crate) fn now_ms(&self) -> u64 {
-        self.now_ms
+        self.out.clock.now_ms
     }
 
     pub(crate) fn set_now_ms(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+        self.out.clock.now_ms = now_ms;
     }
 
     pub(crate) fn advance_now_ms(&mut self, by: u64) {
-        self.now_ms += by;
+        self.out.clock.now_ms += by;
     }
 
     pub(crate) fn keys(&self) -> &Keys {

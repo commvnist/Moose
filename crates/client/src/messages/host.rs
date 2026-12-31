@@ -21,7 +21,7 @@ impl<'a> MessagesHost<'a> {
     }
 
     pub(super) fn now(&self) -> u64 {
-        self.0.now
+        self.0.out.clock.now
     }
 
     pub(super) fn identity(&self) -> PublicKey {
@@ -112,7 +112,7 @@ impl<'a> MessagesView<'a> {
     }
 
     pub(super) fn now(&self) -> u64 {
-        self.0.now
+        self.0.out.clock.now
     }
 
     pub(super) fn identity(&self) -> PublicKey {

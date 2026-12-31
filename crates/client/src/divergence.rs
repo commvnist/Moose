@@ -489,7 +489,7 @@ impl Engine {
         if self.divergence.lost_branch.is_empty() {
             self.divergence.offered_branch = lost.entries;
         }
-        self.divergence.carries_at = Some(self.now_ms + wait);
+        self.divergence.carries_at = Some(self.out.clock.now_ms + wait);
         self.submit_next();
     }
 

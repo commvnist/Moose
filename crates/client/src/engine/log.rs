@@ -89,7 +89,7 @@ impl Engine {
     /// When the next change to `c` is dated. Whoever made the last one may
     /// have a clock some minutes ahead, and none may be dated before it.
     pub(crate) fn next_time(&self, c: &Community) -> u64 {
-        self.now.max(c.head_time)
+        self.out.clock.now.max(c.head_time)
     }
 
     /// Submits an entry, carrying this device's key packages when the
@@ -340,7 +340,7 @@ impl Engine {
     /// Notes what this device sent, now stored as message `id`: sent again if
     /// a failover drops it.
     pub(crate) fn note_sent(&mut self, channel: Id, id: u64, text: &Queued) {
-        self.note_sent_at(channel, id, text, self.now);
+        self.note_sent_at(channel, id, text, self.out.clock.now);
     }
 
     /// The same, taken by a server at `taken_at`.
@@ -454,7 +454,7 @@ impl Engine {
     /// A member was taken out, who may have been the one that spoiled groups:
     /// one that waits to be replaced is now.
     fn rounds_forgotten(&mut self) {
-        let now = self.now_ms;
+        let now = self.out.clock.now_ms;
         for s in self.groups.slots.values_mut() {
             if std::mem::take(&mut s.rounds).waits() {
                 s.turn_at = Some(now);
@@ -707,7 +707,7 @@ impl Engine {
             // Its own document may be on its way.
             Some(first) => {
                 let at = first.saturating_add(UNLISTED_MS);
-                let soonest = self.now_ms + NAMES_RETRY_MAX_MS;
+                let soonest = self.out.clock.now_ms + NAMES_RETRY_MAX_MS;
                 self.session.unlisted_at.get_or_insert(at.max(soonest));
             }
         }

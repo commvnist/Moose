@@ -182,7 +182,7 @@ impl Engine {
             // has an allowance of its own.
             let held = s
                 .not_before
-                .filter(|(at, n)| self.now_ms < *at && newest <= *n);
+                .filter(|(at, n)| self.out.clock.now_ms < *at && newest <= *n);
             if let Some((at, _)) = held.filter(|_| !unordered) {
                 self.groups
                     .slots
@@ -518,7 +518,7 @@ impl Engine {
             UNCLAIMABLE_WAITS_MS[times.saturating_sub(1).min(last)]
         };
         let found = self.unclaimable.get(device);
-        found.is_none_or(|u| self.now_ms.saturating_sub(u.at) >= wait(u.times))
+        found.is_none_or(|u| self.out.clock.now_ms.saturating_sub(u.at) >= wait(u.times))
     }
 
     fn claim_each(&mut self, slot: Id, devices: Vec<PublicKey>) {
@@ -536,12 +536,12 @@ impl Engine {
     /// so what was wrong with its packages before doesn't count.
     fn may_be_started_with(&self, device: &PublicKey) -> bool {
         let found = self.unclaimable.get(device);
-        found.is_none_or(|u| !u.none || self.now_ms.saturating_sub(u.at) >= HAD_NONE_MS)
+        found.is_none_or(|u| !u.none || self.out.clock.now_ms.saturating_sub(u.at) >= HAD_NONE_MS)
     }
 
     pub(crate) fn found_unclaimable(&mut self, device: PublicKey, none: bool) {
         let found = self.unclaimable.entry(device).or_default();
-        (found.at, found.none) = (self.now_ms, none);
+        (found.at, found.none) = (self.out.clock.now_ms, none);
         found.times += 1;
     }
 

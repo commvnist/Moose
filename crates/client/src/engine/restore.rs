@@ -127,7 +127,7 @@ impl Engine {
         self.save_unsettled(&mut state);
         self.messages.save(&mut state);
         self.outbox
-            .save(&mut state, self.session.server_clock.at(self.now));
+            .save(&mut state, self.session.server_clock.at(self.out.clock.now));
         state.encode_to_vec()
     }
 

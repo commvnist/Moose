@@ -551,7 +551,7 @@ impl Engine {
     }
 
     pub(crate) fn calls_slept(&mut self, step: u64) {
-        self.calls.calls_slept(step, self.now_ms);
+        self.calls.calls_slept(step, self.out.clock.now_ms);
     }
 
     /// Joins `channel`'s call: asks the server for a LiveKit token ([`Event::CallToken`]), or for
@@ -626,7 +626,7 @@ impl Engine {
     }
 
     pub(crate) fn calls_wakeup(&self) -> Option<u64> {
-        self.calls.calls_wakeup(self.now_ms)
+        self.calls.calls_wakeup(self.out.clock.now_ms)
     }
 
     pub(crate) fn calls_tick(&mut self) {
@@ -661,7 +661,7 @@ impl Engine {
     /// may, but for those let in against the rules.
     fn call_readers_with_me(&self, channel: Id) -> Option<Readers> {
         let c = self.community.as_ref()?;
-        let mut readers = Readers::of_call(c, channel, &|_| None, self.now);
+        let mut readers = Readers::of_call(c, channel, &|_| None, self.out.clock.now);
         let me = self.identity();
         let devices = &mut readers.devices;
         devices.retain(|_, who| *who == me || !self.let_in(channel, who));
@@ -696,7 +696,7 @@ impl Engine {
     /// account removed it, which its person may refuse.
     fn unlisted_in(&self, channel: Id) -> bool {
         let may = self.community.as_ref().is_some_and(|c| {
-            let theirs = c.channel_permissions(&self.identity(), channel, self.now);
+            let theirs = c.channel_permissions(&self.identity(), channel, self.out.clock.now);
             theirs.contains(Permissions::VIEW_CHANNEL | Permissions::CONNECT)
         });
         may && !self.log_lists_this_device()

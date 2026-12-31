@@ -42,7 +42,7 @@ impl Engine {
                 let failed = matches!(code, ErrorCode::Internal | ErrorCode::Unavailable);
                 match SEGMENTS_FAILED_WAITS_MS.get(tries).filter(|_| failed) {
                     Some(wait) => self.queue_request_at(
-                        self.now_ms + wait,
+                        self.out.clock.now_ms + wait,
                         Pending::LeftSegments {
                             slot,
                             channel,
@@ -173,7 +173,7 @@ impl Engine {
     fn ready_on(&mut self, mut ready: pb::Ready) {
         self.set_signed_in(true);
         self.names_keys_may_come();
-        self.session.takes(&mut ready, self.now);
+        self.session.takes(&mut ready, self.out.clock.now);
         self.sealing_reached();
         self.compare_heads(ready.head.as_ref());
         self.set_restoring_replaced(ready.keys_replaced);
