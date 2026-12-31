@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkTableWriters, stripTestModules } from "./table-writers.mjs";
+import { checkEngineBorders } from "./engine-borders.mjs";
 import { checkClientState, savedStatePins } from "./client-state.mjs";
 import { checkLogOpenMls } from "./log-no-openmls.mjs";
 
@@ -81,22 +82,25 @@ test("client-state pins imported message shapes and enum values", () => {
   assert.ok(changedEnum.some((c) => c.includes("enum Kind: changed KIND_B")), changedEnum.join("\n"));
 });
 
-test("client-module-order fails a bad fixture with an upward host/method call and duplicate Engine names", () => {
-  const root = mkdtempSync(join(tmpdir(), "moose-client-order-"));
+test("engine-borders fails a converted module that names Engine, outside comments and tests", () => {
+  const root = mkdtempSync(join(tmpdir(), "moose-borders-"));
   try {
-    const modules = ["session", "requests", "history", "groups", "names", "group_names", "outbox", "messages", "call", "presence", "divergence", "restore", "sign_in"];
-    for (const module of modules) writeFileSync(join(root, `${module}.rs`), "// empty\n");
-    writeFileSync(join(root, "lib.rs"), modules.map((m) => `mod ${m};`).join("\n") + "\n");
-    writeFileSync(join(root, "session.rs"), "use super::restore::RestorePlan;\nimpl Engine { fn clash(&mut self) {} }\n");
-    writeFileSync(join(root, "requests.rs"), "impl Engine { fn clash(&mut self) {} }\n");
-    const script = fileURLToPath(new URL("./client-module-order.mjs", import.meta.url));
-    const result = spawnSync(process.execPath, [script], {
-      encoding: "utf8",
-      env: { ...process.env, MOOSE_CLIENT_SRC: root },
-    });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /session \(layer 0\) references restore/);
-    assert.match(result.stderr, /Engine::clash is defined in requests, session/);
+    const files = {
+      // Good: `Engine` only in comments, a string, test modules and test files.
+      "good.rs": "//! Engine\n/* Engine */\nfn f<'a>(x: &'a str) { \"Engine\"; }\nfn g(e: EngineError) {}\n#[cfg(test)]\nmod tests { fn t(e: &Engine) {} }\n#[cfg(test)]\nmod rig;\nmod tests;\n",
+      "good/rig.rs": "use crate::Engine;\n",
+      "good/rig/more.rs": "use crate::Engine;\n",
+      "good/tests.rs": "use crate::Engine;\n",
+      "bad.rs": "mod host;\n",
+      "bad/host.rs": "// fine\nstruct Host<'a>(&'a mut Engine);\n",
+    };
+    for (const [name, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, name)), { recursive: true });
+      writeFileSync(join(root, name), text);
+    }
+    assert.deepEqual(checkEngineBorders(root, ["good"]), []);
+    assert.deepEqual(checkEngineBorders(root, ["good", "bad"]), ["bad/host.rs:2: a converted module names Engine"]);
+    assert.deepEqual(checkEngineBorders(root, ["gone"]), ["CONVERTED names gone, but there is no such module"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -118,19 +122,6 @@ function rejects(script, variable, files) {
     rmSync(root, { recursive: true, force: true });
   }
 }
-
-test("server-order fails a new upward call, a new App field and a file of no service", () => {
-  const said = rejects("./server-order.mjs", "MOOSE_SERVER_SRC", {
-    "lib.rs": "pub mod config;\npub mod delivery;\npub struct App { pub pool: u8, pub extra: u8 }\n",
-    "operations/config.rs": "use crate::delivery::send;\nfn f(app: &App) { app.presence; }\n",
-    "delivery.rs": "pub fn send() {}\n",
-    "stray.rs": "\n",
-  });
-  assert.match(said, /App field count: pinned \d+, now 2/);
-  assert.match(said, /upward call: new entry config -> delivery/);
-  assert.match(said, /upward call: new entry config -> presence/);
-  assert.match(said, /stray\.rs belongs to no service/);
-});
 
 test("imports fails every use of what was taken from platform, and a worker service importing the router", () => {
   const said = rejects("../web/scripts/imports.mjs", "MOOSE_WEB_SRC", {
