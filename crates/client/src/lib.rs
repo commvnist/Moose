@@ -58,7 +58,7 @@ pub use moose_core::gossip::Trust;
 use requests::unanswered::Asked;
 
 use moose_core::community::{
-    Community, Effect, EntryError, Id, entry_hash, sign_entry, sign_entry_with,
+    Community, Effect as LogEffect, EntryError, Id, entry_hash, sign_entry, sign_entry_with,
 };
 use moose_core::deletion::{self, MAX_DELETIONS};
 use moose_core::identity::Document;
@@ -1912,6 +1912,79 @@ struct Channel {
     asking_deletions: bool,
 }
 
+/// The id of a request in flight.
+pub(crate) type RequestId = u64;
+
+/// A decision a module makes that changes something outside its own state.
+/// The coordinator applies these in the order returned.
+#[allow(dead_code, clippy::large_enum_variant)]
+pub(crate) enum Effect {
+    Send(Request, Pending),
+    Cancel(RequestId),
+    Tell(Event),
+    Publish(Fact),
+    Keep(Keep),
+}
+
+/// Something one module knows that another may need to react to. The
+/// coordinator delivers facts until none remain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Fact {
+    /// A names key opened old names; statuses that were unreadable may open.
+    ReopenStatuses,
+}
+
+/// Facts from above and derived answers a module may read without reaching
+/// into another module's state.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Facts {
+    pub(crate) reopen_statuses: bool,
+}
+
+/// What a module may read while changing its own state: time, this device's
+/// keys, the community as this engine knows it, and facts from above.
+#[allow(dead_code)]
+pub(crate) struct Context<'a> {
+    now: u64,
+    now_ms: u64,
+    clock_ms: u64,
+    keys: &'a Keys,
+    device: &'a Device,
+    community: Option<&'a Community>,
+    facts: Facts,
+}
+
+#[allow(dead_code)]
+impl<'a> Context<'a> {
+    pub(crate) fn now(&self) -> u64 {
+        self.now
+    }
+
+    pub(crate) fn now_ms(&self) -> u64 {
+        self.now_ms
+    }
+
+    pub(crate) fn clock_ms(&self) -> u64 {
+        self.clock_ms
+    }
+
+    pub(crate) fn keys(&self) -> &'a Keys {
+        self.keys
+    }
+
+    pub(crate) fn device(&self) -> &'a Device {
+        self.device
+    }
+
+    pub(crate) fn community(&self) -> Option<&'a Community> {
+        self.community
+    }
+
+    pub(crate) fn facts(&self) -> Facts {
+        self.facts
+    }
+}
+
 /// What signing in waits for where the server forms its groups the other way
 /// now ([`Engine::settle_before_switch`]).
 pub struct Engine {
@@ -2016,6 +2089,8 @@ pub struct Engine {
     /// answered: the app saves the engine then, so a reload while the
     /// community's servers can't be reached finds the log it showed.
     log_moved: bool,
+    /// Facts published from above, kept for the coordinator's context.
+    facts: Facts,
 }
 
 /// Whether a home relays `request` to the hub, which refuses any other as
@@ -2118,7 +2193,44 @@ impl Engine {
             out: Vec::new(),
             events: Vec::new(),
             log_moved: false,
+            facts: Facts::default(),
         })
+    }
+
+    /// What a module may read while changing its own state.
+    #[allow(dead_code)]
+    pub(crate) fn context(&self) -> Context<'_> {
+        Context {
+            now: self.now,
+            now_ms: self.now_ms,
+            clock_ms: self.clock_ms(),
+            keys: &self.keys,
+            device: &self.device,
+            community: self.community.as_ref(),
+            facts: self.facts,
+        }
+    }
+
+    /// Applies effects in the order returned, delivering facts until none
+    /// remain.
+    pub(crate) fn apply(&mut self, effects: Vec<Effect>) {
+        let mut effects: VecDeque<Effect> = effects.into();
+        while let Some(effect) = effects.pop_front() {
+            match effect {
+                Effect::Send(request, pending) => self.request(pending, request),
+                Effect::Cancel(id) => {
+                    self.take_inflight_request(id);
+                }
+                Effect::Tell(event) => self.events.push(event),
+                Effect::Publish(fact) => match fact {
+                    Fact::ReopenStatuses => {
+                        self.facts.reopen_statuses = true;
+                        self.statuses.reopen();
+                    }
+                },
+                Effect::Keep(what) => self.keep(what),
+            }
+        }
     }
 
     // -- Placement ------------------------------------------------------------
@@ -7136,7 +7248,7 @@ impl Engine {
                 }
                 found => found.map(|(c, _)| {
                     self.community = Some(c);
-                    Effect::AccessChanged
+                    LogEffect::AccessChanged
                 }),
             },
             Some(c) => c.apply(entry).map(|a| a.effect),
@@ -7173,10 +7285,10 @@ impl Engine {
         self.learn_names_keys();
         self.log_moved = true;
         self.offer_logged_document(&decoded);
-        if let Effect::IdentityRotated { old, new } = &effect {
+        if let LogEffect::IdentityRotated { old, new } = &effect {
             self.renamed(*old, *new);
         }
-        if let Effect::IdentityRotated { old, new } = &effect
+        if let LogEffect::IdentityRotated { old, new } = &effect
             && *old != self.identity()
         {
             self.events.push(Event::MemberKeysChanged {
@@ -7184,7 +7296,7 @@ impl Engine {
                 new: *new,
             });
         }
-        if let Effect::IdentityRotated { old, .. } = &effect
+        if let LogEffect::IdentityRotated { old, .. } = &effect
             && *old == self.identity()
             && let Some(Change::RotateIdentity(pb::RotateIdentity {
                 statement: Some(statement),
@@ -7193,7 +7305,7 @@ impl Engine {
         {
             self.events.push(Event::KeysChanged { statement });
         }
-        if let Effect::MessageDeleted {
+        if let LogEffect::MessageDeleted {
             channel,
             message_id,
         } = &effect
@@ -7235,7 +7347,7 @@ impl Engine {
         if let (Some(change), Ok(by)) = (&decoded.change, PublicKey::from_bytes(&decoded.author)) {
             self.settles_what_was_left(change, &by);
         }
-        if let Effect::HubMoved(_) = &effect
+        if let LogEffect::HubMoved(_) = &effect
             && let Some(hub) = self.moved_away()
         {
             self.events.push(Event::Moved {
@@ -11205,6 +11317,30 @@ mod cut_short;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effects_apply_in_the_order_returned() {
+        let mut e = engine();
+        e.apply(vec![
+            Effect::Tell(Event::StatusesChanged),
+            Effect::Tell(Event::SignedIn { member: false }),
+            Effect::Keep(Keep::Soon),
+        ]);
+        let (_, events) = e.take();
+        assert_eq!(
+            events,
+            [Event::StatusesChanged, Event::SignedIn { member: false }]
+        );
+        assert_eq!(e.take_keep(), Keep::Soon);
+    }
+
+    #[test]
+    fn a_fact_published_while_applying_reaches_subscribers_before_apply_returns() {
+        let mut e = engine();
+        assert!(!e.statuses.is_reopened());
+        e.apply(vec![Effect::Publish(Fact::ReopenStatuses)]);
+        assert!(e.statuses.is_reopened());
+    }
 
     /// `cargo test --release -p moose-client engine_benchmark -- --ignored --nocapture`
     /// What goes out of a full queue, in order: each read's channel and the

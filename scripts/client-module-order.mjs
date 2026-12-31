@@ -296,7 +296,7 @@ const PINS = {
     "presence.rs": 25,
     "requests.rs": 75,
     "session.rs": 79,
-    "lib.rs": 305
+    "lib.rs": 307
   },
   "hostMembers": {
     "call": {

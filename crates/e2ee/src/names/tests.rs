@@ -1,246 +1,15 @@
 use super::*;
 
-use moose_crypto::keys::Purpose;
-use moose_identity::address::{Address, Host};
-use moose_identity::identity::{self, DocumentContent, RecoveryKey, sign_document, sign_rotation};
+use moose_identity::address::Address;
+use moose_identity::identity::{self, DocumentContent, sign_document, sign_rotation};
 use moose_log::community::{
-    Applied, EntryError, FAILOVER_AFTER_SECONDS, Id, check_lengths, invite_code_hash, open_entry,
-    sign_entry, sign_entry_with, sign_reachability,
+    EntryError, FAILOVER_AFTER_SECONDS, check_lengths, invite_code_hash, open_entry, sign_entry,
+    sign_entry_with,
 };
-use moose_proto::Message as _;
 use moose_proto::v1::Signed;
 use moose_proto::v1::community_entry::Change as PbChange;
 
-struct Person {
-    key: SigningKey,
-    recovery: RecoveryKey,
-}
-
-impl Clone for Person {
-    fn clone(&self) -> Self {
-        Self {
-            key: SigningKey::from_seed(&self.key.to_seed()),
-            recovery: RecoveryKey::parse(&self.recovery.to_display()).unwrap(),
-        }
-    }
-}
-
-impl Person {
-    fn new() -> Self {
-        Self {
-            key: SigningKey::generate(),
-            recovery: RecoveryKey::generate(),
-        }
-    }
-
-    fn id(&self) -> PublicKey {
-        self.key.public()
-    }
-
-    fn document_by(&self, key: &SigningKey, version: u64) -> Signed {
-        sign_document(
-            key,
-            &DocumentContent {
-                recovery: self.recovery.public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "Someone".into(),
-                devices: vec![],
-                revoked: vec![],
-                version,
-            },
-        )
-    }
-
-    fn document(&self) -> Signed {
-        self.document_by(&self.key, 1)
-    }
-}
-
-#[derive(Clone)]
-struct Log {
-    entries: Vec<Signed>,
-    state: Community,
-    time: u64,
-}
-
-impl Log {
-    fn found(owner: &Person) -> Self {
-        Self::found_kind(owner, pb::SpaceKind::Community)
-    }
-
-    fn found_kind(owner: &Person, kind: pb::SpaceKind) -> Self {
-        let change = PbChange::Found(pb::Found {
-            names_key_id: Default::default(),
-            sealed_name: Default::default(),
-            name: "Friends".into(),
-            owner_document: Some(owner.document()),
-            kind: kind as i32,
-        });
-        let first = sign_entry(&owner.key, 0, None, 1000, change);
-        let (state, _) = Community::found(&first).unwrap();
-        Log {
-            entries: vec![first],
-            state,
-            time: 1000,
-        }
-    }
-
-    fn next(&mut self, author: &SigningKey, change: PbChange) -> Signed {
-        self.time += 10;
-        sign_entry(
-            author,
-            self.state.head_sequence + 1,
-            Some(self.state.head_hash),
-            self.time,
-            change,
-        )
-    }
-
-    fn try_key(&mut self, author: &SigningKey, change: PbChange) -> Result<Applied, EntryError> {
-        let signed = self.next(author, change);
-        let applied = self.state.apply(&signed)?;
-        self.entries.push(signed);
-        Ok(applied)
-    }
-
-    fn try_by(&mut self, author: &Person, change: PbChange) -> Result<Applied, EntryError> {
-        self.try_key(&author.key, change)
-    }
-
-    fn by(&mut self, author: &Person, change: PbChange) -> Applied {
-        self.try_by(author, change).unwrap()
-    }
-
-    fn admit(&mut self, inviter: &Person, person: &Person) {
-        let code = person.id().to_vec();
-        self.by(inviter, invite(&code, 0, 0));
-        self.by(person, join(person, &code));
-    }
-}
-
-fn invite(code: &[u8], expires_at: u64, max_uses: u32) -> PbChange {
-    PbChange::CreateInvite(pb::CreateInvite {
-        code_hash: invite_code_hash(code).to_vec(),
-        expires_at,
-        max_uses,
-        ..Default::default()
-    })
-}
-
-fn invite_for(code: &[u8], invitee: &Person) -> PbChange {
-    PbChange::CreateInvite(pb::CreateInvite {
-        code_hash: invite_code_hash(code).to_vec(),
-        invitee: invitee.id().to_vec(),
-        ..Default::default()
-    })
-}
-
-fn join(person: &Person, code: &[u8]) -> PbChange {
-    PbChange::Join(pb::Join {
-        invite_code: code.to_vec(),
-        identity_document: Some(person.document()),
-        ..Default::default()
-    })
-}
-
-fn channel(name: &str, category: Id) -> PbChange {
-    PbChange::CreateChannel(pb::CreateChannel {
-        forum: false,
-        sealed_name: Default::default(),
-        sealed_topic: Default::default(),
-        kind: pb::ChannelKind::Text as i32,
-        name: name.into(),
-        category,
-        topic: String::new(),
-        position: 0,
-        ..Default::default()
-    })
-}
-
-fn kick(member: &Person) -> PbChange {
-    PbChange::Kick(pb::Kick {
-        member: member.id().to_vec(),
-        ..Default::default()
-    })
-}
-
-fn ban(member: &Person) -> PbChange {
-    PbChange::Ban(pb::Ban {
-        sealed_reason: Default::default(),
-        member: member.id().to_vec(),
-        reason: String::new(),
-    })
-}
-
-fn rotate(statement: Signed, new_document: Signed) -> PbChange {
-    PbChange::RotateIdentity(pb::RotateIdentity {
-        statement: Some(statement),
-        new_document: Some(new_document),
-    })
-}
-
-fn community_copies(add: &[&str], remove: &[&str]) -> PbChange {
-    PbChange::ReplicaSet(pb::ReplicaSet {
-        add: add.iter().map(|d| d.to_string()).collect(),
-        remove: remove.iter().map(|d| d.to_string()).collect(),
-        homes: pb::ReplicaHomes::Off as i32,
-    })
-}
-
-fn community_kept_on_b() -> (Log, [Person; 4]) {
-    let people = [Person::new(), Person::new(), Person::new(), Person::new()];
-    let mut log = Log::found(&people[0]);
-    for (n, person) in people[1..].iter().enumerate() {
-        let code = [n as u8];
-        log.by(&people[0], invite_for(&code, person));
-        log.by(person, join(person, &code));
-    }
-    log.by(&people[0], community_copies(&["b.example"], &[]));
-    (log, people)
-}
-
-fn failover(to: &str, space: u64, base_sequence: u64, reports: Vec<Signed>) -> PbChange {
-    PbChange::HubMove(pb::HubMove {
-        space,
-        to_domain: to.into(),
-        reason: pb::MoveReason::Failover as i32,
-        base_sequence,
-        reachability: reports,
-    })
-}
-
-fn report(log: &Log, member: &Person, since_before: u64) -> Signed {
-    let at = log.time + 10;
-    sign_reachability(
-        &member.key,
-        &log.state,
-        &Host::parse("a.example").unwrap(),
-        at - since_before,
-        at,
-    )
-}
-
-fn after_fork(log: &Log, at_fork: &Log) -> Vec<Signed> {
-    log.entries[at_fork.entries.len()..].to_vec()
-}
-
-fn offer(log: &Log, owner: &Person, to: PublicKey) -> PbChange {
-    PbChange::SetCommunity(log.state.offer(&owner.recovery, &to).unwrap())
-}
-
-fn take_over(from: &Person) -> PbChange {
-    PbChange::TakeOver(pb::TakeOver {
-        from: from.id().to_vec(),
-    })
-}
-
-fn time_out(member: &Person, until: u64) -> PbChange {
-    PbChange::Timeout(pb::Timeout {
-        member: member.id().to_vec(),
-        until,
-        ..Default::default()
-    })
-}
+use moose_log::testing::*;
 
 const KEY: NamesKey = [3; 32];
 
@@ -671,13 +440,6 @@ fn the_newest_key_opens_every_name_before_it() {
 }
 
 /// `entry`, by `author`, signed again with `step` in it.
-fn with_step(author: &Person, entry: &Signed, step: pb::NamesKeyStep) -> Signed {
-    let mut entry = open_entry(entry).unwrap().0;
-    entry.names_key = Some(step);
-    let body = entry.encode_to_vec();
-    author.key.sign(Purpose::CommunityEntry, body)
-}
-
 #[test]
 fn a_names_key_that_breaks_its_rules_is_refused_when_made_and_passed_over_in_replay() {
     let (owner, bob) = (Person::new(), Person::new());
@@ -936,7 +698,7 @@ fn measure_10_000_names_keys() {
     let mut n = Named::found(&owner);
     let mut held = n.keys(n.key);
     let mut time = n.log.time;
-    for _ in 0..10_000 {
+    for i in 0..10_000 {
         let (key, step) = next_step(&owner.key, &n.log.state, &held);
         time += 10;
         let entry = sign_entry_with(
@@ -950,6 +712,7 @@ fn measure_10_000_names_keys() {
         );
         n.log.state.check_new(&entry).unwrap();
         n.log.state.apply(&entry).unwrap();
+        assert_eq!(n.log.state.names_steps.len(), i + 1);
         held.learn(&n.log.state, key);
         n.key = key;
     }

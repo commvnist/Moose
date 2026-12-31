@@ -13,4 +13,7 @@ pub mod permissions;
 pub mod placement;
 pub mod report;
 pub mod status;
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub mod testing;
 pub mod wait;

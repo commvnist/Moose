@@ -273,7 +273,7 @@ impl Engine {
     pub(crate) fn openings_after(
         &mut self,
         entry: &pb::CommunityEntry,
-        effect: &crate::Effect,
+        effect: &moose_core::community::Effect,
         judged: opened::Judged,
     ) -> Vec<Id> {
         self.with_groups(|groups, host| groups.openings_after(host, entry, effect, judged))

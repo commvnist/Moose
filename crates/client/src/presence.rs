@@ -207,6 +207,11 @@ impl Statuses {
     pub(crate) fn reopen(&mut self) {
         self.reopen = true;
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_reopened(&self) -> bool {
+        self.reopen
+    }
 }
 
 /// `status` as it counts at `now` (Unix seconds): a part whose time is over

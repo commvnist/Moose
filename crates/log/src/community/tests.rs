@@ -10,131 +10,7 @@ mod carried;
 mod parted;
 mod shadows;
 
-struct Person {
-    key: SigningKey,
-    recovery: RecoveryKey,
-}
-
-impl Clone for Person {
-    fn clone(&self) -> Self {
-        Self {
-            key: SigningKey::from_seed(&self.key.to_seed()),
-            recovery: RecoveryKey::parse(&self.recovery.to_display()).unwrap(),
-        }
-    }
-}
-
-impl Person {
-    fn new() -> Self {
-        Self {
-            key: SigningKey::generate(),
-            recovery: RecoveryKey::generate(),
-        }
-    }
-
-    fn id(&self) -> PublicKey {
-        self.key.public()
-    }
-
-    fn document_by(&self, key: &SigningKey, version: u64) -> Signed {
-        sign_document(
-            key,
-            &DocumentContent {
-                recovery: self.recovery.public(),
-                address: Address::parse("someone@home.example").unwrap(),
-                display_name: "Someone".into(),
-                devices: vec![],
-                revoked: vec![],
-                version,
-            },
-        )
-    }
-
-    fn document(&self) -> Signed {
-        self.document_by(&self.key, 1)
-    }
-}
-
-/// A log under construction and the state it replays to.
-#[derive(Clone)]
-struct Log {
-    entries: Vec<Signed>,
-    state: Community,
-    time: u64,
-}
-
-impl Log {
-    fn found(owner: &Person) -> Self {
-        Self::found_kind(owner, pb::SpaceKind::Community)
-    }
-
-    fn found_kind(owner: &Person, kind: pb::SpaceKind) -> Self {
-        let change = PbChange::Found(pb::Found {
-            names_key_id: Default::default(),
-            sealed_name: Default::default(),
-            name: "Friends".into(),
-            owner_document: Some(owner.document()),
-            kind: kind as i32,
-        });
-        let first = sign_entry(&owner.key, 0, None, 1000, change);
-        let (state, _) = Community::found(&first).unwrap();
-        Log {
-            entries: vec![first],
-            state,
-            time: 1000,
-        }
-    }
-
-    fn next(&mut self, author: &SigningKey, change: PbChange) -> Signed {
-        self.time += 10;
-        sign_entry(
-            author,
-            self.state.head_sequence + 1,
-            Some(self.state.head_hash),
-            self.time,
-            change,
-        )
-    }
-
-    fn try_key(&mut self, author: &SigningKey, change: PbChange) -> Result<Applied, EntryError> {
-        let signed = self.next(author, change);
-        let applied = self.state.apply(&signed)?;
-        self.entries.push(signed);
-        Ok(applied)
-    }
-
-    fn try_by(&mut self, author: &Person, change: PbChange) -> Result<Applied, EntryError> {
-        self.try_key(&author.key, change)
-    }
-
-    fn by(&mut self, author: &Person, change: PbChange) -> Applied {
-        self.try_by(author, change).unwrap()
-    }
-
-    /// Adds a member through a fresh invite created by `inviter`.
-    fn admit(&mut self, inviter: &Person, person: &Person) {
-        let code = person.id().to_vec();
-        self.by(inviter, invite(&code, 0, 0));
-        self.by(person, join(person, &code));
-    }
-}
-
-fn invite(code: &[u8], expires_at: u64, max_uses: u32) -> PbChange {
-    PbChange::CreateInvite(pb::CreateInvite {
-        code_hash: invite_code_hash(code).to_vec(),
-        expires_at,
-        max_uses,
-        ..Default::default()
-    })
-}
-
-fn join(person: &Person, code: &[u8]) -> PbChange {
-    PbChange::Join(pb::Join {
-        invite_code: code.to_vec(),
-        identity_document: Some(person.document()),
-        ..Default::default()
-    })
-}
+use crate::testing::*;
 
 fn role(name: &str, permissions: Permissions) -> PbChange {
     PbChange::CreateRole(pb::CreateRole {
@@ -151,20 +27,6 @@ fn set_roles(member: &Person, roles: &[Id]) -> PbChange {
     PbChange::SetMemberRoles(pb::SetMemberRoles {
         member: member.id().to_vec(),
         roles: roles.to_vec(),
-    })
-}
-
-fn channel(name: &str, category: Id) -> PbChange {
-    PbChange::CreateChannel(pb::CreateChannel {
-        forum: false,
-        sealed_name: Default::default(),
-        sealed_topic: Default::default(),
-        kind: pb::ChannelKind::Text as i32,
-        name: name.into(),
-        category,
-        topic: String::new(),
-        position: 0,
-        ..Default::default()
     })
 }
 
@@ -190,28 +52,6 @@ fn overwrite(
         }),
         allow: allow.0,
         deny: deny.0,
-    })
-}
-
-fn kick(member: &Person) -> PbChange {
-    PbChange::Kick(pb::Kick {
-        member: member.id().to_vec(),
-        ..Default::default()
-    })
-}
-
-fn ban(member: &Person) -> PbChange {
-    PbChange::Ban(pb::Ban {
-        sealed_reason: Default::default(),
-        member: member.id().to_vec(),
-        reason: String::new(),
-    })
-}
-
-fn rotate(statement: Signed, new_document: Signed) -> PbChange {
-    PbChange::RotateIdentity(pb::RotateIdentity {
-        statement: Some(statement),
-        new_document: Some(new_document),
     })
 }
 
@@ -791,14 +631,6 @@ fn a_timeout_stops_sending_but_not_reading() {
             .contains(Permissions::SEND_MESSAGES)
     );
     assert!(log.state.channel_viewers(room).contains(&alice.id()));
-}
-
-fn time_out(member: &Person, until: u64) -> PbChange {
-    PbChange::Timeout(pb::Timeout {
-        member: member.id().to_vec(),
-        until,
-        ..Default::default()
-    })
 }
 
 #[test]
@@ -1713,14 +1545,6 @@ fn largest_revoked(document: &Signed) -> usize {
     identity::verify_document(document).unwrap().revoked.len()
 }
 
-fn invite_for(code: &[u8], invitee: &Person) -> PbChange {
-    PbChange::CreateInvite(pb::CreateInvite {
-        code_hash: invite_code_hash(code).to_vec(),
-        invitee: invitee.id().to_vec(),
-        ..Default::default()
-    })
-}
-
 #[test]
 fn a_conversation_holds_at_most_its_kinds_members() {
     for (kind, limit) in [(pb::SpaceKind::Direct, 2), (pb::SpaceKind::Group, 10)] {
@@ -1807,20 +1631,10 @@ fn a_communitys_owner_still_cannot_leave() {
 
 /// The offer of the community as `log` stands to `to`, by the recovery key
 /// of `owner`.
-fn offer(log: &Log, owner: &Person, to: PublicKey) -> PbChange {
-    PbChange::SetCommunity(log.state.offer(&owner.recovery, &to).unwrap())
-}
-
 fn take_back() -> PbChange {
     PbChange::SetCommunity(pb::SetCommunity {
         offer_to: Some(vec![]),
         ..Default::default()
-    })
-}
-
-fn take_over(from: &Person) -> PbChange {
-    PbChange::TakeOver(pb::TakeOver {
-        from: from.id().to_vec(),
     })
 }
 

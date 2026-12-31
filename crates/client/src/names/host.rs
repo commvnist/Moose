@@ -6,21 +6,27 @@ use moose_proto::v1::{Signed, community_entry::Change};
 
 use super::Names;
 use crate::requests::unanswered::Asked;
-use crate::{Channel, Engine, Event, Id, Keep, Keys, Pending, Slot};
+use crate::{Channel, Effect, Engine, Event, Fact, Id, Keep, Keys, Pending, Slot};
 
 /// Engine's synchronous inputs and effects for the names state: names keys
 /// held, made and told, the leaving schedule, lost-key state, member profiles
 /// and bindings, and names read from the log.
-pub(crate) struct NamesHost<'a>(&'a mut Engine);
+pub(crate) struct NamesHost<'a> {
+    engine: &'a mut Engine,
+    pub(super) effects: Vec<Effect>,
+}
 
 impl<'a> NamesHost<'a> {
     pub(super) fn new(engine: &'a mut Engine) -> Self {
-        Self(engine)
+        Self {
+            engine,
+            effects: Vec::new(),
+        }
     }
 
     /// The engine's inputs alone, for calls that change nothing.
     pub(super) fn view(&self) -> NamesView<'_> {
-        NamesView(self.0)
+        NamesView(self.engine)
     }
 
     pub(super) fn with_state<T>(
@@ -28,126 +34,126 @@ impl<'a> NamesHost<'a> {
         state: &mut Names,
         f: impl FnOnce(&mut Engine) -> T,
     ) -> T {
-        std::mem::swap(&mut self.0.names, state);
-        let result = f(self.0);
-        std::mem::swap(&mut self.0.names, state);
+        std::mem::swap(&mut self.engine.names, state);
+        let result = f(self.engine);
+        std::mem::swap(&mut self.engine.names, state);
         result
     }
 
     pub(super) fn now(&self) -> u64 {
-        self.0.now
+        self.engine.now
     }
 
     pub(super) fn now_ms(&self) -> u64 {
-        self.0.now_ms
+        self.engine.now_ms
     }
 
     pub(super) fn clock_ms(&self) -> u64 {
-        self.0.clock_ms()
+        self.engine.clock_ms()
     }
 
     pub(super) fn identity(&self) -> PublicKey {
-        self.0.identity()
+        self.engine.identity()
     }
 
     pub(super) fn device_key(&self) -> PublicKey {
-        self.0.device.device_key()
+        self.engine.device.device_key()
     }
 
     pub(super) fn keys(&self) -> &Keys {
-        &self.0.keys
+        &self.engine.keys
     }
 
     pub(super) fn community(&self) -> Option<&Community> {
-        self.0.community.as_ref()
+        self.engine.community.as_ref()
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
-        &self.0.slots
+        &self.engine.slots
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.channels
+        &self.engine.channels
     }
 
     pub(super) fn channels_mut(&mut self) -> &mut BTreeMap<Id, Channel> {
-        &mut self.0.channels
+        &mut self.engine.channels
     }
 
     pub(super) fn signed_in(&self) -> bool {
-        self.0.signed_in()
+        self.engine.signed_in()
     }
 
     pub(super) fn member(&self) -> bool {
-        self.0.member()
+        self.engine.member()
     }
 
     pub(super) fn is_reading(&self) -> bool {
-        self.0.is_reading()
+        self.engine.is_reading()
     }
 
     pub(super) fn fetching_entries(&self) -> bool {
-        self.0.fetching_entries()
+        self.engine.fetching_entries()
     }
 
     pub(super) fn submitting(&self) -> bool {
-        self.0.submitting()
+        self.engine.submitting()
     }
 
     pub(super) fn appears_offline(&self) -> Option<bool> {
-        self.0.appears_offline()
+        self.engine.appears_offline()
     }
 
     pub(super) fn text_channel_ids(&self) -> Vec<Id> {
-        self.0.text_channel_ids()
+        self.engine.text_channel_ids()
     }
 
     pub(super) fn slot_of(&self, channel: Id) -> Option<Id> {
-        self.0.slot_of(channel)
+        self.engine.slot_of(channel)
     }
 
     pub(super) fn slot_channels(&self, slot: Id) -> Vec<Id> {
-        self.0.slot_channels(slot)
+        self.engine.slot_channels(slot)
     }
 
     pub(super) fn reads_texts(&self, channel: Id) -> bool {
-        self.0.reads_texts(channel)
+        self.engine.reads_texts(channel)
     }
 
     pub(super) fn changes(&self) -> &VecDeque<Asked> {
-        self.0.changes()
+        self.engine.changes()
     }
 
     pub(super) fn changes_mut(&mut self) -> &mut VecDeque<Asked> {
-        self.0.changes_mut()
+        self.engine.changes_mut()
     }
 
     pub(super) fn retried(&self) -> bool {
-        self.0.retried()
+        self.engine.retried()
     }
 
     pub(super) fn set_retried(&mut self, retried: bool) {
-        self.0.set_retried(retried);
+        self.engine.set_retried(retried);
     }
 
     pub(super) fn event(&mut self, event: Event) {
-        self.0.events.push(event);
+        self.engine.events.push(event);
     }
 
     pub(super) fn keep(&mut self, what: Keep) {
-        self.0.keep(what);
+        self.engine.keep(what);
     }
 
     pub(super) fn fail(&mut self, channel: Option<Id>, message: impl Into<String>) {
-        self.0.fail(channel, message);
+        self.engine.fail(channel, message);
     }
 
     pub(super) fn reopen_statuses(&mut self) {
-        self.0.statuses.reopen();
+        self.effects.push(Effect::Publish(Fact::ReopenStatuses));
     }
 
     pub(super) fn carry_names_key(&mut self, key: moose_core::names::NamesKey) {
-        self.0.device.carry_names_key(key);
+        self.engine.device.carry_names_key(key);
     }
 
     pub(super) fn submit_next(&mut self, state: &mut Names) {

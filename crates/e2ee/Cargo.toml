@@ -35,5 +35,5 @@ openmls = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 moose-crypto = { workspace = true, features = ["spoiling"] }
-moose-log = { workspace = true, features = ["spoiling"] }
+moose-log = { workspace = true, features = ["spoiling", "test-fixtures"] }
 moose-mls-wire = { workspace = true, features = ["spoiling"] }

@@ -9,6 +9,7 @@ publish = false
 
 [features]
 spoiling = ["moose-crypto/spoiling"]
+test-fixtures = []
 
 [dependencies]
 serde.workspace = true
