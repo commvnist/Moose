@@ -1,0 +1,492 @@
+// Checks the web app's import graph: no layer inversions and no new runtime
+// import cycles. Part of `npm run check`.
+//
+// Layers (from the outside in):
+//   worker  worker.ts, *Worker.ts, *.worker.ts and noiseWorklet.ts: run in a
+//           worker or worklet, away from the page. They may import core and
+//           worker modules, never the page's glue or UI.
+//   ui      .tsx files and src/ui, src/icons, src/calls and src/log. They may
+//           import anything, but may only import worker modules for their
+//           types (a worker belongs behind `new Worker(new URL(...))`).
+//   page    client.ts and session.ts: the page's bridge to the worker and the
+//           signed-in page state. Like UI, they may import core and UI.
+//   core    every other .ts file: logic and browser helpers. They may import
+//           core modules, never UI or page modules (the exceptions below are
+//           pre-existing and pinned so no new ones are added), and may launch
+//           a worker with `new Worker(new URL(...))` without importing it.
+//
+// Cycles are checked over runtime edges only (value imports, dynamic
+// imports and worker launches). Type-only imports are erased at build time;
+// they still have to respect the layers. The cycles in LEGACY_CYCLES are
+// today's, pinned as whole strongly connected components: cutting one or
+// moving a file out of one is progress and should replace its entry here; a
+// new file in one or a new cycle fails until it is broken or listed here.
+// Step 10 of the modularization plan cuts these page cycles.
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SRC = fileURLToPath(new URL("../src/", import.meta.url));
+
+/// Files that run off the page's thread.
+const WORKER = /^(?:worker|[a-z][A-Za-z0-9]*Worker|[A-Za-z0-9_-]+\.worker|noiseWorklet)\.ts$/;
+const UI_DIRS = ["ui/", "icons/", "calls/", "log/"];
+const PAGE = new Set(["client.ts", "session.ts"]);
+
+/// Existing imports of a higher layer. Each is a known seam with a reason;
+/// adding one is a deliberate change to the module graph.
+const LAYER_EXCEPTIONS = new Map([
+  // The page's action/client type and the session singleton, used by small
+  // helpers before a Platform port takes them (step 10).
+  ["activity.ts -> client.ts", "type-only Client parameter"],
+  ["appBadge.ts -> client.ts", "type-only Client parameter"],
+  ["call.ts -> client.ts", "type-only Client parameter"],
+  ["offline.ts -> client.ts", "type-only Client parameter"],
+  ["webhookLinks.ts -> client.ts", "type-only Client parameter"],
+  ["arrive.ts -> session.ts", "reads the page's session singleton"],
+  ["drafts.ts -> session.ts", "reads the page's session singleton"],
+  ["emoji.ts -> session.ts", "reads the page's session singleton"],
+  ["restart.ts -> session.ts", "reads the page's session singleton"],
+  ["slice.ts -> session.ts", "reads the page's session singleton"],
+  ["steps.ts -> session.ts", "reads the page's session singleton"],
+  // Notices and UI navigation/helpers used from core logic.
+  ["arrive.ts -> ui/Notice.tsx", "quietly reports a failed request"],
+  ["call.ts -> ui/Notice.tsx", "quietly reports a failed request"],
+  ["steps.ts -> ui/Notice.tsx", "quietly reports a failed request"],
+  ["steps.ts -> Keyboard.tsx", "channel navigation step"],
+  ["steps.ts -> ui/back.ts", "back-navigation history step"],
+  ["restart.ts -> Settings.tsx", "LOCK_CHANGED event name"],
+  ["permissions.ts -> Manage.tsx", "type-only Community helper"],
+  ["folding.ts -> log/rows.ts", "keeps folded rows equal across refresh"],
+  ["memberGroups.ts -> ui/runs.ts", "builds member run rows"],
+  ["memberGroups.ts -> unnamed.tsx", "names members for run rows"],
+  ["webhookLinks.ts -> Manage.tsx", "acts on a webhook from the manager"],
+]);
+
+/// Today's runtime import cycles, each the exact set of files in one strongly
+/// connected component. Keep sorted. These are page imports to cut in step 10;
+/// cut one down rather than adding to it.
+const LEGACY_CYCLES = [
+  ["Access.tsx", "Audit.tsx", "Blocking.tsx", "HelpFromFriends.tsx", "Invites.tsx", "KeyDoubts.tsx", "Manage.tsx", "Moderate.tsx", "OpenElsewhere.tsx", "Passkeys.tsx", "Privacy.tsx", "RemoveDevice.tsx", "RolePlace.tsx", "Settings.tsx", "Setup.tsx", "ShutOut.tsx", "SignIn.tsx", "Status.tsx", "Stricter.tsx", "Verify.tsx", "YourServer.tsx", "phoneSettings.tsx", "recovery.tsx", "webhookLinks.ts"],
+  ["ErrorBoundary.tsx", "ui/Dialog.tsx"],
+  ["film.ts", "photo.ts", "song.ts", "sound.ts"],
+  ["profiles.tsx", "session.ts", "ui/Avatar.tsx"],
+  ["rich.ts", "threads.ts"],
+];
+
+function layerOf(file) {
+  const base = file.slice(file.lastIndexOf("/") + 1);
+  if (WORKER.test(base)) return "worker";
+  if (file.endsWith(".tsx") || UI_DIRS.some((dir) => file.startsWith(dir))) return "ui";
+  if (PAGE.has(file)) return "page";
+  return "core";
+}
+
+/// A small TypeScript lexer: enough to find import/export declarations,
+/// dynamic imports and `new Worker(new URL(...))` without mistaking comments,
+/// strings, templates or regexes for code.
+function lex(text) {
+  const tokens = [];
+  let i = 0;
+  let line = 1;
+  let prev = null;
+  const keywordsBeforeRegex = new Set([
+    "return", "throw", "case", "delete", "void", "typeof", "instanceof", "in", "of", "new", "do",
+    "else", "yield", "await",
+  ]);
+  const regexAllowed = () => !prev
+    || (prev.type === "id" && keywordsBeforeRegex.has(prev.value))
+    || (prev.type === "punct" && !")]}".includes(prev.value));
+  const push = (token) => {
+    tokens.push(token);
+    prev = token;
+  };
+  const skipString = (quote) => {
+    const start = i;
+    i++;
+    let value = "";
+    while (i < text.length) {
+      const c = text[i];
+      if (c === "\\") {
+        const next = text[i + 1];
+        if (next === "\n") line++;
+        value += next === "n" ? "\n" : next === "t" ? "\t" : next ?? "";
+        i += 2;
+        continue;
+      }
+      if (c === quote) { i++; return { value, start }; }
+      if (c === "\n") line++;
+      value += c;
+      i++;
+    }
+    return { value, start };
+  };
+  const skipTemplate = () => {
+    i++;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === "\\") { if (text[i + 1] === "\n") line++; i += 2; continue; }
+      if (c === "`") { i++; return; }
+      if (c === "\n") line++;
+      i++;
+    }
+  };
+  const skipRegex = () => {
+    i++;
+    let inClass = false;
+    while (i < text.length) {
+      const c = text[i];
+      if (c === "\\") { i += 2; continue; }
+      if (c === "\n") { line++; return false; }
+      if (c === "[") inClass = true;
+      else if (c === "]") inClass = false;
+      else if (c === "/" && !inClass) {
+        i++;
+        while (i < text.length && /[a-z]/i.test(text[i])) i++;
+        return true;
+      }
+      i++;
+    }
+    return false;
+  };
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\n") { line++; i++; continue; }
+    if (/\s/.test(c)) { i++; continue; }
+    if (text.startsWith("//", i)) {
+      const nl = text.indexOf("\n", i);
+      i = nl < 0 ? text.length : nl;
+      continue;
+    }
+    if (text.startsWith("/*", i)) {
+      const end = text.indexOf("*/", i + 2);
+      const stop = end < 0 ? text.length : end + 2;
+      line += (text.slice(i, stop).match(/\n/g) ?? []).length;
+      i = stop;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      const at = i;
+      const { value } = skipString(c);
+      push({ type: "str", value, line, at });
+      continue;
+    }
+    if (c === "`") {
+      const at = i;
+      skipTemplate();
+      push({ type: "tpl", value: "", line, at });
+      continue;
+    }
+    if (c === "/" && regexAllowed() && skipRegex()) {
+      push({ type: "regex", value: "", line, at: i });
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      const at = i;
+      i++;
+      while (i < text.length && /[\w$]/.test(text[i])) i++;
+      push({ type: "id", value: text.slice(at, i), line, at });
+      continue;
+    }
+    if (/[0-9]/.test(c)) {
+      const at = i;
+      i++;
+      while (i < text.length && /[\w.]/.test(text[i])) i++;
+      push({ type: "num", value: text.slice(at, i), line, at });
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "=") {
+      push({ type: "punct", value: "/=", line, at: i });
+      i += 2;
+      continue;
+    }
+    push({ type: "punct", value: c, line, at: i });
+    i++;
+  }
+  return tokens;
+}
+
+/// Splits the inside of `{ ... }` at top-level commas.
+function braceParts(tokens, open, close) {
+  const parts = [];
+  let current = [];
+  let depth = 0;
+  for (let i = open + 1; i < close; i++) {
+    const tok = tokens[i];
+    if (tok.type === "punct" && "{[(".includes(tok.value)) depth++;
+    if (tok.type === "punct" && "}])".includes(tok.value)) depth--;
+    if (tok.type === "punct" && tok.value === "," && depth === 0) {
+      if (current.length) parts.push(current);
+      current = [];
+    } else current.push(tok);
+  }
+  if (current.length) parts.push(current);
+  return parts;
+}
+
+/// Whether named import/export specifiers are all `type` specifiers.
+function allTypeSpecifiers(parts) {
+  return parts.length > 0 && parts.every((part) => part[0]?.type === "id" && part[0].value === "type"
+    && !(part[1]?.type === "id" && part[1].value === "as" && part.length === 2));
+}
+
+function matching(tokens, open, left, right) {
+  let depth = 0;
+  for (let i = open; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type !== "punct") continue;
+    if (tok.value === left) depth++;
+    else if (tok.value === right && --depth === 0) return i;
+  }
+  return -1;
+}
+
+function scanImports(text) {
+  const tokens = lex(text);
+  const found = [];
+  const add = (spec, kind, line, spawn = false) => {
+    if (spec) found.push({ spec, kind, line, spawn });
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.type !== "id") continue;
+    if (tok.value === "import") {
+      const next = tokens[i + 1];
+      if (!next) continue;
+      if (next.type === "punct" && next.value === "(") {
+        const arg = tokens[i + 2];
+        if (arg?.type === "str") {
+          const typeOnly = tokens[i - 1]?.type === "id" && tokens[i - 1].value === "typeof";
+          add(arg.value, typeOnly ? "type" : "runtime", tok.line);
+        }
+        continue;
+      }
+      if (next.type === "punct" && (next.value === "." || next.value === ":")) continue;
+      // Find the module specifier and whether the declaration imports only types.
+      let typeOnly = next.type === "id" && next.value === "type";
+      let brace = -1;
+      if (!typeOnly) {
+        for (let j = i + 1; j < Math.min(tokens.length, i + 400); j++) {
+          const t = tokens[j];
+          if (t.type === "str") {
+            add(t.value, typeOnly ? "type" : "runtime", tok.line);
+            break;
+          }
+          if (t.type === "punct" && t.value === ";") break;
+          if (t.type === "punct" && t.value === "{" && brace < 0) {
+            brace = j;
+            const close = matching(tokens, j, "{", "}");
+            if (close > j && allTypeSpecifiers(braceParts(tokens, j, close))) typeOnly = true;
+            j = close > j ? close : j;
+          }
+        }
+      } else {
+        for (let j = i + 2; j < Math.min(tokens.length, i + 400); j++) {
+          const t = tokens[j];
+          if (t.type === "str") { add(t.value, "type", tok.line); break; }
+          if (t.type === "punct" && t.value === ";") break;
+          if (t.type === "punct" && t.value === "{" && brace < 0) {
+            const close = matching(tokens, j, "{", "}");
+            if (close > j) j = close;
+          }
+        }
+      }
+      continue;
+    }
+    if (tok.value === "export") {
+      let j = i + 1;
+      let typeOnly = false;
+      if (tokens[j]?.type === "id" && tokens[j].value === "type") { typeOnly = true; j++; }
+      const lead = tokens[j];
+      if (!lead || lead.type !== "punct" || !["{", "*"].includes(lead.value)) continue;
+      if (lead.value === "{") {
+        const close = matching(tokens, j, "{", "}");
+        if (close < 0) continue;
+        if (!typeOnly && allTypeSpecifiers(braceParts(tokens, j, close))) typeOnly = true;
+        if (tokens[close + 1]?.type === "id" && tokens[close + 1].value === "from"
+          && tokens[close + 2]?.type === "str") {
+          add(tokens[close + 2].value, typeOnly ? "type" : "runtime", tok.line);
+        }
+      } else if (lead.value === "*") {
+        // export * from "..." or export * as name from "..."
+        let k = j + 1;
+        if (tokens[k]?.type === "id" && tokens[k].value === "as") k += 2;
+        if (tokens[k]?.type === "id" && tokens[k].value === "from" && tokens[k + 1]?.type === "str") {
+          add(tokens[k + 1].value, typeOnly ? "type" : "runtime", tok.line);
+        }
+      }
+      continue;
+    }
+    if (tok.value === "new") {
+      const [worker, open, construct, url, urlOpen, spec] = tokens.slice(i + 1, i + 7);
+      if (worker?.type === "id" && worker.value === "Worker"
+        && open?.type === "punct" && open.value === "("
+        && construct?.type === "id" && construct.value === "new"
+        && url?.type === "id" && url.value === "URL"
+        && urlOpen?.type === "punct" && urlOpen.value === "("
+        && spec?.type === "str") {
+        add(spec.value, "runtime", tok.line, true);
+      }
+    }
+  }
+  return found;
+}
+
+const files = readdirSync(SRC, { recursive: true })
+  .filter((f) => /\.tsx?$/.test(f))
+  .map((f) => f.split(sep).join("/"))
+  .sort();
+const fileSet = new Set(files);
+const edges = [];
+const unresolved = [];
+const importsByFile = new Map();
+
+function resolveLocal(from, spec) {
+  if (!spec.startsWith(".") && !spec.startsWith("/")) return null;
+  const clean = spec.split(/[?#]/)[0];
+  const query = spec.slice(clean.length);
+  // Vite asset queries and stylesheets are not TS modules.
+  if (query || /\.(?:css|wasm|txt|md|json|svg|png|jpe?g|gif|webp|woff2?)$/i.test(clean)) return null;
+  if (clean.startsWith("/")) return null;
+  const base = resolve(SRC, dirname(from), clean);
+  const tries = [base, `${base}.ts`, `${base}.tsx`, resolve(base, "index.ts"), resolve(base, "index.tsx")];
+  for (const candidate of tries) {
+    if (existsSync(candidate) && /\.tsx?$/.test(candidate)) {
+      const rel = relative(SRC, candidate).split(sep).join("/");
+      if (fileSet.has(rel)) return rel;
+    }
+  }
+  // The WASM bindings are generated into src/wasm by the build.
+  if (/^(?:\.\.\/)*(?:wasm\/|\.\/wasm\/)/.test(spec) || spec.includes("/wasm/")) return null;
+  return false;
+}
+
+for (const file of files) {
+  const text = readFileSync(resolve(SRC, file), "utf8");
+  const list = [];
+  for (const imp of scanImports(text)) {
+    const target = resolveLocal(file, imp.spec);
+    if (target === false) {
+      unresolved.push(`${file}:${imp.line} imports "${imp.spec}", which does not resolve`);
+      continue;
+    }
+    if (!target) continue;
+    const edge = { from: file, to: target, kind: imp.kind, spawn: imp.spawn, line: imp.line };
+    edges.push(edge);
+    list.push(edge);
+  }
+  importsByFile.set(file, list);
+}
+
+const violations = [];
+for (const edge of edges) {
+  if (edge.spawn) {
+    if (layerOf(edge.to) !== "worker") {
+      violations.push(`${edge.from}:${edge.line} launches ${edge.to} as a worker, but it is not named as a worker entry`);
+    }
+    continue;
+  }
+  const from = layerOf(edge.from);
+  const to = layerOf(edge.to);
+  const exception = LAYER_EXCEPTIONS.get(`${edge.from} -> ${edge.to}`);
+  if (from === "worker" && (to === "ui" || to === "page")) {
+    violations.push(`${edge.from}:${edge.line} (worker) imports ${edge.to} (${to})`);
+  } else if (from === "core" && (to === "ui" || to === "page" || to === "worker") && !exception) {
+    violations.push(`${edge.from}:${edge.line} (core) imports ${edge.to} (${to})`);
+  } else if ((from === "ui" || from === "page") && to === "worker" && edge.kind === "runtime") {
+    violations.push(`${edge.from}:${edge.line} (${from}) imports worker ${edge.to} at runtime; import its types only or launch it`);
+  }
+}
+
+// Tarjan's strongly connected components over runtime edges.
+const nodes = files;
+const adjacency = new Map(nodes.map((file) => [file, []]));
+for (const edge of edges) {
+  if (edge.kind === "runtime") adjacency.get(edge.from).push(edge.to);
+}
+for (const list of adjacency.values()) list.sort();
+let nextIndex = 0;
+const index = new Map();
+const low = new Map();
+const stack = [];
+const onStack = new Set();
+const components = [];
+function connect(v) {
+  index.set(v, nextIndex);
+  low.set(v, nextIndex);
+  nextIndex++;
+  stack.push(v);
+  onStack.add(v);
+  for (const w of adjacency.get(v)) {
+    if (!index.has(w)) {
+      connect(w);
+      low.set(v, Math.min(low.get(v), low.get(w)));
+    } else if (onStack.has(w)) {
+      low.set(v, Math.min(low.get(v), index.get(w)));
+    }
+  }
+  if (low.get(v) === index.get(v)) {
+    const component = [];
+    for (;;) {
+      const w = stack.pop();
+      onStack.delete(w);
+      component.push(w);
+      if (w === v) break;
+    }
+    if (component.length > 1 || adjacency.get(v).includes(v)) components.push(component.sort());
+  }
+}
+for (const node of nodes) if (!index.has(node)) connect(node);
+
+const legacy = new Set(LEGACY_CYCLES.map((cycle) => [...cycle].sort().join("\n")));
+const newCycles = components.filter((component) => !legacy.has(component.join("\n")));
+
+// A short concrete path through a new cycle, to make the failure actionable.
+function cyclePath(component) {
+  const inComponent = new Set(component);
+  const seen = new Map();
+  let found = null;
+  function visit(node, path) {
+    if (found) return;
+    if (seen.has(node)) {
+      const start = path.indexOf(node);
+      if (path.length - start > 1) found = path.slice(start).concat(node);
+      return;
+    }
+    seen.set(node, true);
+    path.push(node);
+    for (const next of adjacency.get(node) ?? []) {
+      if (!inComponent.has(next)) continue;
+      visit(next, path);
+      if (found) return;
+    }
+    path.pop();
+  }
+  visit(component[0], []);
+  return found ?? component.slice(0, 2).concat(component[0]);
+}
+
+const failed = violations.length > 0 || unresolved.length > 0 || newCycles.length > 0;
+if (failed) {
+  const lines = [];
+  if (unresolved.length) {
+    lines.push("Unresolved relative imports:");
+    for (const line of unresolved) lines.push(`  ${line}`);
+  }
+  if (violations.length) {
+    lines.push("Import layering violations (workers may not import UI/page; core may not import UI/page/worker; UI/page may not import a worker at runtime):");
+    for (const line of violations) lines.push(`  ${line}`);
+    lines.push("Move shared code down, pass it through the module's host, or add a deliberate LAYER_EXCEPTIONS entry with its reason.");
+  }
+  if (newCycles.length) {
+    lines.push("New runtime import cycles:");
+    for (const component of newCycles) {
+      lines.push(`  ${cyclePath(component).join(" -> ")}`);
+      lines.push(`    (${component.length} files in this component)`);
+    }
+    lines.push("Break the cycle (or, only for existing work, pin the exact component in LEGACY_CYCLES with its reason).");
+  }
+  console.error(lines.join("\n"));
+  process.exit(1);
+}
+console.log(`Web imports respect their layers and only the ${components.length} known runtime cycle(s) remain (${files.length} files).`);
