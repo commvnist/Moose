@@ -361,7 +361,7 @@ impl Engine {
     /// What the app sets once, as it starts an engine, and no snapshot holds,
     /// goes on as `before` had it.
     pub(crate) fn keep_what_the_app_set(&mut self, before: &mut Self) {
-        self.profile_key = std::mem::take(&mut before.profile_key);
+        self.session.profile_key = std::mem::take(&mut before.session.profile_key);
         self.keep_app_set_names(before);
         let relays = before.relays_posts();
         self.set_relays(relays);

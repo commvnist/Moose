@@ -188,10 +188,6 @@ impl<'a> SessionHost<'a> {
         self.with_state(state, |engine| engine.names_keys_may_come());
     }
 
-    pub(super) fn server_clock_heard(&mut self, server_time: u64) {
-        self.0.server_clock.heard(server_time, self.0.now);
-    }
-
     pub(super) fn sealing_reached(&mut self, state: &mut Session) {
         self.with_state(state, |engine| engine.sealing_reached());
     }

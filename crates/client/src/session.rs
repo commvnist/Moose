@@ -18,6 +18,7 @@ use moose_e2ee::encryption::Group;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request, community_entry::Change};
 
+use crate::ServerClock;
 use crate::{
     COPY_GRANT_SECONDS, ClientError, ENTRIES_PAGE, Engine, Event, FAILOVER_RETRY_MS,
     FAILOVER_SOON_SECONDS, Intent, Pending, change_refused,
@@ -92,6 +93,12 @@ pub(crate) struct Session {
     /// How each request under way through the home is dated.
     relay_dated: BTreeMap<u64, dates::Dated>,
     request_dates: dates::RequestDates,
+    /// This account's profile key, sent with each text; empty for none.
+    pub(crate) profile_key: Vec<u8>,
+    /// When the person is told that what they wrote waits for the log to list
+    /// this device; 0 once they were.
+    pub(crate) unlisted_at: Option<u64>,
+    pub(crate) server_clock: ServerClock,
 }
 
 /// What signing in waits for where the server forms its groups the other way
@@ -133,6 +140,9 @@ impl Default for Session {
             offered_fork: None,
             relay_dated: BTreeMap::new(),
             request_dates: dates::RequestDates::default(),
+            profile_key: Vec::new(),
+            unlisted_at: None,
+            server_clock: ServerClock::default(),
         }
     }
 }
@@ -750,7 +760,7 @@ impl Session {
         self.hub_clears = ready.message_timer;
         self.max_file = ready.max_file;
         self.door = std::mem::take(&mut ready.door);
-        host.server_clock_heard(ready.server_time);
+        self.server_clock.heard(ready.server_time, host.now());
         host.sealing_reached(self);
         host.compare_heads(self, &ready);
         host.set_replaced(ready.keys_replaced);
@@ -1169,7 +1179,7 @@ impl Engine {
     /// whatever start, says then (ms). By it the engine notices that this
     /// device's was set anew, and doesn't go by what it knew of the server's.
     pub fn steady(&mut self, now_ms: u64, steady_ms: u64) {
-        self.server_clock.runs(now_ms, steady_ms);
+        self.session.server_clock.runs(now_ms, steady_ms);
         self.session.request_dates.runs(now_ms, steady_ms);
     }
 

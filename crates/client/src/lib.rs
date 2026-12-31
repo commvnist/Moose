@@ -1775,8 +1775,6 @@ impl<'a> Context<'a> {
 /// now ([`Engine::settle_before_switch`]).
 pub struct Engine {
     keys: Keys,
-    /// This account's profile key, sent with each text; empty for none.
-    profile_key: Vec<u8>,
     device: Device,
     /// The calls this device is in, of which nothing reaches saved state.
     calls: call::Calls,
@@ -1838,9 +1836,6 @@ pub struct Engine {
     messages: messages::Messages,
     /// Requests: ids, queue and rate, retries, and changes awaiting answers.
     requests: requests::Requests,
-    /// When the person is told that what they wrote waits for the log to list
-    /// this device; 0 once they were.
-    unlisted_at: Option<u64>,
     uploads: u64,
     /// Devices whose key package request found none, or none that can be
     /// used, with when (ms).
@@ -1856,7 +1851,6 @@ pub struct Engine {
     sent: VecDeque<SentText>,
     groups: groups::Groups,
     statuses: Box<Statuses>,
-    server_clock: ServerClock,
     /// Unix seconds, as last given: what is signed is dated by it, and what
     /// others dated held against it.
     now: u64,
@@ -1923,7 +1917,6 @@ impl Engine {
         let (identity, device_key) = (keys.identity.public(), keys.device.public());
         Ok(Self {
             keys,
-            profile_key: Vec::new(),
             device,
             calls: call::Calls::default(),
             session: session::Session::new(server_name, intent),
@@ -1955,7 +1948,6 @@ impl Engine {
             posts_more: false,
             messages: Default::default(),
             requests: Default::default(),
-            unlisted_at: None,
             uploads: 0,
             unclaimable: BTreeMap::new(),
             open_channel: None,
@@ -1964,7 +1956,6 @@ impl Engine {
             sent: VecDeque::new(),
             groups: Default::default(),
             statuses: Box::default(),
-            server_clock: ServerClock::default(),
             now: 0,
             now_ms: 0,
             set_back_ms: 0,
@@ -2313,7 +2304,8 @@ impl Engine {
         self.history.save(&mut state);
         self.save_unsettled(&mut state);
         self.messages.save(&mut state);
-        self.outbox.save(&mut state, self.server_clock.at(self.now));
+        self.outbox
+            .save(&mut state, self.session.server_clock.at(self.now));
         state.encode_to_vec()
     }
 
@@ -3000,7 +2992,7 @@ impl Engine {
 
     /// What is known here of the server's clock.
     pub fn server_clock(&self) -> ServerClock {
-        self.server_clock
+        self.session.server_clock
     }
 
     /// Why `content` can't be sent in `channel` as it is made.
@@ -4355,7 +4347,7 @@ impl Engine {
             .chain(self.calls_wakeup())
             .chain(self.group_names.retry_at())
             .chain(self.posts_at)
-            .chain(self.unlisted_at.filter(|&at| at != 0))
+            .chain(self.session.unlisted_at.filter(|&at| at != 0))
             .chain(self.telling_wakeup())
             .chain(self.names_key_due_wakeup())
             .chain(self.renewing_wakeup())
@@ -4394,13 +4386,14 @@ impl Engine {
         self.settling_tick();
         self.divergence_tick(self.now_ms);
         if self
+            .session
             .unlisted_at
             .is_some_and(|at| at != 0 && at <= self.now_ms)
         {
-            self.unlisted_at = None;
+            self.session.unlisted_at = None;
             self.look_unlisted();
-            if self.signed_in() && self.unlisted_at.is_some() {
-                self.unlisted_at = Some(0);
+            if self.signed_in() && self.session.unlisted_at.is_some() {
+                self.session.unlisted_at = Some(0);
                 self.fail(None, UNLISTED);
             }
         }
@@ -4409,7 +4402,7 @@ impl Engine {
         self.binding_tick();
         self.look_outside();
         // One that is due isn't sent again after a split that dropped it.
-        let (clock, now) = (self.server_clock, self.now);
+        let (clock, now) = (self.session.server_clock, self.now);
         self.sent
             .retain(|t| !clock.is_due(t.text.kept_from(t.taken_at), t.text.lasting.after, now));
         let now_ms = self.now_ms;
@@ -4887,6 +4880,7 @@ impl Engine {
     fn joins_at(&self) -> u64 {
         if self.joins_late() {
             let latest = self
+                .session
                 .server_clock
                 .at(self.now)
                 .saturating_add(LATEST_SECONDS);
@@ -5536,7 +5530,7 @@ impl Engine {
     /// empty to send none.
     pub fn set_profile_key(&mut self, key: Vec<u8>) {
         if key.is_empty() || key.len() == 32 {
-            self.profile_key = key;
+            self.session.profile_key = key;
         }
     }
 
@@ -5898,12 +5892,12 @@ impl Engine {
         };
         let first = self.outbox.queues.iter().filter_map(waiting).min();
         match first.filter(|_| self.member() && !self.log_lists_this_device()) {
-            None => self.unlisted_at = None,
+            None => self.session.unlisted_at = None,
             // Its own document may be on its way.
             Some(first) => {
                 let at = first.saturating_add(UNLISTED_MS);
                 let soonest = self.now_ms + NAMES_RETRY_MAX_MS;
-                self.unlisted_at.get_or_insert(at.max(soonest));
+                self.session.unlisted_at.get_or_insert(at.max(soonest));
             }
         }
     }
@@ -6083,7 +6077,7 @@ impl Engine {
                 self.events.push(Event::CommunityChanged);
             }
             Some(E::Message(m)) => {
-                self.server_clock.heard(m.server_time, self.now);
+                self.session.server_clock.heard(m.server_time, self.now);
                 let channel = m.channel;
                 self.arrived(m, true);
                 self.ask_late(channel);
@@ -7622,9 +7616,9 @@ impl Engine {
             if_added: self.asked_anew(slot, g),
         });
         let names_key = self.names_key_carried(slot, Some(readers.head));
-        let wrong = !self.clocks_agree() && self.server_clock.told;
+        let wrong = !self.clocks_agree() && self.session.server_clock.told;
         let wrong = wrong.then(|| (self.server_ahead(), self.slot_newest(slot)));
-        let server_now = self.server_clock.at(self.now);
+        let server_now = self.session.server_clock.at(self.now);
         let names_key = names_key.and_then(|id| self.names_key_held(&id));
         // A group that ended while an answer was out commits nothing.
         let Some(s) = self
@@ -7910,7 +7904,7 @@ impl Engine {
                 Some(String::new())
             }
             Some(Outgoing::Text(text))
-                if !taken_back && text.lasting.is_over(self.server_clock.at(self.now)) =>
+                if !taken_back && text.lasting.is_over(self.session.server_clock.at(self.now)) =>
             {
                 Some(DISAPPEARED.into())
             }
@@ -8051,7 +8045,7 @@ impl Engine {
                 // The profile key goes on as each try is sealed, so a text
                 // queued before a new key carries the new one.
                 if let Some(pb::content::Kind::Text(t)) = &mut content.kind {
-                    t.profile_key = self.profile_key.clone();
+                    t.profile_key = self.session.profile_key.clone();
                 }
                 (
                     content,
@@ -8113,7 +8107,7 @@ impl Engine {
             _ => None,
         };
         let lasting = again.map_or(lasting, Lasting::text);
-        let disappears_after = Some(lasting.told(self.server_clock.at(self.now)));
+        let disappears_after = Some(lasting.told(self.session.server_clock.at(self.now)));
         self.device.disappear_after(lasting.after);
         // Every try of a person's message seals its send id as the body's
         // nonce, so its reference is the same whichever try is stored.
@@ -8918,7 +8912,7 @@ impl Engine {
         };
         let community = self.community.as_ref();
         let own = self.keys.identity.public();
-        let clock = self.server_clock.at(self.now);
+        let clock = self.session.server_clock.at(self.now);
         let now_epoch = group.channel_epoch(channel);
         let reads = community.is_some_and(|c| {
             c.channel_permissions(&own, channel, self.now)
@@ -9273,7 +9267,7 @@ impl Engine {
         // A bot is no other person: whoever runs it may be one already.
         let of_bot = |c: &Community| c.is_bot(&o.identity);
         if o.identity != self.identity() && !self.community.as_ref().is_some_and(of_bot) {
-            self.server_clock.signed(o.identity, o.sent_at);
+            self.session.server_clock.signed(o.identity, o.sent_at);
         }
         let at = Sent {
             channel: m.channel,
@@ -9722,11 +9716,11 @@ impl Engine {
     }
 
     pub(crate) fn server_clock_mut(&mut self) -> &mut ServerClock {
-        &mut self.server_clock
+        &mut self.session.server_clock
     }
 
     pub(crate) fn hear_server_clock(&mut self, server_time: u64, now: u64) {
-        self.server_clock.heard(server_time, now);
+        self.session.server_clock.heard(server_time, now);
     }
 
     pub(crate) fn assignment(&self) -> &Assignment {
@@ -9814,7 +9808,7 @@ impl Engine {
     }
 
     pub(crate) fn profile_key(&self) -> &Vec<u8> {
-        &self.profile_key
+        &self.session.profile_key
     }
 
     pub(crate) fn set_own_profile(&mut self, profile: Vec<u8>) {
@@ -9826,7 +9820,7 @@ impl Engine {
     }
 
     pub(crate) fn unlisted_at(&self) -> Option<u64> {
-        self.unlisted_at
+        self.session.unlisted_at
     }
 
     pub(crate) fn set_presence_known(&mut self, known: bool) {

@@ -97,7 +97,7 @@ impl<'a> PresenceView<'a> {
     }
 
     pub(super) fn server_now(&self) -> u64 {
-        self.0.server_clock.at(self.0.now)
+        self.0.session.server_clock.at(self.0.now)
     }
 
     pub(super) fn is_reading(&self) -> bool {

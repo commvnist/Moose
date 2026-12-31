@@ -352,7 +352,7 @@ const PINS = {
       "swapBack": 11
     },
     "session": {
-      "members": 60,
+      "members": 59,
       "swapBack": 31
     },
     "group_names": {
