@@ -31,7 +31,7 @@ use moose_core::keys::PublicKey;
 use moose_core::told::{self, Step};
 use moose_e2ee::encryption::{EpochKey, Head, MAX_CIPHERTEXT_BYTES, Readers};
 
-use crate::outbox::sealed::random_below;
+use crate::random_below;
 use crate::{BTreeMap, BTreeSet, Id, Keep, MAX_PINS, Outgoing, pb};
 
 use super::Groups;

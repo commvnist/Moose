@@ -389,7 +389,7 @@ impl Requests {
             return change.into();
         };
         let by_itself = view.renews_names_key(&change)
-            || crate::outbox::renewing::only_renews(&change)
+            || crate::only_renews(&change)
             || match &change {
                 Change::Found(_)
                 | Change::Join(_)

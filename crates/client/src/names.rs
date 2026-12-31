@@ -4,9 +4,11 @@
 //!
 //! The names keys held and waiting, telling and leaving schedules, lost-key
 //! state, member bindings and the log-name cache are private here. The engine
-//! reaches them through its own methods, and this module reaches the engine
-//! only through [`host::NamesHost`], which gives the inputs the logic reads
-//! and the effects it asks for, and [`host::NamesView`] where it only reads.
+//! reaches them through its own methods, and the names logic reads and changes
+//! engine state through [`host::NamesHost`] (which gives the inputs it reads
+//! and the effects it asks for) and [`host::NamesView`] where it only reads.
+//! The `impl Engine` wrappers in this file still have full access to the
+//! engine's fields.
 
 pub(crate) mod behind;
 pub(crate) mod called;
@@ -865,6 +867,16 @@ impl Engine {
 
     pub(crate) fn keep_anew(&mut self, waiting: &[Change]) {
         self.names.anew.retain(|c| waiting.iter().any(|a| a == c));
+    }
+
+    pub(crate) fn keep_queued_anew(&mut self) {
+        let keep: Vec<_> = self
+            .changes()
+            .iter()
+            .chain(self.submitted())
+            .map(|a| a.change.clone())
+            .collect();
+        self.keep_anew(&keep);
     }
 
     pub(crate) fn newest_missing(&self) -> Option<&lost::Missing> {

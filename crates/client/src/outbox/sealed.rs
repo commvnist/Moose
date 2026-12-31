@@ -27,7 +27,7 @@ use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request};
 #[cfg(doc)]
 use crate::Message;
 use crate::messages::mentions;
-use crate::{Event, Notice, Pending};
+use crate::{Event, Notice, Pending, random_below};
 
 use super::Outbox;
 use super::host::{OutboxHost, OutboxView};
@@ -236,14 +236,6 @@ impl std::fmt::Debug for Sealing {
             .field("rights", &self.rights)
             .field("period", &self.period)
             .finish_non_exhaustive()
-    }
-}
-
-pub(crate) fn random_below(bound: u64) -> u64 {
-    if bound == 0 {
-        0
-    } else {
-        u64::from_le_bytes(moose_core::keys::random_bytes::<8>()) % bound
     }
 }
 

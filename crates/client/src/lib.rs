@@ -74,6 +74,22 @@ use moose_e2ee::encryption::{
 };
 use moose_proto::COMMIT_PART_BYTES;
 use moose_proto::Message as _;
+/// Whether `change` is the empty community setting that ends tokens
+/// (outbox renewal). A person's own changes always say something.
+pub(crate) fn only_renews(change: &Change) -> bool {
+    matches!(change, Change::SetCommunity(c) if *c == pb::SetCommunity::default())
+}
+
+/// A random number in `0..bound`, from this platform's randomness. A small
+/// helper the lower modules share so none has to reach up to `outbox`.
+pub(crate) fn random_below(bound: u64) -> u64 {
+    if bound == 0 {
+        0
+    } else {
+        u64::from_le_bytes(moose_core::keys::random_bytes::<8>()) % bound
+    }
+}
+
 use moose_proto::v1::{
     self as pb, ErrorCode, Signed, client_frame::Request, community_entry::Change,
     response::Result as Reply, server_frame::Frame,
@@ -5820,7 +5836,7 @@ impl Engine {
                     self.submit_next();
                     return Ok(());
                 }
-                let ends_tokens = |a: &Asked| outbox::renewing::only_renews(&a.change);
+                let ends_tokens = |a: &Asked| only_renews(&a.change);
                 if submitted.as_ref().is_some_and(ends_tokens) {
                     // Nobody asked for it, so nobody is told.
                     self.renewing_over();
@@ -6549,7 +6565,7 @@ impl Engine {
             }),
             other => other,
         };
-        let ends_tokens = outbox::renewing::only_renews(&change);
+        let ends_tokens = only_renews(&change);
         if ends_tokens && !self.renewal_is_due() {
             self.renewing_over();
             return self.submit_next();

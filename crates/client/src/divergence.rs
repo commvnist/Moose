@@ -9,9 +9,11 @@
 //! took away, and the stays at hubs that failovers left.
 //!
 //! That state is private here. The engine reaches it through its own methods,
-//! and this module reaches the engine only through [`host::DivergenceHost`],
-//! which gives the inputs the logic reads and the effects it asks for, and
-//! [`host::DivergenceView`] where it only reads.
+//! and the divergence logic reads and changes engine state through
+//! [`host::DivergenceHost`] (which gives the inputs it reads and the effects
+//! it asks for) and [`host::DivergenceView`] where it only reads. The
+//! `impl Engine` wrappers in this file still have full access to the engine's
+//! fields.
 
 use std::collections::{BTreeSet, VecDeque};
 

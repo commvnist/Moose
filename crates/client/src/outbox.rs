@@ -9,9 +9,10 @@
 //!
 //! The token wallet and what is in flight, the renewal it asked for, and the
 //! slow-mode records are private here. The engine reaches them through its
-//! own methods, and this module reaches the engine only through
-//! [`host::OutboxHost`], which gives the inputs the logic reads and the
-//! effects it asks for, and [`host::OutboxView`] where it only reads.
+//! own methods, and the outbox logic reads and changes engine state through
+//! [`host::OutboxHost`] (which gives the inputs it reads and the effects it
+//! asks for) and [`host::OutboxView`] where it only reads. The `impl Engine`
+//! wrappers in this file still have full access to the engine's fields.
 
 use std::collections::BTreeMap;
 use std::ops::Range;

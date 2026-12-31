@@ -2,7 +2,7 @@
 //! no group holds it: how long it waits to be added before it starts the
 //! group again, and how often it may.
 
-use crate::outbox::sealed::random_below;
+use crate::random_below;
 use crate::*;
 
 use super::Groups;

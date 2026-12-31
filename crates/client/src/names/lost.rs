@@ -39,7 +39,7 @@ use moose_proto::v1::community_entry::Change;
 use super::Names;
 use super::host::{NamesHost, NamesView};
 use super::telling::TELL_EVERY_MS;
-use crate::outbox::sealed::random_below;
+use crate::random_below;
 use crate::{CarriedNamesKeys, Id, Keep, Pending};
 
 /// How long a member who manages nothing waits for a message from someone

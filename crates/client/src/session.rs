@@ -4,10 +4,11 @@
 //! The connection's server name, space, replica and relay state, what signing
 //! in leads to and whether this device is signed in or a member, the server's
 //! ready state and key packages, and the dates of relayed requests are private
-//! here. The engine reaches them through its own methods, and this module
-//! reaches the engine only through [`host::SessionHost`], which gives the
-//! inputs the logic reads and the effects it asks for, and
-//! [`host::SessionView`] where it only reads.
+//! here. The engine reaches them through its own methods, and the session
+//! logic reads and changes engine state through [`host::SessionHost`] (which
+//! gives the inputs it reads and the effects it asks for) and
+//! [`host::SessionView`] where it only reads. The `impl Engine` wrappers in
+//! this file still have full access to the engine's fields.
 
 use std::collections::BTreeMap;
 
@@ -17,13 +18,13 @@ use moose_e2ee::encryption::Group;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request, community_entry::Change};
 
-use crate::messages::timer;
 use crate::{
     COPY_GRANT_SECONDS, ClientError, ENTRIES_PAGE, Engine, Event, FAILOVER_RETRY_MS,
     FAILOVER_SOON_SECONDS, Intent, Pending, change_refused,
 };
 use host::{SessionHost, SessionView};
 
+mod dates;
 mod host;
 
 /// One engine's session: sign-in and the server and space it follows.
@@ -88,8 +89,8 @@ pub(crate) struct Session {
     /// raised as [`Event::OwnDocument`] for the app to merge.
     offered_fork: Option<[u8; 32]>,
     /// How each request under way through the home is dated.
-    relay_dated: BTreeMap<u64, timer::Dated>,
-    request_dates: timer::RequestDates,
+    relay_dated: BTreeMap<u64, dates::Dated>,
+    request_dates: dates::RequestDates,
 }
 
 /// What signing in waits for where the server forms its groups the other way
@@ -130,7 +131,7 @@ impl Default for Session {
             offered_version: 0,
             offered_fork: None,
             relay_dated: BTreeMap::new(),
-            request_dates: timer::RequestDates::default(),
+            request_dates: dates::RequestDates::default(),
         }
     }
 }
@@ -1325,21 +1326,21 @@ impl Engine {
         self.session.clear_published();
     }
 
-    pub(crate) fn dated_relayed_request(&mut self, id: u64, tries: u8) -> timer::Dated {
+    pub(crate) fn dated_relayed_request(&mut self, id: u64, tries: u8) -> dates::Dated {
         let dated = self.session.request_dates.next(self.clock_ms(), tries);
         self.session.relay_dated.insert(id, dated);
         dated
     }
 
-    pub(crate) fn take_relay_date(&mut self, id: u64) -> Option<timer::Dated> {
+    pub(crate) fn take_relay_date(&mut self, id: u64) -> Option<dates::Dated> {
         self.session.relay_dated.remove(&id)
     }
 
-    pub(crate) fn relay_date_taken(&mut self, dated: timer::Dated) {
+    pub(crate) fn relay_date_taken(&mut self, dated: dates::Dated) {
         self.session.request_dates.was_taken(dated);
     }
 
-    pub(crate) fn relay_date_refused(&mut self, dated: timer::Dated, clock_ms: u64) -> bool {
+    pub(crate) fn relay_date_refused(&mut self, dated: dates::Dated, clock_ms: u64) -> bool {
         self.session.request_dates.was_refused(dated, clock_ms)
     }
 

@@ -11,13 +11,16 @@
 //! between two, which a second suspension would have to wait out.
 
 use moose_core::permissions::Permissions;
-use moose_proto::v1::{self as pb, community_entry::Change};
+use moose_proto::v1 as pb;
+#[cfg(test)]
+use moose_proto::v1::community_entry::Change;
 
 use crate::decode_entry;
 
 use super::Outbox;
 use super::host::{OutboxHost, OutboxView};
-use super::sealed::random_below;
+use crate::random_below;
+use crate::only_renews;
 
 /// Each app asked waits between these, so that mostly one writes.
 const LEAST_MS: u64 = 1_000;
@@ -35,12 +38,6 @@ pub(crate) struct Renewing {
     /// The log's newest entry that ended tokens, when it was asked: another
     /// since does the same.
     rights: u64,
-}
-
-/// Whether `change` is such an entry. A person's own changes always say
-/// something.
-pub(crate) fn only_renews(change: &Change) -> bool {
-    matches!(change, Change::SetCommunity(c) if *c == pb::SetCommunity::default())
 }
 
 impl Outbox {

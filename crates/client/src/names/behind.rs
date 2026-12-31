@@ -31,7 +31,7 @@ use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 use super::Names;
 use super::called::Called;
 use super::host::{NamesHost, NamesView};
-use crate::outbox::sealed::random_below;
+use crate::random_below;
 use crate::{Id, Keep, Queued, decode_entry, entry_hash};
 
 /// Within this of signing in, each at another time, as everybody's app is new

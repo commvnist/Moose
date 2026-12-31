@@ -18,7 +18,7 @@ use moose_proto::v1::community_entry::Change;
 
 use super::Names;
 use super::host::{NamesHost, NamesView};
-use crate::outbox::sealed::random_below;
+use crate::random_below;
 
 /// Several who leave together are answered with one key.
 const LEAST_MS: u64 = 5_000;

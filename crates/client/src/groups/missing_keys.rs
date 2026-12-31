@@ -7,7 +7,7 @@
 use moose_core::permissions::Permissions;
 use moose_e2ee::encryption::{Group, KeyringTaken, MAX_EPOCHS_ASKED};
 
-use crate::outbox::sealed::random_below;
+use crate::random_below;
 use crate::{BTreeMap, BTreeSet, Event, Id, MAX_PINS, Opened, Outgoing, PublicKey, pb};
 
 use super::Groups;

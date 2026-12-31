@@ -7,7 +7,7 @@
 use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request, community_entry::Change};
 
 use crate::Pending;
-use crate::outbox::sealed::random_below;
+use crate::random_below;
 
 use super::Requests;
 use super::host::{RequestsHost, RequestsView};

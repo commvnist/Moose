@@ -2,9 +2,8 @@ use moose_core::community::Community;
 use moose_core::keys::PublicKey;
 use moose_proto::v1::{self as pb, community_entry::Change};
 
-use super::renewing::only_renews;
 use super::sealed::Pay;
-use crate::{Engine, Event, Id, Outgoing, Pending, Request, Signed};
+use crate::{Engine, Event, Id, Outgoing, Pending, Request, Signed, only_renews};
 
 /// Engine's synchronous inputs and effects for the outbox state: sealed
 /// sending, token renewal, and the slow-mode records.

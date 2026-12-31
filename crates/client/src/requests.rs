@@ -4,10 +4,11 @@
 //!
 //! The request ids, the requests in flight and queued, the rate allowance,
 //! the retry records and the changes the server has yet to answer for are
-//! private here. The engine reaches them through its own methods, and this
-//! module reaches the engine only through [`host::RequestsHost`], which gives
-//! the inputs the logic reads and the effects it asks for, and
-//! [`host::RequestsView`] where it only reads.
+//! private here. The engine reaches them through its own methods, and the
+//! request logic reads and changes engine state through
+//! [`host::RequestsHost`] (which gives the inputs it reads and the effects it
+//! asks for) and [`host::RequestsView`] where it only reads. The `impl Engine`
+//! wrappers in this file still have full access to the engine's fields.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -556,16 +557,6 @@ impl Engine {
 
     pub(crate) fn clear_changes(&mut self) {
         self.requests.changes.clear();
-    }
-
-    pub(crate) fn keep_queued_anew(&mut self) {
-        let waiting = self
-            .requests
-            .changes
-            .iter()
-            .chain(self.requests.submitted.iter());
-        let keep: Vec<_> = waiting.map(|a| a.change.clone()).collect();
-        self.keep_anew(&keep);
     }
 
     pub(crate) fn submitted(&self) -> Option<&Asked> {

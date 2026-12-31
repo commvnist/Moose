@@ -10,9 +10,10 @@
 //!
 //! The statuses, the rows and measurements they are kept in, and what this
 //! connection read or posted are private here. The engine reaches them only
-//! through its own methods, and this module reaches the engine only through
-//! [`host::PresenceHost`], which gives the inputs the logic reads and the
-//! effects it asks for.
+//! through its own methods, and the presence logic reads and changes engine
+//! state through [`host::PresenceHost`] (which gives the inputs it reads and
+//! the effects it asks for); the `impl Engine` wrappers in this file still
+//! have full access to the engine's fields.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,7 +26,7 @@ use moose_proto::v1::community_entry::Change;
 use moose_proto::v1::member_status::State;
 use moose_proto::v1::{self as pb, ErrorCode};
 
-use crate::outbox::sealed::random_below;
+use crate::random_below;
 use crate::{Engine, Event, Keep, Pending};
 use host::{PresenceHost, PresenceView};
 pub(crate) use placement::Measured;

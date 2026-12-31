@@ -21,7 +21,7 @@ use moose_proto::v1::{self as pb, Signed};
 
 use super::Names;
 use super::host::{NamesHost, NamesView};
-use crate::outbox::sealed::random_below;
+use crate::random_below;
 use crate::{Id, Keep, Outgoing};
 
 /// How long after one such message the next waits, where the key sealed no

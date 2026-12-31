@@ -10,7 +10,7 @@ use moose_proto::v1::{self as pb, ErrorCode, Signed, client_frame::Request};
 
 use super::Divergence;
 use super::host::{DivergenceHost, DivergenceView};
-use crate::outbox::sealed::random_below;
+use crate::random_below;
 use crate::{
     BTreeSet, Change, ClientError, ENTRIES_PAGE, Event, Id, Pending, commit_frame, decode_entry,
     parse_group_id, replaces,
