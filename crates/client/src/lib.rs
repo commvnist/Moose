@@ -31,6 +31,7 @@ mod presence;
 mod requests;
 mod restore;
 mod restored;
+mod session;
 mod split;
 mod taken_over;
 mod telling;
@@ -1904,16 +1905,6 @@ struct Channel {
 
 /// What signing in waits for where the server forms its groups the other way
 /// now ([`Engine::settle_before_switch`]).
-struct BeforeSwitch {
-    /// The server's answer, to go on with.
-    ready: pb::Ready,
-    /// The log and its readers with the entries this device missed.
-    log: Community,
-    tracker: ReaderTracker,
-    /// Questions still unanswered.
-    left: usize,
-}
-
 pub struct Engine {
     keys: Keys,
     /// This account's profile key, sent with each text; empty for none.
@@ -1921,33 +1912,8 @@ pub struct Engine {
     device: Device,
     /// The calls this device is in, of which nothing reaches saved state.
     calls: call::Calls,
-    server_name: String,
-    /// The log this engine follows: 0 is the server's community, any
-    /// other a conversation hosted beside it. Only space 0's engine signs
-    /// in; the others open their space on the signed-in connection.
-    space: u64,
-    /// Reading a replica ([`Engine::read_at`]): the server and space this
-    /// conversation was followed at before, which `server_name` and
-    /// `space` return to. Nothing is written meanwhile.
-    reading: Option<(String, u64)>,
-    /// With `reading`: the replica's server is this device's home, which
-    /// relays every request, signed for the hub, to the hub and its
-    /// answers back ([`Engine::relay_through`]), so the conversation is
-    /// written as well as read.
-    relaying: bool,
-    intent: Intent,
-    /// Signs in for the other spaces on its connection, and follows no log
-    /// of its own: the server's community moved away, and its engine
-    /// follows it at its hub ([`Engine::sign_in_only`]).
-    only_signs_in: bool,
-    signed_in: bool,
-    member: bool,
-    /// Was a member and no longer is: kicked, banned or left.
-    removed: bool,
-    /// The founding entry's hash the invite named: a server whose log
-    /// starts anywhere else is serving another community, and nothing of
-    /// it is taken.
-    pinned_root: Option<moose_core::community::Hash>,
+    /// Sign-in, the server and space followed, and replica/relay state.
+    session: session::Session,
     /// The names keys held of those the log names.
     names_keys: NamesKeys,
     /// Keys offered (by an invite, a link or a message) that the log doesn't
@@ -2044,8 +2010,6 @@ pub struct Engine {
     /// Each text channel's group, as the log replays.
     assignment: Assignment,
     group_names: GroupNames,
-    /// Whether this device relays webhook posts it may relay.
-    relays: bool,
     /// Webhook posts are being asked for; another ask waits for the answer.
     asking_posts: bool,
     /// To be asked for once the log is read, which says what this member may
@@ -2081,38 +2045,13 @@ pub struct Engine {
     times_read_anew: u64,
     /// What is still to be settled after failovers.
     unsettled: taken_over::Unsettled,
-    /// How often in a row the server said that the conversation is still on
-    /// its way there.
-    moving_tries: u8,
     /// Which stay at its hub this device is in (`pb::Stay::since`), once the
     /// log said so.
     stay: Option<u64>,
     /// The deletions of members' own messages heard lately.
     deleted_lately: VecDeque<pb::DeletedByAuthor>,
-    /// The server forms its groups the other way since: signing in goes on
-    /// once what the groups held still need is known.
-    before_switch: Option<Box<BeforeSwitch>>,
     /// The channel the person looks at ([`Engine::set_open_channel`]).
     open_channel: Option<Id>,
-    /// Whether this connection has published key packages, or found the
-    /// server holding enough of them.
-    published: bool,
-    /// The key packages the server said it holds for this device: the
-    /// last-resort one's reference, and how many others.
-    packages_held: (Vec<u8>, u32),
-    /// From when until when (Unix seconds) the key packages are valid that the
-    /// server holds, on this connection, and this device the secrets of.
-    packages_dated: Option<(u64, u64)>,
-    /// The server holds the newest set of key packages, and older ones
-    /// weren't deleted since ([`Engine::forget_old_packages`]).
-    old_packages: bool,
-    /// The highest version of this identity's document read from the log
-    /// and raised as [`Event::OwnDocument`].
-    offered_version: u64,
-    /// The digest of the last document of this identity read from the log
-    /// at this device's own version but differing from its own (a fork),
-    /// raised as [`Event::OwnDocument`] for the app to merge.
-    offered_fork: Option<[u8; 32]>,
     restoring: Restoring,
     /// The log held, its head, and trust in it: catch-up, attestations, away.
     history: history::History,
@@ -2123,16 +2062,9 @@ pub struct Engine {
     sent: VecDeque<SentText>,
     /// Those before, by number.
     sent_before: Vec<pb::SentBefore>,
-    /// As this server's last Ready said.
-    hub_clears: bool,
-    max_file: u64,
-    door: String,
     groups: groups::Groups,
     statuses: Box<Statuses>,
     server_clock: ServerClock,
-    /// How each request under way through the home is dated.
-    relay_dated: BTreeMap<u64, timer::Dated>,
-    request_dates: timer::RequestDates,
     /// The messages opened lately, by channel and body id, newest last, at
     /// most [`OPENED_KEPT`]: the ones whose ids a snapshot keeps.
     opened_recent: VecDeque<(Id, [u8; 32])>,
@@ -2231,16 +2163,7 @@ impl Engine {
             profile_key: Vec::new(),
             device,
             calls: call::Calls::default(),
-            server_name: server_name.to_owned(),
-            reading: None,
-            relaying: false,
-            space: 0,
-            intent,
-            only_signs_in: false,
-            signed_in: false,
-            member: false,
-            removed: false,
-            pinned_root: None,
+            session: session::Session::new(server_name, intent),
             names_keys: NamesKeys::default(),
             names_keys_waiting: Vec::new(),
             names_keys_named: 0,
@@ -2284,7 +2207,6 @@ impl Engine {
             tracker: ReaderTracker::with_history().waiting_for(identity, device_key, 0),
             assignment: Assignment::new(GroupMode::PerChannel),
             group_names: GroupNames::default(),
-            relays: true,
             asking_posts: false,
             posts_wait_for_log: false,
             posts_until: 0,
@@ -2301,29 +2223,16 @@ impl Engine {
             unclaimable: BTreeMap::new(),
             times_read_anew: 0,
             unsettled: Default::default(),
-            moving_tries: 0,
             deleted_lately: VecDeque::new(),
             stay: None,
-            before_switch: None,
             open_channel: None,
-            published: false,
-            packages_held: (Vec::new(), 0),
-            packages_dated: None,
-            old_packages: false,
-            offered_version: 0,
-            offered_fork: None,
             restoring: Restoring::default(),
             history: Default::default(),
             measured: presence::Measured::default(),
             sent: VecDeque::new(),
-            hub_clears: false,
-            max_file: 0,
-            door: String::new(),
             groups: Default::default(),
             statuses: Box::default(),
             server_clock: ServerClock::default(),
-            relay_dated: BTreeMap::new(),
-            request_dates: Default::default(),
             opened_recent: VecDeque::new(),
             lost_branch: Vec::new(),
             offered_branch: Vec::new(),
@@ -2341,559 +2250,6 @@ impl Engine {
             names_moved: false,
             names_told: (false, false, None),
         })
-    }
-
-    /// An engine for a space other than the community (a conversation),
-    /// which [`Engine::open_space`] opens once space 0's engine has
-    /// signed in on the same connection.
-    pub fn in_space(
-        keys: Keys,
-        server_name: &str,
-        space: u64,
-        intent: Intent,
-    ) -> Result<Self, ClientError> {
-        let mut engine = Self::new(keys, server_name, intent)?;
-        engine.space = space;
-        Ok(engine)
-    }
-
-    pub fn space(&self) -> u64 {
-        self.space
-    }
-
-    /// Makes this space 0 engine sign in only, for the other spaces on its
-    /// connection: it reads and writes nothing of the server's community,
-    /// whose log moved it to another hub, where another engine follows it.
-    pub fn sign_in_only(&mut self) {
-        self.only_signs_in = true;
-    }
-
-    /// Opens this engine's space on a connection space 0's engine has
-    /// signed in on; its answer signs this engine in. A conversation whose
-    /// log names another hub raises [`Event::Moved`] instead.
-    pub fn open_space(&mut self, now_ms: u64) {
-        self.set_time(now_ms);
-        if let Some(hub) = self.moved_away() {
-            self.events.push(Event::Moved {
-                domain: hub.domain.to_string(),
-                space: hub.space,
-            });
-            return;
-        }
-        if self.space != 0 {
-            self.request(Pending::Auth, Request::OpenSpace(pb::OpenSpace {}));
-            self.pump();
-        }
-    }
-
-    /// Whether this engine's [`Pending::Auth`] is an [`Engine::open_space`]
-    /// it repeats itself: a sign-in of space 0 answers one challenge, and a
-    /// refused relay is given up for the hub.
-    fn opens_own_space(&self) -> bool {
-        self.space != 0 && !self.relaying
-    }
-
-    /// This conversation's own server: the one left while reading a replica
-    /// or relaying (`server_name` is then the replica's), else
-    /// `server_name`.
-    fn hub_name(&self) -> &str {
-        self.reading
-            .as_ref()
-            .map_or(&self.server_name, |(hub, _)| hub)
-    }
-
-    /// This conversation's space at its own server ([`Engine::hub_name`]).
-    fn hub_space(&self) -> u64 {
-        self.reading
-            .as_ref()
-            .map_or(self.space, |(_, space)| *space)
-    }
-
-    /// The hub this conversation's log names, if it isn't this engine's
-    /// server and space (the ones left, while reading a replica).
-    fn moved_away(&self) -> Option<moose_core::community::Hub> {
-        let hub = self.community.as_ref()?.hub.clone()?;
-        let space = self
-            .reading
-            .as_ref()
-            .map_or(self.space, |(_, space)| *space);
-        let here = moose_core::address::Host::parse(self.hub_name()).ok();
-        (here.as_ref() != Some(&hub.domain) || hub.space != space).then_some(hub)
-    }
-
-    /// Reads this conversation or community from a replica, `space` on
-    /// `server_name` (a member's home or a server its log names that
-    /// keeps one, [`Engine::ask_replica`]), while its hub can't be
-    /// reached: call [`Engine::open_space`] on that server's connection
-    /// next. Everything read is checked as it is from the hub (entries
-    /// against the log held, messages by their groups); nothing is
-    /// written, and a text sent meanwhile fails at once.
-    /// [`Engine::back_to_hub`] returns, to space 0 for a community at its
-    /// founding server, signed in on its connection again. Refused for a
-    /// log not yet held, and while reading.
-    pub fn read_at(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
-        if self.reading.is_some()
-            || self.community.is_none()
-            || self.moved_away().is_some()
-            || moose_core::address::Host::parse(server_name).is_err()
-        {
-            return Err(ClientError::Malformed);
-        }
-        self.switch_server();
-        let hub = std::mem::replace(&mut self.server_name, server_name.to_owned());
-        let hub_space = std::mem::replace(&mut self.space, space);
-        self.reading = Some((hub, hub_space));
-        Ok(())
-    }
-
-    /// Reaches this conversation's hub through this device's home,
-    /// `server_name`, which keeps its replica `space`: every request goes
-    /// signed for the hub in a `ToHub` frame on the replica's space there,
-    /// and the hub's answers and events come back, so the device needs no
-    /// connection of its own to the hub. Call [`Engine::open_space`] on the
-    /// home's connection next; [`Event::RelayEnded`] says when the relay
-    /// ends, and [`Engine::back_to_hub`] returns. Refused as
-    /// [`Engine::read_at`] is.
-    pub fn relay_through(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
-        // A home relays conversations it keeps replicas of, never a
-        // community.
-        let community = |c: &Community| !c.is_conversation();
-        if self.space == 0 || self.community.as_ref().is_some_and(community) {
-            return Err(ClientError::Malformed);
-        }
-        self.read_at(server_name, space)?;
-        self.relaying = true;
-        Ok(())
-    }
-
-    /// Whether this engine reaches its hub through its home
-    /// ([`Engine::relay_through`]).
-    pub fn is_relayed(&self) -> bool {
-        self.relaying
-    }
-
-    /// Stops reading a replica ([`Engine::read_at`]) or relaying through
-    /// the home ([`Engine::relay_through`]) and returns to the
-    /// conversation's hub: call [`Engine::open_space`] on its connection
-    /// next. A relay's end goes out first: send this engine's frames on
-    /// the home's connection before opening it at the hub. False when
-    /// neither.
-    pub fn back_to_hub(&mut self) -> bool {
-        let Some((hub, space)) = self.reading.take() else {
-            return false;
-        };
-        if std::mem::take(&mut self.relaying) {
-            self.out.push(
-                pb::ClientFrame {
-                    request_id: 0,
-                    space: self.space,
-                    request: Some(Request::ToHub(pb::ToHub::default())),
-                }
-                .encode_to_vec(),
-            );
-        }
-        self.switch_server();
-        self.server_name = hub;
-        self.space = space;
-        true
-    }
-
-    /// As [`Engine::disconnected`], for a switch to another server's copy
-    /// of this conversation, whose history is asked for again: it may
-    /// hold texts this device missed.
-    fn switch_server(&mut self) {
-        self.disconnected();
-    }
-
-    /// Whether this engine reads a replica ([`Engine::read_at`]), and
-    /// sends nothing.
-    pub fn is_reading(&self) -> bool {
-        self.reading.is_some() && !self.relaying
-    }
-
-    /// Asks this server (space 0's engine) to keep a replica of the
-    /// conversation hosted at `from` as `space`, whose founding entry is
-    /// `root`, for its members at home here to read when the hub can't be
-    /// reached; [`Event::ReplicaProgress`] says how far it got, or
-    /// [`Event::ReplicaRefused`] why it keeps none.
-    pub fn ask_replica(
-        &mut self,
-        from: &str,
-        space: u64,
-        root: moose_core::community::Hash,
-        now_ms: u64,
-    ) {
-        self.set_time(now_ms);
-        self.request(
-            Pending::KeepReplica {
-                from: from.to_owned(),
-                space,
-            },
-            Request::KeepReplica(pb::KeepReplica {
-                from: from.to_owned(),
-                space,
-                root_hash: root.to_vec(),
-            }),
-        );
-        self.pump();
-    }
-
-    /// Signs the change that turns this conversation's replicas on its
-    /// members' homes on or off (any member may); off, its history is on
-    /// its hub alone, and the homes delete theirs.
-    pub fn set_replicas_on_homes(&mut self, on: bool, now_ms: u64) -> bool {
-        let homes = if on {
-            pb::ReplicaHomes::On
-        } else {
-            pb::ReplicaHomes::Off
-        };
-        self.change(
-            Change::ReplicaSet(pb::ReplicaSet {
-                homes: homes.into(),
-                ..Default::default()
-            }),
-            now_ms,
-        )
-    }
-
-    /// Signs the change that adds `add` to the servers keeping copies of
-    /// this conversation besides its members' homes, and removes `remove`
-    /// (any member may); copies on homes stay as they are. A server added
-    /// copies it only if it shares a network with the hub.
-    pub fn set_replica_servers(&mut self, add: &[String], remove: &[String], now_ms: u64) -> bool {
-        let homes = match self.community.as_ref().map(|c| c.replicas_on_homes) {
-            Some(false) => pb::ReplicaHomes::Off,
-            _ => pb::ReplicaHomes::On,
-        };
-        self.change(
-            Change::ReplicaSet(pb::ReplicaSet {
-                add: add.to_vec(),
-                remove: remove.to_vec(),
-                homes: homes.into(),
-            }),
-            now_ms,
-        )
-    }
-
-    /// Follows this conversation to the hub its log names, `server_name`
-    /// and `space` there, keeping its log, groups and keys: call
-    /// [`Engine::open_space`] on that server's connection next. Refused
-    /// for any other server or space, since only the log says where it is.
-    pub fn move_to(&mut self, server_name: &str, space: u64) -> Result<(), ClientError> {
-        let hub = self.moved_away().ok_or(ClientError::Malformed)?;
-        let named = moose_core::address::Host::parse(server_name).ok();
-        if named.as_ref() != Some(&hub.domain) || space != hub.space {
-            return Err(ClientError::Malformed);
-        }
-        self.disconnected();
-        let from = self.here();
-        self.reading = None;
-        self.relaying = false;
-        self.server_name = hub.domain.to_string();
-        self.space = space;
-        self.moved_from(&from);
-        Ok(())
-    }
-
-    /// Asks this server (space 0's engine) to copy the conversation
-    /// hosted at `from` as `space`, whose founding entry is `root`, for a
-    /// move here; [`Event::MoveProgress`] says how far it got. Ask again
-    /// until it is ready. It carries this member's grant to copy it here,
-    /// for a week, which a server that is no member's home needs.
-    pub fn ask_move(
-        &mut self,
-        from: &str,
-        space: u64,
-        root: moose_core::community::Hash,
-        now_ms: u64,
-    ) {
-        self.set_time(now_ms);
-        let grant = pb::CopyGrant {
-            hub: from.to_owned(),
-            space,
-            to: self.server_name.clone(),
-            expires: self.now + COPY_GRANT_SECONDS,
-            member: self.identity().to_vec(),
-        };
-        let grant = self
-            .keys
-            .identity
-            .sign(Purpose::CopyGrant, grant.encode_to_vec());
-        self.request(
-            Pending::MoveSpace {
-                from: from.to_owned(),
-                space,
-            },
-            Request::MoveSpace(pb::MoveSpace {
-                from: from.to_owned(),
-                space,
-                root_hash: root.to_vec(),
-                grant: Some(grant),
-            }),
-        );
-        self.pump();
-    }
-
-    /// Signs and submits the move of this conversation to `domain`, where
-    /// a copy is ready as `space` ([`Engine::ask_move`]). Once it lands,
-    /// [`Event::Moved`] follows; a refusal raises [`Event::MoveRefused`].
-    /// `reason` is `Manual` for a person's choice, `Placement` for
-    /// [`Engine::hub_choice`]'s.
-    pub fn move_hub(
-        &mut self,
-        domain: &str,
-        space: u64,
-        reason: pb::MoveReason,
-        now_ms: u64,
-    ) -> bool {
-        let base = self.community.as_ref().map_or(0, |c| c.head_sequence);
-        self.change(
-            Change::HubMove(pb::HubMove {
-                space,
-                to_domain: domain.to_owned(),
-                reason: reason as i32,
-                base_sequence: base,
-                reachability: vec![],
-            }),
-            now_ms,
-        )
-    }
-
-    /// While reading a copy of this conversation ([`Engine::read_at`]: the
-    /// replica at this device's home, or one a server keeps for the hub's
-    /// network) because its hub can't be reached: asks the copy's server
-    /// for the reports other members left there and at the other servers
-    /// the log names (`GatherReports`), then signs this member's report
-    /// that the hub has been out of reach since `since_ms`, and the
-    /// failover move to the copy carrying it and the gathered reports that
-    /// verify and the move takes (its own alone where the server gathers
-    /// none, or the move takes none of them), and submits it to the copy's server, which
-    /// takes it once it too has found the hub out of reach for 15 minutes.
-    /// Once it lands, [`Event::Moved`] follows to the copy, now the hub; a
-    /// refusal raises [`Event::Failed`]. False, sending nothing, unless
-    /// reading a copy as a member with the whole log, or with the report
-    /// under 15 minutes.
-    pub fn fail_over(&mut self, since_ms: u64, now_ms: u64) -> bool {
-        self.set_time(now_ms);
-        let since = since_ms / 1000;
-        if !self.may_report(since) || self.fetching_entries() {
-            return false;
-        }
-        self.request(
-            Pending::GatherReports { since },
-            Request::GatherReports(pb::GatherReports {}),
-        );
-        self.pump();
-        true
-    }
-
-    /// While reading a copy of this conversation because its hub has been
-    /// out of reach since `since_ms`, 15 minutes or more: signs this
-    /// member's report of it and leaves it with the copy's server
-    /// (`LeaveReport`), which keeps it an hour, so a member failing over
-    /// elsewhere can carry it. False, sending nothing, unless reading a
-    /// copy as a member, or with the report under 15 minutes.
-    pub fn leave_report(&mut self, since_ms: u64, now_ms: u64) -> bool {
-        self.set_time(now_ms);
-        let since = since_ms / 1000;
-        let Some(report) = self.own_report(since) else {
-            return false;
-        };
-        self.request(
-            Pending::LeaveReport,
-            Request::LeaveReport(pb::LeaveReport {
-                report: Some(report),
-            }),
-        );
-        self.pump();
-        true
-    }
-
-    /// Asks the server for its head, answer unread, so a connection that has
-    /// sent nothing else in a while isn't closed as idle: the server closes
-    /// one silent for 120 seconds, and a browser can't send a WebSocket
-    /// ping.
-    pub fn keep_open(&mut self, now_ms: u64) {
-        self.set_time(now_ms);
-        self.request(Pending::KeepOpen, Request::GetHead(pb::GetHead::default()));
-        self.pump();
-    }
-
-    /// Whether an answer is due that may be large, so that nothing else comes
-    /// for a while on a slow line. A call's own don't count: they are small,
-    /// and one is always due where a call is just back.
-    #[must_use]
-    pub fn awaits_much(&self) -> bool {
-        self.inflight_requests().values().any(|(pending, _)| {
-            matches!(
-                pending,
-                Pending::MoveSpace { .. }
-                    | Pending::KeepReplica { .. }
-                    | Pending::GatherReports { .. }
-                    | Pending::Entries
-                    | Pending::LogAhead
-                    | Pending::Attestations
-                    | Pending::Statuses { .. }
-                    | Pending::Commits { .. }
-                    | Pending::Welcome { .. }
-                    | Pending::Segments { .. }
-                    | Pending::LeftSegments { .. }
-                    | Pending::Groups
-                    | Pending::ControlRows { .. }
-                    | Pending::Posts { .. }
-                    | Pending::Thread { .. }
-                    | Pending::History { .. }
-                    | Pending::PinLists { .. }
-                    | Pending::Reports
-                    | Pending::ReportMessage(_)
-                    | Pending::WebhookPosts
-                    | Pending::Deletions { .. }
-            )
-        })
-    }
-
-    /// Whether this member, reading a copy, may report its hub out of
-    /// reach since `since` (Unix seconds).
-    fn may_report(&self, since: u64) -> bool {
-        self.community.is_some()
-            && self.signed_in
-            && self.member
-            && self.is_reading()
-            && moose_core::address::Host::parse(self.hub_name()).is_ok()
-            && self.now.saturating_sub(since) >= moose_core::community::FAILOVER_AFTER_SECONDS
-    }
-
-    /// This member's report that the hub has been out of reach since
-    /// `since` until now, where [`Engine::may_report`].
-    fn own_report(&self, since: u64) -> Option<Signed> {
-        if !self.may_report(since) {
-            return None;
-        }
-        let c = self.community.as_ref()?;
-        let hub = moose_core::address::Host::parse(self.hub_name()).ok()?;
-        Some(moose_core::community::sign_reachability(
-            &self.keys.identity,
-            c,
-            &hub,
-            since,
-            self.now,
-        ))
-    }
-
-    /// The copy's server may have found the hub out of reach some minutes
-    /// after this device did, and takes no failover before it has waited as
-    /// long itself. The app tries again too, but only every five minutes.
-    fn fail_over_again(&mut self, refused: &Signed) {
-        let me = self.identity().to_vec();
-        let Some(Change::HubMove(m)) = decode_entry(refused).and_then(|e| e.change) else {
-            return;
-        };
-        let reports = m.reachability.iter();
-        let mut reports = reports.filter_map(|r| pb::Reachability::decode(r.body.as_slice()).ok());
-        let Some(own) = reports.find(|r| r.member == me) else {
-            return;
-        };
-        let gathers = |p: &Pending| matches!(p, Pending::GatherReports { .. });
-        let waits = self.queued_requests().iter().any(|(_, p, _)| gathers(p));
-        if self.now >= own.since + FAILOVER_SOON_SECONDS || waits {
-            return;
-        }
-        self.queue_request_at(
-            self.now_ms + FAILOVER_RETRY_MS,
-            Pending::GatherReports { since: own.since },
-            Request::GatherReports(pb::GatherReports {}),
-        );
-    }
-
-    /// Asks where the log of the copy ends, which may lack changes this
-    /// device holds, before it signs the failover to it.
-    fn ask_copy_head(&mut self, since: u64, reports: Vec<Signed>) {
-        self.request(
-            Pending::CopyHead { since, reports },
-            Request::GetHead(pb::GetHead::default()),
-        );
-    }
-
-    /// Signs and submits the failover move to the copy read, carrying this
-    /// member's report since `since` and those of `gathered` that verify
-    /// against the log, name its hub and come from other members (the
-    /// newest of each); where the move refuses them together, those it
-    /// takes one at a time beside its own, else its own alone.
-    fn sign_failover(&mut self, since: u64, gathered: Vec<Signed>, head: Option<&pb::Head>) {
-        if self.fetching_entries() {
-            return;
-        }
-        let Some(own) = self.own_report(since) else {
-            return;
-        };
-        let c = match self.as_copied(head) {
-            Ok(c) => c,
-            Err(why) => return self.fail(None, why),
-        };
-        let hub = self.hub_name().to_owned();
-        let me = self.keys.identity.public();
-        let mut others: BTreeMap<PublicKey, (u64, Signed)> = BTreeMap::new();
-        for signed in gathered {
-            let Ok(report) = moose_core::community::verify_reachability(&c, &signed) else {
-                continue;
-            };
-            if report.member == me || report.hub.to_string() != hub {
-                continue;
-            }
-            if others
-                .get(&report.member)
-                .is_none_or(|(at, _)| *at < report.at)
-            {
-                others.insert(report.member, (report.at, signed));
-            }
-        }
-        let move_with = |reports: Vec<Signed>| {
-            sign_entry(
-                &self.keys.identity,
-                c.head_sequence + 1,
-                Some(c.head_hash),
-                self.next_time(&c),
-                Change::HubMove(pb::HubMove {
-                    space: self.space,
-                    to_domain: self.server_name.clone(),
-                    reason: pb::MoveReason::Failover as i32,
-                    base_sequence: c.head_sequence,
-                    reachability: reports,
-                }),
-            )
-        };
-        let others: Vec<Signed> = others.into_values().map(|(_, s)| s).collect();
-        let with_own = |reports: &[Signed]| -> Vec<Signed> {
-            std::iter::once(own.clone())
-                .chain(reports.iter().cloned())
-                .collect()
-        };
-        let mut entry = move_with(with_own(&others));
-        if c.clone().apply(&entry).is_err() {
-            // A gathered report the move refuses (out of date by now, say)
-            // costs only itself: each is tried alone beside the signer's,
-            // and those the move takes are kept.
-            let takes = |report: &Signed| {
-                c.clone()
-                    .apply(&move_with(with_own(std::slice::from_ref(report))))
-                    .is_ok()
-            };
-            let kept: Vec<Signed> = others.into_iter().filter(|r| takes(r)).collect();
-            entry = move_with(with_own(&kept));
-            if !kept.is_empty() && c.clone().apply(&entry).is_err() {
-                entry = move_with(vec![own]);
-            }
-        }
-        if let Err(e) = c.clone().apply(&entry) {
-            self.fail(None, change_refused(&e));
-            return;
-        }
-        if let Err(why) = self.failover_wins(&c, &entry) {
-            return self.fail(None, why);
-        }
-        // Nothing else is submitted while reading, so nothing is in flight.
-        self.submit(entry, String::new());
-        self.pump();
     }
 
     // -- Placement ------------------------------------------------------------
@@ -3221,7 +2577,7 @@ impl Engine {
                 .map(|(key, value)| pb::StoreEntry { key, value })
                 .collect(),
             groups,
-            pinned_root: self.pinned_root.map(|r| r.to_vec()).unwrap_or_default(),
+            pinned_root: self.pinned_root().map(|r| r.to_vec()).unwrap_or_default(),
             names_keys: self.kept_names_keys().map(|k| k.to_vec()).collect(),
             names_keys_from: (self.names_keys_waiting.iter())
                 .map(|(_, from)| from.map(|m| m.to_vec()).unwrap_or_default())
@@ -3229,10 +2585,7 @@ impl Engine {
             member_profiles,
             behind_keys,
             // Never a replica's: a reload follows the hub again.
-            space: self
-                .reading
-                .as_ref()
-                .map_or(self.space, |(_, space)| *space),
+            space: self.reading().map_or(self.space(), |(_, space)| *space),
             replay_from,
             saved_groups,
             groups_left: (self.slots.iter())
@@ -3399,7 +2752,7 @@ impl Engine {
             engine.device.device_key(),
             plan.replay_from,
         );
-        engine.space = state.space;
+        engine.set_space(state.space);
         if let Some(group_names) = plan.naming.shared() {
             engine.assignment = Assignment::new(GroupMode::Shared);
             engine.group_names = group_names;
@@ -3468,7 +2821,7 @@ impl Engine {
         engine.clear_pending_requests();
         engine.deletions_missed = !(state.deletions_kept && state.deletions_whole);
         let me = engine.identity();
-        engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
+        engine.set_member(engine.community.as_ref().is_some_and(|c| c.is_member(&me)));
         engine.learn_names_keys();
         engine.names_keys_waiting.truncate(NAMES_KEYS_WAITING);
         engine.names_key_telling = state.names_key_telling.as_ref().and_then(Telling::of);
@@ -3706,20 +3059,6 @@ impl Engine {
         Ok(engine)
     }
 
-    /// Gives an engine restored as a member the [`Intent::Found`] or
-    /// [`Intent::Start`] that founded its community or conversation, while
-    /// the app has not yet seen the setup done ([`Engine::is_set_up`]):
-    /// once caught up, it submits the channels and invites the log lacks.
-    /// The engine keeps those only in memory until they land, so restored
-    /// it would sign in only, and what a restart cut off after the
-    /// founding would never be sent. Ignored for any other intent, or by a
-    /// non-member, whose founding the app starts again.
-    pub fn resume_setup(&mut self, intent: Intent) {
-        if self.member && matches!(intent, Intent::Found { .. } | Intent::Start { .. }) {
-            self.intent = intent;
-        }
-    }
-
     /// Whether this member's log holds all that `intent`, a founding
     /// ([`Intent::Found`] or [`Intent::Start`]), adds after it: the app
     /// keeps the intent to resume ([`Engine::resume_setup`]) until then.
@@ -3780,7 +3119,7 @@ impl Engine {
             c.kind == pb::SpaceKind::Community
                 && c.base_permissions(&me).contains(Permissions::ADMINISTRATOR)
         };
-        if self.space == 0 && self.signed_in && self.community.as_ref().is_some_and(asks) {
+        if self.space() == 0 && self.signed_in() && self.community.as_ref().is_some_and(asks) {
             self.request(
                 Pending::HostState,
                 Request::GetHostState(pb::GetHostState {}),
@@ -3794,7 +3133,7 @@ impl Engine {
     /// [`Event::Failed`] with why not.
     pub fn ask_host(&mut self, wish: pb::HostWish, now_ms: u64) {
         self.set_time(now_ms);
-        if self.space == 0 && self.signed_in {
+        if self.space() == 0 && self.signed_in() {
             let wish = wish as i32;
             self.request(Pending::AskHost, Request::AskHost(pb::AskHost { wish }));
             self.pump();
@@ -3973,7 +3312,7 @@ impl Engine {
             .outbox
             .push_back(Outgoing::Text(text));
         // It may be for a channel closed or deleted since.
-        if self.signed_in && self.member {
+        if self.signed_in() && self.member() {
             self.give_up_unreadable();
         }
         self.send_waiting(saved.channel);
@@ -4105,7 +3444,7 @@ impl Engine {
         // at sign-in; and a log that starts elsewhere may list this
         // identity, but its community isn't the one joined.
         let me = self.identity();
-        self.member
+        self.member()
             && !self.wrong_community()
             && self.community.as_ref().is_some_and(|c| c.is_member(&me))
     }
@@ -4113,7 +3452,7 @@ impl Engine {
     /// Whether this identity was a member here and has been removed (or
     /// left): unlike [`Engine::is_member`], false while a join catches up.
     pub fn is_removed(&self) -> bool {
-        self.removed
+        self.removed()
     }
 
     /// Who is in each channel's call now, as (identity, device) pairs, by
@@ -4216,16 +3555,16 @@ impl Engine {
         self.renewing_disconnected();
         self.binding_disconnected();
         self.clear_request_connection();
-        self.relay_dated.clear();
+        self.clear_relay_dates();
         // The next connection takes nothing before it signed in.
         self.out.clear();
-        self.before_switch = None;
+        self.clear_before_switch();
         self.clear_submitted();
         // An announcement may have been missed while away.
         self.unclaimable.clear();
-        self.signed_in = false;
+        self.set_signed_in(false);
         self.names_away.get_or_insert(self.now_ms);
-        self.door.clear();
+        self.clear_door();
         self.online.clear();
         self.voice.clear();
         self.voice_known = false;
@@ -4237,8 +3576,8 @@ impl Engine {
         self.set_retried(false);
         // Heads are heard again from the next messages.
         self.history.disconnected();
-        self.published = false;
-        self.packages_dated = None;
+        self.clear_published();
+        self.set_packages_dated(None);
         self.names_key_looked = false;
         self.statuses.disconnected();
         self.calls_disconnected();
@@ -4428,33 +3767,6 @@ impl Engine {
     /// How long a text written here now stays.
     fn text_lasting(&self) -> Lasting {
         Lasting::text(self.community.as_ref().map_or(0, |c| c.message_timer))
-    }
-
-    /// Whether this server deletes messages by their timer, as it said when
-    /// this device signed in.
-    pub fn hub_clears(&self) -> bool {
-        self.hub_clears
-    }
-
-    /// The largest file this server takes, in bytes before padding, as it said
-    /// when this device signed in; 0 where it hasn't said.
-    pub fn max_file(&self) -> u64 {
-        self.max_file
-    }
-
-    /// The secret path a private server's addresses start with, as it said
-    /// when this device signed in; none anywhere else. Kept out of logs and
-    /// of this engine's saved state.
-    pub fn door(&self) -> Option<&str> {
-        Some(self.door.as_str()).filter(|door| !door.is_empty())
-    }
-
-    /// Before a frame or a tick at `now_ms`: what a clock nobody sets, from
-    /// whatever start, says then (ms). By it the engine notices that this
-    /// device's was set anew, and doesn't go by what it knew of the server's.
-    pub fn steady(&mut self, now_ms: u64, steady_ms: u64) {
-        self.server_clock.runs(now_ms, steady_ms);
-        self.request_dates.runs(now_ms, steady_ms);
     }
 
     /// What is known here of the server's clock.
@@ -5019,8 +4331,8 @@ impl Engine {
         let Some(slot) = self.slot_of(channel) else {
             return;
         };
-        let in_step = self.signed_in
-            && self.member
+        let in_step = self.signed_in()
+            && self.member()
             && self.channels.get(&channel).is_some_and(|ch| ch.ready)
             && self
                 .slots
@@ -5426,7 +4738,7 @@ impl Engine {
     /// webhook's bot.
     pub fn set_relaying(&mut self, on: bool, now_ms: u64) {
         self.set_time(now_ms);
-        self.relays = on;
+        self.set_relays(on);
         if on {
             self.ask_posts();
             self.pump();
@@ -5457,9 +4769,9 @@ impl Engine {
     fn ask_posts(&mut self) {
         // Where nothing can be asked now, what changes that asks.
         self.posts_at = None;
-        if !self.relays
-            || !self.member
-            || !self.signed_in
+        if !self.relays_posts()
+            || !self.member()
+            || !self.signed_in()
             || (self.community.as_ref()).is_none_or(Community::is_conversation)
             || self.is_reading()
         {
@@ -5738,7 +5050,7 @@ impl Engine {
         if anew {
             self.anew.push(change.clone());
         }
-        let Some(mut c) = self.community.clone().filter(|_| self.member) else {
+        let Some(mut c) = self.community.clone().filter(|_| self.member()) else {
             self.fail(None, "Join the community first.");
             return false;
         };
@@ -5837,7 +5149,7 @@ impl Engine {
         self.settling_tick();
         if self.carries_at.is_some_and(|at| at <= self.now_ms) {
             self.carries_at = None;
-            if self.member && !self.fetching_entries() {
+            if self.member() && !self.fetching_entries() {
                 self.carry_lost_branch();
                 self.submit_next();
             }
@@ -5848,7 +5160,7 @@ impl Engine {
         {
             self.unlisted_at = None;
             self.look_unlisted();
-            if self.signed_in && self.unlisted_at.is_some() {
+            if self.signed_in() && self.unlisted_at.is_some() {
                 self.unlisted_at = Some(0);
                 self.fail(None, UNLISTED);
             }
@@ -5909,14 +5221,14 @@ impl Engine {
 
     fn receive_frame(&mut self, frame: &[u8]) -> Result<(), ClientError> {
         let frame = server_frame(frame)?;
-        if frame.space != self.space {
+        if frame.space != self.space() {
             // Another space's engine on the same connection takes it.
             return Ok(());
         }
         match frame.frame {
             // The hub's, passed on by the home: taken as if from the hub.
             Some(Frame::FromHub(bytes)) => {
-                let hub_space = match (&self.reading, self.relaying) {
+                let hub_space = match (self.reading(), self.relaying()) {
                     (Some((_, space)), true) => *space,
                     _ => return Ok(()),
                 };
@@ -5929,7 +5241,7 @@ impl Engine {
                 self.take_frame(inner.frame)
             }
             Some(Frame::RelayEnded(ended)) => {
-                if self.relaying {
+                if self.relaying() {
                     self.relay_ended(ended.reason);
                 }
                 Ok(())
@@ -5949,7 +5261,7 @@ impl Engine {
         match frame {
             Some(Frame::Challenge(c)) => self.challenged(c),
             Some(Frame::Response(r)) => {
-                let dated = self.relay_dated.remove(&r.request_id);
+                let dated = self.take_relay_date(r.request_id);
                 let Some((pending, request)) = self.take_inflight_request(r.request_id) else {
                     return Ok(());
                 };
@@ -5973,7 +5285,7 @@ impl Engine {
                 if let (Some(dated), Some(reply)) = (dated, &r.result)
                     && !matches!(reply, Reply::Error(_))
                 {
-                    self.request_dates.was_taken(dated);
+                    self.relay_date_taken(dated);
                 }
                 let clock_ms = self.clock_ms();
                 match r.result {
@@ -6007,10 +5319,9 @@ impl Engine {
                     // Nothing was done: this device's clock was set anew.
                     Some(Reply::Error(e))
                         if e.code == ErrorCode::Clock as i32
-                            && self.reading.is_some()
-                            && dated.is_some_and(|dated| {
-                                self.request_dates.was_refused(dated, clock_ms)
-                            }) =>
+                            && self.reading().is_some()
+                            && dated
+                                .is_some_and(|dated| self.relay_date_refused(dated, clock_ms)) =>
                     {
                         let tries = dated.map_or(0, |dated| dated.tries + 1);
                         self.send_relayed(pending, request, tries);
@@ -6036,7 +5347,7 @@ impl Engine {
                 }
             }
             // Nothing of the community is followed here.
-            Some(Frame::Event(_)) if self.only_signs_in => Ok(()),
+            Some(Frame::Event(_)) if self.only_signs_in() => Ok(()),
             Some(Frame::Event(e)) => {
                 // A server the log no longer names as the hub is followed
                 // only for log entries: messages, commits and the rest
@@ -6061,12 +5372,11 @@ impl Engine {
     /// parts when it passes the frame limit; answered once, whole. `tries`:
     /// how often it was refused for its date.
     fn send_relayed(&mut self, pending: Pending, request: Request, tries: u8) {
-        let Some((hub, hub_space)) = self.reading.clone() else {
+        let Some((hub, hub_space)) = self.relayed_hub() else {
             return;
         };
         let id = self.allocate_request_id();
-        let dated = self.request_dates.next(self.clock_ms(), tries);
-        self.relay_dated.insert(id, dated);
+        let dated = self.dated_relayed_request(id, tries);
         let signed = self.keys.device.sign(
             Purpose::HubRequest,
             pb::HubRequest {
@@ -6086,7 +5396,7 @@ impl Engine {
         let frame = |to_hub: pb::ToHub| {
             pb::ClientFrame {
                 request_id: id,
-                space: self.space,
+                space: self.space(),
                 request: Some(Request::ToHub(to_hub)),
             }
             .encode_to_vec()
@@ -6127,7 +5437,7 @@ impl Engine {
         self.out.push(
             pb::ClientFrame {
                 request_id: id,
-                space: self.space,
+                space: self.space(),
                 request: Some(Request::SubmitCommitPart(pb::SubmitCommitPart {
                     index: index as u32,
                     last,
@@ -6161,9 +5471,9 @@ impl Engine {
 
     fn challenged(&mut self, c: pb::Challenge) -> Result<(), ClientError> {
         // A signature names the server, so it can't be replayed to another.
-        if c.server_name != self.server_name {
+        if c.server_name.as_str() != self.server_name() {
             return Err(ClientError::WrongServer {
-                expected: self.server_name.clone(),
+                expected: self.server_name().to_owned(),
                 got: c.server_name,
             });
         }
@@ -6683,7 +5993,7 @@ impl Engine {
             // couldn't follow: no server gives it that one any more.
             Pending::Entries
                 if code == ErrorCode::NotAMember
-                    && self.member
+                    && self.member()
                     && self.community.is_some()
                     && !self.join_lost() =>
             {
@@ -6723,12 +6033,13 @@ impl Engine {
             Pending::TokensOverdue(asked) => self.tokens_unanswered(asked),
             // The home or the hub refused the relay: the app reaches the
             // hub another way.
-            Pending::Auth if self.relaying => self.relay_ended(e.message),
+            Pending::Auth if self.relaying() => self.relay_ended(e.message),
             // Being moved here: opened once its move lands.
             Pending::Auth if code == ErrorCode::SpaceMoving => {
                 let at = self.now_ms + MOVING_RETRY_MS;
-                self.moving_tries = self.moving_tries.saturating_add(1);
-                if self.moving_tries == LEFT_TRIES {
+                let tries = self.moving_tries().saturating_add(1);
+                self.set_moving_tries(tries);
+                if tries == LEFT_TRIES {
                     self.fail(None, STILL_MOVING);
                 }
                 self.queue_request_at(at, Pending::Auth, Request::OpenSpace(pb::OpenSpace {}));
@@ -6782,7 +6093,9 @@ impl Engine {
             // A community moved before this device joined it: joined at
             // its hub instead, with the same invite.
             Pending::Head | Pending::Submit(_)
-                if code == ErrorCode::SpaceMoved && !self.member && !e.moved_domain.is_empty() =>
+                if code == ErrorCode::SpaceMoved
+                    && !self.member()
+                    && !e.moved_domain.is_empty() =>
             {
                 self.set_submitting(false);
                 self.events.push(Event::JoinMoved {
@@ -6794,8 +6107,8 @@ impl Engine {
                 if matches!(pending, Pending::Publish) {
                     // Nobody can let this device in without them: they go
                     // again once it is in step the next time.
-                    self.published = false;
-                    self.packages_dated = None;
+                    self.clear_published();
+                    self.set_packages_dated(None);
                 }
                 self.set_fetching_entries(false);
                 self.fail(None, e.message);
@@ -6812,7 +6125,7 @@ impl Engine {
                     )
                 ) {
                     // The key packages it carried were never stored.
-                    self.published = false;
+                    self.clear_published();
                 }
                 // An identity update meeting another entry is caught up
                 // and tried again for as long as entries keep landing first
@@ -6820,8 +6133,8 @@ impl Engine {
                 // the log holds its document, it is dropped (submit_next).
                 // A join is signed again on the new head in the same way.
                 let tries = match open_change(&entry) {
-                    Some(Change::UpdateIdentity(_)) if self.member => IDENTITY_RACES,
-                    Some(Change::Join(_) | Change::RotateIdentity(_)) if !self.member => {
+                    Some(Change::UpdateIdentity(_)) if self.member() => IDENTITY_RACES,
+                    Some(Change::Join(_) | Change::RotateIdentity(_)) if !self.member() => {
                         ADMISSION_RACES
                     }
                     _ => 0,
@@ -6927,7 +6240,7 @@ impl Engine {
                 let made = submitted.as_ref().is_some_and(|a| a.made.is_some());
                 let seen = made && self.is_in_the_log(&entry);
                 let change =
-                    submitted.filter(|_| self.member && !seen && (!self.retried() || racing));
+                    submitted.filter(|_| self.member() && !seen && (!self.retried() || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
                     (change, code)
                 {
@@ -6940,7 +6253,7 @@ impl Engine {
                     self.request(Pending::Head, Request::GetHead(self.head_request()));
                 } else {
                     let again = self.take_retried();
-                    if self.member {
+                    if self.member() {
                         if let Some((channel, id)) = deletes.filter(|_| refuses_for_good(code))
                             && self.stays_undeleted(channel, id)
                         {
@@ -7410,253 +6723,6 @@ impl Engine {
         Ok(())
     }
 
-    // -- Signing in and the log ---------------------------------------------
-
-    fn ready(&mut self, mut ready: pb::Ready) {
-        self.moving_tries = 0;
-        self.asking_begins();
-        self.statuses_ready(std::mem::take(&mut ready.statuses), ready.hidden);
-        if self.only_signs_in {
-            self.signed_in = true;
-            self.events.push(Event::SignedIn { member: false });
-            return;
-        }
-        if let Some(side) = ready.superseded.take()
-            && self.give_way(side)
-        {
-            return;
-        }
-        if let Some(side) = ready.lost_branch.take() {
-            // Carried once caught up.
-            self.offered_lost_branch(side);
-        }
-        self.unsettled.hub_says(&ready.takeovers);
-        self.settle_before_switch(ready);
-    }
-
-    /// Where the server forms its groups the other way now, every group held
-    /// is left ([`Engine::switch_mode`]) and with it the keys of a channel it
-    /// ran for that this device doesn't know the start of yet
-    /// ([`Engine::lacks`]). So that is asked first, for channels it has read
-    /// ever since by the entries it missed too; the state saved until then is
-    /// the one from before.
-    fn settle_before_switch(&mut self, ready: pb::Ready) {
-        let lacks = |slot: &Id| !self.lacks(*slot).is_empty();
-        let needs = ready.shared_groups != self.shared() && self.slots.keys().any(lacks);
-        let Some(log) = self.community.clone().filter(|_| needs) else {
-            return self.ready_on(ready);
-        };
-        let head = ready.head.clone();
-        self.before_switch = Some(Box::new(BeforeSwitch {
-            ready,
-            log,
-            tracker: self.tracker.clone(),
-            left: 0,
-        }));
-        self.look_ahead(head);
-    }
-
-    /// Asks for the entries this device missed up to `head`; once there are
-    /// none, where the channels start. A log that differs from the server's
-    /// says nothing of who may read.
-    fn look_ahead(&mut self, head: Option<pb::Head>) {
-        let (Some(ahead), Some(head)) = (&self.before_switch, head) else {
-            return self.settled_before_switch();
-        };
-        let log = &ahead.log;
-        if log.head_sequence < head.sequence {
-            let after = log.head_sequence;
-            return self.request(
-                Pending::LogAhead,
-                Request::GetEntries(pb::GetEntries {
-                    after,
-                    from_start: false,
-                    limit: ENTRIES_PAGE,
-                    reads_take_over: true,
-                }),
-            );
-        }
-        let same = log.head_sequence == head.sequence && log.head_hash[..] == head.hash[..];
-        let mut asks = Vec::new();
-        for (&slot, s) in self.slots.iter().filter(|_| same) {
-            let of = s.group.as_ref().and_then(Group::head);
-            let since = of.map_or(0, |h| h.sequence);
-            let me = self.device.device_key();
-            let lacks = self.lacks(slot).into_iter().map(|(channel, _)| channel);
-            let reads = lacks.filter(|&c| ahead.tracker.read_since(c, &me, since));
-            asks.extend(reads.map(|channel| (slot, channel)));
-        }
-        asks.dedup();
-        if asks.is_empty() {
-            return self.settled_before_switch();
-        }
-        self.before_switch.as_mut().expect("looked at above").left = asks.len();
-        for (slot, channel) in asks {
-            let tries = 0;
-            self.request(
-                Pending::LeftSegments {
-                    slot,
-                    channel,
-                    tries,
-                },
-                Request::GetSegments(pb::GetSegments { channel, group: 0 }),
-            );
-        }
-    }
-
-    fn looked_ahead(&mut self, e: pb::Entries) {
-        let Some(ahead) = &mut self.before_switch else {
-            return;
-        };
-        let before = ahead.log.head_sequence;
-        for entry in &e.entries {
-            let Ok(applied) = ahead.log.apply(entry) else {
-                return self.settled_before_switch();
-            };
-            ahead
-                .tracker
-                .observe(&ahead.log, &applied.effect, &|_| None);
-        }
-        if ahead.log.head_sequence == before {
-            return self.settled_before_switch();
-        }
-        self.look_ahead(e.head);
-    }
-
-    /// One question of [`Engine::settle_before_switch`] is done with.
-    fn settled_before_switch(&mut self) {
-        let Some(mut ahead) = self.before_switch.take() else {
-            return;
-        };
-        if ahead.left > 1 {
-            ahead.left -= 1;
-            self.before_switch = Some(ahead);
-        } else {
-            self.ready_on(ahead.ready);
-        }
-    }
-
-    /// Goes on signing in, once nothing of the groups held is needed.
-    fn ready_on(&mut self, ready: pb::Ready) {
-        self.signed_in = true;
-        self.names_keys_may_come();
-        self.hub_clears = ready.message_timer;
-        self.max_file = ready.max_file;
-        self.door = ready.door;
-        self.server_clock.heard(ready.server_time, self.now);
-        self.sealing_reached();
-        self.compare_heads(ready.head.as_ref());
-        self.restoring.replaced = ready.keys_replaced;
-        self.packages_held = (ready.last_resort_held, ready.key_packages_held);
-        // Sent on the last connection, they may have been stored.
-        self.clear_offered();
-        if ready.shared_groups != self.shared() {
-            if self.log.is_empty() {
-                // Nothing replayed yet: the tracker's skip before this
-                // device is listed stays.
-                self.assignment = Assignment::new(if ready.shared_groups {
-                    GroupMode::Shared
-                } else {
-                    GroupMode::PerChannel
-                });
-            } else if let Err(e) = self.switch_mode(ready.shared_groups) {
-                self.fail(
-                    None,
-                    format!("This device's encryption state couldn't be kept ({e})."),
-                );
-            }
-        }
-        // Signing in where this device last read the community as a
-        // member, with no join under way, means it was removed meanwhile.
-        if !ready.member
-            && self.community.is_some()
-            && matches!(self.intent, Intent::SignIn)
-            && !self.join_lost()
-        {
-            let me = self.identity();
-            if !self.removed && self.community.as_ref().is_some_and(|c| c.is_member(&me)) {
-                self.no_longer_member();
-            }
-            // The log told of it already.
-            self.removed = true;
-            self.restores_no_more();
-        }
-        self.member = ready.member;
-        self.tell_restored();
-        self.events.push(Event::SignedIn {
-            member: ready.member,
-        });
-        if ready.member {
-            self.fetch_entries();
-            // A pause left from before the connection dropped would ask a
-            // second time.
-            self.group_names.signed_in();
-            self.ask_names();
-            self.asking_posts = false;
-            self.posts_wait_for_log = true;
-            return;
-        }
-        match self.intent.clone() {
-            // Its channels and invite follow once the founding lands
-            // (caught_up).
-            Intent::Found {
-                claim_token, name, ..
-            } if ready.needs_founding => {
-                let found = self.found_change(pb::Found {
-                    name,
-                    owner_document: Some(self.keys.document.clone()),
-                    ..Default::default()
-                });
-                let found = self.sign_founding(found);
-                self.submit(found, claim_token);
-            }
-            // Its channel and invites follow once the founding lands
-            // (caught_up).
-            Intent::Start { kind, name, .. } if ready.needs_founding => {
-                let found = self.found_change(pb::Found {
-                    name,
-                    owner_document: Some(self.keys.document.clone()),
-                    kind: kind.into(),
-                    ..Default::default()
-                });
-                let found = self.sign_founding(found);
-                self.submit(found, String::new());
-            }
-            Intent::Found { .. } => self.events.push(Event::AdmissionRefused {
-                message: "This server is already set up. Ask its owner for an invite.".into(),
-            }),
-            Intent::Start { .. } => self.events.push(Event::AdmissionRefused {
-                message: "This conversation was already set up.".into(),
-            }),
-            Intent::Join { .. } | Intent::Rotate { .. } => {
-                self.request(Pending::Head, Request::GetHead(self.head_request()))
-            }
-            Intent::SignIn => {}
-        }
-    }
-
-    /// The head request before a join names the invite, so the server
-    /// says whether its code is to be proven rather than shown.
-    fn head_request(&self) -> pb::GetHead {
-        match &self.intent {
-            Intent::Join { invite_code } if !invite_code.is_empty() => pb::GetHead {
-                invite_code_hash: moose_core::community::invite_code_hash(invite_code).to_vec(),
-            },
-            _ => pb::GetHead::default(),
-        }
-    }
-
-    /// Takes only a community whose founding entry hashes to `root`, as
-    /// the invite link (or the saved server list) named it.
-    pub fn pin_root(&mut self, root: moose_core::community::Hash) {
-        self.pinned_root = Some(root);
-    }
-
-    fn wrong_root(&self, root: &[u8]) -> bool {
-        self.pinned_root
-            .is_some_and(|pinned| pinned.as_slice() != root)
-    }
-
     /// When the next change to `c` is dated. Whoever made the last one may
     /// have a clock some minutes ahead, and none may be dated before it.
     fn next_time(&self, c: &Community) -> u64 {
@@ -7681,7 +6747,7 @@ impl Engine {
     /// Signs the Join, or the RotateIdentity, on top of the head the
     /// server gave.
     fn admit_at(&mut self, head: pb::Head) {
-        if !matches!(self.intent, Intent::Join { .. } | Intent::Rotate { .. }) {
+        if !matches!(self.intent(), Intent::Join { .. } | Intent::Rotate { .. }) {
             return;
         }
         if self.wrong_root(&head.root_hash) {
@@ -7696,7 +6762,7 @@ impl Engine {
         ) else {
             return self.fail(None, "The server sent an invalid log head.");
         };
-        let change = match self.intent.clone() {
+        let change = match self.intent().clone() {
             // The code of an invite with a code key, as the server's head
             // says, is proven, so the log never holds it; any other is
             // shown, as apps before 0.3.0 need (they read no proof).
@@ -7759,7 +6825,7 @@ impl Engine {
                 | Change::UpdateIdentity(_)
                 | Change::RotateIdentity(_),
             ) => {
-                self.published = true;
+                self.set_published(true);
                 let offered = self.key_packages();
                 self.set_offered(offered);
                 self.offered().cloned()
@@ -8253,7 +7319,8 @@ impl Engine {
         self.lost_bindings = std::mem::take(&mut before.lost_bindings);
         let bound = before.community.as_ref().map(|c| c.bound.clone());
         self.all_bound_now(&bound.unwrap_or_default());
-        self.relays = before.relays;
+        let relays = before.relays_posts();
+        self.set_relays(relays);
         self.open_channel = before.open_channel;
         self.outbox.goes_on_as(&mut before.outbox);
         self.history.goes_on_as(&before.history);
@@ -8469,19 +7536,21 @@ impl Engine {
         let me = self.identity();
         let Some(c) = &self.community else { return };
         let unnamed = c.names_key_id.is_none() && c.acts_as_owner(&me);
-        let was = std::mem::replace(&mut self.member, c.is_member(&me));
+        let is_member = c.is_member(&me);
         let head = c.head_sequence;
-        if self.member && !was {
+        let was = self.member();
+        self.set_member(is_member);
+        if self.member() && !was {
             // An app that starts from before this joins anew, without what is
             // written here from now on.
             self.keep(Keep::State);
         }
-        if !self.member {
+        if !self.member() {
             self.clear_unanswered();
             self.changes_mut().retain(|asked| asked.made.is_none());
             return self.all_outside_ended();
         }
-        self.removed = false;
+        self.set_removed(false);
         self.groups.start_openings(head);
         self.carry_lost_branch();
         self.looks_for_given();
@@ -8489,18 +7558,18 @@ impl Engine {
         // The join or founding is done; a later sign-in only signs in. A
         // founding goes on to what the log lacks of its setup, judged on
         // the whole log, so waits for a fetch under way.
-        let founding = matches!(self.intent, Intent::Found { .. } | Intent::Start { .. });
+        let founding = matches!(self.intent(), Intent::Found { .. } | Intent::Start { .. });
         if !(founding && self.fetching_entries()) {
-            let intent = std::mem::replace(&mut self.intent, Intent::SignIn);
+            let intent = self.replace_intent(Intent::SignIn);
             let missing = self.setup_missing(&intent);
             self.changes_mut()
                 .extend(missing.into_iter().map(Asked::from));
         }
-        if self.signed_in {
+        if self.signed_in() {
             self.publish_report_key();
         }
         self.fetch_reports(false);
-        if self.signed_in && std::mem::take(&mut self.posts_wait_for_log) {
+        if self.signed_in() && std::mem::take(&mut self.posts_wait_for_log) {
             self.ask_posts();
         }
         // A log founded before names were sealed gets a key from its
@@ -8512,13 +7581,13 @@ impl Engine {
             self.changes_mut().push_back(names::naming(&id).into());
         }
         // One this device made may have landed as it closed, untold.
-        if self.signed_in && !std::mem::replace(&mut self.names_key_looked, true) {
+        if self.signed_in() && !std::mem::replace(&mut self.names_key_looked, true) {
             self.plan_telling(telling::PAGES_COME_MS);
         }
         self.names_key_due_at = None;
         self.plan_names_key();
         self.plan_binding();
-        if !self.presence_asked && self.signed_in {
+        if !self.presence_asked && self.signed_in() {
             self.presence_asked = true;
             self.request(Pending::Presence, Request::GetPresence(pb::GetPresence {}));
             self.request(Pending::Voice, Request::GetVoice(pb::GetVoice {}));
@@ -8630,9 +7699,9 @@ impl Engine {
         if !self.log_lists_this_device() {
             return;
         }
-        if !self.published {
-            self.published = true;
-            let (reference, left) = &self.packages_held;
+        if !self.published() {
+            self.set_published(true);
+            let (reference, left) = self.packages_held();
             let since = self.now.saturating_sub(KEY_PACKAGES_RENEW);
             let newest = (self.device)
                 .newest_set_is(reference, since, self.now)
@@ -8651,8 +7720,8 @@ impl Engine {
     /// packages and so make it publish more: [`SETS_KEPT_WAITING`] and
     /// [`SETS_KEPT_FOR`] bound what it keeps even then.
     fn newest_set_held(&mut self) {
-        self.packages_dated = self.device.newest_set_dates(self.now);
-        self.old_packages = true;
+        self.set_packages_dated(self.device.newest_set_dates(self.now));
+        self.set_old_packages(true);
         self.forget_packages(SETS_KEPT_WAITING);
         self.forget_old_packages();
     }
@@ -8667,8 +7736,8 @@ impl Engine {
     /// newest set and this device is in step in every channel it reads.
     fn forget_old_packages(&mut self) {
         let in_step = |id| self.channels.get(id).is_some_and(|ch| ch.ready);
-        if self.old_packages && self.text_channel_ids().iter().all(in_step) {
-            self.old_packages = false;
+        if self.old_packages() && self.text_channel_ids().iter().all(in_step) {
+            self.set_old_packages(false);
             self.forget_packages(SETS_KEPT);
         }
     }
@@ -8748,8 +7817,8 @@ impl Engine {
             // Of this device, or `renew_certificate` had left it.
             let _ = self.device.set_certificate(certificate.clone());
             // The key packages the server holds show the one before.
-            self.published = false;
-            self.packages_dated = None;
+            self.clear_published();
+            self.set_packages_dated(None);
             self.clear_offered();
         }
         // A queued entry carries the newest document, not the one it was
@@ -8759,14 +7828,14 @@ impl Engine {
                 u.document = Some(document.clone());
             }
         }
-        if self.signed_in {
+        if self.signed_in() {
             self.request(
                 Pending::PublishIdentity,
                 Request::PublishIdentity(pb::PublishIdentity {
                     identity_document: Some(document),
                 }),
             );
-            if self.member {
+            if self.member() {
                 self.caught_up();
             }
         }
@@ -9007,14 +8076,14 @@ impl Engine {
             return;
         }
         let own = self.document_version();
-        if d.version > own && d.version > self.offered_version {
-            self.offered_version = d.version;
+        if d.version > own && d.version > self.offered_version() {
+            self.set_offered_version(d.version);
             self.events.push(Event::OwnDocument { document });
         } else if d.version == own
             && document != self.keys.document
-            && self.offered_fork != Some(d.digest)
+            && self.offered_fork() != Some(d.digest)
         {
-            self.offered_fork = Some(d.digest);
+            self.set_offered_fork(Some(d.digest));
             self.events.push(Event::OwnDocument { document });
         }
     }
@@ -9024,10 +8093,10 @@ impl Engine {
     fn after_entry(&mut self, changed: Vec<Id>) {
         let me = self.identity();
         let member = self.community.as_ref().is_some_and(|c| c.is_member(&me));
-        if !self.member && member {
+        if !self.member() && member {
             return self.caught_up();
         }
-        if self.member && !member {
+        if self.member() && !member {
             return self.no_longer_member();
         }
         self.give_up_unreadable();
@@ -9080,7 +8149,7 @@ impl Engine {
             self.reads_texts(*id).then_some(first)
         };
         let first = self.channels.iter().filter_map(waiting).min();
-        match first.filter(|_| self.member && !self.log_lists_this_device()) {
+        match first.filter(|_| self.member() && !self.log_lists_this_device()) {
             None => self.unlisted_at = None,
             // Its own document may be on its way.
             Some(first) => {
@@ -9121,8 +8190,8 @@ impl Engine {
 
     fn no_longer_member(&mut self) {
         // Kicked, banned or left: nothing more is sent here.
-        self.member = false;
-        self.removed = true;
+        self.set_member(false);
+        self.set_removed(true);
         self.restores_no_more();
         self.clear_changes();
         self.clear_unanswered();
@@ -9192,7 +8261,7 @@ impl Engine {
             }
             Some(E::LostBranch(side)) => {
                 self.offered_lost_branch(side);
-                if !self.fetching_entries() && self.member {
+                if !self.fetching_entries() && self.member() {
                     self.carry_lost_branch();
                     self.submit_next();
                 }
@@ -9396,7 +8465,7 @@ impl Engine {
     /// Brings the group in `slot` in step with the server and the log,
     /// then sends what is queued. One step runs at a time per slot.
     fn sync_slot(&mut self, slot: Id) {
-        if !self.member || !self.signed_in || self.giving_back() || self.log_differs() {
+        if !self.member() || !self.signed_in() || self.giving_back() || self.log_differs() {
             return;
         }
         // Voice channels carry no messages; their call keys come later.
@@ -11400,7 +10469,7 @@ impl Engine {
     }
 
     fn ask_names(&mut self) {
-        if !self.signed_in {
+        if !self.signed_in() {
             return;
         }
         if let Some(at) = self.group_names.pending() {
@@ -12529,7 +11598,7 @@ pub fn benchmark_engine(
             let engine = Engine::restore(&saved, "chat.example")?;
             fastest = fastest.min(now_ms() - started);
             assert!(
-                engine.member && !engine.tracker.waiting(),
+                engine.member() && !engine.tracker.waiting(),
                 "not replayed as a member"
             );
         }
@@ -12827,7 +11896,10 @@ mod tests {
         }
         .encode_to_vec();
         let mut e = Engine::restore(&state, "chat.example").unwrap();
-        (e.member, e.signed_in, e.now_ms, e.now) = (true, true, T0, T0 / 1000);
+        e.set_member(true);
+        e.set_signed_in(true);
+        e.now_ms = T0;
+        e.now = T0 / 1000;
         e.take();
         (e, built)
     }
@@ -13381,7 +12453,7 @@ mod tests {
             names(&d.key_package().unwrap()) || names(&d.last_resort_key_package().unwrap())
         };
         assert!(shown(&e));
-        e.published = true;
+        e.set_published(true);
         let hidden = moose_core::identity::hide_details(&e.keys.identity, &e.keys.document)
             .unwrap()
             .unwrap();
@@ -13389,7 +12461,7 @@ mod tests {
         assert_eq!(e.document_version(), 2);
         assert!(!shown(&e));
         assert!(!names(&e.keys.certificate.body));
-        assert!(!e.published, "the packages the server holds name it");
+        assert!(!e.published(), "the packages the server holds name it");
 
         // One saved with the certificate from before takes the document's.
         let keys = Keys {
@@ -13481,12 +12553,12 @@ mod tests {
         };
         for (n, taken) in [(1 << 61, true), ((1 << 61) + 1, false), (u64::MAX, false)] {
             let mut e = engine();
-            let direct = frame(e.space, Frame::Response(named(n)));
+            let direct = frame(e.space(), Frame::Response(named(n)));
             assert_eq!(e.receive(&direct, T0).is_ok(), taken, "{n}");
-            e.reading = Some(("hub.example".into(), 8));
-            e.relaying = true;
+            e.set_reading(Some(("hub.example".into(), 8)));
+            e.set_relaying_state(true);
             let hub = frame(8, Frame::Response(named(n)));
-            let passed_on = frame(e.space, Frame::FromHub(hub));
+            let passed_on = frame(e.space(), Frame::FromHub(hub));
             assert_eq!(e.receive(&passed_on, T0).is_ok(), taken, "{n}");
         }
     }
@@ -13497,9 +12569,9 @@ mod tests {
     #[test]
     fn a_join_at_a_community_that_moved_is_sent_on_to_its_hub() {
         let mut e = engine();
-        e.intent = Intent::Join {
+        e.set_intent(Intent::Join {
             invite_code: b"code".to_vec(),
-        };
+        });
         e.take();
         e.admit_at(pb::Head {
             root_hash: vec![1; 32],
@@ -13546,9 +12618,9 @@ mod tests {
         let code = new_invite_code();
         for keyed in [true, false] {
             let mut e = engine();
-            e.intent = Intent::Join {
+            e.set_intent(Intent::Join {
                 invite_code: code.clone(),
-            };
+            });
             e.take();
             e.request(Pending::Head, Request::GetHead(e.head_request()));
             e.pump();
@@ -13815,7 +12887,7 @@ mod tests {
     #[test]
     fn a_conversations_engine_takes_only_its_own_spaces_frames() {
         let mut e = engine();
-        e.space = 5;
+        e.set_space(5);
         e.open_space(T0);
         let (frames, _) = e.take();
         let open = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
@@ -14012,7 +13084,7 @@ mod tests {
     #[test]
     fn a_restored_conversations_engine_keeps_its_space() {
         let mut e = engine();
-        e.space = 5;
+        e.set_space(5);
         let restored = Engine::restore(&e.snapshot(), "chat.example").unwrap();
         assert_eq!(restored.space(), 5);
     }
@@ -14561,7 +13633,7 @@ mod tests {
                 .iter()
                 .any(|ev| matches!(ev, Event::Superseded { .. }))
         );
-        assert_eq!((e.server_name.as_str(), e.space), ("chat.example", 3));
+        assert_eq!((e.server_name(), e.space()), ("chat.example", 3));
         assert_eq!(e.log, vec![found, accepted]);
         assert!(e.lost_branch.is_empty());
     }
@@ -14659,11 +13731,12 @@ mod tests {
             domain: "b.example".into(),
             space: 7
         }));
-        assert_eq!((e.server_name.as_str(), e.space), ("b.example", 7));
+        assert_eq!((e.server_name(), e.space()), ("b.example", 7));
         assert_eq!(e.log, vec![found, moved]);
         assert_eq!(e.lost_branch, vec![lost]);
         // The channel went with the log, so the person gets the text back.
-        (e.signed_in, e.member) = (true, true);
+        e.set_signed_in(true);
+        e.set_member(true);
         e.set_fetching_entries(false);
         e.settling_starts();
         // Nothing can be looked up there, so both.
@@ -14769,7 +13842,7 @@ mod tests {
                     .iter()
                     .any(|ev| matches!(ev, Event::Superseded { .. }))
             );
-            assert_eq!((e.server_name.as_str(), e.space), (hub, space));
+            assert_eq!((e.server_name(), e.space()), (hub, space));
             assert_eq!(e.log, log);
         };
 
@@ -14805,11 +13878,12 @@ mod tests {
             domain: "a.example".into(),
             space: 3
         }));
-        assert_eq!((e.server_name.as_str(), e.space), ("a.example", 3));
+        assert_eq!((e.server_name(), e.space()), ("a.example", 3));
         assert_eq!(e.log, vec![found.clone()]);
         assert!(e.lost_branch.is_empty());
         // The channel went with the log, so the person gets the text back.
-        (e.signed_in, e.member) = (true, true);
+        e.set_signed_in(true);
+        e.set_member(true);
         e.set_fetching_entries(false);
         e.settling_starts();
         assert_eq!(given_back(e.take().1), ["written at b"]);
@@ -14940,7 +14014,7 @@ mod tests {
         state.log = vec![found];
         state.space = 3;
         e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
-        e.member = true;
+        e.set_member(true);
         let now = T0 + 1000;
         let since = now - moose_core::community::FAILOVER_AFTER_SECONDS * 1000;
         // Not while reaching the hub.
@@ -14949,7 +14023,7 @@ mod tests {
         e.take();
         // Nor before it signed in there.
         assert!(!e.fail_over(since, now));
-        e.signed_in = true;
+        e.set_signed_in(true);
         assert!(!e.fail_over(since + 1000, now));
         assert!(e.fail_over(since, now));
         // Other members' reports are gathered at the replica's server
@@ -15118,12 +14192,12 @@ mod tests {
         state.log = log;
         state.space = 3;
         e = Engine::restore(&state.encode_to_vec(), "chat.example").unwrap();
-        e.member = true;
+        e.set_member(true);
         let now = T0 + 10_000;
         let since = now - moose_core::community::FAILOVER_AFTER_SECONDS * 1000;
         e.read_at("home.example", 9).unwrap();
         e.take();
-        e.signed_in = true;
+        e.set_signed_in(true);
         assert!(e.fail_over(since, now));
         let (frames, _) = e.take();
         let gather = frames
@@ -15409,7 +14483,7 @@ mod tests {
         let ch = e.channels.entry(7).or_default();
         ch.outbox
             .push_back(Outgoing::Control(pb::Content::default()));
-        e.reading = Some(("hub.example".into(), 5));
+        e.set_reading(Some(("hub.example".into(), 5)));
         e.send_next(7).unwrap();
         assert!(!e.slots[&7].busy);
     }
@@ -15463,7 +14537,7 @@ mod tests {
     #[test]
     fn a_space_whose_opening_is_refused_as_too_fast_is_opened_a_second_later() {
         let mut e = engine();
-        e.space = 9;
+        e.set_space(9);
         e.open_space(T0);
         let (frames, _) = e.take();
         let first = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
@@ -15533,9 +14607,9 @@ mod tests {
 
     fn relayed() -> Engine {
         let mut e = engine();
-        e.space = 9;
-        e.reading = Some(("hub.example".into(), 5));
-        e.relaying = true;
+        e.set_space(9);
+        e.set_reading(Some(("hub.example".into(), 5)));
+        e.set_relaying_state(true);
         e.steady(T0, 7_000);
         e.tick(T0);
         e
@@ -15610,9 +14684,9 @@ mod tests {
     #[test]
     fn a_relay_the_home_refuses_as_too_fast_ends_and_is_not_asked_again() {
         let mut e = engine();
-        e.space = 9;
-        e.reading = Some(("hub.example".into(), 5));
-        e.relaying = true;
+        e.set_space(9);
+        e.set_reading(Some(("hub.example".into(), 5)));
+        e.set_relaying_state(true);
         e.open_space(T0);
         let (frames, _) = e.take();
         let first = pb::ClientFrame::decode(frames[0].as_slice()).unwrap();
@@ -15668,7 +14742,7 @@ mod tests {
     #[test]
     fn group_names_refused_are_asked_again_after_a_doubling_pause_and_told_on_the_third() {
         let mut e = engine();
-        e.signed_in = true;
+        e.set_signed_in(true);
         e.group_names.start(7, &mut e.assignment);
         // Answers the one request sent with a refusal; returns the events.
         let refuse = |e: &mut Engine, at: u64| -> Vec<Event> {

@@ -42,7 +42,7 @@ impl<'a> GroupsHost<'a> {
     }
 
     pub(super) fn signed_in(&self) -> bool {
-        self.0.signed_in
+        self.0.signed_in()
     }
 
     pub(super) fn identity(&self) -> PublicKey {
@@ -250,7 +250,7 @@ impl<'a> GroupsView<'a> {
     }
 
     pub(super) fn signed_in(&self) -> bool {
-        self.0.signed_in
+        self.0.signed_in()
     }
 
     pub(super) fn identity(&self) -> PublicKey {
@@ -278,7 +278,7 @@ impl<'a> GroupsView<'a> {
     }
 
     pub(super) fn packages_dated(&self) -> Option<(u64, u64)> {
-        self.0.packages_dated
+        self.0.packages_dated()
     }
 
     pub(super) fn server_clock(&self) -> &ServerClock {

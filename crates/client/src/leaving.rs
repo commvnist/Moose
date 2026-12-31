@@ -75,8 +75,8 @@ impl Engine {
     fn may_renew_names_key(&self, c: &Community) -> bool {
         let me = self.identity();
         (c.names_key_due || self.names_keys_parted(c))
-            && self.signed_in
-            && self.member
+            && self.signed_in()
+            && self.member()
             && !self.is_reading()
             && self.appears_offline() != Some(true)
             && c.members.len() > 1
@@ -121,7 +121,7 @@ impl Engine {
             let parted = self.names_keys.roots().len() > 1;
             Some(missing.until()).filter(|&at| parted && self.now_ms < at)
         };
-        (self.names_key_due_at.or_else(doubts)).filter(|_| self.signed_in)
+        (self.names_key_due_at.or_else(doubts)).filter(|_| self.signed_in())
     }
 
     pub(crate) fn names_key_due_tick(&mut self) {

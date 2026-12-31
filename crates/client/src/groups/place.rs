@@ -2577,7 +2577,7 @@ pub(crate) mod tests {
     fn left_out_twice(lost: bool, set: impl Fn(&mut Engine)) -> (usize, bool) {
         let (mut r, them) = four();
         let (channel, by) = (r.channel, them[0].identity());
-        r.e.packages_dated = LONG;
+        r.e.set_packages_dated(LONG);
         r.e.server_clock.heard(r.e.now, r.e.now);
         set(&mut r.e);
         r.e.events.clear();
@@ -2631,7 +2631,7 @@ pub(crate) mod tests {
         // A page that lacks commits looks like a server that lost some.
         assert_eq!(left_out_twice(true, |_| {}).0, 0);
         // None are known to be there.
-        let unknown = left_out_twice(false, |e| e.packages_dated = None);
+        let unknown = left_out_twice(false, |e| e.set_packages_dated(None));
         assert_eq!(unknown, (2, false));
         // They are of today, so that an app with a slow clock can't add them,
         // or run out soon, or were made while this device's clock was fast.
@@ -2644,7 +2644,7 @@ pub(crate) mod tests {
         ] {
             let dated = |e: &mut Engine| {
                 let at = |days| e.now.saturating_add_signed(days);
-                e.packages_dated = Some((at(from), at(until)));
+                e.set_packages_dated(Some((at(from), at(until))));
             };
             assert_eq!(left_out_twice(false, dated), (2, sure), "{from}");
         }
@@ -2889,10 +2889,11 @@ pub(crate) mod tests {
         let lost = of(&engine());
         let held = of(&r.e);
         for (reference, known) in [(held, true), (lost, false)] {
-            (r.e.published, r.e.packages_dated) = (false, None);
-            r.e.packages_held = (reference, 50);
+            r.e.set_published(false);
+            r.e.set_packages_dated(None);
+            r.e.set_packages_held((reference, 50));
             r.e.publish_once_listed();
-            assert_eq!(r.e.packages_dated.is_some(), known);
+            assert_eq!(r.e.packages_dated().is_some(), known);
         }
     }
 

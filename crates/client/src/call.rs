@@ -507,7 +507,7 @@ impl Engine {
     /// Report LiveKit's participants with [`Engine::call_room`].
     pub fn join_call(&mut self, channel: Id, via: &str, now_ms: u64) {
         self.set_time(now_ms);
-        if !self.member || !self.is_call_channel(channel) {
+        if !self.member() || !self.is_call_channel(channel) {
             return self.fail(Some(channel), "There's no call here.");
         }
         if self.call_readers_with_me(channel).is_none() {
@@ -620,7 +620,7 @@ impl Engine {
     /// members named to keep copies, as this device's copy of the log
     /// says.
     fn may_hold_call(&self, via: &str) -> bool {
-        if via == self.server_name {
+        if via == self.server_name() {
             return true;
         }
         let Ok(via) = moose_core::address::Host::parse(via) else {

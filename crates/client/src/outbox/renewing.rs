@@ -200,7 +200,7 @@ mod tests {
             for _ in 0..9 {
                 assert_eq!(asked(&mut r), []);
                 r.e.disconnected();
-                r.e.signed_in = true;
+                r.e.set_signed_in(true);
                 assert_eq!(after(&mut r, 50_000), []);
             }
             assert_eq!(after(&mut r, 3_600_000), []);
@@ -226,7 +226,7 @@ mod tests {
         let refuse: [(&str, Alter); 3] = [
             ("appears offline", |r| r.e.seem_offline()),
             ("another log than the server's", |r| r.e.found_to_differ()),
-            ("not signed in", |r| r.e.signed_in = false),
+            ("not signed in", |r| r.e.set_signed_in(false)),
         ];
         for (what, change) in refuse {
             let mut r = Read::owned();
@@ -261,7 +261,7 @@ mod tests {
         let mut r = Read::owned();
         assert_eq!(asked(&mut r), empty());
         r.e.disconnected();
-        r.e.signed_in = true;
+        r.e.set_signed_in(true);
         assert_eq!(after(&mut r, 60_000), []);
         assert_eq!(asked(&mut r), empty());
     }

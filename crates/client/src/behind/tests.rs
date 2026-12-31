@@ -584,7 +584,7 @@ fn an_app_binds_its_members_key_once_and_not_all_at_the_same_time() {
         assert_eq!(r.log().bound.len(), 1);
         for _ in 0..5 {
             r.e.disconnected();
-            r.e.signed_in = true;
+            r.e.set_signed_in(true);
             r.e.plan_binding();
             assert_eq!(r.e.binding_wakeup(), None);
             assert_eq!(after(&mut r, DAY_MS), []);
@@ -604,7 +604,7 @@ fn a_refused_binding_waits_an_hour_then_longer_and_nobody_is_told() {
         refuses(&mut r, ErrorCode::NotPermitted);
         // Another connection doesn't shorten it.
         r.e.disconnected();
-        r.e.signed_in = true;
+        r.e.set_signed_in(true);
         r.e.plan_binding();
         let least = (BIND_AGAIN_MS << n.min(5)).min(DAY_MS);
         assert_eq!(after(&mut r, least - 1), [], "{n}");
@@ -637,7 +637,7 @@ fn a_binding_that_met_another_entry_or_lost_its_answer_goes_again_soon() {
     let again = after(&mut r, BIND_WITHIN_MS);
     assert!(is_binding(&again, &commitment(&me, &who)));
     r.e.disconnected();
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     assert_eq!(r.e.changes_waiting(), 0);
     r.e.plan_binding();
     let again = after(&mut r, BIND_WITHIN_MS);
@@ -678,8 +678,8 @@ fn no_app_binds_a_key_where_its_member_may_not_write_or_seems_offline() {
     let alter: [(&str, Alter); 4] = [
         ("appears offline", |r| r.e.seem_offline()),
         ("another log than the server's", |r| r.e.found_to_differ()),
-        ("not signed in", |r| r.e.signed_in = false),
-        ("no member", |r| r.e.member = false),
+        ("not signed in", |r| r.e.set_signed_in(false)),
+        ("no member", |r| r.e.set_member(false)),
     ];
     for (what, change) in alter {
         let (mut r, me) = member();
@@ -1029,7 +1029,7 @@ fn a_member_learns_that_somebody_else_may_be_using_their_key() {
     reads(&mut r.e, &me, &says(&eve, 1, &me));
     let mut again = restarted(&r);
     again.keys.identity = SigningKey::from_seed(&me.to_seed());
-    again.member = true;
+    again.set_member(true);
     again.set_member_profile(says(&ada, 1, &me));
     assert!(again.own_key_taken());
 }

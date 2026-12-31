@@ -16,11 +16,11 @@ impl<'a> CallHost<'a> {
     }
 
     pub(super) fn signed_in(&self) -> bool {
-        self.0.signed_in
+        self.0.signed_in()
     }
 
     pub(super) fn current(&self) -> bool {
-        self.0.signed_in && !self.0.fetching_entries()
+        self.0.signed_in() && !self.0.fetching_entries()
     }
 
     pub(super) fn log(&self) -> &[Signed] {

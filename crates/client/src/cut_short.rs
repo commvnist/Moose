@@ -312,7 +312,7 @@ fn who_waits_for_the_log_to_list_their_device_is_told_so_once() {
     let me = SigningKey::from_seed(&r.e.keys.identity.to_seed());
     let others = document(&r.e, 2, false);
     r.write(&me, others, None);
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     let said = |r: &mut Read| {
         let events = std::mem::take(&mut r.e.events);
         let said = |e: &&Event| matches!(e, Event::Failed { message, .. } if message == UNLISTED);
@@ -370,7 +370,7 @@ fn a_text_taken_over_for_a_channel_that_closed_is_given_back() {
     let (owner, general, now) = (r.owner_key(), r.channel, r.e.now_ms);
     r.write(&owner, hidden(general), None);
     r.e.caught_up();
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     let since = pb::QueuedSince {
         channel: general,
         text: Some(Queued::text("are you there").saved()),
@@ -416,7 +416,7 @@ fn a_text_taken_over_isnt_given_back_before_the_log_is_here() {
 fn what_waits_is_given_back_to_who_was_removed_while_away() {
     let mut r = Read::joined();
     let (general, now) = (r.channel, r.e.now_ms);
-    r.e.intent = Intent::SignIn;
+    r.e.set_intent(Intent::SignIn);
     r.e.disconnected();
     r.e.send_text(general, "are you there", now);
     r.e.take();
@@ -558,11 +558,11 @@ fn second_join_after(ahead: u64) -> u64 {
     let mut r = owned.beside(engine());
     let now = owned.e.now_ms;
     r.e.set_time(now);
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     r.e.server_clock.heard(now / 1000 + ahead, now / 1000);
-    r.e.intent = Intent::Join {
+    r.e.set_intent(Intent::Join {
         invite_code: b"welcome".to_vec(),
-    };
+    });
     let head = pb::Head {
         sequence: owned.log().head_sequence,
         hash: owned.log().head_hash.to_vec(),
@@ -604,12 +604,12 @@ fn a_join_still_dated_too_early_waits_and_goes_again_before_anybody_is_told() {
     let owned = Read::owned();
     let mut r = owned.beside(engine());
     r.e.set_time(owned.e.now_ms);
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     r.e.set_joins_late(true);
     r.e.server_clock.heard(r.e.now, r.e.now);
-    r.e.intent = Intent::Join {
+    r.e.set_intent(Intent::Join {
         invite_code: b"welcome".to_vec(),
-    };
+    });
     let head = pb::Head {
         sequence: owned.log().head_sequence,
         hash: owned.log().head_hash.to_vec(),
@@ -664,7 +664,7 @@ fn a_join_waits_as_often_on_each_connection() {
     r.e.set_joins_waited(JOINS_AGAIN);
     r.e.disconnected();
     assert_eq!(r.e.joins_waited(), 0);
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     r.e.set_joins_waited(JOINS_AGAIN);
     let entry = r.signed(&r.owner_key(), channel("more"), None);
     let submit = Request::SubmitEntry(pb::SubmitEntry::default());
@@ -788,7 +788,7 @@ fn refused_history_is_passed_over_only_where_the_log_closed_the_channel() {
 #[test]
 fn joining_is_saved_before_anything_is_written() {
     let mut r = Read::joined();
-    r.e.member = false;
+    r.e.set_member(false);
     r.e.take_keep();
     r.e.caught_up();
     assert!(r.e.is_member());
@@ -909,9 +909,10 @@ fn a_group_whose_own_place_is_damaged_is_lost_alone() {
 #[test]
 fn what_goes_by_no_relay_isnt_sent_by_one() {
     let mut r = Read::owned();
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     assert!(r.e.moderates());
-    (r.e.reading, r.e.relaying) = (Some(("b.example".into(), 7)), true);
+    r.e.set_reading(Some(("b.example".into(), 7)));
+    r.e.set_relaying_state(true);
     r.e.take();
     r.e.publish_report_key();
     r.e.fetch_reports(false);
@@ -928,7 +929,8 @@ fn what_goes_by_no_relay_isnt_sent_by_one() {
     });
     assert!(said, "{events:?}");
     // By itself again, once the hub is reached.
-    (r.e.reading, r.e.relaying) = (None, false);
+    r.e.set_reading(None);
+    r.e.set_relaying_state(false);
     r.e.publish_report_key();
     r.e.pump();
     let asks = |(_, q): &(Pending, Request)| matches!(q, Request::SetReportKey(_));

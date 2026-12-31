@@ -47,7 +47,7 @@ fn request_id(r: &mut crate::names_keys::Read, is: impl Fn(&Request) -> bool) ->
 
 /// Signs in again and returns every request the engine made while doing so.
 fn sign_in(r: &mut crate::names_keys::Read, now: u64) -> Vec<(u64, Request)> {
-    let server_name = r.e.server_name.clone();
+    let server_name = r.e.server_name().to_owned();
     receive(
         &mut r.e,
         Frame::Challenge(pb::Challenge {
@@ -318,7 +318,7 @@ fn restored_engine_starts_with_no_calls() {
     assert!(r.e.take().1.iter().any(|event| matches!(
         event, Event::CallKeys { channel: id, .. } if *id == channel
     )));
-    r.e = Engine::restore(&r.e.snapshot(), &r.e.server_name).unwrap();
+    r.e = Engine::restore(&r.e.snapshot(), r.e.server_name()).unwrap();
     sign_in(&mut r, now);
     assert!(r.requests().iter().all(|(_, q)| !joined(q)));
     r.e.call_room(channel, &[device], now);
@@ -425,13 +425,13 @@ fn whoever_joins_while_the_connection_is_gone_gets_in_once_it_is_back() {
         let channel = r.channel;
         let held = r.e.community.as_mut().unwrap();
         held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;
-        r.e.signed_in = joined_before;
+        r.e.set_signed_in(joined_before);
         let now = r.e.now_ms;
         r.e.join_call(channel, "", now);
         assert_eq!(asked(&r.e), usize::from(joined_before));
         r.e.disconnected();
         assert_eq!(asked(&r.e), 0);
-        r.e.signed_in = true;
+        r.e.set_signed_in(true);
         r.e.sync_calls();
         r.e.sync_calls();
         assert_eq!(asked(&r.e), 1);
@@ -439,7 +439,7 @@ fn whoever_joins_while_the_connection_is_gone_gets_in_once_it_is_back() {
         r.answer(of, Reply::VoiceToken(pb::VoiceToken::default()));
         // Once in, the next connection asks for nothing.
         r.e.disconnected();
-        r.e.signed_in = true;
+        r.e.set_signed_in(true);
         r.e.sync_calls();
         assert_eq!(asked(&r.e), 0);
     }
@@ -454,7 +454,7 @@ fn a_device_shut_out_of_a_call_leaves_it_and_asks_no_more() {
         ErrorCode::DeviceRevoked,
     ] {
         let mut e = engine();
-        e.signed_in = true;
+        e.set_signed_in(true);
         e.seed_call(7);
         let refusal = pb::Error {
             code: code as i32,
@@ -478,7 +478,7 @@ fn whoever_joins_a_call_anew_is_given_all_keys_anew() {
     let channel = r.channel;
     let held = r.e.community.as_mut().unwrap();
     held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     let me = r.e.device.device_key();
     let mut keys = vec![];
     for _ in 0..2 {
@@ -503,7 +503,7 @@ fn a_call_is_due_only_while_something_can_be_done_for_it() {
     let channel = r.channel;
     let held = r.e.community.as_mut().unwrap();
     held.channels.get_mut(&channel).unwrap().kind = moose_core::community::ChannelKind::Voice;
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     let me = r.e.device.device_key();
     let mut now = r.e.now_ms;
     r.e.join_call(channel, "", now);

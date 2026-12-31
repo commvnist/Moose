@@ -1137,7 +1137,7 @@ mod tests {
     fn answer(r: &mut Read, key: &TokenKey, period: u64, rights: u64) {
         let asked = r.e.outbox.sealing.fetching.as_ref().expect("it asked");
         let batches = asked.iter().map(|(channel, class, blinded)| {
-            let info = tokens::info(r.e.space, *class, *channel, rights, period);
+            let info = tokens::info(r.e.space(), *class, *channel, rights, period);
             let issued = key.issue(&info, &blinded.blinded).unwrap();
             pb::IssuedTokens {
                 evaluated: issued.evaluated,
@@ -1302,7 +1302,8 @@ mod tests {
     #[test]
     fn no_tokens_are_asked_for_while_the_server_is_in_another_hour() {
         let (mut r, _) = sender(3500);
-        (r.e.signed_in, r.e.member) = (true, true);
+        r.e.set_signed_in(true);
+        r.e.set_member(true);
         let now = r.e.now;
         r.e.server_clock.heard(now + 200, now);
         assert_eq!(r.e.sealed_plan(r.channel), Some(false));
@@ -1411,8 +1412,8 @@ mod tests {
     fn a_token_fetch_is_due_only_while_one_can_be_made() {
         let mut e = engine();
         e.outbox.sealing.on = true;
-        e.signed_in = true;
-        e.member = true;
+        e.set_signed_in(true);
+        e.set_member(true);
         e.set_time(T0);
         e.outbox.sealing.fetch_at = Some(T0);
         assert_eq!(e.sealing_wakeup(), Some(T0));
@@ -1425,7 +1426,7 @@ mod tests {
 
         // A conversation's device fetches none.
         e.outbox.sealing.fetching = None;
-        e.space = 5;
+        e.set_space(5);
         assert_eq!(e.sealing_wakeup(), None);
     }
 }

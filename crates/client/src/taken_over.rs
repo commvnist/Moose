@@ -3281,7 +3281,7 @@ impl Engine {
     /// the hub doesn't say how far its copy went, any channel may show that it
     /// went further, so they are settled together once all are that can be.
     pub(crate) fn settle_taken_over(&mut self) {
-        if !self.signed_in || self.fetching_entries() || self.is_reading() {
+        if !self.signed_in() || self.fetching_entries() || self.is_reading() {
             return;
         }
         if self.moved_away().is_some() {
@@ -4818,7 +4818,8 @@ mod tests {
                     .unwrap_or(copied + if self.gap == 0 { 1 << 24 } else { self.gap }),
             });
             r.e.unsettled.hub_says(&says.collect::<Vec<_>>());
-            (r.e.signed_in, r.e.member) = (true, true);
+            r.e.set_signed_in(true);
+            r.e.set_member(true);
             r.e.set_fetching_entries(false);
             r.e.caught_up();
         }
@@ -4885,7 +4886,7 @@ mod tests {
         fn live(&self, r: &mut Read, id: u64) {
             let event = pb::event::Event::Message(self.rows[&id].clone());
             let event = pb::Event { event: Some(event) };
-            let space = r.e.space;
+            let space = r.e.space();
             let frame = pb::ServerFrame {
                 frame: Some(Frame::Event(event)),
                 space,
@@ -5100,7 +5101,8 @@ mod tests {
         r.e.set_sealed_sending(true);
         r.e.device.carry_token_key([1; 32]);
         fails_over(&mut r, HOME);
-        (r.e.signed_in, r.e.member) = (true, true);
+        r.e.set_signed_in(true);
+        r.e.set_member(true);
         assert!(r.e.is_call_channel(talk) && !r.e.is_call_channel(channel));
         assert!(r.e.seals_in(channel) && r.e.seals_deletions(channel));
         r.requests();
@@ -5158,7 +5160,7 @@ mod tests {
         assert_eq!(r.e.profile_key, [7; 32]);
         assert_eq!(r.e.own_profile, [8]);
         assert_eq!(r.e.open_channel, Some(r.channel));
-        assert!(!r.e.relays);
+        assert!(!r.e.relays_posts());
     }
 
     #[test]
@@ -5693,7 +5695,8 @@ mod tests {
         assert_eq!(given_back(&events), ["three days"]);
         assert_eq!(waiting(&r), ["ten days"]);
         restarts(&mut r);
-        (r.e.signed_in, r.e.member) = (true, true);
+        r.e.set_signed_in(true);
+        r.e.set_member(true);
         r.e.set_time((now + day) * 1_000);
         let (told, opened) = r.send_queued(1).unwrap();
         let left = 13 * DAY / 2;
@@ -5985,7 +5988,8 @@ mod tests {
         for mut hub in both() {
             let mut r = with_copies();
             let (channel, now) = (r.channel, r.e.now);
-            (r.e.member, r.e.signed_in) = (true, true);
+            r.e.set_member(true);
+            r.e.set_signed_in(true);
             for id in [80, 95] {
                 assert!(r.e.change(deletes(id, channel), now * 1_000));
             }
@@ -7041,7 +7045,8 @@ mod tests {
     #[test]
     fn a_lost_side_the_server_takes_only_later_holds_up_nothing_else() {
         let (mut r, eve, _) = with_an_admin();
-        (r.e.signed_in, r.e.member) = (true, true);
+        r.e.set_signed_in(true);
+        r.e.set_member(true);
         let now = r.e.now;
         loses(&mut r, &eve, &[self::channel("plans")]);
         // As an app started with its clock behind.
@@ -7868,7 +7873,8 @@ mod tests {
     #[test]
     fn a_lost_side_the_server_never_takes_is_offered_once() {
         let (mut r, _, _) = with_an_admin();
-        (r.e.signed_in, r.e.member) = (true, true);
+        r.e.set_signed_in(true);
+        r.e.set_member(true);
         let carol = SigningKey::generate();
         admits(&mut r, &carol);
         let kick = Change::Kick(pb::Kick {
@@ -9439,14 +9445,14 @@ mod tests {
         sent(&mut r, 95, "lost", now - 60);
         let old = r.e.hub_name().to_owned();
         r.e.read_at(HOME.0, HOME.1).unwrap();
-        r.e.signed_in = true;
+        r.e.set_signed_in(true);
         let moved = failover_to(HOME, &by, r.log(), &old, now);
         r.e.take_entry(&moved);
         let (_, events) = r.e.take();
         let (domain, space) = (HOME.0.to_owned(), HOME.1);
         assert!(events.contains(&Event::Moved { domain, space }));
         r.e.move_to(HOME.0, HOME.1).unwrap();
-        assert!(!r.e.signed_in);
+        assert!(!r.e.signed_in());
         r.e.settling_starts();
         assert!(r.e.unsettled.holds(r.channel) && copied(&r.e.take().1).is_empty());
         r.e.open_space(now * 1_000);
@@ -9571,7 +9577,8 @@ mod tests {
         let ch = r.e.channels.entry(channel).or_default();
         let nothing = pb::Content::default();
         ch.outbox.push_back(Outgoing::Control(nothing));
-        (r.e.signed_in, r.e.member) = (true, true);
+        r.e.set_signed_in(true);
+        r.e.set_member(true);
         let head = r.log().head_sequence;
         let (sent, _) = r.send_queued(head).expect("it goes");
         assert!(sent.control && waiting(&r) == ["queued"]);
@@ -9892,7 +9899,8 @@ mod tests {
         let (mut r, _, webhook) = with_an_admin();
         let channel = r.channel;
         has_a_group(&mut r, channel);
-        (r.e.signed_in, r.e.member) = (true, true);
+        r.e.set_signed_in(true);
+        r.e.set_member(true);
         let (began, mut id, mut passed_on) = (r.e.now_ms, 0, 0);
         r.e.ask_posts();
         for second in 0..3_600 {
@@ -9947,7 +9955,8 @@ mod tests {
                 1 => fails_over(&mut r, B),
                 _ => moves(&mut r, B),
             }
-            (r.e.signed_in, r.e.member) = (true, true);
+            r.e.set_signed_in(true);
+            r.e.set_member(true);
             if differs {
                 r.e.found_to_differ();
             }
@@ -10430,14 +10439,15 @@ mod tests {
     fn a_wait_for_more_posts_that_is_over_wakes_the_app_once() {
         for how in 0..4 {
             let (mut r, ..) = with_an_admin();
-            (r.e.signed_in, r.e.member) = (true, true);
+            r.e.set_signed_in(true);
+            r.e.set_member(true);
             r.e.posts_until = r.e.now_ms + (crate::POSTS_AT_ONCE + 2) * crate::POST_MS;
             r.e.ask_posts();
             let at = r.e.posts_at.unwrap();
             match how {
                 0 => r.e.asking_posts = true,
-                1 => r.e.signed_in = false,
-                2 => r.e.relays = false,
+                1 => r.e.set_signed_in(false),
+                2 => r.e.set_relays(false),
                 _ => {}
             }
             r.e.tick(at);
@@ -10456,13 +10466,13 @@ mod tests {
             let (channel, now) = (r.channel, r.e.now);
             sent(&mut r, 100, "said", now - 60);
             fails_over(&mut r, B);
-            r.e.signed_in = true;
+            r.e.set_signed_in(true);
             r.e.set_fetching_entries(false);
             let at = r.e.now_ms + 1_000;
             r.e.unsettled.wait_until = Some(at);
             match how {
                 0 => r.e.set_fetching_entries(true),
-                1 => r.e.reading = Some(("b.example".into(), 7)),
+                1 => r.e.set_reading(Some(("b.example".into(), 7))),
                 2 => r.e.unsettled.left.clear(),
                 _ => {
                     let reading = r.e.unsettled.unread(channel).unwrap();
@@ -10498,7 +10508,8 @@ mod tests {
                     ..Default::default()
                 }),
             };
-            (r.e.signed_in, r.e.member) = (true, true);
+            r.e.set_signed_in(true);
+            r.e.set_member(true);
             r.e.changes_mut().push_back(lost.clone().into());
             // The other one's lands before this one's goes out.
             r.write(&by, lost, None);
@@ -10586,7 +10597,8 @@ mod tests {
             let by = r.owner_key();
             r.write(&by, channel("second"), None);
             let channels = [r.channel, r.log().head_sequence];
-            (r.e.signed_in, r.e.member) = (true, true);
+            r.e.set_signed_in(true);
+            r.e.set_member(true);
             // At the log's head: else nothing is opened as it comes.
             let head = moose_e2ee::encryption::Head::of(r.log());
             for channel in channels {
@@ -10597,7 +10609,8 @@ mod tests {
             let second = Engine::restore(&r.e.snapshot(), &at.0).unwrap();
             let mut other = r.beside(second);
             other.e.set_time(r.e.now_ms);
-            (other.e.signed_in, other.e.member) = (true, true);
+            other.e.set_signed_in(true);
+            other.e.set_member(true);
             let mut hub = Hub::default();
             for r in [&mut r, &mut other] {
                 hub.reads(r, &channels);
@@ -10956,7 +10969,7 @@ mod tests {
                 self.all.get_mut(&of).unwrap().by_eve = None;
                 self.drops(id);
             } else {
-                self.r.e.signed_in = false;
+                self.r.e.set_signed_in(false);
                 let me = self.r.e.identity();
                 let of = knows.then(|| message_ref(&me, &of));
                 let now = self.r.e.now_ms;

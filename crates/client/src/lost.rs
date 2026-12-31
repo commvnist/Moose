@@ -187,7 +187,7 @@ impl Engine {
     /// Notes from when on this device lacks every key of the names here.
     pub(crate) fn note_names_lacked(&mut self) {
         let named = |c: &Community| c.names_key_newest.is_some();
-        let lacks = self.member
+        let lacks = self.member()
             && self.names_keys.roots().is_empty()
             && self.community.as_ref().is_some_and(named);
         if lacks && self.names_lacked_since.is_none() {
@@ -208,7 +208,7 @@ impl Engine {
             self.names_ask = None;
             return;
         };
-        if !self.signed_in || !self.member {
+        if !self.signed_in() || !self.member() {
             return;
         }
         let blank = self.names_keys.roots().is_empty();
@@ -322,7 +322,8 @@ impl Engine {
         if self.names_ask.as_mut().filter(due).is_none() {
             return;
         }
-        let may = self.signed_in && self.member && !self.is_reading() && !self.fetching_entries();
+        let may =
+            self.signed_in() && self.member() && !self.is_reading() && !self.fetching_entries();
         let mut channels = self.text_channel_ids().into_iter();
         let channel = channels.find(|&ch| may && self.may_answer(ch));
         let Some(ask) = &mut self.names_ask else {
@@ -506,8 +507,8 @@ impl Engine {
     /// Nothing says that this device's log is behind, or another than the
     /// one others follow.
     fn log_is_settled(&self) -> bool {
-        self.signed_in
-            && self.member
+        self.signed_in()
+            && self.member()
             && !self.is_reading()
             && !self.fetching_entries()
             && !self.giving_back()

@@ -899,7 +899,7 @@ mod tests {
     /// Signed in again, with the whole log: what goes out, and what the
     /// person is told.
     fn back(r: &mut Read) -> (Option<Signed>, Option<String>) {
-        r.e.signed_in = true;
+        r.e.set_signed_in(true);
         r.e.set_fetching_entries(false);
         r.e.caught_up();
         r.e.pump();

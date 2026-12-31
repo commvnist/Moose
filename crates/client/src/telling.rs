@@ -154,7 +154,7 @@ impl Engine {
 
     pub(crate) fn telling_wakeup(&self) -> Option<u64> {
         let telling = self.names_key_telling.as_ref();
-        let telling = telling.filter(|_| self.signed_in && self.member)?;
+        let telling = telling.filter(|_| self.signed_in() && self.member())?;
         let turns = telling.turns.values().copied().filter(|&at| at != 0);
         telling.at.into_iter().chain(turns).min()
     }
@@ -200,7 +200,7 @@ impl Engine {
                     | Change::CreateChannel(_)
             )
         );
-        let live = self.signed_in && self.member && !self.fetching_entries();
+        let live = self.signed_in() && self.member() && !self.fetching_entries();
         if !lets_in || !live || c.names_key_newest == c.names_key_id {
             return BTreeSet::new();
         }

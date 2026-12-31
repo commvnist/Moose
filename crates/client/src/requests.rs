@@ -421,6 +421,39 @@ impl Engine {
         sent.chain(queued)
     }
 
+    /// Whether an answer is due that may be large, so that nothing else comes
+    /// for a while on a slow line. A call's own don't count: they are small,
+    /// and one is always due where a call is just back.
+    #[must_use]
+    pub fn awaits_much(&self) -> bool {
+        self.inflight_requests().values().any(|(pending, _)| {
+            matches!(
+                pending,
+                Pending::MoveSpace { .. }
+                    | Pending::KeepReplica { .. }
+                    | Pending::GatherReports { .. }
+                    | Pending::Entries
+                    | Pending::LogAhead
+                    | Pending::Attestations
+                    | Pending::Statuses { .. }
+                    | Pending::Commits { .. }
+                    | Pending::Welcome { .. }
+                    | Pending::Segments { .. }
+                    | Pending::LeftSegments { .. }
+                    | Pending::Groups
+                    | Pending::ControlRows { .. }
+                    | Pending::Posts { .. }
+                    | Pending::Thread { .. }
+                    | Pending::History { .. }
+                    | Pending::PinLists { .. }
+                    | Pending::Reports
+                    | Pending::ReportMessage(_)
+                    | Pending::WebhookPosts
+                    | Pending::Deletions { .. }
+            )
+        })
+    }
+
     pub(crate) fn inflight_requests(&self) -> &BTreeMap<u64, (Pending, Request)> {
         &self.requests.requests
     }

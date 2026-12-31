@@ -33,7 +33,7 @@ impl<'a> MessagesHost<'a> {
     }
 
     pub(super) fn signed_in(&self) -> bool {
-        self.0.signed_in
+        self.0.signed_in()
     }
 
     pub(super) fn is_relayed(&self) -> bool {

@@ -57,19 +57,19 @@ impl<'a> PresenceView<'a> {
     }
 
     pub(super) fn signed_in(&self) -> bool {
-        self.0.signed_in
+        self.0.signed_in()
     }
 
     pub(super) fn member(&self) -> bool {
-        self.0.member
+        self.0.member()
     }
 
     pub(super) fn space(&self) -> u64 {
-        self.0.space
+        self.0.space()
     }
 
     pub(super) fn relaying(&self) -> bool {
-        self.0.relaying
+        self.0.relaying()
     }
 
     pub(super) fn identity(&self) -> PublicKey {

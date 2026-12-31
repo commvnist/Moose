@@ -1063,7 +1063,7 @@ mod tests {
         };
         let request = e.device.seal(&group, ask, None, 1).unwrap();
         let request = group.open(&request).unwrap();
-        e.signed_in = true;
+        e.set_signed_in(true);
         let ch = e.channels.entry(7).or_default();
         ch.ready = true;
         let late = &mut ch.groups.late_answers;

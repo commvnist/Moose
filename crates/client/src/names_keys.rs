@@ -40,7 +40,7 @@ impl Read {
         let mut read = Self::of(e, SigningKey::generate());
         let me = SigningKey::from_seed(&read.e.keys.identity.to_seed());
         read.admit(&me);
-        read.e.member = true;
+        read.e.set_member(true);
         read
     }
 
@@ -56,8 +56,9 @@ impl Read {
         });
         e.take_entry(&sign_entry(&owner, 0, None, T0, found));
         e.offer_names_key(first);
-        (e.signed_in, e.names_key_looked) = (true, true);
-        e.member = e.identity() == owner.public();
+        e.set_signed_in(true);
+        e.names_key_looked = true;
+        e.set_member(e.identity() == owner.public());
         let mut read = Self {
             e,
             owner,
@@ -180,7 +181,7 @@ impl Read {
                 request_id,
                 result: Some(reply),
             })),
-            space: self.e.space,
+            space: self.e.space(),
         };
         let now = self.e.now_ms;
         self.e.receive(&frame.encode_to_vec(), now).unwrap();
@@ -406,7 +407,8 @@ fn rows_that_show_nothing_cost_no_pages_or_only_once() {
     let restart = |r: &mut Read| {
         let state = r.e.snapshot();
         r.e = Engine::restore(&state, "chat.example").unwrap();
-        (r.e.signed_in, r.e.member) = (true, true);
+        r.e.set_signed_in(true);
+        r.e.set_member(true);
         r.e.set_time(T0 * 1_000);
     };
     let down_to = 4_860 - 50 - 39 * 100 + 1;
@@ -422,7 +424,7 @@ fn rows_that_show_nothing_cost_no_pages_or_only_once() {
 
     // Nor again where something written there still waits.
     let (noted, now) = (r.e.channels[&r.channel].empty, r.e.now_ms);
-    r.e.signed_in = false;
+    r.e.set_signed_in(false);
     r.e.send_text(r.channel, "hello", now);
     restart(&mut r);
     assert!(!r.e.channels[&r.channel].outbox.is_empty());
@@ -1267,7 +1269,7 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
             r.write(&owner, channel("plans"), None);
         }),
         ("entries to come", false, |r| r.e.set_fetching_entries(true)),
-        ("not signed in", false, |r| r.e.signed_in = false),
+        ("not signed in", false, |r| r.e.set_signed_in(false)),
         ("a server that hides changes", false, |r| {
             r.e.set_hiding_changes(true)
         }),
@@ -1371,7 +1373,7 @@ fn what_was_said_of_one_change_holds_for_no_later_one() {
     assert_eq!(r.submitted().len(), 1);
     // The connection goes before an answer: the same words, said plainly.
     r.e.disconnected();
-    r.e.signed_in = true;
+    r.e.set_signed_in(true);
     let ch = r.e.channels.get_mut(&r.channel).unwrap();
     (ch.ready, ch.newest_read) = (true, true);
     r.e.slots.get_mut(&r.channel).unwrap().unordered = false;
@@ -1723,7 +1725,7 @@ fn whoever_joined_after_a_key_was_named_asks_for_it_soon() {
                 r.step("plans");
             }
         }
-        r.e.member = true;
+        r.e.set_member(true);
         r.e.names_ask = None;
         assert!(!r.e.names_keys.roots().is_empty());
         r.e.plan_names_ask();
@@ -1978,7 +1980,7 @@ fn a_key_is_told_on_though_a_newer_one_is_told_nobody() {
 fn two_keys_named_while_this_device_was_away_say_nothing_of_who_named_them() {
     let wait = crate::lost::KEY_WAIT_MS;
     let ready = |r: &mut Read| {
-        r.e.signed_in = true;
+        r.e.set_signed_in(true);
         r.e.names_keys_may_come();
         r.e.look_for_names_key();
     };

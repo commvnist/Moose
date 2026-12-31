@@ -83,7 +83,7 @@ impl Engine {
         let Some(c) = &self.community else {
             return false;
         };
-        if !self.signed_in || self.restoring.split_looked {
+        if !self.signed_in() || self.restoring.split_looked {
             return false;
         }
         self.restoring.split_looked = true;
@@ -193,7 +193,7 @@ impl Engine {
         if self.restoring.split.take().is_none() {
             return;
         }
-        if self.member {
+        if self.member() {
             // Removed without having heard of it: that answer says so.
             self.fetch_entries();
         }

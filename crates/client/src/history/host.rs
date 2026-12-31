@@ -36,11 +36,11 @@ impl<'a> HistoryHost<'a> {
     }
 
     pub(super) fn signed_in(&self) -> bool {
-        self.0.signed_in
+        self.0.signed_in()
     }
 
     pub(super) fn member(&self) -> bool {
-        self.0.member
+        self.0.member()
     }
 
     pub(super) fn identity(&self) -> PublicKey {
@@ -138,7 +138,7 @@ impl<'a> HistoryView<'a> {
     }
 
     pub(super) fn member(&self) -> bool {
-        self.0.member
+        self.0.member()
     }
 
     pub(super) fn identity(&self) -> PublicKey {

@@ -405,14 +405,17 @@ impl World {
                 e.take_entry(entry);
             }
             e.offer_names_key(first);
-            (e.signed_in, e.names_key_looked, e.member) = (true, true, true);
+            e.set_signed_in(true);
+            e.names_key_looked = true;
+            e.set_member(true);
         }
         let mut apps = vec![r.e];
         apps.append(&mut others);
         let online: BTreeSet<PublicKey> = apps.iter().map(Engine::identity).collect();
         for e in &mut apps {
             (e.online, e.presence_known) = (online.clone().into_iter().collect(), true);
-            (e.published, e.packages_dated) = (true, Some((0, u64::MAX)));
+            e.set_published(true);
+            e.set_packages_dated(Some((0, u64::MAX)));
             e.server_clock.heard(e.now, e.now);
         }
         let many = apps.len();
@@ -1553,9 +1556,11 @@ impl World {
         if opens {
             let e = &mut self.apps[n];
             e.set_time(self.now);
-            (e.signed_in, e.names_key_looked) = (true, true);
-            (e.presence_known, e.published) = (true, true);
-            e.packages_dated = Some((0, u64::MAX));
+            e.set_signed_in(true);
+            e.names_key_looked = true;
+            e.presence_known = true;
+            e.set_published(true);
+            e.set_packages_dated(Some((0, u64::MAX)));
             e.sync_slot(self.channel);
             e.pump();
             self.back.insert(n, self.now);
@@ -1778,7 +1783,7 @@ fn two_come_late() {
     for n in 0..2 {
         w.away.remove(&n);
         w.apps[n].set_time(w.now);
-        w.apps[n].published = false;
+        w.apps[n].set_published(false);
         w.apps[n].publish_once_listed();
         w.apps[n].sync_slot(channel);
         w.apps[n].pump();
@@ -1843,7 +1848,7 @@ fn who_is_back_after_weeks_is_let_in_within_seconds() {
         }
         let (starts, epoch) = (w.starts.len(), w.server.epoch);
         w.returns(2);
-        w.apps[2].published = false;
+        w.apps[2].set_published(false);
         w.apps[2].publish_once_listed();
         w.apps[2].pump();
         w.after(2);

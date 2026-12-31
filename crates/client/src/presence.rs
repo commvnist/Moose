@@ -1327,8 +1327,8 @@ mod tests {
     /// `r` as an app that shows statuses, signed in to a server with them.
     fn connect(r: &mut Read, hidden: bool) {
         r.e.use_statuses();
-        r.e.member = true;
-        r.e.signed_in = true;
+        r.e.set_member(true);
+        r.e.set_signed_in(true);
         r.e.statuses_ready(true, hidden);
     }
 
@@ -1558,7 +1558,7 @@ mod tests {
         laptop.e.use_statuses();
         // Given as read before there was a connection: it isn't.
         for from in [Source::Read, Source::Kept] {
-            laptop.e.signed_in = false;
+            laptop.e.set_signed_in(false);
             laptop.e.set_status(kept.clone(), from, now);
             assert_eq!(laptop.e.hidden_said(), pb::Hidden::NotKnown);
             connect(&mut laptop, true);

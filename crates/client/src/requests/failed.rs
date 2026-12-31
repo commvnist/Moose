@@ -234,7 +234,7 @@ pub(crate) mod tests {
     fn key_packages_the_server_refused_go_again_once_the_device_is_in_step() {
         let mut r = Read::owned();
         r.requests();
-        r.e.published = false;
+        r.e.set_published(false);
         r.e.publish_once_listed();
         r.e.pump();
         let publishes = |r: &mut Read| {
@@ -259,7 +259,7 @@ pub(crate) mod tests {
     fn key_packages_go_again_once_the_conversation_has_moved_here() {
         let mut r = Read::owned();
         r.requests();
-        r.e.published = false;
+        r.e.set_published(false);
         r.e.publish_once_listed();
         r.e.pump();
         r.requests();

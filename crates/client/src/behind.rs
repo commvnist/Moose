@@ -239,7 +239,7 @@ impl Engine {
     /// it to an identity that was never theirs, or a text under it named one.
     pub fn own_key_taken(&self) -> bool {
         let me = self.keys.identity.public();
-        let here = self.member && self.community.is_some();
+        let here = self.member() && self.community.is_some();
         let own = member::open_profile(&self.own_profile, &me).ok();
         let Some((own, salt)) = own
             .filter(|_| here)
@@ -672,8 +672,8 @@ impl Engine {
     /// appear offline and didn't just write what all can see: it would show they
     /// aren't.
     pub(crate) fn may_bind(&self) -> bool {
-        self.signed_in
-            && self.member
+        self.signed_in()
+            && self.member()
             && self.community.is_some()
             && !self.is_reading()
             && !self.log_differs()
@@ -686,7 +686,7 @@ impl Engine {
     /// somebody who appears offline wrote what all can see. After a refusal it
     /// waits as long as that takes.
     pub(crate) fn plan_binding(&mut self) {
-        let binds = self.member && self.community.is_some() && !self.own_commitment().is_empty();
+        let binds = self.member() && self.community.is_some() && !self.own_commitment().is_empty();
         let c = self.community.as_ref();
         let anew = c.is_some_and(|c| c.failover_base.is_some()) && self.binds_refused == 0;
         self.bind_at = match self.bind_at {
@@ -708,7 +708,7 @@ impl Engine {
         let known = wrote.map(|_| self.statuses_undecided_until().unwrap_or(self.now_ms));
         { self.bind_at.into_iter().chain(known) }
             .min()
-            .filter(|_| !waits && self.signed_in)
+            .filter(|_| !waits && self.signed_in())
     }
 
     pub(crate) fn binding_tick(&mut self) {

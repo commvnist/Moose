@@ -171,7 +171,7 @@ impl Engine {
         let lost = (self.restoring.giving.is_some() || self.restoring.differs)
             && self.community.as_ref().is_some_and(|c| c.is_member(&me));
         if lost {
-            self.member = false;
+            self.set_member(false);
             if self.restoring.giving.is_some() {
                 self.restoring.join_looks += 1;
             } else {
@@ -272,7 +272,7 @@ impl Engine {
         self.restoring.join_looks = 0;
         self.restoring.replaced = false;
         self.compare_heads(e.head.as_ref());
-        self.member = true;
+        self.set_member(true);
         self.events.push(Event::SignedIn { member: true });
         self.ask_names();
         self.posts_wait_for_log = true;
@@ -312,7 +312,7 @@ impl Engine {
 
     pub(crate) fn restoring_tick(&mut self) {
         let now = self.now_ms;
-        if !self.signed_in {
+        if !self.signed_in() {
             return;
         }
         if self.restoring.join_at.is_some_and(|at| now >= at) {
@@ -400,7 +400,7 @@ impl Engine {
     /// Asks where the server's log ends by now: as a member, or whether it
     /// knows this one by now.
     fn look_at_log(&mut self) {
-        if self.member {
+        if self.member() {
             self.fetch_entries();
         } else {
             self.look_for_join();
@@ -416,13 +416,14 @@ impl Engine {
     }
 
     pub(crate) fn give_back_refused(&mut self, code: ErrorCode) {
+        let member = self.member();
         let Some(giving) = &mut self.restoring.giving else {
             return;
         };
         match code {
             // Another member's app gave it back first, or the server took
             // another change there: its log says which.
-            ErrorCode::StaleHead if self.member => self.fetch_entries(),
+            ErrorCode::StaleHead if member => self.fetch_entries(),
             // Says nothing of the server's log: this member may be no
             // member there yet, or may not vouch for this entry.
             ErrorCode::StaleHead
@@ -582,13 +583,13 @@ impl Engine {
             });
             self.restoring.lost = lost;
         }
-        let out = !self.member && !self.removed;
+        let out = !self.member() && !self.removed();
         let r = &self.restoring;
         let looks = !out && r.split.as_ref().is_some_and(|s| s.tell_at.is_some());
         let state = if r.differs && looks {
             // Told once it is known which side counts, or that takes long.
             r.told
-        } else if !self.member && r.replaced {
+        } else if !self.member() && r.replaced {
             Restored::Replaced
         } else if out && (r.join_at.is_some() || r.join_looks > 0) {
             match self.own_key_change() {
@@ -684,7 +685,8 @@ mod tests {
         for connects in [false, true] {
             let mut e = engine();
             (e.log, e.community) = (r.e.log.clone(), Some(r.log().clone()));
-            (e.member, e.signed_in) = (true, true);
+            e.set_member(true);
+            e.set_signed_in(true);
             let refused = || pb::Error {
                 code: ErrorCode::NotAMember.into(),
                 ..Default::default()
@@ -699,7 +701,8 @@ mod tests {
                     }),
                     ..Default::default()
                 };
-                (e.member, e.intent) = (false, crate::Intent::SignIn);
+                e.set_member(false);
+                e.set_intent(crate::Intent::SignIn);
                 e.ready(ready);
             } else {
                 e.restoring.giving = Some(Giving {
@@ -711,7 +714,7 @@ mod tests {
                 });
                 e.failed(Pending::Entries, refused()).unwrap();
             }
-            assert!(e.removed && !e.member, "{connects}");
+            assert!(e.removed() && !e.member(), "{connects}");
             assert!(!e.giving_back());
             assert_eq!(e.restoring_wakeup(), None, "{connects}");
         }
@@ -726,7 +729,9 @@ mod tests {
                 let r = crate::names_keys::Read::owned();
                 let mut e = engine();
                 (e.log, e.community) = (r.e.log.clone(), Some(r.log().clone()));
-                (e.member, e.removed, e.signed_in) = (member, removed, true);
+                e.set_member(member);
+                e.set_removed(removed);
+                e.set_signed_in(true);
                 e.restoring.differs = true;
                 assert!(e.look_for_split());
                 let refused = || pb::Error {
@@ -740,7 +745,8 @@ mod tests {
                 assert!(e.restoring.split.is_none(), "{case}");
                 assert_eq!(e.restoring_wakeup(), None, "{case}");
                 // Any other failure passes.
-                (e.member, e.restoring.split_looked) = (member, false);
+                e.set_member(member);
+                e.restoring.split_looked = false;
                 assert!(e.look_for_split());
                 let failure = pb::Error {
                     code: ErrorCode::Internal.into(),
@@ -755,7 +761,7 @@ mod tests {
     #[test]
     fn nothing_of_a_restore_is_due_while_offline() {
         let mut e = engine();
-        e.signed_in = true;
+        e.set_signed_in(true);
         e.restoring.giving = Some(Giving {
             next: 1,
             end: 3,
