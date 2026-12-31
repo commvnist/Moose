@@ -2,6 +2,7 @@
 // `join` as it starts. Features load before worker.ts's own body runs, so they
 // must not call any of it as they load: until then each throws.
 
+import type { View } from "../shared/protocol";
 import type { Conn, Space } from "./conn";
 
 export interface Hub {
@@ -10,6 +11,8 @@ export interface Hub {
   after: (c: Conn) => void;
   afterSpace: (c: Conn, s: Space) => void;
   flush: (c: Conn) => void;
+  moveConversation: (key: string, to: string, placement?: boolean) => Promise<void>;
+  callHolds: (view: View | null) => boolean;
 }
 
 const early = (name: keyof Hub) => (): never => {
@@ -22,6 +25,8 @@ export const hub: Hub = {
   after: early("after"),
   afterSpace: early("afterSpace"),
   flush: early("flush"),
+  moveConversation: early("moveConversation"),
+  callHolds: early("callHolds"),
 };
 
 let joined = false;

@@ -515,10 +515,10 @@ function cyclePath(component) {
 // or a pinned entry that is gone, passes.
 const PINS = {
   "worker": {
-    "lines": 19657,
-    "let": 118,
+    "lines": 19383,
+    "let": 117,
     "var": 0,
-    "Map": 45,
+    "Map": 43,
     "Set": 30,
     "asUnknownAs": 2
   },
@@ -565,6 +565,7 @@ const PINS = {
     "worker.ts -> shared/disk.ts": 1,
     "worker.ts -> shared/ways.ts": 1,
     "worker/files.ts -> shared/ways.ts": 1,
+    "worker/placing.ts -> shared/ways.ts": 1,
     "worker/probe.ts -> shared/ways.ts": 1,
     "worker/state.ts -> shared/ways.ts": 1,
     "worker/storage.ts -> shared/disk.ts": 1,
