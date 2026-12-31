@@ -60,6 +60,7 @@ pub mod helpers;
 pub mod link;
 pub mod operator;
 pub mod places;
+pub(crate) mod records;
 pub mod signin;
 use signin::{note_removal, way_in_shown};
 
@@ -109,6 +110,12 @@ pub struct Accounts {
     by_client: ClientLimiter,
     wrong: WrongPasswords,
     open: OpenSignUps,
+    /// The link relay's limits and wake-ups.
+    pub(crate) link: link::Relay,
+    /// Remote-wipe unlock attempts per client network: 60 an hour.
+    pub(crate) device_lock_limits: ClientLimiter,
+    /// What friends' apps and new devices ask of `helpers`, per client network.
+    pub(crate) helper_limits: ClientLimiter,
 }
 
 /// Failed password sign-ins. A site is `community::site`: an IPv6 /56, else
@@ -193,12 +200,8 @@ impl Accounts {
                 let setup = ServerSetup::<Suite>::new(&mut rand_core::OsRng);
                 // Insert only if absent, so two processes starting together
                 // agree on one key.
-                sqlx::query("INSERT INTO server_settings (name, value) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                    .bind(OPAQUE_SETUP)
-                    .bind(setup.serialize().to_vec())
-                    .execute(pool)
-                    .await?;
-                let stored = db::setting(pool, OPAQUE_SETUP).await?.expect("just stored");
+                let setup = setup.serialize();
+                let stored = db::settled(pool, OPAQUE_SETUP, &setup).await?;
                 ServerSetup::<Suite>::deserialize(&stored)
                     .map_err(|e| ServerError::Corrupt(format!("OPAQUE server key: {e}")))?
             }
@@ -209,6 +212,9 @@ impl Accounts {
             by_client: ClientLimiter::new(10.0 / 60.0, 20.0),
             wrong: WrongPasswords::new(),
             open: OpenSignUps::default(),
+            link: link::Relay::default(),
+            device_lock_limits: ClientLimiter::new(60.0 / 3600.0, 60.0),
+            helper_limits: ClientLimiter::new(4.0 / 60.0, 60.0),
         })
     }
 }
@@ -4140,18 +4146,7 @@ pub async fn identity_put(
     let revoked = signin::taken_off(&current, &document);
     // A new recovery key is taken only with the change its predecessor
     // signed, which `offer_document` followed above.
-    sqlx::query(
-        "UPDATE identities SET document = $2, version = $3, address = $4, recovery_key = $5,
-                updated_at = now()
-         WHERE identity_key = $1",
-    )
-    .bind(document.identity_key.as_bytes().as_slice())
-    .bind(presented.encode_to_vec())
-    .bind(document.version as i64)
-    .bind(document.address.to_string())
-    .bind(document.recovery.sign_key.as_bytes().as_slice())
-    .execute(&mut *tx)
-    .await?;
+    crate::identity::update_stored_document(&mut tx, &document, &presented).await?;
     if document.recovery != current.recovery || document.address != current.address {
         crate::helpers::forget(&mut tx, &name).await?;
     }
@@ -4194,14 +4189,12 @@ pub async fn identity_put(
         .execute(&mut *tx)
         .await?;
         // A device that signs itself out no longer stands before the others.
-        sqlx::query(
-            "UPDATE listed_devices SET left_itself = true
-             WHERE identity_key = $1 AND device_key = $2 AND device_key = ANY($3)",
+        crate::identity::mark_left_itself(
+            &mut tx,
+            document.identity_key.as_bytes().as_slice(),
+            asking.as_deref(),
+            &revoked,
         )
-        .bind(document.identity_key.as_bytes().as_slice())
-        .bind(&asking)
-        .bind(&revoked)
-        .execute(&mut *tx)
         .await?;
         // A device signed in to the account left these out.
         sqlx::query(

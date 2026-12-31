@@ -1567,12 +1567,8 @@ pub async fn expire(pool: &PgPool) -> Result<(), ServerError> {
     Ok(())
 }
 
-/// How long an answer takes at least. None waits for what is done for an
-/// account, but the `Inbox` being emptied keeps the server busier for one
-/// with helpers, by a fraction of a millisecond in what others wait for.
-pub(crate) const STEP: Duration = Duration::from_millis(100);
-
-/// Has each answer go out at the end of a `STEP`, whatever it took to make.
+/// Has each answer go out at the end of a `helper_step`, whatever it took to
+/// make.
 pub async fn evened(
     extract::State(app): extract::State<Arc<App>>,
     request: Request,
@@ -1588,7 +1584,8 @@ pub async fn evened(
 
 fn limit(app: &App, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Failure> {
     let ip = client_ip(app.config.behind_proxy, peer, headers);
-    app.helper_limits
+    app.accounts
+        .helper_limits
         .take(ip, Instant::now())
         .map_err(Failure::limited)
 }

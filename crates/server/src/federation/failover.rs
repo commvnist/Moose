@@ -87,6 +87,36 @@ use crate::error::{ApiError, ServerError};
 use crate::peer;
 use crate::told;
 
+/// Pulls back the contact spans and failover notice times a clock that was
+/// ahead set to times which are yet to come, now that it is right.
+pub(crate) async fn pull_back(pool: &sqlx::PgPool) -> Result<(), ServerError> {
+    let contact = |table: &str| {
+        format!(
+            "WITH ahead AS (
+                 DELETE FROM {table} WHERE last_at > now() + interval '1 hour' AND now() > {}
+                 RETURNING space, domain, least(started_at, now()) AS started_at)
+             INSERT INTO {table} (space, domain, started_at, last_at)
+             SELECT space, domain, min(started_at), now() FROM ahead GROUP BY space, domain
+             ON CONFLICT DO NOTHING",
+            crate::db::MADE_ON
+        )
+    };
+    for table in ["peer_contact", "founding_contact"] {
+        sqlx::query(sqlx::AssertSqlSafe(contact(table)))
+            .execute(pool)
+            .await?;
+    }
+    let sql = format!(
+        "UPDATE failover_notices
+         SET next_at = CASE WHEN next_at > now() THEN now() ELSE next_at END,
+             created_at = CASE WHEN created_at > now() THEN now() ELSE created_at END
+         WHERE greatest(next_at, created_at) > now() + interval '1 hour' AND now() > {}",
+        crate::db::MADE_ON
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await?;
+    Ok(())
+}
+
 /// How often due notices are sent.
 pub const TELL_EVERY: Duration = Duration::from_secs(5);
 /// How long a server that doesn't answer is told of a failover, and how long

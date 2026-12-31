@@ -183,7 +183,8 @@ pub async fn open(
     Json(body): Json<LockOpen>,
 ) -> Result<Response, Failure> {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
-    app.device_lock_limits
+    app.accounts
+        .device_lock_limits
         .take(ip, Instant::now())
         .map_err(Failure::limited)?;
     let id = bytes::<ID_BYTES>(&body.id)?;

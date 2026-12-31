@@ -1,14 +1,113 @@
 //! Settings, read once from the environment at start.
 
+use std::fmt;
 use std::net::SocketAddr;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use moose_crypto::keys::PublicKey;
 use moose_identity::address::Host;
+use sha2::{Digest, Sha256};
 use webauthn_rs::prelude::Url;
 
-use crate::doors::Door;
+/// The longest endpoint taken for a push or a notice.
+const MAX_ENDPOINT: usize = 2048;
+const INVITE_SCHEME: &str = "moose-network:";
+
+/// How long a friend's or device's answer waits at least (`helpers::evened`).
+/// A test that asks thousands of times shortens it in the configuration.
+pub(crate) const HELPER_STEP: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The addresses of a name.
 pub type LookUp = fn(&str) -> std::io::Result<Vec<std::net::IpAddr>>;
+
+/// A door: 32 characters of `0-9a-f`. Never logged.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Door(String);
+
+impl Door {
+    pub fn parse(text: &str) -> Option<Self> {
+        let fits = text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        fits.then(|| Self(text.into()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// What is stored of this server's own.
+    pub(crate) fn hash(&self) -> Vec<u8> {
+        Sha256::digest(self.0.as_bytes()).to_vec()
+    }
+}
+
+impl fmt::Debug for Door {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Door(..)")
+    }
+}
+
+/// A network's invite: its id, the key of the server keeping its list,
+/// and that server's domain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invite {
+    pub id: PublicKey,
+    pub keeper: Host,
+}
+
+impl Invite {
+    /// Reads `moose-network:{id}#{keeper}`, the id a 32-byte key in
+    /// base64url without padding; `None` for anything else.
+    pub fn parse(text: &str) -> Option<Invite> {
+        let (id, keeper) = text.trim().strip_prefix(INVITE_SCHEME)?.split_once('#')?;
+        let id = PublicKey::from_bytes(&B64.decode(id).ok()?).ok()?;
+        Some(Invite {
+            id,
+            keeper: Host::parse(keeper).ok()?,
+        })
+    }
+}
+
+impl fmt::Display for Invite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{INVITE_SCHEME}{}#{}",
+            B64.encode(self.id.as_bytes()),
+            self.keeper
+        )
+    }
+}
+
+/// `said` as an address this server may send to: over HTTPS to a host given by
+/// name, for a client that resolves names by [`crate::servers::PublicOnly`].
+pub(crate) fn https_by_name(said: &str) -> Option<reqwest::Url> {
+    address(said, false)
+}
+
+/// `said` as an address pushes or notices may go to; `any_endpoint` allows
+/// HTTP and IP addresses for tests.
+pub(crate) fn address(said: &str, any_endpoint: bool) -> Option<reqwest::Url> {
+    if said.len() > MAX_ENDPOINT {
+        return None;
+    }
+    let url = reqwest::Url::parse(said).ok()?;
+    let scheme_ok = url.scheme() == "https" || (any_endpoint && url.scheme() == "http");
+    // A host given as an IP address is connected to without the resolver
+    // that keeps pushes to public addresses: only names are taken.
+    let named = url.host_str().is_some_and(|h| {
+        h.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_err()
+    });
+    let right = scheme_ok
+        && url.host_str().is_some()
+        && (named || any_endpoint)
+        && url.username().is_empty()
+        && url.password().is_none();
+    right.then_some(url)
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -199,7 +298,7 @@ pub enum NetworkConfig {
     /// itself; the network's id is this server's key.
     Keep(std::collections::BTreeSet<Host>),
     /// This server joined the network `id`, whose list `keeper` keeps.
-    Join(crate::network::Invite),
+    Join(Invite),
 }
 
 /// Where LiveKit is and the key the server signs its tokens with.
@@ -299,7 +398,7 @@ impl Config {
         let notice_url = lookup("MOOSE_NOTICE_URL")
             .filter(|url| !url.is_empty())
             .map(|url| {
-                crate::push::https_by_name(&url).ok_or_else(|| {
+                https_by_name(&url).ok_or_else(|| {
                     // Not shown: who knows the address may read what is sent there.
                     let why = "it takes an https:// address with a name in it, not an IP address";
                     ConfigError::Invalid("MOOSE_NOTICE_URL", why.into())
@@ -359,7 +458,7 @@ impl Config {
             listen,
             behind_proxy,
             idle_timeout: std::time::Duration::from_secs(120),
-            helper_step: crate::helpers::STEP,
+            helper_step: HELPER_STEP,
             answer_within: std::time::Duration::from_secs(15),
             large_reply_timeout: std::time::Duration::from_secs(30),
             slowest_link_bytes_per_second: 131_072,
@@ -498,7 +597,7 @@ fn network(
             JOIN,
             format!("a server keeps a network ({KEEP}) or joins one, not both"),
         )),
-        (None, Some(invite)) => crate::network::Invite::parse(&invite)
+        (None, Some(invite)) => Invite::parse(&invite)
             .map(|i| Some(NetworkConfig::Join(i)))
             .ok_or_else(|| {
                 ConfigError::Invalid(

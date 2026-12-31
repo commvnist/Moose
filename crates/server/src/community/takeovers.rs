@@ -66,6 +66,27 @@ pub(crate) async fn keep(
     Ok(())
 }
 
+/// Notes that a copy compared failover `entry` of `space` with what the
+/// previous hub had, keeping how far the copy showed that may still be trusted.
+pub(crate) async fn note_compared(
+    tx: &mut sqlx::PgConnection,
+    space: u64,
+    entry: i64,
+    copied: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE takeovers SET compared = true, copied = greatest(copied, $3),
+                trust = CASE WHEN $3 IS NULL THEN trust ELSE greatest(trust, 1) END
+         WHERE space = $1 AND entry = $2",
+    )
+    .bind(i(space))
+    .bind(entry)
+    .bind(copied)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 /// Lets go of what this server only heard of failovers of `space`, as it takes
 /// the conversation over: from then on it is this server's own word. What its
 /// copy showed stays ([`crate::moves`] compares it). Where the hub before

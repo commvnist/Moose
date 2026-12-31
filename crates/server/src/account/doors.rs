@@ -10,7 +10,6 @@
 //! key there signed the request, so nobody can give a wrong one for another.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +33,7 @@ use sqlx::PgPool;
 use crate::account::Failure;
 use crate::community::CommunityService;
 use crate::config::Config;
+pub use crate::config::Door;
 use crate::error::ServerError;
 use crate::gateway::{client_ip, now_seconds};
 use crate::limits::Limiter;
@@ -46,32 +46,6 @@ pub const HEADER: &str = "moose-door";
 pub const CAME_THROUGH: &str = "moose-way";
 /// Where servers greet each other.
 pub const HELLO: &str = "/v1/peer/hello";
-
-/// A door: 32 characters of `0-9a-f`. Never logged.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct Door(String);
-
-impl Door {
-    pub fn parse(text: &str) -> Option<Self> {
-        let fits = text.len() == 32 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        fits.then(|| Self(text.into()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// What is stored of this server's own.
-    fn hash(&self) -> Vec<u8> {
-        Sha256::digest(self.0.as_bytes()).to_vec()
-    }
-}
-
-impl fmt::Debug for Door {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Door(..)")
-    }
-}
 
 /// The door `headers` give under `name`.
 pub fn door_in(headers: &HeaderMap, name: &str) -> Option<Door> {
@@ -297,11 +271,7 @@ pub(crate) async fn opened(app: &App, space: &CommunityService, person: &PublicK
         {
             return Ok(false);
         }
-        sqlx::query("UPDATE spaces SET opened_by = $2 WHERE id = $1")
-            .bind(space.space() as i64)
-            .bind(person)
-            .execute(&app.pool)
-            .await?;
+        crate::spaces::set_opened_by(&app.pool, space.space(), person).await?;
         Ok(true)
     };
     if space.space() == 0 || !space.is_member(person).await {
@@ -1027,13 +997,7 @@ async fn confirmed(app: &App, host: &Host, people: &[(PublicKey, String)]) -> bo
 /// `member`'s app connected through this server's door.
 pub(crate) async fn let_in(app: &App, member: &PublicKey) -> Result<(), sqlx::Error> {
     let door = app.config.door.as_ref().map(Door::hash);
-    sqlx::query(
-        "UPDATE identities SET door_known = $2 WHERE identity_key = $1 AND door_known IS DISTINCT FROM $2",
-    )
-    .bind(member.as_bytes().as_slice())
-    .bind(door)
-    .execute(&app.pool)
-    .await?;
+    crate::identity::set_door_known(&app.pool, member.as_bytes().as_slice(), door).await?;
     Ok(())
 }
 
@@ -1083,7 +1047,7 @@ impl Made {
 /// Where it is kept what door the service behind `webhook` of `space` knows:
 /// webhooks are numbered within their space, and those of this server's own
 /// community by that alone.
-fn webhook_key(space: u64, webhook: u64) -> i64 {
+pub(crate) fn webhook_key(space: u64, webhook: u64) -> i64 {
     if space == 0 {
         return i64::try_from(webhook).unwrap_or(i64::MAX);
     }
@@ -1099,17 +1063,14 @@ pub(crate) fn webhook_keys(space: u64, c: &Community) -> impl Iterator<Item = i6
     c.webhooks.keys().map(move |w| webhook_key(space, *w))
 }
 
-/// A post for `webhook` of `space` came through this server's door.
-pub(crate) async fn posted(app: &App, space: u64, webhook: u64) -> Result<(), sqlx::Error> {
-    let door = app.config.door.as_ref().map(Door::hash);
-    sqlx::query(
-        "INSERT INTO webhook_doors (webhook, door_known) VALUES ($1, $2)
-         ON CONFLICT (webhook) DO UPDATE SET door_known = $2 WHERE webhook_doors.door_known <> $2",
-    )
-    .bind(webhook_key(space, webhook))
-    .bind(door)
-    .execute(&app.pool)
-    .await?;
+/// Pulls back the door greeting times a clock that was ahead set to times
+/// which are yet to come, now that it is right.
+pub(crate) async fn pull_back(pool: &PgPool) -> Result<(), ServerError> {
+    let sql = format!(
+        "UPDATE doors SET next_at = 0 WHERE next_at > extract(epoch FROM now()) + 7200 AND now() > {}",
+        crate::db::MADE_ON
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await?;
     Ok(())
 }
 

@@ -20,6 +20,45 @@ use crate::community::{CommunityService, Failure};
 use crate::error::{ApiError, ServerError};
 use moose_log::community::Hub;
 
+/// Pulls back the space times a clock that was ahead set to times which are
+/// yet to come, now that it is right. What is ahead by no more than it may
+/// rightly be, and an hour, stays.
+pub(crate) async fn pull_back(pool: &PgPool) -> Result<(), ServerError> {
+    let columns = [
+        "progress_at",
+        "ready_at",
+        "created_at",
+        "hub_unreachable_since",
+    ];
+    let set: Vec<String> = columns
+        .iter()
+        .map(|c| format!("{c} = CASE WHEN {c} > now() THEN now() ELSE {c} END"))
+        .collect();
+    let sql = format!(
+        "UPDATE spaces SET {} WHERE greatest({}) > now() + interval '1 hour' AND now() > {}",
+        set.join(", "),
+        columns.join(", "),
+        crate::db::MADE_ON
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await?;
+    Ok(())
+}
+
+/// Notes that `person` opened the copy of conversation `id`, so the copy
+/// counts as this server's own from then.
+pub(crate) async fn set_opened_by(
+    pool: &PgPool,
+    id: u64,
+    person: &[u8],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE spaces SET opened_by = $2 WHERE id = $1")
+        .bind(id as i64)
+        .bind(person)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Spaces one home account may have made and not yet emptied.
 pub const MAX_SPACES_PER_CREATOR: i64 = 500;
 /// How long a space made but never founded is kept.

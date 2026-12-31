@@ -65,8 +65,6 @@ pub const PUSH_EVERY: Duration = Duration::from_secs(30);
 const PUSHES_PER_MINUTE: f64 = 20.0;
 /// One push's whole request: connecting, the answer and its body.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
-/// The longest subscription endpoint taken.
-const MAX_ENDPOINT: usize = 2048;
 /// Wake tokens one session keeps; past it the oldest go.
 const TOKENS_PER_SESSION: i64 = 2000;
 /// Wakes in one `POST /v1/push/wake`.
@@ -602,34 +600,6 @@ pub struct Subscription {
     pub auth: String,
 }
 
-/// `said` as an address this server may send to: over HTTPS to a host given by
-/// name, for a client that resolves names by [`crate::servers::PublicOnly`].
-pub(crate) fn https_by_name(said: &str) -> Option<reqwest::Url> {
-    address(said, false)
-}
-
-fn address(said: &str, any_endpoint: bool) -> Option<reqwest::Url> {
-    if said.len() > MAX_ENDPOINT {
-        return None;
-    }
-    let url = reqwest::Url::parse(said).ok()?;
-    let scheme_ok = url.scheme() == "https" || (any_endpoint && url.scheme() == "http");
-    // A host given as an IP address is connected to without the resolver
-    // that keeps pushes to public addresses: only names are taken.
-    let named = url.host_str().is_some_and(|h| {
-        h.trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .is_err()
-    });
-    let right = scheme_ok
-        && url.host_str().is_some()
-        && (named || any_endpoint)
-        && url.username().is_empty()
-        && url.password().is_none();
-    right.then_some(url)
-}
-
 /// What sends to such addresses: to public ones only, without following
 /// where an answer points, unless `any_endpoint` (tests).
 pub(crate) fn outward(any_endpoint: bool) -> reqwest::Client {
@@ -655,7 +625,7 @@ pub(crate) fn checked(
     s: &Subscription,
     any_endpoint: bool,
 ) -> Option<(reqwest::Url, Vec<u8>, Vec<u8>)> {
-    let url = address(&s.endpoint, any_endpoint)?;
+    let url = crate::config::address(&s.endpoint, any_endpoint)?;
     let (p256dh, auth) = keys(s)?;
     Some((url, p256dh, auth))
 }

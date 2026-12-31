@@ -306,13 +306,6 @@ pub struct App {
     /// Call tickets presented here per client network: 30 a minute, 30
     /// at once. Each costs reads, and may cost reading the issuer's card.
     pub ticket_limits: ClientLimiter,
-    /// Remote-wipe unlock attempts per client network: 60 an hour. The
-    /// per-share count of wrong proofs is what bounds guessing.
-    pub device_lock_limits: ClientLimiter,
-    /// What friends' apps and new devices ask of `helpers`, per client
-    /// network: 4 a minute, 60 at once. A new device that waits asks once a
-    /// minute.
-    pub helper_limits: ClientLimiter,
     /// Requests for accounts, before anything is looked up for them.
     pub helper_inbox: helpers::Inbox,
     /// Probes per client network: 2 a second, 60 at once (an app times 5
@@ -352,8 +345,6 @@ pub struct App {
     pub inbox: inbox::Limits,
     /// What accounts here may have read at other servers.
     pub elsewhere: elsewhere::Limits,
-    /// The link relay's limits and wake-ups.
-    pub link: link::Relay,
     /// Calls, when LiveKit is set up.
     pub calls: calls::Calls,
     /// Attachments' sealed files.
@@ -515,8 +506,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         signing_in: Arc::default(),
         sockets: gateway::SocketPlaces::default(),
         ticket_limits: ClientLimiter::new(30.0 / 60.0, 30.0),
-        device_lock_limits: ClientLimiter::new(60.0 / 3600.0, 60.0),
-        helper_limits: ClientLimiter::new(4.0 / 60.0, 60.0),
         helper_inbox: helpers::Inbox::default(),
         probe_limits: Limiter::new(2.0, 60.0),
         missing_files: Limiter::new(2.0, 60.0),
@@ -535,7 +524,6 @@ pub async fn start_with_pool(config: Config, pool: PgPool) -> Result<Started, Se
         accounts,
         inbox: inbox::Limits::default(),
         elsewhere: elsewhere::Limits::default(),
-        link: link::Relay::default(),
         calls,
         media,
         places,
@@ -1016,7 +1004,7 @@ pub async fn serve(
                 let likely = expiring.delivery.clock.is_likely(gateway::now_seconds());
                 step(
                     "ending waits set by a clock that was ahead",
-                    expiry::pull_back(&expiring.pool),
+                    upkeep::pull_back(&expiring.pool),
                 )
                 .await;
                 if sure {

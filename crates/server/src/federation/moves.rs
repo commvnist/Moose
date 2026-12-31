@@ -3406,16 +3406,7 @@ async fn drop_lost(app: &App, source: &Source, copied: &mut Copied) -> Result<()
         .await?;
         let shown = shown.map(|all| lost.iter().fold(all, |all, id| all.min(id - 1)));
         let steps = drop_steps(&mut tx, source, &other).await?;
-        sqlx::query(
-            "UPDATE takeovers SET compared = true, copied = greatest(copied, $3),
-                    trust = CASE WHEN $3 IS NULL THEN trust ELSE greatest(trust, 1) END
-             WHERE space = $1 AND entry = $2",
-        )
-        .bind(i(source.id))
-        .bind(entry)
-        .bind(shown)
-        .execute(&mut *tx)
-        .await?;
+        crate::takeovers::note_compared(&mut tx, source.id, entry, shown).await?;
         // The hub before gave those, so nobody who goes on from here may.
         sqlx::query(
             "UPDATE spaces SET replica_checked = least(replica_checked, $2),
@@ -4124,13 +4115,13 @@ async fn id_ceiling(tx: &mut sqlx::PgConnection) -> Result<u64, ServerError> {
 /// cut where the machine keeps none, the ceiling is the one of that day:
 /// lower, it would refuse what other servers gave rightly.
 async fn by_clock(tx: &mut sqlx::PgConnection, further: u64) -> Result<u64, sqlx::Error> {
-    let seconds: i64 = sqlx::query_scalar(concat!(
-        "SELECT floor(extract(epoch FROM greatest(now(), ",
-        crate::expiry::made_on!(),
-        ") - TIMESTAMPTZ '2026-01-01 00:00:00+00'))::bigint",
-    ))
-    .fetch_one(tx)
-    .await?;
+    let sql = format!(
+        "SELECT floor(extract(epoch FROM greatest(now(), {}) - TIMESTAMPTZ '2026-01-01 00:00:00+00'))::bigint",
+        crate::db::MADE_ON
+    );
+    let seconds: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(tx)
+        .await?;
     let now = u(seconds).saturating_mul(IDS_A_SECOND);
     Ok(now.saturating_add(further).min(MAX_MESSAGE_ID))
 }

@@ -30,6 +30,17 @@ use crate::gateway::{client_ip, now_seconds};
 use crate::limits::Limiter;
 use crate::{App, Outgoing, told};
 
+/// Pulls back the post claim times a clock that was ahead set to times which
+/// are yet to come, now that it is right.
+pub(crate) async fn pull_back(pool: &PgPool) -> Result<(), ServerError> {
+    let sql = format!(
+        "UPDATE webhook_posts SET claimed_until = 0 WHERE claimed_until > extract(epoch FROM now()) + 3600 AND now() > {}",
+        crate::db::MADE_ON
+    );
+    sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await?;
+    Ok(())
+}
+
 /// The longest text a post may carry, in characters.
 pub const MAX_CONTENT_CHARS: usize = 4000;
 /// The largest body taken, in bytes.
@@ -305,11 +316,25 @@ pub async fn post(
         }
     }
     if crate::doors::newest(&app, crate::doors::way(&headers).as_ref())
-        && let Err(e) = crate::doors::posted(&app, space, webhook).await
+        && let Err(e) = record_door(&app, space, webhook).await
     {
         tracing::warn!(error = %e, webhook, "that a webhook's posts come through the door couldn't be stored");
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// A post for `webhook` of `space` came through this server's door.
+async fn record_door(app: &App, space: u64, webhook: u64) -> Result<(), sqlx::Error> {
+    let door = app.config.door.as_ref().map(crate::config::Door::hash);
+    sqlx::query(
+        "INSERT INTO webhook_doors (webhook, door_known) VALUES ($1, $2)
+         ON CONFLICT (webhook) DO UPDATE SET door_known = $2 WHERE webhook_doors.door_known <> $2",
+    )
+    .bind(crate::doors::webhook_key(space, webhook))
+    .bind(door)
+    .execute(&app.pool)
+    .await?;
+    Ok(())
 }
 
 /// Tells `relayers` that posts wait.

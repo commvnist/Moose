@@ -25,12 +25,10 @@ const ROOT = fileURLToPath(new URL("../crates/server/src/", import.meta.url));
 /// Tables written through a `{table}` SQL placeholder, by file. Keep in step
 /// with the table arrays beside each format! call.
 const DYNAMIC_TABLES = {
-  // delivery/expiry.rs: contact(), times("spaces", ...), times("failover_notices", ...).
-  "delivery/expiry.rs": ["spaces", "failover_notices", "peer_contact", "founding_contact"],
   // federation/failover.rs: contact_table() returns founding_contact for space 0, else peer_contact.
   "federation/failover.rs": ["peer_contact", "founding_contact"],
   // account/operator.rs: account deletion/suspension loops over these tables.
-  "account/operator.rs": ["removed_devices", "announced_moves", "listed_devices", "signed_out_devices"],
+  "account/operator.rs": ["removed_devices", "announced_moves"],
   // account.rs: an account returning here clears lapses on these tables.
   "account.rs": ["removed_devices", "announced_moves"],
   // account/signin.rs: renewing a sign-in moves its notices and seen marks.
@@ -40,10 +38,6 @@ const DYNAMIC_TABLES = {
 /// Tables written by more than one service: owner, then each other writer and
 /// why it must write the table directly.
 const SHARED = {
-  announced_moves: {
-    owner: "account",
-    others: { directory: "drops moves that name an old address" },
-  },
   attestations: {
     owner: "community",
     others: {
@@ -98,20 +92,9 @@ const SHARED = {
       federation: "copies remember lost deletions and move markers with the space",
     },
   },
-  doors: {
-    owner: "account",
-    others: { delivery: "clock repair pulls future greeting times back" },
-  },
   failover_notices: {
     owner: "federation",
-    others: {
-      community: "a failover entry opens its notice",
-      delivery: "clock repair pulls future times back",
-    },
-  },
-  founding_contact: {
-    owner: "federation",
-    others: { delivery: "clock repair pulls future contact back" },
+    others: { community: "a failover entry opens its notice" },
   },
   governance_log: {
     owner: "community",
@@ -129,10 +112,6 @@ const SHARED = {
     owner: "delivery",
     others: { community: "space deletion cascade", federation: "copies and failover move groups" },
   },
-  identities: {
-    owner: "directory",
-    others: { account: "account key changes store the new document, and doors record members" },
-  },
   key_packages: {
     owner: "delivery",
     others: {
@@ -144,10 +123,6 @@ const SHARED = {
   keyring_answers: {
     owner: "delivery",
     others: { federation: "copies clean answers for set-aside messages" },
-  },
-  listed_devices: {
-    owner: "directory",
-    others: { account: "signing out marks a device as left, and deleting clears devices" },
   },
   member_presence: {
     owner: "community",
@@ -168,10 +143,6 @@ const SHARED = {
       federation: "copies set old messages aside and move messages",
     },
   },
-  peer_contact: {
-    owner: "federation",
-    others: { delivery: "clock repair pulls future contact back" },
-  },
   push_wakes: {
     owner: "notify",
     others: { account: "operator deletion clears wakes" },
@@ -186,7 +157,6 @@ const SHARED = {
   server_settings: {
     owner: "db",
     others: {
-      account: "writes its own server_alive setting",
       bus: "writes its own cross-process setting",
       community: "writes its own community setting",
       federation: "writes its own sweep setting",
@@ -195,19 +165,9 @@ const SHARED = {
   spaces: {
     owner: "community",
     others: {
-      account: "doors record a space's door state",
       db: "startup upgrade seeds and repairs space rows",
-      delivery: "clock repair pulls future space times back",
       federation: "copies, failover, moves and replicas record their state on the space",
     },
-  },
-  takeovers: {
-    owner: "community",
-    others: { federation: "copies and failover move takeovers" },
-  },
-  webhook_doors: {
-    owner: "delivery",
-    others: { account: "doors records the door a webhook post came through" },
   },
 };
 

@@ -6,8 +6,24 @@ use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
+use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+
+use crate::error::ServerError;
+
+/// Pulls back what a clock that was ahead set to times which are yet to come,
+/// now that it is right: until then nobody would follow a copy, take it over
+/// from a server that is gone, tell of a failover or ask a server again. Each
+/// service repairs its own tables; what is ahead by no more than it may
+/// rightly be, and an hour, stays.
+pub(crate) async fn pull_back(pool: &PgPool) -> Result<(), ServerError> {
+    crate::doors::pull_back(pool).await?;
+    crate::spaces::pull_back(pool).await?;
+    crate::webhooks::pull_back(pool).await?;
+    crate::failover::pull_back(pool).await?;
+    Ok(())
+}
 
 /// How long a task that failed waits to start again: the first time, and
 /// doubled at most to.

@@ -111,7 +111,8 @@ pub async fn make(
     headers: HeaderMap,
 ) -> Result<Json<Made>, Failure> {
     let ip = client_ip(app.config.behind_proxy, peer, &headers);
-    app.link
+    app.accounts
+        .link
         .by_client
         .take(ip, Instant::now())
         .map_err(Failure::limited)?;
@@ -176,7 +177,7 @@ pub async fn put(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    app.link.stored.notify_waiters();
+    app.accounts.link.stored.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -199,21 +200,28 @@ pub async fn get(
         )
     };
     let _waiting = app
+        .accounts
         .link
         .waiting
         .take(community::prefix(ip))
         .ok_or_else(busy)?;
     let _waiting_by_site = app
+        .accounts
         .link
         .waiting_by_site
         .take(community::site(ip))
         .ok_or_else(busy)?;
-    let _waited = app.link.waited.take((id.clone(), slot)).ok_or_else(busy)?;
+    let _waited = app
+        .accounts
+        .link
+        .waited
+        .take((id.clone(), slot))
+        .ok_or_else(busy)?;
     let until = tokio::time::Instant::now() + WAIT;
     loop {
         // Listening before looking, so a message stored between the two
         // still wakes it.
-        let stored = app.link.stored.notified();
+        let stored = app.accounts.link.stored.notified();
         tokio::pin!(stored);
         stored.as_mut().enable();
         match take(&app, &id, slot).await? {

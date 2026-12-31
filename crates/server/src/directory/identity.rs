@@ -479,10 +479,87 @@ pub(crate) async fn forget_other_move(
     db: impl sqlx::PgExecutor<'_>,
     document: &Document,
 ) -> Result<(), ServerError> {
-    sqlx::query("DELETE FROM announced_moves WHERE identity_key = $1 AND address <> $2")
-        .bind(document.identity_key.as_bytes().as_slice())
-        .bind(document.address.to_string())
-        .execute(db)
+    crate::account::records::forget_other_move(db, document).await
+}
+
+/// Stores the account's new document, as `identity_put` verified it.
+pub(crate) async fn update_stored_document(
+    conn: &mut sqlx::PgConnection,
+    document: &Document,
+    presented: &Signed,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE identities SET document = $2, version = $3, address = $4, recovery_key = $5,
+                updated_at = now()
+         WHERE identity_key = $1",
+    )
+    .bind(document.identity_key.as_bytes().as_slice())
+    .bind(presented.encode_to_vec())
+    .bind(document.version as i64)
+    .bind(document.address.to_string())
+    .bind(document.recovery.sign_key.as_bytes().as_slice())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records that `member`'s app connected through this server's door.
+pub(crate) async fn set_door_known(
+    db: impl sqlx::PgExecutor<'_>,
+    member: &[u8],
+    door: Option<Vec<u8>>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE identities SET door_known = $2 WHERE identity_key = $1 AND door_known IS DISTINCT FROM $2",
+    )
+    .bind(member)
+    .bind(door)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Marks the identities of `keys` erased from spaces, keeping their rows as
+/// anyone's until no space here lists them.
+pub(crate) async fn mark_erased(
+    conn: &mut sqlx::PgConnection,
+    keys: &[Vec<u8>],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE identities SET updated_at = '-infinity' WHERE identity_key = ANY($1)")
+        .bind(keys)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// A device signed itself out of the account: it no longer stands before
+/// the others.
+pub(crate) async fn mark_left_itself(
+    conn: &mut sqlx::PgConnection,
+    identity_key: &[u8],
+    device_key: Option<&[u8]>,
+    revoked: &[Vec<u8>],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE listed_devices SET left_itself = true
+         WHERE identity_key = $1 AND device_key = $2 AND device_key = ANY($3)",
+    )
+    .bind(identity_key)
+    .bind(device_key)
+    .bind(revoked)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Deletes the listed devices of the identities `keys`.
+pub(crate) async fn erase_listed(
+    conn: &mut sqlx::PgConnection,
+    keys: &[Vec<u8>],
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM listed_devices WHERE identity_key = ANY($1)")
+        .bind(keys)
+        .execute(conn)
         .await?;
     Ok(())
 }

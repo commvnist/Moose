@@ -321,14 +321,11 @@ pub(crate) async fn erase(
         .execute(&mut *tx)
         .await?;
     }
-    for table in ["listed_devices", "signed_out_devices"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM {table} WHERE identity_key = ANY($1)"
-        )))
+    crate::identity::erase_listed(&mut *tx, &keys).await?;
+    sqlx::query("DELETE FROM signed_out_devices WHERE identity_key = ANY($1)")
         .bind(&keys)
         .execute(&mut *tx)
         .await?;
-    }
     if !moved {
         ended(tx, &keys).await?;
     }
@@ -422,11 +419,11 @@ async fn erase_from_spaces(
         "INSERT INTO closed_identities (key_hash) SELECT sha256(key) FROM unnest($1::bytea[]) key
          ON CONFLICT DO NOTHING",
         "DELETE FROM identity_rotations WHERE old_identity_key = ANY($1)",
-        // Kept as anyone's who has no account here: until no space lists it.
-        "UPDATE identities SET updated_at = '-infinity' WHERE identity_key = ANY($1)",
     ] {
         sqlx::query(of_keys).bind(keys).execute(&mut *tx).await?;
     }
+    // Kept as anyone's who has no account here: until no space lists it.
+    crate::identity::mark_erased(tx, keys).await?;
     Ok(())
 }
 

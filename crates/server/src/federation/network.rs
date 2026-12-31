@@ -40,6 +40,7 @@ use moose_proto::v1 as pb;
 use sqlx::PgPool;
 
 use crate::account::Failure;
+pub use crate::config::Invite;
 use crate::config::{Config, NetworkConfig};
 use crate::error::ServerError;
 use crate::gateway::client_ip;
@@ -64,40 +65,6 @@ const PEERS_AT_ONCE: usize = 4;
 const FROM_ONE_FOR: Duration = Duration::from_secs(60);
 /// Conversations in one answer to a peer asking which to copy.
 const REPLICAS_PAGE: i64 = 1000;
-const INVITE_SCHEME: &str = "moose-network:";
-
-/// A network's invite: its id, the key of the server keeping its list,
-/// and that server's domain.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Invite {
-    pub id: PublicKey,
-    pub keeper: Host,
-}
-
-impl Invite {
-    /// Reads `moose-network:{id}#{keeper}`, the id a 32-byte key in
-    /// base64url without padding; `None` for anything else.
-    pub fn parse(text: &str) -> Option<Invite> {
-        let (id, keeper) = text.trim().strip_prefix(INVITE_SCHEME)?.split_once('#')?;
-        let id = PublicKey::from_bytes(&B64.decode(id).ok()?).ok()?;
-        Some(Invite {
-            id,
-            keeper: Host::parse(keeper).ok()?,
-        })
-    }
-}
-
-impl std::fmt::Display for Invite {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{INVITE_SCHEME}{}#{}",
-            B64.encode(self.id.as_bytes()),
-            self.keeper
-        )
-    }
-}
-
 /// The id of the network `config` puts this server in, whose key is
 /// `key`: its own key's for a network it keeps.
 pub fn id_of(config: &Config, key: &PublicKey) -> Option<String> {
