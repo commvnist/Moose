@@ -365,8 +365,7 @@ function maskRust(text) {
         i = j;
         continue;
       }
-      i++;
-      continue;
+      // A lifetime: kept, so that positions in the mask stay those in the text.
     }
     out += text[i];
     i++;

@@ -34,6 +34,17 @@ test("table-writers ignores test modules, not other test-only items, and sees lo
   assert.ok(result.problems.some((p) => p.includes("DYNAMIC_TABLES names account/old.rs")), result.problems.join("\n"));
 });
 
+test("lifetimes before a test module do not move what is taken out", () => {
+  const lifetimes = "fn f<'a, 'b>(x: &'a str, y: &'b str) -> &'static str { \"\" }\n".repeat(8);
+  const production = 'const Q: &str = "delete from spaces";\n';
+  const fixture = `${lifetimes}${production}#[cfg(test)]\nmod tests { const T: &str = "delete from messages"; }\nfn after() {}\n`;
+  const stripped = stripTestModules(fixture);
+  assert.equal(stripped.length, fixture.length);
+  assert.ok(stripped.startsWith(lifetimes + production), stripped);
+  assert.doesNotMatch(stripped, /delete from messages|mod tests|[{}] *\n *fn after/);
+  assert.match(stripped, /fn after\(\) \{\}/);
+});
+
 test("table-writers is case-insensitive and accepts SQL only when shaped like SQL", () => {
   const result = checkTableWriters({
     owners: { messages: "delivery" },
