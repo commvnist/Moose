@@ -21,9 +21,12 @@
 // entry behind once references are removed: the list may only shrink. Add an
 // entry only with a reason.
 import { readdirSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SRC = fileURLToPath(new URL("../crates/client/src/", import.meta.url));
+const SRC = process.env.MOOSE_CLIENT_SRC
+  ? resolve(process.env.MOOSE_CLIENT_SRC)
+  : fileURLToPath(new URL("../crates/client/src/", import.meta.url));
 
 /// Modules from the bottom layer (0) upward, following the design order.
 const LAYERS = [
@@ -44,27 +47,27 @@ const LAYERS = [
 /// Existing upward references between modules, by `from -> to`, pinned to the
 /// exact number of occurrences with the reason the seam exists.
 const ALLOWED = new Map([
-  ["groups -> divergence", { count: 6, reason: "GroupsHost exposes divergence's Unsettled state and Engine seams until passed as a fact" }],
-  ["groups -> presence", { count: 2, reason: "GroupsHost reads presence's offline/status facts through Engine until they are Context facts" }],
+  ["groups -> divergence", { count: 12, reason: "GroupsHost/View expose divergence's Unsettled state and Engine seams until passed as a fact" }],
+  ["groups -> presence", { count: 4, reason: "GroupsHost/View read presence's offline/status facts through Engine/host until they are Context facts" }],
   ["history -> groups", { count: 1, reason: "HistoryHost reads groups' opening state through Engine until it is passed as a fact" }],
-  ["history -> presence", { count: 3, reason: "HistoryHost reads presence's offline/status facts through Engine until they are Context facts" }],
-  ["messages -> divergence", { count: 3, reason: "own_changes reuses taken_over's names/target helpers (known cycle)" }],
-  ["names -> divergence", { count: 4, reason: "NamesHost reads divergence's giving-back/log-differs facts through Engine until they are Context facts" }],
-  ["names -> presence", { count: 3, reason: "NamesHost reads presence's offline/status facts through Engine until they are Context facts" }],
-  ["outbox -> divergence", { count: 1, reason: "OutboxHost reads divergence's log-differs fact through Engine until it is a Context fact" }],
+  ["history -> presence", { count: 6, reason: "HistoryHost reads presence's offline/status facts through Engine/host until they are Context facts" }],
+  ["messages -> divergence", { count: 9, reason: "own_changes reuses taken_over's names/target helpers (known cycle), including host/view calls" }],
+  ["names -> divergence", { count: 9, reason: "NamesHost reads divergence's giving-back/log-differs facts through Engine/host until they are Context facts" }],
+  ["names -> presence", { count: 12, reason: "NamesHost reads presence's offline/status facts through Engine/host until they are Context facts" }],
+  ["outbox -> divergence", { count: 2, reason: "OutboxHost reads divergence's log-differs fact through Engine/host until it is a Context fact" }],
   ["outbox -> messages", { count: 1, reason: "sealed sending reuses mentions' rules (known cycle with messages)" }],
-  ["outbox -> presence", { count: 1, reason: "OutboxHost reads presence's offline fact through Engine until it is a Context fact" }],
-  ["requests -> divergence", { count: 5, reason: "unanswered calls taken_over::deleted_by to classify a lost deletion, and host read seams" }],
-  ["requests -> history", { count: 3, reason: "RequestsHost reads/dispatches history's catch-up seam through Engine until effects are returned" }],
-  ["requests -> names", { count: 2, reason: "RequestsHost asks names about renewed keys through Engine until facts/effects replace the seam" }],
-  ["requests -> outbox", { count: 3, reason: "RequestsHost dispatches outbox's sealing/upload work through Engine until effects are returned" }],
-  ["requests -> presence", { count: 1, reason: "RequestsHost dispatches statuses' due work through Engine until effects are returned" }],
-  ["session -> divergence", { count: 12, reason: "SessionHost reads and dispatches divergence's split/failover facts through Engine until facts/effects land" }],
-  ["session -> history", { count: 3, reason: "SessionHost dispatches history's catch-up work through Engine until effects are returned" }],
-  ["session -> names", { count: 1, reason: "SessionHost dispatches names work through Engine until effects are returned" }],
-  ["session -> outbox", { count: 1, reason: "SessionHost dispatches outbox work through Engine until effects are returned" }],
-  ["session -> presence", { count: 1, reason: "SessionHost dispatches presence's statuses work through Engine until effects are returned" }],
-  ["session -> requests", { count: 4, reason: "SessionHost queues and pumps requests through Engine until effects are returned" }],
+  ["outbox -> presence", { count: 2, reason: "OutboxHost reads presence's offline fact through Engine/host until it is a Context fact" }],
+  ["requests -> divergence", { count: 8, reason: "unanswered calls taken_over::deleted_by to classify a lost deletion, and host read seams" }],
+  ["requests -> history", { count: 6, reason: "RequestsHost reads/dispatches history's catch-up seam through Engine/host until effects are returned" }],
+  ["requests -> names", { count: 4, reason: "RequestsHost asks names about renewed keys through Engine/host until facts/effects replace the seam" }],
+  ["requests -> outbox", { count: 6, reason: "RequestsHost dispatches outbox's sealing/upload work through Engine/host until effects are returned" }],
+  ["requests -> presence", { count: 2, reason: "RequestsHost dispatches statuses' due work through Engine/host until effects are returned" }],
+  ["session -> divergence", { count: 22, reason: "SessionHost reads and dispatches divergence's split/failover facts through Engine/host until facts/effects land" }],
+  ["session -> history", { count: 8, reason: "SessionHost dispatches history's catch-up work through Engine/host until effects are returned" }],
+  ["session -> names", { count: 2, reason: "SessionHost dispatches names work through Engine/host until effects are returned" }],
+  ["session -> outbox", { count: 2, reason: "SessionHost dispatches outbox work through Engine/host until effects are returned" }],
+  ["session -> presence", { count: 2, reason: "SessionHost dispatches presence's statuses work through Engine/host until effects are returned" }],
+  ["session -> requests", { count: 24, reason: "SessionHost queues and pumps requests through Engine/host until effects are returned" }],
 ]);
 
 const LAYER_OF = new Map();
@@ -76,7 +79,7 @@ LAYERS.forEach((modules, rank) => {
 });
 
 function productionModules() {
-  const lib = readFileSync(new URL("lib.rs", new URL("../crates/client/src/", import.meta.url)), "utf8");
+  const lib = readFileSync(resolve(SRC, "lib.rs"), "utf8");
   const modules = [];
   const declaration = /((?:^[ \t]*#\[[^\]]*\][ \t]*\r?\n)*)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+([a-z_][a-z0-9_]*)[ \t]*;/gm;
   for (const match of lib.matchAll(declaration)) {
@@ -235,16 +238,31 @@ for (const module of LAYER_OF.keys()) {
 }
 
 const files = filesUnder(SRC);
+/// Submodules declared with `#[cfg(test)] mod name;` are test-only files even
+/// when their name is not `tests.rs`.
+const testOnlyFiles = new Set();
+for (const file of files) {
+  const text = cleanRust(readFileSync(resolve(SRC, file), "utf8"));
+  const parentDir = file === "lib.rs" ? "" : file.endsWith("/mod.rs") ? file.slice(0, -"/mod.rs".length)
+    : file.endsWith(".rs") ? file.slice(0, -".rs".length) : file;
+  for (const match of text.matchAll(/#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+([a-z_][a-z0-9_]*)\s*;/g)) {
+    const base = parentDir ? `${parentDir}/` : "";
+    for (const candidate of [`${base}${match[1]}.rs`, `${base}${match[1]}/mod.rs`]) {
+      if (files.includes(candidate)) testOnlyFiles.add(candidate);
+    }
+  }
+}
 const isProductionFile = (file) => {
   const top = file.includes("/") ? file.slice(0, file.indexOf("/")) : file.replace(/\.rs$/, "");
   if (!known.has(top)) return false;
+  if (testOnlyFiles.has(file)) return false;
   if (file === "tests.rs" || file.endsWith("/tests.rs") || file.includes("/tests/")) return false;
   return true;
 };
 const cleanedByFile = new Map();
 for (const file of files) {
   if (!isProductionFile(file)) continue;
-  cleanedByFile.set(file, stripTestModules(cleanRust(readFileSync(new URL(file, new URL("../crates/client/src/", import.meta.url)), "utf8"))));
+  cleanedByFile.set(file, stripTestModules(cleanRust(readFileSync(resolve(SRC, file), "utf8"))));
 }
 
 /// Method names an `impl Engine` block in each module defines, and those
@@ -263,7 +281,7 @@ function methodsIn(text) {
   }
   return names;
 }
-const libText = stripTestModules(cleanRust(readFileSync(new URL("lib.rs", new URL("../crates/client/src/", import.meta.url)), "utf8")));
+const libText = stripTestModules(cleanRust(readFileSync(resolve(SRC, "lib.rs"), "utf8")));
 for (const name of methodsIn(libText)) libMethods.add(name);
 for (const [file, cleaned] of cleanedByFile) {
   const top = file.includes("/") ? file.slice(0, file.indexOf("/")) : file.replace(/\.rs$/, "");
@@ -271,6 +289,12 @@ for (const [file, cleaned] of cleanedByFile) {
     if (!methodOwner.has(name)) methodOwner.set(name, new Set());
     methodOwner.get(name).add(top);
   }
+}
+/// Engine method names defined in more than one module are ambiguous: a
+/// receiver call cannot be assigned to one owner, so fail rather than skip.
+const duplicateMethods = [];
+for (const [name, owners] of methodOwner) {
+  if (owners.size > 1) duplicateMethods.push(`  Engine::${name} is defined in ${[...owners].sort().join(", ")}`);
 }
 
 /// Code inside `impl Engine` blocks, where `self.method()` reaches Engine.
@@ -307,21 +331,17 @@ for (const [file, cleaned] of cleanedByFile) {
     const climbs = match[1].length / "super::".length;
     if (climbs >= depth) add(match[2], match.index, "super");
   }
-  // Calls to Engine methods owned by another module: hosts reach Engine as
-  // `engine` or `self.0`; code inside `impl Engine` reaches it as `self`.
-  const calls = [];
-  for (const match of cleaned.matchAll(/(?:\bself\.0|\bengine|\bhost\.0)\.([a-z_][a-z0-9_]*)\s*\(/g)) {
-    calls.push([match[1], match.index]);
-  }
-  for (const match of enginesOf(cleaned).matchAll(/\bself\.([a-z_][a-z0-9_]*)\s*\(/g)) {
-    calls.push([match[1], match.index]);
-  }
-  for (const [name, index] of calls) {
+  // Any receiver's method call can reach an Engine method owned by another
+  // module (hosts, helpers, wrappers, or a local binding to Engine). Do not
+  // guess receivers: every `.name(` is checked against the owner map, and a
+  // name with more than one owner fails below instead of being skipped.
+  for (const match of cleaned.matchAll(/\.\s*([a-z_][a-z0-9_]*)\s*\(/g)) {
+    const name = match[1];
     if (libMethods.has(name)) continue;
     const owners = methodOwner.get(name);
     if (!owners || owners.size !== 1) continue;
     const owner = [...owners][0];
-    if (owner !== top) add(owner, index, `Engine::${name}`);
+    if (owner !== top) add(owner, match.index, `Engine::${name}`);
   }
 }
 
@@ -348,7 +368,10 @@ for (const [key, entry] of ALLOWED) {
   }
 }
 
-if (violations.length || stale.length) {
+if (violations.length || stale.length || duplicateMethods.length) {
+  if (duplicateMethods.length) {
+    console.error(`Engine methods defined in more than one module are ambiguous; rename or move one:\n${duplicateMethods.join("\n")}`);
+  }
   if (violations.length) {
     console.error(`Client module references point above their layer:\n${violations.map((v) => `  ${v}`).join("\n")}`);
     console.error("Move the shared piece to the lower module, pass it through the module's host/view, or add a deliberate ALLOWED entry with its reason and pinned count.");

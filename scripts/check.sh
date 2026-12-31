@@ -87,9 +87,11 @@ wasm_bindgen() {
 rust() {
     node scripts/server-dependencies.mjs
     node scripts/crate-dependencies.mjs
+    node scripts/log-no-openmls.mjs
     node scripts/table-writers.mjs
     node scripts/client-module-order.mjs
     node scripts/client-state.mjs
+    node --test scripts/check-scripts.test.mjs
     livekit
     cargo fmt --all -- --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
