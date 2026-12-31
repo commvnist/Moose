@@ -6,6 +6,7 @@ mod commits;
 mod frames;
 mod log;
 mod restore;
+mod sending;
 mod slots;
 use crate::*;
 
