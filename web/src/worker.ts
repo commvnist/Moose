@@ -7,13 +7,11 @@
 // which workers lack.
 
 import { APP } from "./name";
+import { Problem } from "./problem";
 import init, {
   lock_pin_cost,
   lock_pin_secret,
-  attachment_keys,
-  attachment_fetch_len,
   open_community_name,
-  attachment_sealed_len,
   bot_card,
   PasswordLogin,
   PasswordRegistration,
@@ -85,11 +83,9 @@ import init, {
   wrap_for_password,
 } from "./wasm/moose_wasm.js";
 import wasmUrl from "./wasm/moose_wasm_bg.wasm?url";
-import { PutLost, UNOPENABLE, cutToSize, openFile, padFile, paddedSize, putSealed, sealFile } from "./files";
-import { FileSecrets, FileTooLarge, Refused, WrongLength, fetchSealed, letGo } from "./fileRead";
+import { paddedSize } from "./files";
+import { FilesGone, FilesService, TIDY_AFTER_MS, type ArrivedFile, type Upload } from "./worker/files";
 import { cleaned, personName, thingName, visible } from "./clean";
-import { Cleanings } from "./cleaning";
-import { plain } from "./markdown";
 import { createPrivate, keepClosed } from "./privateChannel";
 import { recentOf, remove, type Hands } from "./removal";
 import type {
@@ -119,16 +115,13 @@ import type {
   Former,
   Member,
   Envelope,
-  FileInfo,
   FriendRequest,
   Handover,
   HomeScreen,
   HostState,
   CopyState,
-  FoundMessage,
   Opened,
   Remembered as Desk,
-  SearchReply,
   Spot,
   KeyChange,
   LockPasskey,
@@ -153,26 +146,20 @@ import type {
   ServerTab,
   Span,
   TakenBack,
-  UploadChip,
   View,
   WakeLevel,
 } from "./protocol";
 import {
   conversationChannel,
-  FILES_GONE,
   GROUP_SIZE,
   PROFILE_ABOUT_MAX,
   PROFILE_PICTURE_MAX,
   PROFILE_PICTURE_TYPES,
   PROFILE_STATUS_MAX,
   shownInline,
-  SOUND_TYPES,
-  VIDEO_TYPES,
   REPORTED,
 } from "./protocol";
 import { Sent } from "./changes";
-import { cameraKind, isSong, lookInto, MOST as MOST_CLEANED, plainName, Uncleanable } from "./hidden";
-import { roomFor } from "./pictures";
 import { ForumReading, type Answer as PostsAnswer } from "./forum";
 import { ThreadReading, type ThreadAnswer } from "./thread";
 import { isRow, Reading } from "./reading";
@@ -188,7 +175,7 @@ import { SEALED_PLACEHOLDERS, checkedAs, claimedName, hasUnread, lacksNames, rea
 import { oneLess, replyCounts, takesNaming } from "./threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./vault";
 import { blockedKeys, blockedPeople, entriesOf, learnKeys } from "./blocked";
-import { channelPlace, FOR_GOOD, isMuted, levelIn, nextEnd, threadPlace, type PlaceEntry } from "./levels";
+import { channelPlace, isMuted, nextEnd, threadPlace, type PlaceEntry } from "./levels";
 import { type FriendLink, communityKey, domainOf, friendLink, hostNaming, originOf, parseCommunityKey, parseFriendLink, parseHost, serverName, splitDoor, typedUrl } from "./links";
 import { type Claim, type Compared, type HeldKey, KeyChecks, type Pin } from "./keyChecks";
 import {
@@ -232,11 +219,9 @@ import {
   type Proof,
   type Remote,
   type SearchHit,
-  type SearchPlace,
   type Leaves,
   type ReadMarks,
   type Saved,
-  type SavedNotify,
   type SavedServer,
   type SavedSpace,
   type VerifiedEntry,
@@ -253,7 +238,8 @@ import {
   type HandedOver,
 } from "./store";
 import { legible } from "./legible";
-import { matches, terms, words } from "./search";
+import { SearchService } from "./worker/search";
+import { NoticesService, pushId } from "./worker/notices";
 import { Views } from "./views";
 import { isEmoji, oneLine, type MemberStatus, type Presence, type StatusEntry } from "./status";
 import { Helpers, type HelperEntry } from "./helpers";
@@ -369,25 +355,6 @@ async function hexDigest(bytes: Uint8Array): Promise<string> {
 /// `credentialId` (base64url) names.
 async function passkeyWrapItem(credentialId: string): Promise<string> {
   return `wrap/passkey/${(await hexDigest(unb64(credentialId))).slice(0, 32)}`;
-}
-
-/// An error a person can read, with the server's code when it gave one.
-class Problem extends Error {
-  constructor(
-    message: string,
-    public code?: string,
-    public status?: number,
-    /// With `SPACE_MOVED`: the server and space the community moved to, the
-    /// space in digits: it may be past what a number holds exactly.
-    public movedTo?: { domain: string; space: string },
-  ) {
-    super(message);
-  }
-
-  /// Of a request refused for its rate: the seconds to wait, where said.
-  wait?: number;
-  /// With `KEYS_DIFFER`: the key it is said of, hex.
-  identity?: string;
 }
 
 /// Whose tries to move here are kept (moveTries.ts), by the identity's document.
@@ -1937,7 +1904,7 @@ async function setLock(request: Extract<Request, { op: "lockSet" }>) {
     lockFailure(error, proof);
   }
   unlockedBy = null;
-  wakeAll();
+  notices.wakeAll();
   // Other tabs reload, so none keeps offering what this one changed.
   lockChannel.postMessage(firstLock && (pin || passkey) ? "locked" : "changed");
 }
@@ -1958,7 +1925,7 @@ async function setFinger({ current, finger }: Extract<Request, { op: "lockFinger
   await at
     .relock(proof, { ...at.asIs(), finger: way }, keptForLock(), at.isRemote() ? homeLock() : null, homeLock())
     .catch((error: unknown) => lockFailure(error, proof));
-  wakeAll();
+  notices.wakeAll();
   lockChannel.postMessage("changed");
 }
 
@@ -2023,7 +1990,7 @@ async function setKept({ current, pin, asks, remote: wanted }: Extract<Request, 
     .relock(proof, next, keptForLock(), remote ? homeLock() : null, homeLock(), seal)
     .catch((error: unknown) => lockFailure(error, proof));
   accountProof = null;
-  wakeAll();
+  notices.wakeAll();
   lockChannel.postMessage("changed");
 }
 
@@ -2058,7 +2025,7 @@ async function stopSystem(current: { pin: string } | undefined) {
     .relock(proof, next, keptForLock(), at.isRemote() ? homeLock() : null, homeLock(), null)
     .catch((error: unknown) => lockFailure(error, proof));
   noteOwnKey(null);
-  wakeAll();
+  notices.wakeAll();
   lockChannel.postMessage("changed");
   void tendKey();
 }
@@ -2533,7 +2500,7 @@ function tabs(): ServerTab[] {
       connection: c.screen.connection,
       unread: b.count > 0 && (atHome || c.host !== active),
       mentions: b.mentions,
-      heard: levelOf(c.host, false) !== "none",
+      heard: notices.levelOf(c.host, false) !== "none",
       home: c.host === saved!.home,
       member: !c.halted && !c.joining && c.screen.view?.member === true,
       confirmed: c.inSince > 0 && !c.joining && c.screen.view?.member === true,
@@ -2840,7 +2807,7 @@ function pushNow() {
     changing: !!c && changesWaiting(c) > 0,
     host: active,
     servers,
-    uploads: uploadsFor(active),
+    uploads: fileSvc.uploadsFor(active),
     goneThread: c ? goneThread(c) : null,
     inviteLink: standing && namesRoot(standing) ? linkFor(withNames(standing, screen.view)) : null,
     ...(shutOut(c?.community?.host ?? active) ? { shutOut: new ShutOut(c?.community?.host ?? active, ownsIt(screen.view)).message } : {}),
@@ -2870,9 +2837,9 @@ function pushNow() {
     atHome: atHome || !(saved?.servers[active] || waiting.has(active)),
     home,
     status: saved && statuses.own(),
-    notify: saved?.notify ? { ...saved.notify, refused: refusedNames() } : null,
+    notify: saved?.notify ? { ...saved.notify, refused: notices.refusedNames() } : null,
     contacts: contacts(),
-    places: placeChoices(),
+    places: notices.placeChoices(),
     strict: strictOf(saved?.strict),
     blocked: {
       keys: [...blocked()],
@@ -3711,11 +3678,11 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         follow(event.old, event.new, memberName(screen.view, event.old, event.new));
         break;
       case "signedIn":
-        setTimeout(uploadWaiting, 0, c.host);
+        setTimeout(() => fileSvc.uploadWaiting(c.host), 0);
         if (!elsewhere && c.session) statuses.signedIn(c.session);
         void heardDoor(elsewhere ? c.community!.host : c.host, elsewhere ? c.community!.session : c.session);
         // Only signing in here, the community's wake is for the other server.
-        if (elsewhere || !c.community) wakeAgain(c.community ?? c);
+        if (elsewhere || !c.community) notices.wakeAgain(c.community ?? c);
         if (event.member) {
           delete kept?.banned;
           // A leave on its way when the connection was lost never landed, and
@@ -3817,7 +3784,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         break;
       }
       case "wakeRefused":
-        wakeFailed(c.host, c.community ?? c, false, event.again);
+        notices.wakeFailed(c.host, c.community ?? c, false, event.again);
         changed = true;
         break;
       case "spaceRefused":
@@ -3870,7 +3837,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
         break;
       case "uploadReady":
       case "uploadRefused":
-        uploadAnswered(c.host, event);
+        fileSvc.uploadAnswered(c.host, event);
         break;
       case "message":
         {
@@ -4025,7 +3992,7 @@ function handle(c: Conn, events: EngineEvent[], elsewhere = false) {
   // A leave the server refused: a later removal is someone else's doing.
   if (!screen.view.removed && events.some((e) => e.type === "failed" && e.channel === null)) c.leaving = false;
   if (c.community) c.community.screen.view = screen.view;
-  wakeDue(c.host, c.community ?? c, false);
+  notices.wakeDue(c.host, c.community ?? c, false);
   showKept(c.host, c);
   sweepOnceKnown(c.host, c);
   // One followed elsewhere has that server's clock.
@@ -4243,7 +4210,7 @@ const beforeJumps = new WeakMap<object, Map<number, Promise<Map<string, KeptMess
 /// back only in what is kept.
 function arrived(where: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, m: KeptMessage, conversation: boolean) {
   const notify = () => {
-    if (!m.reaction && !m.edit) notifyOf(where, k, m, conversation);
+    if (!m.reaction && !m.edit) notices.notifyOf(where, k, m, conversation);
   };
   const place = placeOf(where, k);
   const { messages } = k.screen;
@@ -4287,11 +4254,11 @@ function moveThread(where: string, channel: number, from: number, to: number) {
   const [old, now] = [from, to].map((id) => threadPlace(where, channel, id));
   if (saved?.inThreads?.includes(old)) saved.inThreads = [...new Set(saved.inThreads.map((place) => (place === old ? now : place)))];
   threadStarters.delete(old);
-  const chosen = placesNow().get(old);
+  const chosen = notices.placesNow().get(old);
   if (!saved || !chosen) return;
   let list = JSON.stringify(saved.places);
   const { level = null, until = null } = chosen;
-  if (!placesNow().has(now)) list = mark_entry(list, "place", now, true, Date.now(), JSON.stringify({ level, until }));
+  if (!notices.placesNow().has(now)) list = mark_entry(list, "place", now, true, Date.now(), JSON.stringify({ level, until }));
   list = mark_entry(list, "place", old, false, Date.now(), JSON.stringify({ level: null, until: null }));
   saved.places = JSON.parse(list) as PlaceEntry[];
   void syncVault("places");
@@ -4315,7 +4282,7 @@ function addMessage(
   const files = sent && outgoing.get(sent.key)?.files;
   m.attachments.forEach((a, index) => {
     const its = files?.[index];
-    fileSecrets.set(where, m.channel, m.id, index, {
+    fileSvc.setSecret(where, m.channel, m.id, index, {
       blob: a.blob,
       readSecret: a.readSecret,
       key: a.key,
@@ -4341,7 +4308,7 @@ function addMessage(
     keepOnce(where, m.channel, old.id);
     moveThread(where, m.channel, old.id, now.id);
     if (screen.loaded?.[m.channel]) screen.loaded[m.channel] = screen.loaded[m.channel].filter((x) => x.id !== old.id);
-    old.attachments.forEach((_, index) => fileSecrets.delete(where, m.channel, old.id, index));
+    old.attachments.forEach((_, index) => fileSvc.dropSecret(where, m.channel, old.id, index));
     forgotten(screen.messages, m.channel, old.id);
     if (now === other) {
       change(list, now.id, taken);
@@ -4385,7 +4352,7 @@ function addMessage(
     ...(m.firstSentAt ? { firstSentAt: m.firstSentAt } : {}),
     serverTime: m.serverTime,
     text: m.text,
-    attachments: m.attachments.map(shownFile),
+    attachments: m.attachments.map((a) => fileSvc.shownFile(a)),
     ...(m.invalidState ? { invalidState: true } : {}),
     ...placement(m),
     ...rich(m),
@@ -4550,7 +4517,7 @@ function showBeside(where: string, screen: Pick<Screen, "loaded">, m: KeptMessag
   const extra = (screen.loaded[m.channel] ??= []);
   if (extra.some((x) => x.id === m.id)) return false;
   m.attachments.forEach((a, index) =>
-    fileSecrets.set(where, m.channel, m.id, index, {
+    fileSvc.setSecret(where, m.channel, m.id, index, {
       blob: a.blob,
       readSecret: a.readSecret,
       key: a.key,
@@ -4559,7 +4526,7 @@ function showBeside(where: string, screen: Pick<Screen, "loaded">, m: KeptMessag
       paddedSize: a.paddedSize ?? 0,
     }),
   );
-  extra.push({ ...m, ...(m.title ? { title: legible(m.title) } : {}), attachments: m.attachments.map(shownFile) });
+  extra.push({ ...m, ...(m.title ? { title: legible(m.title) } : {}), attachments: m.attachments.map((a) => fileSvc.shownFile(a)) });
   return true;
 }
 
@@ -4755,11 +4722,7 @@ function takesNumber(where: string, k: Keeper & { screen: { loaded?: Screen["loa
   if (fresh.has(m.id)) return false;
   const same = (x: ChatMessage) => m.ref !== undefined && x.ref === m.ref && x.sender === m.sender;
   const move = (x: ChatMessage, to: number | null) => {
-    x.attachments.forEach((_, index) => {
-      const secret = fileSecrets.get(where, channel, x.id, index);
-      if (secret && to !== null) fileSecrets.set(where, channel, to, index, secret);
-      fileSecrets.delete(where, channel, x.id, index);
-    });
+    x.attachments.forEach((_, index) => fileSvc.moveSecret(where, channel, x.id, to, index));
     forgotten(k.screen.messages, channel, x.id);
     // By number, it would take the person to the other.
     if (Number.isInteger(x.id)) postMessage({ type: "unnotify", place: where, message: x.id } satisfies Push);
@@ -4898,7 +4861,7 @@ async function settleChannel(where: string, k: Keeper & { screen: { loaded?: Scr
     if (!lists || !list) continue;
     lists[channel] = list.filter((m) => {
       if (to === null || fresh.has(m.id) || (Number.isInteger(m.id) && m.id <= to)) return true;
-      m.attachments.forEach((_, index) => fileSecrets.delete(where, channel, m.id, index));
+      m.attachments.forEach((_, index) => fileSvc.dropSecret(where, channel, m.id, index));
       if (Number.isInteger(m.id)) postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
       return false;
     });
@@ -4949,7 +4912,7 @@ function forgetThreads(where: string, channel: number, went: (id: number) => boo
   };
   if (saved!.inThreads) saved!.inThreads = saved!.inThreads.filter((place) => !its(place));
   for (const place of [...threadStarters.keys()]) if (its(place)) threadStarters.delete(place);
-  const chosen = [...placesNow().values()].filter((e) => its(e.place) && e.addedAt < until);
+  const chosen = [...notices.placesNow().values()].filter((e) => its(e.place) && e.addedAt < until);
   if (chosen.length === 0) return;
   let list = JSON.stringify(saved!.places);
   for (const { place } of chosen) list = mark_entry(list, "place", place, false, Date.now(), JSON.stringify({ level: null, until: null }));
@@ -5064,7 +5027,7 @@ function received(
     ...(event.commandFor ? { commandFor: event.commandFor } : {}),
     ...(event.call && isNote(where, event, event.call) ? { call: event.call } : {}),
     attachments: event.attachments.map((a) => ({
-      ...shownFile(a),
+      ...fileSvc.shownFile(a),
       readSecret: a.readSecret,
       key: a.key,
       paddedSize: a.paddedSize ?? 0,
@@ -5247,7 +5210,7 @@ function empty(where: string, k: Emptying, channel: number, id: number, sender: 
     told = true;
     remember(what, key);
     for (const m of found) {
-      m.attachments.forEach((_, index) => fileSecrets.delete(where, channel, m.id, index));
+      m.attachments.forEach((_, index) => fileSvc.dropSecret(where, channel, m.id, index));
       postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
       forgotten(k.screen.messages, channel, m.id);
       const root = m.thread && !m.deleted ? list.findIndex((x) => numberOf(x) === m.thread!.id && x.hash === m.thread!.hash) : -1;
@@ -5651,7 +5614,7 @@ function keepAgain(where: string, k: Keeper, channel: number, id: number) {
   // Of one that disappeared more may be kept than is shown.
   if (!m || !place || m.disappeared) return;
   const attachments = m.attachments.flatMap((a, index) => {
-    const secret = fileSecrets.get(where, channel, id, index);
+    const secret = fileSvc.getSecret(where, channel, id, index);
     return secret ? [{ ...a, readSecret: secret.readSecret, key: secret.key, paddedSize: secret.paddedSize ?? 0 }] : [];
   });
   const { sentKey: _, saving: _s, unsaved: _u, ...kept } = m;
@@ -6184,7 +6147,7 @@ function sweepShown(where: string, k: Sweeping, until: number, hidden: number): 
       const { gone, emptied: places } = sweep(list, hidden);
       for (const m of list) {
         if (!gone.has(m.id) && !places.has(m.id)) continue;
-        m.attachments.forEach((_, index) => fileSecrets.delete(where, channel, m.id, index));
+        m.attachments.forEach((_, index) => fileSvc.dropSecret(where, channel, m.id, index));
         forgotten(k.screen.messages, channel, m.id);
         if (m.reaction || m.edit) continue;
         postMessage({ type: "unnotify", place: where, message: m.id } satisfies Push);
@@ -6226,97 +6189,35 @@ function wentFromDisk(where: string, k: Sweeping, { root, channel, gone, left }:
 
 setInterval(sweepIfTime, SWEEP_LOOK_MS);
 
-/// One place's part in a search: what of it may be shown, and by which
-/// names.
-function searchable(where: string, conversation: boolean) {
-  const k = conversation ? findSpace(where) : conns.get(where);
-  const place = k ? placeOf(where, k) : null;
-  const view = k?.screen.view ?? null;
-  const own = conversation ? conversationChannel(view) : null;
-  const shown = conversation
-    ? own ? [own] : []
-    : (view?.community?.channels ?? []).filter((c) => c.kind === "text" && c.canView);
-  if (!k || !place || shown.length === 0) return null;
-  // What automod hides is found only by those who may show it.
-  const moderated = new Set(shown.filter((c) => c.canManageMessages).map((c) => c.id));
-  const session = sessionIn(k);
-  // Gone from view already, and found again only if the server refuses.
-  const queued = JSON.parse(session?.deletions_queued() || "[]") as [number, number][];
-  const deleting = new Set(queued.map(([channel, id]) => `${channel}:${id}`));
-  const byLog = deletedByLog(where, session);
-  const entry = conversation ? saved?.conversations.find((e) => e.conversation === where) : undefined;
-  const channels = shown.map((c) => c.id);
-  return {
-    places: [place, ...sidesOf(where, k, null, place)].map((at): SearchPlace => ({ ...at, channels })),
-    /// One's own messages on screen here that the server hasn't taken
-    /// yet, by the same words as kept ones (store.ts `messageWords`),
-    /// newest first.
-    pending: (wanted: string[]): SearchHit[] =>
-      k.screen.pending
-        .filter((p) => channels.includes(p.channel) && matches(wanted, [plain(p.text), ...p.files.map((f) => f.name)].flatMap(words)))
-        .map((p) => ({
-          where,
-          channel: p.channel,
-          id: 0,
-          sender: view?.me ?? "",
-          serverTime: p.at,
-          text: p.text,
-          title: p.title ?? "",
-          files: p.files.map((f) => f.name),
-          pending: { key: p.key, failed: p.failed },
-        }))
-        .reverse(),
-    shows: (h: SearchHit, m: KeptMessage) =>
-      numbered(k, h, m) &&
-      !deleting.has(`${h.channel}:${h.id}`) &&
-      !wentAs(k, byLog, m.channel, m.id, m) &&
-      !isGivenAgain(k, m) &&
-      (moderated.has(h.channel) || !session?.held(h.sender, h.channel, h.title, h.text)),
-    named: (h: SearchHit): FoundMessage => {
-      const member = view?.community?.members.find((m) => m.id === h.sender);
-      return {
-        ...h,
-        conversation,
-        place: entry ? title(entry, findSpace(where)) : (view?.community?.name ?? serverName(where)),
-        channelName: conversation ? null : (shown.find((c) => c.id === h.channel)?.name ?? null),
-        name: member ? shownName(member) : ((conversation && peopleOf(where)[h.sender]?.name) || nameOf(session, h.sender) || "Someone"),
-        relayed: relayedAs(view, h),
-      };
-    },
-  };
-}
-
-/// Searches what this device kept of `where`'s current session, a
-/// community's or a conversation's, or of all of this account's.
-async function search(where: string, conversation: boolean, everywhere: boolean, query: string, limit: number): Promise<SearchReply | null> {
-  if (!history || !saved) return null;
-  const all = everywhere
-    ? [
-        ...Object.keys(saved.servers).map((host) => [host, false] as const),
-        // One with someone blocked is hidden, so nothing in it is found.
-        ...saved.conversations.filter((e) => !blockedIn(e)).map((e) => [e.conversation, true] as const),
-      ]
-    : [[where, conversation] as const];
-  const parts = new Map(all.flatMap(([key, isOne]) => {
-    const part = searchable(key, isOne);
-    return part ? [[key, part] as const] : [];
-  }));
-  const places = [...parts.values()].flatMap((p) => p.places);
-  // One's own messages still on their way are shown, so they are found
-  // too, ahead of what is kept.
-  const wanted = terms(query);
-  const own = () => [...parts.values()].flatMap((p) => p.pending(wanted));
-  const [result, since] = await Promise.all([
-    history.search(places, query, limit, (h, m) => !blocked().has(h.sender) && parts.get(h.where)!.shows(h, m), own),
-    history.oldest(places),
-  ]);
-  return {
-    ...result,
-    hits: result.hits.map((h) => parts.get(h.where)!.named(h)),
-    since,
-    others: devices(saved).some((d) => !d.current),
-  };
-}
+/// The search service: which kept places may be searched and what each
+/// match may show. Its query matches the kept-message index store.ts holds.
+const searchSvc = new SearchService({
+  keeper: (where, conversation) => conversation ? findSpace(where) : conns.get(where),
+  view: (k) => (k as Keeper).screen.view,
+  pending: (k) => (k as Keeper).screen.pending,
+  session: (k) => sessionIn(k as Keeper),
+  placeOf: (where, k) => placeOf(where, k as Keeper),
+  sidesOf: (where, k, channel, place) => sidesOf(where, k as Keeper, channel, place),
+  numbered: (k, h, m) => numbered(k as Keeper, h, m),
+  wentAs: (k, byLog, channel, id, m) => wentAs(k as Keeper, byLog, channel, id, m),
+  isGivenAgain: (k, m) => isGivenAgain(k as Keeper, m),
+  deletedByLog: (where, session) => deletedByLog(where, session),
+  conversation: (where) => saved?.conversations.find((e) => e.conversation === where),
+  conversationTitle: (where) => {
+    const entry = saved?.conversations.find((e) => e.conversation === where);
+    return entry ? title(entry, findSpace(where)) : serverName(where);
+  },
+  placeName: (where) => serverName(where),
+  peopleOf: (where) => peopleOf(where),
+  nameOf: (session, id) => nameOf(session, id),
+  shownName: (member) => shownName(member),
+  relayedAs: (view, h) => relayedAs(view, h),
+  history: () => history,
+  saved: () => saved,
+  blockedIn: (entry) => blockedIn(entry),
+  blocked,
+  others: () => !!saved && devices(saved).some((d) => !d.current),
+});
 
 function newConn(host: string, into = conns, key = host): Conn {
   const c: Conn = {
@@ -7367,7 +7268,7 @@ function forgetKept(place: string) {
     // ended the place.
     if (x.pending.failed || x.pending.waits) leaveWords(place, x.pending);
     queued.delete(key);
-    filesOf(key).forEach(dropUpload);
+    fileSvc.dropFor(key);
     unsent.delete(key);
   }
   for (const [id, x] of owed) if (x.place === place) owed.delete(id);
@@ -7511,12 +7412,12 @@ function badges(place: string, k: Keeper): { channels: Record<number, Badge>; co
   const session = k.screen.view?.community ? sessionIn(k) : null;
   const now = Date.now();
   // A conversation's own mute is shown on its row (`conversationBadge`).
-  const all = conns.has(place) && isMuted(placesNow().get(place), now);
+  const all = conns.has(place) && isMuted(notices.placesNow().get(place), now);
   for (const [key, list] of Object.entries(k.screen.messages)) {
     const channel = Number(key);
     const last = marks.channels[channel];
     const anew = unsettledIn(place, k, channel);
-    const muted = all || isMuted(placesNow().get(channelPlace(place, channel)), now);
+    const muted = all || isMuted(notices.placesNow().get(channelPlace(place, channel)), now);
     if (session) {
       list.forEach((m, i) => {
         if (m.mention !== undefined) return;
@@ -7552,23 +7453,49 @@ function conversationBadge(
   key: string,
   space: Space | null,
 ): Pick<HomeScreen["conversations"][number], "unread" | "count" | "mentions" | "muted" | "heard"> {
-  const muted = isMuted(placesNow().get(key), Date.now());
+  const muted = isMuted(notices.placesNow().get(key), Date.now());
   if (!space) return { unread: false, count: 0, mentions: 0, muted, heard: false };
   const b = badges(key, space);
   const unread = b.count > 0 && !(atHome && selected === key);
-  return { unread, count: b.count, mentions: b.mentions, muted, heard: !muted && levelOf(key, true) === "all" };
+  return { unread, count: b.count, mentions: b.mentions, muted, heard: !muted && notices.levelOf(key, true) === "all" };
 }
 
 // -- Notifications ---------------------------------------------------------------
 
-/// Messages older than this when they arrive (history after a time
-/// offline) notify nothing while the app runs: a push told of them.
-const NOTIFY_FRESH_SECONDS = 120;
-
-function notifySettings(): SavedNotify | null {
-  if (!saved) return null;
-  return (saved.notify ??= { on: false, text: true, levels: {}, push: null, tokens: {} });
-}
+/// The notices service: place levels, unread/mention sources, push wakes and
+/// the names a push shows. Its state lives in the service, not in this router.
+const notices = new NoticesService({
+  saved: () => saved,
+  store: () => store,
+  strict: (choice) => strict(choice),
+  dnd: () => statuses.isDnd(),
+  blocked,
+  serverNow: (k) => serverNow(k as Keeper),
+  sessionIn: (k) => sessionIn(k as Keeper),
+  follows: (place, k, channel, root) => follows(place, k as Keeper & { screen: { loaded?: Screen["loaded"] } }, channel, root),
+  threadStarter: (place, k, channel, root) => threadStarter(place, k as Keeper, channel, root),
+  hasThreadStarter: (key) => threadStarters.has(key),
+  startingThread: (key) => threadStarters.has(key) && threadStarters.get(key) === undefined,
+  wroteIn,
+  formerOf: (k, id) => formerOf(k as Keeper, id),
+  formerly: <T extends Former>(who: T) => formerly(who),
+  relayedAs: (view, m) => relayedAs(view, m),
+  conversationTitle: (where) => {
+    const entry = saved?.conversations.find((e) => e.conversation === where);
+    return entry ? title(entry, findSpace(where)) : null;
+  },
+  connName: (where) => conns.get(where)?.screen.view?.community?.name,
+  serverName,
+  shownName: (who) => shownName(who),
+  blockedIn: (entry) => blockedIn(entry),
+  allConns: () => allConns(),
+  after: (c) => after(c as unknown as Conn),
+  afterSpace: (c, s) => afterSpace(c as unknown as Conn, s as unknown as Space),
+  persist,
+  authed,
+  changePushNames,
+  post: (message) => postMessage(message as Push),
+});
 
 /// Who `id` was in `k`, as last known, where they aren't a member now.
 function formerOf(k: Keeper, id: string): Former | undefined {
@@ -7600,33 +7527,6 @@ function nameFormer(c: Conn) {
   }
   const former = missing.size > 0 ? (JSON.parse(engine.former(JSON.stringify([...missing]))) as Screen["former"]) : {};
   c.screen.former = Object.fromEntries(Object.entries(former).map(([id, who]) => [id, formerly(who)]));
-}
-
-/// What notifies at `place` as a whole: what was chosen for it, else every
-/// message of a conversation, and mentions in a community. Nothing of one
-/// muted for good, or with someone blocked.
-function levelOf(place: string, conversation: boolean): WakeLevel {
-  const own = placesNow().get(place);
-  if (own?.until === FOR_GOOD) return "none";
-  if (!conversation) return own?.level ?? saved?.notify?.levels[place] ?? "mentions";
-  const entry = saved?.conversations.find((e) => e.conversation === place);
-  return entry && blockedIn(entry) ? "none" : (own?.level ?? "all");
-}
-
-/// Every choice that stands, by place: the same map until one changes.
-let placesKept: { list: PlaceEntry[] | undefined; map: Map<string, PlaceEntry> } = { list: undefined, map: new Map() };
-
-function placesNow(): Map<string, PlaceEntry> {
-  const list = saved?.places;
-  if (placesKept.list !== list) placesKept = { list, map: new Map(present(list ?? []).map((e) => [e.place, e])) };
-  return placesKept.map;
-}
-
-function placeChoices(): Screen["places"] {
-  const now = Date.now();
-  return Object.fromEntries(
-    [...placesNow().values()].map((e) => [e.place, { level: e.level ?? null, muted: isMuted(e, now) ? e.until! : null }]),
-  );
 }
 
 /// Every engine, as the account's status goes to it.
@@ -7702,15 +7602,15 @@ let muteEnds: ReturnType<typeof setTimeout> | undefined;
 /// wakes they ask for.
 function placesChanged() {
   clearTimeout(muteEnds);
-  const end = nextEnd([...placesNow().values()], Date.now());
+  const end = nextEnd([...notices.placesNow().values()], Date.now());
   if (end !== null) muteEnds = setTimeout(placesChanged, Math.min(end - Date.now() + 50, 2 ** 31 - 1));
-  wakeAll();
+  notices.wakeAll();
   push();
 }
 
 async function choosePlace(place: string, change: Pick<PlaceEntry, "level" | "until">) {
   if (!saved) throw new Problem("Make an account first.");
-  const before = placesNow().get(place);
+  const before = notices.placesNow().get(place);
   const level = change.level === undefined ? (before?.level ?? null) : change.level;
   const until = change.until === undefined ? (before?.until ?? null) : change.until;
   saved.places = JSON.parse(
@@ -7754,7 +7654,7 @@ function strictChanged(before: Strict) {
     void changePushNames((names) => (now.hidePush ? names.put({ id: "plain" }) : names.delete("plain"))).catch((error: unknown) =>
       console.error("moose: what push notifications show wasn't changed:", error),
     );
-    wakeAll();
+    notices.wakeAll();
   }
   if (now.password90 !== before.password90) void signInsHere.tend().catch(() => undefined);
   if (now.ownerAway !== before.ownerAway) {
@@ -7788,7 +7688,7 @@ const threadStarters = new Map<string, string | null | undefined>();
 function follows(place: string, k: Keeper & { screen: { loaded?: Screen["loaded"] } }, channel: number, root: ThreadRef): boolean {
   const me = k.screen.view?.me;
   const key = threadPlace(place, channel, root.id);
-  const chosen = placesNow().get(key)?.level;
+  const chosen = notices.placesNow().get(key)?.level;
   if (chosen) return chosen !== "none";
   if (saved?.inThreads?.includes(key)) return true;
   const loaded = [...(k.screen.messages[channel] ?? []), ...(k.screen.loaded?.[channel] ?? [])];
@@ -7821,241 +7721,81 @@ function relayedAs(view: View | null, m: Pick<ChatMessage, "webhook" | "webhookG
   return view?.community?.webhooks.find((w) => w.id === m.webhook)?.name ?? "A webhook that was removed";
 }
 
-/// Asks the page to show a notification for message `m` at `place`, when
-/// notifications are on, the message is new and from someone else, and
-/// the place's level asks for it (`levelOf`). A message automod holds back,
-/// or from someone blocked, notifies no one: it shows hidden. The page
-/// shows it only while it isn't looked at.
-function notifyOf(place: string, k: Keeper, m: KeptMessage, conversation: boolean) {
-  const notify = saved?.notify;
-  const view = k.screen.view;
-  if (view && m.sender === view.me && m.thread) wroteIn(place, m);
-  if (statuses.isDnd()) return;
-  if (!notify?.on || !view || m.sender === view.me || m.held || blocked().has(m.sender)) return;
-  if (serverNow(k) - m.serverTime > NOTIFY_FRESH_SECONDS) return;
-  const level = levelIn((p) => placesNow().get(p), place, m.channel, levelOf(place, conversation), Date.now());
-  if (level === "none") return;
-  const mention = sessionIn(k)?.mentions_me(m.channel, m.sender, m.text, Date.now()) ?? false;
-  const answer = !mention && !!m.thread && follows(place, k, m.channel, m.thread);
-  if (!mention && !answer && m.thread) {
-    const key = threadPlace(place, m.channel, m.thread.id);
-    // Turned off in this thread, its replies notify of nothing more.
-    if (placesNow().get(key)?.level === "none") return;
-    if (threadStarters.has(key) && threadStarters.get(key) === undefined) {
-      void threadStarter(place, k, m.channel, m.thread).then(() => notifyOf(place, k, m, conversation));
-      return;
-    }
-  }
-  if (level === "mentions" && !mention && !answer) return;
-  if (strict("hidePush")) {
-    postMessage({ type: "notify", title: APP, body: "Something new arrived.", tag: place, place, conversation, message: m.id });
-    return;
-  }
-  const community = view.community;
-  const members = new Map((community?.members ?? []).map((x) => [x.id, x]));
-  const who = members.get(m.sender) ?? formerOf(k, m.sender);
-  const sender = relayedAs(view, m) ?? (who ? shownName(formerly(who)) : "Someone");
-  let heading: string;
-  if (conversation) {
-    const entry = saved?.conversations.find((e) => e.conversation === place);
-    const name = entry ? title(entry, findSpace(place)) : sender;
-    heading = name === sender ? sender : `${sender} in ${name}`;
-  } else {
-    const channel = community?.channels.find((c) => c.id === m.channel)?.name ?? "a channel";
-    heading = `${sender} in #${channel} (${community?.name ?? serverName(place)})`;
-  }
-  const roles = new Map((community?.roles ?? []).map((r) => [r.id, r]));
-  // As it reads, without marks and with spoilers kept hidden.
-  const text = plain(m.text, true)
-    .replace(/<@&(\d+)>/g, (_, id: string) => `@${roles.get(Number(id))?.name ?? "role"}`)
-    .replace(/<@([0-9a-f]{64})>/g, (_, id: string) => {
-      const x = members.get(id) ?? formerOf(k, id);
-      return `@${x ? shownName(formerly(x)) : "someone"}`;
-    });
-  const files = m.attachments.length;
-  // Nothing takes a notification back once the system has ended the app, so
-  // what is to disappear isn't shown in one.
-  const body = !notify.text || m.disappearsAfter
-    ? mention
-      ? "Mentioned you"
-      : answer
-        ? "Answered in a thread"
-        : "New message"
-    : text.slice(0, 200) || (files ? `Sent ${files === 1 ? "a file" : `${files} files`}` : "New message");
-  postMessage({ type: "notify", title: heading, body, tag: place, place, conversation, message: m.id });
-}
-
-/// Asks for the wake of `place` as soon as its server would grant one: at
-/// the sign-in, or when the log lists this device, after a join, a founding
-/// or a link. Keeps the place's name up to date from then on.
-function wakeDue(place: string, k: Keeper, conversation: boolean) {
-  const named = k.wakeName !== undefined && k.wakeName !== wakeNameOf(place, k, conversation);
-  // Once the events at hand are dealt with, as it goes through the session.
-  if (k.wakeAsked === "due" || named) queueMicrotask(() => void wake(place, k, conversation));
-}
-
-/// Signed in: the wake is to be asked for.
-function wakeAgain(k: Keeper) {
-  k.wakeAsked = "due";
-  k.wakeTries = 0;
-}
-
-/// The server of `place` refused this device's wake: for good, or `again`,
-/// as a move there hasn't landed yet, which takes seconds. Then it is asked
-/// again after 1 s, 2 s and so on, for about two minutes.
-function wakeFailed(place: string, k: Keeper, conversation: boolean, again: boolean) {
-  k.wakeAsked = "failed";
-  const tries = (k.wakeTries = (k.wakeTries ?? 0) + 1);
-  if (!again || tries > WAKE_TRIES) {
-    wakeRefused.add(place);
-    return;
-  }
-  setTimeout(
-    () => {
-      if (k.wakeAsked === "failed") void wake(place, k, conversation);
-    },
-    1000 * 2 ** (tries - 1),
-  );
-}
-
-const WAKE_TRIES = 7;
-
-/// Gives the server of `place` (a community's host or a conversation's
-/// key) this device's wake at its level, once push is on; with
-/// notifications off or the level "none", takes it away. Asks once per
-/// sign-in and level. A token is made once per place and kept, so a
-/// reconnection renews the same one.
-async function wake(place: string, k: Keeper, conversation: boolean) {
-  const notify = saved?.notify;
-  const session = k.session;
-  if (!notify || !saved?.token || !session?.lists_this_device()) return;
-  const level = !notify.on || !notify.push?.on ? "none" : levelOf(place, conversation);
-  const asks = k.wakeAsked !== undefined && k.wakeAsked !== level;
-  if (asks) k.wakeAsked = level;
-  if (level === "none") {
-    wakeRefused.delete(place);
-    if (!asks || !notify.tokens[place]) return;
-    session.set_wake("", "none", Date.now());
-  } else {
-    if (!notify.tokens[place]) {
-      // The first to ask makes the token.
-      if (!asks) return;
-      const r = await authed(saved.token, "POST", "/v1/push/tokens").catch(() => null);
-      if (!r?.ok) {
-        if (k.wakeAsked === level) k.wakeAsked = "failed";
-        return;
-      }
-      const made = (await r.json()) as { id: string; token: string };
-      notify.tokens[place] ??= made.token;
-      void persist();
-    }
-    // The account or the place went meanwhile, and what names it with it.
-    if (!saved || !notify.tokens[place]) return;
-    const token = notify.tokens[place];
-    await nameToken(token, place, k, conversation);
-    if (!asks || k.session !== session || k.wakeAsked !== level) return;
-    // The notice shows only the latest answer.
-    wakeRefused.delete(place);
-    session.set_wake(token, level, Date.now());
-  }
-  const c = allConns().find((c) => c === k);
-  if (c) after(c);
-  for (const at of allConns()) for (const s of [...at.spaces.values()]) if (s === k) afterSpace(at, s);
-}
-
-/// What a push from `place` calls it.
-function wakeNameOf(place: string, k: Keeper, conversation: boolean): string {
-  if (!conversation) return k.screen.view?.community?.name ?? serverName(place);
-  const entry = saved?.conversations.find((e) => e.conversation === place);
-  return entry ? title(entry, findSpace(place)) : "a conversation";
-}
-
-/// What a push calls the place `token` is for.
-const pushId = (token: string) => b64(unb64(token).slice(0, 8));
-
-/// What a push with `token`'s id shows: the place's name, kept where the
-/// service worker reads it (it has no other way to know). Where the person
-/// hides what notifications say, or the app is locked and message text is
-/// off, no name is kept, so a locked phone shows none.
-async function nameToken(token: string, place: string, k: Keeper, conversation: boolean) {
-  const name = (k.wakeName = wakeNameOf(place, k, conversation));
-  const hidden = hidesNames();
-  const id = pushId(token);
-  // While a mute lasts, the service worker shows its pushes without a sound.
-  const until = placesNow().get(place)?.until ?? null;
-  await changePushNames((names) => names.put({ id, name: hidden ? null : name, place, conversation, until })).catch(() => {});
-}
-
-/// Whether the account shares a community or a group with the person `hex`, as
-/// far as this device knows. A request of anyone else stays with the home,
-/// unseen, while strangers may not ask: it shows once they may, or once they
-/// are met.
-function isMet(hex: string): boolean {
-  const views = allConns().flatMap((c) => [c.screen.view, ...[...c.spaces.values()].map((s) => s.screen.view)]);
-  return views.some((v) => v?.member && v.community?.members.some((m) => !m.former && (m.identity === hex || m.id === hex)));
-}
-
-/// Whether no name may be kept for the service worker.
-const hidesNames = () => strict("hidePush") || (!!store?.isLockSet() && !saved?.notify?.text);
-
-/// Takes the names out of what is kept for the service worker, also of places
-/// that aren't connected now, which `nameToken` comes to only later.
-function forgetNames() {
-  void changePushNames((names) => {
-    const rows = names.openCursor();
-    rows.onsuccess = () => {
-      const row = rows.result;
-      if (!row) return;
-      const kept = row.value as { name?: string | null };
-      if (kept.name) row.update({ ...kept, name: null });
-      row.continue();
-    };
-  }).catch((error: unknown) => console.error("moose: the names push notifications show weren't deleted:", error));
-}
-
-/// Places whose server refused this device's latest wake (an older
-/// server, say): they push nothing, and Settings says so.
-const wakeRefused = new Set<string>();
-
-function refusedNames(): string[] {
-  return [...wakeRefused].map((place) => {
-    const entry = saved?.conversations.find((e) => e.conversation === place);
-    if (entry) return title(entry, findSpace(place));
-    return conns.get(place)?.screen.view?.community?.name ?? serverName(place);
-  });
-}
-
-/// Every place's wake, again: after a change of settings or of push.
-function wakeAll() {
-  if (hidesNames() && Object.keys(saved?.notify?.tokens ?? {}).length > 0) forgetNames();
-  for (const c of allConns()) {
-    void wake(c.host, c.community ?? c, false);
-    for (const s of c.spaces.values()) if (s.of === null) void wake(s.key, s, true);
-  }
-}
-
 // -- Files ----------------------------------------------------------------------
-
-/// A file as a message carries it, with what fetches and opens it.
-/// paddedSize: what the file was padded to before sealing, absent or 0 for one
-/// sent unpadded.
-type ArrivedFile = FileInfo & { readSecret: string; key: string; paddedSize?: number; width?: number; height?: number };
-
-/// What the page is told of a file. The size its sender's app gave is read
-/// here, once, as the room to keep for it.
-function shownFile(a: Pick<ArrivedFile, "blob" | "name" | "type" | "size" | "room" | "width" | "height">): FileInfo {
-  const room = a.room ?? roomFor(a.width, a.height);
-  return { blob: a.blob, name: legible(a.name), type: a.type, size: a.size, ...(room ? { room } : {}) };
-}
-
-/// The secrets of each file messages shown carry, by blob; they stay in
-/// this worker, and the page names a file by its blob alone.
-const fileSecrets = new FileSecrets();
 
 /// Messages on their way and what they were made of, by their key, to send
 /// them once more when they fail. `files` is null for one that had some which
 /// can't be had any more: only their names were kept.
 const outgoing = new Map<string, { request: SendRequest; where: string; files: Upload[] | null }>();
+
+/// Where a conversation's or community's files live now: its host, and the
+/// space there when it is a conversation hosted elsewhere.
+function mediaAt(where: string): { host: string; space: string | null } {
+  const moved = where.includes("/") ? null : conns.get(where)?.community;
+  return {
+    host: where.includes("/") ? hostOf(where) : (moved?.host ?? where),
+    space: where.includes("/") ? spaceOf(where) : moved && moved.space !== "0" ? moved.space : null,
+  };
+}
+
+/// The files service: uploads, cleaning, opening, and each shown message's
+/// file secrets. Its state lives in the service, not in this router.
+const fileSvc = new FilesService({
+  sessionOf: (where) => sessionOf(where),
+  reaches: (where) => reaches(where),
+  viewOf: (where) => placeKnown(where)?.screen.view ?? null,
+  placeOf: (where) => {
+    const k = placeKnown(where);
+    return k ? placeOf(where, k) : null;
+  },
+  sidesOf: (where, channel, place) => {
+    const k = placeKnown(where);
+    return k ? sidesOf(where, k, channel, place) : [];
+  },
+  history: () => history,
+  mediaAt,
+  stripMusic: () => strict("stripMusic"),
+  push,
+  tell: (call) => postMessage(call satisfies Push),
+  hexOf,
+  queued: (key) => queued.has(key),
+  notGoing,
+  outgoingFiles: (key) => outgoing.get(key)?.files ?? undefined,
+  freeBytes,
+  askSystem,
+  store: () => store,
+});
+
+/// Whether what the session of `where` asks for now gets to its server.
+function reaches(where: string): boolean {
+  const s = findSpace(where);
+  const c = s ? connOf(s) : conns.get(where);
+  return !!c?.signedIn && (!s || s.signedInOn === null || s.signedInOn === c.socket);
+}
+
+
+/// The session that sends for `where`, with what runs after a call on it.
+function sessionOf(where: string): {
+  session: Session;
+  conn: Conn;
+  host: string;
+  screen: { pending: PendingMessage[]; notice: string | null; failures: number };
+  flush(): void;
+} | null {
+  if (where.includes("/")) {
+    const s = findSpace(where);
+    const c = s && connOf(s);
+    if (!s?.session || !c) return null;
+    return { session: s.session, conn: c, host: hubOf(s).host, screen: s.screen, flush: () => afterSpace(c, s) };
+  }
+  const c = conns.get(where);
+  const session = c && engineOf(c);
+  if (!c || !session) return null;
+  const conn = (c.community && connOf(c.community)) ?? c;
+  return { session, conn, host: c.community?.host ?? c.host, screen: c.screen, flush: () => flush(c) };
+}
+
+
 
 /// Messages not sent, or not yet, as this device keeps them.
 const unsent = new Map<string, KeptUnsent>();
@@ -8082,8 +7822,8 @@ function keepUnsent(where: string, pending: PendingMessage, { files: _, draft, .
 /// The files of message `p` as they are kept with it, once its server has all
 /// of them; null while it hasn't, and for one without.
 function keptFiles(p: PendingMessage): StoredFile[] | null {
-  const files = filesOf(p.key);
-  if (p.filesGone || files.length === 0 || files.length < p.files.length || !files.every(there)) return null;
+  const files = fileSvc.filesOf(p.key);
+  if (p.filesGone || files.length === 0 || files.length < p.files.length || !files.every((u) => fileSvc.atServer(u))) return null;
   return files.map((u) => ({
     id: u.id,
     name: u.name,
@@ -8106,7 +7846,7 @@ function keptFiles(p: PendingMessage): StoredFile[] | null {
 function filesBack(key: string, { where, pending, files }: KeptUnsent): Upload[] | null {
   if (pending.files.length === 0 && !pending.filesGone) return [];
   if (!files || pending.filesGone) return null;
-  return files.map((f) => fromServer(where, pending.channel, pending.thread, key, f));
+  return files.map((f) => fileSvc.fromServer(where, pending.channel, pending.thread, key, f));
 }
 
 /// Keeps what became of what went, or was to go, as `sendId`.
@@ -8168,7 +7908,7 @@ function forgetUnsent(key: string, elsewhere = false) {
   const id = kept?.request.sendId;
   if (id) owed.delete(id);
   const done = id && at?.session.forget_queued(unb64(id));
-  filesOf(key).forEach(elsewhere ? letGoOf : dropUpload);
+  fileSvc.filesOf(key).forEach(elsewhere ? (u) => fileSvc.letGoOf(u) : (u) => fileSvc.dropUpload(u));
   if (done) saver.found([{ place: kept.where, text: b64(done) }]);
   if (at) at.screen.pending = at.screen.pending.filter((p) => p.key !== key);
   settled(key, "removed");
@@ -8250,7 +7990,7 @@ function drop(key: string) {
   queued.delete(key);
   // Those kept with it are the other tab's now.
   const its = new Set(unsent.get(key)?.files?.map((f) => f.blob));
-  for (const u of filesOf(key)) (u.blob && its.has(u.blob) ? letGoOf : dropUpload)(u);
+  for (const u of fileSvc.filesOf(key)) (u.blob && its.has(u.blob) ? (x: Upload) => fileSvc.letGoOf(x) : (x: Upload) => fileSvc.dropUpload(x))(u);
   const screen = sessionOf(unsent.get(key)?.where ?? outgoing.get(key)?.where ?? "")?.screen;
   if (screen) screen.pending = screen.pending.filter((p) => p.key !== key);
   unsent.delete(key);
@@ -8506,7 +8246,7 @@ function keptRow(key: string, kept: KeptUnsent): PendingMessage {
   const { where, pending, request, tab } = kept;
   const back = filesBack(key, kept);
   // Its server has none that old.
-  const files = pending.failed && back?.some(tooOld) ? null : back;
+  const files = pending.failed && back?.some((u) => fileSvc.tooOld(u)) ? null : back;
   outgoing.set(key, { request, where, files });
   // On its way still in another tab, it may only not be uploaded yet.
   const row = { ...pending, ...(files || (tab && !pending.failed) ? {} : { filesGone: true as const }) };
@@ -8541,7 +8281,7 @@ function rowOf(where: string, u: Unsent): PendingMessage {
     text: u.text,
     at: u.queuedAt || Math.floor(Date.now() / 1000),
     files: u.attachments.map((a) => {
-      const { blob: _, ...file } = shownFile(a);
+      const { blob: _, ...file } = fileSvc.shownFile(a);
       return file;
     }),
     ...(u.replyTo !== null ? { replyTo: u.replyTo } : {}),
@@ -8579,7 +8319,7 @@ function sendFailed(where: string, screen: Pick<Screen, "pending" | "messages">,
   const sent = outgoing.get(row.key);
   if (!sent) return;
   if (u.filesMissing) {
-    if (sent.files?.every((f) => f.bytes)) sent.files = sent.files.map(instead);
+    if (sent.files?.every((f) => f.bytes)) sent.files = sent.files.map((f) => fileSvc.instead(f));
     else lose(row, sent);
   } else if (!sent.files) {
     sent.files = u.attachments.map((a) => placed(where, u, row.key, a));
@@ -8590,7 +8330,7 @@ function sendFailed(where: string, screen: Pick<Screen, "pending" | "messages">,
 
 /// The files of `row` can't be had any more: they have to be chosen again.
 function lose(row: PendingMessage, sent: { files: Upload[] | null }) {
-  filesOf(row.key).forEach(dropUpload);
+  fileSvc.dropFor(row.key);
   sent.files = null;
   row.filesGone = true;
 }
@@ -8608,12 +8348,12 @@ function waitsAgain(where: string, screen: Pick<Screen, "pending" | "messages">,
   const sent = outgoing.get(row.key);
   if (!sent) return true;
   sent.files ??= u.attachments.map((a) => placed(where, u, row.key, a));
-  if (again) sent.files = sent.files.map((f) => ({ ...instead(f), again: true as const }));
+  if (again) sent.files = sent.files.map((f) => ({ ...fileSvc.instead(f), again: true as const }));
   for (const file of sent.files) {
     file.message = row.key;
-    uploads.set(file.id, file);
+    fileSvc.track(file);
   }
-  if (again) for (const file of sent.files) void upload(file);
+  if (again) for (const file of sent.files) void fileSvc.upload(file);
   row.failed = false;
   delete row.filesGone;
   // It goes before all that no engine had yet.
@@ -8634,7 +8374,7 @@ const bySlowMode = (p: PendingMessage) => !p.failed && !!p.waits && !p.waits.fil
 /// File `a` of a message `u` that comes back, of which nothing else was kept.
 /// Whether its hidden data was taken out isn't known: it counts as left in.
 function placed(where: string, u: Unsent, key: string, a: Unsent["attachments"][number]): Upload {
-  return fromServer(where, u.channel, u.thread?.id, key, {
+  return fileSvc.fromServer(where, u.channel, u.thread?.id, key, {
     id: crypto.randomUUID(),
     name: a.name,
     type: a.type,
@@ -8648,26 +8388,6 @@ function placed(where: string, u: Unsent, key: string, a: Unsent["attachments"][
     hidden: "goes",
     uploadedAt: u.queuedAt ? 1000 * u.queuedAt : Date.now(),
   });
-}
-
-/// A file that its server has and this device no longer.
-function fromServer(where: string, channel: number, root: number | undefined, message: string, file: StoredFile): Upload {
-  const total = sealedSize(file.size);
-  return {
-    ...file,
-    where,
-    channel,
-    ...(root !== undefined ? { root } : {}),
-    message,
-    bytes: null,
-    batch: "",
-    nth: uploadsBegun++,
-    known: true,
-    readHash: "",
-    sent: total,
-    total,
-    put: null,
-  };
 }
 
 const queuedIn = (session: Session) => JSON.parse(session.queued()) as Unsent[];
@@ -8710,15 +8430,6 @@ let slowTimer: ReturnType<typeof setTimeout> | null = null;
 /// When it goes off (Unix ms).
 let slowAt = 0;
 
-/// The uploads that go with message `key`.
-function filesOf(key: string): Upload[] {
-  const its = outgoing.get(key)?.files ?? [];
-  return [...its, ...[...uploads.values()].filter((u) => u.message === key && !its.some((o) => o.id === u.id))];
-}
-
-/// Whether all of `u` is at its server, which it goes from.
-const there = (u: Upload) => !!u.blob && u.sent >= u.total && !u.put;
-
 /// Throws while the person hasn't said that they trust who is at `where`.
 function mustBeSure(where: string) {
   const held = where.includes("/") ? keyChangeIn(where) : null;
@@ -8731,9 +8442,9 @@ function enqueueMessage(row: PendingMessage, key: string) {
   const sent = outgoing.get(key)!;
   for (const u of sent.files ?? []) {
     u.message = key;
-    uploads.set(u.id, u);
+    fileSvc.track(u);
   }
-  if (sent.files) renewUploads(sent.files);
+  if (sent.files) fileSvc.renewUploads(sent.files);
   const waits = waitsFor(row, sent);
   if (!waits) return toEngine(row, sent);
   row.waits = waits;
@@ -8747,16 +8458,16 @@ function enqueueMessage(row: PendingMessage, key: string) {
 
 function toEngine(row: PendingMessage, { request, where, files }: { request: SendRequest; where: string; files: Upload[] | null }) {
   delete row.waits;
-  row.files = files!.map(unplaced);
+  row.files = files!.map((u) => fileSvc.unplaced(u));
   deliverMessage(row, request, where, files!);
-  for (const u of files!) uploads.delete(u.id);
+  for (const u of files!) fileSvc.untrack(u);
 }
 
 /// What a message waits for before the engine can have it, null for nothing.
 function waitsFor(row: PendingMessage, { request, where, files }: { request: SendRequest; where: string; files: Upload[] | null }): PendingMessage["waits"] | null {
   const stuck = files!.filter((u) => u.hidden === "stuck" && u.clean).map(({ id, name }) => ({ id, name }));
   if (stuck.length) return { stuck };
-  if (!files!.every(there)) {
+  if (!files!.every((u) => fileSvc.atServer(u))) {
     return { files: { sent: files!.reduce((sum, u) => sum + u.sent, 0), total: files!.reduce((sum, u) => sum + u.total, 0) } };
   }
   const channel = placeKnown(where)?.screen.view?.community?.channels.find((c) => c.id === request.channel);
@@ -8796,31 +8507,6 @@ function wakeFor(waits: PendingMessage["waits"]) {
   }, at - Date.now());
 }
 
-/// How long a file uploaded can wait for its message: a server takes none
-/// that is 23 hours old (crates/server/src/media.rs).
-const UPLOADED_FOR_MS = 22 * 3600_000;
-
-const tooOld = (u: Upload) => there(u) && Date.now() - (u.uploadedAt ?? Date.now()) >= UPLOADED_FOR_MS;
-
-/// Uploads anew those of `files` that waited too long. Throws where one isn't
-/// on this device any more.
-function renewUploads(files: Upload[]) {
-  if (files.some((u) => tooOld(u) && !u.bytes)) throw new FilesGone("A message wasn't sent: it waited so long that its files have to be chosen again.");
-  for (const u of files) {
-    if (!tooOld(u)) continue;
-    removeBlob(u);
-    Object.assign(u, { blob: null, sent: 0, waits: true });
-    void upload(u);
-  }
-}
-
-/// Files of a message can't be had any more.
-class FilesGone extends Problem {
-  constructor(message: string) {
-    super(message, FILES_GONE);
-  }
-}
-
 /// The words of `row`, which has no place here any more, and what its files
 /// were called, for the page to show as it does those of a deleted channel
 /// (MachineNotices.tsx). Answers what they are kept as.
@@ -8843,7 +8529,7 @@ function sendWaiting() {
     const row = at?.screen.pending.find((p) => p.key === key);
     if (!sent?.files || !row || row.failed) {
       queued.delete(key);
-      if (!row) filesOf(key).forEach(dropUpload);
+      if (!row) fileSvc.dropFor(key);
       continue;
     }
     try {
@@ -8864,7 +8550,7 @@ function sendWaiting() {
       if (community && !channel && !request.conversation) throw new Problem("A message wasn't sent: its channel is gone.");
       if (channel?.canSend === false) throw new Problem("A message wasn't sent: you can't write there any more.");
       if (channel?.canAttach === false && files.length) throw new Problem("A message wasn't sent: you can't attach files there any more.");
-      renewUploads(files);
+      fileSvc.renewUploads(files);
       const waits = waitsFor(row, sent);
       if (waits) {
         row.waits = waits;
@@ -8893,34 +8579,14 @@ function notGoing(key: string, error: unknown) {
   const sent = outgoing.get(key);
   const screen = sent && sessionOf(sent.where)?.screen;
   const row = screen?.pending.find((p) => p.key === key);
-  if (!row) return filesOf(key).forEach(dropUpload);
+  if (!row) return fileSvc.dropFor(key);
   delete row.waits;
   row.failed = true;
   if (error instanceof FilesGone) lose(row, sent!);
-  else if (sent!.files) sent!.files = settledFiles(sent!.files);
+  else if (sent!.files) sent!.files = fileSvc.settledFiles(sent!.files);
   keepUnsent(sent!.where, row, sent!.request);
   screen!.notice = why;
 }
-
-/// `files` of a message that isn't on its way any more: those not at the server
-/// yet are given up, to begin anew with the next try.
-function settledFiles(files: Upload[]): Upload[] {
-  return files.map((u) => {
-    if (there(u)) {
-      letGoOf(u);
-      return u;
-    }
-    dropUpload(u);
-    return u.bytes ? anew(u) : u;
-  });
-}
-
-/// `u` from what was chosen: its hidden data may not have been taken out yet.
-const anew = (u: Upload): Upload => ({
-  ...newUpload(u.where, u.channel, u.root, u.bytes!.chosen, u.pixels, u.clean),
-  ...(u.message ? { message: u.message } : {}),
-  ...(u.asIs ? { asIs: true } : {}),
-});
 
 /// Hands a message to the engine, its files uploaded.
 function deliverMessage(pending: PendingMessage, request: SendRequest, where: string, files: Upload[]) {
@@ -8984,10 +8650,6 @@ function deliverMessage(pending: PendingMessage, request: SendRequest, where: st
   target.flush();
 }
 
-/// The same for one that its server has perhaps, but not all beside it: its
-/// room there is given up.
-const instead = (u: Upload): Upload => (dropUpload(u), anew(u));
-
 /// Sends a message that failed once more, with its files as its server has
 /// them, or once they are uploaded again.
 async function retrySend(key: string) {
@@ -9009,511 +8671,15 @@ async function retrySend(key: string) {
   }
   // It arrived meanwhile, or was removed.
   if (outgoing.get(key) !== sent) return push();
-  sent.files = settledFiles(sent.files);
+  sent.files = fileSvc.settledFiles(sent.files);
   try {
-    const begin = sent.files.filter((u) => !there(u));
+    const begin = sent.files.filter((u) => !fileSvc.atServer(u));
     enqueueMessage(pending, key);
-    for (const u of begin) void upload(u);
+    for (const u of begin) void fileSvc.upload(u);
   } catch (e) {
     notGoing(key, e);
   }
   push();
-}
-
-/// A file in a composer: `where` is the server's host or the
-/// conversation's key.
-interface Upload {
-  id: string;
-  where: string;
-  channel: number;
-  /// The thread it was added in.
-  root?: number;
-  name: string;
-  type: string;
-  size: number;
-  /// What is sent (`chosen` until its hidden data is taken out) and what was
-  /// chosen; null for one of an earlier run, which only its server has.
-  bytes: { file: File; chosen: File } | null;
-  /// Whether the person wants its hidden data taken out.
-  clean: boolean;
-  hidden?: UploadChip["hidden"];
-  asIs?: boolean;
-  song?: boolean;
-  /// The message it goes with, by its key, once that was sent: it is no longer
-  /// in the composer.
-  message?: string;
-  /// Those chosen, or cleaned, at once with it.
-  batch: string;
-  /// How many were before it.
-  nth: number;
-  /// Whether it was looked into for hidden data yet.
-  known: boolean;
-  /// A picture's or video's width and height.
-  pixels?: { width: number; height: number };
-  key: string;
-  secret: string;
-  readHash: string;
-  /// What attaches or removes it, where it was uploaded without saying whose.
-  attachSecret?: string;
-  /// Its blob id, once the server made room for it.
-  blob: string | null;
-  sent: number;
-  total: number;
-  /// When all of it was there (Unix ms).
-  uploadedAt?: number;
-  /// Ends the cleaning or the PUT under way.
-  put: (() => void) | null;
-  /// Whether it was uploaded once more by itself, as its server had lost it.
-  again?: true;
-  /// Whether it waits for the connection, on which it is asked for again.
-  waits?: boolean;
-  /// How often it was lost on its way while the connection seemed to stay.
-  lost?: number;
-}
-
-/// How long a file lost on its way waits, and how often it is sent again,
-/// where no new sign-in comes first.
-const PUT_AGAIN_MS = 5_000;
-const PUT_TRIES = 5;
-
-/// The connection was gone before the server made room for a file.
-class NotReached extends Problem {}
-
-const uploads = new Map<string, Upload>();
-/// Uploads waiting for the server's answer, by `${where}#${handle}`; `lost`
-/// where none can come any more, as the connection is gone.
-const uploadWaits = new Map<string, (answer: { blob: string; token: string; attachSecret?: string } | { message: string; lost: boolean }) => void>();
-let progressTimer: ReturnType<typeof setTimeout> | null = null;
-
-/// An upload as the page is told of it, before a message carries it.
-function unplaced(u: Upload): Omit<FileInfo, "blob"> {
-  const { blob: _, ...file } = shownFile({ ...u, blob: "", ...(u.pixels ?? {}) });
-  return file;
-}
-
-function uploadsFor(where: string): UploadChip[] {
-  return [...uploads.values()]
-    .filter((u) => u.where === where && !u.message)
-    .map((u) => ({
-      id: u.id,
-      channel: u.channel,
-      ...(u.root !== undefined ? { root: u.root } : {}),
-      ...unplaced(u),
-      sent: u.sent,
-      total: u.total,
-      ...(u.hidden ? { hidden: u.hidden } : {}),
-      ...(u.asIs ? { asIs: true } : {}),
-      ...(u.song ? { song: true } : {}),
-      clean: u.clean,
-      ...(!u.bytes && u.clean && u.hidden === "goes" ? { cleaned: true } : {}),
-      ready: there(u),
-    }));
-}
-
-/// Whether what the session of `where` asks for now gets to its server.
-function reaches(where: string): boolean {
-  const s = findSpace(where);
-  const c = s ? connOf(s) : conns.get(where);
-  return !!c?.signedIn && (!s || s.signedInOn === null || s.signedInOn === c.socket);
-}
-
-/// Asks again for the files that waited in a composer of `where`, signed in
-/// there again.
-function uploadWaiting(where: string) {
-  for (const u of uploads.values()) if (u.where === where && u.waits) void upload(u);
-}
-
-/// The session that sends for `where`, with what runs after a call on it.
-function sessionOf(where: string): {
-  session: Session;
-  conn: Conn;
-  host: string;
-  screen: { pending: PendingMessage[]; notice: string | null; failures: number };
-  flush(): void;
-} | null {
-  if (where.includes("/")) {
-    const s = findSpace(where);
-    const c = s && connOf(s);
-    if (!s?.session || !c) return null;
-    return { session: s.session, conn: c, host: hubOf(s).host, screen: s.screen, flush: () => afterSpace(c, s) };
-  }
-  const c = conns.get(where);
-  const session = c && engineOf(c);
-  if (!c || !session) return null;
-  const conn = (c.community && connOf(c.community)) ?? c;
-  return { session, conn, host: c.community?.host ?? c.host, screen: c.screen, flush: () => flush(c) };
-}
-
-function uploadAnswered(
-  where: string,
-  event: Extract<EngineEvent, { type: "uploadReady" }> | Extract<EngineEvent, { type: "uploadRefused" }>,
-) {
-  const key = `${where}#${event.handle}`;
-  const answer = uploadWaits.get(key);
-  uploadWaits.delete(key);
-  answer?.(event.type === "uploadReady" ? { blob: event.blob, token: event.token, attachSecret: event.attachSecret } : { message: event.message, lost: !reaches(where) });
-}
-
-/// The names of the files that wait in the same field or message as `u`.
-const besides = (u: Upload) =>
-  [...uploads.values()].filter((o) => o !== u && o.message === u.message && o.where === u.where && o.channel === u.channel && o.root === u.root).map((o) => o.name);
-
-let uploadsBegun = 0;
-
-function newUpload(where: string, channel: number, root: number | undefined, file: File, pixels?: Upload["pixels"], clean = false, batch: string = crypto.randomUUID()): Upload {
-  const keys = JSON.parse(attachment_keys()) as { key: string; secret: string; readHash: string };
-  return {
-    id: crypto.randomUUID(),
-    where,
-    channel,
-    ...(root !== undefined ? { root } : {}),
-    name: file.name || "file",
-    type: file.type,
-    size: file.size,
-    bytes: { file, chosen: file },
-    clean,
-    batch,
-    nth: uploadsBegun++,
-    known: false,
-    ...(pixels ? { pixels } : {}),
-    ...keys,
-    blob: null,
-    sent: 0,
-    total: sealedSize(file.size),
-    put: null,
-  };
-}
-
-const sealedSize = (size: number) => attachment_sealed_len(paddedSize(size));
-
-/// Whether `u` is over what its server takes, where that has said it.
-function tooLarge(u: Upload): boolean {
-  const most = placeKnown(u.where)?.screen.view?.maxFile;
-  return !!most && u.total > attachment_sealed_len(paddedSize(most));
-}
-
-async function mayShrink(file: File): Promise<boolean> {
-  const found = file.size > MOST_CLEANED ? null : await lookInto(file);
-  return found !== null && typeof found !== "string";
-}
-
-class TooLarge extends Problem {}
-/// Those too large of the batch last refused one of, by upload.
-let large = { batch: "", names: new Map<string, { nth: number; name: string }>() };
-
-/// Why `u` isn't taken, which names those refused with it too, as they were
-/// chosen: the cleaning of a later one may end first.
-function refused(u: Upload): TooLarge {
-  if (large.batch !== u.batch) large = { batch: u.batch, names: new Map() };
-  large.names.set(u.id, { nth: u.nth, name: u.bytes?.chosen.name || u.name || "A file" });
-  const names = [...large.names.values()].sort((a, b) => a.nth - b.nth).map((one) => one.name);
-  const last = names.pop();
-  const all = names.length ? `${names.join(", ")} and ${last} are` : `${last} is`;
-  return new TooLarge(`${all} too large. Files can be up to ${Math.floor(placeKnown(u.where)!.screen.view!.maxFile! / 1_000_000)} MB here.`);
-}
-
-/// Starts sealing and uploading `file`, without its hidden data where `clean`;
-/// answers its id at once, `id` where the page gave it one.
-async function attach(id: string | undefined, where: string, channel: number, root: number | undefined, file: File, pixels: Upload["pixels"], clean: boolean, batch?: string): Promise<string> {
-  if (!sessionOf(where)) throw new Problem("Not connected yet.");
-  const u = { ...newUpload(where, channel, root, file, pixels, clean, batch), ...(id ? { id } : {}) };
-  // Said at once, before minutes go into reading all of it: not of one that
-  // may be small enough once its hidden data is out.
-  if (tooLarge(u) && (!clean || !(await mayShrink(file)))) throw refused(u);
-  uploads.set(u.id, u);
-  push();
-  void upload(u);
-  return u.id;
-}
-
-/// Uploads the file `id` in a composer again, now with or without its hidden
-/// data, where that changes what is sent.
-function cleanUpload(id: string, clean: boolean, batch?: string) {
-  const was = uploads.get(id);
-  if (!was || was.clean === clean || was.asIs) return;
-  // Of one that only its server has, nothing can be taken out or put back.
-  if (!was.bytes) {
-    if (!was.hidden) was.clean = clean;
-    return push();
-  }
-  const { chosen } = was.bytes;
-  // Nothing can be taken out of it: the same file goes.
-  if (was.known && was.hidden !== "goes" && was.hidden !== "stuck") {
-    was.clean = clean;
-    if (was.hidden === "stays-camera") {
-      was.name = clean ? plainName(chosen, cameraKind(chosen), besides(was)) : chosen.name;
-    }
-    return push();
-  }
-  // Its place in the message stays.
-  const u = { ...newUpload(was.where, was.channel, was.root, chosen, was.pixels, clean, batch), id, ...(was.message ? { message: was.message } : {}), ...(was.hidden ? { hidden: "goes" as const } : {}) };
-  uploads.set(id, u);
-  abandon(was);
-  push();
-  void upload(u);
-}
-
-/// Sends the file `id` in a composer as it is, whatever goes for the others.
-function uploadAsIs(id: string) {
-  cleanUpload(id, false);
-  const u = uploads.get(id);
-  if (u) u.asIs = true;
-  push();
-}
-
-const cleanings = new Cleanings((call) => postMessage(call satisfies Push));
-
-/// Looks for hidden data in `u`, and takes it out where that is wanted.
-/// Answers false where it can't be, so that nothing is sent.
-async function prepare(u: Upload, gone: () => boolean): Promise<boolean> {
-  const { chosen } = u.bytes!;
-  const found = await lookInto(chosen);
-  if (gone()) return true;
-  u.known = true;
-  if (found === null) return true;
-  if (typeof found === "string") {
-    u.hidden = found === "author" ? "stays-author" : "stays-camera";
-    // Its name goes at least: it often is the time.
-    if (found === "camera" && u.clean) u.name = plainName(chosen, cameraKind(chosen), besides(u));
-    return true;
-  }
-  u.hidden = "goes";
-  if (!u.clean) return true;
-  u.name = plainName(chosen, found, besides(u));
-  push();
-  let file: File;
-  try {
-    const cleaning = cleanings.clean({ file: chosen, name: u.name, songs: !strict("stripMusic") });
-    u.put = cleaning.stop;
-    file = await cleaning.done.finally(() => (u.put = null));
-    if (await isSong(file)) {
-      u.song = true;
-      u.name = chosen.name;
-    }
-  } catch (e) {
-    if (!(e instanceof Uncleanable)) throw e;
-    u.hidden = "stuck";
-    u.name = chosen.name;
-    return false;
-  }
-  Object.assign(u, { bytes: { file, chosen }, size: file.size, total: sealedSize(file.size) });
-  return true;
-}
-
-/// Seals and uploads `u`; `gone` tells that it is no longer wanted.
-async function putUpload(u: Upload, gone = () => false): Promise<void> {
-  const target = sessionOf(u.where);
-  // What is asked for now would get nowhere, and never be answered.
-  if (!target || !reaches(u.where)) throw new NotReached("Not connected yet.");
-  const handle = target.session.create_upload(u.channel, u.total, u.readHash, Date.now());
-  const answered = new Promise<{ blob: string; token: string; attachSecret?: string } | { message: string; lost: boolean }>((resolve) =>
-    uploadWaits.set(`${u.where}#${handle}`, resolve),
-  );
-  target.flush();
-  // Sealed only once the server takes it, so a file over the limit is
-  // refused before that work.
-  const answer = await answered;
-  if ("message" in answer) throw answer.lost ? new NotReached(answer.message) : new Error(answer.message);
-  Object.assign(u, { blob: answer.blob, attachSecret: answer.attachSecret });
-  // Removed while the server made room for it.
-  if (gone()) return removeBlob(u);
-  const sealed = await sealFile(padFile(u.bytes!.file, paddedSize(u.size)), u.key);
-  if (gone()) return removeBlob(u);
-  const url = await reach(`${originOf(target.host)}/v1/media/${hexOf(answer.blob)}`);
-  const put = putSealed(url, answer.token, sealed, (sent) => {
-    u.sent = Math.min(sent, u.total);
-    progressTimer ??= setTimeout(() => {
-      progressTimer = null;
-      push();
-    }, 200);
-  });
-  u.put = put.abort;
-  await put.done;
-  u.put = null;
-  u.sent = u.total;
-  u.uploadedAt = Date.now();
-}
-
-async function upload(u: Upload) {
-  // Removed, or uploaded again in another form.
-  const gone = () => uploads.get(u.id) !== u;
-  try {
-    // First, as the server makes room for the size that is sent. One that
-    // waited went through it before.
-    if ((u.waits || (await prepare(u, gone))) && !gone()) {
-      u.waits = false;
-      if (tooLarge(u)) throw refused(u);
-      await putUpload(u, gone);
-    }
-    push();
-  } catch (e) {
-    // All of it may have been sent: it is there once the server says so.
-    Object.assign(u, { put: null, sent: 0 });
-    if (gone()) return;
-    // It stays in the message, and is asked for once signed in again: a phone
-    // loses the connection while a second file is looked for.
-    if (e instanceof NotReached) {
-      u.waits = true;
-      return push();
-    }
-    // So does one lost on its way. The server may answer here all the while,
-    // when no sign-in would send it again.
-    if (e instanceof PutLost && (u.lost = (u.lost ?? 0) + (reaches(u.where) ? 1 : 0)) < PUT_TRIES) {
-      removeBlob(u);
-      Object.assign(u, { blob: null, sent: 0, waits: true });
-      setTimeout(() => !gone() && u.waits && reaches(u.where) && void upload(u), PUT_AGAIN_MS);
-      return push();
-    }
-    // A failed upload says why and leaves the composer. A message that waited
-    // for it doesn't go without it.
-    const why = e instanceof TooLarge ? e.message : `${u.name}: ${e instanceof Error ? e.message : String(e)}`;
-    if (u.message && queued.has(u.message)) notGoing(u.message, new Problem(why));
-    else {
-      dropUpload(u);
-      const target = sessionOf(u.where);
-      if (target) target.screen.notice = why;
-    }
-    push();
-  }
-}
-
-/// Has `u` go on without this tab's doing: nothing here waits for it, and its
-/// room at the server stays.
-const letGoOf = (u: Upload) => void uploads.delete(u.id);
-
-/// Takes an upload out of the composer, giving up its room at the server.
-function dropUpload(u: Upload) {
-  uploads.delete(u.id);
-  abandon(u);
-}
-
-function abandon(u: Upload) {
-  if (u.put) {
-    u.put();
-    u.put = null;
-  }
-  if (u.blob) removeBlob(u);
-}
-
-function removeBlob(u: Upload) {
-  const target = sessionOf(u.where);
-  if (!target || !u.blob) return;
-  target.session.remove_upload(u.blob, u.attachSecret, Date.now());
-  target.flush();
-}
-
-/// Fetches and opens file `index` of message `message` shown at `where`.
-/// The server's answer must be the sealed size of the size the sender
-/// gave (padded, where the message says so), so a file can't be larger
-/// than its message says (an image shown unasked is at most 20 MB), and
-/// no more than that is read. Padding is cut off after opening.
-async function fetchFile(where: string, channel: number, message: number, index: number): Promise<Blob> {
-  const f = fileSecrets.get(where, channel, message, index);
-  // A community that moved has its files at the server it is at now.
-  const moved = where.includes("/") ? null : conns.get(where)?.community;
-  const host = where.includes("/") ? hostOf(where) : (moved?.host ?? where);
-  // Its server may keep another conversation's file of the same id too.
-  const space = where.includes("/") ? spaceOf(where) : moved && moved.space !== "0" ? moved.space : null;
-  const named = space === null ? "" : `?space=${space}`;
-  if (!f) throw new Problem(UNOPENABLE);
-  let expected: number;
-  try {
-    expected = attachment_fetch_len(f.size, f.paddedSize ?? 0);
-  } catch {
-    throw new Problem(UNOPENABLE);
-  }
-  const opens = (sealed: Uint8Array) => {
-    const type = shownInline(f.type, f.size) || SOUND_TYPES.includes(f.type) || VIDEO_TYPES.includes(f.type) ? f.type : "application/octet-stream";
-    return cutToSize(openFile(sealed, f.key, type), f.size, type);
-  };
-  // Only pictures: they show by themselves, at each start.
-  const k = shownInline(f.type, f.size) ? placeKnown(where) : null;
-  const place = k && placeOf(where, k);
-  const keep = async (sealed: Uint8Array) => {
-    if (!place || !(await roomForPictures())) return;
-    // With the message that has this file, wherever it is kept meanwhile.
-    for (const at of [place, ...sidesOf(where, k, channel, place)]) await history?.keepFile(at, channel, numberOf({ id: message }), index, f.blob, sealed);
-  };
-  const unkept = (error: unknown) => console.warn(`moose: a picture isn't kept: ${error instanceof Error ? error.name : typeof error}`);
-  if (f.sent) {
-    const { sent } = f;
-    delete f.sent;
-    try {
-      // Sealed as it was for the server: a file's key seals the same bytes
-      // the same way.
-      const sealed = new Uint8Array(await (await sealFile(padFile(sent, f.paddedSize ?? 0), f.key)).arrayBuffer());
-      if (sealed.length === expected) {
-        const opened = opens(sealed);
-        void keep(sealed).catch(unkept);
-        return opened;
-      }
-    } catch {
-      // Changed or gone on this device since: the server has it.
-    }
-  }
-  if (place) {
-    let kept: Uint8Array | null | undefined = null;
-    for (const at of [place, ...sidesOf(where, k, channel, place)]) kept ??= await history?.file(at, channel, numberOf({ id: message }), index, f.blob).catch(() => null);
-    try {
-      if (kept?.length === expected) return opens(kept);
-    } catch {
-      // Damaged here: fetched again.
-    }
-  }
-  let sealed: Uint8Array;
-  let began = false;
-  try {
-    sealed = await fetchSealed(async (from) => {
-      const response = await fetch(`${originOf(host)}/v1/media/${hexOf(f.blob)}${named}`, {
-        headers: { authorization: `Bearer ${f.readSecret}`, ...(from > 0 ? { range: `bytes=${from}-` } : {}) },
-        cache: "no-store",
-      });
-      began = true;
-      return response;
-    }, expected);
-  } catch (e) {
-    if (e instanceof Refused) {
-      if (e.response.status !== 404) throw new Problem(await refusalOf(e.response, "The server"));
-      letGo(e.response);
-      throw new Problem("This file is no longer available.");
-    }
-    if (e instanceof WrongLength) throw new Problem(UNOPENABLE);
-    if (e instanceof FileTooLarge) throw new Problem("This file is too large for the memory this device has free. Close other apps and try again, or open it on a computer.");
-    throw new Problem(began ? "The download was cut off. Try again." : "Can't reach the server. Check your connection and try again.");
-  }
-  try {
-    const opened = opens(sealed);
-    void keep(sealed).catch(unkept);
-    return opened;
-  } catch {
-    throw new Problem(UNOPENABLE);
-  }
-}
-
-/// How long after the start what another version left here is looked through.
-const TIDY_AFTER_MS = 30_000;
-/// Less room than this, and no pictures are kept.
-const PICTURES_SPARE = 1_000_000_000;
-
-/// Rids the files of a key from before the lock, on a computer with room
-/// for it. Android's browser keeps such bytes all the same, and a website
-/// can't tell how much room there is.
-async function wipeTraces() {
-  if (!store || !(await store.hasTraces())) return;
-  // Up to 100 MB of an earlier start may take the room that is asked for.
-  await store.dropFiller();
-  const { kind } = await askSystem("keyStore");
-  const free = await freeBytes();
-  if (kind === "android" || typeof free !== "number" || free < PICTURES_SPARE) return;
-  await store.wipeTraces();
-}
-
-/// Whether this device has room to spare for pictures, as far as it says.
-async function roomForPictures(): Promise<boolean> {
-  const free = await freeBytes();
-  if (typeof free === "number" && free < PICTURES_SPARE) return false;
-  const { usage = 0, quota = Infinity } = (await navigator.storage?.estimate?.()) ?? {};
-  return quota - usage >= PICTURES_SPARE / 2;
 }
 
 // -- Conversations --------------------------------------------------------------
@@ -9812,8 +8978,8 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         }
         s.opens = Math.max(0, s.opens - 1);
         s.signedInOn = c.socket;
-        setTimeout(uploadWaiting, 0, s.key);
-        wakeAgain(s);
+        setTimeout(() => fileSvc.uploadWaiting(s.key), 0);
+        notices.wakeAgain(s);
         changed = true;
         break;
       case "place":
@@ -9841,10 +9007,10 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
         break;
       case "uploadReady":
       case "uploadRefused":
-        uploadAnswered(s.key, event);
+        fileSvc.uploadAnswered(s.key, event);
         break;
       case "wakeRefused":
-        wakeFailed(s.key, s, true, event.again);
+        notices.wakeFailed(s.key, s, true, event.again);
         changed = true;
         break;
       case "message":
@@ -9958,7 +9124,7 @@ function handleSpace(c: Conn, s: Space, events: EngineEvent[]) {
   screen.view = views.after(s.session, screen.view);
   if (screen.view.removed && !wasOut) s.inIt = false;
   notePeople(s);
-  wakeDue(s.key, s, true);
+  notices.wakeDue(s.key, s, true);
   showKept(s.key, s);
   sweepOnceKnown(s.key, s);
   tellTime(s.host, screen.view.serverAhead);
@@ -10802,7 +9968,7 @@ function homeScreen(): HomeScreen | null {
     const { failures: _, ...screen } = s.screen;
     conversation = {
       ...screen,
-      uploads: uploadsFor(s.key),
+      uploads: fileSvc.uploadsFor(s.key),
       name: title(shown, s),
       kind: shown.kind,
       blocked: blockedIn(shown),
@@ -10831,7 +9997,7 @@ function homeScreen(): HomeScreen | null {
       conversation: f.dm ?? null,
       waiting: waiting.has(f.identity),
     })),
-    requests: requests.filter((r) => !blocked().has(r.hex) && (!strict("noStrangers") || isMet(r.hex))),
+    requests: requests.filter((r) => !blocked().has(r.hex) && (!strict("noStrangers") || notices.isMet(r.hex))),
     // An ask kept after a friend's group invite waits only for their
     // answer: they are listed as a friend, not as a request to cancel.
     asked: Object.entries(saved.asked)
@@ -11262,7 +10428,7 @@ function blockedChanged(before: Set<string>) {
   statuses.settle();
   for (const e of present(saved!.conversations)) {
     const s = e.kind === "direct" ? findSpace(e.conversation) : null;
-    if (s?.screen.view?.member) void wake(s.key, s, true);
+    if (s?.screen.view?.member) void notices.wake(s.key, s, true);
   }
 }
 
@@ -19443,7 +18609,7 @@ function atWork() {
   // Not in the way of what the start reads and writes.
   setTimeout(() => {
     void history?.tidyFiles().catch(() => undefined);
-    void wipeTraces().catch((error: unknown) => console.warn(`moose: the files weren't rid of the old key yet: ${error instanceof Error ? error.name : typeof error}`));
+    void fileSvc.wipeTraces().catch((error: unknown) => console.warn(`moose: the files weren't rid of the old key yet: ${error instanceof Error ? error.name : typeof error}`));
   }, TIDY_AFTER_MS);
   void flushOutbox();
   void signedInAtHome()
@@ -19723,7 +18889,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       systemAsked.delete(request.id);
       return null;
     case "cleanAnswer":
-      cleanings.answered(request.id, request.answer);
+      fileSvc.cleanAnswer(request.id, request.answer);
       return null;
     case "unlockAgain":
       if (!store?.locked()) throw new Problem("This device isn't locked.");
@@ -20044,7 +19210,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const text = request.text.trim();
       const where = writtenAt(request);
       const asked = request.files ?? [];
-      const files = asked.map((id) => uploads.get(id)).filter((u) => u !== undefined);
+      const files = asked.map((id) => fileSvc.get(id)).filter((u) => u !== undefined);
       if (!text && asked.length === 0) return null;
       const pending: PendingMessage = {
         key: request.key,
@@ -20053,7 +19219,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         ...(request.title ? { title: request.title } : {}),
         text,
         at: Math.floor(Date.now() / 1000),
-        files: files.map(unplaced),
+        files: files.map((u) => fileSvc.unplaced(u)),
         ...(request.replyTo ? { replyTo: request.replyTo.id } : {}),
         ...(request.emoji?.length ? { emoji: request.emoji } : {}),
         ...(request.previews?.length ? { previews: request.previews } : {}),
@@ -20096,7 +19262,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         if (e instanceof FilesGone) pending.filesGone = true;
         // Those of another field stay there.
         for (const u of files.filter((u) => !foreign(u))) {
-          if (pending.filesGone) dropUpload(u);
+          if (pending.filesGone) fileSvc.dropUpload(u);
           else Object.assign(u, { message: request.key });
         }
         if (target) target.screen.pending = others;
@@ -20114,8 +19280,8 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       const sent = outgoing.get(request.key);
       if (!sent?.files || !queued.has(request.key)) return null;
       // Only what the person was told of: another may be stuck since.
-      for (const u of sent.files) if (u.hidden === "stuck" && request.files.includes(u.id)) uploadAsIs(u.id);
-      sent.files = sent.files.map((u) => uploads.get(u.id) ?? u);
+      for (const u of sent.files) if (u.hidden === "stuck" && request.files.includes(u.id)) fileSvc.uploadAsIs(u.id);
+      sent.files = sent.files.map((u) => fileSvc.get(u.id) ?? u);
       return null;
     }
     case "takeBack": {
@@ -20129,13 +19295,13 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         sent!.files = [];
         for (const u of back) {
           delete u.message;
-          uploads.set(u.id, u);
+          fileSvc.track(u);
         }
       }
       await mustRemove(request.key);
       const batch = crypto.randomUUID();
       // The field may keep that of another file; this was taken out of these.
-      if (request.clean) for (const u of back) cleanUpload(u.id, true, batch);
+      if (request.clean) for (const u of back) fileSvc.cleanUpload(u.id, true, batch);
       return { files: back.map((u) => u.id) } satisfies TakenBack;
     }
     case "discard": {
@@ -20149,7 +19315,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       }
       if (screen) screen.pending = screen.pending.filter((p) => p.key !== request.key);
       if (await claim(request.key, true)) {
-        filesOf(request.key).forEach(dropUpload);
+        fileSvc.dropFor(request.key);
         settled(request.key, "removed");
       } else drop(request.key);
       push();
@@ -20251,7 +19417,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // being deleted may come back.
       const first = threadRoot(c, c.thread);
       const shows = !!first && (!!first.deleting || replyCounts([first, ...(c.screen.messages[request.channel] ?? []).filter((m) => m.id !== first.id)]).has(first.id));
-      if (goneThread(c) && !shows) for (const u of [...uploads.values()]) if (!u.message && u.where === c.host && u.channel === request.channel && u.root === request.root) dropUpload(u);
+      if (goneThread(c) && !shows) fileSvc.dropComposerFiles(c.host, request.channel, request.root);
       leaveThread(c);
       push();
       return null;
@@ -20299,14 +19465,14 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       await keepDrafts(request.drafts);
       return null;
     case "attach":
-      return attach(request.id, writtenAt(request), request.channel, request.root, request.file, request.size, request.clean ?? true, request.batch);
+      return fileSvc.attach(request.id, writtenAt(request), request.channel, request.root, request.file, request.size, request.clean ?? true, request.batch);
     case "cleanUploads": {
       const batch = crypto.randomUUID();
-      for (const id of request.ids) cleanUpload(id, request.clean, batch);
+      for (const id of request.ids) fileSvc.cleanUpload(id, request.clean, batch);
       return null;
     }
     case "uploadAsIs":
-      uploadAsIs(request.id);
+      fileSvc.uploadAsIs(request.id);
       return null;
     case "contactCheck": {
       const theirs = contactKey(request.identity);
@@ -20350,16 +19516,16 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     }
     case "unattach": {
-      const u = uploads.get(request.id);
-      if (u) dropUpload(u);
+      const u = fileSvc.get(request.id);
+      if (u) fileSvc.dropUpload(u);
       push();
       return null;
     }
     case "openFile":
-      return fetchFile(request.where, request.channel, request.message, request.index);
+      return fileSvc.fetchFile(request.where, request.channel, request.message, request.index);
     case "search": {
       const where = request.conversation ?? active;
-      return search(where, !!request.conversation, request.everywhere, request.query, request.limit);
+      return searchSvc.search(where, !!request.conversation, request.everywhere, request.query, request.limit);
     }
     case "showFrom": {
       const of = await reading(request);
@@ -20463,7 +19629,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return null;
     }
     case "notify": {
-      const notify = notifySettings();
+      const notify = notices.notifySettings();
       if (!notify) throw new Problem("Make an account first.");
       if (request.on !== undefined) notify.on = request.on;
       if (request.text !== undefined) notify.text = request.text;
@@ -20476,7 +19642,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         await authed(saved.token, "DELETE", "/v1/push/subscription").catch(() => null);
       }
       await persist();
-      wakeAll();
+      notices.wakeAll();
       push();
       return null;
     }
@@ -20514,7 +19680,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       return ((await r.json()) as { key: string }).key;
     }
     case "pushSubscription": {
-      const notify = notifySettings();
+      const notify = notices.notifySettings();
       if (!notify || !saved?.token) throw new Problem("Sign in again on this device to turn on push.");
       let taken: PushTaken = "yes";
       if (!request.subscription) {
@@ -20538,7 +19704,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
         }
       }
       await persist();
-      wakeAll();
+      notices.wakeAll();
       push();
       return taken;
     }

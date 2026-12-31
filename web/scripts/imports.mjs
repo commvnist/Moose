@@ -2,9 +2,10 @@
 // import cycles. Part of `npm run check`.
 //
 // Layers (from the outside in):
-//   worker  worker.ts, *Worker.ts, *.worker.ts and noiseWorklet.ts: run in a
-//           worker or worklet, away from the page. They may import core and
-//           worker modules, never the page's glue or UI.
+//   worker  worker.ts, worker/ services, *Worker.ts, *.worker.ts and
+//           noiseWorklet.ts: run in a worker or worklet, away from the page.
+//           They may import core and worker modules, never the page's glue
+//           or UI.
 //   ui      .tsx files and src/ui, src/icons, src/calls and src/log. They may
 //           import anything, but may only import worker modules for their
 //           types (a worker belongs behind `new Worker(new URL(...))`).
@@ -76,6 +77,7 @@ const LEGACY_CYCLES = [
 
 function layerOf(file) {
   const base = file.slice(file.lastIndexOf("/") + 1);
+  if (file.startsWith("worker/")) return "worker";
   if (WORKER.test(base)) return "worker";
   if (file.endsWith(".tsx") || UI_DIRS.some((dir) => file.startsWith(dir))) return "ui";
   if (PAGE.has(file)) return "page";

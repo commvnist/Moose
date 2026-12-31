@@ -5,7 +5,7 @@
 
 import type { Range } from "./ranges";
 import type { Change } from "./changes";
-import type { CleanAnswer, CleanCall } from "./cleaning";
+import type { CleanCall } from "./cleaning";
 import type { HelperEntry, HelpersRequest, HelpersScreen } from "./helpers";
 import type { KeyStoreAnswer, KeyStoreCall, KeyStoreError, KeyStoreKind } from "./keyStore";
 import type { PlaceEntry } from "./levels";
@@ -13,7 +13,27 @@ import type { Source } from "./keyChecks";
 import type { NewChannel } from "./privateChannel";
 import type { Choice, MemberStatus, OwnStatus, Presence, StatusEntry } from "./status";
 import type { Strict, StrictChoice, StrictEntry } from "./strict";
-import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, SearchHit, SearchResult, VerifiedEntry } from "./store";
+import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEntry, VerifiedEntry } from "./store";
+import type { FileInfo, PendingMessage, UploadChip, FilesRequest } from "./protocol/files";
+import type { SearchRequest } from "./protocol/search";
+import type { NotifyState, PlaceChoice, NoticesRequest } from "./protocol/notices";
+
+export {
+  FILES_GONE,
+  IMAGE_MAX,
+  IMAGE_TYPES,
+  MAX_FILES,
+  SOUND_TYPES,
+  VIDEO_TYPES,
+  shownInline,
+  type FileInfo,
+  type PendingMessage,
+  type TakenBack,
+  type UploadChip,
+  type FilesRequest,
+} from "./protocol/files";
+export type { FoundMessage, SearchReply, SearchRequest } from "./protocol/search";
+export type { NoticesRequest, NotifyState, PlaceChoice, PushTaken, WakeLevel } from "./protocol/notices";
 
 /// How many people a group holds, as its log counts them.
 export const GROUP_SIZE = 10;
@@ -67,6 +87,9 @@ export interface Handover {
 }
 
 export type Request =
+  | FilesRequest
+  | SearchRequest
+  | NoticesRequest
   /// `step`: the place this page's history entry names (steps.ts).
   /// `stays`: the person's word that they didn't sign out, where the app
   /// couldn't tell.
@@ -91,8 +114,6 @@ export type Request =
   | { op: "unlockedAsIs" }
   /// The system's key store's answer to the worker's call `id` (`Push`).
   | { op: "systemAnswer"; id: number; answer: KeyStoreAnswer }
-  /// How cleaning a file went (`CleanCall`).
-  | { op: "cleanAnswer"; id: string; answer: CleanAnswer }
   | { op: "lockState" }
   /// Minutes without input after which a locked device locks again, or
   /// null for only when the app closes.
@@ -264,28 +285,10 @@ export type Request =
   | { op: "command"; channel: number; community: string; bot: string; name: string; args: string }
   /// A bot card's name and commands, from its code: BotCard.
   | { op: "botCard"; code: string }
-  /// Seals and uploads `file` for the channel, without its hidden data unless
-  /// `clean` is false; answers the upload's id at
-  /// once, its progress showing in `uploads`.
-  /// `batch`: those chosen at once, so that what is too large is named together.
-  /// `size`: a picture's or video's, in pixels, where the page could tell.
-  /// `root`: the thread it is for, by its first message.
-  | { op: "attach"; id?: string; channel: number; root?: number; community?: string; conversation?: string; file: File; size?: { width: number; height: number }; clean?: boolean; batch?: string }
-  /// Uploads the files `ids` in the composer again, with or without their
-  /// hidden data.
-  | { op: "cleanUploads"; ids: string[]; clean: boolean }
-  /// Sends one file as it is, whatever is wanted for the others.
-  | { op: "uploadAsIs"; id: string }
   /// Stores drafts as they now are, by key (drafts.ts); null erases one.
   | { op: "keepDrafts"; drafts: Record<string, Draft | null> }
   /// The emoji last used here, the newest first, to keep with the account.
   | { op: "keepEmoji"; used: string[] }
-  /// Removes an upload from the composer.
-  | { op: "unattach"; id: string }
-  /// Fetches and opens a file a message carries: answers a Blob, typed
-  /// only for the image types shown inline. `where` is the server's host,
-  /// or the conversation's key.
-  | { op: "openFile"; where: string; channel: number; message: number; index: number }
   /// Answers whether this device found nothing against it; the server may
   /// still refuse it.
   /// With `anew` a change that writes a name may have it read under a new
@@ -505,13 +508,9 @@ export type Request =
   /// Has what this device holds of the vault's `items`, which `lacking`
   /// named, count as the newest.
   | { op: "useListsHere"; items: string[] }
-  /// Changes this device's notification settings.
-  | { op: "notify"; on?: boolean; text?: boolean }
   /// Makes or takes back choices of "Make this stricter", on all the
   /// account's devices.
   | { op: "strict"; choices: StrictChoice[]; on: boolean }
-  /// Sets what `place` (levels.ts) notifies of, on all the account's
-  /// devices: what is given changes. `until` as `PlaceEntry.until`.
   /// Getting an account back through friends (helpers.ts).
   | { op: "helpers"; ask: HelpersRequest }
   /// Chooses this account's state on all its devices, until then (Unix ms;
@@ -524,13 +523,6 @@ export type Request =
   | { op: "statusAnyway"; place: string; on: boolean }
   /// Whether this device is unused (activity.ts).
   | { op: "idle"; idle: boolean }
-  | { op: "place"; place: string; level?: WakeLevel | null; until?: number | null }
-  /// The home's key for push subscriptions, base64url; null where it
-  /// couldn't give it just now.
-  | { op: "pushKey" }
-  /// The browser's push subscription, made with `pushKey`, or why there
-  /// is none. `by`: what the push service is called. Answers a PushTaken.
-  | { op: "pushSubscription"; subscription: { endpoint: string; p256dh: string; auth: string } | null; problem?: string; by?: string }
   /// Sends a friend request to an address such as `bo@chat.example`, only
   /// if it is that of `identity` (hex) where that is given.
   /// By an address or a friend link. Refused with the code `KEYS_DIFFER`,
@@ -613,10 +605,6 @@ export type Request =
   /// post, begins: answers its root's id, null for a message in none or one
   /// that isn't here.
   | { op: "threadOf"; channel: number; id: number }
-  /// Searches the messages this device kept of the community shown, of a
-  /// conversation, or of all of them (`everywhere`): answers a
-  /// `SearchReply`, or null where this device keeps no messages.
-  | { op: "search"; query: string; conversation?: string; everywhere: boolean; limit: number }
   /// Shows the kept messages of `channel` around message `id`: answers
   /// whether it is now shown.
   | { op: "showFrom"; channel: number; thread?: number; id: number; conversation?: string }
@@ -1443,109 +1431,6 @@ export interface LinkPreview {
 }
 
 
-/// Image types shown in a message, when no larger than `IMAGE_MAX`. Every
-/// other file is handed out as untyped bytes, so a file its sender labels
-/// as a page never runs as one of the app's own.
-export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-export const IMAGE_MAX = 20_000_000;
-/// Sounds and videos a message plays, once asked to: likewise the only such
-/// types a file is handed out as. A browser runs no code from any of them.
-export const SOUND_TYPES = ["audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/aac", "audio/ogg", "audio/wav", "audio/x-wav", "audio/webm", "audio/flac"];
-export const VIDEO_TYPES = ["video/mp4", "video/webm", "video/ogg", "video/quicktime"];
-/// Files one message carries at most.
-export const MAX_FILES = 10;
-
-/// Whether a file of `type` and `size` is shown in its message.
-export function shownInline(type: string, size: number): boolean {
-  return IMAGE_TYPES.includes(type) && size <= IMAGE_MAX;
-}
-
-export interface FileInfo {
-  blob: string;
-  name: string;
-  type: string;
-  size: number;
-  /// The room to keep for a picture or video, in pixels, from the size its
-  /// sender's app gave (pictures.ts `roomFor`); absent where it gave none
-  /// that can be used.
-  room?: { width: number; height: number };
-}
-
-export interface PendingMessage {
-  /// Chosen by the page as it draws the message, and kept by the message
-  /// sent (`ChatMessage.sentKey`).
-  key: string;
-  channel: number;
-  /// The `ref` it has once sent, from when it is queued: what tells it from
-  /// another with the same words.
-  ref?: string;
-  /// The thread root's id, for a reply.
-  thread?: number;
-  /// A forum post's.
-  title?: string;
-  text: string;
-  /// When it was written, in Unix seconds.
-  at: number;
-  /// The files sent with it.
-  files: Omit<FileInfo, "blob">[];
-  replyTo?: number;
-  emoji?: CustomEmoji[];
-  previews?: LinkPreview[];
-  failed: boolean;
-  /// What it waits for here before it goes. Empty: for those of this person's
-  /// before it, where slow mode lets one go at a time.
-  waits?: {
-    /// Its files to be uploaded, in bytes.
-    files?: { sent: number; total: number };
-    /// Slow mode, until then (Unix ms).
-    until?: number;
-    /// The person: the hidden data of these files can't be removed.
-    stuck?: { id: string; name: string }[];
-  };
-  /// It failed and its files can't be had any more, as where the app was
-  /// closed before they were uploaded: it is written again instead of sent
-  /// again.
-  filesGone?: true;
-  /// It failed, but may have arrived, and the server couldn't tell another
-  /// try from a new message: the account's keys were changed since.
-  unsure?: true;
-}
-
-/// What is back in the composer of a message taken back.
-export interface TakenBack {
-  files: string[];
-}
-
-/// The code of a refusal as a message's files can't be had any more.
-export const FILES_GONE = "FILES_GONE";
-
-/// A file in the composer.
-export interface UploadChip {
-  id: string;
-  channel: number;
-  /// The thread it was added in, by its first message.
-  root?: number;
-  name: string;
-  type: string;
-  size: number;
-  room?: { width: number; height: number };
-  /// Sealed bytes sent, of `total`.
-  sent: number;
-  total: number;
-  ready: boolean;
-  /// What it says besides what it shows (hidden.ts): "goes" is taken out
-  /// where `clean`; "stuck" can't be, so it isn't uploaded; the others say
-  /// what stays in it. Absent where nothing is known.
-  hidden?: "goes" | "stuck" | "stays-author" | "stays-camera";
-  clean: boolean;
-  /// Its hidden data is out for good: only its server has it, without.
-  cleaned?: boolean;
-  /// The person chose that this one goes as it is.
-  asIs?: boolean;
-  /// A song that keeps its title, artist, album, number and cover.
-  song?: boolean;
-}
-
 export type Connection = "connecting" | "online" | "offline";
 
 /// A server in the rail.
@@ -1763,36 +1648,6 @@ export interface Screen {
   /// The community shown has moved, or moved back: its webhooks and bots
   /// stayed with what it was on the server it began on.
   moved: boolean;
-}
-
-/// What notifies a device about a server's messages.
-export type WakeLevel = "all" | "mentions" | "none";
-
-/// A place's own choice: `muted` as `PlaceEntry.until`, null while it isn't.
-export interface PlaceChoice {
-  level: WakeLevel | null;
-  muted: number | null;
-}
-
-/// Whether the home took this device's push address; `later`: it couldn't
-/// just now, and may still have an earlier one; `again`: it is another
-/// account's, so the phone needs a new one.
-export type PushTaken = "yes" | "no" | "later" | "again";
-
-/// This device's notification settings.
-export interface NotifyState {
-  on: boolean;
-  /// Notifications show the message's text.
-  text: boolean;
-  /// By server host, the level where nothing is chosen in a channel; a
-  /// server not listed is "mentions".
-  levels: Record<string, WakeLevel>;
-  /// Pushes reach this device with the app closed, or why they don't
-  /// (null while unasked).
-  push: { on: true } | { on: false; problem: string } | null;
-  /// Servers and conversations whose server refused this device's
-  /// wake: they send no pushes.
-  refused: string[];
 }
 
 export interface Contacts {
@@ -2264,26 +2119,6 @@ export type Push =
 
 /// What `init` answers: whether an account is kept here, or how to
 /// unlock the device that keeps it.
-/// A kept message that matched, with what is shown beside it.
-export interface FoundMessage extends SearchHit {
-  /// `where` is a conversation, not a community.
-  conversation: boolean;
-  /// The community's or conversation's name.
-  place: string;
-  channelName: string | null;
-  /// Who sent it, and the webhook it is a relayed post of.
-  name: string;
-  relayed: string | null;
-}
-
-export interface SearchReply extends SearchResult {
-  hits: FoundMessage[];
-  /// The time of the oldest message looked through, if any.
-  since: number | null;
-  /// The account has other devices, which may keep other messages.
-  others: boolean;
-}
-
 export type InitReply = Opened | { locked: LockedWays };
 
 /// `kept`: what this device remembers of where the person was.
