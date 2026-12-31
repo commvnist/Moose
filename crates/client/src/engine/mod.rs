@@ -6,6 +6,7 @@ mod commits;
 mod frames;
 mod log;
 mod restore;
+mod slots;
 use crate::*;
 
 /// What signing in waits for where the server forms its groups the other way
