@@ -84,7 +84,7 @@ test("client-state pins imported message shapes and enum values", () => {
 test("client-module-order fails a bad fixture with an upward host/method call and duplicate Engine names", () => {
   const root = mkdtempSync(join(tmpdir(), "moose-client-order-"));
   try {
-    const modules = ["session", "requests", "history", "groups", "names", "group_names", "outbox", "messages", "call", "presence", "divergence", "restore"];
+    const modules = ["session", "requests", "history", "groups", "names", "group_names", "outbox", "messages", "call", "presence", "divergence", "restore", "sign_in"];
     for (const module of modules) writeFileSync(join(root, `${module}.rs`), "// empty\n");
     writeFileSync(join(root, "lib.rs"), modules.map((m) => `mod ${m};`).join("\n") + "\n");
     writeFileSync(join(root, "session.rs"), "use super::restore::RestorePlan;\nimpl Engine { fn clash(&mut self) {} }\n");

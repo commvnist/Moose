@@ -42,6 +42,7 @@ const LAYERS = [
   ["presence"],
   ["divergence"],
   ["restore"],
+  ["sign_in"],
 ];
 
 /// Existing upward references between modules, by `from -> to`, pinned to the
@@ -65,12 +66,9 @@ const ALLOWED = new Map([
   ["requests -> names", { count: 4, reason: "RequestsHost asks names about renewed keys through Engine/host until facts/effects replace the seam" }],
   ["requests -> outbox", { count: 6, reason: "RequestsHost dispatches outbox's sealing/upload work through Engine/host until effects are returned" }],
   ["requests -> presence", { count: 2, reason: "RequestsHost dispatches statuses' due work through Engine/host until effects are returned" }],
-  ["session -> divergence", { count: 22, reason: "SessionHost reads and dispatches divergence's split/failover facts through Engine/host until facts/effects land" }],
-  ["session -> history", { count: 10, reason: "SessionHost dispatches history's catch-up work through Engine/host until effects are returned. A module's reply handlers call it too." }],
-  ["session -> names", { count: 2, reason: "SessionHost dispatches names work through Engine/host until effects are returned" }],
-  ["session -> outbox", { count: 2, reason: "SessionHost dispatches outbox work through Engine/host until effects are returned" }],
-  ["session -> presence", { count: 2, reason: "SessionHost dispatches presence's statuses work through Engine/host until effects are returned" }],
-  ["session -> requests", { count: 27, reason: "SessionHost queues and pumps requests through Engine/host until effects are returned. A module's reply handlers call it too." }],
+  ["session -> divergence", { count: 8, reason: "SessionHost reads and dispatches divergence's split/failover facts through Engine/host until facts/effects land" }],
+  ["session -> history", { count: 6, reason: "SessionHost dispatches history's catch-up work through Engine/host until effects are returned. A module's reply handlers call it too." }],
+  ["session -> requests", { count: 21, reason: "SessionHost queues and pumps requests through Engine/host until effects are returned. A module's reply handlers call it too." }],
 ]);
 
 const LAYER_OF = new Map();
@@ -302,6 +300,7 @@ const PINS = {
     "outbox/replies.rs": 2,
     "presence/replies.rs": 2,
     "session/replies.rs": 2,
+    "sign_in.rs": 9,
     "call.rs": 20,
     "divergence.rs": 110,
     "groups.rs": 64,
@@ -311,7 +310,7 @@ const PINS = {
     "outbox.rs": 46,
     "presence.rs": 25,
     "requests.rs": 75,
-    "session.rs": 79,
+    "session.rs": 76,
     "lib.rs": 250
   },
   "hostMembers": {
@@ -352,14 +351,18 @@ const PINS = {
       "swapBack": 11
     },
     "session": {
-      "members": 59,
-      "swapBack": 31
+      "members": 27,
+      "swapBack": 11
     },
     "group_names": {
       "members": 0,
       "swapBack": 0
     },
     "restore": {
+      "members": 0,
+      "swapBack": 0
+    },
+    "sign_in": {
       "members": 0,
       "swapBack": 0
     }

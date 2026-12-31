@@ -430,16 +430,16 @@ fn what_waits_is_given_back_to_who_was_removed_while_away() {
         member,
         ..Default::default()
     };
-    r.e.ready(ready(false));
+    r.e.server_ready(ready(false));
     assert!(r.e.is_removed());
     let back = (Some("are you there".into()), REMOVED.into());
     assert_eq!(told(&mut r), [back, (None, REMOVED.into())]);
     // Told once, and nothing goes once they are in again.
     r.e.disconnected();
-    r.e.ready(ready(false));
+    r.e.server_ready(ready(false));
     assert_eq!(told(&mut r), []);
     r.e.disconnected();
-    r.e.ready(ready(true));
+    r.e.server_ready(ready(true));
     assert!(r.e.queued().is_empty());
 }
 

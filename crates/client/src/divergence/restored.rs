@@ -648,7 +648,7 @@ mod tests {
         e.divergence.restoring.join_looks = 2;
         e.tell_restored();
         assert_eq!(e.divergence.restoring.told, Restored::JoinLost);
-        e.ready(pb::Ready {
+        e.server_ready(pb::Ready {
             member: true,
             ..Default::default()
         });
@@ -729,7 +729,7 @@ mod tests {
                 };
                 e.set_member(false);
                 e.set_intent(crate::Intent::SignIn);
-                e.ready(ready);
+                e.server_ready(ready);
             } else {
                 e.divergence.restoring.giving = Some(Giving {
                     next: 1,

@@ -8096,7 +8096,7 @@ mod tests {
             member: true,
             ..Default::default()
         };
-        e.ready(ready);
+        e.server_ready(ready);
         assert!(!posts(&mut e), "asked for before anything says what it may");
         let head = pb::Head {
             sequence: log.len() as u64 - 1,

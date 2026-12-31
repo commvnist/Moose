@@ -14,14 +14,14 @@ use std::collections::BTreeMap;
 
 use moose_core::community::{Community, Hub, Id, sign_entry};
 use moose_core::keys::{PublicKey, Purpose, SigningKey};
-use moose_e2ee::encryption::Group;
+use moose_e2ee::encryption::ReaderTracker;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, Signed, client_frame::Request, community_entry::Change};
 
 use crate::ServerClock;
 use crate::{
-    COPY_GRANT_SECONDS, ClientError, ENTRIES_PAGE, Engine, Event, FAILOVER_RETRY_MS,
-    FAILOVER_SOON_SECONDS, Intent, Pending, change_refused,
+    COPY_GRANT_SECONDS, ClientError, Engine, Event, FAILOVER_RETRY_MS, FAILOVER_SOON_SECONDS,
+    Intent, Pending, change_refused,
 };
 use host::{SessionHost, SessionView};
 
@@ -103,7 +103,7 @@ pub(crate) struct Session {
 
 /// What signing in waits for where the server forms its groups the other way
 /// now ([`Engine::settle_before_switch`]).
-struct BeforeSwitch {
+pub(crate) struct BeforeSwitch {
     /// The server's answer, to go on with.
     ready: pb::Ready,
     /// The log and its readers with the entries this device missed.
@@ -144,6 +144,57 @@ impl Default for Session {
             unlisted_at: None,
             server_clock: ServerClock::default(),
         }
+    }
+}
+
+/// How far the log read ahead has got against the server's head.
+pub(crate) enum Ahead {
+    /// Short of it: the entries after this one are still to read.
+    Short(u64),
+    /// Up to it; `same` where it is the server's log.
+    There { same: bool },
+}
+
+impl BeforeSwitch {
+    pub(crate) fn against(&self, head: &pb::Head) -> Ahead {
+        let log = &self.log;
+        if log.head_sequence < head.sequence {
+            return Ahead::Short(log.head_sequence);
+        }
+        let same = log.head_sequence == head.sequence && log.head_hash[..] == head.hash[..];
+        Ahead::There { same }
+    }
+
+    /// Reads `entries` on; false once they bring nothing more, or don't fit.
+    pub(crate) fn read(&mut self, entries: &[Signed]) -> bool {
+        let before = self.log.head_sequence;
+        for entry in entries {
+            let Ok(applied) = self.log.apply(entry) else {
+                return false;
+            };
+            self.tracker.observe(&self.log, &applied.effect, &|_| None);
+        }
+        self.log.head_sequence != before
+    }
+
+    /// Which of the channels a slot lacks are to be asked about: those `me`
+    /// read since the slot's group last did. Remembers how many answers to
+    /// wait for.
+    pub(crate) fn asks(
+        &mut self,
+        lacking: Vec<(Id, u64, Vec<Id>)>,
+        me: &PublicKey,
+    ) -> Vec<(Id, Id)> {
+        let mut asks = Vec::new();
+        for (slot, since, channels) in lacking {
+            for channel in channels {
+                if self.tracker.read_since(channel, me, since) {
+                    asks.push((slot, channel));
+                }
+            }
+        }
+        self.left = asks.len();
+        asks
     }
 }
 
@@ -597,260 +648,61 @@ impl Session {
         host.pump(self);
     }
 
-    fn ready(&mut self, host: &mut SessionHost<'_>, mut ready: pb::Ready) {
+    /// The server answered the sign-in.
+    pub(crate) fn answered(&mut self) {
         self.moving_tries = 0;
-        host.asking_begins(self);
-        let statuses = std::mem::take(&mut ready.statuses);
-        host.statuses_ready(self, statuses, ready.hidden);
-        if self.only_signs_in {
-            self.signed_in = true;
-            host.event(Event::SignedIn { member: false });
-            return;
-        }
-        if let Some(side) = ready.superseded.take()
-            && host.give_way(self, side)
-        {
-            return;
-        }
-        if let Some(side) = ready.lost_branch.take() {
-            // Carried once caught up.
-            host.offered_lost_branch(self, side);
-        }
-        host.unsettled_hub_says(&ready.takeovers);
-        self.settle_before_switch(host, ready);
     }
 
-    /// Where the server forms its groups the other way now, every group held
-    /// is left ([`Engine::switch_mode`]) and with it the keys of a channel it
-    /// ran for that this device doesn't know the start of yet
-    /// ([`Engine::lacks`]). So that is asked first, for channels it has read
-    /// ever since by the entries it missed too; the state saved until then is
-    /// the one from before.
-    fn settle_before_switch(&mut self, host: &mut SessionHost<'_>, ready: pb::Ready) {
-        let slots: Vec<_> = host.slots().keys().copied().collect();
-        let has_lacks = slots.iter().any(|&slot| host.has_lacks(self, slot));
-        let needs = ready.shared_groups != host.shared() && has_lacks;
-        let Some(log) = host.community_cloned().filter(|_| needs) else {
-            return self.ready_on(host, ready);
-        };
-        let head = ready.head.clone();
-        self.before_switch = Some(Box::new(BeforeSwitch {
-            ready,
-            log,
-            tracker: host.tracker_cloned(),
-            left: 0,
-        }));
-        self.look_ahead(host, head);
+    /// Whether this engine only signs in for others. Where it does, that
+    /// answer completes it, so this also marks the session signed in.
+    pub(crate) fn signed_in_only(&mut self) -> bool {
+        self.signed_in |= self.only_signs_in;
+        self.only_signs_in
     }
 
-    /// Asks for the entries this device missed up to `head`; once there are
-    /// none, where the channels start. A log that differs from the server's
-    /// says nothing of who may read.
-    fn look_ahead(&mut self, host: &mut SessionHost<'_>, head: Option<pb::Head>) {
-        let Some(head) = head else {
-            return self.settled_before_switch(host);
-        };
-        let Some(ahead) = &self.before_switch else {
-            return self.settled_before_switch(host);
-        };
-        let log = &ahead.log;
-        if log.head_sequence < head.sequence {
-            let after = log.head_sequence;
-            return host.request(
-                self,
-                Pending::LogAhead,
-                Request::GetEntries(pb::GetEntries {
-                    after,
-                    from_start: false,
-                    limit: ENTRIES_PAGE,
-                    reads_take_over: true,
-                }),
-            );
-        }
-        let same = log.head_sequence == head.sequence && log.head_hash[..] == head.hash[..];
-        let slots: Vec<(Id, u64)> = host
-            .slots()
-            .iter()
-            .map(|(&slot, s)| {
-                let of = s.group.as_ref().and_then(Group::head);
-                (slot, of.map_or(0, |h| h.sequence))
-            })
-            .collect();
-        let mut slot_lacks = Vec::new();
-        for (slot, since) in slots {
-            if !same {
-                continue;
-            }
-            let me = host.device_key();
-            let channels: Vec<Id> = host
-                .lacks(self, slot)
-                .into_iter()
-                .map(|(channel, _)| channel)
-                .collect();
-            slot_lacks.push((slot, since, me, channels));
-        }
-        let asks = {
-            let Some(ahead) = &self.before_switch else {
-                return self.settled_before_switch(host);
-            };
-            let mut asks = Vec::new();
-            for (slot, since, me, channels) in slot_lacks {
-                for channel in channels {
-                    if ahead.tracker.read_since(channel, &me, since) {
-                        asks.push((slot, channel));
-                    }
-                }
-            }
-            asks
-        };
-        if asks.is_empty() {
-            return self.settled_before_switch(host);
-        }
-        self.before_switch.as_mut().expect("looked at above").left = asks.len();
-        for (slot, channel) in asks {
-            let tries = 0;
-            host.request(
-                self,
-                Pending::LeftSegments {
-                    slot,
-                    channel,
-                    tries,
-                },
-                Request::GetSegments(pb::GetSegments { channel, group: 0 }),
-            );
-        }
-    }
-
-    fn looked_ahead(&mut self, host: &mut SessionHost<'_>, e: pb::Entries) {
-        let Some(ahead) = &mut self.before_switch else {
-            return;
-        };
-        let before = ahead.log.head_sequence;
-        for entry in &e.entries {
-            let Ok(applied) = ahead.log.apply(entry) else {
-                return self.settled_before_switch(host);
-            };
-            ahead
-                .tracker
-                .observe(&ahead.log, &applied.effect, &|_| None);
-        }
-        if ahead.log.head_sequence == before {
-            return self.settled_before_switch(host);
-        }
-        self.look_ahead(host, e.head);
-    }
-
-    /// One question of [`Engine::settle_before_switch`] is done with.
-    fn settled_before_switch(&mut self, host: &mut SessionHost<'_>) {
-        let Some(mut ahead) = self.before_switch.take() else {
-            return;
-        };
-        if ahead.left > 1 {
-            ahead.left -= 1;
-            self.before_switch = Some(ahead);
-        } else {
-            self.ready_on(host, ahead.ready);
-        }
-    }
-
-    /// Goes on signing in, once nothing of the groups held is needed.
-    fn ready_on(&mut self, host: &mut SessionHost<'_>, mut ready: pb::Ready) {
-        self.signed_in = true;
-        host.names_keys_may_come(self);
+    /// Takes what the answer says of the server.
+    pub(crate) fn takes(&mut self, ready: &mut pb::Ready, now: u64) {
         self.hub_clears = ready.message_timer;
         self.max_file = ready.max_file;
         self.door = std::mem::take(&mut ready.door);
-        self.server_clock.heard(ready.server_time, host.now());
-        host.sealing_reached(self);
-        host.compare_heads(self, &ready);
-        host.set_replaced(ready.keys_replaced);
-        self.packages_held = (ready.last_resort_held, ready.key_packages_held);
-        // Sent on the last connection, they may have been stored.
-        host.clear_offered(self);
-        if ready.shared_groups != host.shared() {
-            if host.log_empty() {
-                // Nothing replayed yet: the tracker's skip before this
-                // device is listed stays.
-                host.set_assignment_mode(ready.shared_groups);
-            } else if let Err(e) = host.switch_mode(self, ready.shared_groups) {
-                host.fail(
-                    self,
-                    None,
-                    format!("This device's encryption state couldn't be kept ({e})."),
-                );
-            }
-        }
-        // Signing in where this device last read the community as a
-        // member, with no join under way, means it was removed meanwhile.
-        if !ready.member
-            && host.community().is_some()
-            && matches!(self.intent, Intent::SignIn)
-            && !host.join_lost(self)
-        {
-            let me = host.identity();
-            if !self.removed && host.community_has_member(&me) {
-                host.no_longer_member(self);
-            }
-            // The log told of it already.
-            self.removed = true;
-            host.restores_no_more(self);
-        }
-        self.member = ready.member;
-        host.tell_restored(self);
-        host.event(Event::SignedIn {
-            member: ready.member,
-        });
-        if ready.member {
-            host.fetch_entries(self);
-            // A pause left from before the connection dropped would ask a
-            // second time.
-            host.group_names_signed_in(self);
-            host.ask_names(self);
-            host.member_ready_after(self);
-            return;
-        }
-        match self.intent.clone() {
-            // Its channels and invite follow once the founding lands
-            // (caught_up).
-            Intent::Found {
-                claim_token, name, ..
-            } if ready.needs_founding => {
-                let found = host.found_change(
-                    self,
-                    pb::Found {
-                        name,
-                        owner_document: Some(host.document_cloned()),
-                        ..Default::default()
-                    },
-                );
-                let found = host.sign_founding(found);
-                host.submit(self, found, claim_token);
-            }
-            // Its channel and invites follow once the founding lands
-            // (caught_up).
-            Intent::Start { kind, name, .. } if ready.needs_founding => {
-                let found = host.found_change(
-                    self,
-                    pb::Found {
-                        name,
-                        owner_document: Some(host.document_cloned()),
-                        kind: kind.into(),
-                        ..Default::default()
-                    },
-                );
-                let found = host.sign_founding(found);
-                host.submit(self, found, String::new());
-            }
-            Intent::Found { .. } => host.event(Event::AdmissionRefused {
-                message: "This server is already set up. Ask its owner for an invite.".into(),
-            }),
-            Intent::Start { .. } => host.event(Event::AdmissionRefused {
-                message: "This conversation was already set up.".into(),
-            }),
-            Intent::Join { .. } | Intent::Rotate { .. } => {
-                host.request(self, Pending::Head, Request::GetHead(self.head_request()));
-            }
-            Intent::SignIn => {}
+        self.server_clock.heard(ready.server_time, now);
+    }
+
+    /// The key packages the server says it holds for this device.
+    pub(crate) fn holds_packages(&mut self, ready: &mut pb::Ready) {
+        let last_resort = std::mem::take(&mut ready.last_resort_held);
+        self.packages_held = (last_resort, ready.key_packages_held);
+    }
+
+    /// Holds the answer until what the groups held still need is known.
+    pub(crate) fn wait_to_switch(
+        &mut self,
+        ready: pb::Ready,
+        log: Community,
+        tracker: ReaderTracker,
+    ) {
+        self.before_switch = Some(Box::new(BeforeSwitch {
+            ready,
+            log,
+            tracker,
+            left: 0,
+        }));
+    }
+
+    pub(crate) fn before_switch(&mut self) -> Option<&mut BeforeSwitch> {
+        self.before_switch.as_deref_mut()
+    }
+
+    /// One question asked before switching is done with: the answer to go on
+    /// with, once all are.
+    pub(crate) fn one_answered(&mut self) -> Option<pb::Ready> {
+        let mut ahead = self.before_switch.take()?;
+        if ahead.left > 1 {
+            ahead.left -= 1;
+            self.before_switch = Some(ahead);
+            None
+        } else {
+            Some(ahead.ready)
         }
     }
 
@@ -1118,18 +970,6 @@ impl Engine {
         self.with_session(|session, host| session.sign_failover(host, since, gathered, head));
     }
 
-    pub(crate) fn ready(&mut self, ready: pb::Ready) {
-        self.with_session(|session, host| session.ready(host, ready));
-    }
-
-    pub(crate) fn looked_ahead(&mut self, e: pb::Entries) {
-        self.with_session(|session, host| session.looked_ahead(host, e));
-    }
-
-    pub(crate) fn settled_before_switch(&mut self) {
-        self.with_session(|session, host| session.settled_before_switch(host));
-    }
-
     /// Gives an engine restored as a member the [`Intent::Found`] or
     /// [`Intent::Start`] that founded its community or conversation, while
     /// the app has not yet seen the setup done ([`Engine::is_set_up`]):
@@ -1357,5 +1197,64 @@ impl Engine {
 
     pub(crate) fn clear_relay_dates(&mut self) {
         self.session.relay_dated.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use moose_core::address::Address;
+    use moose_core::identity::{DocumentContent, RecoveryKey, sign_document};
+
+    use super::*;
+
+    /// A log of its founding entry alone.
+    fn founded() -> Community {
+        let owner = SigningKey::generate();
+        let document = sign_document(
+            &owner,
+            &DocumentContent {
+                recovery: RecoveryKey::generate().public(),
+                address: Address::parse("someone@home.example").unwrap(),
+                display_name: "Someone".into(),
+                devices: vec![],
+                revoked: vec![],
+                version: 1,
+            },
+        );
+        let found = pb::Found {
+            name: "Friends".into(),
+            owner_document: Some(document),
+            ..Default::default()
+        };
+        let first = sign_entry(&owner, 0, None, 1000, Change::Found(found));
+        Community::replay(&[first]).unwrap()
+    }
+
+    #[test]
+    fn a_log_read_ahead_is_told_apart_from_the_servers() {
+        let log = founded();
+        let (sequence, hash) = (log.head_sequence, log.head_hash.to_vec());
+        let ahead = BeforeSwitch {
+            ready: pb::Ready::default(),
+            log,
+            tracker: ReaderTracker::default(),
+            left: 0,
+        };
+        let at = |sequence, hash| {
+            ahead.against(&pb::Head {
+                sequence,
+                hash,
+                ..Default::default()
+            })
+        };
+        assert!(matches!(
+            at(sequence + 1, hash.clone()),
+            Ahead::Short(after) if after == sequence
+        ));
+        assert!(matches!(at(sequence, hash), Ahead::There { same: true }));
+        assert!(matches!(
+            at(sequence, vec![0; 32]),
+            Ahead::There { same: false }
+        ));
     }
 }

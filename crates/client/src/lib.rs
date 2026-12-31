@@ -28,6 +28,7 @@ mod presence;
 mod requests;
 mod restore;
 mod session;
+mod sign_in;
 
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
@@ -4671,8 +4672,10 @@ impl Engine {
     fn answered(&mut self, pending: Pending, reply: Reply) -> Result<(), ClientError> {
         match &pending {
             Pending::Call(..) => self.call_answered(pending, reply),
-            Pending::Auth
-            | Pending::MoveSpace { .. }
+            Pending::Auth | Pending::LogAhead | Pending::LeftSegments { .. } => {
+                self.sign_in_answered(pending, reply)
+            }
+            Pending::MoveSpace { .. }
             | Pending::KeepReplica { .. }
             | Pending::GatherReports { .. }
             | Pending::CopyHead { .. }
@@ -4684,8 +4687,6 @@ impl Engine {
             | Pending::PublishIdentity
             | Pending::HostState
             | Pending::AskHost
-            | Pending::LogAhead
-            | Pending::LeftSegments { .. }
             | Pending::SetWake => self.session_answered(pending, reply),
             Pending::Split
             | Pending::GiveBack
@@ -4768,9 +4769,8 @@ impl Engine {
             | Pending::Publish
             | Pending::HostState
             | Pending::AskHost
-            | Pending::PublishIdentity
-            | Pending::LogAhead
-            | Pending::LeftSegments { .. } => self.session_refused(pending, e),
+            | Pending::PublishIdentity => self.session_refused(pending, e),
+            Pending::LogAhead | Pending::LeftSegments { .. } => self.sign_in_refused(pending, e),
             Pending::Split
             | Pending::GiveBack
             | Pending::LostJoin

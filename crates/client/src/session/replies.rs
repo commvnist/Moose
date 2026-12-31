@@ -9,7 +9,6 @@ impl Engine {
         reply: Reply,
     ) -> Result<(), ClientError> {
         match (pending, reply) {
-            (Pending::Auth, Reply::Ready(ready)) => self.ready(ready),
             (Pending::MoveSpace { from, space }, Reply::MoveState(m)) => {
                 let stage = match pb::move_state::State::try_from(m.state) {
                     Ok(pb::move_state::State::Ready) => MoveStage::Ready,
@@ -54,13 +53,6 @@ impl Engine {
             (Pending::PublishIdentity, Reply::Ok(_)) => {}
             (Pending::HostState | Pending::AskHost, Reply::HostState(h)) => {
                 self.events.push(Event::HostState(h));
-            }
-            (Pending::LogAhead, Reply::Entries(e)) => self.looked_ahead(e),
-            (Pending::LeftSegments { slot, channel, .. }, Reply::Segments(mut list)) => {
-                list.segments.retain(|s| s.channel == channel);
-                self.place(slot, &list.segments);
-                self.hand_on_left(slot);
-                self.settled_before_switch();
             }
             (Pending::SetWake, Reply::Ok(_)) => {}
             _ => return Err(ClientError::Malformed),
@@ -151,26 +143,6 @@ impl Engine {
             // Each server also takes the document at sign-in and from the
             // log's entries; a refused push loses nothing.
             Pending::PublishIdentity => {}
-            Pending::LogAhead => self.settled_before_switch(),
-            Pending::LeftSegments {
-                slot,
-                channel,
-                tries,
-            } => {
-                let failed = matches!(code, ErrorCode::Internal | ErrorCode::Unavailable);
-                match SEGMENTS_FAILED_WAITS_MS.get(tries).filter(|_| failed) {
-                    Some(wait) => self.queue_request_at(
-                        self.now_ms + wait,
-                        Pending::LeftSegments {
-                            slot,
-                            channel,
-                            tries: tries + 1,
-                        },
-                        Request::GetSegments(pb::GetSegments { channel, group: 0 }),
-                    ),
-                    None => self.settled_before_switch(),
-                }
-            }
             _ => return Err(ClientError::Malformed),
         }
         Ok(())
