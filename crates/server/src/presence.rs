@@ -4,6 +4,8 @@
 //! Everything that tells members who is here goes through this file, which
 //! leaves out whoever appears offline (status.rs).
 
+pub mod status;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +13,7 @@ use moose_crypto::keys::PublicKey;
 use moose_proto::v1::{self as pb, Hidden};
 
 use crate::community::CommunityService;
-use crate::{App, Outgoing, status};
+use crate::{App, Outgoing};
 
 /// How long members wait to be told of someone whose app may have yet to
 /// say whether they appear offline.

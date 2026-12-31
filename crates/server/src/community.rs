@@ -37,6 +37,9 @@ use crate::log_allowance::{LogAllowance, Over, Whose};
 use crate::told::{self, Stamp};
 
 mod append;
+pub mod log_allowance;
+pub mod spaces;
+pub mod takeovers;
 
 /// How far an entry's own time may be from the server's clock.
 pub const MAX_CLOCK_SKEW_SECONDS: u64 = 300;

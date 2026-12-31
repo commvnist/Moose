@@ -620,7 +620,7 @@ says_indexes() { printf '#!/bin/sh\ncase "$*" in *" moosed status") echo "versio
 says_indexes '1 not built yet: the disk had too little room, or the database stopped meanwhile'
 check "doctor tells of an index that waits to be built" "(PATH='$WORK/stand-in:$PATH'; doctor_says ' ! .*indexes of its database: 1 not built')"
 # And what it says itself, where the server under test has that line.
-if grep -q '"clock"' crates/server/src/health.rs; then
+if grep -q '"clock"' crates/server/src/operations/health.rs; then
     docker exec moose-postgres-1 psql -U moose -qc "INSERT INTO server_settings (name, value) SELECT 'expiry_clock', convert_to(json_build_object('at', n, 'rest', json_build_object('by', 691200, 'on', n, 'ran', 0))::text, 'UTF8') FROM (SELECT extract(epoch FROM now())::bigint AS n) AS t ON CONFLICT (name) DO UPDATE SET value = excluded.value"
     check "it tells of what the server itself says of a jump" "doctor_says ' ! The server.s clock jumped by 8 days on .* UTC'"
 fi

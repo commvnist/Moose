@@ -53,6 +53,13 @@ use crate::{App, Outgoing, community, db, random_bytes, told};
 
 type HmacSha256 = Hmac<Sha256>;
 
+pub mod came_back;
+pub mod device_lock;
+pub mod doors;
+pub mod helpers;
+pub mod link;
+pub mod operator;
+pub mod places;
 pub mod signin;
 use signin::{note_removal, way_in_shown};
 

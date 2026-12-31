@@ -38,9 +38,9 @@ const KEPT = {
   "crates/server/src/lib.rs": ["rotation/{key}", "profile/{name}", "id/{name}", "server", "load", "network"]
     .map((path) => `"/.well-known/moose/${path}"`)
     .concat(`"moose:{}:{database}:"`),
-  "crates/server/src/peer.rs": [`"moose-peer"`, `"moose-grant"`],
-  "crates/server/src/servers.rs": [`"/.well-known/moose/server"`],
-  "crates/server/src/network.rs": [`"moose-network:"`, `"/.well-known/moose/network"`],
+  "crates/server/src/federation/peer.rs": [`"moose-peer"`, `"moose-grant"`],
+  "crates/server/src/federation/servers.rs": [`"/.well-known/moose/server"`],
+  "crates/server/src/federation/network.rs": [`"moose-network:"`, `"/.well-known/moose/network"`],
   "crates/bot/src/lib.rs": [`"x-moose-signature"`],
   "crates/crypto/src/keys.rs": [`"moose-verify:1:"`],
   "crates/proto/src/lib.rs": [`moose.v1`],

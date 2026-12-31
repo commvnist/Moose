@@ -25,12 +25,12 @@ const ROOT = fileURLToPath(new URL("../crates/server/src/", import.meta.url));
 /// Tables written through a `{table}` SQL placeholder, by file. Keep in step
 /// with the table arrays beside each format! call.
 const DYNAMIC_TABLES = {
-  // expiry.rs: contact(), times("spaces", ...), times("failover_notices", ...).
-  "expiry.rs": ["spaces", "failover_notices", "peer_contact", "founding_contact"],
-  // failover.rs: contact_table() returns founding_contact for space 0, else peer_contact.
-  "failover.rs": ["peer_contact", "founding_contact"],
-  // operator.rs: account deletion/suspension loops over these tables.
-  "operator.rs": ["removed_devices", "announced_moves", "listed_devices", "signed_out_devices"],
+  // delivery/expiry.rs: contact(), times("spaces", ...), times("failover_notices", ...).
+  "delivery/expiry.rs": ["spaces", "failover_notices", "peer_contact", "founding_contact"],
+  // federation/failover.rs: contact_table() returns founding_contact for space 0, else peer_contact.
+  "federation/failover.rs": ["peer_contact", "founding_contact"],
+  // account/operator.rs: account deletion/suspension loops over these tables.
+  "account/operator.rs": ["removed_devices", "announced_moves", "listed_devices", "signed_out_devices"],
   // account.rs: an account returning here clears lapses on these tables.
   "account.rs": ["removed_devices", "announced_moves"],
   // account/signin.rs: renewing a sign-in moves its notices and seen marks.
@@ -40,34 +40,22 @@ const DYNAMIC_TABLES = {
 /// Tables written by more than one service: owner, then each other writer and
 /// why it must write the table directly.
 const SHARED = {
-  account_notices: {
-    owner: "account",
-    others: { helpers: "recovery helpers file and clear their own notices" },
-  },
-  account_sessions: {
-    owner: "account",
-    others: {
-      doors: "records the door a live request came through",
-      operator: "suspension and deletion end sessions",
-    },
-  },
   announced_moves: {
     owner: "account",
-    others: {
-      identity: "drops moves that name an old address",
-      operator: "deletion and expiry clear announcements",
-    },
+    others: { directory: "drops moves that name an old address" },
   },
   attestations: {
     owner: "community",
-    others: { moves: "copies and failover moves carry logs", operator: "deletion clears keys" },
+    others: {
+      account: "operator deletion clears keys",
+      federation: "copies and failover moves carry logs",
+    },
   },
   blobs: {
     owner: "media",
     others: {
-      aside: "copies set old messages' files aside",
       delivery: "message deletion releases files",
-      moves: "copies and deletes files with their space",
+      federation: "copies set old messages' files aside and moves carry them",
     },
   },
   call_rooms: {
@@ -80,7 +68,10 @@ const SHARED = {
   },
   claimed_key_packages: {
     owner: "delivery",
-    others: { db: "startup drops old call claims", operator: "deletion clears keys" },
+    others: {
+      account: "operator deletion clears keys",
+      db: "startup drops old call claims",
+    },
   },
   commit_leases: {
     owner: "delivery",
@@ -88,133 +79,108 @@ const SHARED = {
   },
   commit_pace: {
     owner: "delivery",
-    others: { community: "space and member removal cascades", operator: "deletion clears pacing" },
+    others: {
+      account: "operator deletion clears pacing",
+      community: "space and member removal cascades",
+    },
   },
   commit_senders: {
     owner: "delivery",
-    others: { community: "space and member removal cascades", operator: "deletion clears senders" },
+    others: {
+      account: "operator deletion clears senders",
+      community: "space and member removal cascades",
+    },
   },
   deleted_sends: {
     owner: "delivery",
     others: {
-      aside: "copies remember lost deletions",
       community: "space deletion cascade",
-      moves: "copies and deletes send markers with the space",
-    },
-  },
-  device_locks: {
-    owner: "device_lock",
-    others: {
-      account: "key changes and device removal clear locks",
-      operator: "suspension and deletion clear locks",
+      federation: "copies remember lost deletions and move markers with the space",
     },
   },
   doors: {
-    owner: "doors",
-    others: { expiry: "clock repair pulls future greeting times back" },
+    owner: "account",
+    others: { delivery: "clock repair pulls future greeting times back" },
   },
   failover_notices: {
-    owner: "failover",
+    owner: "federation",
     others: {
       community: "a failover entry opens its notice",
-      expiry: "clock repair pulls future times back",
-      moves: "copies carry notices",
+      delivery: "clock repair pulls future times back",
     },
   },
   founding_contact: {
-    owner: "failover",
-    others: { expiry: "clock repair pulls future contact back" },
+    owner: "federation",
+    others: { delivery: "clock repair pulls future contact back" },
   },
   governance_log: {
     owner: "community",
-    others: { moves: "copies and failover move the log" },
+    others: { federation: "copies and failover move the log" },
   },
   group_commits: {
     owner: "delivery",
-    others: { moves: "copies and failover move commits" },
+    others: { federation: "copies and failover move commits" },
   },
   group_segments: {
     owner: "delivery",
-    others: { community: "space deletion cascade", moves: "copies and failover move segments" },
+    others: { community: "space deletion cascade", federation: "copies and failover move segments" },
   },
   groups: {
     owner: "delivery",
-    others: { community: "space deletion cascade", moves: "copies and failover move groups" },
-  },
-  home_accounts: {
-    owner: "account",
-    others: {
-      came_back: "startup upgrade repairs removed-device dates",
-      operator: "suspension, resumption and deletion of accounts",
-    },
+    others: { community: "space deletion cascade", federation: "copies and failover move groups" },
   },
   identities: {
-    owner: "identity",
-    others: {
-      account: "account key changes store the new document",
-      doors: "records the door a member came through",
-      operator: "deletion marks keys closed",
-    },
-  },
-  identity_rotations: {
-    owner: "account",
-    others: { operator: "deletion clears rotation statements" },
+    owner: "directory",
+    others: { account: "account key changes store the new document, and doors record members" },
   },
   key_packages: {
     owner: "delivery",
     others: {
+      account: "operator deletion clears keys",
       community: "join and removal drop stale key packages",
       db: "startup drops old call packages",
-      operator: "deletion clears keys",
     },
   },
   keyring_answers: {
     owner: "delivery",
-    others: { aside: "copies clean answers for set-aside messages" },
+    others: { federation: "copies clean answers for set-aside messages" },
   },
   listed_devices: {
-    owner: "identity",
-    others: { account: "signing out marks a device as left", operator: "deletion clears devices" },
+    owner: "directory",
+    others: { account: "signing out marks a device as left, and deleting clears devices" },
   },
   member_presence: {
     owner: "community",
-    others: { operator: "deletion clears presence rows" },
+    others: { account: "operator deletion clears presence rows" },
   },
   member_statuses: {
-    owner: "status",
+    owner: "presence",
     others: {
+      account: "operator deletion clears statuses",
       community: "space deletion and member removal cascade",
-      moves: "copies and deletes statuses with the space",
-      operator: "deletion clears statuses",
+      federation: "copies and deletes statuses with the space",
     },
   },
   messages: {
     owner: "delivery",
     others: {
-      aside: "copies set old messages aside",
       community: "space deletion cascade",
-      expiry: "retention and clock repair clear due messages",
-      moves: "copies and failover move messages",
+      federation: "copies set old messages aside and move messages",
     },
   },
   peer_contact: {
-    owner: "failover",
-    others: { expiry: "clock repair pulls future contact back" },
+    owner: "federation",
+    others: { delivery: "clock repair pulls future contact back" },
   },
   push_wakes: {
-    owner: "push",
-    others: { operator: "deletion clears wakes" },
-  },
-  removed_devices: {
-    owner: "account",
-    others: { operator: "operator deletion and erasure record removals" },
+    owner: "notify",
+    others: { account: "operator deletion clears wakes" },
   },
   reports: {
     owner: "reports",
     others: {
-      aside: "copies set reported messages aside",
       delivery: "deleting a message clears reports of it",
-      moves: "copies and failover move reports",
+      federation: "copies set reported messages aside and move reports",
     },
   },
   server_settings: {
@@ -222,43 +188,26 @@ const SHARED = {
     others: {
       account: "writes its own server_alive setting",
       bus: "writes its own cross-process setting",
-      collecting: "writes its own sweep setting",
       community: "writes its own community setting",
+      federation: "writes its own sweep setting",
     },
   },
-  sign_in_places: {
-    owner: "account",
-    others: { places: "rewrites old unsealed place hashes" },
-  },
-  signed_out_devices: {
-    owner: "account",
-    others: { operator: "deletion and expiry clear signed-out devices" },
-  },
   spaces: {
-    owner: "spaces",
+    owner: "community",
     others: {
-      aside: "copies record set-aside state on the space",
-      community: "records split/failover state and deletes spaces",
+      account: "doors record a space's door state",
       db: "startup upgrade seeds and repairs space rows",
-      doors: "records a space's door state",
-      expiry: "clock repair pulls future space times back",
-      failover: "failover moves and splits update the space",
-      moves: "copies and moves carry the space",
-      replicas: "replica reads record their state on the space",
-      takeovers: "handover updates the space",
+      delivery: "clock repair pulls future space times back",
+      federation: "copies, failover, moves and replicas record their state on the space",
     },
   },
   takeovers: {
-    owner: "takeovers",
-    others: { moves: "copies and failover move takeovers" },
+    owner: "community",
+    others: { federation: "copies and failover move takeovers" },
   },
   webhook_doors: {
-    owner: "webhooks",
-    others: { doors: "records the door a webhook post came through" },
-  },
-  webhook_posts: {
-    owner: "webhooks",
-    others: { expiry: "clock repair pulls future claim times back" },
+    owner: "delivery",
+    others: { account: "doors records the door a webhook post came through" },
   },
 };
 

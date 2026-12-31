@@ -14,6 +14,10 @@
 //! a multiple of what is still free there: while there is plenty nobody
 //! meets it, and nobody can take the last of it.
 
+pub mod sent;
+pub mod shares;
+pub mod uploaders;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
