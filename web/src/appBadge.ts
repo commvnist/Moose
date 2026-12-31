@@ -3,7 +3,7 @@
 // the desktop app gives its worker no way to set it.
 
 import type { Client } from "./client";
-import { desktop } from "./desktop";
+import { platform } from "./platform";
 import type { Screen } from "./shared/protocol";
 import { isDnd } from "./shared/status";
 
@@ -26,11 +26,6 @@ export function showUnreadOnIcon(client: Client): () => void {
     const count = unreadCount(screen);
     if (count === shown) return;
     shown = count;
-    if (desktop) {
-      void desktop.setBadge(count);
-    } else if ("setAppBadge" in navigator) {
-      // Refused where the app isn't installed, or badges are off: nothing to show then.
-      void (count > 0 ? navigator.setAppBadge(count) : navigator.clearAppBadge()).catch(() => {});
-    }
+    platform.setUnreadBadge(count);
   });
 }

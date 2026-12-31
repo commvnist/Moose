@@ -5,14 +5,13 @@ import { useEffect, useState } from "react";
 import { Cancelled, passkeysLikely, usePasskey } from "./passkey";
 import type { WayIn } from "./shared/protocol";
 import { client } from "./session";
-import { phonePasskey } from "./phonePasskey";
-import { inApp } from "./system";
+import { platform } from "./platform";
 
 /// Whether the account's passkey can be used here.
 export function usePasskeysHere(): boolean {
   const [here, setHere] = useState(false);
   useEffect(() => {
-    void passkeysLikely().then((likely) => setHere(likely && (!inApp || !!phonePasskey)));
+    void passkeysLikely().then((likely) => setHere(likely && (!platform.inApp || !!platform.passkey)));
   }, []);
   return here;
 }

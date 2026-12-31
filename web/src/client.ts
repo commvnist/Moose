@@ -10,10 +10,11 @@ import { ANEW, ANEW_NOW, RELOADED } from "./shared/storageNames";
 import type { Leaves } from "./shared/store";
 import { readCommon } from "./password";
 import { leavingHere } from "./shared/leaving";
-import { askKeyStore, inPhoneApp } from "./system";
+import { askKeyStore } from "./system";
+import { platform } from "./platform";
+const inPhoneApp = platform.inPhoneApp;
 import { quietly, say } from "./ui/Notice";
 import engineUrl from "./wasm/moose_wasm_bg.wasm?url";
-import { sayMaking } from "./phoneMove";
 
 export type Notice = Extract<Push, { type: "notify" | "unnotify" }>;
 
@@ -229,7 +230,7 @@ export class Client {
         } else if (data.type === "anew") {
           void this.anew();
         } else if (data.type === "making") {
-          sayMaking("making");
+          platform.sayMoveMaking("making");
         } else if (data.type === "puttingBack") {
           this.puttingBack = data.part;
           for (const listener of this.puttingListeners) listener();

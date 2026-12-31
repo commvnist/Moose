@@ -17,7 +17,7 @@ import type { Action, Member, Role, Screen } from "./shared/protocol";
 import { endsAlike, goesSoon, keyText, printText } from "./savedKey";
 import { client } from "./session";
 import { openSettings } from "./settingsState";
-import { inPhoneApp } from "./system";
+import { platform } from "./platform";
 import { CopyButton, useCopy } from "./ui/Copy";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
@@ -452,7 +452,7 @@ function ShownKey({ screen, recovery, last, onClose }: { screen: Screen; recover
           Save as a file
         </button>
         {/* Android's web view can't print. */}
-        {!inPhoneApp && (
+        {!platform.inPhoneApp && (
           <button type="button" onClick={() => printText(file())}>
             Print
           </button>

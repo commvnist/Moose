@@ -28,7 +28,7 @@ import { SaveRecoveryKey } from "./Setup";
 import { ChangePassword } from "./SignIn";
 import { StricterDialog, StrictToggle, useLockState } from "./Stricter";
 import { NewRecoveryKey } from "./profiles";
-import { inApp } from "./system";
+import { platform } from "./platform";
 import { useListsHere } from "./ui/listsHere";
 import { Notice, orSay } from "./ui/Notice";
 
@@ -41,7 +41,7 @@ const LOOK_AGAIN_MS = 10_000;
 /// What the first line depends on that this page has to ask for.
 function useAsked(home: HomeScreen | null) {
   const [signIns, setSignIns] = useState<SignedIn[] | null>(null);
-  const [system, setSystem] = useState<SystemState | null | undefined>(inApp ? undefined : null);
+  const [system, setSystem] = useState<SystemState | null | undefined>(platform.inApp ? undefined : null);
   const listed = home?.devices.map((d) => d.device).join();
   useEffect(() => {
     // An answer from before the server went out of reach says nothing now.
@@ -51,7 +51,7 @@ function useAsked(home: HomeScreen | null) {
     return () => clearInterval(timer);
   }, [listed]);
   useEffect(() => {
-    if (!inApp) return;
+    if (!platform.inApp) return;
     const look = () => void client.request<SystemState | null>({ op: "systemState" }).then(setSystem, () => setSystem(undefined));
     look();
     addEventListener(LOCK_CHANGED, look);

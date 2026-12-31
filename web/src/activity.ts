@@ -2,7 +2,7 @@
 // devices: with none in use, the account shows as away (statuses.ts).
 
 import type { Client } from "./client";
-import { desktop } from "./desktop";
+import { platform } from "./platform";
 
 /// Unused for so long, a computer is idle.
 const COMPUTER_IDLE_MS = 10 * 60_000;
@@ -31,13 +31,13 @@ export function isIdle({ phone, visible, inCall, since, system }: Use): boolean 
 /// Tells the worker each time this device comes into use or is left. Returns
 /// the function that stops it.
 export function watchUse(client: Client, inCall: () => boolean): () => void {
-  const phone = !desktop && matchMedia("(pointer: coarse) and (hover: none)").matches;
+  const phone = platform.phoneLayout();
   let last = Date.now();
   let told = false;
   const look = async () => {
     const visible = document.visibilityState === "visible";
     if (phone && visible) last = Date.now();
-    const system = (await desktop?.systemIdle().catch(() => null)) ?? null;
+    const system = (await platform.systemIdle().catch(() => null)) ?? null;
     const idle = isIdle({ phone, visible, inCall: inCall(), since: Date.now() - last, system });
     if (idle === told) return;
     told = idle;

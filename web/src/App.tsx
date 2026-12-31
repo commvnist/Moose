@@ -129,7 +129,6 @@ import { FriendLinkHere, KeyDoubtNotices, YourFriendLink, openedLink, useBefrien
 import { KeyChangeNotice, VerifiedBadge, VerifyDialog } from "./Verify";
 import { P } from "./shared/permissions";
 import type { MoveTry } from "./shared/moveTries";
-import { moveUsed, sayMaking, sayUsed } from "./phoneMove";
 import { numberOf, type Shown } from "./shared/rich";
 import { byId } from "./shared/sorted";
 import { library, named } from "./emoji";
@@ -156,9 +155,10 @@ import { JoinInApp, OfferApp, doorTo } from "./InApp";
 import { SearchDialog } from "./SearchDialog";
 import { mentionOptions } from "./mentions";
 import { KEEPER, KEYRING_AWAY, likelyStore, upper } from "./shared/keyStore";
-import { damagedCopy, deleteCopy, inApp, inPhoneApp, openAnyway, useKeyStoreSlow } from "./system";
+import { damagedCopy, deleteCopy, openAnyway, useKeyStoreSlow } from "./system";
 import { forgetOldNames, useTypedName } from "./typedName";
-import { finger, NoFinger } from "./finger";
+import { NoFinger } from "./fingerError";
+import { platform } from "./platform";
 import { NotificationOffer, clearBrowser, noPushes, useNotifications, useOpenedFor } from "./notify";
 import { conversationChannel, GROUP_SIZE, MAX_PINS } from "./shared/protocol";
 import { holesIn, NEWEST } from "./shared/ranges";
@@ -194,6 +194,9 @@ import type {
   Webhook,
   View,
 } from "./shared/protocol";
+
+const { inApp, inPhoneApp } = platform;
+const finger = platform.finger;
 
 showUnreadOnIcon(client);
 watchUse(client, () => calls.snapshot().call !== null);
@@ -239,7 +242,7 @@ function useIdleLock() {
     const seen = () => (last = Date.now());
     const check = () => {
       if (inCall.current) last = Date.now();
-      else if (idle !== null && Date.now() - Math.max(last, moveUsed()) >= idle * 60_000) location.reload();
+      else if (idle !== null && Date.now() - Math.max(last, platform.moveUsed()) >= idle * 60_000) location.reload();
     };
     for (const name of INPUTS) addEventListener(name, seen, { capture: true, passive: true });
     addEventListener(LOCK_CHANGED, read);
@@ -2402,7 +2405,7 @@ function Onboarding({ route, onDone }: { route: Making; onDone: () => void }) {
     const has = /already have an account here/.test(said);
     const maybe = error instanceof WorkerError && error.code === "MAYBE_MADE";
     const now = await lookAtTries(has ? given : undefined);
-    sayMaking(has || maybe || now.length > 0 ? "unsure" : "failed");
+    platform.sayMoveMaking(has || maybe || now.length > 0 ? "unsure" : "failed");
     // Where this device can't keep any, only what the server said is left.
     const next = now.length > 0 ? ` close this window and ${signInAs(now)} ${SAY_MOVED}` : ` close this window and sign in at ${location.hostname}. ${SAY_MOVED}`;
     if (has) return `${isUnknown(now) ? "You already have an account here." : "Your account was made here, though no answer came."} Now${next}`;
@@ -2665,12 +2668,12 @@ function MoveHere({ onDone }: { onDone: () => void }) {
   // Once the account is here, only its own tries count.
   const unclear = tries && tries.length > 0;
   useEffect(() => {
-    if (unclear !== null) sayMaking(unclear ? "unsure" : "failed");
+    if (unclear !== null) platform.sayMoveMaking(unclear ? "unsure" : "failed");
   }, [unclear]);
   useEffect(() => {
-    for (const name of INPUTS) addEventListener(name, sayUsed, { capture: true, passive: true });
+    for (const name of INPUTS) addEventListener(name, platform.sayMoveUsed, { capture: true, passive: true });
     return () => {
-      for (const name of INPUTS) removeEventListener(name, sayUsed, { capture: true });
+      for (const name of INPUTS) removeEventListener(name, platform.sayMoveUsed, { capture: true });
     };
   }, []);
   useEffect(() => {

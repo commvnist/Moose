@@ -1,9 +1,9 @@
 // The desktop app's platform: its preload bridge (desktop/src/preload.cjs)
-// supplies the system's key store and disk helpers.
+// supplies the system's key store, disk helpers, hotkeys, previews and tray.
 
 import type { DesktopBridge } from "../desktop";
 import type { KeyStoreAnswer } from "../shared/keyStore";
-import type { Platform } from "./types";
+import type { Platform, PlatformEnvironment } from "./types";
 
 /// How long a call from the desktop's key store may take before the page
 /// says it waits: nobody is asked for anything meanwhile.
@@ -13,11 +13,10 @@ const WAIT_MS = 30_000;
 const inTime = (answer: Promise<KeyStoreAnswer>) =>
   Promise.race([answer, new Promise<KeyStoreAnswer>((resolve) => setTimeout(resolve, WAIT_MS, { error: "later" }))]);
 
-export function electron(desktop: DesktopBridge): Platform {
+export function electron(desktop: DesktopBridge, env: PlatformEnvironment): Platform {
   return {
+    ...env,
     name: "electron",
-    inApp: true,
-    inPhoneApp: false,
     async askKeyStore(call, bytes) {
       // Only the word: a mark behind it is as it is.
       if (call.startsWith("mend")) {
@@ -27,5 +26,28 @@ export function electron(desktop: DesktopBridge): Platform {
       if (call === "keyStore") return desktop.keyStore();
       return call === "sealKey" ? desktop.sealKey(bytes!) : desktop.openKey(bytes!);
     },
+    chooseTheme: () => {},
+    globalHotkeys: true,
+    onMuteKey: (listener) => desktop.onMuteKey(listener),
+    setMuteKey: (hotkey) => desktop.setMuteKey(hotkey),
+    setUnreadBadge: (count) => void desktop.setBadge(count),
+    systemIdle: () => desktop.systemIdle(),
+    canRestart: true,
+    restartable: (can, busy, call) => desktop.restartable(can, busy, call),
+    canPreview: true,
+    preview: (url) => desktop.preview(url),
+    canCheckDisk: true,
+    freeSpace: () => desktop.freeSpace().then((answer) => ("bytes" in answer ? answer.bytes : null), () => null),
+    phoneLayout: () => false,
+    updates: null,
+    finger: null,
+    passkey: null,
+    push: null,
+    openMoveWindow: async (url) => window.open(url, `move:${crypto.randomUUID()}`),
+    moveWindowHandled: false,
+    moveWindowDone: () => {},
+    sayMoveMaking: () => {},
+    sayMoveUsed: () => {},
+    moveUsed: () => 0,
   };
 }

@@ -15,7 +15,7 @@ import { ChangeKeys } from "./changeKeys";
 import { openSettings } from "./settingsState";
 import { ChooseHelpers, DAY_MS, KeyField, TROUBLE, able, day, helpersOf, tell, useTry } from "./chooseHelpers";
 import { SaveRecoveryKey } from "./Setup";
-import { inApp } from "./system";
+import { platform } from "./platform";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
 import { FormEnd } from "./ui/FormEnd";
@@ -357,7 +357,7 @@ export function AskFriends({ name: given, fixed, onDone, onBack, onStopped }: { 
         }}
       >
         <p>If you chose friends for this before, they can give you your account back. It takes at least 7 days.</p>
-        {!inApp && (
+        {!platform.inApp && (
           <p>
             Do you have the Moose app for a computer or Android? Then ask from there. On a website, whoever runs it could show you a false
             code and take your account.

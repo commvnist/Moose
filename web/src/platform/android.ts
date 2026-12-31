@@ -1,8 +1,14 @@
-// The Android app's platform: its WebView bridges (KeyBridge.java and the
-// others) supply the system's key store and the app's own behaviour.
+// The Android app's platform: its WebView bridges (KeyBridge.java,
+// PasskeyBridge.java, FingerBridge.java, MoveWindow.java, PushBridge.java and
+// the others) supply the system's key store and the app's own behaviour.
 
+import { finger } from "../finger";
+import { phoneMove, moveUsed, sayMaking, sayUsed } from "../phoneMove";
+import { phonePasskey } from "../phonePasskey";
+import { phonePush } from "../phonePush";
 import type { KeyStoreAnswer, KeyStoreCall } from "../shared/keyStore";
-import type { Platform } from "./types";
+import type { Platform, PlatformEnvironment } from "./types";
+import { phoneLayout, webBadge } from "./browser";
 
 export interface MooseKeys {
   postMessage(message: string): void;
@@ -44,14 +50,40 @@ function heard({ data }: { data: string }) {
 
 /// `phone`: the key bridge, absent in an Android build whose browser has no
 /// bridge there yet; the port then answers as the website does.
-export function android(phone: MooseKeys | undefined): Platform {
+export function android(phone: MooseKeys | undefined, env: PlatformEnvironment): Platform {
+  const shell = globalThis as {
+    mooseTheme?: { chosen(theme: "system" | "light" | "dark"): void };
+    mooseUpdates?: { open(): void };
+  };
   return {
+    ...env,
     name: "android",
-    inApp: true,
-    inPhoneApp: true,
     async askKeyStore(call, bytes) {
       if (!phone) return { error: "none" };
       return askPhone(phone, call, bytes);
     },
+    chooseTheme: (theme) => shell.mooseTheme?.chosen(theme),
+    globalHotkeys: false,
+    onMuteKey: () => null,
+    setMuteKey: () => null,
+    setUnreadBadge: webBadge,
+    systemIdle: async () => null,
+    canRestart: false,
+    restartable: () => {},
+    canPreview: false,
+    preview: async () => null,
+    canCheckDisk: false,
+    freeSpace: async () => null,
+    phoneLayout,
+    updates: shell.mooseUpdates ?? null,
+    finger,
+    passkey: phonePasskey,
+    push: phonePush,
+    openMoveWindow: async (url, link, ended) => (phoneMove ? phoneMove.open(url, ended) : window.open(link, "_blank")),
+    moveWindowHandled: !!phoneMove,
+    moveWindowDone: (told) => phoneMove?.done(told),
+    sayMoveMaking: (how) => sayMaking(how),
+    sayMoveUsed: () => sayUsed(),
+    moveUsed: () => moveUsed(),
   };
 }

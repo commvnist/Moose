@@ -6,7 +6,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { mayStore, saysFull, tore } from "./shared/disk";
-import { inPhoneApp } from "./system";
+import { platform } from "./platform";
 
 const at = () => new Promise<IDBDatabase>((done, failed) => {
   const opening = indexedDB.open("moose-typed", 1);
@@ -62,7 +62,7 @@ function lapse(kept: IDBObjectStore): IDBRequest {
 /// At each start of the app: a name stays no longer than that, wherever it
 /// opens next.
 export function forgetOldNames() {
-  if (inPhoneApp) names("readwrite", lapse).catch(() => undefined);
+  if (platform.inPhoneApp) names("readwrite", lapse).catch(() => undefined);
 }
 
 /// The state of a name's field, `field` its own among those of this server,
@@ -71,7 +71,7 @@ export function useTypedName(field: string | null, first = ""): [string, (name: 
   const [name, setName] = useState(first);
   const typed = useRef(false);
   useEffect(() => {
-    if (!inPhoneApp || field === null) return;
+    if (!platform.inPhoneApp || field === null) return;
     let gone = false;
     void (async () => {
       const key = await keyOf(field);
@@ -89,7 +89,7 @@ export function useTypedName(field: string | null, first = ""): [string, (name: 
     (next) => {
       typed.current = true;
       setName(next);
-      if (!inPhoneApp || field === null) return;
+      if (!platform.inPhoneApp || field === null) return;
       void keyOf(field)
         .then((key) => names("readwrite", (kept) => (next ? kept.put({ name: next, at: Date.now() } satisfies Kept, key) : kept.delete(key))))
         .catch(() => undefined);

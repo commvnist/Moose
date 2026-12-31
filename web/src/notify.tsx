@@ -11,12 +11,14 @@ import { localSettings } from "./localSettings";
 import { forgetMoveTries } from "./shared/moveTries";
 import { APP } from "./shared/name";
 import { useNotice } from "./notices";
-import { phonePush, type PhoneState, type PhoneSubscription, type PushWay } from "./phonePush";
+import type { PhoneState, PhoneSubscription, PushWay } from "./phonePush";
 import type { Client, Notice } from "./client";
 import type { NotifyState, PushTaken, Screen, ServerTab, WakeLevel } from "./shared/protocol";
 import { NOTIFY_OFFER } from "./shared/storageNames";
-import { inPhoneApp } from "./system";
+import { platform } from "./platform";
 import { orSay, quietly, say } from "./ui/Notice";
+
+const phonePush = platform.push;
 
 function b64(bytes: ArrayBuffer | Uint8Array | null): string {
   if (!bytes) return "";
@@ -600,7 +602,7 @@ export function NotificationSettings({ client }: { client: Client }) {
       </label>
       {!supported && (
         <p className="fine">
-          {inPhoneApp
+          {platform.inPhoneApp
             ? "This phone's Android System WebView is too old to show notifications. Update it in the app store."
             : forgetsUnvisited
               ? `This page can't show notifications. On an iPhone or iPad, ${APP} on your Home Screen can.`

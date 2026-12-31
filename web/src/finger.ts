@@ -3,6 +3,8 @@
 // bytes, and gives them back only for a finger or face shown there and then.
 // Null on the website, in the desktop app and with an older WebView.
 
+import { NoFinger } from "./fingerError";
+
 interface MooseFinger {
   postMessage(message: string): void;
   onmessage: ((event: { data: string }) => void) | null;
@@ -17,28 +19,17 @@ interface Answer {
   error?: string;
 }
 
+export interface FingerBridge {
+  state(): Promise<"yes" | "enrol" | "no">;
+  /// 32 new bytes and what seals them (base64), once a finger was shown.
+  make(): Promise<{ opened: string; sealed: string }>;
+  /// The bytes `sealed` holds (base64url, as the lock has it).
+  open(sealed: string): Promise<string>;
+  off(): Promise<void>;
+}
+
 const phone = (globalThis as { mooseFinger?: MooseFinger }).mooseFinger;
 const asked = new Map<string, (answer: Answer) => void>();
-
-/// Why the phone gave nothing, in words for the person. `changed`: what it
-/// sealed never opens again.
-export class NoFinger extends Error {
-  readonly changed: boolean;
-  readonly cancelled: boolean;
-  constructor(why: string | undefined) {
-    super(
-      why === "changed"
-        ? "Your fingerprints changed. Use your PIN or password."
-        : why === "locked"
-          ? "Too many tries. Use your PIN or password."
-          : why === "cancelled"
-            ? "Nothing was changed."
-            : "Your phone couldn't check your finger or face. Use your PIN or password.",
-    );
-    this.changed = why === "changed";
-    this.cancelled = why === "cancelled";
-  }
-}
 
 /// No time ends it: the person may take long, and Android ends its question
 /// itself. A page that is left takes no answer.
@@ -60,7 +51,7 @@ function given(answer: Answer): Answer & { opened: string } {
   return { ...answer, opened: answer.opened };
 }
 
-const over = (to: MooseFinger) => ({
+const over = (to: MooseFinger): FingerBridge => ({
   state: async () => (await ask(to, "state")).state ?? "no",
   /// 32 new bytes and what seals them (base64), once a finger was shown.
   async make(): Promise<{ opened: string; sealed: string }> {
@@ -72,4 +63,4 @@ const over = (to: MooseFinger) => ({
   off: async () => void (await ask(to, "off")),
 });
 
-export const finger = phone ? over(phone) : null;
+export const finger: FingerBridge | null = phone ? over(phone) : null;

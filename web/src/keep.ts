@@ -2,7 +2,7 @@
 // room may delete all of a site's databases, unless it said that it won't.
 
 import { HAD_ACCOUNT } from "./shared/storageNames";
-import { inApp } from "./system";
+import { platform } from "./platform";
 
 const agent = typeof navigator === "undefined" ? "" : navigator.userAgent;
 export const firefox = /Firefox\//.test(agent);
@@ -11,7 +11,7 @@ export const firefox = /Firefox\//.test(agent);
 /// to the site, whatever it answered; not for a site added to the Home Screen
 /// or the Dock.
 export const forgetsUnvisited =
-  !inApp &&
+  !platform.inApp &&
   /AppleWebKit\//.test(agent) &&
   !/Chrom(e|ium)\/|Android/.test(agent) &&
   !matchMedia("(display-mode: standalone)").matches;
@@ -19,7 +19,7 @@ export const forgetsUnvisited =
 /// Whether the browser said that it keeps what is stored; true too in the
 /// apps, whose web view gives no such promise and nobody to ask for it.
 export async function isKept(): Promise<boolean> {
-  if (inApp) return true;
+  if (platform.inApp) return true;
   return (await navigator.storage?.persisted?.().catch(() => false)) ?? false;
 }
 

@@ -3,8 +3,10 @@
 // A passkey's PRF output unlocks the account's vault. The salt is fixed, so
 // the same passkey gives the same output on every device it syncs to.
 
-import { phonePasskey, type PasskeyJson } from "./phonePasskey";
+import { platform } from "./platform";
+import type { PasskeyJson } from "./phonePasskey";
 
+const phonePasskey = platform.passkey;
 const PRF_SALT = new TextEncoder().encode("moose.v1 vault prf salt 000001");
 
 function b64(bytes: ArrayBuffer | Uint8Array): string {
@@ -27,7 +29,7 @@ function unb64(text: string): Uint8Array<ArrayBuffer> {
 /// it is the server that names the app (phonePasskey.ts).
 export async function passkeysLikely(): Promise<boolean> {
   if (phonePasskey) return phonePasskey.likely();
-  if (import.meta.env.VITE_MOOSE_PACKAGED === "1") return false;
+  if (platform.packaged) return false;
   if (typeof PublicKeyCredential === "undefined" || !navigator.credentials) return false;
   const withCapabilities = PublicKeyCredential as unknown as {
     getClientCapabilities?: () => Promise<Record<string, boolean>>;

@@ -6,19 +6,17 @@ import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { setAppearance, useAppearance, type TextSize, type Theme } from "./appearance";
 import { CopyIcon } from "./icons/index";
 import { ShortcutsList } from "./Keyboard";
-import { desktop } from "./desktop";
 import { originOf, serverName, splitDoor } from "./shared/links";
 import { Setting } from "./ui/Setting";
 import { CustomEmojiSettings } from "./MessageParts";
 import { APP } from "./shared/name";
 import { NotificationSettings, unsubscribe } from "./notify";
 import { useWayIn } from "./WayIn";
-import { phoneMove } from "./phoneMove";
+import { platform } from "./platform";
 import { PrivacySettings } from "./Privacy";
 import { ProfileSettings } from "./profiles";
 import type { HomeScreen, Screen, ServerTab } from "./shared/protocol";
 import { client, profiles } from "./session";
-import { inApp, inPhoneApp } from "./system";
 import { StatusRow } from "./Status";
 import { play, setSoundSettings, useSoundSettings } from "./sounds";
 import { Dialog } from "./ui/Dialog";
@@ -127,18 +125,14 @@ async function startMove(host: string, link: string, ended: () => void): Promise
   // a window for a move alone, which it knows by this name (desktop/src/main.js).
   const { url, door } = splitDoor(link);
   const its = door ? `${url}#!${door}` : url;
-  const opened = phoneMove
-    ? await phoneMove.open(its, ended)
-    : desktop
-      ? window.open(its, `move:${crypto.randomUUID()}`)
-      : window.open(link, "_blank");
+  const opened = await platform.openMoveWindow(its, link, ended);
   if (!opened) return false;
   const listener = (event: MessageEvent<{ type?: string }>) => {
     if (event.source !== opened || event.origin !== origin || event.data?.type !== "moose-move-ready") return;
     window.removeEventListener("message", listener);
     const channel = new MessageChannel();
     client.request<boolean>({ op: "moveHandover", port: channel.port1 }, [channel.port1]).then(
-      (moved) => (moved && phoneMove ? leftBehind(phoneMove) : undefined),
+      (moved) => (moved && platform.moveWindowHandled ? leftBehind() : undefined),
       (e: unknown) => console.error("moose: the account wasn't handed over:", e),
     );
     opened.postMessage({ type: "moose-move" }, origin, [channel.port2]);
@@ -150,7 +144,7 @@ async function startMove(host: string, link: string, ended: () => void): Promise
 /// In the Android app, this page makes way for the new home's, which then
 /// has the phone's notifications: they end here, whether or not the old home
 /// answers, and the app waits for the word to it.
-async function leftBehind(app: NonNullable<typeof phoneMove>) {
+async function leftBehind() {
   const told = client.request<boolean>({ op: "moveTold" }).catch(() => false);
   try {
     if (client.screen()?.notify?.on) {
@@ -160,7 +154,7 @@ async function leftBehind(app: NonNullable<typeof phoneMove>) {
   } catch (e) {
     console.warn("moose: notifications of the old home not ended:", e);
   }
-  app.done(await told);
+  platform.moveWindowDone(await told);
 }
 
 /// Says what the server at `host` gets, and asks for a way into the account:
@@ -256,7 +250,7 @@ function MoveHome({ home, servers, onClose }: { home: HomeScreen; servers: Serve
     setChosen(null);
     if (!(await startMove(host, link, () => setOpened(null)))) {
       setError(
-        inApp
+        platform.inApp
           ? "The window for the move couldn't open. Try again."
           : "Your browser blocked the new window. Allow pop-ups for this site, then try again.",
       );
@@ -272,7 +266,7 @@ function MoveHome({ home, servers, onClose }: { home: HomeScreen; servers: Serve
       </Dialog>
     );
   }
-  if (inPhoneApp && !phoneMove) {
+  if (platform.inPhoneApp && !platform.moveWindowHandled) {
     return (
       <Dialog title="Move home" onClose={onClose}>
         <div className="stack">

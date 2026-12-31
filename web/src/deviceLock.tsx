@@ -8,11 +8,11 @@ import { dayOf } from "./shared/dates";
 import { askToKeep, atRisk, canAsk, firefox, forgetsUnvisited } from "./keep";
 import { freeUp, KEEPER, KEY_STORAGE, KEYRING_AWAY, likelyStore, upper, type KeyStoreKind } from "./shared/keyStore";
 import { Cancelled, lockPasskeyPrf, lockSalt, makeLockPasskey, passkeysLikely } from "./passkey";
-import { phonePasskey } from "./phonePasskey";
 import { FingerprintLock } from "./phoneSettings";
 import type { KeyStoreState, LockState, Request, SystemState } from "./shared/protocol";
 import { client } from "./session";
-import { damagedCopy, deleteCopy, inApp, type DamagedCopy } from "./system";
+import { damagedCopy, deleteCopy, type DamagedCopy } from "./system";
+import { platform } from "./platform";
 import { useStrict } from "./Stricter";
 import { ask } from "./ui/ask";
 import { Setting } from "./ui/Setting";
@@ -479,16 +479,16 @@ export function DeviceLock() {
   const damaged = useDamagedCopy();
   const [goes, setGoes] = useState(false);
   const read = async () => {
-    if (inApp) setSystem(await client.request<SystemState | null>({ op: "systemState" }).catch(() => null));
+    if (platform.inApp) setSystem(await client.request<SystemState | null>({ op: "systemState" }).catch(() => null));
     await client.request<LockState>({ op: "lockState" }).then(setState, () => setState(null));
   };
   useEffect(() => {
     void read();
     // On a phone, its fingerprint or face does that (FingerprintLock).
-    if (!phonePasskey) void passkeysLikely().then(setOffered);
+    if (!platform.passkey) void passkeysLikely().then(setOffered);
   }, []);
   if (!state) return null;
-  const heading = <h4 className="dialog-section">{inApp ? "This device's data" : "Lock this device"}</h4>;
+  const heading = <h4 className="dialog-section">{platform.inApp ? "This device's data" : "Lock this device"}</h4>;
   if (system?.state === "used") {
     const changed = async () => {
       await read();

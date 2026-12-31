@@ -5,7 +5,7 @@
 
 import { useLayoutEffect, useState, type RefObject } from "react";
 import { bytesOf } from "./shared/bytes";
-import { desktop } from "./desktop";
+import { platform } from "./platform";
 import { pictureSize, type PictureSize } from "./pictureSize";
 import { IMAGE_MAX } from "./shared/protocol";
 
@@ -160,7 +160,7 @@ const together = () =>
   (most ||= mostTogether(
     (navigator as { deviceMemory?: number }).deviceMemory,
     // Some phones say they hover, for their pen, and a tablet that it is a computer.
-    !desktop && (/Android|Mobi/.test(navigator.userAgent) || matchMedia("(pointer: coarse) and (hover: none)").matches),
+    platform.phoneLayout(),
   ));
 
 interface Wish {
