@@ -200,7 +200,7 @@ impl Engine {
                     | Change::CreateChannel(_)
             )
         );
-        let live = self.signed_in && self.member && !self.fetching_entries;
+        let live = self.signed_in && self.member && !self.fetching_entries();
         if !lets_in || !live || c.names_key_newest == c.names_key_id {
             return BTreeSet::new();
         }

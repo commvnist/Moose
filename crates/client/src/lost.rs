@@ -322,7 +322,7 @@ impl Engine {
         if self.names_ask.as_mut().filter(due).is_none() {
             return;
         }
-        let may = self.signed_in && self.member && !self.is_reading() && !self.fetching_entries;
+        let may = self.signed_in && self.member && !self.is_reading() && !self.fetching_entries();
         let mut channels = self.text_channel_ids().into_iter();
         let channel = channels.find(|&ch| may && self.may_answer(ch));
         let Some(ask) = &mut self.names_ask else {
@@ -509,7 +509,7 @@ impl Engine {
         self.signed_in
             && self.member
             && !self.is_reading()
-            && !self.fetching_entries
+            && !self.fetching_entries()
             && !self.giving_back()
             && !self.log_differs()
             && self.lost_branch.is_empty()

@@ -278,11 +278,6 @@ impl Engine {
         self.with_groups(|groups, host| groups.openings_after(host, entry, effect, judged))
     }
 
-    pub(crate) fn waits_for_person(&self, channel: Id, next: &Outgoing) -> bool {
-        self.groups
-            .waits_for_person(&GroupsView::new(self), channel, next)
-    }
-
     pub(crate) fn waits(&self, channel: Id, next: &Outgoing) -> bool {
         self.groups.waits(&GroupsView::new(self), channel, next)
     }

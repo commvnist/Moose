@@ -2298,7 +2298,7 @@ impl Engine {
         self.lost_carried
             .extend(by_hand.chain(passed_over).cloned());
         self.given_before = None;
-        if !self.fetching_entries {
+        if !self.fetching_entries() {
             self.looks_for_given();
         }
     }
@@ -2942,7 +2942,7 @@ impl Engine {
         if u.left_open.is_empty() && u.still_there.is_empty() && u.for_rights.is_empty() {
             return;
         }
-        if gives_rights(change) && !self.fetching_entries {
+        if gives_rights(change) && !self.fetching_entries() {
             self.looks_again_with_rights();
         }
         let here = Some(self.here());
@@ -3015,7 +3015,7 @@ impl Engine {
     /// The log is as new as the hub's, and says in which stay this device is:
     /// the hub may be the one it was at before a failover, come back.
     pub(crate) fn settling_starts(&mut self) {
-        if self.is_reading() || self.fetching_entries || self.moved_away().is_some() {
+        if self.is_reading() || self.fetching_entries() || self.moved_away().is_some() {
             return;
         }
         let since = self.log_stay().since;
@@ -3281,7 +3281,7 @@ impl Engine {
     /// the hub doesn't say how far its copy went, any channel may show that it
     /// went further, so they are settled together once all are that can be.
     pub(crate) fn settle_taken_over(&mut self) {
-        if !self.signed_in || self.fetching_entries || self.is_reading() {
+        if !self.signed_in || self.fetching_entries() || self.is_reading() {
             return;
         }
         if self.moved_away().is_some() {
@@ -4818,7 +4818,8 @@ mod tests {
                     .unwrap_or(copied + if self.gap == 0 { 1 << 24 } else { self.gap }),
             });
             r.e.unsettled.hub_says(&says.collect::<Vec<_>>());
-            (r.e.signed_in, r.e.member, r.e.fetching_entries) = (true, true, false);
+            (r.e.signed_in, r.e.member) = (true, true);
+            r.e.set_fetching_entries(false);
             r.e.caught_up();
         }
 
@@ -5153,7 +5154,7 @@ mod tests {
             ..Default::default()
         };
         assert!(r.e.give_way(side));
-        assert!(r.e.seals_in(r.channel) && r.e.away.never);
+        assert!(r.e.seals_in(r.channel) && r.e.strict_away());
         assert_eq!(r.e.profile_key, [7; 32]);
         assert_eq!(r.e.own_profile, [8]);
         assert_eq!(r.e.open_channel, Some(r.channel));
@@ -5931,7 +5932,7 @@ mod tests {
         let theirs = failover(&by, &copied, &hub, now);
         r.write(&by, channel("ours"), None);
         r.e.fetch_entries();
-        assert!(r.e.fetching_entries);
+        assert!(r.e.fetching_entries());
         r.e.event(Some(pb::event::Event::EntryAppended(theirs)));
         assert!(r.e.restoring.split.is_some());
     }
@@ -8765,7 +8766,7 @@ mod tests {
             } else {
                 // It asks the log first whether that says why.
                 for _ in 0..2 {
-                    r.e.fetching_entries = false;
+                    r.e.set_fetching_entries(false);
                     let queued = r.e.channels[&channel].outbox.front();
                     let Some(Outgoing::Text(t)) = queued else {
                         panic!("no deletion waits")
@@ -10454,11 +10455,12 @@ mod tests {
             let (channel, now) = (r.channel, r.e.now);
             sent(&mut r, 100, "said", now - 60);
             fails_over(&mut r, B);
-            (r.e.signed_in, r.e.fetching_entries) = (true, false);
+            r.e.signed_in = true;
+            r.e.set_fetching_entries(false);
             let at = r.e.now_ms + 1_000;
             r.e.unsettled.wait_until = Some(at);
             match how {
-                0 => r.e.fetching_entries = true,
+                0 => r.e.set_fetching_entries(true),
                 1 => r.e.reading = Some(("b.example".into(), 7)),
                 2 => r.e.unsettled.left.clear(),
                 _ => {

@@ -562,7 +562,7 @@ impl Engine {
 
     /// Settles what is unanswered, the log being whole.
     pub(crate) fn settle_unanswered(&mut self) {
-        if !self.signed_in || self.fetching_entries || self.submitting || self.is_reading() {
+        if !self.signed_in || self.fetching_entries() || self.submitting || self.is_reading() {
             return;
         }
         let Some(Unanswered {
@@ -869,7 +869,7 @@ mod tests {
     /// person is told.
     fn back(r: &mut Read) -> (Option<Signed>, Option<String>) {
         r.e.signed_in = true;
-        r.e.fetching_entries = false;
+        r.e.set_fetching_entries(false);
         r.e.caught_up();
         r.e.pump();
         let mut told = None;

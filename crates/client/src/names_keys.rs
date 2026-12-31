@@ -885,7 +885,7 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
         }),
     );
     assert!(r.e.events.is_empty() && r.e.changes.is_empty());
-    assert!(r.e.fetching_entries);
+    assert!(r.e.fetching_entries());
     r.answer(
         |p| matches!(p, Pending::Entries),
         Reply::Entries(pb::Entries {
@@ -1266,10 +1266,10 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
             let owner = r.owner_key();
             r.write(&owner, channel("plans"), None);
         }),
-        ("entries to come", false, |r| r.e.fetching_entries = true),
+        ("entries to come", false, |r| r.e.set_fetching_entries(true)),
         ("not signed in", false, |r| r.e.signed_in = false),
         ("a server that hides changes", false, |r| {
-            r.e.gossip.hiding = true
+            r.e.set_hiding_changes(true)
         }),
         ("another log", false, |r| r.e.found_to_differ()),
         ("a side of a split to carry", false, |r| {
@@ -1326,7 +1326,7 @@ fn names_wait_for_an_entry_a_message_tells_of() {
     r.e.offer_carried_names_keys(r.channel, &carried);
     let device = SigningKey::generate().public();
     r.e.heard(r.channel, 1, device, entry, T0);
-    assert!(!r.e.heads_settled() && r.e.fetching_entries);
+    assert!(!r.e.heads_settled() && r.e.fetching_entries());
     assert!(!r.e.names_lost() && !r.e.may_name_anew());
 }
 
@@ -1788,7 +1788,7 @@ fn a_naming_anew_refused_goes_once_more_and_then_its_member_is_told() {
                 ..Default::default()
             };
             r.answer(|p| matches!(p, Pending::Submit(_)), Reply::Error(stale));
-            r.e.fetching_entries = false;
+            r.e.set_fetching_entries(false);
         };
         refuse(&mut r);
         if named {

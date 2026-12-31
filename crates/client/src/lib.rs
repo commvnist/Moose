@@ -19,11 +19,11 @@ mod breaks;
 mod call;
 mod called;
 pub use called::{Called, Last};
-mod catch_up;
 mod failed;
 mod group_names;
 use group_names::{GroupNames, RETRY_MAX_MS as NAMES_RETRY_MAX_MS};
 mod groups;
+mod history;
 mod lacking;
 mod leaving;
 mod lost;
@@ -35,11 +35,10 @@ mod restored;
 mod split;
 mod taken_over;
 mod telling;
-mod trust;
 mod unanswered;
 
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
-pub use catch_up::MAX_MEMBER_ENTRIES;
+pub use history::catch_up::MAX_MEMBER_ENTRIES;
 pub use messages::timer::{Lasting, ServerClock};
 pub use messages::{mentions, rich};
 use messages::{moderation, timer};
@@ -53,19 +52,18 @@ use telling::Telling;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use catch_up::Gossip;
 pub use groups::opened::{HOLDS_OPENED, Opening};
 use groups::place::{AloneWith, Anew, Looked, OutAt, Outside, Restarts, Rounds, Seek, Started};
 pub use groups::place::{Awaits, Place};
 use groups::{apart, missing_keys, opened, told_keys};
+use history::catch_up;
+pub use history::trust::{Away, InCharge};
 pub use lacking::{Again, MissingChange, WentOn};
 pub use messages::moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
 pub use restored::Restored;
 use restored::Restoring;
 pub use taken_over::{LeftOpen, StillThere, Takes, Taking, WayIn};
-use trust::{Attestations, AwayAnswers};
-pub use trust::{Away, InCharge};
 use unanswered::Asked;
 
 use moose_core::community::{
@@ -2021,8 +2019,6 @@ pub struct Engine {
     /// What logs say everybody is called ([`Engine::called`]), read on as it is
     /// asked for.
     log_names: std::cell::RefCell<called::LogNames>,
-    /// The server's log started elsewhere: nothing more is fetched.
-    wrong_community: bool,
     /// Members with a device connected, as the server last said.
     online: BTreeSet<PublicKey>,
     /// Who LiveKit lists in each channel's call, as the server last said:
@@ -2150,7 +2146,6 @@ pub struct Engine {
     open_channel: Option<Id>,
     /// Requests sent since the last read of a channel's messages.
     since_read: u32,
-    fetching_entries: bool,
     /// Whether this connection has published key packages, or found the
     /// server holding enough of them.
     published: bool,
@@ -2170,10 +2165,9 @@ pub struct Engine {
     /// at this device's own version but differing from its own (a fork),
     /// raised as [`Event::OwnDocument`] for the app to merge.
     offered_fork: Option<[u8; 32]>,
-    gossip: Gossip,
     restoring: Restoring,
-    attestations: Attestations,
-    away: AwayAnswers,
+    /// The log held, its head, and trust in it: catch-up, attestations, away.
+    history: history::History,
     /// The round trips the member devices shared, to place the hub by.
     measured: presence::Measured,
     /// This device's texts hubs took lately, newest last, at most
@@ -2327,7 +2321,6 @@ impl Engine {
             binds_refused: 0,
             wrote: None,
             log_names: Default::default(),
-            wrong_community: false,
             online: BTreeSet::new(),
             voice: BTreeMap::new(),
             call_started: BTreeMap::new(),
@@ -2386,17 +2379,14 @@ impl Engine {
             before_switch: None,
             open_channel: None,
             since_read: 0,
-            fetching_entries: false,
             published: false,
             packages_held: (Vec::new(), 0),
             packages_dated: None,
             old_packages: false,
             offered_version: 0,
             offered_fork: None,
-            gossip: Gossip::default(),
             restoring: Restoring::default(),
-            attestations: Attestations::default(),
-            away: AwayAnswers::default(),
+            history: Default::default(),
             measured: presence::Measured::default(),
             sent: VecDeque::new(),
             hub_clears: false,
@@ -2759,7 +2749,7 @@ impl Engine {
     pub fn fail_over(&mut self, since_ms: u64, now_ms: u64) -> bool {
         self.set_time(now_ms);
         let since = since_ms / 1000;
-        if !self.may_report(since) || self.fetching_entries {
+        if !self.may_report(since) || self.fetching_entries() {
             return false;
         }
         self.request(
@@ -2903,7 +2893,7 @@ impl Engine {
     /// newest of each); where the move refuses them together, those it
     /// takes one at a time beside its own, else its own alone.
     fn sign_failover(&mut self, since: u64, gathered: Vec<Signed>, head: Option<&pb::Head>) {
-        if self.fetching_entries {
+        if self.fetching_entries() {
             return;
         }
         let Some(own) = self.own_report(since) else {
@@ -3406,7 +3396,7 @@ impl Engine {
             ..Default::default()
         };
         self.groups.save(&mut state);
-        self.away.save(&mut state);
+        self.history.save(&mut state);
         self.save_unsettled(&mut state);
         state.last_sent = self.outbox.save(self.server_clock.at(self.now));
         state.encode_to_vec()
@@ -3463,7 +3453,7 @@ impl Engine {
         };
         let outbox = outbox::Outbox::restored(std::mem::take(&mut state.last_sent));
         let groups = groups::Groups::restored(&state);
-        let away = AwayAnswers::restored(&state);
+        let history = history::History::restored(&state);
         let seed = |bytes: &[u8]| -> Result<SigningKey, ClientError> {
             let seed: [u8; 32] = bytes.try_into().map_err(|_| ClientError::Malformed)?;
             Ok(SigningKey::from_seed(&seed))
@@ -3511,7 +3501,7 @@ impl Engine {
             .import_store(state.store.into_iter().map(|e| (e.key, e.value)).collect());
         engine.statuses.introduced = state.introduced;
         engine.groups = groups;
-        engine.away = away;
+        engine.history = history;
         engine.groups.replay_openings();
         for entry in &state.log {
             let _ = engine.take_entry(entry);
@@ -3521,7 +3511,7 @@ impl Engine {
             .groups
             .replayed_openings(engine.community.as_ref(), &me);
         // Restore the remaining state against the replayed community.
-        engine.fetching_entries = false;
+        engine.set_fetching_entries(false);
         engine.statuses_were_seen(&state.statuses_seen);
         engine.restore_unanswered(state.unanswered);
         engine.changes_landed = state.changes_landed.into_iter().collect();
@@ -4190,7 +4180,7 @@ impl Engine {
         // identity, but its community isn't the one joined.
         let me = self.identity();
         self.member
-            && !self.wrong_community
+            && !self.wrong_community()
             && self.community.as_ref().is_some_and(|c| c.is_member(&me))
     }
 
@@ -4330,13 +4320,11 @@ impl Engine {
         self.submitting = false;
         self.retried = false;
         self.joins_waited = 0;
-        self.fetching_entries = false;
+        // Heads are heard again from the next messages.
+        self.history.disconnected();
         self.published = false;
         self.packages_dated = None;
         self.names_key_looked = false;
-        // Heads are heard again from the next messages.
-        self.gossip = Gossip::default();
-        self.attestations.reconnected();
         self.statuses.disconnected();
         self.calls_disconnected();
         self.restoring.disconnected();
@@ -5036,7 +5024,7 @@ impl Engine {
     fn queue_text(&mut self, channel: Id, mut text: Queued) {
         let refused = if !self.reads_texts(channel) {
             Some("Messages can't be sent here.".to_owned())
-        } else if self.gossip.hiding {
+        } else if self.hiding_changes() {
             Some(HIDING.into())
         } else if self.is_reading() {
             Some(READING.into())
@@ -5945,7 +5933,7 @@ impl Engine {
         self.settling_tick();
         if self.carries_at.is_some_and(|at| at <= self.now_ms) {
             self.carries_at = None;
-            if self.member && !self.fetching_entries {
+            if self.member && !self.fetching_entries() {
                 self.carry_lost_branch();
                 self.submit_next();
             }
@@ -5990,7 +5978,7 @@ impl Engine {
         self.now_ms = self.waits_until(now_ms).max(before);
         self.set_back_ms = self.now_ms - now_ms;
         self.now = now_ms / 1000;
-        self.away.not_after(self.now);
+        self.history.not_after(self.now);
         self.calls_slept(self.now_ms - before);
         self.time_passed(self.now_ms - before);
     }
@@ -6975,11 +6963,11 @@ impl Engine {
                     && self.community.is_some()
                     && !self.join_lost() =>
             {
-                self.fetching_entries = false;
+                self.set_fetching_entries(false);
                 self.no_longer_member();
             }
             Pending::Entries => {
-                self.fetching_entries = false;
+                self.set_fetching_entries(false);
                 self.fail(None, e.message);
                 self.entries_failed_for_catch_up();
                 self.giving_look_failed();
@@ -7060,7 +7048,7 @@ impl Engine {
             // Asked again at the next post's notice or sign-in.
             Pending::WebhookPosts => self.asking_posts = false,
             Pending::Auth if code == ErrorCode::DeviceRevoked => {
-                self.fetching_entries = false;
+                self.set_fetching_entries(false);
                 // What leaves it out, for the app to look into.
                 if let Some(document) = e.newest_document {
                     self.offer_document(document);
@@ -7086,7 +7074,7 @@ impl Engine {
                     self.published = false;
                     self.packages_dated = None;
                 }
-                self.fetching_entries = false;
+                self.set_fetching_entries(false);
                 self.fail(None, e.message);
             }
             Pending::Submit(entry) => {
@@ -7974,7 +7962,7 @@ impl Engine {
             return;
         }
         if self.wrong_root(&head.root_hash) {
-            self.wrong_community = true;
+            self.mark_wrong_community();
             return self.events.push(Event::AdmissionRefused {
                 message: WRONG_COMMUNITY.into(),
             });
@@ -8108,7 +8096,7 @@ impl Engine {
 
     fn submit_next(&mut self) {
         if self.submitting
-            || self.fetching_entries
+            || self.fetching_entries()
             || self.giving_back()
             || self.log_differs()
             || self.group_names.pending().is_some()
@@ -8323,32 +8311,12 @@ impl Engine {
             && !self.may_start_over(change)
     }
 
-    fn fetch_entries(&mut self) {
-        if self.fetching_entries || self.wrong_community {
-            return;
-        }
-        self.fetching_entries = true;
-        let (after, from_start) = match &self.community {
-            Some(c) => (c.head_sequence, false),
-            None => (0, true),
-        };
-        self.request(
-            Pending::Entries,
-            Request::GetEntries(pb::GetEntries {
-                after,
-                from_start,
-                limit: ENTRIES_PAGE,
-                reads_take_over: true,
-            }),
-        );
-    }
-
     fn entries(&mut self, e: pb::Entries) {
-        self.fetching_entries = false;
+        self.set_fetching_entries(false);
         let held = self.log.len();
         for entry in &e.entries {
             let _ = self.take_entry(entry);
-            if self.wrong_community {
+            if self.wrong_community() {
                 return;
             }
         }
@@ -8521,7 +8489,7 @@ impl Engine {
         }
         // The texts the losing copy took after the split are gone with it;
         // their files too, so they go again as text alone.
-        next.fetching_entries = false;
+        next.set_fetching_entries(false);
         next.keep_what_the_app_set(self);
         next.gave_way(&self.here(), &self.moves(), base as u64 + 1, &lost);
         let mut events = std::mem::take(&mut self.events);
@@ -8563,7 +8531,7 @@ impl Engine {
         self.relays = before.relays;
         self.open_channel = before.open_channel;
         self.outbox.goes_on_as(&mut before.outbox);
-        self.away.goes_on_as(&before.away);
+        self.history.goes_on_as(&before.history);
         self.statuses.goes_on_as(&before.statuses);
     }
 
@@ -8797,7 +8765,7 @@ impl Engine {
         // founding goes on to what the log lacks of its setup, judged on
         // the whole log, so waits for a fetch under way.
         let founding = matches!(self.intent, Intent::Found { .. } | Intent::Start { .. });
-        if !(founding && self.fetching_entries) {
+        if !(founding && self.fetching_entries()) {
             let intent = std::mem::replace(&mut self.intent, Intent::SignIn);
             let missing = self.setup_missing(&intent);
             self.changes.extend(missing.into_iter().map(Asked::from));
@@ -9129,7 +9097,7 @@ impl Engine {
         let applied = match &mut self.community {
             None => match Community::found(entry) {
                 Ok((c, _)) if self.wrong_root(&c.root_hash) => {
-                    self.wrong_community = true;
+                    self.mark_wrong_community();
                     self.events.push(Event::AdmissionRefused {
                         message: WRONG_COMMUNITY.into(),
                     });
@@ -9360,7 +9328,7 @@ impl Engine {
     /// Whether the log is to be fetched before the text `send_id`, which the
     /// server refused in `channel`, is given back: once for each.
     fn asks_the_log(&mut self, channel: Id, send_id: &[u8]) -> bool {
-        let fetching = self.fetching_entries;
+        let fetching = self.fetching_entries();
         let reads = self.reads_texts(channel);
         let Some(ch) = self.channels.get_mut(&channel).filter(|_| reads) else {
             return false;
@@ -9403,7 +9371,7 @@ impl Engine {
     /// what waits: it goes once the log has this device again. Nor while the
     /// log is still being fetched, which may open the channel again.
     fn give_up_unreadable(&mut self) {
-        if self.fetching_entries {
+        if self.fetching_entries() {
             return;
         }
         let waits = |(id, ch): (&Id, &Channel)| (!ch.outbox.is_empty()).then_some(*id);
@@ -9497,14 +9465,14 @@ impl Engine {
             }
             Some(E::LostBranch(side)) => {
                 self.offered_lost_branch(side);
-                if !self.fetching_entries && self.member {
+                if !self.fetching_entries() && self.member {
                     self.carry_lost_branch();
                     self.submit_next();
                 }
             }
             // While fetching, the fetch brings it, but for one in the place of
             // an entry this log holds: only what follows that is fetched.
-            Some(E::EntryAppended(entry)) if self.fetching_entries => {
+            Some(E::EntryAppended(entry)) if self.fetching_entries() => {
                 let held = self.log.len() as u64;
                 if decode_entry(&entry).is_some_and(|e| e.sequence < held) {
                     let _ = self.take_entry(&entry);
@@ -9962,6 +9930,8 @@ impl Engine {
                 // hiding them. A fetch that brings them syncs the group at
                 // once; one still unanswered is waited for.
                 let now = self.now_ms;
+                let fetching = self.fetching_entries();
+                let hiding = self.hiding_changes();
                 let s = self.slots.get_mut(&slot).expect("present");
                 let (fetches, due) = match s.beyond {
                     Some((h, n, at)) if h == commit.head_sequence => (n, at),
@@ -9969,14 +9939,14 @@ impl Engine {
                 };
                 if now < due {
                     s.turn_at = Some(due);
-                } else if self.fetching_entries {
+                } else if fetching {
                     s.turn_at = Some(now + catch_up::RETRY_MS);
                 } else if fetches < BEYOND_FETCHES {
                     let next = now + catch_up::RETRY_MS * 3u64.pow(fetches);
                     s.beyond = Some((commit.head_sequence, fetches + 1, next));
                     s.turn_at = Some(next);
                     self.fetch_entries();
-                } else if !self.gossip.hiding {
+                } else if !hiding {
                     self.hiding_found();
                 }
                 self.idle(slot);
@@ -11228,7 +11198,7 @@ impl Engine {
     /// Queues what is to be told of keys in a channel the slot's group carries,
     /// if it can go now, before what waits there.
     fn queue_telling(&mut self, slot: Id) -> Option<Id> {
-        if self.gossip.hiding || self.sending_held() {
+        if self.hiding_changes() || self.sending_held() {
             return None;
         }
         self.slot_channels(slot).into_iter().find(|&channel| {
@@ -11390,7 +11360,7 @@ impl Engine {
             Some(Outgoing::Text(t)) if !t.deletes.is_empty() => Some((t.pay, t.signing)),
             _ => None,
         };
-        let seal = if self.gossip.hiding {
+        let seal = if self.hiding_changes() {
             None
         } else if let Some((mut pay, signing)) = deletion {
             let plan = self.deletion_plan(channel, &mut pay, signing);
@@ -11446,9 +11416,10 @@ impl Engine {
             return self.send_next(slot);
         }
         let newest_names_key = carried_names_key.and_then(|id| self.names_keys.get(&id));
+        let hiding = self.hiding_changes();
         let ch = self.channels.get_mut(&channel).expect("checked above");
         let next = ch.outbox.front().expect("checked above");
-        if self.gossip.hiding {
+        if hiding {
             if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
                 self.give_up_text(channel, &text, HIDING);
             }
@@ -14959,7 +14930,8 @@ mod tests {
         assert_eq!(e.log, vec![found, moved]);
         assert_eq!(e.lost_branch, vec![lost]);
         // The channel went with the log, so the person gets the text back.
-        (e.signed_in, e.member, e.fetching_entries) = (true, true, false);
+        (e.signed_in, e.member) = (true, true);
+        e.set_fetching_entries(false);
         e.settling_starts();
         // Nothing can be looked up there, so both.
         assert_eq!(given_back(e.take().1), ["copied", "dropped"]);
@@ -15104,7 +15076,8 @@ mod tests {
         assert_eq!(e.log, vec![found.clone()]);
         assert!(e.lost_branch.is_empty());
         // The channel went with the log, so the person gets the text back.
-        (e.signed_in, e.member, e.fetching_entries) = (true, true, false);
+        (e.signed_in, e.member) = (true, true);
+        e.set_fetching_entries(false);
         e.settling_starts();
         assert_eq!(given_back(e.take().1), ["written at b"]);
     }

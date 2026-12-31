@@ -736,7 +736,7 @@ mod tests {
                 e.failed(Pending::Split, refused()).unwrap();
                 let case = format!("{code:?} {member} {removed}");
                 // A member's own log says whether they still are one.
-                assert_eq!(e.fetching_entries, member, "{case}");
+                assert_eq!(e.fetching_entries(), member, "{case}");
                 assert!(e.restoring.split.is_none(), "{case}");
                 assert_eq!(e.restoring_wakeup(), None, "{case}");
                 // Any other failure passes.

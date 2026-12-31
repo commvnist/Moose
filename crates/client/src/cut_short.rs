@@ -281,7 +281,7 @@ fn a_text_refused_before_the_log_says_why_is_given_back_only_once_it_does() {
         r.e.sync_channel(general);
         r.e.pump();
         assert_eq!(told(&mut r), [], "{unlisted}");
-        assert!(r.e.fetching_entries);
+        assert!(r.e.fetching_entries());
         if unlisted {
             let me = SigningKey::from_seed(&r.e.keys.identity.to_seed());
             r.write(&me, document(&r.e, 2, false), None);
@@ -734,7 +734,7 @@ fn who_is_refused_the_log_as_no_member_knows_they_were_removed() {
     let mut r = Read::joined();
     let (general, now) = (r.channel, r.e.now_ms);
     r.e.send_text(general, "are you there", now);
-    r.e.fetching_entries = false;
+    r.e.set_fetching_entries(false);
     r.e.fetch_entries();
     r.e.pump();
     r.e.events.clear();
