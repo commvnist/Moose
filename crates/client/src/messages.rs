@@ -17,7 +17,7 @@ use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Opened;
 use moose_proto::v1 as pb;
 
-use crate::{Engine, Id, Queued};
+use crate::{Engine, Id, Queued, SentText};
 use channel::ChannelMessages;
 pub(crate) use channel::{FirstOpening, OPENED_KEPT, first_opening};
 use host::{MessagesHost, MessagesView};
@@ -42,6 +42,26 @@ pub(crate) struct Messages {
     /// The messages opened lately, by channel and body id, newest last, at
     /// most [`OPENED_KEPT`]: the ones whose ids a snapshot keeps.
     pub(crate) opened_recent: VecDeque<(Id, [u8; 32])>,
+    /// Messages this device keeps may be older than its record of the
+    /// deletions it heard of: it asks for all of them in each channel it
+    /// has no record for.
+    pub(crate) deletions_missed: bool,
+    /// Webhook posts are being asked for; another ask waits for the answer.
+    pub(crate) asking_posts: bool,
+    /// To be asked for once the log is read, which says what this member may
+    /// relay.
+    pub(crate) posts_wait_for_log: bool,
+    /// Until when the posts relayed so far last ([`POST_MS`] each), and when
+    /// the next are asked for where that is too far off.
+    pub(crate) posts_until: u64,
+    pub(crate) posts_at: Option<u64>,
+    pub(crate) posts_again: bool,
+    /// The last answer was a full page: more are asked for once its posts
+    /// are sent.
+    pub(crate) posts_more: bool,
+    /// This device's texts hubs took lately, newest last, at most
+    /// `SENT_KEPT`: sent again if a split drops them.
+    pub(crate) sent: VecDeque<SentText>,
 }
 
 impl Messages {

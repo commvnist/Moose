@@ -58,11 +58,11 @@ impl<'a> MessagesHost<'a> {
     }
 
     pub(super) fn sent(&self) -> &VecDeque<SentText> {
-        &self.0.sent
+        &self.0.messages.sent
     }
 
     pub(super) fn sent_mut(&mut self) -> &mut VecDeque<SentText> {
-        &mut self.0.sent
+        &mut self.0.messages.sent
     }
 
     pub(super) fn channels_mut(&mut self) -> &mut BTreeMap<Id, Channel> {

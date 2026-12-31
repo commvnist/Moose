@@ -256,8 +256,8 @@ impl<'a> SessionHost<'a> {
 
     pub(super) fn member_ready_after(&mut self, state: &mut Session) {
         self.with_state(state, |engine| {
-            engine.asking_posts = false;
-            engine.posts_wait_for_log = true;
+            engine.messages.asking_posts = false;
+            engine.messages.posts_wait_for_log = true;
         });
     }
 

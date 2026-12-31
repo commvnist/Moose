@@ -117,7 +117,7 @@ impl Engine {
             | Pending::ReportKeys(moderation::Filing { channel, .. }, _)
             | Pending::Report { channel, .. } => self.fail(Some(channel), e.message),
             // Asked again at the next post's notice or sign-in.
-            Pending::WebhookPosts => self.asking_posts = false,
+            Pending::WebhookPosts => self.messages.asking_posts = false,
             // The slot isn't busy with it: another step may be under way.
             // Of a channel closed to this member the log tells.
             Pending::History { channel, back } => {

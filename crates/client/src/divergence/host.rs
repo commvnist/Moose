@@ -87,11 +87,11 @@ impl<'a> DivergenceHost<'a> {
     }
 
     pub(super) fn sent(&self) -> &VecDeque<SentText> {
-        &self.0.sent
+        &self.0.messages.sent
     }
 
     pub(super) fn sent_mut(&mut self) -> &mut VecDeque<SentText> {
-        &mut self.0.sent
+        &mut self.0.messages.sent
     }
 
     pub(super) fn shown_community(&self) -> Option<Community> {
@@ -163,7 +163,7 @@ impl<'a> DivergenceHost<'a> {
     }
 
     pub(super) fn set_posts_wait_for_log(&mut self) {
-        self.0.posts_wait_for_log = true;
+        self.0.messages.posts_wait_for_log = true;
     }
 
     pub(super) fn text_channel_ids(&self) -> Vec<Id> {
@@ -377,7 +377,7 @@ impl<'a> DivergenceView<'a> {
     }
 
     pub(super) fn sent(&self) -> &VecDeque<SentText> {
-        &self.0.sent
+        &self.0.messages.sent
     }
 
     pub(super) fn names_keys(&self) -> &NamesKeys {

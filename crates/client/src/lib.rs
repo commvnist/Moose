@@ -1788,10 +1788,6 @@ pub struct Engine {
     keep: Keep,
     /// The texts queued, and those done with, since [`Engine::take_queued`].
     queued: Vec<pb::QueuedSince>,
-    /// Messages this device keeps may be older than its record of the
-    /// deletions it heard of: it asks for all of them in each channel it
-    /// has no record for.
-    deletions_missed: bool,
     /// Members with a device connected, as the server last said.
     online: BTreeSet<PublicKey>,
     /// Who is online was asked on this connection.
@@ -1810,19 +1806,6 @@ pub struct Engine {
     /// Each text channel's group, as the log replays.
     assignment: Assignment,
     group_names: GroupNames,
-    /// Webhook posts are being asked for; another ask waits for the answer.
-    asking_posts: bool,
-    /// To be asked for once the log is read, which says what this member may
-    /// relay.
-    posts_wait_for_log: bool,
-    /// Until when the posts relayed so far last ([`POST_MS`] each), and when
-    /// the next are asked for where that is too far off.
-    posts_until: u64,
-    posts_at: Option<u64>,
-    posts_again: bool,
-    /// The last answer was a full page: more are asked for once its posts
-    /// are sent.
-    posts_more: bool,
     /// Per-channel message state, and the openings a snapshot keeps.
     messages: messages::Messages,
     /// Requests: ids, queue and rate, retries, and changes awaiting answers.
@@ -1837,9 +1820,6 @@ pub struct Engine {
     history: history::History,
     /// The round trips the member devices shared, to place the hub by.
     measured: presence::Measured,
-    /// This device's texts hubs took lately, newest last, at most
-    /// `SENT_KEPT`: sent again if a split drops them.
-    sent: VecDeque<SentText>,
     groups: groups::Groups,
     statuses: Box<Statuses>,
     /// Unix seconds, as last given: what is signed is dated by it, and what
@@ -1915,7 +1895,6 @@ impl Engine {
             names: Default::default(),
             keep: Keep::default(),
             queued: Vec::new(),
-            deletions_missed: false,
             online: BTreeSet::new(),
             presence_asked: false,
             presence_known: false,
@@ -1928,12 +1907,6 @@ impl Engine {
             tracker: ReaderTracker::with_history().waiting_for(identity, device_key, 0),
             assignment: Assignment::new(GroupMode::PerChannel),
             group_names: GroupNames::default(),
-            asking_posts: false,
-            posts_wait_for_log: false,
-            posts_until: 0,
-            posts_at: None,
-            posts_again: false,
-            posts_more: false,
             messages: Default::default(),
             requests: Default::default(),
             uploads: 0,
@@ -1941,7 +1914,6 @@ impl Engine {
             open_channel: None,
             history: Default::default(),
             measured: presence::Measured::default(),
-            sent: VecDeque::new(),
             groups: Default::default(),
             statuses: Box::default(),
             now: 0,
@@ -2154,7 +2126,7 @@ impl Engine {
             if ch.kept_keys.is_empty() {
                 ch.inherited = true;
                 // So may the messages kept under them be.
-                self.deletions_missed = true;
+                self.messages.deletions_missed = true;
             }
             ch.kept_keys.extend(keys);
         }
@@ -2257,7 +2229,7 @@ impl Engine {
             names_at: if names.is_empty() { 0 } else { names_at },
             names,
             measurements: self.measured.saved(),
-            deletions_kept: !self.deletions_missed,
+            deletions_kept: !self.messages.deletions_missed,
             deletions_whole: true,
             introduced: self.statuses.introduced,
             statuses_seen: self.statuses_seen(),
@@ -2266,6 +2238,7 @@ impl Engine {
             groups_noted: self.noted_saved(),
             channel_stays,
             sent: self
+                .messages
                 .sent
                 .iter()
                 .map(|t| pb::SentText {
@@ -2407,7 +2380,7 @@ impl Engine {
         engine.restore_unanswered(std::mem::take(&mut state.unanswered));
         engine.restore_changes_landed(std::mem::take(&mut state.changes_landed));
         engine.measured = presence::Measured::restore(std::mem::take(&mut state.measurements), 0);
-        engine.sent = std::mem::take(&mut state.sent)
+        engine.messages.sent = std::mem::take(&mut state.sent)
             .into_iter()
             .filter_map(|t| {
                 let text = t.text?;
@@ -2428,7 +2401,7 @@ impl Engine {
             })
             .collect();
         engine.clear_pending_requests();
-        engine.deletions_missed = !(state.deletions_kept && state.deletions_whole);
+        engine.messages.deletions_missed = !(state.deletions_kept && state.deletions_whole);
         let me = engine.identity();
         engine.set_member(engine.community.as_ref().is_some_and(|c| c.is_member(&me)));
         engine.restore_names_saved(
@@ -2574,7 +2547,7 @@ impl Engine {
         let text = Outgoing::Text(Queued::restored(text, send_id));
         if let Some(before) = outbox.iter_mut().find(|o| held(o)) {
             *before = text;
-        } else if !self.sent.iter().any(|t| t.text.send_id == send_id) {
+        } else if !self.messages.sent.iter().any(|t| t.text.send_id == send_id) {
             outbox.push_back(text);
         }
         Ok(())
@@ -2594,7 +2567,7 @@ impl Engine {
             .as_slice()
             .try_into()
             .map_err(|_| ClientError::Malformed)?;
-        if saved.done || self.sent.iter().any(|t| t.text.send_id == send_id) {
+        if saved.done || self.messages.sent.iter().any(|t| t.text.send_id == send_id) {
             return Ok(false);
         }
         let held = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.send_id == send_id);
@@ -3275,7 +3248,8 @@ impl Engine {
     fn drop_edits(&mut self, channel: Id, named: impl Fn(&Queued) -> bool) -> bool {
         let named = |t: &Queued| t.edits().is_some() && named(t);
         // Nor should a split that dropped one have it sent again.
-        self.sent
+        self.messages
+            .sent
             .retain(|t| t.channel != channel || !named(&t.text));
         let recalled = self.recall(channel, named);
         let mut left = false;
@@ -3779,7 +3753,7 @@ impl Engine {
     fn ask_deletions(&mut self, channel: Id) {
         let ch = self.messages.channels.entry(channel).or_default();
         ch.deletions_caught_up = false;
-        if self.deletions_missed {
+        if self.messages.deletions_missed {
             ch.heard_deletions.get_or_insert(0);
         }
         if let Some(heard) = ch.heard_deletions {
@@ -3813,7 +3787,7 @@ impl Engine {
     /// messages only, and the server may still hold one deleted since.
     fn ask_older_deletions(&mut self, channel: Id, id: u64) {
         let ch = self.messages.channels.entry(channel).or_default();
-        if ch.heard_deletions.is_none() && self.deletions_missed {
+        if ch.heard_deletions.is_none() && self.messages.deletions_missed {
             // It keeps messages from before `id`, so it asks for them all.
             self.ask_deletions(channel);
         } else if ch.heard_deletions.is_none() {
@@ -3970,7 +3944,7 @@ impl Engine {
     /// Asks for webhook posts this device may relay.
     fn ask_posts(&mut self) {
         // Where nothing can be asked now, what changes that asks.
-        self.posts_at = None;
+        self.messages.posts_at = None;
         if !self.relays_posts()
             || !self.member()
             || !self.signed_in()
@@ -3979,20 +3953,23 @@ impl Engine {
         {
             return;
         }
-        if self.asking_posts {
-            self.posts_again = true;
+        if self.messages.asking_posts {
+            self.messages.posts_again = true;
             return;
         }
-        if self.posts_until > self.now_ms + 2 * POSTS_AT_ONCE * POST_MS {
+        if self.messages.posts_until > self.now_ms + 2 * POSTS_AT_ONCE * POST_MS {
             // The clock was set back.
-            self.posts_until = self.now_ms;
+            self.messages.posts_until = self.now_ms;
         }
-        let at = self.posts_until.saturating_sub(POSTS_AT_ONCE * POST_MS);
-        self.posts_at = (at > self.now_ms).then_some(at);
-        if self.posts_at.is_some() {
+        let at = self
+            .messages
+            .posts_until
+            .saturating_sub(POSTS_AT_ONCE * POST_MS);
+        self.messages.posts_at = (at > self.now_ms).then_some(at);
+        if self.messages.posts_at.is_some() {
             return;
         }
-        self.asking_posts = true;
+        self.messages.asking_posts = true;
         self.request(
             Pending::WebhookPosts,
             Request::GetWebhookPosts(pb::GetWebhookPosts {}),
@@ -4003,11 +3980,12 @@ impl Engine {
     /// a minute): those of webhooks this member may relay, in their own
     /// channel, and not queued already.
     fn take_posts(&mut self, posts: Vec<pb::WebhookPost>) {
-        self.asking_posts = false;
-        self.posts_more = posts.len() >= WEBHOOK_POSTS_PAGE;
+        self.messages.asking_posts = false;
+        self.messages.posts_more = posts.len() >= WEBHOOK_POSTS_PAGE;
         let me = self.identity();
         let given = posts.len().min(WEBHOOK_POSTS_PAGE);
-        self.posts_until = self.posts_until.max(self.now_ms) + given as u64 * POST_MS;
+        self.messages.posts_until =
+            self.messages.posts_until.max(self.now_ms) + given as u64 * POST_MS;
         let since = self.stay_since().unwrap_or(0);
         let mut touched = BTreeSet::new();
         for post in posts.into_iter().take(given) {
@@ -4039,7 +4017,7 @@ impl Engine {
         for channel in touched {
             self.sync_channel(channel);
         }
-        if std::mem::take(&mut self.posts_again) {
+        if std::mem::take(&mut self.messages.posts_again) {
             self.ask_posts();
         }
     }
@@ -4052,8 +4030,8 @@ impl Engine {
                 .iter()
                 .any(|o| matches!(o, Outgoing::Text(t) if t.relay.is_some()))
         });
-        if self.posts_more && !left {
-            self.posts_more = false;
+        if self.messages.posts_more && !left {
+            self.messages.posts_more = false;
             self.ask_posts();
         }
     }
@@ -4310,7 +4288,7 @@ impl Engine {
             .chain(self.statuses_wakeup())
             .chain(self.calls_wakeup())
             .chain(self.group_names.retry_at())
-            .chain(self.posts_at)
+            .chain(self.messages.posts_at)
             .chain(self.session.unlisted_at.filter(|&at| at != 0))
             .chain(self.telling_wakeup())
             .chain(self.names_key_due_wakeup())
@@ -4339,7 +4317,7 @@ impl Engine {
         self.ask_for_names();
         self.attest_if_due();
         self.asking_tick();
-        if self.posts_at.is_some_and(|at| self.now_ms >= at) {
+        if self.messages.posts_at.is_some_and(|at| self.now_ms >= at) {
             self.ask_posts();
         }
         self.calls_tick();
@@ -4367,7 +4345,8 @@ impl Engine {
         self.look_outside();
         // One that is due isn't sent again after a split that dropped it.
         let (clock, now) = (self.session.server_clock, self.now);
-        self.sent
+        self.messages
+            .sent
             .retain(|t| !clock.is_due(t.text.kept_from(t.taken_at), t.text.lasting.after, now));
         let now_ms = self.now_ms;
         let turns: Vec<Id> = self
@@ -5220,11 +5199,11 @@ impl Engine {
         let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
         let since = self.stay_since().unwrap_or(0);
         let noted = |t: &SentText| (t.channel, t.id, t.since) == (channel, id, since);
-        if self.sent.iter().any(noted) {
+        if self.messages.sent.iter().any(noted) {
             return;
         }
-        if self.sent.len() >= SENT_KEPT
-            && let Some(before) = self.sent.pop_front()
+        if self.messages.sent.len() >= SENT_KEPT
+            && let Some(before) = self.messages.sent.pop_front()
         {
             self.sent_long_before(&before);
         }
@@ -5233,7 +5212,7 @@ impl Engine {
             // The hub's says so, or it was given back.
             (text.edit, text.edited_in) = (None, 0);
         }
-        self.sent.push_back(SentText {
+        self.messages.sent.push_back(SentText {
             hub,
             space,
             since,
@@ -5286,7 +5265,7 @@ impl Engine {
             self.publish_report_key();
         }
         self.fetch_reports(false);
-        if self.signed_in() && std::mem::take(&mut self.posts_wait_for_log) {
+        if self.signed_in() && std::mem::take(&mut self.messages.posts_wait_for_log) {
             self.ask_posts();
         }
         self.names_caught_up(unnamed);
@@ -5680,7 +5659,7 @@ impl Engine {
             self.own_one_goes(channel, id);
             // Nor does the hub of a failover get it again.
             let there = self.log_stay();
-            self.sent.retain(|t| {
+            self.messages.sent.retain(|t| {
                 t.channel != channel
                     || t.stay() != there
                     || (t.id != id
@@ -8913,7 +8892,7 @@ impl Engine {
                 shown += usize::from(!m.control && !m.deletion);
                 // It may have been seen while this device's text still waited.
                 let unread = |t: &SentText| t.unread && (t.channel, t.id) == (channel, m.id);
-                if self.sent.iter().any(unread)
+                if self.messages.sent.iter().any(unread)
                     && let Ok(o) = group.open_history(&m.envelope, m.epoch)
                     && o.channel == channel
                 {
@@ -9281,7 +9260,7 @@ impl Engine {
         let me = self.identity();
         let named =
             |send_id: &[u8; 16]| moose_e2ee::encryption::message_ref(&me, send_id) == *reference;
-        self.sent.retain(|t| !named(&t.text.send_id));
+        self.messages.sent.retain(|t| !named(&t.text.send_id));
         self.drop_queued(channel, |t| named(&t.send_id));
         let edits = |t: &Queued| t.edits().is_some_and(|(_, of)| of == *reference);
         let left = self.drop_edits(channel, edits);
@@ -9672,11 +9651,11 @@ impl Engine {
     }
 
     pub(crate) fn sent(&self) -> &VecDeque<SentText> {
-        &self.sent
+        &self.messages.sent
     }
 
     pub(crate) fn sent_mut(&mut self) -> &mut VecDeque<SentText> {
-        &mut self.sent
+        &mut self.messages.sent
     }
 
     pub(crate) fn server_clock_mut(&mut self) -> &mut ServerClock {
@@ -9792,19 +9771,19 @@ impl Engine {
     }
 
     pub(crate) fn posts_at(&self) -> Option<u64> {
-        self.posts_at
+        self.messages.posts_at
     }
 
     pub(crate) fn set_posts_until(&mut self, until: u64) {
-        self.posts_until = until;
+        self.messages.posts_until = until;
     }
 
     pub(crate) fn set_asking_posts(&mut self, asking: bool) {
-        self.asking_posts = asking;
+        self.messages.asking_posts = asking;
     }
 
     pub(crate) fn set_deletions_missed(&mut self, missed: bool) {
-        self.deletions_missed = missed;
+        self.messages.deletions_missed = missed;
     }
 
     pub(crate) fn queued_since(&self) -> &Vec<pb::QueuedSince> {
