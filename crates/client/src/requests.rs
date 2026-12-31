@@ -333,8 +333,9 @@ fn in_parts(request: &Request) -> bool {
 
 impl Engine {
     // Requests work can enqueue requests and events, and a change can be
-    // submitted. It does not pump while the state is borrowed here; callers
-    // that pump do so after it is put back.
+    // submitted. Some host callbacks swap the state back into the engine and
+    // call functions that enter Requests again, so never call this while
+    // Requests is already borrowed.
     fn with_requests<T>(&mut self, f: impl FnOnce(&mut Requests, &mut RequestsHost<'_>) -> T) -> T {
         let mut requests = std::mem::take(&mut self.requests);
         let result = f(&mut requests, &mut RequestsHost::new(self));

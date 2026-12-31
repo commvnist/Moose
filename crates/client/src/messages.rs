@@ -5,10 +5,11 @@
 //!
 //! The moderation state and the timer values are private here, and [`rich`]
 //! and [`mentions`] are the public paths they always were. What those rules
-//! read and change in the engine's own fields is reached only through
-//! [`host::MessagesHost`], which gives the inputs the logic reads and the
-//! effects it asks for, and [`host::MessagesView`] where it only reads. The
-//! engine keeps thin wrappers for the calls it still makes itself.
+//! read and change in the engine's own fields is reached through
+//! [`host::MessagesHost`] (which gives the inputs the logic reads and the
+//! effects it asks for) and [`host::MessagesView`] where it only reads. The
+//! `impl Engine` wrappers in this file still have full access to the engine's
+//! fields.
 
 use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Opened;
@@ -30,9 +31,10 @@ pub mod timer;
 pub(crate) struct Messages;
 
 impl Engine {
-    // Moderation callbacks can enqueue requests and events. They do not pump
-    // or dispatch them, so they cannot enter Moderation while it is borrowed
-    // here; the app-facing calls that pump do so after it is put back.
+    // Moderation callbacks can enqueue requests and events. Some host
+    // callbacks swap the state back into the engine and call functions that
+    // enter Moderation again, so never call this while Moderation is already
+    // borrowed.
     fn with_moderation<T>(
         &mut self,
         f: impl FnOnce(&mut Moderation, &mut MessagesHost<'_>) -> T,

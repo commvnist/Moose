@@ -485,8 +485,9 @@ impl Calls {
 }
 
 impl Engine {
-    // Call callbacks can enqueue requests and events. They do not pump or
-    // dispatch them, so they cannot enter Calls while it is borrowed here.
+    // Call callbacks can enqueue requests and events. Some host callbacks
+    // swap the state back into the engine and call functions that enter
+    // Calls again, so never call this while Calls is already borrowed.
     fn with_calls<T>(&mut self, f: impl FnOnce(&mut Calls, &mut CallHost<'_>) -> T) -> T {
         let mut calls = std::mem::take(&mut self.calls);
         let result = f(&mut calls, &mut CallHost::new(self));

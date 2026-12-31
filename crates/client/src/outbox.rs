@@ -164,9 +164,9 @@ impl Outbox {
 }
 
 impl Engine {
-    // Outbox callbacks can enqueue requests and events. They do not pump or
-    // submit, so they cannot enter Outbox while it is borrowed here; the
-    // app-facing calls that pump do so after it is put back.
+    // Outbox callbacks can enqueue requests and events. Some host callbacks
+    // swap the state back into the engine and call functions that enter
+    // Outbox again, so never call this while Outbox is already borrowed.
     fn with_outbox<T>(&mut self, f: impl FnOnce(&mut Outbox, &mut OutboxHost<'_>) -> T) -> T {
         let mut outbox = std::mem::take(&mut self.outbox);
         let result = f(&mut outbox, &mut OutboxHost::new(self));
