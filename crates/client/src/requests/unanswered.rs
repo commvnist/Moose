@@ -25,8 +25,11 @@ use moose_core::permissions::{Overwrite, Permissions};
 use moose_proto::v1::{self as pb, Signed, community_entry::Change, set_overwrite};
 
 use crate::{
-    Community, Engine, Event, Keep, Pending, change_refused, decode_entry, open_change, taken_over,
+    Community, Event, Keep, Pending, change_refused, decode_entry, open_change, taken_over,
 };
+
+use super::Requests;
+use super::host::{RequestsHost, RequestsView};
 
 /// How long after it was made a change still goes without asking, once a
 /// connection dropped: servers take an entry for five minutes, by their
@@ -379,15 +382,15 @@ fn named(change: &Change) -> &'static str {
     }
 }
 
-impl Engine {
+impl Requests {
     /// `change`, which a person makes now; or, where it is one this device
     /// makes by itself, or the app repeats (joining, leaving, and a
     /// conversation's invites), that alone.
-    pub(crate) fn made_now(&self, change: Change) -> Asked {
-        let Some(c) = &self.community else {
+    pub(super) fn made_now(&self, view: &RequestsView<'_>, change: Change) -> Asked {
+        let Some(c) = view.community() else {
             return change.into();
         };
-        let by_itself = self.renews_names_key(&change)
+        let by_itself = view.renews_names_key(&change)
             || crate::outbox::renewing::only_renews(&change)
             || match &change {
                 Change::Found(_)
@@ -403,19 +406,19 @@ impl Engine {
                 _ => false,
             };
         let made = (!by_itself).then_some(Made {
-            at: self.now,
+            at: view.now(),
             on: c.head_sequence,
             hash: c.head_hash,
-            dropped: !self.signed_in,
+            dropped: !view.signed_in(),
             refused: None,
         });
         let of = taken_over::deleted_by(&change);
-        let of = of.and_then(|(channel, id)| self.reference_at(channel, id, &self.here()));
+        let of = of.and_then(|(channel, id)| view.reference_at(channel, id, &view.here()));
         Asked { change, made, of }
     }
 
     /// The person's change sent and not answered.
-    pub(crate) fn unanswered(&self) -> Option<Unanswered> {
+    pub(super) fn unanswered(&self, view: &RequestsView<'_>) -> Option<Unanswered> {
         if let Some(waiting) = &self.unanswered {
             return Some(waiting.clone());
         }
@@ -425,7 +428,7 @@ impl Engine {
             Pending::Submit(entry) => Some(entry),
             _ => None,
         })?;
-        let asked = self.submitted.as_ref().filter(|_| self.member)?;
+        let asked = self.submitted.as_ref().filter(|_| view.member())?;
         asked.made.is_some().then(|| Unanswered {
             entry: entry.clone(),
             asked: asked.clone(),
@@ -435,8 +438,9 @@ impl Engine {
 
     /// Takes the person's deletions as a moderator that wait, made before
     /// entry `before` or all: they name messages by numbers of the hub then.
-    pub(crate) fn take_waiting_deletions(
+    pub(super) fn take_waiting_deletions(
         &mut self,
+        view: &RequestsView<'_>,
         before: Option<u64>,
     ) -> Vec<(u64, u64, Option<[u8; 16]>)> {
         let of = |asked: &Asked| {
@@ -446,10 +450,13 @@ impl Engine {
             deletion.map(|(channel, id)| (channel, id, asked.of))
         };
         let mut taken = Vec::new();
+        let mut deletion = None;
         if let Some(sent) = &self.unanswered
-            && !self.is_in_the_log(&sent.entry)
-            && let Some(deletion) = of(&sent.asked)
+            && !self.is_in_the_log(view, &sent.entry)
         {
+            deletion = of(&sent.asked);
+        }
+        if let Some(deletion) = deletion {
             taken.push(deletion);
             self.unanswered = None;
         }
@@ -473,7 +480,7 @@ impl Engine {
     }
 
     /// The connection dropped: what waits goes on only for so long.
-    pub(crate) fn changes_outlast_the_connection(&mut self) {
+    pub(super) fn changes_outlast_the_connection(&mut self) {
         let sent = self.unanswered.iter_mut().map(|u| &mut u.asked);
         for asked in sent.chain(&mut self.changes) {
             if let Some(made) = &mut asked.made {
@@ -485,19 +492,24 @@ impl Engine {
 
     /// The server found something else in the place of the entry sent: the
     /// log says what.
-    pub(crate) fn unanswered_refused(&mut self, entry: &Signed, asked: Asked) {
+    pub(super) fn unanswered_refused(
+        &mut self,
+        host: &mut RequestsHost<'_>,
+        entry: &Signed,
+        asked: Asked,
+    ) {
         self.unanswered = Some(Unanswered {
             entry: entry.clone(),
             asked,
             refused: true,
         });
-        self.keep(Keep::Soon);
-        self.fetch_entries();
+        host.keep(Keep::Soon);
+        host.fetch_entries(self);
     }
 
     /// `entry`, this device's own, is in the log: it is in the way of none
     /// queued behind it.
-    pub(crate) fn change_landed(&mut self, entry: &Signed) {
+    pub(super) fn change_landed(&mut self, entry: &Signed) {
         let Some(sequence) = decode_entry(entry).map(|e| e.sequence) else {
             return;
         };
@@ -510,13 +522,13 @@ impl Engine {
     }
 
     /// Whether the log holds `entry`, whatever the server says of it now.
-    pub(crate) fn is_in_the_log(&self, entry: &Signed) -> bool {
+    pub(super) fn is_in_the_log(&self, view: &RequestsView<'_>, entry: &Signed) -> bool {
         let place = decode_entry(entry).and_then(|e| usize::try_from(e.sequence).ok());
-        place.is_some_and(|n| self.log.get(n) == Some(entry))
+        place.is_some_and(|n| view.log().get(n) == Some(entry))
     }
 
     /// `asked` goes once more in place of `entry`, which was refused.
-    pub(crate) fn signs_anew(&mut self, entry: &Signed, mut asked: Asked) {
+    pub(super) fn signs_anew(&mut self, entry: &Signed, mut asked: Asked) {
         if let Some(made) = &mut asked.made {
             made.refused = Some(entry_hash(entry));
         }
@@ -528,41 +540,48 @@ impl Engine {
     /// those queued behind it go on, but for what touched the same. `anew`:
     /// it may only have been too old by the server's clock, which is ahead of
     /// this one.
-    pub(crate) fn change_refused_for_good(
+    pub(super) fn change_refused_for_good(
         &mut self,
+        host: &mut RequestsHost<'_>,
         entry: &Signed,
         asked: Option<Asked>,
         anew: bool,
         why: String,
     ) {
-        let sent_at = decode_entry(entry).map_or(self.now, |e| e.created_at);
+        let now = host.now();
+        let sent_at = decode_entry(entry).map_or(now, |e| e.created_at);
         if anew
             && let Some(asked) = asked
                 .as_ref()
                 .filter(|a| a.made.is_some() || matches!(a.change, Change::UpdateIdentity(_)))
-            && self.now.abs_diff(sent_at) > SENT_JUST_NOW_SECONDS
+            && now.abs_diff(sent_at) > SENT_JUST_NOW_SECONDS
         {
             self.signs_anew(entry, asked.clone());
-            return self.submit_next();
+            host.submit_next(self);
+            return;
         }
         let mut lost = Lost::default();
-        let me = self.identity();
+        let me = host.view().identity();
         if let Some(Asked { change, .. }) = &asked {
             lost.add(change, things(change, me.as_bytes()), why.clone());
         }
         let waiting = self.changes.len();
-        let lost = self.with_what_relied_on(lost);
+        let lost = self.with_what_relied_on(&host.view(), lost);
         if self.changes.len() == waiting {
-            self.fail(None, why);
+            host.fail(None, why);
         } else {
-            self.tell_lost(&lost);
+            self.tell_lost(host, &lost);
         }
-        self.submit_next();
+        host.submit_next(self);
     }
 
     /// Settles what is unanswered, the log being whole.
-    pub(crate) fn settle_unanswered(&mut self) {
-        if !self.signed_in || self.fetching_entries() || self.submitting || self.is_reading() {
+    pub(super) fn settle_unanswered(&mut self, host: &mut RequestsHost<'_>) {
+        if !host.signed_in()
+            || host.view().fetching_entries()
+            || self.submitting
+            || host.is_reading()
+        {
             return;
         }
         let Some(Unanswered {
@@ -573,24 +592,33 @@ impl Engine {
         else {
             return;
         };
-        let (Some(c), Some(sent)) = (&self.community, decode_entry(&entry)) else {
+        let Some(sent) = decode_entry(&entry) else {
             return;
         };
-        if self.is_in_the_log(&entry) {
+        let Some((community_head, community_hash)) = host
+            .view()
+            .community()
+            .map(|c| (c.head_sequence, c.head_hash))
+        else {
+            return;
+        };
+        if self.is_in_the_log(&host.view(), &entry) {
             self.change_landed(&entry);
-            return self.named_names_key(&entry, Some(&asked.change));
+            host.named_names_key(self, &entry, Some(&asked.change));
+            return;
         }
-        let next = sent.sequence == c.head_sequence + 1 && sent.previous_hash == c.head_hash;
+        let next = sent.sequence == community_head + 1 && sent.previous_hash == community_hash;
         if next && refused {
             // Nothing took its place, and still the server won't have it.
             let mut lost = Lost::default();
-            let about = things(&asked.change, self.identity().as_bytes());
+            let about = things(&asked.change, host.view().identity().as_bytes());
             lost.add(&asked.change, about, "The server didn't take it.");
-            return self.drop_lost(lost);
+            return self.drop_lost(host, lost);
         }
-        let soon = self.now.abs_diff(sent.created_at) <= STILL_MEANT_SECONDS;
-        if next && soon && self.still_meant(&asked) {
-            self.submit(entry, String::new());
+        let now = host.now();
+        let soon = now.abs_diff(sent.created_at) <= STILL_MEANT_SECONDS;
+        if next && soon && self.still_meant(now, &asked) {
+            host.submit(self, entry, String::new());
             self.submitted = Some(asked);
             return;
         }
@@ -600,154 +628,158 @@ impl Engine {
 
     /// Whether too much time went by with no connection for `asked` to go
     /// without asking. The deletion of a message is meant whenever it goes.
-    fn still_meant(&self, asked: &Asked) -> bool {
+    fn still_meant(&self, now: u64, asked: &Asked) -> bool {
         matches!(asked.change, Change::DeleteMessage(_))
-            || (asked.made).is_none_or(|made| {
-                !made.dropped || self.now.abs_diff(made.at) <= STILL_MEANT_SECONDS
-            })
+            || (asked.made)
+                .is_none_or(|made| !made.dropped || now.abs_diff(made.at) <= STILL_MEANT_SECONDS)
     }
 
     /// Holds the person's changes waiting against what came into the log
     /// since each was made, and drops those not to be made any more.
-    pub(crate) fn look_at_changes(&mut self) {
-        let Some(c) = &self.community else { return };
-        let head = c.head_sequence;
-        if self.changes_looked_at.replace(head) == Some(head) {
-            return;
-        }
-        let as_seen = |made: &Made| made.on == head && made.hash == c.head_hash;
-        // Whom one is about may have other keys by now.
-        for asked in &mut self.changes {
-            if let Some(whom) = whom(&mut asked.change)
-                && let Ok(key) = PublicKey::from_bytes(whom)
-                && let Some(now) = c.key_here(&key, c)
-            {
-                *whom = now.to_vec();
+    pub(super) fn look_at_changes(&mut self, host: &mut RequestsHost<'_>) {
+        let lost = {
+            let view = host.view();
+            let Some(c) = view.community() else { return };
+            let head = c.head_sequence;
+            if self.changes_looked_at.replace(head) == Some(head) {
+                return;
             }
-        }
-        let goes = |a: &Asked| a.made.as_ref().is_none_or(as_seen) && self.still_meant(a);
-        if self.changes.iter().all(goes) {
-            return;
-        }
-        // Whose place in the log is another's now: the log was replaced.
-        let hashes: BTreeMap<u64, Option<Hash>> = self
-            .changes
-            .iter()
-            .filter_map(|a| Some(a.made?.on))
-            .map(|on| (on, None))
-            .collect();
-        let entry_at = |on: u64| self.log.get(usize::try_from(on).ok()?);
-        let hashes: BTreeMap<u64, Option<Hash>> = hashes
-            .into_keys()
-            .map(|on| (on, entry_at(on).map(entry_hash)))
-            .collect();
-        let first = hashes.keys().next().copied().unwrap_or(head);
-        let from = usize::try_from(first).unwrap_or(usize::MAX);
-        let since = self.log.iter().enumerate().skip(from.saturating_add(1));
-        let refused = |made: &Made| {
-            let mut entries = since.clone().filter(|(n, _)| *n as u64 > made.on);
-            made.refused
-                .is_some_and(|hash| entries.any(|(_, entry)| entry_hash(entry) == hash))
-        };
-        // Refused, and yet it came.
-        let came: Vec<bool> = (self.changes.iter())
-            .map(|a| a.made.as_ref().is_some_and(refused))
-            .collect();
-        let mut gone = Vec::new();
-        let since: Vec<(u64, Option<PublicKey>, Option<Vec<Thing>>)> = since
-            .map(|(n, entry)| (n as u64, entry))
-            .filter(|(n, _)| !self.changes_landed.contains(n))
-            .map(|(n, entry)| {
-                let entry = decode_entry(entry);
-                let by = { entry.as_ref() }.and_then(|e| {
-                    let by = PublicKey::from_bytes(&e.author).ok()?;
-                    match e.change {
-                        // It holds what others decided.
-                        Some(Change::LostBranch(_)) => return None,
-                        Some(Change::Leave(_)) => gone.push(c.key_here(&by, c).unwrap_or(by)),
-                        _ => {}
-                    }
-                    Some(by)
-                });
-                let about = entry.and_then(|e| things(e.change.as_ref()?, &e.author));
-                (n, by, about)
-            })
-            .collect();
-        let me = self.identity();
-        let mut after = c.clone();
-        let mut lost = Lost::default();
-        let mut left = std::collections::VecDeque::new();
-        for (asked, came) in self.changes.iter().zip(came) {
-            let Some(made) = &asked.made else {
-                left.push_back(asked.clone());
-                continue;
-            };
-            let change = &asked.change;
-            let about = things(change, me.as_bytes());
-            let replaced = hashes.get(&made.on).copied().flatten() != Some(made.hash);
-            let deletes = matches!(change, Change::DeleteMessage(_));
-            let from = takes_from(c, change);
-            let own = |by: &Option<PublicKey>| {
-                let by = by.as_ref().zip(from.as_ref());
-                by.is_some_and(|(by, from)| from.is(c, &gone, by))
-            };
-            let touched = since
+            let as_seen = |made: &Made| made.on == head && made.hash == c.head_hash;
+            // Whom one is about may have other keys by now.
+            for asked in &mut self.changes {
+                if let Some(whom) = whom(&mut asked.change)
+                    && let Ok(key) = PublicKey::from_bytes(whom)
+                    && let Some(now) = c.key_here(&key, c)
+                {
+                    *whom = now.to_vec();
+                }
+            }
+            let goes =
+                |a: &Asked| a.made.as_ref().is_none_or(as_seen) && self.still_meant(view.now(), a);
+            if self.changes.iter().all(goes) {
+                return;
+            }
+            // Whose place in the log is another's now: the log was replaced.
+            let hashes: BTreeMap<u64, Option<Hash>> = self
+                .changes
                 .iter()
-                .filter(|(n, by, _)| *n > made.on && !own(by))
-                .any(|(_, _, theirs)| match (deletes, theirs) {
-                    // What nobody can tell says nothing of a message.
-                    (true, None) => false,
-                    _ => meet(about.as_ref(), theirs.as_ref()),
-                });
-            if let Change::DeleteMessage(d) = change
-                && (touched || !c.channels.contains_key(&d.channel))
-            {
-                // Gone already.
-                continue;
+                .filter_map(|a| Some(a.made?.on))
+                .map(|on| (on, None))
+                .collect();
+            let entry_at = |on: u64| view.log().get(usize::try_from(on).ok()?);
+            let hashes: BTreeMap<u64, Option<Hash>> = hashes
+                .into_keys()
+                .map(|on| (on, entry_at(on).map(entry_hash)))
+                .collect();
+            let first = hashes.keys().next().copied().unwrap_or(head);
+            let from = usize::try_from(first).unwrap_or(usize::MAX);
+            let since = view.log().iter().enumerate().skip(from.saturating_add(1));
+            let refused = |made: &Made| {
+                let mut entries = since.clone().filter(|(n, _)| *n as u64 > made.on);
+                made.refused
+                    .is_some_and(|hash| entries.any(|(_, entry)| entry_hash(entry) == hash))
+            };
+            // Refused, and yet it came.
+            let came: Vec<bool> = (self.changes.iter())
+                .map(|a| a.made.as_ref().is_some_and(refused))
+                .collect();
+            let mut gone = Vec::new();
+            let since: Vec<(u64, Option<PublicKey>, Option<Vec<Thing>>)> = since
+                .map(|(n, entry)| (n as u64, entry))
+                .filter(|(n, _)| !self.changes_landed.contains(n))
+                .map(|(n, entry)| {
+                    let entry = decode_entry(entry);
+                    let by = { entry.as_ref() }.and_then(|e| {
+                        let by = PublicKey::from_bytes(&e.author).ok()?;
+                        match e.change {
+                            // It holds what others decided.
+                            Some(Change::LostBranch(_)) => return None,
+                            Some(Change::Leave(_)) => gone.push(c.key_here(&by, c).unwrap_or(by)),
+                            _ => {}
+                        }
+                        Some(by)
+                    });
+                    let about = entry.and_then(|e| things(e.change.as_ref()?, &e.author));
+                    (n, by, about)
+                })
+                .collect();
+            let me = view.identity();
+            let mut after = c.clone();
+            let mut lost = Lost::default();
+            let mut left = std::collections::VecDeque::new();
+            for (asked, came) in self.changes.iter().zip(came) {
+                let Some(made) = &asked.made else {
+                    left.push_back(asked.clone());
+                    continue;
+                };
+                let change = &asked.change;
+                let about = things(change, me.as_bytes());
+                let replaced = hashes.get(&made.on).copied().flatten() != Some(made.hash);
+                let deletes = matches!(change, Change::DeleteMessage(_));
+                let from = takes_from(c, change);
+                let own = |by: &Option<PublicKey>| {
+                    let by = by.as_ref().zip(from.as_ref());
+                    by.is_some_and(|(by, from)| from.is(c, &gone, by))
+                };
+                let touched = since
+                    .iter()
+                    .filter(|(n, by, _)| *n > made.on && !own(by))
+                    .any(|(_, _, theirs)| match (deletes, theirs) {
+                        // What nobody can tell says nothing of a message.
+                        (true, None) => false,
+                        _ => meet(about.as_ref(), theirs.as_ref()),
+                    });
+                if let Change::DeleteMessage(d) = change
+                    && (touched || !c.channels.contains_key(&d.channel))
+                {
+                    // Gone already.
+                    continue;
+                }
+                if replaced || touched || came {
+                    lost.add(change, about, CHANGED);
+                    continue;
+                }
+                if !self.still_meant(view.now(), asked) {
+                    lost.add(change, about, "");
+                    continue;
+                }
+                if deletes {
+                    left.push_back(asked.clone());
+                    continue;
+                }
+                let relied = |l: &Option<Vec<Thing>>| meet(l.as_ref(), about.as_ref());
+                if from.is_none() && lost.things.iter().any(relied) {
+                    lost.add(change, about, "");
+                    continue;
+                }
+                let anew = sign_entry(
+                    view.signing_key(),
+                    after.head_sequence + 1,
+                    Some(after.head_hash),
+                    view.next_time(&after),
+                    change.clone(),
+                );
+                let taken = after.check_new(&anew);
+                match taken.and_then(|()| after.apply(&anew).map(|_| ())) {
+                    Ok(()) => left.push_back(asked.clone()),
+                    Err(e) => lost.add(change, about, change_refused(&e)),
+                }
             }
-            if replaced || touched || came {
-                lost.add(change, about, CHANGED);
-                continue;
-            }
-            if !self.still_meant(asked) {
-                lost.add(change, about, "");
-                continue;
-            }
-            if deletes {
-                left.push_back(asked.clone());
-                continue;
-            }
-            let relied = |l: &Option<Vec<Thing>>| meet(l.as_ref(), about.as_ref());
-            if from.is_none() && lost.things.iter().any(relied) {
-                lost.add(change, about, "");
-                continue;
-            }
-            let anew = sign_entry(
-                &self.keys.identity,
-                after.head_sequence + 1,
-                Some(after.head_hash),
-                self.next_time(&after),
-                change.clone(),
-            );
-            let taken = after.check_new(&anew);
-            match taken.and_then(|()| after.apply(&anew).map(|_| ())) {
-                Ok(()) => left.push_back(asked.clone()),
-                Err(e) => lost.add(change, about, change_refused(&e)),
-            }
-        }
-        self.changes = left;
-        self.tell_lost(&lost);
+            self.changes = left;
+            lost
+        };
+        self.tell_lost(host, &lost);
     }
 
     /// Drops with `lost` whatever queued relied on it, and says so.
-    fn drop_lost(&mut self, lost: Lost) {
-        let lost = self.with_what_relied_on(lost);
-        self.tell_lost(&lost);
+    fn drop_lost(&mut self, host: &mut RequestsHost<'_>, lost: Lost) {
+        let lost = self.with_what_relied_on(&host.view(), lost);
+        self.tell_lost(host, &lost);
     }
 
-    fn with_what_relied_on(&mut self, mut lost: Lost) -> Lost {
-        let me = self.identity();
-        let c = self.community.as_ref();
+    fn with_what_relied_on(&mut self, view: &RequestsView<'_>, mut lost: Lost) -> Lost {
+        let me = view.identity();
+        let c = view.community();
         self.changes.retain(|asked| {
             let about = things(&asked.change, me.as_bytes());
             let alone = asked.made.is_none()
@@ -763,23 +795,23 @@ impl Engine {
     }
 
     /// One notice for all of `lost`.
-    fn tell_lost(&mut self, lost: &Lost) {
+    fn tell_lost(&mut self, host: &mut RequestsHost<'_>, lost: &Lost) {
         if lost.moves {
-            self.events.push(Event::MoveRefused {
+            host.event(Event::MoveRefused {
                 message: "The move didn't begin. Try again.".into(),
                 again: true,
             });
         }
         if let Some(message) = lost.message() {
-            self.events.push(Event::ChangeLost { message });
+            host.event(Event::ChangeLost { message });
         }
         if !lost.things.is_empty() {
-            self.keep(Keep::Soon);
+            host.keep(Keep::Soon);
         }
     }
 
-    pub(crate) fn unanswered_saved(&self) -> Vec<pb::UnansweredChange> {
-        let sent = self.unanswered();
+    pub(super) fn unanswered_saved(&self, view: &RequestsView<'_>) -> Vec<pb::UnansweredChange> {
+        let sent = self.unanswered(view);
         let sent = sent.map(|u| (Some(u.entry), u.asked, u.refused));
         let queued = self.changes.iter().map(|a| (None, a.clone(), false));
         let all = sent.into_iter().chain(queued);
@@ -801,7 +833,7 @@ impl Engine {
         .collect()
     }
 
-    pub(crate) fn restore_unanswered(&mut self, saved: Vec<pb::UnansweredChange>) {
+    pub(super) fn restore_unanswered(&mut self, saved: Vec<pb::UnansweredChange>) {
         for saved in saved {
             let (Some(change), Ok(hash)) = (
                 saved.change.and_then(|e| e.change),
@@ -835,7 +867,6 @@ impl Engine {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use moose_core::keys::SigningKey;
@@ -844,7 +875,7 @@ mod tests {
 
     use super::*;
     use crate::names_keys::Read;
-    use crate::{Reply, Request};
+    use crate::{Engine, Reply, Request};
 
     /// A change made here, and gone out as the connection dropped.
     fn on_its_way(change: Change) -> (Read, Signed) {

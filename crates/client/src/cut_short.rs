@@ -6,8 +6,8 @@ use moose_core::encryption::Head;
 use moose_core::keys::{Purpose, SigningKey};
 
 use super::*;
-use crate::failed::tests::{failure, told};
 use crate::names_keys::{Read, channel};
+use crate::requests::failed::tests::{failure, told};
 use crate::tests::engine;
 
 /// A slot goes on to its next step only by the answer to the one before:
@@ -23,8 +23,8 @@ fn history_refused_while_a_text_is_out_sends_nothing_twice() {
     r.e.channels.entry(slot).or_default().ready = true;
     r.e.send_text(slot, "one", now);
     r.e.send_text(slot, "two", now);
-    r.e.queue.clear();
-    r.e.requests.clear();
+    r.e.clear_queued_requests();
+    r.e.clear_inflight_requests();
     let sends = |r: &mut Read| {
         let sent = r.requests().into_iter();
         sent.filter(|(_, q)| matches!(q, Request::SendMessage(_)))
@@ -55,8 +55,8 @@ fn a_text_the_server_refuses_while_the_conversation_moves_isnt_given_back() {
         let s = r.e.slots.entry(slot).or_default();
         (s.group, s.busy, s.again) = (Some(group), false, false);
         r.e.channels.entry(slot).or_default().ready = true;
-        r.e.queue.clear();
-        r.e.requests.clear();
+        r.e.clear_queued_requests();
+        r.e.clear_inflight_requests();
         r.e.events.clear();
         r.e.send_text(slot, "one", now);
         let (mut tries, mut given_back) = (0, 0);
@@ -135,8 +135,8 @@ fn a_second_answer_to_one_text_leaves_the_next_queued() {
         let (channel, now) = (r.channel, r.e.now_ms);
         r.e.send_text(channel, "one", now);
         r.e.send_text(channel, "two", now);
-        r.e.queue.clear();
-        r.e.requests.clear();
+        r.e.clear_queued_requests();
+        r.e.clear_inflight_requests();
         let ids = r.e.queued().into_iter().map(|u| u.send_id.to_vec());
         let first = ids.collect::<Vec<_>>().swap_remove(0);
         for _ in 0..2 {
@@ -605,7 +605,7 @@ fn a_join_still_dated_too_early_waits_and_goes_again_before_anybody_is_told() {
     let mut r = owned.beside(engine());
     r.e.set_time(owned.e.now_ms);
     r.e.signed_in = true;
-    r.e.joins_late = true;
+    r.e.set_joins_late(true);
     r.e.server_clock.heard(r.e.now, r.e.now);
     r.e.intent = Intent::Join {
         invite_code: b"welcome".to_vec(),
@@ -661,18 +661,18 @@ fn a_join_still_dated_too_early_waits_and_goes_again_before_anybody_is_told() {
 #[test]
 fn a_join_waits_as_often_on_each_connection() {
     let mut r = Read::owned();
-    r.e.joins_waited = JOINS_AGAIN;
+    r.e.set_joins_waited(JOINS_AGAIN);
     r.e.disconnected();
-    assert_eq!(r.e.joins_waited, 0);
+    assert_eq!(r.e.joins_waited(), 0);
     r.e.signed_in = true;
-    r.e.joins_waited = JOINS_AGAIN;
+    r.e.set_joins_waited(JOINS_AGAIN);
     let entry = r.signed(&r.owner_key(), channel("more"), None);
     let submit = Request::SubmitEntry(pb::SubmitEntry::default());
     r.e.request(Pending::Submit(entry), submit);
     r.e.pump();
     let accepted = Reply::EntryAccepted(pb::EntryAccepted::default());
     r.answer(|p| matches!(p, Pending::Submit(_)), accepted);
-    assert_eq!(r.e.joins_waited, 0);
+    assert_eq!(r.e.joins_waited(), 0);
 }
 
 /// Many people may have written just before they were removed.
@@ -932,5 +932,5 @@ fn what_goes_by_no_relay_isnt_sent_by_one() {
     r.e.publish_report_key();
     r.e.pump();
     let asks = |(_, q): &(Pending, Request)| matches!(q, Request::SetReportKey(_));
-    assert!(r.e.requests.values().any(asks));
+    assert!(r.e.inflight_requests().values().any(asks));
 }

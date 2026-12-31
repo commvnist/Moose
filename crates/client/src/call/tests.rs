@@ -137,7 +137,7 @@ fn late_key_reply_does_not_affect_a_rejoined_call() {
         let _ = r.e.take();
         // Hold the old payload in the rate queue until after rejoin.
         if queued {
-            r.e.tokens = 0.0;
+            r.e.spend_tokens();
         }
         r.e.call_room(channel, &room, now);
         let sent = (!queued).then(|| request_id(&mut r, sends(channel)));
@@ -224,7 +224,7 @@ fn call_recovers_after_transport_reconnect() {
     r.e.join_call(channel, "", now);
     let before = request_id(&mut r, joins(channel));
     // One request is on the wire and one waits to be sent as the line drops.
-    r.e.tokens = 0.0;
+    r.e.spend_tokens();
     r.e.join_call(queued, "", now);
     assert!(r.requests().is_empty());
     r.e.disconnected();
@@ -364,8 +364,8 @@ fn removal_from_the_log_ends_this_devices_call() {
 }
 
 fn called(e: &Engine) -> Vec<&Pending> {
-    let queued = e.queue.iter().map(|(_, p, _)| p);
-    (e.requests.values().map(|(p, _)| p))
+    let queued = e.queued_requests().iter().map(|(_, p, _)| p);
+    (e.inflight_requests().values().map(|(p, _)| p))
         .chain(queued)
         .collect()
 }

@@ -703,7 +703,7 @@ impl Engine {
 
     pub(crate) fn binding_wakeup(&self) -> Option<u64> {
         // What is under way may do it as well.
-        let waits = self.submitting || !self.changes.is_empty();
+        let waits = self.submitting() || !self.changes().is_empty();
         let wrote = self.wrote.filter(|wrote| wrote.waits);
         let known = wrote.map(|_| self.statuses_undecided_until().unwrap_or(self.now_ms));
         { self.bind_at.into_iter().chain(known) }
@@ -721,7 +721,7 @@ impl Engine {
         }
         self.bind_at = None;
         if self.may_bind() {
-            self.changes
+            self.changes_mut()
                 .push_back(Change::BindIdentity(pb::BindIdentity {}).into());
             self.submit_next();
         } else if self.appears_offline() == Some(false) || self.just_wrote() {
@@ -744,7 +744,8 @@ impl Engine {
     /// The connection ended: one on its way, or its answer, may be lost with
     /// it. The next draws anew where the log still binds nothing.
     pub(crate) fn binding_disconnected(&mut self) {
-        self.changes.retain(|asked| !only_binds(&asked.change));
+        self.changes_mut()
+            .retain(|asked| !only_binds(&asked.change));
     }
 
     /// For the saved state: the profiles, and what else is known of the member

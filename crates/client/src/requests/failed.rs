@@ -4,8 +4,13 @@
 //! ever later, so that a channel or a call isn't left as it is until the next
 //! connection.
 
-use super::*;
+use moose_proto::v1::{self as pb, ErrorCode, client_frame::Request, community_entry::Change};
+
+use crate::Pending;
 use crate::outbox::sealed::random_below;
+
+use super::Requests;
+use super::host::{RequestsHost, RequestsView};
 
 /// How long a request the server failed at waits to go again, by how often it
 /// failed in a row, and up to half as long more, so that not every app asks a
@@ -14,12 +19,18 @@ const FAILED_WAITS_MS: [u64; 5] = [1_000, 3_000, 9_000, 27_000, 60_000];
 /// The person is told once a request failed this often in a row.
 const FAILURES_TOLD: usize = 3;
 
-impl Engine {
+impl Requests {
     /// Whether `request` is sent again though nothing else would ask for it
     /// on this connection: the server failed at it, not at what it asks, and
     /// it does no harm twice. Those that a person made or that have waits of
     /// their own aren't.
-    pub(crate) fn goes_again(&self, pending: &Pending, request: &Request, e: &pb::Error) -> bool {
+    pub(super) fn goes_again(
+        &self,
+        view: &RequestsView<'_>,
+        pending: &Pending,
+        request: &Request,
+        e: &pb::Error,
+    ) -> bool {
         match ErrorCode::try_from(e.code) {
             Ok(ErrorCode::Internal | ErrorCode::Unavailable) => {}
             // It has a wait of its own.
@@ -29,12 +40,13 @@ impl Engine {
             _ => return false,
         }
         match pending {
-            Pending::Auth => matches!(request, Request::OpenSpace(_)) && !self.relaying,
-            Pending::Entries => !self.catches_up() && !self.giving_back(),
+            Pending::Auth => matches!(request, Request::OpenSpace(_)) && !view.relaying(),
+            Pending::Entries => !view.catches_up() && !view.giving_back(),
             // This device's own, which nobody asked for: its channels stay
             // closed to it until the log has it.
             Pending::Submit(entry) => {
-                self.member && matches!(open_change(entry), Some(Change::UpdateIdentity(_)))
+                view.member()
+                    && matches!(crate::open_change(entry), Some(Change::UpdateIdentity(_)))
             }
             Pending::Head
             | Pending::Split
@@ -58,7 +70,13 @@ impl Engine {
         }
     }
 
-    pub(crate) fn ask_again(&mut self, pending: Pending, request: Request, message: String) {
+    pub(super) fn ask_again(
+        &mut self,
+        host: &mut RequestsHost<'_>,
+        pending: Pending,
+        request: Request,
+        message: String,
+    ) {
         let before = self.server_failed.iter().map(|(_, times)| *times).max();
         let known = self.server_failed.iter_mut().find(|(r, _)| *r == request);
         let times = match known {
@@ -73,10 +91,10 @@ impl Engine {
         };
         // Once, however many requests it fails at.
         if times == FAILURES_TOLD && before < Some(FAILURES_TOLD) {
-            self.fail(None, message);
+            host.fail(None, message);
         }
         let wait = FAILED_WAITS_MS[(times - 1).min(FAILED_WAITS_MS.len() - 1)];
-        let at = self.now_ms + wait + random_below(wait / 2);
+        let at = host.now_ms() + wait + random_below(wait / 2);
         self.queue.push_back((at, pending, request));
     }
 }
@@ -84,9 +102,14 @@ impl Engine {
 #[cfg(test)]
 pub(crate) mod tests {
     use moose_core::encryption::Head;
+    use moose_core::keys::SigningKey;
+    use moose_proto::v1::ErrorCode;
 
     use super::*;
     use crate::names_keys::Read;
+    use crate::{
+        Change, Event, KEYS_TRIES, MOVING_RETRY_MS, Outgoing, Pending, Queued, Reply, Request,
+    };
 
     pub(crate) fn failure(code: ErrorCode) -> Reply {
         Reply::Error(pb::Error {
@@ -142,7 +165,7 @@ pub(crate) mod tests {
             |p| matches!(p, Pending::Head),
             Reply::Head(pb::Head::default()),
         );
-        assert!(r.e.server_failed.is_empty());
+        assert!(r.e.requests.server_failed.is_empty());
     }
 
     #[test]
@@ -299,7 +322,7 @@ pub(crate) mod tests {
             let (channel, head) = (r.channel, r.log().head_sequence);
             let now = r.e.now;
             r.e.server_clock.heard(now - ahead, now);
-            let mut text = crate::Queued::text("hello");
+            let mut text = Queued::text("hello");
             if let Some(pb::content::Kind::Text(t)) = &mut text.content.kind {
                 t.attachments.push(pb::Attachment {
                     blob: vec![7; 16],
@@ -308,7 +331,7 @@ pub(crate) mod tests {
             }
             r.e.sealing_secret(&[7; 16], vec![9; 32]);
             r.e.queue_text(channel, text);
-            r.e.queue_text(channel, crate::Queued::text("next"));
+            r.e.queue_text(channel, Queued::text("next"));
             r.send_queued(head).expect("it is sent");
             r.e.events.clear();
             // As after a restart.
@@ -343,7 +366,7 @@ pub(crate) mod tests {
         for missing in [false, true] {
             let mut r = Read::owned();
             let (channel, head) = (r.channel, r.log().head_sequence);
-            let mut text = crate::Queued::text("hello");
+            let mut text = Queued::text("hello");
             let file = pb::Attachment {
                 blob: vec![7; 16],
                 ..Default::default()
@@ -373,7 +396,7 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(given, [(vec![vec![9; 32]], missing)]);
             let given_up = |r: &Read| {
-                let asked = r.e.requests.values();
+                let asked = r.e.inflight_requests().values();
                 asked
                     .filter(|(p, _)| matches!(p, Pending::RemoveUpload))
                     .count()
@@ -416,7 +439,7 @@ pub(crate) mod tests {
         let update = Change::UpdateIdentity(pb::UpdateIdentity {
             document: Some(r.e.keys.document.clone()),
         });
-        let entry = sign_entry(&me, at, Some(hash), r.e.now, update);
+        let entry = crate::sign_entry(&me, at, Some(hash), r.e.now, update);
         r.e.submit(entry, String::new());
         r.e.pump();
         let submits = |r: &mut Read| {
@@ -448,8 +471,8 @@ pub(crate) mod tests {
         let s = r.e.slots.entry(slot).or_default();
         (s.group, s.busy, s.again) = (Some(group), true, false);
         s.sent_commit = Some(vec![7]);
-        r.e.queue.clear();
-        r.e.requests.clear();
+        r.e.clear_queued_requests();
+        r.e.clear_inflight_requests();
         let commit = Request::SubmitCommit(pb::SubmitCommit::default());
         r.e.request(Pending::Commit { slot }, commit);
         r.e.pump();

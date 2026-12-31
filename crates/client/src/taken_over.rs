@@ -45,7 +45,7 @@ use moose_proto::v1::{
 use crate::messages::own_changes::says_the_same;
 use crate::{
     BACK_PAGE, Engine, Event, Keep, MAX_PINS, Outgoing, Pending, Queued, SentText, Signing,
-    ThreadRef, decode_entry, rich, unanswered::Asked,
+    ThreadRef, decode_entry, requests::unanswered::Asked, rich,
 };
 
 /// What this device sent longer ago is given back to the person rather than
@@ -2169,7 +2169,7 @@ impl Engine {
                 && d.message_id == id.to_be_bytes())
         };
         // Another member's app was first.
-        self.changes
+        self.changes_mut()
             .retain(|a| a.made.is_some() || !again(&a.change));
         for b in &mut self.sent_before {
             if b.channel == channel && b.stay == there {
@@ -3000,9 +3000,9 @@ impl Engine {
                 channel,
                 message_id: id.to_be_bytes().to_vec(),
             });
-            let asked = self.changes.iter().chain(&self.submitted);
+            let asked = self.changes().iter().chain(self.submitted());
             if self.may_delete(channel) && !{ asked }.any(|a| a.change == change) {
-                self.changes.push_back(Asked {
+                self.changes_mut().push_back(Asked {
                     of,
                     ..change.into()
                 });
@@ -4217,7 +4217,7 @@ impl Engine {
             .collect();
         lost.sort_by_key(|((at, made, ..), ..)| (*made, *at));
         // Decided anew below, by what was written there meanwhile.
-        self.changes
+        self.changes_mut()
             .retain(|a| a.made.is_some() || !matches!(a.change, Change::DeleteChannel(_)));
         let first = lost.iter().map(|((at, ..), ..)| *at).min().unwrap_or(0);
         let first = usize::try_from(first).unwrap_or(usize::MAX);
@@ -4304,11 +4304,11 @@ impl Engine {
             };
             if mine && matches!(again, Again::Make(_) | Again::Waits) {
                 self.lost_before.push(signed.clone());
-                let asked = self.changes.iter().chain(&self.submitted);
+                let asked = self.changes().iter().chain(self.submitted());
                 if let Again::Make(again) = again
                     && !{ asked }.any(|a| a.change == again)
                 {
-                    self.changes.push_back(again.into());
+                    self.changes_mut().push_back(again.into());
                 }
                 continue;
             }
@@ -4865,7 +4865,7 @@ mod tests {
                     (answered, self.asked) = (true, self.asked + 1);
                 }
                 let waits =
-                    r.e.queue
+                    r.e.queued_requests()
                         .iter()
                         .any(|(_, _, q)| matches!(q, Request::GetHistory(_)));
                 let next = match r.e.unsettled.wakeup() {
@@ -5079,7 +5079,7 @@ mod tests {
     }
 
     fn asked(r: &Read) -> Vec<Change> {
-        let all = r.e.changes.iter().chain(&r.e.submitted);
+        let all = r.e.changes().iter().chain(r.e.submitted());
         all.map(|a| a.change.clone()).collect()
     }
 
@@ -5401,7 +5401,7 @@ mod tests {
         let carried = asked(&r);
         let carried = carried.iter().find(|c| matches!(c, Change::LostBranch(_)));
         r.write(&by, carried.unwrap().clone(), None);
-        (r.e.changes, r.e.submitted) = Default::default();
+        r.e.clear_changes_and_submitted();
         r.e.caught_up();
         assert!(r.e.lost_branch.is_empty() && !r.log().is_member(&eve.public()));
     }
@@ -5433,7 +5433,7 @@ mod tests {
             assert_eq!(asked(&r).iter().filter(|c| **c == kick).count(), 1);
         }
         r.write(&by, kick, None);
-        (r.e.changes, r.e.submitted) = Default::default();
+        r.e.clear_changes_and_submitted();
         r.e.caught_up();
         assert!(r.e.lost_before.is_empty() && asked(&r).is_empty());
     }
@@ -5582,7 +5582,7 @@ mod tests {
         let (channel, now) = (r.channel, r.e.now);
         for id in 101..=305 {
             // What else it asks isn't answered here.
-            r.e.queue.clear();
+            r.e.clear_queued_requests();
             r.e.send_text(channel, &format!("text {id}"), (now + 5 * id) * 1_000);
             let head = r.log().head_sequence;
             r.send_queued(head).unwrap();
@@ -5894,7 +5894,7 @@ mod tests {
             let mut pages = 0;
             while r
                 .e
-                .requests
+                .inflight_requests()
                 .values()
                 .any(|(p, _)| matches!(p, Pending::Split))
                 && pages < 9
@@ -6222,7 +6222,7 @@ mod tests {
             assert_eq!(r.e.lost_before.is_empty(), !again, "{case}");
             if again {
                 r.write(&by, lost, None);
-                (r.e.changes, r.e.submitted) = Default::default();
+                r.e.clear_changes_and_submitted();
                 r.e.caught_up();
                 assert!(r.e.lost_before.is_empty() && asked(&r).is_empty());
             }
@@ -6301,7 +6301,7 @@ mod tests {
                 let open = r.e.left_open();
                 assert_eq!(open.len(), if carried { 4 } else { 0 }, "{again}");
             }
-            (r.e.changes, r.e.submitted) = Default::default();
+            r.e.clear_changes_and_submitted();
             for end in ends {
                 r.write(&by, end, None);
             }
@@ -6830,7 +6830,7 @@ mod tests {
             ..Default::default()
         });
         let lost = loses(&mut r, &by, std::slice::from_ref(&kick));
-        (r.e.changes, r.e.submitted) = Default::default();
+        r.e.clear_changes_and_submitted();
         let (after, mut theirs) = (r.log().head_sequence, r.log().clone());
         assert!(theirs.is_member(&dave.public()));
         let entries = Change::LostBranch(pb::LostBranch { entries: lost });
@@ -6941,8 +6941,8 @@ mod tests {
             r.channel = plans;
             hub.takes(&mut r, 120, text("since"), now + 90);
             r.channel = first;
-            r.e.submitted = None;
-            r.e.submitting = false;
+            r.e.clear_submitted();
+            r.e.set_submitting(false);
             hub.reads(&mut r, &[first, plans]);
             assert!(!asked(&r).contains(&deletion));
         }
@@ -6992,7 +6992,7 @@ mod tests {
             assert_eq!(said.len(), usize::from(!names.is_empty()), "{said:?}");
             assert!(said.iter().all(|s| s.contains(names)));
             if let Some(again) = again {
-                (r.e.changes, r.e.submitted) = Default::default();
+                r.e.clear_changes_and_submitted();
                 r.write(&by, again, None);
                 Hub::default().read(&mut r);
                 let carries = |c: &Change| matches!(c, Change::LostBranch(_));
@@ -7065,11 +7065,12 @@ mod tests {
             assert_eq!(said(&r.e.take().1), told);
             assert!(!carries(&r) && !r.e.lost_branch.is_empty());
             let other = self::channel("other");
-            r.e.changes.push_back(other.clone().into());
+            r.e.changes_mut().push_back(other.clone().into());
             r.e.submit_next();
             assert_eq!(asked(&r), [other]);
-            (r.e.changes, r.e.submitted, r.e.submitting) = Default::default();
-            (r.e.requests, r.e.queue) = Default::default();
+            r.e.clear_changes_and_submitted();
+            r.e.set_submitting(false);
+            r.e.clear_pending_requests();
             let at = r.e.carries_at.unwrap();
             assert!(r.e.next_wakeup().unwrap() <= at);
             r.e.tick(at - 1);
@@ -7166,7 +7167,7 @@ mod tests {
                 let carries = Change::LostBranch(pb::LostBranch { entries });
                 assert_eq!(asked(&r), std::slice::from_ref(&carries), "{at}");
                 r.write(&by, carries, None);
-                (r.e.changes, r.e.submitted) = Default::default();
+                r.e.clear_changes_and_submitted();
                 hub.read(&mut r);
                 assert!(asked(&r).is_empty(), "{at} {:?}", asked(&r));
                 let there = |who: &SigningKey| r.log().is_member(&who.public());
@@ -7641,7 +7642,7 @@ mod tests {
         for left in [1, 0] {
             let open = run.r.e.left_open();
             assert_eq!(open.len(), 1, "{left}");
-            (run.r.e.changes, run.r.e.submitted) = Default::default();
+            run.r.e.clear_changes_and_submitted();
             assert!(run.r.e.take_again(&open[0].id, run.r.e.now_ms));
             let [again] = &asked(&run.r)[..] else {
                 panic!("one at a time");
@@ -7755,7 +7756,7 @@ mod tests {
         let posts = |e: &mut Engine| {
             e.pump();
             let asks = |p: &Pending| matches!(p, Pending::WebhookPosts);
-            e.requests.values().any(|(p, _)| asks(p))
+            e.inflight_requests().values().any(|(p, _)| asks(p))
         };
         let ready = pb::Ready {
             member: true,
@@ -8756,7 +8757,7 @@ mod tests {
                 let submit = |p: &Pending| matches!(p, Pending::Submit(_));
                 let carries = |a: &Asked| matches!(a.change, Change::LostBranch(_));
                 r.e.pump();
-                while r.e.submitted.as_ref().is_some_and(carries) {
+                while r.e.submitted().is_some_and(carries) {
                     r.answer(submit, refused.clone());
                     r.e.submit_next();
                     r.e.pump();
@@ -10498,7 +10499,7 @@ mod tests {
                 }),
             };
             (r.e.signed_in, r.e.member) = (true, true);
-            r.e.changes.push_back(lost.clone().into());
+            r.e.changes_mut().push_back(lost.clone().into());
             // The other one's lands before this one's goes out.
             r.write(&by, lost, None);
             r.requests();
@@ -11309,7 +11310,7 @@ mod tests {
                 }
                 self.r.write(&by, change, None);
             }
-            (self.r.e.changes, self.r.e.submitted) = Default::default();
+            self.r.e.clear_changes_and_submitted();
             for channel in self.channels {
                 if self.r.e.unsettled.holds(channel) {
                     continue;
@@ -11949,9 +11950,9 @@ mod tests {
             let events = Hub::default().read(&mut self.r);
             self.said.extend(said(&events));
             let asks = asked(&self.r);
-            (self.r.e.changes, self.r.e.submitted) = Default::default();
-            (self.r.e.requests, self.r.e.queue) = Default::default();
-            self.r.e.submitting = Default::default();
+            self.r.e.clear_changes_and_submitted();
+            self.r.e.clear_pending_requests();
+            self.r.e.set_submitting(false);
             let owner = self.r.owner_key();
             for change in &asks {
                 let taken = self.tries(&owner, change.clone());

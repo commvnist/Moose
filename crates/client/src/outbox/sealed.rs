@@ -1333,7 +1333,10 @@ mod tests {
 
     /// The server answers the request on its way for which `is` holds.
     fn hears(r: &mut Read, is: impl Fn(&Pending) -> bool, reply: Reply) {
-        let sent = r.e.requests.iter().find(|(_, (pending, _))| is(pending));
+        let sent =
+            r.e.inflight_requests()
+                .iter()
+                .find(|(_, (pending, _))| is(pending));
         let id = *sent.expect("it was asked").0;
         let response = pb::Response {
             request_id: id,
@@ -1365,7 +1368,7 @@ mod tests {
         r.e.tick(r.e.now_ms);
         let asked = r.e.now_ms;
         let tokens = |r: &Read| {
-            let mut sent = r.e.requests.iter();
+            let mut sent = r.e.inflight_requests().iter();
             sent.find(|(_, (p, _))| matches!(p, Pending::Tokens))
                 .map(|(id, _)| *id)
         };

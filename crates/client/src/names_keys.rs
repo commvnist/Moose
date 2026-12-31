@@ -173,7 +173,7 @@ impl Read {
     }
 
     pub(crate) fn answer(&mut self, to: impl Fn(&Pending) -> bool, reply: Reply) {
-        let asked = self.e.requests.iter().find(|(_, (p, _))| to(p));
+        let asked = self.e.inflight_requests().iter().find(|(_, (p, _))| to(p));
         let request_id = *asked.expect("it is in flight").0;
         let frame = pb::ServerFrame {
             frame: Some(Frame::Response(pb::Response {
@@ -214,7 +214,7 @@ impl Read {
         (slot.group, slot.busy, slot.again) = (Some(group), true, false);
         // What went before it is done with.
         let sends = |p: &Pending| matches!(p, Pending::Send { .. });
-        self.e.requests.retain(|_, (p, _)| !sends(p));
+        self.e.retain_inflight_requests(|p| !sends(p));
         self.e.tell_in(channel);
         self.e.send_next(channel).unwrap();
         self.e.pump();
@@ -884,7 +884,7 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
             ..Default::default()
         }),
     );
-    assert!(r.e.events.is_empty() && r.e.changes.is_empty());
+    assert!(r.e.events.is_empty() && r.e.changes().is_empty());
     assert!(r.e.fetching_entries());
     r.answer(
         |p| matches!(p, Pending::Entries),
@@ -912,7 +912,7 @@ fn once_someone_left_an_app_writes_its_own_nickname_again_with_a_new_names_key()
     let own = names::nickname_again(r.log(), &r.e.names_keys, &me).unwrap();
     assert!(r.e.renews_names_key(&own) && !r.e.renews_names_key(&theirs));
     // Even one already queued.
-    r.e.changes.push_back(own.into());
+    r.e.changes_mut().push_back(own.into());
     r.e.after_entry(vec![]);
     assert_eq!(r.e.names_key_due_at, None);
     assert_eq!(r.submitted(), []);

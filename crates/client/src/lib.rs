@@ -10,7 +10,6 @@
 //! readable text channel in step with it, and seals and opens messages.
 //! The web app runs it in a worker; tests run it against a real server.
 
-mod asking;
 mod behind;
 pub use behind::Unsure;
 use behind::only_binds;
@@ -19,7 +18,6 @@ mod breaks;
 mod call;
 mod called;
 pub use called::{Called, Last};
-mod failed;
 mod group_names;
 use group_names::{GroupNames, RETRY_MAX_MS as NAMES_RETRY_MAX_MS};
 mod groups;
@@ -30,12 +28,12 @@ mod lost;
 mod messages;
 mod outbox;
 mod presence;
+mod requests;
 mod restore;
 mod restored;
 mod split;
 mod taken_over;
 mod telling;
-mod unanswered;
 
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
 pub use history::catch_up::MAX_MEMBER_ENTRIES;
@@ -61,10 +59,10 @@ pub use history::trust::{Away, InCharge};
 pub use lacking::{Again, MissingChange, WentOn};
 pub use messages::moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
+use requests::unanswered::Asked;
 pub use restored::Restored;
 use restored::Restoring;
 pub use taken_over::{LeftOpen, StillThere, Takes, Taking, WayIn};
-use unanswered::Asked;
 
 use moose_core::community::{
     Community, Effect, EntryError, Given, Id, entry_hash, sign_entry, sign_entry_with,
@@ -2064,27 +2062,8 @@ pub struct Engine {
     /// Groups, by the name of the group in each.
     slots: BTreeMap<Id, Slot>,
     channels: BTreeMap<Id, Channel>,
-    /// Requests sent and not yet answered, kept whole to send again if the
-    /// server refuses one as too fast.
-    requests: BTreeMap<u64, (Pending, Request)>,
-    /// Requests waiting for the rate allowance, each with the earliest
-    /// time (ms) it may go.
-    queue: VecDeque<(u64, Pending, Request)>,
-    tokens: f64,
-    refilled_ms: u64,
-    /// Uploads in parts refused for want of a place since one was taken:
-    /// each refusal doubles the wait before the next 8 MiB first part.
-    parts_refused: u32,
-    /// Waits in a row that ended with a request refused as too fast, and until
-    /// when the last of them goes.
-    too_fast: (u32, u64),
-    /// The requests the server failed at that go again
-    /// ([`Engine::goes_again`]), with how often in a row it did.
-    server_failed: Vec<(Request, usize)>,
-    /// A join was refused as it was dated ([`Engine::joins_at`]).
-    joins_late: bool,
-    /// How often in a row it waited after that ([`JOINS_AGAIN`]).
-    joins_waited: usize,
+    /// Requests: ids, queue and rate, retries, and changes awaiting answers.
+    requests: requests::Requests,
     /// When a lost side the server doesn't take yet is offered to it again, and
     /// whether the person knows.
     carries_at: Option<u64>,
@@ -2096,19 +2075,10 @@ pub struct Engine {
     /// Devices whose key package request found none, or none that can be
     /// used, with when (ms).
     unclaimable: BTreeMap<PublicKey, Unclaimable>,
-    /// Each question asked lately ([`Engine::asks_at`]).
-    asked_lately: BTreeMap<Vec<u8>, asking::Lately>,
-    /// How far this device's changes brought each group on this connection:
-    /// the log entry it follows, and how many devices are missing or too many
-    /// ([`Engine::change_taken`]).
-    brought_to: BTreeMap<Id, (u64, usize)>,
     /// How often this engine was told to read anew, never less than a time
     /// in Unix seconds, so that none comes twice
     /// ([`Engine::times_read_anew`]).
     times_read_anew: u64,
-    next_id: u64,
-    /// Changes to sign and submit, one at a time, on top of the log.
-    changes: VecDeque<Asked>,
     /// What is still to be settled after failovers.
     unsettled: taken_over::Unsettled,
     /// How often in a row the server said that the conversation is still on
@@ -2119,33 +2089,11 @@ pub struct Engine {
     stay: Option<u64>,
     /// The deletions of members' own messages heard lately.
     deleted_lately: VecDeque<pb::DeletedByAuthor>,
-    submitting: bool,
-    /// The change submitted last, its names plain: signed again, they are
-    /// sealed under the key the log names by then.
-    submitted: Option<Asked>,
-    /// One whose answer never came, or that met another entry in its place,
-    /// until the log shows what became of it; those queued wait for that.
-    unanswered: Option<unanswered::Unanswered>,
-    /// Where this device's own entries landed while changes waited: they
-    /// aren't in the way of those.
-    changes_landed: BTreeSet<u64>,
-    /// The log's head when the changes waiting were last held against it.
-    changes_looked_at: Option<u64>,
-    /// The change at the front was refused once and is being signed again.
-    retried: bool,
-    /// Times in a row the entry sent last was told STALE_HEAD and is signed
-    /// again for it (see `failed`).
-    races: u32,
-    /// The key packages sent with the last entry, until the server says it
-    /// stored them: an entry that met another is sent again with the same.
-    offered: Option<pb::PublishKeyPackages>,
     /// The server forms its groups the other way since: signing in goes on
     /// once what the groups held still need is known.
     before_switch: Option<Box<BeforeSwitch>>,
     /// The channel the person looks at ([`Engine::set_open_channel`]).
     open_channel: Option<Id>,
-    /// Requests sent since the last read of a channel's messages.
-    since_read: u32,
     /// Whether this connection has published key packages, or found the
     /// server holding enough of them.
     published: bool,
@@ -2345,40 +2293,19 @@ impl Engine {
             posts_more: false,
             slots: BTreeMap::new(),
             channels: BTreeMap::new(),
-            requests: BTreeMap::new(),
-            queue: VecDeque::new(),
-            tokens: REQUEST_BURST,
-            refilled_ms: 0,
-            parts_refused: 0,
-            too_fast: (0, 0),
-            server_failed: Vec::new(),
-            joins_late: false,
-            joins_waited: 0,
+            requests: Default::default(),
             carries_at: None,
             unlisted_at: None,
             carries_later: false,
             uploads: 0,
             unclaimable: BTreeMap::new(),
-            asked_lately: BTreeMap::new(),
-            brought_to: BTreeMap::new(),
             times_read_anew: 0,
-            next_id: 1,
-            changes: VecDeque::new(),
             unsettled: Default::default(),
             moving_tries: 0,
             deleted_lately: VecDeque::new(),
             stay: None,
-            submitting: false,
-            submitted: None,
-            unanswered: None,
-            changes_landed: BTreeSet::new(),
-            changes_looked_at: None,
-            retried: false,
-            races: 0,
-            offered: None,
             before_switch: None,
             open_channel: None,
-            since_read: 0,
             published: false,
             packages_held: (Vec::new(), 0),
             packages_dated: None,
@@ -2797,7 +2724,7 @@ impl Engine {
     /// and one is always due where a call is just back.
     #[must_use]
     pub fn awaits_much(&self) -> bool {
-        self.requests.values().any(|(pending, _)| {
+        self.inflight_requests().values().any(|(pending, _)| {
             matches!(
                 pending,
                 Pending::MoveSpace { .. }
@@ -2867,15 +2794,15 @@ impl Engine {
             return;
         };
         let gathers = |p: &Pending| matches!(p, Pending::GatherReports { .. });
-        let waits = self.queue.iter().any(|(_, p, _)| gathers(p));
+        let waits = self.queued_requests().iter().any(|(_, p, _)| gathers(p));
         if self.now >= own.since + FAILOVER_SOON_SECONDS || waits {
             return;
         }
-        self.queue.push_back((
+        self.queue_request_at(
             self.now_ms + FAILOVER_RETRY_MS,
             Pending::GatherReports { since: own.since },
             Request::GatherReports(pb::GatherReports {}),
-        ));
+        );
     }
 
     /// Asks where the log of the copy ends, which may lack changes this
@@ -3341,7 +3268,7 @@ impl Engine {
             introduced: self.statuses.introduced,
             statuses_seen: self.statuses_seen(),
             unanswered: self.unanswered_saved(),
-            changes_landed: self.changes_landed.iter().copied().collect(),
+            changes_landed: self.changes_landed_saved(),
             groups_noted: self.noted_saved(),
             channel_stays,
             names_lacked_since_ms: self.names_lacked_since.unwrap_or_default(),
@@ -3514,7 +3441,7 @@ impl Engine {
         engine.set_fetching_entries(false);
         engine.statuses_were_seen(&state.statuses_seen);
         engine.restore_unanswered(state.unanswered);
-        engine.changes_landed = state.changes_landed.into_iter().collect();
+        engine.restore_changes_landed(state.changes_landed);
         engine.names_lacked_since = Some(state.names_lacked_since_ms).filter(|&at| at != 0);
         engine.measured = presence::Measured::restore(state.measurements, 0);
         engine.sent = state
@@ -3538,8 +3465,7 @@ impl Engine {
                 })
             })
             .collect();
-        engine.requests.clear();
-        engine.queue.clear();
+        engine.clear_pending_requests();
         engine.deletions_missed = !(state.deletions_kept && state.deletions_whole);
         let me = engine.identity();
         engine.member = engine.community.as_ref().is_some_and(|c| c.is_member(&me));
@@ -4274,15 +4200,10 @@ impl Engine {
     pub fn disconnected(&mut self) {
         // An upload asked for and not yet answered never will be.
         let mut lost = self.uploads_dropped();
-        let asked = self
-            .requests
-            .values()
-            .map(|(pending, _)| pending)
-            .chain(self.queue.iter().map(|(_, pending, _)| pending))
-            .filter_map(|pending| match pending {
-                Pending::Upload { handle, .. } => Some(*handle),
-                _ => None,
-            });
+        let asked = self.pending_requests().filter_map(|pending| match pending {
+            Pending::Upload { handle, .. } => Some(*handle),
+            _ => None,
+        });
         lost.extend(asked);
         for handle in lost {
             self.events.push(Event::UploadRefused {
@@ -4290,23 +4211,18 @@ impl Engine {
                 message: "The connection dropped before the upload began. Try again.".into(),
             });
         }
-        self.unanswered = self.unanswered();
+        self.capture_unanswered();
         self.changes_outlast_the_connection();
         self.renewing_disconnected();
         self.binding_disconnected();
-        self.requests.clear();
+        self.clear_request_connection();
         self.relay_dated.clear();
-        self.queue.clear();
         // The next connection takes nothing before it signed in.
         self.out.clear();
-        self.server_failed.clear();
-        self.too_fast = (0, 0);
         self.before_switch = None;
-        self.submitted = None;
+        self.clear_submitted();
         // An announcement may have been missed while away.
         self.unclaimable.clear();
-        self.asked_lately.clear();
-        self.brought_to.clear();
         self.signed_in = false;
         self.names_away.get_or_insert(self.now_ms);
         self.door.clear();
@@ -4317,9 +4233,8 @@ impl Engine {
         self.presence_known = false;
         self.moderation.disconnected();
         self.sealing_disconnected();
-        self.submitting = false;
-        self.retried = false;
-        self.joins_waited = 0;
+        self.set_submitting(false);
+        self.set_retried(false);
         // Heads are heard again from the next messages.
         self.history.disconnected();
         self.published = false;
@@ -4750,10 +4665,7 @@ impl Engine {
 
     /// Whether the oldest item queued in `channel` is with the server.
     fn with_server(&self, channel: Id) -> bool {
-        self.requests
-            .values()
-            .map(|(p, _)| p)
-            .chain(self.queue.iter().map(|(_, p, _)| p))
+        self.pending_requests()
             .any(|p| matches!(p, Pending::Send { channel: c, .. } if *c == channel))
     }
 
@@ -4786,28 +4698,31 @@ impl Engine {
     /// anew, or dropped, as things now stand. Answers whether it did; the
     /// slot is then to go on.
     fn recall(&mut self, channel: Id, which: impl Fn(&Queued) -> bool) -> bool {
-        let Some(Outgoing::Text(front)) = self
+        let front = self
             .channels
-            .get_mut(&channel)
-            .and_then(|ch| ch.outbox.front_mut())
-            .filter(|o| matches!(o, Outgoing::Text(t) if which(t)))
-        else {
+            .get(&channel)
+            .and_then(|ch| ch.outbox.front())
+            .is_some_and(|o| matches!(o, Outgoing::Text(t) if which(t)));
+        if !front {
+            return false;
+        }
+        let Some((not_before, pending, _)) = self.take_queued_request(
+            |p| matches!(p, Pending::Send { channel: c, .. } if *c == channel),
+        ) else {
             return false;
         };
-        let Some(at) = self
-            .queue
-            .iter()
-            .position(|(_, p, _)| matches!(p, Pending::Send { channel: c, .. } if *c == channel))
-        else {
-            return false;
-        };
-        let (not_before, pending, _) = self.queue.remove(at).expect("found above");
         let Pending::Send { slot, repeat, .. } = pending else {
             return false;
         };
         if not_before == 0 {
             // This try never left.
-            front.tried = repeat;
+            if let Some(Outgoing::Text(front)) = self
+                .channels
+                .get_mut(&channel)
+                .and_then(|ch| ch.outbox.front_mut())
+            {
+                front.tried = repeat;
+            }
         }
         self.slots.entry(slot).or_default().busy = false;
         true
@@ -5331,8 +5246,7 @@ impl Engine {
         if late.is_empty() {
             return;
         }
-        let sent = self.requests.values().map(|(p, r)| (p, r));
-        for (pending, request) in sent.chain(self.queue.iter().map(|(_, p, r)| (p, r))) {
+        for (pending, request) in self.outstanding_requests() {
             // What only settles a failover shows nobody a message.
             if let Request::GetHistory(h) = request
                 && h.channel == channel
@@ -5820,9 +5734,7 @@ impl Engine {
         self.set_time(now_ms);
         self.news();
         // Said of one change, it holds for no later one like it.
-        let (changes, submitted) = (&self.changes, &self.submitted);
-        self.anew
-            .retain(|c| changes.iter().chain(submitted).any(|a| a.change == *c));
+        self.keep_queued_anew();
         if anew {
             self.anew.push(change.clone());
         }
@@ -5854,7 +5766,7 @@ impl Engine {
         }
         let mut asked = self.made_now(change);
         asked.of = of.or(asked.of);
-        self.changes.push_back(asked);
+        self.changes_mut().push_back(asked);
         self.keep(Keep::Soon);
         self.submit_next();
         self.pump();
@@ -5863,7 +5775,7 @@ impl Engine {
 
     /// How many changes the server hasn't answered for yet.
     pub fn changes_waiting(&self) -> usize {
-        self.changes.len() + usize::from(self.submitting || self.unanswered.is_some())
+        self.changes().len() + usize::from(self.submitting() || self.has_unanswered())
     }
 
     /// When [`Engine::tick`] should next be called (Unix ms): requests
@@ -5871,17 +5783,9 @@ impl Engine {
     /// time given is one that `tick` acts on, offline too: one it left
     /// standing would have the app call it without end.
     pub fn next_wakeup(&self) -> Option<u64> {
-        let token_at = if self.tokens >= 1.0 {
-            self.refilled_ms
-        } else {
-            let wait = (1.0 - self.tokens) / REQUESTS_PER_SECOND * 1000.0;
-            self.refilled_ms + wait.ceil() as u64
-        };
-        let uploading = self.uploading();
-        self.queue
-            .iter()
-            .filter(|(_, _, request)| !(uploading && Self::in_parts(request)))
-            .map(|(not_before, _, _)| (*not_before).max(token_at))
+        let waiting = self.requests_wakeup();
+        waiting
+            .into_iter()
             .chain(self.catch_up_wakeup())
             .chain(self.restoring_wakeup())
             .chain(self.unsettled.wakeup())
@@ -6046,7 +5950,7 @@ impl Engine {
             Some(Frame::Challenge(c)) => self.challenged(c),
             Some(Frame::Response(r)) => {
                 let dated = self.relay_dated.remove(&r.request_id);
-                let Some((pending, request)) = self.requests.remove(&r.request_id) else {
+                let Some((pending, request)) = self.take_inflight_request(r.request_id) else {
                     return Ok(());
                 };
                 // A part before the last: its Ok sends the next; a refusal
@@ -6058,7 +5962,7 @@ impl Engine {
                         index,
                     } => {
                         if matches!(r.result, Some(Reply::Ok(_))) {
-                            self.parts_refused = 0;
+                            self.part_succeeded();
                             self.send_part(whole, bytes, index + 1);
                             return Ok(());
                         }
@@ -6093,17 +5997,10 @@ impl Engine {
                         // Sent again once the server's allowance refills; an
                         // upload in parts waits longer each time no place is
                         // free, up to a minute, as each try sends 8 MiB.
-                        self.tokens = 0.0;
-                        let wait = if Self::in_parts(&request) {
-                            let doubled = RATE_LIMITED_WAIT_MS << self.parts_refused.min(6);
-                            self.parts_refused += 1;
-                            doubled.min(PARTS_REFUSED_MAX_WAIT_MS)
-                        } else {
-                            self.waits_for_its_turn()
-                        };
+                        let wait = self.rate_limited_wait(&request);
                         let at = self.now_ms + wait;
                         if !self.taken_back_since(&pending) {
-                            self.queue.push_back((at, pending, request));
+                            self.queue_request_at(at, pending, request);
                         }
                         Ok(())
                     }
@@ -6124,8 +6021,7 @@ impl Engine {
                         Ok(())
                     }
                     result => {
-                        self.too_fast = (0, 0);
-                        self.server_failed.retain(|(failed, _)| *failed != request);
+                        self.request_succeeded(&request);
                         if let (Some(Reply::Messages(came)), Request::GetHistory(asked)) =
                             (&result, &request)
                         {
@@ -6160,161 +6056,6 @@ impl Engine {
 
     // -- Requests -----------------------------------------------------------
 
-    /// Queues a request; [`Engine::pump`] sends it within the rate.
-    fn request(&mut self, pending: Pending, request: Request) {
-        // A replica serves reads only, and is no place to write to, but
-        // for a failover to it and the reports one gathers.
-        let failover = matches!(&request, Request::SubmitEntry(s)
-            if s.entry.as_ref().is_some_and(is_failover));
-        if self.is_reading()
-            && !failover
-            && !matches!(
-                request,
-                Request::OpenSpace(_)
-                    | Request::GetHead(_)
-                    | Request::GetEntries(_)
-                    | Request::GetAttestations(_)
-                    | Request::GetCommits(_)
-                    | Request::GetWelcome(_)
-                    | Request::GetSegments(_)
-                    | Request::GetGroups(_)
-                    | Request::GetHistory(_)
-                    | Request::GetPresence(_)
-                    | Request::GetVoice(_)
-                    | Request::GetStatuses(_)
-                    | Request::GatherReports(_)
-                    | Request::LeaveReport(_)
-            )
-        {
-            if let Pending::Upload { handle, .. } = pending {
-                self.events.push(Event::UploadRefused {
-                    handle,
-                    message: READING.into(),
-                });
-            }
-            return;
-        }
-        let at = self.asks_at(&pending, &request);
-        self.queue.push_back((at, pending, request));
-    }
-
-    /// How long a request refused as too fast waits. What was refused with it
-    /// waits as long; a text waiting to be sent puts no wait off.
-    fn waits_for_its_turn(&mut self) -> u64 {
-        if self.open_channel.is_some() {
-            return LOOKED_AT_WAIT_MS;
-        }
-        let (times, until) = &mut self.too_fast;
-        if self.now_ms >= *until {
-            *times += 1;
-            let texts = |o: &Outgoing| matches!(o, Outgoing::Text(_));
-            let mut channels = self.channels.values();
-            let sends = channels.any(|ch| ch.outbox.iter().any(texts));
-            let doubled = RATE_LIMITED_WAIT_MS << (*times - 1).min(6);
-            let most = if sends {
-                RATE_LIMITED_WAIT_MS
-            } else {
-                RATE_LIMITED_MAX_WAIT_MS
-            };
-            *until = self.now_ms + doubled.min(most);
-        }
-        *until - self.now_ms
-    }
-
-    /// Which queued request goes next, if any may now. They go oldest first,
-    /// but reads of channels' messages step back behind everything else: a
-    /// start asks for some of every channel, and what was just written would
-    /// wait for them all. One request in [`READS_ONE_IN`] is a read all the
-    /// same, so that whoever adds many people still sees messages. Reads of
-    /// the channel the person looks at come before the others', as do those
-    /// an edit waits for.
-    fn next_request(&self) -> Option<usize> {
-        let uploading = self.uploading();
-        let (mut other, mut wanted, mut read) = (None, None, None);
-        for (i, (at, _, request)) in self.queue.iter().enumerate() {
-            if *at > self.now_ms || (uploading && Self::in_parts(request)) {
-                continue;
-            }
-            let first = match request {
-                Request::GetHistory(g) if self.wants_reads(g.channel) => &mut wanted,
-                Request::GetHistory(_) => &mut read,
-                _ => &mut other,
-            };
-            first.get_or_insert(i);
-            if other.is_some() && wanted.is_some() {
-                break;
-            }
-        }
-        let reads = wanted.or(read);
-        if self.since_read + 1 >= READS_ONE_IN {
-            reads.or(other)
-        } else {
-            other.or(reads)
-        }
-    }
-
-    fn wants_reads(&self, channel: Id) -> bool {
-        self.open_channel == Some(channel)
-            || self.channels.get(&channel).is_some_and(|ch| {
-                ch.asking_deletions
-                    && matches!(ch.outbox.front(), Some(Outgoing::Text(t)) if t.edits().is_some())
-            })
-    }
-
-    /// Sends queued requests as the rate allows ([`Engine::next_request`]).
-    fn pump(&mut self) {
-        self.statuses_due();
-        self.sealing_tick();
-        self.start_uploads();
-        let elapsed = self.now_ms.saturating_sub(self.refilled_ms) as f64 / 1000.0;
-        self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
-        self.refilled_ms = self.now_ms;
-        while self.tokens >= 1.0 {
-            let Some(i) = self.next_request() else {
-                return;
-            };
-            let (_, pending, request) = self.queue.remove(i).expect("found above");
-            self.tokens -= 1.0;
-            self.since_read = match request {
-                Request::GetHistory(_) => 0,
-                _ => self.since_read.saturating_add(1),
-            };
-            self.keep(kept_for(&request));
-            if self.relaying {
-                if goes_by_relay(&request) {
-                    self.send_relayed(pending, request, 0);
-                } else {
-                    let refused = pb::Error {
-                        code: ErrorCode::Malformed.into(),
-                        message: NOT_BY_RELAY.into(),
-                        ..Default::default()
-                    };
-                    // Nothing came that could be wrong.
-                    let _ = self.failed(pending, refused);
-                }
-                continue;
-            }
-            if let (true, Request::SubmitCommit(commit)) = (Self::in_parts(&request), &request) {
-                let bytes = commit.encode_to_vec();
-                self.send_part(Box::new((pending, request)), bytes, 0);
-                continue;
-            }
-            let id = self.next_id;
-            self.next_id += 1;
-            if !self.route_sealed(id, &request) {
-                self.out.push(
-                    pb::ClientFrame {
-                        request_id: id,
-                        space: self.space,
-                        request: Some(request.clone()),
-                    }
-                    .encode_to_vec(),
-                );
-            }
-            self.requests.insert(id, (pending, request));
-        }
-    }
-
     /// Sends a request to the hub through the home ([`Engine::relay_through`]):
     /// signed for the hub, in a `ToHub` frame, or several carrying its
     /// parts when it passes the frame limit; answered once, whole. `tries`:
@@ -6323,8 +6064,7 @@ impl Engine {
         let Some((hub, hub_space)) = self.reading.clone() else {
             return;
         };
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.allocate_request_id();
         let dated = self.request_dates.next(self.clock_ms(), tries);
         self.relay_dated.insert(id, dated);
         let signed = self.keys.device.sign(
@@ -6373,22 +6113,7 @@ impl Engine {
                 .collect();
             self.out.extend(parts);
         }
-        self.requests.insert(id, (pending, request));
-    }
-
-    /// Whether a commit in parts is being sent. A connection takes one at
-    /// a time: the next waits until this one has sent its last part.
-    fn uploading(&self) -> bool {
-        self.requests
-            .values()
-            .any(|(pending, _)| matches!(pending, Pending::CommitPart { .. }))
-    }
-
-    /// Whether a request is too large for one frame and goes in parts:
-    /// a commit whose frame, with a little for the framing around it,
-    /// would pass the whole-frame limit.
-    fn in_parts(request: &Request) -> bool {
-        matches!(request, Request::SubmitCommit(c) if c.encoded_len() + 64 > MAX_WHOLE_FRAME_BYTES)
+        self.insert_inflight_request(id, pending, request);
     }
 
     /// Sends part `index` of a commit sent in parts: the last part is
@@ -6398,8 +6123,7 @@ impl Engine {
         let last = index + 1 == count;
         let start = index * COMMIT_PART_BYTES;
         let part = bytes[start..(start + COMMIT_PART_BYTES).min(bytes.len())].to_vec();
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = self.allocate_request_id();
         self.out.push(
             pb::ClientFrame {
                 request_id: id,
@@ -6412,7 +6136,7 @@ impl Engine {
             }
             .encode_to_vec(),
         );
-        let entry = if last {
+        let (pending, request) = if last {
             *whole
         } else {
             (
@@ -6424,7 +6148,7 @@ impl Engine {
                 Request::SubmitCommitPart(Default::default()),
             )
         };
-        self.requests.insert(id, entry);
+        self.insert_inflight_request(id, pending, request);
     }
 
     fn fail(&mut self, channel: Option<Id>, message: impl Into<String>) {
@@ -6533,13 +6257,13 @@ impl Engine {
             (Pending::Head, Reply::Head(head)) => self.admit_at(head),
             (Pending::Entries, Reply::Entries(e)) => self.entries(e),
             (Pending::Submit(entry), Reply::EntryAccepted(_)) => {
-                self.submitting = false;
-                self.retried = false;
-                self.joins_waited = 0;
-                self.races = 0;
-                self.offered = None;
+                self.set_submitting(false);
+                self.set_retried(false);
+                self.set_joins_waited(0);
+                self.set_races(0);
+                self.clear_offered();
                 self.news();
-                let plain = self.submitted.take().map(|asked| asked.change);
+                let plain = self.submitted_mut().take().map(|asked| asked.change);
                 self.change_landed(&entry);
                 if self.took_over_a_shorter_log(&entry) {
                     return Ok(());
@@ -7007,12 +6731,11 @@ impl Engine {
                 if self.moving_tries == LEFT_TRIES {
                     self.fail(None, STILL_MOVING);
                 }
-                self.queue
-                    .push_back((at, Pending::Auth, Request::OpenSpace(pb::OpenSpace {})));
+                self.queue_request_at(at, Pending::Auth, Request::OpenSpace(pb::OpenSpace {}));
             }
             Pending::Submit(entry) if matches!(open_change(&entry), Some(Change::HubMove(_))) => {
-                self.submitting = false;
-                self.retried = false;
+                self.set_submitting(false);
+                self.set_retried(false);
                 self.fail_over_again(&entry);
                 self.events.push(Event::MoveRefused {
                     message: e.message,
@@ -7061,7 +6784,7 @@ impl Engine {
             Pending::Head | Pending::Submit(_)
                 if code == ErrorCode::SpaceMoved && !self.member && !e.moved_domain.is_empty() =>
             {
-                self.submitting = false;
+                self.set_submitting(false);
                 self.events.push(Event::JoinMoved {
                     domain: e.moved_domain,
                     space: e.moved_space,
@@ -7078,7 +6801,7 @@ impl Engine {
                 self.fail(None, e.message);
             }
             Pending::Submit(entry) => {
-                self.submitting = false;
+                self.set_submitting(false);
                 if matches!(
                     open_change(&entry),
                     Some(
@@ -7107,27 +6830,27 @@ impl Engine {
                 // clock says, which only its members know.
                 let early = code == ErrorCode::EntryRefused
                     && tries == ADMISSION_RACES
-                    && !std::mem::replace(&mut self.joins_late, true);
+                    && !self.replace_joins_late(true);
                 // Nor may that be late enough, for some seconds.
                 let still_early = !early
                     && code == ErrorCode::EntryRefused
                     && tries == ADMISSION_RACES
                     && e.message
                         .contains(&EntryError::TimeWentBackwards.to_string());
-                if still_early && self.joins_waited < JOINS_AGAIN {
-                    self.joins_waited += 1;
-                    self.submitted = None;
-                    self.queue.push_back((
+                if still_early && self.joins_waited() < JOINS_AGAIN {
+                    self.set_joins_waited(self.joins_waited() + 1);
+                    self.clear_submitted();
+                    self.queue_request_at(
                         self.now_ms + JOINS_AGAIN_MS,
                         Pending::Head,
                         Request::GetHead(self.head_request()),
-                    ));
+                    );
                     return Ok(());
                 }
-                self.joins_waited = 0;
-                let racing = early || code == ErrorCode::StaleHead && self.races < tries;
-                self.races = if racing { self.races + 1 } else { 0 };
-                let submitted = self.submitted.take();
+                self.set_joins_waited(0);
+                let racing = early || code == ErrorCode::StaleHead && self.races() < tries;
+                self.set_races(if racing { self.races() + 1 } else { 0 });
+                let submitted = self.submitted_mut().take();
                 if let Some(Change::LostBranch(lost)) = open_change(&entry) {
                     let mut lost_at = lost.entries.iter().filter_map(decode_entry);
                     let ahead = lost_at.any(|e| e.created_at > self.now);
@@ -7153,7 +6876,7 @@ impl Engine {
                     .as_ref()
                     .and_then(taken_over::deleted_by);
                 if let (ErrorCode::NotFound, Some((channel, id))) = (code, deletes) {
-                    self.retried = false;
+                    self.set_retried(false);
                     self.nothing_to_delete(channel, id);
                     self.submit_next();
                     return Ok(());
@@ -7162,7 +6885,7 @@ impl Engine {
                 if submitted.as_ref().is_some_and(ends_tokens) {
                     // Nobody asked for it, so nobody is told.
                     self.renewing_over();
-                    self.retried = false;
+                    self.set_retried(false);
                     if code == ErrorCode::StaleHead {
                         self.fetch_entries();
                     } else {
@@ -7171,7 +6894,7 @@ impl Engine {
                     return Ok(());
                 }
                 if submitted.as_ref().is_some_and(|a| only_binds(&a.change)) {
-                    self.retried = false;
+                    self.set_retried(false);
                     if code == ErrorCode::StaleHead {
                         // Another entry landed first.
                         self.plan_binding();
@@ -7190,7 +6913,7 @@ impl Engine {
                     }
                     // Another entry landed first, or this server takes none
                     // like it: nobody asked for it, so nobody is told.
-                    self.retried = false;
+                    self.set_retried(false);
                     if code == ErrorCode::StaleHead {
                         self.fetch_entries();
                     } else {
@@ -7204,7 +6927,7 @@ impl Engine {
                 let made = submitted.as_ref().is_some_and(|a| a.made.is_some());
                 let seen = made && self.is_in_the_log(&entry);
                 let change =
-                    submitted.filter(|_| self.member && !seen && (!self.retried || racing));
+                    submitted.filter(|_| self.member && !seen && (!self.retried() || racing));
                 if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
                     (change, code)
                 {
@@ -7216,7 +6939,7 @@ impl Engine {
                     // Another entry landed between the head and the join.
                     self.request(Pending::Head, Request::GetHead(self.head_request()));
                 } else {
-                    let again = std::mem::take(&mut self.retried);
+                    let again = self.take_retried();
                     if self.member {
                         if let Some((channel, id)) = deletes.filter(|_| refuses_for_good(code))
                             && self.stays_undeleted(channel, id)
@@ -7234,7 +6957,7 @@ impl Engine {
                         self.change_refused_for_good(&entry, refused, anew, e.message);
                         return Ok(());
                     }
-                    self.changes.clear();
+                    self.clear_changes();
                     let admission = matches!(
                         open_change(&entry),
                         Some(Change::Join(_) | Change::Found(_) | Change::RotateIdentity(_))
@@ -7596,7 +7319,7 @@ impl Engine {
             } => {
                 let failed = matches!(code, ErrorCode::Internal | ErrorCode::Unavailable);
                 match SEGMENTS_FAILED_WAITS_MS.get(tries).filter(|_| failed) {
-                    Some(wait) => self.queue.push_back((
+                    Some(wait) => self.queue_request_at(
                         self.now_ms + wait,
                         Pending::LeftSegments {
                             slot,
@@ -7604,7 +7327,7 @@ impl Engine {
                             tries: tries + 1,
                         },
                         Request::GetSegments(pb::GetSegments { channel, group: 0 }),
-                    )),
+                    ),
                     None => self.settled_before_switch(),
                 }
             }
@@ -7621,11 +7344,11 @@ impl Engine {
                 let s = self.slots.get_mut(&slot).expect("checked above");
                 let at = self.now_ms + SEGMENTS_FAILED_WAITS_MS[s.segments_failed];
                 s.segments_failed += 1;
-                self.queue.push_back((
+                self.queue_request_at(
                     at,
                     Pending::Segments { slot, of, page },
                     Request::GetSegments(pb::GetSegments { channel, group }),
-                ));
+                );
             }
             // The group is followed all the same, without the keys the answer
             // would have brought.
@@ -7826,7 +7549,7 @@ impl Engine {
         self.restoring.replaced = ready.keys_replaced;
         self.packages_held = (ready.last_resort_held, ready.key_packages_held);
         // Sent on the last connection, they may have been stored.
-        self.offered = None;
+        self.clear_offered();
         if ready.shared_groups != self.shared() {
             if self.log.is_empty() {
                 // Nothing replayed yet: the tracker's skip before this
@@ -7944,7 +7667,7 @@ impl Engine {
     /// which is no earlier than any change it holds; by this device's own
     /// clock no later than one some minutes behind the server's would say.
     fn joins_at(&self) -> u64 {
-        if self.joins_late {
+        if self.joins_late() {
             let latest = self
                 .server_clock
                 .at(self.now)
@@ -8037,13 +7760,14 @@ impl Engine {
                 | Change::RotateIdentity(_),
             ) => {
                 self.published = true;
-                self.offered = self.key_packages();
-                self.offered.clone()
+                let offered = self.key_packages();
+                self.set_offered(offered);
+                self.offered().cloned()
             }
             _ => None,
         };
-        self.submitting = true;
-        self.submitted = None;
+        self.set_submitting(true);
+        self.clear_submitted();
         self.request(
             Pending::Submit(entry.clone()),
             Request::SubmitEntry(pb::SubmitEntry {
@@ -8056,7 +7780,7 @@ impl Engine {
     }
 
     fn key_packages(&mut self) -> Option<pb::PublishKeyPackages> {
-        if let Some(refused) = self.offered.take() {
+        if let Some(refused) = self.take_offered() {
             return Some(refused);
         }
         let packages: Result<Vec<_>, _> = (0..KEY_PACKAGES)
@@ -8095,19 +7819,19 @@ impl Engine {
     }
 
     fn submit_next(&mut self) {
-        if self.submitting
+        if self.submitting()
             || self.fetching_entries()
             || self.giving_back()
             || self.log_differs()
             || self.group_names.pending().is_some()
-            || self.unanswered.is_some()
-            || (self.is_reading() && !self.changes.is_empty())
+            || self.has_unanswered()
+            || (self.is_reading() && !self.changes().is_empty())
         {
             return;
         }
         self.look_at_changes();
-        let Some(Asked { change, made, of }) = self.changes.pop_front() else {
-            self.changes_landed.clear();
+        let Some(Asked { change, made, of }) = self.changes_mut().pop_front() else {
+            self.clear_changes_landed();
             return;
         };
         if matches!(change, Change::UpdateIdentity(_)) && !self.log_needs_document() {
@@ -8116,13 +7840,13 @@ impl Engine {
             // nothing. Its key packages, which that entry would have
             // carried, go on their own. Its retry is over, so the next
             // change gets one of its own.
-            self.retried = false;
-            self.races = 0;
+            self.set_retried(false);
+            self.set_races(0);
             self.publish_once_listed();
             return self.submit_next();
         }
         let Some(c) = &self.community else {
-            self.changes.push_front(Asked { change, made, of });
+            self.changes_mut().push_front(Asked { change, made, of });
             return;
         };
         let change = match change {
@@ -8154,7 +7878,7 @@ impl Engine {
                 self.nickname_again(c)
             };
             let Some(change) = again else {
-                let retried = std::mem::take(&mut self.retried);
+                let retried = self.take_retried();
                 if anew && retried {
                     self.fail(None, self.no_names_key());
                 }
@@ -8256,14 +7980,15 @@ impl Engine {
         let closed = closes && c.join_policy != moose_core::community::JoinPolicy::Open;
         if carrying && (closed || c.clone().apply(&entry).is_err()) {
             // Another member's device carried it meanwhile.
-            (self.retried, self.races) = (false, 0);
+            self.set_retried(false);
+            self.set_races(0);
             return self.submit_next();
         }
         if renews && !self.names_key_stands(c, &entry) {
             return self.submit_next();
         }
         self.submit(entry, String::new());
-        self.submitted = Some(Asked {
+        *self.submitted_mut() = Some(Asked {
             change: plain,
             made,
             of,
@@ -8507,7 +8232,7 @@ impl Engine {
             if let Some(made) = &mut again.made {
                 (made.on, made.hash) = (rebuilt.head_sequence, rebuilt.head_hash);
             }
-            next.changes.push_back(again);
+            next.changes_mut().push_back(again);
         }
         for message in chosen.left {
             next.events.push(Event::ChangeLost { message });
@@ -8596,8 +8321,8 @@ impl Engine {
     /// of it is made again or told like all that no entry carries. Told
     /// `why` where that is anything.
     fn carries_never(&mut self, why: String) {
-        self.retried = false;
-        self.changes
+        self.set_retried(false);
+        self.changes_mut()
             .retain(|a| !matches!(a.change, Change::LostBranch(_)));
         self.offered_branch.clear();
         if !self.lost_branch.is_empty() {
@@ -8626,7 +8351,7 @@ impl Engine {
     /// `why`: that is told once where it is this device's own, and offered
     /// again then. Other changes go on meanwhile.
     fn carries_later(&mut self, lost: pb::LostBranch, why: Option<String>) {
-        self.retried = false;
+        self.set_retried(false);
         let wait = match why {
             Some(_) => CARRIES_AGAIN_MS,
             None => CARRIES_AGAIN_MS / 60,
@@ -8637,7 +8362,7 @@ impl Engine {
             self.fail(None, why);
         }
         // Its later parts follow on from it.
-        self.changes
+        self.changes_mut()
             .retain(|a| !matches!(a.change, Change::LostBranch(_)));
         if self.lost_branch.is_empty() {
             self.offered_branch = lost.entries;
@@ -8647,7 +8372,7 @@ impl Engine {
     }
 
     fn carries_already(&self) -> bool {
-        let asked = self.changes.iter().chain(&self.submitted);
+        let asked = self.changes().iter().chain(self.submitted());
         { asked }.any(|a| matches!(a.change, Change::LostBranch(_)))
     }
 
@@ -8687,7 +8412,7 @@ impl Engine {
                 break;
             }
             carries += n;
-            self.changes.push_back(change.into());
+            self.changes_mut().push_back(change.into());
         }
         carries
     }
@@ -8752,8 +8477,8 @@ impl Engine {
             self.keep(Keep::State);
         }
         if !self.member {
-            self.unanswered = None;
-            self.changes.retain(|asked| asked.made.is_none());
+            self.clear_unanswered();
+            self.changes_mut().retain(|asked| asked.made.is_none());
             return self.all_outside_ended();
         }
         self.removed = false;
@@ -8768,7 +8493,8 @@ impl Engine {
         if !(founding && self.fetching_entries()) {
             let intent = std::mem::replace(&mut self.intent, Intent::SignIn);
             let missing = self.setup_missing(&intent);
-            self.changes.extend(missing.into_iter().map(Asked::from));
+            self.changes_mut()
+                .extend(missing.into_iter().map(Asked::from));
         }
         if self.signed_in {
             self.publish_report_key();
@@ -8783,7 +8509,7 @@ impl Engine {
             self.naming_sent = true;
             let (key, id) = names::new_key(&self.keys.identity);
             self.offer_names_key(key);
-            self.changes.push_back(names::naming(&id).into());
+            self.changes_mut().push_back(names::naming(&id).into());
         }
         // One this device made may have landed as it closed, untold.
         if self.signed_in && !std::mem::replace(&mut self.names_key_looked, true) {
@@ -8802,10 +8528,11 @@ impl Engine {
             // Only devices the log lists can read channels, and a change
             // another device made (a new or removed device) reaches this
             // log from whichever of the identity's devices connects.
-            self.changes
-                .push_front(Asked::from(Change::UpdateIdentity(pb::UpdateIdentity {
-                    document: Some(self.keys.document.clone()),
-                })));
+            let document = self.keys.document.clone();
+            let asked = Asked::from(Change::UpdateIdentity(pb::UpdateIdentity {
+                document: Some(document),
+            }));
+            self.changes_mut().push_front(asked);
         } else {
             self.publish_once_listed();
         }
@@ -9023,11 +8750,11 @@ impl Engine {
             // The key packages the server holds show the one before.
             self.published = false;
             self.packages_dated = None;
-            self.offered = None;
+            self.clear_offered();
         }
         // A queued entry carries the newest document, not the one it was
         // queued with.
-        for asked in &mut self.changes {
+        for asked in self.changes_mut() {
             if let Change::UpdateIdentity(u) = &mut asked.change {
                 u.document = Some(document.clone());
             }
@@ -9047,7 +8774,7 @@ impl Engine {
     }
 
     fn queued_identity_update(&self) -> bool {
-        self.changes
+        self.changes()
             .iter()
             .any(|a| matches!(a.change, Change::UpdateIdentity(_)))
     }
@@ -9397,8 +9124,8 @@ impl Engine {
         self.member = false;
         self.removed = true;
         self.restores_no_more();
-        self.changes.clear();
-        self.unanswered = None;
+        self.clear_changes();
+        self.clear_unanswered();
         self.all_outside_ended();
         let mut written = Vec::new();
         for (&id, ch) in &mut self.channels {
@@ -11161,10 +10888,7 @@ impl Engine {
     /// the server is already answering, and nothing else goes.
     fn stop_sending(&mut self) {
         let sending: BTreeSet<Id> = self
-            .requests
-            .values()
-            .map(|(p, _)| p)
-            .chain(self.queue.iter().map(|(_, p, _)| p))
+            .pending_requests()
             .filter_map(|p| match p {
                 Pending::Send { channel, .. } => Some(*channel),
                 _ => None,
@@ -11221,8 +10945,8 @@ impl Engine {
     /// Whether the person removed somebody and the server hasn't taken that
     /// yet: what they write after it isn't for whoever goes.
     fn is_removing(&self) -> bool {
-        let sent = self.submitted.iter().filter(|_| self.submitting);
-        self.changes.iter().chain(sent).any(|asked| {
+        let sent = self.submitted().into_iter().filter(|_| self.submitting());
+        self.changes().iter().chain(sent).any(|asked| {
             matches!(
                 asked.change,
                 Change::Kick(_) | Change::Ban(_) | Change::RemoveBot(_)
@@ -12953,7 +12677,7 @@ mod tests {
     /// kind it is of, or 0 and the head a commit claim names.
     fn sent_in_order(e: &mut Engine) -> Vec<(u64, u64)> {
         let mut order = Vec::new();
-        while !e.queue.is_empty() {
+        while !e.queued_requests().is_empty() {
             let now = e.now_ms + 1000;
             e.tick(now);
             for frame in e.take().0 {
@@ -13022,7 +12746,7 @@ mod tests {
         ] {
             let mut e = engine();
             e.now_ms = T0;
-            e.refilled_ms = T0;
+            e.set_refilled_ms(T0);
             e.set_open_channel(looked_at.then_some(30));
             if sends {
                 let ch = e.channels.entry(30).or_default();
@@ -13044,7 +12768,7 @@ mod tests {
                 let decode = |f: &Vec<u8>| pb::ClientFrame::decode(f.as_slice()).unwrap();
                 frames.iter().map(|f| decode(f).request_id).collect()
             };
-            e.queue.clear();
+            e.clear_queued_requests();
             e.ask_pins(1, 1, 1);
             e.ask_pins(2, 1, 1);
             let mut now = T0;
@@ -13059,16 +12783,20 @@ mod tests {
                     };
                     e.receive(&answer(id, Reply::Error(busy)), now).unwrap();
                 }
-                assert!(e.queue.iter().all(|(at, ..)| *at == now + wait), "{wait}");
+                assert!(
+                    e.queued_requests().iter().all(|(at, ..)| *at == now + wait),
+                    "{wait}"
+                );
                 now += wait;
-                (e.now_ms, e.refilled_ms) = (now, now);
-                e.tokens = 2.0;
+                e.now_ms = now;
+                e.set_refilled_ms(now);
+                e.set_tokens(2.0);
             }
             // One that is taken ends them.
             let id = ids(&mut e)[0];
             let none = Reply::Messages(pb::Messages::default());
             e.receive(&answer(id, none), now).unwrap();
-            assert_eq!(e.too_fast, (0, 0));
+            assert_eq!(e.too_fast(), (0, 0));
         }
     }
 
@@ -13288,7 +13016,7 @@ mod tests {
         let asked = (Pending::Submit(entry.clone()), Request::SubmitEntry(submit));
         // Higher than any it asks by itself, and one a server may name.
         let number = 1 << 60;
-        e.requests.insert(number, asked);
+        e.insert_inflight_request(number, asked.0, asked.1);
         let taken = Reply::EntryAccepted(pb::EntryAccepted::default());
         e.receive(&answered(number, taken), e.now_ms).unwrap();
     }
@@ -13931,7 +13659,7 @@ mod tests {
             .unwrap();
         assert!(e.take().0.is_empty(), "nothing more is sent at once");
         assert!(matches!(
-            e.queue.front(),
+            e.queued_requests().front(),
             Some((_, Pending::Commit { slot: 7 }, Request::SubmitCommit(c))) if *c == commit
         ));
         e.tick(T0 + RATE_LIMITED_WAIT_MS);
@@ -13955,7 +13683,7 @@ mod tests {
         }
         assert_eq!(pb::SubmitCommit::decode(whole.as_slice()).unwrap(), commit);
         assert!(matches!(
-            e.requests.get(&id),
+            e.inflight_requests().get(&id),
             Some((Pending::Commit { slot: 7 }, _))
         ));
     }
@@ -14065,7 +13793,10 @@ mod tests {
         for wait in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
             let id = first_id(&mut e);
             e.receive(&answer(id, busy()), now).unwrap();
-            assert_eq!(e.queue.front().map(|(at, _, _)| *at), Some(now + wait));
+            assert_eq!(
+                e.queued_requests().front().map(|(at, _, _)| *at),
+                Some(now + wait)
+            );
             now += wait;
             e.tick(now);
         }
@@ -14075,7 +13806,10 @@ mod tests {
             .unwrap();
         let id = first_id(&mut e);
         e.receive(&answer(id, busy()), now).unwrap();
-        assert_eq!(e.queue.front().map(|(at, _, _)| *at), Some(now + 1_000));
+        assert_eq!(
+            e.queued_requests().front().map(|(at, _, _)| *at),
+            Some(now + 1_000)
+        );
     }
 
     #[test]
@@ -14167,9 +13901,10 @@ mod tests {
     }
 
     fn ask_voice(e: &mut Engine, request_id: u64) {
-        e.requests.insert(
+        e.insert_inflight_request(
             request_id,
-            (Pending::Voice, Request::GetVoice(pb::GetVoice {})),
+            Pending::Voice,
+            Request::GetVoice(pb::GetVoice {}),
         );
     }
 
@@ -14245,12 +13980,10 @@ mod tests {
     #[test]
     fn an_answer_to_a_call_that_was_left_is_ignored() {
         let mut e = engine();
-        e.requests.insert(
+        e.insert_inflight_request(
             9,
-            (
-                Pending::Call(call::PendingCall::Keys { channel: 1 }),
-                Request::SendCallKeys(pb::SendCallKeys::default()),
-            ),
+            Pending::Call(call::PendingCall::Keys { channel: 1 }),
+            Request::SendCallKeys(pb::SendCallKeys::default()),
         );
         let frame = pb::ServerFrame {
             frame: Some(Frame::Response(pb::Response {
@@ -15573,7 +15306,11 @@ mod tests {
         assert_eq!(left(&restored), ["", "of another"]);
         // Nor does the same request go again, words and all, as the server
         // was only busy.
-        let request_id = *e.requests.keys().next().expect("the send is in flight");
+        let request_id = *e
+            .inflight_requests()
+            .keys()
+            .next()
+            .expect("the send is in flight");
         let busy = pb::ServerFrame {
             frame: Some(Frame::Response(pb::Response {
                 request_id,
@@ -15628,7 +15365,11 @@ mod tests {
             Request::GetHead(pb::GetHead::default()),
         );
         e.pump();
-        let request_id = *e.requests.keys().next().expect("the send is in flight");
+        let request_id = *e
+            .inflight_requests()
+            .keys()
+            .next()
+            .expect("the send is in flight");
         let refusal = pb::ServerFrame {
             frame: Some(Frame::Response(pb::Response {
                 request_id,
@@ -16141,7 +15882,7 @@ mod tests {
     /// The questions for deletions `e` has waiting: after which message,
     /// and how many pages it read past one it couldn't open.
     fn deletions_asked(e: &mut Engine) -> Vec<(u64, u8)> {
-        let asked = std::mem::take(&mut e.queue);
+        let asked = e.take_queued_requests();
         asked
             .into_iter()
             .filter_map(|(_, pending, _)| match pending {
@@ -16225,7 +15966,7 @@ mod tests {
         assert_eq!(heard(e), (Some(5_000), false));
         // The connection drops before the second is: it is asked for again.
         e.disconnected();
-        e.queue.clear();
+        e.clear_queued_requests();
         e.ask_deletions(channel);
         assert_eq!(deletions_asked(e), asked[1..]);
         e.deletions(channel, vec![one(6_000), one(9_500)], asked[1].0, 0, None);

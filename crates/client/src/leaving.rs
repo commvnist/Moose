@@ -136,14 +136,14 @@ impl Engine {
         }
         self.names_key_due_at = None;
         // Any change of the member's own names one just as well.
-        let waits = self.submitting || !self.changes.is_empty();
+        let waits = self.submitting() || !self.changes().is_empty();
         let c = self.community.as_ref();
         let c = c.filter(|c| !waits && self.may_renew_names_key(c));
         // Whether they appear offline may not be known yet.
         let again = c.filter(|_| self.appears_offline().is_some());
         let change = again.and_then(|c| self.nickname_again(c));
         if let Some(change) = change {
-            self.changes.push_back(change.into());
+            self.changes_mut().push_back(change.into());
             self.submit_next();
         } else if waits || again.is_none() {
             self.plan_names_key();

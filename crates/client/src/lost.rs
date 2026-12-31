@@ -392,7 +392,7 @@ impl Engine {
         let Some(change) = change.filter(|_| !self.names_go_anew()) else {
             return false;
         };
-        self.changes.push_back(change.into());
+        self.changes_mut().push_back(change.into());
         self.submit_next();
         self.pump();
         true
@@ -401,8 +401,8 @@ impl Engine {
     /// The server refused such an entry, or another came first: the same
     /// goes once more where it still may, and then its member is told.
     pub(crate) fn not_named_anew(&mut self, stale: bool) {
-        if stale && !self.retried {
-            self.retried = true;
+        if stale && !self.retried() {
+            self.set_retried(true);
             let me = self.identity().to_vec();
             let again = Change::SetNickname(pb::SetNickname {
                 member: me,
@@ -410,17 +410,17 @@ impl Engine {
                 sealed_nickname: vec![0],
             });
             // Written as the log has it by then ([`Engine::nickname_anew`]).
-            self.changes.push_front(again.into());
+            self.changes_mut().push_front(again.into());
             return self.fetch_entries();
         }
-        self.retried = false;
+        self.set_retried(false);
         self.fail(None, NOT_NAMED);
         self.submit_next();
     }
 
     /// Whether such a change is on its way.
     fn names_go_anew(&self) -> bool {
-        let waiting = self.changes.iter().chain(&self.submitted);
+        let waiting = self.changes().iter().chain(self.submitted());
         waiting
             .into_iter()
             .any(|a| self.renews_names_key(&a.change))
@@ -553,8 +553,7 @@ impl Engine {
 
     /// Whether the server still owes an answer to such a request.
     fn asked(&self, such: impl Fn(&Pending) -> bool) -> bool {
-        let sent = self.requests.values().map(|(p, _)| p);
-        sent.chain(self.queue.iter().map(|(_, p, _)| p)).any(such)
+        self.pending_requests().any(such)
     }
 }
 

@@ -65,11 +65,11 @@ impl<'a> OutboxHost<'a> {
     }
 
     pub(super) fn take_request(&mut self, id: u64) -> Option<(Pending, Request)> {
-        self.0.requests.remove(&id)
+        self.0.take_inflight_request(id)
     }
 
     pub(super) fn requeue(&mut self, at: u64, pending: Pending, request: Request) {
-        self.0.queue.push_back((at, pending, request));
+        self.0.queue_request_at(at, pending, request);
     }
 
     pub(super) fn taken_back_since(&mut self, pending: &Pending) -> bool {
@@ -78,11 +78,7 @@ impl<'a> OutboxHost<'a> {
 
     pub(super) fn drop_token_pending(&mut self) {
         self.0
-            .requests
-            .retain(|_, (pending, _)| !matches!(pending, Pending::Tokens));
-        self.0
-            .queue
-            .retain(|(_, pending, _)| !matches!(pending, Pending::Tokens));
+            .retain_pending_requests(|pending| !matches!(pending, Pending::Tokens));
     }
 
     pub(super) fn carry_token_key(&mut self, key: [u8; 32]) {
@@ -116,12 +112,14 @@ impl<'a> OutboxHost<'a> {
 
     pub(super) fn queue_renewal_change(&mut self) {
         self.0
-            .changes
+            .changes_mut()
             .push_back(Change::SetCommunity(pb::SetCommunity::default()).into());
     }
 
     pub(super) fn drop_renewal_changes(&mut self) {
-        self.0.changes.retain(|asked| !only_renews(&asked.change));
+        self.0
+            .changes_mut()
+            .retain(|asked| !only_renews(&asked.change));
     }
 
     /// Lets `f` change the payment of the text at the front of `channel`'s
@@ -201,11 +199,11 @@ impl<'a> OutboxView<'a> {
     }
 
     pub(super) fn submitting(&self) -> bool {
-        self.0.submitting
+        self.0.submitting()
     }
 
     pub(super) fn changes_empty(&self) -> bool {
-        self.0.changes.is_empty()
+        self.0.changes().is_empty()
     }
 
     pub(super) fn server_clock_at(&self, now: u64) -> u64 {

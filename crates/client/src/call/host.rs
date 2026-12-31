@@ -85,9 +85,7 @@ impl<'a> CallHost<'a> {
     }
 
     pub(super) fn has_token_request(&self, channel: Id) -> bool {
-        let asked = self.0.requests.values().map(|(p, _)| p);
-        let queued = self.0.queue.iter().map(|(_, p, _)| p);
-        asked.chain(queued).any(|p| {
+        self.0.pending_requests().any(|p| {
             matches!(
                 p, Pending::Call(PendingCall::Token { channel: of }) if *of == channel
             )
@@ -95,9 +93,7 @@ impl<'a> CallHost<'a> {
     }
 
     pub(super) fn invalidate_keys(&mut self, channel: Id) {
-        let asked = self.0.requests.values_mut().map(|(p, _)| p);
-        let queued = self.0.queue.iter_mut().map(|(_, p, _)| p);
-        for pending in asked.chain(queued) {
+        for pending in self.0.pending_requests_mut() {
             if matches!(pending, Pending::Call(PendingCall::Keys { channel: of }) if *of == channel)
             {
                 *pending = Pending::Call(PendingCall::Gone);

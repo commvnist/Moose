@@ -1619,7 +1619,7 @@ mod tests {
     }
 
     fn asked(r: &Read) -> Vec<Change> {
-        r.e.changes.iter().map(|a| a.change.clone()).collect()
+        r.e.changes().iter().map(|a| a.change.clone()).collect()
     }
 
     fn kick(who: PublicKey) -> Change {
@@ -2750,16 +2750,20 @@ mod tests {
         for waits in [false, true] {
             let gone = kick(eve.public());
             match waits {
-                false => r.e.changes.push_back(r.e.made_now(gone)),
+                false => {
+                    let asked = r.e.made_now(gone);
+                    r.e.changes_mut().push_back(asked);
+                }
                 true => {
-                    r.e.changes.clear();
-                    r.e.submitted = Some(r.e.made_now(gone));
-                    r.e.submitting = true;
+                    r.e.clear_changes();
+                    *r.e.submitted_mut() = Some(r.e.made_now(gone));
+                    r.e.set_submitting(true);
                 }
             }
             assert!(!sends(&mut r), "{waits}");
         }
-        (r.e.submitted, r.e.submitting) = (None, false);
+        r.e.clear_submitted();
+        r.e.set_submitting(false);
         assert!(sends(&mut r));
     }
 }

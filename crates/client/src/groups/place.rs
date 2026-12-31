@@ -2212,7 +2212,7 @@ pub(crate) mod tests {
             asked
         };
         let looks = |r: &Read| {
-            let mut asked = r.e.requests.values();
+            let mut asked = r.e.inflight_requests().values();
             asked.any(|(p, _)| matches!(p, Pending::Commits { .. }))
         };
         assert!(asks(&mut r));
@@ -2234,7 +2234,7 @@ pub(crate) mod tests {
             assert!(!asks(&mut r));
         }
         // Another entry stands where it names one, and it is left at that.
-        r.e.requests.clear();
+        r.e.clear_inflight_requests();
         r.e.after_entry(vec![]);
         assert!(!looks(&r));
     }
