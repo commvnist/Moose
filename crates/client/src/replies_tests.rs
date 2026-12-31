@@ -11,7 +11,10 @@ use crate::{Candidate, ClientError, Pending, Reply, Request, call, taken_over};
 
 /// Adding a variant of `Pending` fails to compile here, and then the test
 /// until it has a case below.
-#[allow(clippy::unneeded_struct_pattern, reason = "one shape for every variant")]
+#[allow(
+    clippy::unneeded_struct_pattern,
+    reason = "one shape for every variant"
+)]
 fn name(pending: &Pending) -> &'static str {
     match pending {
         Pending::AddAnew { .. } => "AddAnew",
