@@ -13,6 +13,8 @@ mod restore;
 mod sending;
 mod sign_in;
 mod slots;
+#[cfg(test)]
+mod test_access;
 
 use crate::*;
 
