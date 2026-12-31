@@ -3,6 +3,7 @@
 
 mod clock;
 mod frames;
+mod log;
 mod restore;
 use crate::*;
 
