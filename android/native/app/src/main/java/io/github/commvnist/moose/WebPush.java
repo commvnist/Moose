@@ -28,7 +28,7 @@ import javax.crypto.spec.SecretKeySpec;
 
 /**
  * What a push is encrypted to on this phone, and how it opens: RFC 8291, the
- * other side of `crypto::encrypt` in crates/server/src/push.rs. All three are
+ * other side of `crypto::encrypt` in crates/server/src/notify/push.rs. All three are
  * base64url, as a browser gives them to a page.
  */
 record WebPush(String secret, String p256dh, String auth) {

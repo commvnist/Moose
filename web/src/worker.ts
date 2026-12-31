@@ -6044,7 +6044,7 @@ function joinSoon(c: Conn) {
 }
 
 /// What a server put back to a backup says to a change, a join as well, while
-/// it collects what changed since (crates/server/src/collecting.rs).
+/// it collects what changed since (crates/server/src/federation/collecting.rs).
 const COLLECTS = /^This server was put back to a backup/;
 /// When a join that it refused is tried again.
 const COLLECTS_WAITS_MS = 60_000;
@@ -11196,7 +11196,7 @@ setInterval(failOver, PLACEMENT_TICK_MS);
 
 /// How long a connection may send nothing before the app asks its server
 /// something only to keep it open: the server closes one silent for 120
-/// seconds (crates/server/src/config.rs, `idle_timeout`), and a browser
+/// seconds (crates/server/src/operations/config.rs, `idle_timeout`), and a browser
 /// can't send a WebSocket ping.
 const KEEP_OPEN_MS = 60_000;
 
@@ -11308,7 +11308,7 @@ function networkBack(call?: Conn) {
 addEventListener("online", () => networkBack());
 
 /// A server wakes a device whose connection ends before its app said
-/// something after a message (crates/server/src/missed.rs), so the app does,
+/// something after a message (crates/server/src/notify/missed.rs), so the app does,
 /// once for all that came within this time. Signing in tells the server that
 /// it will (`Auth.says_got`).
 const SPEAK_AFTER_MS = 1000;
