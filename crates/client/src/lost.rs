@@ -513,8 +513,8 @@ impl Engine {
             && !self.fetching_entries()
             && !self.giving_back()
             && !self.log_differs()
-            && self.lost_branch.is_empty()
-            && self.offered_branch.is_empty()
+            && self.lost_branch_empty()
+            && self.offered_branch_empty()
             && self.heads_settled()
     }
 

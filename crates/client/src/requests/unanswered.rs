@@ -24,9 +24,7 @@ use moose_core::keys::PublicKey;
 use moose_core::permissions::{Overwrite, Permissions};
 use moose_proto::v1::{self as pb, Signed, community_entry::Change, set_overwrite};
 
-use crate::{
-    Community, Event, Keep, Pending, change_refused, decode_entry, open_change, taken_over,
-};
+use crate::{Community, Event, Keep, Pending, change_refused, decode_entry, open_change};
 
 use super::Requests;
 use super::host::{RequestsHost, RequestsView};
@@ -412,7 +410,7 @@ impl Requests {
             dropped: !view.signed_in(),
             refused: None,
         });
-        let of = taken_over::deleted_by(&change);
+        let of = crate::divergence::taken_over::deleted_by(&change);
         let of = of.and_then(|(channel, id)| view.reference_at(channel, id, &view.here()));
         Asked { change, made, of }
     }
@@ -445,7 +443,7 @@ impl Requests {
     ) -> Vec<(u64, u64, Option<[u8; 16]>)> {
         let of = |asked: &Asked| {
             let old = |made: &Made| before.is_none_or(|before| made.on < before);
-            let deletion = taken_over::deleted_by(&asked.change);
+            let deletion = crate::divergence::taken_over::deleted_by(&asked.change);
             let deletion = deletion.filter(|_| asked.made.as_ref().is_none_or(old));
             deletion.map(|(channel, id)| (channel, id, asked.of))
         };

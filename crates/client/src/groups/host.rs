@@ -5,7 +5,7 @@ use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Device;
 
 use super::Groups;
-use crate::taken_over::Unsettled;
+use crate::divergence::taken_over::Unsettled;
 use crate::{
     Channel, ClientError, Engine, Event, Id, Keep, Keys, Pending, Readers, Request, ServerClock,
     Signed, Slot,
@@ -94,7 +94,7 @@ impl<'a> GroupsHost<'a> {
     }
 
     pub(super) fn unsettled_mut(&mut self) -> &mut Unsettled {
-        &mut self.0.unsettled
+        self.0.unsettled_mut()
     }
 
     pub(super) fn is_reading(&self) -> bool {
@@ -294,7 +294,7 @@ impl<'a> GroupsView<'a> {
     }
 
     pub(super) fn unsettled(&self) -> &Unsettled {
-        &self.0.unsettled
+        self.0.unsettled()
     }
 
     pub(super) fn is_reading(&self) -> bool {

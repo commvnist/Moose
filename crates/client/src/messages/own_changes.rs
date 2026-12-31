@@ -12,7 +12,7 @@ use moose_proto::v1 as pb;
 
 use super::Messages;
 use super::host::MessagesHost;
-use crate::taken_over::{names, target};
+use crate::divergence::taken_over::{names, target};
 use crate::{Id, Keep, Queued, SentText};
 
 /// Whether two changes, or a text and an edit of it, say the same of a

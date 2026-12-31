@@ -25,8 +25,10 @@ use moose_core::names;
 use moose_core::permissions::Permissions;
 use moose_proto::v1::{self as pb, Signed, community_entry::Change};
 
-use crate::taken_over::{GONE, deleted_by, first};
-use crate::{Community, Engine, Event, Id};
+use super::Divergence;
+use super::host::{DivergenceHost, DivergenceView};
+use super::taken_over::{GONE, deleted_by, first};
+use crate::{Community, Event, Id};
 
 /// The most lines of what weighs least. The others are all there: whoever may
 /// not do something could otherwise hide it behind many small things.
@@ -60,7 +62,7 @@ pub(crate) struct Parted {
 }
 
 #[derive(Default)]
-struct Lacking {
+pub(crate) struct Lacking {
     is: WentOn,
     /// All of it, by which the person's yes holds for no more than was shown.
     all: All,
@@ -117,7 +119,7 @@ impl Agreed {
 
 /// A kind of thing done by somebody who may not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Act {
+pub(crate) struct Act {
     /// By the key this record first knew them by. None for all those who came
     /// there since: each could bring another.
     who: Option<PublicKey>,
@@ -128,7 +130,7 @@ struct Act {
 }
 
 /// One thing that is missing there, or was done there by whoever may not.
-struct Item {
+pub(crate) struct Item {
     missing: Missing,
     /// Whose doing it is, where the sentence says so.
     by: Option<PublicKey>,
@@ -145,7 +147,7 @@ struct Item {
 
 /// A sentence, apart where another of its kind has other words.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Said {
+pub(crate) struct Said {
     before: String,
     what: String,
     after: String,
@@ -418,7 +420,7 @@ pub enum Again {
 }
 
 /// The records compared, `ours` and `theirs` also with their names opened.
-struct Both<'a> {
+pub(crate) struct Both<'a> {
     base: &'a Community,
     ours: &'a Community,
     theirs: &'a Community,
@@ -432,7 +434,7 @@ struct Both<'a> {
     doubted: BTreeSet<PublicKey>,
 }
 
-struct Entry {
+pub(crate) struct Entry {
     at: Id,
     hash: Hash,
     made: u64,
@@ -445,7 +447,7 @@ fn key(bytes: &[u8]) -> Option<PublicKey> {
     PublicKey::from_bytes(bytes).ok()
 }
 
-impl Engine {
+impl Divergence {
     /// What the server lacks where it went back to an older state and on
     /// from there, while the person hasn't said whether to go on with it.
     /// Until then this device shows what it has, and sends nothing.
@@ -467,7 +469,7 @@ impl Engine {
     /// it as `id`: asked again should it lack more by the time it is
     /// followed. This device does again what they may. False where nothing
     /// is to be decided, or not yet, or it says something else by now.
-    pub fn go_on(&mut self, id: &str) -> bool {
+    pub fn go_on(&mut self, host: &mut DivergenceHost<'_>, id: &str) -> bool {
         if !self.log_differs() {
             return false;
         }
@@ -480,21 +482,26 @@ impl Engine {
             .unwrap_or_else(|| Agreed::at(parted));
         agreed.to(&parted.lacking.all);
         self.restoring.agreed = Some(agreed);
-        self.read_split_anew();
-        self.pump();
+        self.read_split_anew(host);
         true
     }
 
     /// The server's log was read from `after` on, where it parts from this
     /// one, up to where `onward` is.
-    pub(crate) fn parted(&mut self, after: u64, entries: Vec<Signed>, onward: Box<Onward>) {
+    pub(crate) fn parted(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        after: u64,
+        entries: Vec<Signed>,
+        onward: Box<Onward>,
+    ) {
         let both = usize::try_from(after)
             .ok()
-            .and_then(|at| self.log.get(..=at));
+            .and_then(|at| host.log().get(..=at));
         let Some(Ok(base)) = both.map(Community::replay) else {
-            return self.cannot_read_split();
+            return self.cannot_read_split(host);
         };
-        self.names_in_lost(&entries);
+        host.names_in_lost(self, &entries);
         let mut parted = Parted {
             after,
             first: entries.first().map(entry_hash).unwrap_or_default(),
@@ -505,15 +512,16 @@ impl Engine {
         };
         let agreed = self.restoring.agreed.take();
         let agreed = agreed.filter(|agreed| agreed.is_for(&parted));
-        parted.lacking = self.lacking(&parted, agreed.is_some());
+        let lacking = self.lacking(&host.view(), &parted, agreed.is_some());
+        parted.lacking = lacking;
         // Whom it doesn't know goes on by a new invite.
-        let known = parted.onward.there().is_member(&self.identity());
+        let known = parted.onward.there().is_member(&host.identity());
         let lacks = &parted.lacking.all;
         let agrees = agreed.as_ref().is_some_and(|agreed| agreed.covers(lacks));
         if known && (lacks.is_empty() || agrees) {
             let side = pb::Superseded {
                 entries,
-                space: self.hub_space(),
+                space: host.hub_space(),
                 ..Default::default()
             };
             let chosen = Chosen {
@@ -523,25 +531,25 @@ impl Engine {
                     None => Vec::new(),
                 },
             };
-            if self.go_on_with(side, chosen) {
+            if host.go_on_with(self, side, chosen) {
                 return;
             }
         }
         self.restoring.agreed = agreed;
         self.restoring.parted = Some(parted);
-        self.tell_restored();
-        self.events.push(Event::CommunityChanged);
+        self.tell_restored(host);
+        host.event(Event::CommunityChanged);
     }
 
     /// The server took `entry` meanwhile: it may be what was missing.
-    pub(crate) fn parted_goes_on(&mut self, entry: &Signed) {
+    pub(crate) fn parted_goes_on(&mut self, host: &mut DivergenceHost<'_>, entry: &Signed) {
         let Some(mut parted) = self.restoring.parted.take() else {
             return;
         };
         if parted.onward.take(entry).is_ok() {
             parted.deleted.extend(deletes(entry));
-            self.names_in_lost([entry]);
-            let mut lacking = self.lacking(&parted, false);
+            host.names_in_lost(self, [entry]);
+            let mut lacking = self.lacking(&host.view(), &parted, false);
             let before = &parted.lacking;
             let id = std::mem::replace(&mut lacking.is.id, before.is.id.clone());
             if lacking.is != before.is || lacking.all != before.all {
@@ -552,7 +560,7 @@ impl Engine {
                 if !shown.covers(&lacking.all) {
                     lacking.is.id = id;
                 }
-                self.events.push(Event::CommunityChanged);
+                host.event(Event::CommunityChanged);
             }
             parted.lacking = lacking;
         }
@@ -562,28 +570,33 @@ impl Engine {
         let settled = all.is_empty() || agrees;
         self.restoring.parted = Some(parted);
         if settled && self.restoring.split.is_none() {
-            self.read_split_anew();
+            self.read_split_anew(host);
         }
     }
 
     /// `goes_on`: the person may have agreed to it, so that all is wanted that
     /// this device does then.
-    fn lacking(&self, parted: &Parted, goes_on: bool) -> Lacking {
+    pub(super) fn lacking(
+        &self,
+        view: &DivergenceView<'_>,
+        parted: &Parted,
+        goes_on: bool,
+    ) -> Lacking {
         let theirs = parted.onward.there();
         let mut found = Lacking::default();
         found.is.readable = true;
         found.is.id = format!("{:x}", crate::outbox::sealed::random_below(u64::MAX));
-        let Some(ours) = &self.community else {
+        let Some(ours) = &view.community() else {
             return found;
         };
         // With what was removed here still in it, which has its name there.
-        let there = names::shown(theirs, &self.names_keys);
-        let then = names::shown(&parted.base, &self.names_keys);
-        let here = names::shown(ours, &self.names_keys);
-        let me = self.identity();
+        let there = names::shown(theirs, view.names_keys());
+        let then = names::shown(&parted.base, view.names_keys());
+        let here = names::shown(ours, view.names_keys());
+        let me = view.identity();
         let onward = &parted.onward;
-        let lacks = ours.lacked_by(theirs, &parted.base, &me, self.now);
-        let undue = onward.stands(&lacks, self.now);
+        let lacks = ours.lacked_by(theirs, &parted.base, &me, view.now());
+        let undue = onward.stands(&lacks, view.now());
         let about = lacks.iter().filter_map(|lack| lack.there);
         let targets = undue.iter().filter_map(|stands| match stands.what {
             Undue::Member(who) | Undue::Keys(who) | Undue::Recovery(who) => Some(who),
@@ -611,13 +624,13 @@ impl Engine {
                 change: entry.change,
             })
         };
-        let lost: Vec<Entry> = self.log.iter().skip(from).filter_map(opened).collect();
+        let lost: Vec<Entry> = view.log().iter().skip(from).filter_map(opened).collect();
         let mut next = theirs.clone();
         for lack in &lacks {
             let made = lost.iter().rfind(|entry| both.did(entry, &lack.what));
             let by = made.map(|entry| entry.author);
-            let said = self.text_of(&both, lack, by);
-            let again = self.again(&both, lack, &lost, &mut next, &mut found.again);
+            let said = self.text_of(view, &both, lack, by);
+            let again = self.again(view, &both, lack, &lost, &mut next, &mut found.again);
             let missing = Missing::State(lack.what.clone());
             found.all.insert(missing.clone(), None);
             found.items.push(Item {
@@ -639,8 +652,8 @@ impl Engine {
                 again,
             });
         }
-        self.deletions_lacked(parted, &both, &lost, &mut found);
-        self.undue(&both, &undue, &lost, &mut next, &mut found, goes_on);
+        self.deletions_lacked(view, parted, &both, &lost, &mut found);
+        self.undue(view, &both, &undue, &lost, &mut next, &mut found, goes_on);
         for entry in &lost {
             if both.is_so_there(entry, &me, &lacks) {
                 continue;
@@ -651,7 +664,7 @@ impl Engine {
                 let did = entry
                     .change
                     .as_ref()
-                    .and_then(|c| self.did(&both, entry, c));
+                    .and_then(|c| self.did(view, &both, entry, c));
                 found.is.also.extend(did);
             }
         }
@@ -675,7 +688,14 @@ impl Engine {
 
     /// The messages moderators deleted that nobody deleted there: each app
     /// deletes its own again.
-    fn deletions_lacked(&self, parted: &Parted, both: &Both, lost: &[Entry], found: &mut Lacking) {
+    pub(super) fn deletions_lacked(
+        &self,
+        view: &DivergenceView<'_>,
+        parted: &Parted,
+        both: &Both,
+        lost: &[Entry],
+        found: &mut Lacking,
+    ) {
         let mut of: Vec<(PublicKey, u64, usize, Hash)> = Vec::new();
         for entry in lost {
             let Some(message) = entry.change.as_ref().and_then(deleted_by) else {
@@ -692,7 +712,7 @@ impl Engine {
             }
         }
         for (by, at, n, hash) in of {
-            let who = self.name(both, &by);
+            let who = self.name(view, both, &by);
             let what = match n {
                 1 => "a message".to_owned(),
                 n => format!("{n} messages"),
@@ -706,7 +726,7 @@ impl Engine {
                 at,
                 is_in: false,
                 undue: false,
-                again: match by == self.identity() {
+                again: match by == view.identity() {
                     true => Again::Here,
                     false => Again::Theirs(who),
                 },
@@ -714,33 +734,34 @@ impl Engine {
         }
     }
 
-    fn name(&self, both: &Both, key: &PublicKey) -> String {
+    pub(super) fn name(&self, view: &DivergenceView<'_>, both: &Both, key: &PublicKey) -> String {
         if let Some(key) = both.ours.key_here(key, both.theirs) {
-            return self.who_in(both.here, &key);
+            return self.who_in(view, both.here, &key);
         }
         match both.theirs.key_here(key, both.ours) {
-            Some(key) => self.who_in(both.there, &key),
+            Some(key) => self.who_in(view, both.there, &key),
             None => match both.then.key_here(key, both.theirs) {
-                Some(key) => self.who_in(both.then, &key),
-                None => self.who_in(both.here, key),
+                Some(key) => self.who_in(view, both.then, &key),
+                None => self.who_in(view, both.here, key),
             },
         }
     }
 
     /// Who does it again; into `again` what this device does, each on `next`,
     /// the server's record after those before it.
-    fn again(
+    pub(super) fn again(
         &self,
+        view: &DivergenceView<'_>,
         both: &Both,
         lack: &Lack,
         lost: &[Entry],
         next: &mut Community,
         again: &mut Vec<Change>,
     ) -> Again {
-        let me = self.identity();
+        let me = view.identity();
         let person = |key: &PublicKey| match both.ours.key_here(key, both.theirs) {
             Some(key) if key == me => None,
-            _ => Some(self.name(both, key)),
+            _ => Some(self.name(view, both, key)),
         };
         // Which change it takes, made by this device or by hand.
         let (change, here) = match (&lack.what, &lack.again) {
@@ -773,7 +794,7 @@ impl Engine {
                 let is_here = both.onward.here().key_here(&owner, both.theirs);
                 return match is_here.is_none() || both.doubted.contains(&owner) {
                     true => Again::Nobody,
-                    false => Again::Ask(vec![self.name(both, &owner)]),
+                    false => Again::Ask(vec![self.name(view, both, &owner)]),
                 };
             }
             (Lacked::Channel(channel), _) => {
@@ -793,13 +814,15 @@ impl Engine {
                 };
             }
         };
-        self.who_does(both, change, here, lack.there, next, again)
+        self.who_does(view, both, change, here, lack.there, next, again)
     }
 
     /// Who makes `change`: this device by itself if it may (`here`), or else
     /// somebody by hand, but for `about`.
-    fn who_does(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn who_does(
         &self,
+        view: &DivergenceView<'_>,
         both: &Both,
         change: Change,
         here: bool,
@@ -807,13 +830,13 @@ impl Engine {
         next: &mut Community,
         again: &mut Vec<Change>,
     ) -> Again {
-        let me = self.identity();
-        if here && self.takes(next, &change) {
+        let me = view.identity();
+        if here && self.takes(view, next, &change) {
             again.push(change);
             return Again::Here;
         }
         let theirs = both.theirs;
-        let time = self.now.max(theirs.head_time);
+        let time = view.now().max(theirs.head_time);
         if !here && theirs.takes_from(&me, &change, time) {
             return Again::You;
         }
@@ -827,7 +850,10 @@ impl Engine {
         let may = others
             .take(ASKED)
             .filter(|who| theirs.takes_from(who, &change, time));
-        let names: Vec<String> = may.take(NAMED).map(|who| self.name(both, who)).collect();
+        let names: Vec<String> = may
+            .take(NAMED)
+            .map(|who| self.name(view, both, who))
+            .collect();
         match names.is_empty() {
             true => Again::Nobody,
             false => Again::Ask(names),
@@ -835,13 +861,19 @@ impl Engine {
     }
 
     /// What somebody had done, by `by` where that is known.
-    fn text_of(&self, both: &Both, lack: &Lack, by: Option<PublicKey>) -> Said {
-        let by = by.map_or_else(|| "Somebody".to_owned(), |by| self.name(both, &by));
-        let whose = |key: &PublicKey| match self.name(both, key) {
+    pub(super) fn text_of(
+        &self,
+        view: &DivergenceView<'_>,
+        both: &Both,
+        lack: &Lack,
+        by: Option<PublicKey>,
+    ) -> Said {
+        let by = by.map_or_else(|| "Somebody".to_owned(), |by| self.name(view, both, &by));
+        let whose = |key: &PublicKey| match self.name(view, both, key) {
             you if you == "You" => ("You".to_owned(), "your"),
             name => (name, "their"),
         };
-        let person = |key: &PublicKey| match self.name(both, key).as_str() {
+        let person = |key: &PublicKey| match self.name(view, both, key).as_str() {
             "You" => "you".to_owned(),
             name => name.to_owned(),
         };
@@ -932,8 +964,10 @@ impl Engine {
     }
 
     /// What was done there by nobody who may, by what this device knows.
-    fn undue(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn undue(
         &self,
+        view: &DivergenceView<'_>,
         both: &Both,
         all: &[Stands],
         lost: &[Entry],
@@ -949,7 +983,7 @@ impl Engine {
                 let author = whose.entry(by.author);
                 let author = author.or_insert_with(|| {
                     let who = both.ours.first_known_as(&by.author, both.theirs);
-                    (who, self.unentitled(both, by, lost))
+                    (who, self.unentitled(view, both, by, lost))
                 });
                 &*author
             });
@@ -969,7 +1003,7 @@ impl Engine {
             let tried = act.filter(|_| !goes_on).and_then(|act| like.get(&act));
             let again = match tried {
                 Some((n, again)) if *n >= TRIED => again.clone(),
-                _ => self.undoes(both, what, next, found),
+                _ => self.undoes(view, both, what, next, found),
             };
             if let Some(act) = act {
                 let n = like.get(&act).map_or(0, |(n, _)| *n);
@@ -987,7 +1021,7 @@ impl Engine {
                 by: stands.by.map(|by| by.author),
                 weight: weight_of_undue(what),
                 known: about.is_some_and(|who| both.ours.knew_person(who, both.theirs)),
-                said: self.done(both, stands, by.map_or("somebody", |(_, by)| by)),
+                said: self.done(view, both, stands, by.map_or("somebody", |(_, by)| by)),
                 at: stands.by.map_or(0, |by| by.at),
                 is_in: matches!(what, Undue::Member(_) | Undue::Keys(_)),
                 undue: true,
@@ -997,8 +1031,9 @@ impl Engine {
     }
 
     /// Who undoes `what`; into `found` what this device does.
-    fn undoes(
+    pub(super) fn undoes(
         &self,
+        view: &DivergenceView<'_>,
         both: &Both,
         what: &Undue,
         next: &mut Community,
@@ -1015,16 +1050,24 @@ impl Engine {
             _ => None,
         };
         match both.onward.undo(what, next) {
-            Some(change) => self.who_does(both, change, !by_hand, about, next, &mut found.again),
+            Some(change) => {
+                self.who_does(view, both, change, !by_hand, about, next, &mut found.again)
+            }
             None if matches!(what, Undue::Owner | Undue::Hub) => Again::Nobody,
             None => Again::You,
         }
     }
 
     /// Whoever wrote something there, and why it isn't theirs to do.
-    fn unentitled(&self, both: &Both, by: By, lost: &[Entry]) -> String {
+    pub(super) fn unentitled(
+        &self,
+        view: &DivergenceView<'_>,
+        both: &Both,
+        by: By,
+        lost: &[Entry],
+    ) -> String {
         let key = by.author;
-        let name = self.name(both, &key);
+        let name = self.name(view, both, &key);
         if let Some(here) = both.ours.key_here(&key, both.theirs) {
             if here != key {
                 return match name == "You" {
@@ -1042,7 +1085,7 @@ impl Engine {
             };
         }
         let out = |what: Lacked| lost.iter().rfind(|entry| both.did(entry, &what));
-        let by_whom = |entry: &Entry| match self.name(both, &entry.author) {
+        let by_whom = |entry: &Entry| match self.name(view, both, &entry.author) {
             name if name == "You" => "you".to_owned(),
             name => name,
         };
@@ -1057,12 +1100,18 @@ impl Engine {
         }
     }
 
-    fn done(&self, both: &Both, stands: &Stands, by: &str) -> Said {
-        let person = |key: &PublicKey| match self.name(both, key).as_str() {
+    pub(super) fn done(
+        &self,
+        view: &DivergenceView<'_>,
+        both: &Both,
+        stands: &Stands,
+        by: &str,
+    ) -> Said {
+        let person = |key: &PublicKey| match self.name(view, both, key).as_str() {
             "You" => "you".to_owned(),
             name => name.to_owned(),
         };
-        let its = |key: &PublicKey| match self.name(both, key) {
+        let its = |key: &PublicKey| match self.name(view, both, key) {
             you if you == "You" => "your".to_owned(),
             name => format!("{name}'s"),
         };
@@ -1096,14 +1145,14 @@ impl Engine {
                     true => ", who is banned, got in",
                     false => " got in by a way that was closed",
                 };
-                own(self.name(both, who), did)
+                own(self.name(view, both, who), did)
             }
             Undue::Gone(who)
                 if stands
                     .by
                     .is_some_and(|by| both.same_person(&by.author, who)) =>
             {
-                let place = match self.name(both, who) == "You" {
+                let place = match self.name(view, both, who) == "You" {
                     true => "your",
                     false => "their",
                 };
@@ -1115,7 +1164,7 @@ impl Engine {
             Undue::TimedOut(who) => said("timed out ", person(who)),
             Undue::Approved(who) => said("approved ", person(who)),
             Undue::Keys(who) => {
-                let place = match self.name(both, who) == "You" {
+                let place = match self.name(view, both, who) == "You" {
                     true => "your",
                     false => "their",
                 };
@@ -1131,7 +1180,7 @@ impl Engine {
                 " own counts for them there",
             ),
             Undue::Owner => own(
-                self.name(both, &both.theirs.owner),
+                self.name(view, both, &both.theirs.owner),
                 " took over the community, though it isn't offered to them by what this device knows",
             ),
             Undue::Offered(to) => said("offered the community to ", person(to)),
@@ -1204,10 +1253,16 @@ impl Engine {
 
     /// What `entry`, which took nothing away, did. None where that has no
     /// short words.
-    fn did(&self, both: &Both, entry: &Entry, change: &Change) -> Option<String> {
+    pub(super) fn did(
+        &self,
+        view: &DivergenceView<'_>,
+        both: &Both,
+        entry: &Entry,
+        change: &Change,
+    ) -> Option<String> {
         let (at, here) = (&entry.at, both.here);
         let channel = |id: &Id| Some(here.channels.get(id)?.name.clone());
-        let person = |bytes: &[u8]| Some(self.name(both, &key(bytes)?));
+        let person = |bytes: &[u8]| Some(self.name(view, both, &key(bytes)?));
         let did = match change {
             _ if both.another_has_the_key(&entry.author) => {
                 "is somebody else by the server's state".to_owned()
@@ -1228,7 +1283,10 @@ impl Engine {
             Change::Unban(u) => format!("unbanned {}", person(&u.member)?),
             _ => return None,
         };
-        Some(first(&format!("{} {did}", self.name(both, &entry.author))))
+        Some(first(&format!(
+            "{} {did}",
+            self.name(view, both, &entry.author)
+        )))
     }
 }
 
@@ -1546,17 +1604,22 @@ impl Both<'_> {
 }
 
 #[cfg(test)]
-impl Engine {
+impl Divergence {
     /// The server's log is read from `after` on, `entries` all of it.
-    pub(crate) fn reads_on(&mut self, after: u64, entries: Vec<Signed>) {
+    pub(crate) fn reads_on(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        after: u64,
+        entries: Vec<Signed>,
+    ) {
         let at = usize::try_from(after).unwrap();
-        let base = Community::replay(&self.log[..=at]).unwrap();
-        let ours = self.community.clone().unwrap();
-        let mut onward = Box::new(Onward::new(base, ours, &self.log[at + 1..]));
+        let base = Community::replay(&host.log()[..=at]).unwrap();
+        let ours = host.community().cloned().unwrap();
+        let mut onward = Box::new(Onward::new(base, ours, &host.log()[at + 1..]));
         for entry in &entries {
             onward.take(entry).unwrap();
         }
-        self.parted(after, entries, onward);
+        self.parted(host, after, entries, onward);
     }
 }
 
@@ -1601,9 +1664,12 @@ mod tests {
 
         /// This device reads it; whether it follows it.
         fn is_read(&self, r: &mut Read) -> bool {
-            (r.e.restoring.parted, r.e.restoring.split) = (None, None);
+            (
+                r.e.divergence.restoring.parted,
+                r.e.divergence.restoring.split,
+            ) = (None, None);
             r.e.found_to_differ();
-            r.e.restoring.split = None;
+            r.e.divergence.restoring.split = None;
             r.e.reads_on(self.after, self.entries.clone());
             r.log().head_hash == self.state.head_hash
         }
@@ -1756,12 +1822,12 @@ mod tests {
                 assert_eq!(is.missing[0].again, Again::Here, "{case}");
                 assert!(asked(&r).is_empty(), "{case}");
                 assert!(goes_on(&mut r));
-                r.e.restoring.split = None;
+                r.e.divergence.restoring.split = None;
                 r.e.reads_on(there.after, there.entries.clone());
             }
             assert_eq!(r.log().head_hash, there.state.head_hash, "{case}");
             assert_eq!(asked(&r), Vec::from_iter(again), "{case}");
-            assert!(r.e.lost_before.is_empty(), "{case}");
+            assert!(r.e.divergence.lost_before.is_empty(), "{case}");
         }
     }
 
@@ -1912,7 +1978,7 @@ mod tests {
             let named = |r: &Read| lacks(r).missing.iter().map(|m| m.count).sum::<usize>();
             assert_eq!(named(&r), 2);
             assert!(goes_on(&mut r));
-            r.e.restoring.split = None;
+            r.e.divergence.restoring.split = None;
             match more {
                 // By when it is read, the role has that permission again.
                 true => there.write(&by, edits(others, B)),
@@ -1939,22 +2005,22 @@ mod tests {
         r.admit(&eve);
         r.write(&by, kick(eve.public()), None);
         r.e.found_to_differ();
-        assert!(r.e.restoring.split.is_some());
+        assert!(r.e.divergence.restoring.split.is_some());
         let looks = |r: &Read| {
             let is = r.e.went_on();
             is.is_none_or(|is| is.looking && !is.readable)
         };
         // Longer than the person is left without a word.
-        let later = r.e.now_ms + crate::split::LOOKS_MS;
+        let later = r.e.now_ms + crate::divergence::split::LOOKS_MS;
         r.e.tick(later);
         assert!(r.e.went_on().is_some() && looks(&r));
         assert!(!goes_on(&mut r));
         for _ in 0..3 {
             r.e.split_read(None);
-            assert!(r.e.restoring.split.is_none() && looks(&r));
+            assert!(r.e.divergence.restoring.split.is_none() && looks(&r));
             let at = r.e.restoring_wakeup().unwrap();
             r.e.tick(at);
-            assert!(r.e.restoring.split.is_some(), "asked again");
+            assert!(r.e.divergence.restoring.split.is_some(), "asked again");
         }
         // What can't be followed is another matter.
         r.e.cannot_read_split();
@@ -1999,7 +2065,7 @@ mod tests {
         assert_eq!(missing.text, "You removed Cara");
         assert!(missing.is_in && missing.again == Again::Here);
         assert!(goes_on(&mut r));
-        r.e.restoring.split = None;
+        r.e.divergence.restoring.split = None;
         r.e.reads_on(there.after, there.entries.clone());
         assert_eq!(asked(&r), [kick(new.public())]);
     }
@@ -2012,7 +2078,7 @@ mod tests {
         let told = is.missing.iter().filter(|m| m.undue);
         let told = told.map(|m| (m.text.clone(), m.again.clone())).collect();
         assert!(goes_on(r));
-        r.e.restoring.split = None;
+        r.e.divergence.restoring.split = None;
         r.e.reads_on(there.after, there.entries.clone());
         assert_eq!(r.log().head_hash, there.state.head_hash);
         (told, asked(r))
@@ -2410,7 +2476,7 @@ mod tests {
         assert!(r.e.go_on(&shown), "what they saw still holds");
         // As the server's log is read again.
         let follows = |r: &mut Read, there: &There| {
-            r.e.restoring.split = None;
+            r.e.divergence.restoring.split = None;
             r.e.reads_on(there.after, there.entries.clone());
             r.log().head_hash == there.state.head_hash
         };
@@ -2742,7 +2808,7 @@ mod tests {
             r.send_queued(head).is_some()
         };
         assert!(sends(&mut r));
-        r.e.restoring.split_looked = true;
+        r.e.divergence.restoring.split_looked = true;
         r.e.found_to_differ();
         assert!(!sends(&mut r));
         r.e.compare_heads(None);

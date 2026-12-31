@@ -18,11 +18,11 @@ mod breaks;
 mod call;
 mod called;
 pub use called::{Called, Last};
+mod divergence;
 mod group_names;
 use group_names::{GroupNames, RETRY_MAX_MS as NAMES_RETRY_MAX_MS};
 mod groups;
 mod history;
-mod lacking;
 mod leaving;
 mod lost;
 mod messages;
@@ -30,10 +30,7 @@ mod outbox;
 mod presence;
 mod requests;
 mod restore;
-mod restored;
 mod session;
-mod split;
-mod taken_over;
 mod telling;
 
 pub use call::keys::{EXPIRE_MS, LEFT_GRACE_MS, Person, Put, RENEW_MS, UNHEARD_MS};
@@ -51,22 +48,22 @@ use telling::Telling;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+pub use divergence::lacking::{Again, MissingChange, WentOn};
+pub use divergence::restored::Restored;
+use divergence::taken_over;
+pub use divergence::taken_over::{LeftOpen, StillThere, Takes, Taking, WayIn};
 pub use groups::opened::{HOLDS_OPENED, Opening};
 use groups::place::{AloneWith, Anew, Looked, OutAt, Outside, Restarts, Rounds, Seek, Started};
 pub use groups::place::{Awaits, Place};
-use groups::{apart, missing_keys, opened, told_keys};
+use groups::{apart, missing_keys, told_keys};
 use history::catch_up;
 pub use history::trust::{Away, InCharge};
-pub use lacking::{Again, MissingChange, WentOn};
 pub use messages::moderation::{Report, Reported};
 pub use moose_core::gossip::Trust;
 use requests::unanswered::Asked;
-pub use restored::Restored;
-use restored::Restoring;
-pub use taken_over::{LeftOpen, StillThere, Takes, Taking, WayIn};
 
 use moose_core::community::{
-    Community, Effect, EntryError, Given, Id, entry_hash, sign_entry, sign_entry_with,
+    Community, Effect, EntryError, Id, entry_hash, sign_entry, sign_entry_with,
 };
 use moose_core::deletion::{self, MAX_DELETIONS};
 use moose_core::identity::Document;
@@ -1914,6 +1911,8 @@ pub struct Engine {
     calls: call::Calls,
     /// Sign-in, the server and space followed, and replica/relay state.
     session: session::Session,
+    /// What to do when two records of the log disagree.
+    divergence: divergence::Divergence,
     /// The names keys held of those the log names.
     names_keys: NamesKeys,
     /// Keys offered (by an invite, a link or a message) that the log doesn't
@@ -2028,31 +2027,15 @@ pub struct Engine {
     channels: BTreeMap<Id, Channel>,
     /// Requests: ids, queue and rate, retries, and changes awaiting answers.
     requests: requests::Requests,
-    /// When a lost side the server doesn't take yet is offered to it again, and
-    /// whether the person knows.
-    carries_at: Option<u64>,
     /// When the person is told that what they wrote waits for the log to list
     /// this device; 0 once they were.
     unlisted_at: Option<u64>,
-    carries_later: bool,
     uploads: u64,
     /// Devices whose key package request found none, or none that can be
     /// used, with when (ms).
     unclaimable: BTreeMap<PublicKey, Unclaimable>,
-    /// How often this engine was told to read anew, never less than a time
-    /// in Unix seconds, so that none comes twice
-    /// ([`Engine::times_read_anew`]).
-    times_read_anew: u64,
-    /// What is still to be settled after failovers.
-    unsettled: taken_over::Unsettled,
-    /// Which stay at its hub this device is in (`pb::Stay::since`), once the
-    /// log said so.
-    stay: Option<u64>,
-    /// The deletions of members' own messages heard lately.
-    deleted_lately: VecDeque<pb::DeletedByAuthor>,
     /// The channel the person looks at ([`Engine::set_open_channel`]).
     open_channel: Option<Id>,
-    restoring: Restoring,
     /// The log held, its head, and trust in it: catch-up, attestations, away.
     history: history::History,
     /// The round trips the member devices shared, to place the hub by.
@@ -2060,34 +2043,12 @@ pub struct Engine {
     /// This device's texts hubs took lately, newest last, at most
     /// `SENT_KEPT`: sent again if a split drops them.
     sent: VecDeque<SentText>,
-    /// Those before, by number.
-    sent_before: Vec<pb::SentBefore>,
     groups: groups::Groups,
     statuses: Box<Statuses>,
     server_clock: ServerClock,
     /// The messages opened lately, by channel and body id, newest last, at
     /// most [`OPENED_KEPT`]: the ones whose ids a snapshot keeps.
     opened_recent: VecDeque<(Id, [u8; 32])>,
-    /// The entries of a side this log lost to a failover, still to be
-    /// carried over as `LostBranch` parts once the log is caught up; kept
-    /// until the log shows that they were.
-    lost_branch: Vec<Signed>,
-    /// The losing side as the hub offers it. It may be anything until the log
-    /// takes it, so nothing else goes by it, and no state keeps it: the hub
-    /// offers it again.
-    offered_branch: Vec<Signed>,
-    /// Those lost to a failover before the latest, or that can't be carried:
-    /// the removals in them are made again.
-    lost_before: Vec<Signed>,
-    /// Entries of a lost side another member brought, of which this member may
-    /// make again what no log takes over ([`taken_over::goes_by_hand`]).
-    lost_carried: Vec<Signed>,
-    /// What [`Community::given_before`] lists, once it was looked for in the log
-    /// as it goes on now.
-    given_before: Option<Vec<(Signed, Given)>>,
-    /// A side of a split the server said won, starting past this log's
-    /// head: settled once the log is caught up ([`Engine::give_way`]).
-    pending_side: Option<pb::Superseded>,
     /// Unix seconds, as last given: what is signed is dated by it, and what
     /// others dated held against it.
     now: u64,
@@ -2164,6 +2125,7 @@ impl Engine {
             device,
             calls: call::Calls::default(),
             session: session::Session::new(server_name, intent),
+            divergence: Default::default(),
             names_keys: NamesKeys::default(),
             names_keys_waiting: Vec::new(),
             names_keys_named: 0,
@@ -2216,17 +2178,10 @@ impl Engine {
             slots: BTreeMap::new(),
             channels: BTreeMap::new(),
             requests: Default::default(),
-            carries_at: None,
             unlisted_at: None,
-            carries_later: false,
             uploads: 0,
             unclaimable: BTreeMap::new(),
-            times_read_anew: 0,
-            unsettled: Default::default(),
-            deleted_lately: VecDeque::new(),
-            stay: None,
             open_channel: None,
-            restoring: Restoring::default(),
             history: Default::default(),
             measured: presence::Measured::default(),
             sent: VecDeque::new(),
@@ -2234,13 +2189,6 @@ impl Engine {
             statuses: Box::default(),
             server_clock: ServerClock::default(),
             opened_recent: VecDeque::new(),
-            lost_branch: Vec::new(),
-            offered_branch: Vec::new(),
-            lost_before: Vec::new(),
-            lost_carried: Vec::new(),
-            given_before: None,
-            sent_before: Vec::new(),
-            pending_side: None,
             now: 0,
             now_ms: 0,
             set_back_ms: 0,
@@ -3581,7 +3529,7 @@ impl Engine {
         self.names_key_looked = false;
         self.statuses.disconnected();
         self.calls_disconnected();
-        self.restoring.disconnected();
+        self.divergence_disconnected();
         for slot in self.slots.values_mut() {
             slot.no_welcome.clear();
             slot.early.clear();
@@ -3608,7 +3556,6 @@ impl Engine {
                 .retain(|o| matches!(o, Outgoing::Text(_) | Outgoing::Pins(_)));
             channel.groups.disconnected();
         }
-        self.unsettled.disconnected();
     }
 
     /// Queues `text` for `channel`; it is sealed and sent once the
@@ -4806,7 +4753,7 @@ impl Engine {
         let me = self.identity();
         let given = posts.len().min(WEBHOOK_POSTS_PAGE);
         self.posts_until = self.posts_until.max(self.now_ms) + given as u64 * POST_MS;
-        let since = self.stay.unwrap_or(0);
+        let since = self.stay_since().unwrap_or(0);
         let mut touched = BTreeSet::new();
         for post in posts.into_iter().take(given) {
             let Some(community) = &self.community else {
@@ -5100,7 +5047,7 @@ impl Engine {
             .into_iter()
             .chain(self.catch_up_wakeup())
             .chain(self.restoring_wakeup())
-            .chain(self.unsettled.wakeup())
+            .chain(self.divergence_wakeup())
             .chain(self.missing_keys_wakeup())
             .chain(self.told_keys_wakeup())
             .chain(self.names_ask.as_ref().and_then(lost::NamesAsk::wakeup))
@@ -5109,7 +5056,6 @@ impl Engine {
             .chain(self.calls_wakeup())
             .chain(self.group_names.retry_at())
             .chain(self.posts_at)
-            .chain(self.carries_at)
             .chain(self.unlisted_at.filter(|&at| at != 0))
             .chain(self.telling_wakeup())
             .chain(self.names_key_due_wakeup())
@@ -5147,13 +5093,7 @@ impl Engine {
         }
         self.telling_tick();
         self.settling_tick();
-        if self.carries_at.is_some_and(|at| at <= self.now_ms) {
-            self.carries_at = None;
-            if self.member() && !self.fetching_entries() {
-                self.carry_lost_branch();
-                self.submit_next();
-            }
-        }
+        self.divergence_tick(self.now_ms);
         if self
             .unlisted_at
             .is_some_and(|at| at != 0 && at <= self.now_ms)
@@ -7125,7 +7065,7 @@ impl Engine {
         if behind && self.group_names.pending().is_some() {
             return;
         }
-        if let Some(side) = self.pending_side.take()
+        if let Some(side) = self.take_pending_side()
             && self.give_way(side)
         {
             return;
@@ -7139,351 +7079,6 @@ impl Engine {
         self.fetched_for_catch_up();
     }
 
-    /// Gives way to `side`, the side of a split of this conversation's log
-    /// that its server says won against the copy this engine follows, by
-    /// the rule a failover settles splits by (the server stored it, and
-    /// refuses writes), once the same rule picks it against this log too:
-    /// this engine is rebuilt on the log up to the entry the side split
-    /// at followed by the side's entries, then follows the hub that log
-    /// names, raising [`Event::Superseded`]. Its own texts that copy took
-    /// after the side's `messages_after` are sent again; where the side
-    /// starts with a failover, the entries this log took after the split
-    /// are carried over once caught up ([`Engine::carry_lost_branch`]).
-    /// A log that doesn't reach the split yet settles it once caught up.
-    /// False, changing nothing, where the side doesn't follow on from
-    /// this log, this log holds it already, or the rule keeps this log's
-    /// side.
-    ///
-    /// A side the old hub won by refusing a failover (`side.refused`) is
-    /// given way to whatever the rule picks, but only where this log holds
-    /// that failover right after the split and the failover named this
-    /// engine's hub: so only the failover's own server, which could refuse
-    /// this log's writes anyway, undoes it, and only back to the hub the
-    /// log named before it.
-    pub(crate) fn give_way(&mut self, side: pb::Superseded) -> bool {
-        self.goes_over_to(side, None)
-    }
-
-    /// The person goes on with the hub's own log, `side` from where it parts
-    /// from this one, though no rule says that it counts.
-    pub(crate) fn go_on_with(&mut self, side: pb::Superseded, chosen: lacking::Chosen) -> bool {
-        self.goes_over_to(side, Some(chosen))
-    }
-
-    fn goes_over_to(&mut self, side: pb::Superseded, chosen: Option<lacking::Chosen>) -> bool {
-        let Some(from) = side.refused.as_ref().or(side.entries.first()) else {
-            return false;
-        };
-        let Some((base, reaches, previous_hash)) = decode_entry(from).and_then(|e| {
-            let (base, reaches) = split_at::<usize>(e.sequence, side.refused.is_some())?;
-            Some((base, reaches, e.previous_hash))
-        }) else {
-            return false;
-        };
-        if self.log.len() <= reaches {
-            // Settled once the log reaches the split.
-            self.pending_side = Some(side);
-            return false;
-        }
-        if entry_hash(&self.log[base]).as_slice() != previous_hash.as_slice() {
-            return false;
-        }
-        let lost: Vec<Signed> = self.log.iter().skip(base + 1).cloned().collect();
-        if let Some(first) = side.entries.first()
-            && lost.first().map(entry_hash) == Some(entry_hash(first))
-        {
-            return false;
-        }
-        let Ok(at_fork) = Community::replay(&self.log[..=base]) else {
-            return false;
-        };
-        match &side.refused {
-            Some(refused) => {
-                if lost.first().map(entry_hash) != Some(entry_hash(refused))
-                    || !self.failover_to_hub(refused)
-                {
-                    return false;
-                }
-            }
-            None => {
-                if !lost.is_empty()
-                    && chosen.is_none()
-                    && moose_core::community::winning_side(&at_fork, &lost, &side.entries)
-                        != Some(moose_core::community::Side::Theirs)
-                {
-                    return false;
-                }
-            }
-        }
-        let mut rebuilt = at_fork;
-        if side.entries.iter().any(|e| rebuilt.apply(e).is_err()) {
-            return false;
-        }
-        // The hub the rebuilt log names; one that names none is on the
-        // server it was founded on, which no entry names: the server the
-        // lost failover left (its signer's own report names it), else the
-        // one this engine treats as its hub.
-        let (to_domain, to_space) = match rebuilt.hub {
-            Some(hub) => (hub.domain.to_string(), hub.space),
-            None if chosen.is_some() => (self.hub_name().to_owned(), self.hub_space()),
-            None => match lost.first().and_then(left_by_failover) {
-                Some(domain) => (domain, side.space),
-                None if lost.is_empty() => (self.hub_name().to_owned(), self.hub_space()),
-                None => return false,
-            },
-        };
-        let Ok(mut state) = pb::ClientState::decode(self.snapshot().as_slice()) else {
-            return false;
-        };
-        state.log.truncate(base + 1);
-        state.changes_landed.retain(|&at| at <= base as u64);
-        // What the winning side holds is new here.
-        opened::on_another_side(&mut state, base as u64);
-        state.log.extend(side.entries.iter().cloned());
-        if !lost.is_empty() {
-            state.replay_from = state.replay_from.min(base as u64);
-            if state.names_at > base as u64 {
-                state.names_at = 0;
-                state.names.clear();
-            }
-        }
-        // Nor do the losing side's commits say anything of the hub's groups.
-        state.groups_left.clear();
-        state.space = to_space;
-        let Ok(mut next) = Self::restore(&state.encode_to_vec(), &to_domain) else {
-            return false;
-        };
-        next.set_time(self.clock_ms());
-        // One failover's log says nothing of what was lost to one before.
-        let before = std::mem::take(&mut next.lost_branch);
-        next.lost_before.extend(before);
-        if side.refused.is_none() && side.entries.first().is_some_and(is_failover) {
-            let by_hand = lost.iter().filter(|e| taken_over::goes_by_hand(e));
-            next.lost_before.extend(by_hand.cloned());
-            next.lost_branch.clone_from(&lost);
-        } else if chosen.is_none() {
-            // This device's failover, which was refused, isn't made again.
-            let from = 1;
-            next.lost_before.extend(lost.iter().skip(from).cloned());
-        }
-        // A group that went on on the losing side can't follow the winner's.
-        let slots = next.slots.iter();
-        let split = slots.filter_map(|(&slot, s)| {
-            let head = s.group.as_ref()?.head()?;
-            (head.sequence > base as u64).then_some(slot)
-        });
-        for slot in split.collect::<Vec<_>>() {
-            if let Some(group) = next.slots.get_mut(&slot).and_then(|s| s.group.as_mut()) {
-                group.doubt_keys();
-            }
-            let _ = next.let_go(slot);
-        }
-        // The texts the losing copy took after the split are gone with it;
-        // their files too, so they go again as text alone.
-        next.set_fetching_entries(false);
-        next.keep_what_the_app_set(self);
-        next.gave_way(&self.here(), &self.moves(), base as u64 + 1, &lost);
-        let mut events = std::mem::take(&mut self.events);
-        events.append(&mut next.events);
-        events.push(Event::Superseded {
-            domain: to_domain,
-            space: to_space,
-        });
-        next.events = events;
-        let chosen = chosen.unwrap_or_default();
-        for again in chosen.again {
-            let mut again = next.made_now(again);
-            // Of the whole log, which `next` reads on in once it has the
-            // groups' names.
-            if let Some(made) = &mut again.made {
-                (made.on, made.hash) = (rebuilt.head_sequence, rebuilt.head_hash);
-            }
-            next.changes_mut().push_back(again);
-        }
-        for message in chosen.left {
-            next.events.push(Event::ChangeLost { message });
-        }
-        next.keep(Keep::State);
-        *self = next;
-        true
-    }
-
-    /// What the app sets once, as it starts an engine, and no snapshot holds,
-    /// goes on as `before` had it.
-    fn keep_what_the_app_set(&mut self, before: &mut Self) {
-        self.profile_key = std::mem::take(&mut before.profile_key);
-        self.own_profile = std::mem::take(&mut before.own_profile);
-        self.own_former = std::mem::take(&mut before.own_former);
-        self.behind = std::mem::take(&mut before.behind);
-        self.binds_refused = before.binds_refused;
-        self.lost_bindings = std::mem::take(&mut before.lost_bindings);
-        let bound = before.community.as_ref().map(|c| c.bound.clone());
-        self.all_bound_now(&bound.unwrap_or_default());
-        let relays = before.relays_posts();
-        self.set_relays(relays);
-        self.open_channel = before.open_channel;
-        self.outbox.goes_on_as(&mut before.outbox);
-        self.history.goes_on_as(&before.history);
-        self.statuses.goes_on_as(&before.statuses);
-    }
-
-    /// Whether `entry` is a failover that moved this conversation to the
-    /// hub this engine follows.
-    fn failover_to_hub(&self, entry: &Signed) -> bool {
-        let Some(Change::HubMove(m)) = decode_entry(entry).and_then(|e| e.change) else {
-            return false;
-        };
-        m.reason == pb::MoveReason::Failover as i32
-            && m.space == self.hub_space()
-            && moose_core::address::Host::parse(&m.to_domain)
-                .is_ok_and(|to| to.to_string() == self.hub_name())
-    }
-
-    /// Carries the entries of the side this log lost to a failover over as
-    /// `LostBranch` parts, each following on from the last, so what they
-    /// took away (members removed, permissions taken) holds here too.
-    /// Carried only as far as the log as it is takes them: another member
-    /// may have carried them, or their start, already.
-    fn carry_lost_branch(&mut self) {
-        if self.is_reading() || self.carries_at.is_some() {
-            return;
-        }
-        if self.lost_branch.is_empty() {
-            return self.carry_offered_branch();
-        }
-        let Some(c) = &self.community else {
-            return;
-        };
-        let Some(base) = c.failover_base.as_deref() else {
-            return;
-        };
-        // Lost to a failover before the latest, whose log no entry carries.
-        let first = self.lost_branch.first().and_then(decode_entry);
-        let fits = first.is_some_and(|e| {
-            let next = e.sequence == base.head_sequence + 1;
-            e.sequence > base.head_sequence
-                && (!next || e.previous_hash.as_slice() == base.head_hash.as_slice())
-        });
-        if !fits {
-            return self.lost_before.append(&mut self.lost_branch);
-        }
-        let lost = c.left_to_carry(&self.lost_branch).to_vec();
-        if self.carries_already() {
-            return;
-        }
-        let carries = self.carry(&lost);
-        // What no part takes is made again by hand. The rest is kept until all
-        // of it is here: should the log lose track of where a part ended, it
-        // goes from the split again.
-        if carries == 0 {
-            self.lost_branch.clear();
-        }
-        let taken = self.lost_branch.len().saturating_sub(lost.len() - carries);
-        self.lost_branch.truncate(taken);
-        self.lost_before.extend_from_slice(&lost[carries..]);
-        self.keep(Keep::State);
-    }
-
-    /// The hub takes nothing of `lost` for good: what this device's log held
-    /// of it is made again or told like all that no entry carries. Told
-    /// `why` where that is anything.
-    fn carries_never(&mut self, why: String) {
-        self.set_retried(false);
-        self.changes_mut()
-            .retain(|a| !matches!(a.change, Change::LostBranch(_)));
-        self.offered_branch.clear();
-        if !self.lost_branch.is_empty() {
-            self.fail(None, why);
-            self.lost_before.append(&mut self.lost_branch);
-            self.keep(Keep::State);
-            self.make_lost_changes_again();
-        }
-        self.submit_next();
-    }
-
-    /// The same for what the hub offers.
-    fn carry_offered_branch(&mut self) {
-        let offered = std::mem::take(&mut self.offered_branch);
-        let Some(c) = self.community.as_ref().filter(|_| !offered.is_empty()) else {
-            return;
-        };
-        if self.carries_already() {
-            return;
-        }
-        let rest = c.left_to_carry(&offered).to_vec();
-        self.carry(&rest);
-    }
-
-    /// The server takes `lost` only later, as it is dated ahead where it says
-    /// `why`: that is told once where it is this device's own, and offered
-    /// again then. Other changes go on meanwhile.
-    fn carries_later(&mut self, lost: pb::LostBranch, why: Option<String>) {
-        self.set_retried(false);
-        let wait = match why {
-            Some(_) => CARRIES_AGAIN_MS,
-            None => CARRIES_AGAIN_MS / 60,
-        };
-        if let Some(why) = why.filter(|_| !self.lost_branch.is_empty())
-            && !std::mem::replace(&mut self.carries_later, true)
-        {
-            self.fail(None, why);
-        }
-        // Its later parts follow on from it.
-        self.changes_mut()
-            .retain(|a| !matches!(a.change, Change::LostBranch(_)));
-        if self.lost_branch.is_empty() {
-            self.offered_branch = lost.entries;
-        }
-        self.carries_at = Some(self.now_ms + wait);
-        self.submit_next();
-    }
-
-    fn carries_already(&self) -> bool {
-        let asked = self.changes().iter().chain(self.submitted());
-        { asked }.any(|a| matches!(a.change, Change::LostBranch(_)))
-    }
-
-    /// Queues `lost` in parts, and says how many entries of it the log takes.
-    fn carry(&mut self, lost: &[Signed]) -> usize {
-        let Some(mut c) = self.community.clone() else {
-            return 0;
-        };
-        let mut parts: Vec<Vec<Signed>> = vec![Vec::new()];
-        let mut size = 0;
-        for entry in lost {
-            let n = entry.encoded_len();
-            if n > LOST_ENTRY_BYTES {
-                // Past what one part carries: the rest no longer follows on.
-                break;
-            }
-            if size > 0 && size + n > LOST_PART_BYTES {
-                parts.push(Vec::new());
-                size = 0;
-            }
-            size += n;
-            let part = parts.last_mut().expect("one part at least");
-            part.push(entry.clone());
-        }
-        let mut carries = 0;
-        for entries in parts.into_iter().filter(|p| !p.is_empty()) {
-            let n = entries.len();
-            let change = Change::LostBranch(pb::LostBranch { entries });
-            let entry = sign_entry(
-                &self.keys.identity,
-                c.head_sequence + 1,
-                Some(c.head_hash),
-                self.next_time(&c),
-                change.clone(),
-            );
-            if c.apply(&entry).is_err() {
-                break;
-            }
-            carries += n;
-            self.changes_mut().push_back(change.into());
-        }
-        carries
-    }
-
     /// Notes what this device sent, now stored as message `id`: sent again if
     /// a failover drops it.
     fn note_sent(&mut self, channel: Id, id: u64, text: &Queued) {
@@ -7493,7 +7088,7 @@ impl Engine {
     /// The same, taken by a server at `taken_at`.
     fn note_sent_at(&mut self, channel: Id, id: u64, text: &Queued, taken_at: u64) {
         let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
-        let since = self.stay.unwrap_or(0);
+        let since = self.stay_since().unwrap_or(0);
         let noted = |t: &SentText| (t.channel, t.id, t.since) == (channel, id, since);
         if self.sent.iter().any(noted) {
             return;
@@ -7519,14 +7114,6 @@ impl Engine {
             earlier: Vec::new(),
             unread: false,
         });
-    }
-
-    /// Takes the losing side of this conversation's latest failover's
-    /// split, as the hub offers it while some of it is yet to be carried
-    /// ([`Engine::carry_lost_branch`] carries it as far as the log takes
-    /// it), after a side of its own that this device holds.
-    fn offered_lost_branch(&mut self, side: pb::LostBranch) {
-        self.offered_branch = side.entries;
     }
 
     /// The log reaches the server's head: list this device if the log
@@ -10564,7 +10151,8 @@ impl Engine {
         let standing = slot.and_then(|s| self.slots.get(&s));
         let again = standing.is_some_and(|s| s.again);
         let may_fork = slot.is_some_and(|s| self.stood_before_a_failover(s));
-        let stay = self.stay.unwrap_or(0);
+        let stay = self.stay_since().unwrap_or(0);
+        let me = self.identity();
         let group = standing
             .filter(|s| !s.unordered)
             .and_then(|s| s.group.as_ref())
@@ -10662,8 +10250,8 @@ impl Engine {
                 if m.control {
                     ch.groups.stays_row_came(m.id);
                 }
-                self.unsettled
-                    .read(&m, Some(&opened), &self.keys.identity.public(), &self.log);
+                self.divergence
+                    .read_unsettled(&m, Some(&opened), &me, &self.log);
                 if m.deletion && ch.deletions_caught_up {
                     ch.heard_deletions = ch.heard_deletions.max(Some(m.id));
                 }
@@ -10883,7 +10471,7 @@ impl Engine {
         for ids in opens.chunks(MAX_PINS) {
             self.load_messages(channel, ids.to_vec());
         }
-        self.unsettled.keys_came(channel);
+        self.divergence.unsettled_keys_came(channel);
         self.ask_newest(channel);
         // Pin lists and deletions sealed before this device's keys open now
         // too.
@@ -11026,7 +10614,7 @@ impl Engine {
     }
 
     fn read_page(&mut self, channel: Id, messages: Vec<pb::StoredMessage>) -> PageRead {
-        let stay = self.stay.unwrap_or(0);
+        let stay = self.stay_since().unwrap_or(0);
         let slot = self.slot_of(channel);
         let Some(group) = slot
             .and_then(|slot| self.slots.get_mut(&slot))
@@ -11098,7 +10686,7 @@ impl Engine {
                 continue;
             }
             if !apart::is_of_some_key(&m) {
-                self.unsettled.read(&m, None, &own, &self.log);
+                self.divergence.read_unsettled(&m, None, &own, &self.log);
                 if !m.control {
                     unopened = true;
                     shown += 1;
@@ -11106,7 +10694,7 @@ impl Engine {
                 continue;
             }
             if m.control {
-                self.unsettled.read(&m, None, &own, &self.log);
+                self.divergence.read_unsettled(&m, None, &own, &self.log);
                 // A request made while no reader was online waits here
                 // for one to come.
                 if let Ok(o) = group.open(&m.envelope)
@@ -11184,7 +10772,7 @@ impl Engine {
                 }
                 Ok(o) => o,
                 Err(EncryptionError::NoEpochKey(epoch)) => {
-                    self.unsettled.read(&m, None, &own, &self.log);
+                    self.divergence.read_unsettled(&m, None, &own, &self.log);
                     if group
                         .keys_unbroken_since(channel)
                         .is_none_or(|oldest| epoch < oldest)
@@ -11199,7 +10787,7 @@ impl Engine {
                     continue;
                 }
                 Err(EncryptionError::BadMessage) => {
-                    self.unsettled.read(&m, None, &own, &self.log);
+                    self.divergence.read_unsettled(&m, None, &own, &self.log);
                     if now_epoch.is_some_and(|now| m.epoch < now)
                         && may_lack_key(group, channel, &m)
                     {
@@ -11217,7 +10805,7 @@ impl Engine {
                     continue;
                 }
                 Err(_) => {
-                    self.unsettled.read(&m, None, &own, &self.log);
+                    self.divergence.read_unsettled(&m, None, &own, &self.log);
                     unopened = true;
                     shown += 1;
                     continue;
@@ -11225,7 +10813,8 @@ impl Engine {
             };
             ch.seen.insert(m.id);
             ch.groups.missing_opened(m.id, self.now_ms);
-            self.unsettled.read(&m, Some(&o), &own, &self.log);
+            self.divergence
+                .read_unsettled(&m, Some(&o), &own, &self.log);
             let opening = FirstOpening::of(&o, m.id, stay);
             if !first_opening(ch, &mut self.opened_recent, channel, o.body_id, opening) {
                 continue;
@@ -13635,7 +13224,7 @@ mod tests {
         );
         assert_eq!((e.server_name(), e.space()), ("chat.example", 3));
         assert_eq!(e.log, vec![found, accepted]);
-        assert!(e.lost_branch.is_empty());
+        assert!(e.lost_branch().is_empty());
     }
 
     fn given_back(events: Vec<Event>) -> Vec<String> {
@@ -13733,7 +13322,7 @@ mod tests {
         }));
         assert_eq!((e.server_name(), e.space()), ("b.example", 7));
         assert_eq!(e.log, vec![found, moved]);
-        assert_eq!(e.lost_branch, vec![lost]);
+        assert_eq!(e.lost_branch().to_vec(), vec![lost]);
         // The channel went with the log, so the person gets the text back.
         e.set_signed_in(true);
         e.set_member(true);
@@ -13880,7 +13469,7 @@ mod tests {
         }));
         assert_eq!((e.server_name(), e.space()), ("a.example", 3));
         assert_eq!(e.log, vec![found.clone()]);
-        assert!(e.lost_branch.is_empty());
+        assert!(e.lost_branch().is_empty());
         // The channel went with the log, so the person gets the text back.
         e.set_signed_in(true);
         e.set_member(true);

@@ -153,7 +153,7 @@ impl<'a> SessionHost<'a> {
     }
 
     pub(super) fn unsettled_hub_says(&mut self, takeovers: &[pb::Takeover]) {
-        self.0.unsettled.hub_says(takeovers);
+        self.0.hub_says_unsettled(takeovers);
     }
 
     pub(super) fn has_lacks(&mut self, state: &mut Session, slot: Id) -> bool {
@@ -201,7 +201,7 @@ impl<'a> SessionHost<'a> {
     }
 
     pub(super) fn set_replaced(&mut self, replaced: bool) {
-        self.0.restoring.replaced = replaced;
+        self.0.set_restoring_replaced(replaced);
     }
 
     pub(super) fn clear_offered(&mut self, state: &mut Session) {

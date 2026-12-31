@@ -42,10 +42,12 @@ use moose_proto::v1::{
     Stay, client_frame::Request, community_entry::Change,
 };
 
+use super::Divergence;
+use super::host::{DivergenceHost, DivergenceView};
 use crate::messages::own_changes::says_the_same;
 use crate::{
-    BACK_PAGE, Engine, Event, Keep, MAX_PINS, Outgoing, Pending, Queued, SentText, Signing,
-    ThreadRef, decode_entry, requests::unanswered::Asked, rich,
+    BACK_PAGE, Event, Keep, MAX_PINS, Outgoing, Pending, Queued, SentText, Signing, ThreadRef,
+    decode_entry, requests::unanswered::Asked, rich,
 };
 
 /// What this device sent longer ago is given back to the person rather than
@@ -260,7 +262,7 @@ pub struct StillThere {
     pub by: Option<PublicKey>,
 }
 
-struct LeftHub {
+pub(crate) struct LeftHub {
     stay: Stay,
     way: Left,
     /// The newest message shown to have been copied from there.
@@ -278,7 +280,7 @@ struct LeftHub {
 /// How a conversation left a hub: the failover's sequence, and when it was
 /// signed.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Left {
+pub(crate) struct Left {
     from: u64,
     signed_at: u64,
 }
@@ -290,7 +292,7 @@ pub(crate) struct Move {
     pub(crate) signed_at: u64,
 }
 
-enum Settling {
+pub(crate) enum Settling {
     Unread(Box<Reading>),
     /// The app was told how far, and hasn't said yet that it kept what
     /// follows.
@@ -299,7 +301,7 @@ enum Settling {
 
 /// What the hub that counts now has in a channel, as far as it was looked at.
 #[derive(Default)]
-struct Reading {
+pub(crate) struct Reading {
     /// The newest number known here as the hub before was left.
     newest: u64,
     /// The channel's newest page was read on this connection, and was all.
@@ -314,7 +316,7 @@ struct Reading {
     backs: BTreeMap<Ask, Back>,
 }
 
-struct Row {
+pub(crate) struct Row {
     /// Its ref and hash; None where it can't be opened.
     opened: Option<([u8; 16], [u8; 32])>,
     /// For each way a hub in question was left: whether it was there before.
@@ -339,7 +341,7 @@ pub(crate) enum Ask {
 }
 
 #[derive(Default)]
-struct Back {
+pub(crate) struct Back {
     before: u64,
     pages: u32,
     over: bool,
@@ -349,7 +351,7 @@ struct Back {
 
 /// How a message is named besides its number.
 #[derive(Clone, Copy)]
-enum Name {
+pub(crate) enum Name {
     Ref([u8; 16]),
     Hash([u8; 32]),
 }
@@ -359,7 +361,7 @@ pub(crate) type Named = ([u8; 16], String);
 
 /// What a number given by a hub before names at the one that counts now.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Place {
+pub(crate) enum Place {
     /// The same message, or one deleted since.
     Stands,
     /// Another one, or none.
@@ -369,7 +371,7 @@ enum Place {
 }
 
 /// Whether what names other messages goes to the hub that counts now.
-enum Goes {
+pub(crate) enum Goes {
     Yes,
     /// There is nothing left for it to do; for a change, the hub has as much
     /// under this number, which the next one may lack again.
@@ -380,7 +382,7 @@ enum Goes {
 
 /// What the person is told of once for a channel, whatever it was of.
 #[derive(Default)]
-struct Told {
+pub(crate) struct Told {
     /// A reply goes without the message it answers.
     quote: bool,
     /// A reaction doesn't go again.
@@ -388,7 +390,7 @@ struct Told {
 }
 
 /// A text of this device that the hub lacks, or may lack.
-struct Dropped {
+pub(crate) struct Dropped {
     text: SentText,
     /// The hub it was sent to, in [`Unsettled::left`].
     hub: usize,
@@ -399,7 +401,7 @@ struct Dropped {
 }
 
 /// A number that a moderator deleted a message by.
-struct Deleted {
+pub(crate) struct Deleted {
     id: u64,
     stay: Stay,
     /// The log sequence it was before.
@@ -974,7 +976,7 @@ pub(crate) fn only_closes(s: &pb::SetCommunity) -> bool {
 }
 
 /// What becomes of a lost change.
-enum Again {
+pub(crate) enum Again {
     Over,
     Make(Change),
     /// Until it is known what was written there.
@@ -1318,12 +1320,12 @@ fn trim_gone(all: &mut Vec<Gone>, me: &PublicKey) {
     }
 }
 
-impl Engine {
+impl Divergence {
     // -- Which hub, and how it was left ---------------------------------------
 
     /// The moves the log holds, oldest first.
-    pub(crate) fn moves(&self) -> Vec<Move> {
-        let moves = self.log.iter().filter_map(|signed| {
+    pub(crate) fn moves(&self, view: &DivergenceView<'_>) -> Vec<Move> {
+        let moves = view.log().iter().filter_map(|signed| {
             let e = decode_entry(signed)?;
             let Some(Change::HubMove(m)) = e.change else {
                 return None;
@@ -1343,14 +1345,14 @@ impl Engine {
     }
 
     /// The log's failovers, by their sequence.
-    fn failovers(&self) -> Vec<u64> {
-        let moves = self.moves().into_iter();
+    pub(super) fn failovers(&self, view: &DivergenceView<'_>) -> Vec<u64> {
+        let moves = self.moves(view).into_iter();
         moves.filter(|m| m.failover).map(|m| m.to.since).collect()
     }
 
     /// The stay the log ends in.
-    pub(crate) fn log_stay(&self) -> Stay {
-        let c = self.community.as_ref();
+    pub(crate) fn log_stay(&self, view: &DivergenceView<'_>) -> Stay {
+        let c = view.community_field().as_ref();
         let last = c.and_then(|c| Some((c.hub.as_ref()?, c.hub_moved_at?)));
         last.map_or_else(Stay::default, |(hub, since)| Stay {
             hub: hub.domain.to_string(),
@@ -1361,45 +1363,56 @@ impl Engine {
 
     /// The stay this device is in: what it hears and says now goes by its
     /// numbers.
-    pub(crate) fn here(&self) -> Stay {
+    pub(crate) fn here(&self, view: &DivergenceView<'_>) -> Stay {
         match self.stay.unwrap_or(0) {
             // Where it was founded no entry names.
             0 => Stay::default(),
             since => Stay {
-                hub: moose_core::address::Host::parse(self.hub_name())
-                    .map_or_else(|_| self.hub_name().to_owned(), |hub| hub.to_string()),
-                space: self.hub_space(),
+                hub: moose_core::address::Host::parse(view.hub_name())
+                    .map_or_else(|_| view.hub_name().to_owned(), |hub| hub.to_string()),
+                space: view.hub_space(),
                 since,
             },
         }
     }
 
     /// This engine goes from the stay `from` to the one its log ends in.
-    pub(crate) fn moved_from(&mut self, from: &Stay) {
-        self.sealing_moved();
-        self.stay = Some(self.log_stay().since);
-        let moves = self.moves();
-        self.follow_numbers(&moves);
+    pub(crate) fn moved_from(&mut self, host: &mut DivergenceHost<'_>, from: &Stay) {
+        host.sealing_moved(self);
+        self.stay = Some(self.log_stay(&host.view()).since);
+        let moves = self.moves(&host.view());
+        self.follow_numbers(host, &moves);
         if let Some((stay, Some(way))) = follow(&moves, from) {
-            self.leave_hub(stay, way, None);
-            self.read_anew();
+            self.leave_hub(host, stay, way, None);
+            self.read_anew(host);
         }
     }
 
     /// This engine, rebuilt on the side of a split that won, goes from the
     /// stay `from` to the one that side ends in. `lost` is what its log lost,
     /// from entry `split` on, and `before` the moves it held.
-    pub(crate) fn gave_way(&mut self, from: &Stay, before: &[Move], split: u64, lost: &[Signed]) {
-        self.sealing_moved();
-        self.stay = Some(self.log_stay().since);
-        for o in self.channels.values_mut().flat_map(|ch| &mut ch.outbox) {
+    pub(crate) fn gave_way(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        from: &Stay,
+        before: &[Move],
+        split: u64,
+        lost: &[Signed],
+    ) {
+        host.sealing_moved(self);
+        self.stay = Some(self.log_stay(&host.view()).since);
+        for o in host
+            .channels_mut()
+            .values_mut()
+            .flat_map(|ch| &mut ch.outbox)
+        {
             if let Outgoing::Text(text) = o {
                 text.tried_at = text.tried_at.min(split.saturating_sub(1));
             }
         }
         // What the lost side's hubs had copied goes by its own failovers.
         let gone: Vec<&Move> = before.iter().filter(|m| m.to.since >= split).collect();
-        let moves = self.moves();
+        let moves = self.moves(&host.view());
         let off = |stay: &Stay| stay.since >= split && follow(&moves, stay).is_none();
         let had = |stay: &Stay| {
             let to_it = gone.iter().filter(|m| m.failover);
@@ -1432,19 +1445,19 @@ impl Engine {
             l.way = ended.unwrap_or(l.way);
             ended.is_some()
         });
-        self.follow_numbers(&moves);
+        self.follow_numbers(host, &moves);
         if let Some(way) = way.filter(|_| off(from)) {
-            self.leave_hub(from.clone(), way, Some(had));
+            self.leave_hub(host, from.clone(), way, Some(had));
         }
         for stay in [from, &stay_at(before, split)] {
             if let Some((stay, Some(way))) = follow(&moves, stay) {
-                self.leave_hub(stay, way, None);
+                self.leave_hub(host, stay, way, None);
             }
         }
-        self.note_lost_deletions(lost, before, true);
+        self.note_lost_deletions(host, lost, before, true);
         // What was opened there no number names from here on.
-        for opening in self
-            .channels
+        for opening in host
+            .channels_mut()
             .values_mut()
             .flat_map(|c| c.opened.values_mut())
         {
@@ -1454,15 +1467,15 @@ impl Engine {
                 opening.last = opening.since;
             }
         }
-        self.read_anew();
+        self.read_anew(host);
     }
 
     /// What was given a number in a stay before goes by the same one where a
     /// move took everything along.
-    fn follow_numbers(&mut self, moves: &[Move]) {
-        let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
-        let here = self.here();
-        for t in &mut self.sent {
+    pub(super) fn follow_numbers(&mut self, host: &mut DivergenceHost<'_>, moves: &[Move]) {
+        let (hub, space) = (host.hub_name().to_owned(), host.hub_space());
+        let here = self.here(&host.view());
+        for t in host.sent_mut() {
             if let Some((stay, _)) = follow(moves, &t.stay())
                 && stay.since != t.since
             {
@@ -1479,8 +1492,8 @@ impl Engine {
             all.filter_map(|stay| Some((stay.since, follow(moves, &stay)?.0.since)))
                 .collect()
         };
-        for opening in self
-            .channels
+        for opening in host
+            .channels_mut()
             .values_mut()
             .flat_map(|c| c.opened.values_mut())
         {
@@ -1503,12 +1516,18 @@ impl Engine {
     /// The conversation left `stay` by `way`, on a side that lost (`void`) or
     /// by a failover: the record of what is to be settled begins, or goes on.
     /// What waits names messages by the numbers of the hub left last.
-    fn leave_hub(&mut self, stay: Stay, way: Left, void: Option<Option<u64>>) {
+    pub(super) fn leave_hub(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        stay: Stay,
+        way: Left,
+        void: Option<Option<u64>>,
+    ) {
         let known: BTreeSet<[u8; 16]> = {
             let left = self.unsettled.left.iter();
             left.flat_map(|l| l.waiting.iter().copied()).collect()
         };
-        let queued = self.channels.values().flat_map(|ch| &ch.outbox);
+        let queued = host.channels().values().flat_map(|ch| &ch.outbox);
         let queued = queued.filter_map(|o| match o {
             Outgoing::Text(t) if !known.contains(&t.send_id) => Some(t.send_id),
             _ => None,
@@ -1525,8 +1544,8 @@ impl Engine {
                 waiting,
             }),
         }
-        let deletions = self.take_waiting_deletions(None);
-        self.deletions_wait(deletions, &stay);
+        let deletions = host.take_waiting_deletions(None);
+        self.deletions_wait(host, deletions, &stay);
         // Hidden by the numbers of that hub.
         let (hidden, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unsettled.gone)
             .into_iter()
@@ -1535,7 +1554,7 @@ impl Engine {
         let hidden = hidden.into_iter().map(|g| Gone { again: false, ..g });
         self.unsettled.to_delete.extend(hidden);
         let mut pins = Vec::new();
-        for (&channel, ch) in &mut self.channels {
+        for (&channel, ch) in host.channels_mut() {
             let all = ch.outbox.len();
             ch.outbox.retain(|o| !matches!(o, Outgoing::Pins(_)));
             if ch.outbox.len() < all {
@@ -1543,20 +1562,25 @@ impl Engine {
             }
         }
         for channel in pins {
-            self.tell_lost_here(Some(channel), PINS_LOST);
+            self.tell_lost_here(host, Some(channel), PINS_LOST);
         }
     }
 
     /// The person's deletions as a moderator that never reached the hub of
     /// `stay`.
-    fn deletions_wait(&mut self, deletions: Vec<(Id, u64, Option<[u8; 16]>)>, stay: &Stay) {
+    pub(super) fn deletions_wait(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        deletions: Vec<(Id, u64, Option<[u8; 16]>)>,
+        stay: &Stay,
+    ) {
         for (channel, id, of) in deletions {
-            let of = of.or_else(|| self.reference_then(channel, id, stay));
+            let of = of.or_else(|| self.reference_then(&host.view(), channel, id, stay));
             self.unsettled.to_delete.push(Gone {
                 channel,
                 id,
                 message_ref: of.map_or_else(Vec::new, |of| of.to_vec()),
-                by: self.identity().to_vec(),
+                by: host.identity().to_vec(),
                 again: false,
                 stay: Some(stay.clone()),
                 held: true,
@@ -1569,10 +1593,16 @@ impl Engine {
     /// `stay`, where this device wrote or opened it. What it opened on a side
     /// of the log that lost it knows no more: both sides begin at the same
     /// sequence, which is all an opening is kept with.
-    pub(crate) fn reference_at(&self, channel: Id, id: u64, stay: &Stay) -> Option<[u8; 16]> {
-        let known = self.holds_stay(stay);
-        self.noted_at(channel, id, stay)
-            .or_else(|| known.then(|| self.opened_at(channel, id, stay.since))?)
+    pub(crate) fn reference_at(
+        &self,
+        view: &DivergenceView<'_>,
+        channel: Id,
+        id: u64,
+        stay: &Stay,
+    ) -> Option<[u8; 16]> {
+        let known = self.holds_stay(view, stay);
+        self.noted_at(view, channel, id, stay)
+            .or_else(|| known.then(|| self.opened_at(view, channel, id, stay.since))?)
     }
 
     /// What this device sent or has waiting in `channel` that names messages by
@@ -1580,43 +1610,50 @@ impl Engine {
     /// that has number `id` at the log's.
     pub(crate) fn named_elsewhere(
         &self,
+        view: &DivergenceView<'_>,
         channel: Id,
         id: u64,
     ) -> (BTreeSet<[u8; 16]>, Option<[u8; 16]>) {
-        let there = self.log_stay();
-        let sent = self.sent.iter();
+        let there = self.log_stay(view);
+        let sent = view.sent().iter();
         let sent = sent.filter(|t| t.channel == channel && t.stay() != there);
         let left = self.unsettled.left.iter().filter(|l| l.stay != there);
         let waiting = left.flat_map(|l| l.waiting.iter().copied());
         let mut all: BTreeSet<_> = sent.map(|t| t.text.send_id).chain(waiting).collect();
         // The log is read past a failover before this device goes there: what
         // waits is of the hub it is still at.
-        let here = self.here();
-        let here = follow(&self.moves(), &here).map_or(here, |(stay, _)| stay);
+        let here = self.here(view);
+        let here = follow(&self.moves(view), &here).map_or(here, |(stay, _)| stay);
         if here != there {
-            let queued = self.channels.get(&channel).into_iter();
+            let queued = view.channels().get(&channel).into_iter();
             all.extend(queued.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
                 Outgoing::Text(t) => Some(t.send_id),
                 _ => None,
             }));
         }
-        (all, self.reference_at(channel, id, &there))
+        (all, self.reference_at(view, channel, id, &there))
     }
 
     /// The same while `stay` is being left, on a side that lost too: all that
     /// was opened until now was opened on that side.
-    fn reference_then(&self, channel: Id, id: u64, stay: &Stay) -> Option<[u8; 16]> {
-        let noted = self.noted_at(channel, id, stay);
-        noted.or_else(|| self.opened_at(channel, id, stay.since))
+    pub(super) fn reference_then(
+        &self,
+        view: &DivergenceView<'_>,
+        channel: Id,
+        id: u64,
+        stay: &Stay,
+    ) -> Option<[u8; 16]> {
+        let noted = self.noted_at(view, channel, id, stay);
+        noted.or_else(|| self.opened_at(view, channel, id, stay.since))
     }
 
     /// Whether the log holds `stay`: that move, at that place.
-    fn holds_stay(&self, stay: &Stay) -> bool {
+    pub(super) fn holds_stay(&self, view: &DivergenceView<'_>, stay: &Stay) -> bool {
         if stay.since == 0 {
             return true;
         }
         let at = usize::try_from(stay.since).ok();
-        let entry = at.and_then(|at| self.log.get(at)).and_then(decode_entry);
+        let entry = at.and_then(|at| view.log().get(at)).and_then(decode_entry);
         let Some(Change::HubMove(m)) = entry.and_then(|e| e.change) else {
             return false;
         };
@@ -1625,20 +1662,32 @@ impl Engine {
                 .is_ok_and(|hub| hub.to_string() == stay.hub)
     }
 
-    fn noted_at(&self, channel: Id, id: u64, stay: &Stay) -> Option<[u8; 16]> {
-        let mut sent = self.sent.iter().filter(|t| t.channel == channel);
+    pub(super) fn noted_at(
+        &self,
+        view: &DivergenceView<'_>,
+        channel: Id,
+        id: u64,
+        stay: &Stay,
+    ) -> Option<[u8; 16]> {
+        let mut sent = view.sent().iter().filter(|t| t.channel == channel);
         if let Some(t) = sent.find(|t| t.id == id && t.stay() == *stay) {
-            return Some(self.reference_of(&t.text));
+            return Some(view.reference_of(&t.text));
         }
         let mut again = self.unsettled.again.iter();
         let same =
             |a: &&SentAgain| (a.channel, a.id) == (channel, id) && a.stay.as_ref() == Some(stay);
         let send_id = <[u8; 16]>::try_from(again.find(same)?.send_id.as_slice()).ok()?;
-        Some(message_ref(&self.identity(), &send_id))
+        Some(message_ref(&view.identity(), &send_id))
     }
 
-    fn opened_at(&self, channel: Id, id: u64, since: u64) -> Option<[u8; 16]> {
-        let mut opened = self.channels.get(&channel)?.opened.values();
+    pub(super) fn opened_at(
+        &self,
+        view: &DivergenceView<'_>,
+        channel: Id,
+        id: u64,
+        since: u64,
+    ) -> Option<[u8; 16]> {
+        let mut opened = view.channels().get(&channel)?.opened.values();
         let then = |o: &&crate::FirstOpening| [o.since, o.last].contains(&since);
         opened
             .find(|o| o.id == id && then(o))
@@ -1647,27 +1696,32 @@ impl Engine {
 
     /// The number the message with ref `of` has in `channel` at this hub,
     /// where it was seen there.
-    fn number_here(&self, channel: Id, of: [u8; 16]) -> Option<u64> {
+    pub(super) fn number_here(
+        &self,
+        view: &DivergenceView<'_>,
+        channel: Id,
+        of: [u8; 16],
+    ) -> Option<u64> {
         if let Some(Settling::Unread(reading)) = self.unsettled.channels.get(&channel)
             && let Some(id) = reading.number_of(of)
         {
             return Some(id);
         }
         let here = self.stay.unwrap_or(0);
-        let mut opened = self.channels.get(&channel)?.opened.values();
+        let mut opened = view.channels().get(&channel)?.opened.values();
         opened
             .find(|o| o.reference == Some(of) && o.last == here)
             .map(|o| o.id)
     }
 
     /// Every channel is to be read again at the hub that counts now.
-    fn read_anew(&mut self) {
+    pub(super) fn read_anew(&mut self, host: &mut DivergenceHost<'_>) {
         for l in &mut self.unsettled.left {
             // It may hold less of an earlier one than the hub left last did.
             (l.copied, l.said) = (0, None);
         }
-        let mut channels: BTreeSet<Id> = self.text_channel_ids().into_iter().collect();
-        channels.extend(self.sent.iter().map(|t| t.channel));
+        let mut channels: BTreeSet<Id> = host.text_channel_ids().into_iter().collect();
+        channels.extend(host.sent().iter().map(|t| t.channel));
         channels.extend(self.sent_before.iter().map(|b| b.channel));
         channels.extend(self.deleted_lately.iter().map(|d| d.channel));
         channels.extend(self.unsettled.to_delete.iter().map(|g| g.channel));
@@ -1677,11 +1731,11 @@ impl Engine {
                 Some(Settling::Unread(reading)) => reading.newest,
                 _ => 0,
             };
-            let seen = self
-                .channels
+            let seen = host
+                .channels()
                 .get(&channel)
                 .and_then(|ch| ch.seen.iter().max());
-            let sent = self.sent.iter().filter(|t| t.channel == channel);
+            let sent = host.sent().iter().filter(|t| t.channel == channel);
             let sent = sent.map(|t| t.id).max();
             let reading = Reading {
                 newest: known.max(seen.copied().unwrap_or(0)).max(sent.unwrap_or(0)),
@@ -1692,25 +1746,25 @@ impl Engine {
         }
         self.unsettled.said.clear();
         self.unsettled.own_from.clear();
-        self.forget_numbers();
+        self.forget_numbers(host);
         // An app of a version that doesn't know this number drops it.
-        let entry = self.log.last().and_then(decode_entry);
-        let since = entry.map_or(0, |e| e.created_at).max(self.now);
+        let entry = host.log().last().and_then(decode_entry);
+        let since = entry.map_or(0, |e| e.created_at).max(host.now());
         self.times_read_anew = since.max(self.times_read_anew + 1);
-        self.events.push(Event::ReadAnew);
-        self.keep(Keep::State);
+        host.event(Event::ReadAnew);
+        host.keep(self, Keep::State);
     }
 
     /// Another number after each [`Event::ReadAnew`] that a failover followed
     /// brings, not one said again at a start; 0 before the first. It is in
     /// the same saved state as the numbers of messages it is about.
-    pub fn times_read_anew(&self) -> u64 {
+    pub fn times_read_anew(&self, _view: &DivergenceView<'_>) -> u64 {
         self.times_read_anew
     }
 
     /// The numbers the old hub gave mean other messages now, or none.
-    fn forget_numbers(&mut self) {
-        for ch in self.channels.values_mut() {
+    pub(super) fn forget_numbers(&mut self, host: &mut DivergenceHost<'_>) {
+        for ch in host.channels_mut().values_mut() {
             ch.seen.clear();
             ch.early.clear();
             ch.late.clear();
@@ -1724,26 +1778,30 @@ impl Engine {
                 (*heard, ch.deletions_from) = (0, 0);
             }
         }
-        for slot in self.slots.values_mut() {
+        for slot in host.slots_mut().values_mut() {
             slot.out_at = None;
         }
     }
 
     /// Whether a member deleted `channel`, rather than that it went with a log
     /// that lost.
-    fn was_deleted(&self, channel: Id) -> bool {
+    pub(super) fn was_deleted(&self, view: &DivergenceView<'_>, channel: Id) -> bool {
         let there = |c: &Community| c.channels.contains_key(&channel);
         let deletes = |e: &Signed| {
             let change = decode_entry(e).and_then(|e| e.change);
             matches!(change, Some(Change::DeleteChannel(d)) if d.channel == channel)
         };
-        !self.community.as_ref().is_none_or(there) && self.log.iter().any(deletes)
+        !view.community_field().as_ref().is_none_or(there) && view.log().iter().any(deletes)
     }
 
     /// When a member deleted `channel`, where a failover lost that: this one,
     /// as this device's own log had it, and any.
-    fn deletion_was_lost(&self, channel: Id) -> (Option<u64>, Option<u64>) {
-        let moves = self.moves();
+    pub(super) fn deletion_was_lost(
+        &self,
+        view: &DivergenceView<'_>,
+        channel: Id,
+    ) -> (Option<u64>, Option<u64>) {
+        let moves = self.moves(view);
         let held = self.lost_branch.iter().chain(&self.lost_before);
         let held = held.map(|e| (e, true));
         let lost = held.chain(self.lost_carried.iter().map(|e| (e, false)));
@@ -1757,7 +1815,7 @@ impl Engine {
             }
             let at = Some(made_at(&moves, e.sequence, e.created_at));
             any = any.max(at);
-            if held && author == self.identity() {
+            if held && author == view.identity() {
                 own = own.max(at);
             }
         }
@@ -1768,29 +1826,39 @@ impl Engine {
 
     /// Goes on with what a saved state left to settle. The app hears it again:
     /// it may have closed before it kept what follows.
-    pub(crate) fn restore_unsettled(&mut self, mut state: pb::ClientState) {
+    pub(crate) fn restore_unsettled(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        mut state: pb::ClientState,
+    ) {
         self.times_read_anew = state.times_read_anew;
         let mut saved = state.unsettled.take().unwrap_or_default();
         self.lost_branch = std::mem::take(&mut saved.lost);
         self.lost_before = std::mem::take(&mut saved.lost_before);
         self.lost_carried = std::mem::take(&mut saved.lost_carried);
-        let lost = [&self.lost_branch, &self.lost_before, &self.lost_carried];
-        self.names_in_lost(lost.into_iter().flatten());
+        let lost: Vec<Signed> = self
+            .lost_branch
+            .iter()
+            .chain(&self.lost_before)
+            .chain(&self.lost_carried)
+            .cloned()
+            .collect();
+        host.names_in_lost(self, &lost);
         self.unsettled = Unsettled::restored(saved);
         self.deleted_lately = std::mem::take(&mut state.deleted_lately).into();
         self.sent_before = std::mem::take(&mut state.sent_before);
         self.stay = state.stay_since;
-        if self.stay.is_none() && !self.log.is_empty() {
-            self.takes_over_0_17_2();
+        if self.stay.is_none() && !host.log().is_empty() {
+            self.takes_over_0_17_2(host);
             return;
         }
         if self.unsettled.channels.is_empty() {
             return;
         }
-        self.events.push(Event::ReadAnew);
+        host.event(Event::ReadAnew);
         for (&channel, settling) in &self.unsettled.channels {
             if let Settling::Told(id) = settling {
-                self.events.push(Event::CopiedThrough {
+                host.event(Event::CopiedThrough {
                     channel,
                     id: Some(*id),
                     refused: false,
@@ -1802,8 +1870,8 @@ impl Engine {
     /// 0.17.2 named stays by server and space alone: each is the latest one
     /// there begun when what it noted was taken. It settled no failover, so
     /// what is noted of before the latest is settled now.
-    fn takes_over_0_17_2(&mut self) {
-        let moves = self.moves();
+    pub(super) fn takes_over_0_17_2(&mut self, host: &mut DivergenceHost<'_>) {
+        let moves = self.moves(&host.view());
         let named = |hub: &str, space: u64, at: u64| {
             let hub = moose_core::address::Host::parse(hub).map(|hub| hub.to_string());
             let hub = hub.unwrap_or_default();
@@ -1812,20 +1880,20 @@ impl Engine {
                 .find(|m| m.to.hub == hub && m.to.space == space)
                 .map_or(0, |m| m.to.since)
         };
-        for t in self.sent.iter_mut().filter(|t| t.since == UNNAMED) {
+        for t in host.sent_mut().iter_mut().filter(|t| t.since == UNNAMED) {
             t.since = named(&t.hub, t.space, t.taken_at);
         }
-        let here = named(self.hub_name(), self.hub_space(), u64::MAX);
+        let here = named(host.hub_name(), host.hub_space(), u64::MAX);
         self.stay = Some(here);
         if moves
             .last()
             .is_some_and(|m| m.failover && m.to.since == here)
         {
-            self.moved_from(&stay_at(&moves, here));
+            self.moved_from(host, &stay_at(&moves, here));
         }
     }
 
-    pub(crate) fn save_unsettled(&self, state: &mut pb::ClientState) {
+    pub(crate) fn save_unsettled(&self, _view: &DivergenceView<'_>, state: &mut pb::ClientState) {
         state.times_read_anew = self.times_read_anew;
         state.stay_since = self.stay;
         let lost = [&self.lost_branch, &self.lost_before, &self.lost_carried];
@@ -1838,15 +1906,15 @@ impl Engine {
     /// failover: from [`Event::ReadAnew`] on, until [`Event::CopiedThrough`]
     /// says that nobody knows, or the app that it kept what follows from a
     /// known one ([`Engine::copied_through_kept`]).
-    pub fn unsettled_channels(&self) -> Vec<Id> {
+    pub fn unsettled_channels(&self, _view: &DivergenceView<'_>) -> Vec<Id> {
         self.unsettled.channels.keys().copied().collect()
     }
 
     /// The app has kept what follows from the [`Event::CopiedThrough`] of
     /// `channel`; it is told of it at every start until then.
-    pub fn copied_through_kept(&mut self, channel: Id) {
+    pub fn copied_through_kept(&mut self, host: &mut DivergenceHost<'_>, channel: Id) {
         if self.unsettled.kept(channel) {
-            self.keep(Keep::State);
+            host.keep(self, Keep::State);
         }
     }
 
@@ -1855,23 +1923,35 @@ impl Engine {
     /// Whether the slot's group went on at the hub a failover left, while
     /// another stands at the same step here: whoever moves a group on here
     /// holds the failover, and says so.
-    pub(crate) fn group_forked(&self, slot: Id, page: &pb::Commits) -> bool {
-        let Some(s) = self.slots.get(&slot).filter(|s| !s.unordered) else {
+    pub(crate) fn group_forked(
+        &self,
+        view: &DivergenceView<'_>,
+        slot: Id,
+        page: &pb::Commits,
+    ) -> bool {
+        let Some(s) = view.slots().get(&slot).filter(|s| !s.unordered) else {
             return false;
         };
         let Some(group) = &s.group else {
             return false;
         };
-        !self.is_reading()
+        !view.is_reading()
             && page.epoch == group.epoch()
-            && self.moved_between(group.head().map_or(0, |h| h.sequence), page.head_sequence)
+            && self.moved_between(
+                view,
+                group.head().map_or(0, |h| h.sequence),
+                page.head_sequence,
+            )
     }
 
     /// The slot's group doesn't go on: where that is because it did so at a
     /// hub that failed, its keys may not be those others hold.
-    pub(crate) fn doubt_group(&mut self, slot: Id) {
-        let doubted = self.stood_before_a_failover(slot);
-        let group = self.slots.get_mut(&slot).and_then(|s| s.group.as_mut());
+    pub(crate) fn doubt_group(&mut self, host: &mut DivergenceHost<'_>, slot: Id) {
+        let doubted = self.stood_before_a_failover(&host.view(), slot);
+        let group = host
+            .slots_mut()
+            .get_mut(&slot)
+            .and_then(|s| s.group.as_mut());
         if let Some(group) = group.filter(|_| doubted) {
             group.doubt_keys();
         }
@@ -1879,23 +1959,26 @@ impl Engine {
 
     /// Whether the slot's group hasn't gone on since the latest failover. A
     /// move while the hub answers takes every group along as it stands.
-    pub(crate) fn stood_before_a_failover(&self, slot: Id) -> bool {
+    pub(crate) fn stood_before_a_failover(&self, view: &DivergenceView<'_>, slot: Id) -> bool {
         // Asked for each message: no look through the log.
-        let failed = self.community.as_ref().and_then(|c| c.failed_over_at);
-        let group = self.slots.get(&slot).and_then(|s| s.group.as_ref());
+        let failed = view
+            .community_field()
+            .as_ref()
+            .and_then(|c| c.failed_over_at);
+        let group = view.slots().get(&slot).and_then(|s| s.group.as_ref());
         failed
             .zip(group)
             .is_some_and(|(failed, group)| group.head().is_none_or(|h| h.sequence < failed))
     }
 
     /// Whether the conversation moved after entry `from`, at `to` or before.
-    pub(crate) fn moved_between(&self, from: u64, to: u64) -> bool {
-        let latest = self.community.as_ref().and_then(|c| c.hub_moved_at);
+    pub(crate) fn moved_between(&self, view: &DivergenceView<'_>, from: u64, to: u64) -> bool {
+        let latest = view.community_field().as_ref().and_then(|c| c.hub_moved_at);
         if latest.is_none_or(|at| at <= from) {
             return false;
         }
         let at = |sequence: u64| usize::try_from(sequence).unwrap_or(usize::MAX);
-        let entries = self.log.iter().take(at(to).saturating_add(1));
+        let entries = view.log().iter().take(at(to).saturating_add(1));
         let mut entries = entries
             .skip(at(from).saturating_add(1))
             .filter_map(decode_entry);
@@ -1908,17 +1991,18 @@ impl Engine {
     /// `at` in `channel`.
     pub(crate) fn heard_deletion(
         &mut self,
+        host: &mut DivergenceHost<'_>,
         channel: Id,
         at: u64,
         (id, reference): (u64, [u8; 16]),
         by: &PublicKey,
     ) {
-        let here = self.here();
+        let here = self.here(&host.view());
         // Anybody can say so of any message, and only its sender's word counts:
         // whose it is shows once it is there ([`Engine::is_gone`]). This
         // member's own has no edits to go again.
-        if *by == self.identity() {
-            self.sent
+        if *by == host.identity() {
+            host.sent_mut()
                 .retain(|t| names(&t.text.content).is_none_or(|(of, _)| of != reference));
         }
         let same = |of: &[u8], who: &[u8]| of == reference && who == by.as_bytes();
@@ -1941,7 +2025,7 @@ impl Engine {
         });
         if self.deleted_lately.len() > DELETIONS_KEPT {
             // Reading back brings old ones after newer ones.
-            let most = has_most(self.deleted_lately.iter().map(|d| &d.by), &self.identity());
+            let most = has_most(self.deleted_lately.iter().map(|d| &d.by), &host.identity());
             let all = self.deleted_lately.iter().enumerate();
             let theirs = all.filter(|(_, d)| d.by == most);
             let oldest = theirs.min_by_key(|(_, d)| (d.stay.as_ref() == Some(&here), d.at));
@@ -1952,19 +2036,24 @@ impl Engine {
 
     /// Whether message `m`, opened as `o`, was deleted before at a hub that
     /// failed, which the one that took over may not know.
-    pub(crate) fn is_gone(&self, m: &pb::StoredMessage, o: &Opened) -> bool {
+    pub(crate) fn is_gone(
+        &self,
+        view: &DivergenceView<'_>,
+        m: &pb::StoredMessage,
+        o: &Opened,
+    ) -> bool {
         let u = &self.unsettled;
         if u.gone.is_empty() && u.to_delete.is_empty() && self.deleted_lately.is_empty() {
             return false;
         }
         let of = message_ref(&o.identity, &o.nonce);
-        let here = Some(self.here());
+        let here = Some(self.here(view));
         let by_sender = |r: &[u8], by: &[u8]| r == of && by == o.identity.as_bytes();
         let numbered =
             |g: &Gone| g.message_ref.is_empty() && (g.channel, g.id) == (m.channel, m.id);
         // Whoever may delete it again has to see it.
-        let may = self.may_delete(m.channel);
-        let by_hand = |g: &Gone| !g.held || may && !g.by.is_empty() && !self.deleted_here(g);
+        let may = self.may_delete(view, m.channel);
+        let by_hand = |g: &Gone| !g.held || may && !g.by.is_empty() && !self.deleted_here(view, g);
         let gone = u.gone.iter().any(|g| match g.id {
             0 => by_sender(&g.message_ref, &g.by),
             _ => (g.message_ref == of || numbered(g) && g.stay == here) && !by_hand(g),
@@ -1973,32 +2062,36 @@ impl Engine {
         // Stored after its deletion, it was sent again.
         let since = |d: &DeletedByAuthor| d.stay != here || m.id > d.at;
         gone || lately.any(|d| by_sender(&d.message_ref, &d.by) && since(d))
-            || u.to_delete
-                .iter()
-                .filter(|g| !by_hand(g))
-                .any(|g| g.message_ref == of || numbered(g) && self.place_of(g) == Place::Stands)
+            || u.to_delete.iter().filter(|g| !by_hand(g)).any(|g| {
+                g.message_ref == of || numbered(g) && self.place_of(view, g) == Place::Stands
+            })
     }
 
     /// Whether `gone` names a message of `channel` that this member deleted at
     /// a hub before, and that the one here was not yet asked to delete.
-    fn may_be_back(&self, gone: &Gone, channel: Id) -> bool {
-        let elsewhere = gone.stay.as_ref() != Some(&self.here());
-        gone.channel == channel && gone.id != 0 && elsewhere && self.deleted_here(gone)
+    pub(super) fn may_be_back(&self, view: &DivergenceView<'_>, gone: &Gone, channel: Id) -> bool {
+        let elsewhere = gone.stay.as_ref() != Some(&self.here(view));
+        gone.channel == channel && gone.id != 0 && elsewhere && self.deleted_here(view, gone)
     }
 
     /// Whether this member made the deletion `gone` as a moderator, and this
     /// device's own log held it.
-    fn deleted_here(&self, gone: &Gone) -> bool {
-        gone.held && gone.by == self.identity().as_bytes()
+    pub(super) fn deleted_here(&self, view: &DivergenceView<'_>, gone: &Gone) -> bool {
+        gone.held && gone.by == view.identity().as_bytes()
     }
 
     /// [`Engine::is_gone`] said so of `m`: its sender's app sent it again
     /// without knowing of the deletion, which so is made once more by whoever
     /// may.
-    pub(crate) fn delete_gone(&mut self, m: &pb::StoredMessage, o: &Opened) {
+    pub(crate) fn delete_gone(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        m: &pb::StoredMessage,
+        o: &Opened,
+    ) {
         let of = message_ref(&o.identity, &o.nonce);
-        let here = Some(self.here());
-        let (me, may) = (self.identity(), self.may_delete(m.channel));
+        let here = Some(self.here(&host.view()));
+        let (me, may) = (host.identity(), self.may_delete(&host.view(), m.channel));
         let mut gone = self.unsettled.gone.iter_mut();
         let moderated = gone.find(|g| g.id != 0 && g.held && g.message_ref == of);
         if let Some(g) = moderated.filter(|g| g.id != m.id || g.stay != here) {
@@ -2007,17 +2100,17 @@ impl Engine {
             if !mine {
                 // For whoever gets the right to delete it later.
                 let gone = g.clone();
-                self.marks_still_there(&gone, m.id);
+                self.marks_still_there(host, &gone, m.id);
             }
-            self.keep(Keep::State);
+            host.keep(self, Keep::State);
             if self
                 .unsettled
                 .gone
                 .iter()
                 .any(|g| g.message_ref == of && g.again)
             {
-                self.delete_again();
-                return self.submit_next();
+                self.delete_again(host);
+                return host.submit_next(self);
             }
         } else {
             let lost =
@@ -2028,15 +2121,15 @@ impl Engine {
             };
             let deleted =
                 self.unsettled.gone.iter().any(lost) || self.deleted_lately.iter().any(since);
-            if !deleted || o.identity != self.identity() {
+            if !deleted || o.identity != host.identity() {
                 return;
             }
             self.unsettled.gone.retain(|g| !lost(g));
             // It stays gone here until the server has deleted it.
             let before = m.id.saturating_sub(1);
-            self.heard_deletion(m.channel, before, (m.id, of), &o.identity);
+            self.heard_deletion(host, m.channel, before, (m.id, of), &o.identity);
         }
-        if o.identity != self.identity() {
+        if o.identity != host.identity() {
             return;
         }
         let thread = match &o.content.kind {
@@ -2046,20 +2139,25 @@ impl Engine {
             }
             _ => None,
         };
-        let queued = self.channels.get(&m.channel).into_iter();
+        let queued = host.channels().get(&m.channel).into_iter();
         let mut queued = queued.flat_map(|ch| &ch.outbox);
         if queued.any(|o| matches!(o, Outgoing::Text(t) if t.deletes.contains(&(m.id, of)))) {
             return;
         }
-        let now = self.now_ms;
-        self.delete_message(m.channel, &[(m.id, of)], thread, Signing::Never, now);
+        let now = host.now_ms();
+        host.delete_message(self, m.channel, &[(m.id, of)], thread, Signing::Never, now);
     }
 
     /// The hub won't delete message `id` of `channel`, which had been deleted
     /// at the one before: it is asked no more, and the message shows here too,
     /// as the others see it. Whether it was such a one.
-    pub(crate) fn stays_undeleted(&mut self, channel: Id, id: u64) -> bool {
-        let here = Some(self.here());
+    pub(crate) fn stays_undeleted(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        id: u64,
+    ) -> bool {
+        let here = Some(self.here(&host.view()));
         let mut stays = false;
         for g in &mut self.unsettled.gone {
             if g.again && (g.channel, g.id) == (channel, id) && g.stay == here {
@@ -2075,8 +2173,8 @@ impl Engine {
             }
         }
         if stays {
-            self.keep(Keep::State);
-            self.load_messages(channel, vec![id]);
+            host.keep(self, Keep::State);
+            host.load_messages(self, channel, vec![id]);
         }
         stays
     }
@@ -2084,9 +2182,14 @@ impl Engine {
     /// Message `m`, opened as `o`, is one that somebody else had deleted before
     /// a server failed, and that came again since: its sender's app didn't
     /// know. It is marked, and whoever may delete it is told.
-    pub(crate) fn deleted_one_came(&mut self, m: &pb::StoredMessage, o: &Opened) {
+    pub(crate) fn deleted_one_came(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        m: &pb::StoredMessage,
+        o: &Opened,
+    ) {
         let of = message_ref(&o.identity, &o.nonce);
-        let (me, here) = (self.identity(), Some(self.here()));
+        let (me, here) = (host.identity(), Some(self.here(&host.view())));
         let others = |g: &Gone| {
             let mine = g.held && g.by == me.as_bytes();
             g.id != 0 && g.message_ref == of && !g.by.is_empty() && !mine
@@ -2094,7 +2197,7 @@ impl Engine {
         // Told of as that is settled, which may not show where it came.
         if let Some(gone) = self.unsettled.to_delete.iter().find(|g| others(g)) {
             let gone = gone.clone();
-            return self.marks_still_there(&gone, m.id);
+            return self.marks_still_there(host, &gone, m.id);
         }
         let gone = self.unsettled.gone.iter_mut().find(|g| others(g));
         let Some(g) = gone.filter(|g| (g.id, &g.stay) != (m.id, &here)) else {
@@ -2104,34 +2207,34 @@ impl Engine {
         let gone = g.clone();
         let mut marked = self.unsettled.still_there.iter();
         let first = !marked.any(|g| g.channel == m.channel && g.stay == here);
-        self.marks_still_there(&gone, m.id);
-        if first && self.may_delete(m.channel) {
-            let who = self.names_of(&[&gone]);
-            self.tell_lost_here(
+        self.marks_still_there(host, &gone, m.id);
+        if first && self.may_delete(&host.view(), m.channel) {
+            let who = self.names_of(&host.view(), &[&gone]);
+            self.tell_lost_here(host,
                 Some(m.channel),
                 format!("{who} had deleted a message here just before the server failed, and that deletion was lost. The app of its sender sent it again, so it shows here. It is marked, and so is any other like it. Delete it again if it should go."),
             );
         }
-        self.keep(Keep::State);
+        host.keep(self, Keep::State);
     }
 
     /// A moderator deleted message `id` of `channel` at the hub the log names.
-    pub(crate) fn deletion_landed(&mut self, channel: Id, id: u64) {
-        let stay = self.log_stay();
+    pub(crate) fn deletion_landed(&mut self, host: &mut DivergenceHost<'_>, channel: Id, id: u64) {
+        let stay = self.log_stay(&host.view());
         let there = Some(stay.clone());
         let same = |g: &Gone| (g.channel, g.id) == (channel, id) && g.stay == there;
         let gone = self.unsettled.gone.iter().find(|g| same(g));
         let of = gone.and_then(|g| <[u8; 16]>::try_from(g.message_ref.as_slice()).ok());
-        let of = of.or_else(|| self.reference_at(channel, id, &stay));
+        let of = of.or_else(|| self.reference_at(&host.view(), channel, id, &stay));
         self.unsettled.gone.retain(|g| !same(g));
         if let Some(of) = of {
             // Nor does it go again from here.
-            let me = self.identity();
+            let me = host.identity();
             let is_it = |t: &Queued| t.deletes.is_empty() && message_ref(&me, &t.send_id) == of;
-            self.drop_queued(channel, is_it);
-            self.sent
+            host.drop_queued(self, channel, is_it);
+            host.sent_mut()
                 .retain(|t| t.channel != channel || t.stay() == stay || !is_it(&t.text));
-            let queued = self.channels.get(&channel).into_iter();
+            let queued = host.channels().get(&channel).into_iter();
             let mut queued = queued.flat_map(|ch| &ch.outbox);
             if queued.any(|o| matches!(o, Outgoing::Text(t) if is_it(t))) {
                 // It is with the server already.
@@ -2150,16 +2253,16 @@ impl Engine {
             let again = again.filter(|a| (a.channel, a.id) == (channel, id));
             let again: BTreeSet<Vec<u8>> = again.map(|a| a.send_id.clone()).collect();
             let is_it = |t: &Queued| again.contains(&t.send_id[..]);
-            let queued = self.channels.get(&channel).into_iter();
+            let queued = host.channels().get(&channel).into_iter();
             let queued = queued.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
                 Outgoing::Text(t) if is_it(t) => Some(t.clone()),
                 _ => None,
             });
             let queued: Vec<Queued> = queued.collect();
-            self.drop_queued(channel, is_it);
+            host.drop_queued(self, channel, is_it);
             for text in queued {
-                if !self.is_queued(&text.send_id) {
-                    self.unsent(channel, &text, UNSURE);
+                if !host.is_queued(&text.send_id) {
+                    host.unsent(self, channel, &text, UNSURE);
                 }
             }
         }
@@ -2169,7 +2272,7 @@ impl Engine {
                 && d.message_id == id.to_be_bytes())
         };
         // Another member's app was first.
-        self.changes_mut()
+        host.changes_mut()
             .retain(|a| a.made.is_some() || !again(&a.change));
         for b in &mut self.sent_before {
             if b.channel == channel && b.stay == there {
@@ -2180,36 +2283,51 @@ impl Engine {
 
     /// The hub has no message `id` in `channel` to delete: it is gone, and
     /// stays so should its sender's app send it again.
-    pub(crate) fn nothing_to_delete(&mut self, channel: Id, id: u64) {
-        let here = Some(self.here());
+    pub(crate) fn nothing_to_delete(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        id: u64,
+    ) {
+        let here = Some(self.here(&host.view()));
         self.unsettled.gone.retain_mut(|g| {
             let same = (g.channel, g.id) == (channel, id) && g.stay == here;
             g.again &= !same;
             !same || !g.message_ref.is_empty()
         });
-        self.sent
+        host.sent_mut()
             .retain(|t| (t.channel, t.id) != (channel, id) || Some(t.stay()) != here);
-        self.own_deleted(channel, |of| of == id);
-        self.events.push(Event::MessageDeleted { channel, id });
-        self.keep(Keep::State);
+        self.own_deleted(host, channel, |of| of == id);
+        host.event(Event::MessageDeleted { channel, id });
+        host.keep(self, Keep::State);
     }
 
     /// The hub has not all of the messages the deletion `text` names, and
     /// deleted none: each goes alone, and what isn't there alone is gone.
-    pub(crate) fn nothing_deleted(&mut self, channel: Id, text: &Queued) {
-        self.done_with(channel, text);
+    pub(crate) fn nothing_deleted(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        text: &Queued,
+    ) {
+        host.done_with(self, channel, text);
         if let [(id, _)] = text.deletes[..] {
-            return self.nothing_to_delete(channel, id);
+            return self.nothing_to_delete(host, channel, id);
         }
         for named in &text.deletes {
-            let now = self.now_ms;
-            self.delete_message(channel, &[*named], text.thread, text.signing, now);
+            let now = host.now_ms();
+            host.delete_message(self, channel, &[*named], text.thread, text.signing, now);
         }
     }
 
     /// This member deleted its messages `ids` of `channel` at this hub.
-    pub(crate) fn own_deleted(&mut self, channel: Id, ids: impl Fn(u64) -> bool) {
-        let here = Some(self.here());
+    pub(crate) fn own_deleted(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        ids: impl Fn(u64) -> bool,
+    ) {
+        let here = Some(self.here(&host.view()));
         for b in &mut self.sent_before {
             if b.channel == channel && b.stay == here {
                 b.ids.retain(|&id| !ids(id));
@@ -2220,7 +2338,13 @@ impl Engine {
     /// Notes moderators' deletions in `entries` of a log that lost to a
     /// failover: `held` by this device's own, which held `moves`, or carried
     /// over by another member's, which this one only tells of.
-    pub(crate) fn note_lost_deletions(&mut self, entries: &[Signed], moves: &[Move], held: bool) {
+    pub(crate) fn note_lost_deletions(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        entries: &[Signed],
+        moves: &[Move],
+        held: bool,
+    ) {
         for entry in entries {
             let Ok((e, author)) = moose_core::community::open_entry(entry) else {
                 continue;
@@ -2238,8 +2362,8 @@ impl Engine {
                 continue;
             }
             let of = match held {
-                true => self.reference_then(channel, id, &stay),
-                false => self.reference_at(channel, id, &stay),
+                true => self.reference_then(&host.view(), channel, id, &stay),
+                false => self.reference_at(&host.view(), channel, id, &stay),
             };
             let message_ref = of.map_or_else(Vec::new, |of| of.to_vec());
             let done = |g: &Gone| {
@@ -2261,15 +2385,20 @@ impl Engine {
                 untold: false,
             });
         }
-        let me = self.identity();
+        let me = host.identity();
         trim_gone(&mut self.unsettled.to_delete, &me);
     }
 
     /// Which of the entries that `entry`, about to be taken into the log,
     /// carries over from the side that lost don't count here
     /// ([`Community::passed_over`]).
-    pub(crate) fn passed_over(&self, entry: &pb::CommunityEntry) -> Vec<Signed> {
-        let (Some(Change::LostBranch(carried)), Some(c)) = (&entry.change, &self.community) else {
+    pub(crate) fn passed_over(
+        &self,
+        view: &DivergenceView<'_>,
+        entry: &pb::CommunityEntry,
+    ) -> Vec<Signed> {
+        let (Some(Change::LostBranch(carried)), Some(c)) = (&entry.change, &view.community_field())
+        else {
             return Vec::new();
         };
         c.passed_over(&carried.entries, entry.created_at)
@@ -2277,11 +2406,16 @@ impl Engine {
 
     /// `entries` were carried over, which the log lost to its latest failover,
     /// and `passed_over` of them don't count.
-    pub(crate) fn lost_were_carried(&mut self, entries: &[Signed], passed_over: &[Signed]) {
-        let mut moves = self.moves();
+    pub(crate) fn lost_were_carried(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        entries: &[Signed],
+        passed_over: &[Signed],
+    ) {
+        let mut moves = self.moves(&host.view());
         let latest = moves.iter().rposition(|m| m.failover);
         moves.truncate(latest.unwrap_or(0));
-        self.note_lost_deletions(entries, &moves, false);
+        self.note_lost_deletions(host, entries, &moves, false);
         let by_hand = entries.iter().filter(|e| goes_by_hand(e));
         let ended = |lost: &&Signed| {
             let open = |e: &Signed| {
@@ -2298,33 +2432,36 @@ impl Engine {
         self.lost_carried
             .extend(by_hand.chain(passed_over).cloned());
         self.given_before = None;
-        if !self.fetching_entries() {
-            self.looks_for_given();
+        if !host.fetching_entries() {
+            self.looks_for_given(host);
         }
     }
 
     /// Looks through the log for what had been given back before an earlier
     /// server failed and doesn't count here, unless it was since the last part
     /// of a lost side came.
-    pub(crate) fn looks_for_given(&mut self) {
-        let Some(c) = self
-            .community
+    pub(crate) fn looks_for_given(&mut self, host: &mut DivergenceHost<'_>) {
+        let Some(c) = host
+            .community_field()
             .as_ref()
             .filter(|_| self.given_before.is_none())
         else {
             return;
         };
-        let given = c.given_before(&self.log);
+        let given = c.given_before(host.log());
         if !given.is_empty() {
-            self.events.push(Event::CommunityChanged);
+            host.event(Event::CommunityChanged);
         }
         self.given_before = Some(given);
     }
 
     /// Of those, what is still so and this member may give, each said once: by
     /// whom, and the change that gives it, if one does.
-    fn may_give(&self) -> Vec<(Vec<u8>, PublicKey, Given, Option<Change>)> {
-        let Some(c) = self.community.as_ref() else {
+    pub(super) fn may_give(
+        &self,
+        view: &DivergenceView<'_>,
+    ) -> Vec<(Vec<u8>, PublicKey, Given, Option<Change>)> {
+        let Some(c) = view.community_field().as_ref() else {
             return Vec::new();
         };
         let mut all: Vec<(Vec<u8>, PublicKey, Given, Option<Change>)> = Vec::new();
@@ -2338,7 +2475,7 @@ impl Engine {
             let Some((by, now)) = now.filter(|_| !self.unsettled.told.contains(&id)) else {
                 continue;
             };
-            let may = |change: &Change| self.takes(&mut c.clone(), change);
+            let may = |change: &Change| self.takes(view, &mut c.clone(), change);
             let (given, change) = match (given, now) {
                 (Given::Unban(_), Given::Unban(who)) => {
                     let member = who.to_vec();
@@ -2349,7 +2486,7 @@ impl Engine {
                     (Given::Unban(who), Some(change))
                 }
                 (Given::Join(_), Given::Join(who)) => {
-                    let mine = c.base_permissions(&self.identity());
+                    let mine = c.base_permissions(&view.identity());
                     if !mine.contains(Permissions::KICK_MEMBERS) {
                         continue;
                     }
@@ -2383,8 +2520,8 @@ impl Engine {
     }
 
     /// [`Engine::left_open`] for those.
-    fn given_open(&self) -> Vec<LeftOpen> {
-        let shown = self.shown_community();
+    pub(super) fn given_open(&self, view: &DivergenceView<'_>) -> Vec<LeftOpen> {
+        let shown = view.shown_community();
         let role = |id: &Id| Some((*id, shown.as_ref()?.roles.get(id)?.name.clone()));
         let open = |(id, by, given, _): (Vec<u8>, PublicKey, Given, Option<Change>)| {
             let (what, who, roles) = match &given {
@@ -2394,18 +2531,21 @@ impl Engine {
                     (Taking::Roles, who, roles.iter().filter_map(role).collect())
                 }
             };
-            let called = |key: &PublicKey| (*key != self.identity()).then(|| self.who(key));
+            let called = |key: &PublicKey| (*key != view.identity()).then(|| self.who(view, key));
             let names: Vec<&str> = roles.iter().map(|(_, name)| name.as_str()).collect();
             let text = given_text(what, called(who).as_deref(), called(&by).as_deref(), &names);
             LeftOpen {
                 id,
                 way: WayIn::Given,
-                by: self.community.as_ref().map_or(by, |c| c.now_known_as(&by)),
-                by_name: self.who(&by),
+                by: view
+                    .community_field()
+                    .as_ref()
+                    .map_or(by, |c| c.now_known_as(&by)),
+                by_name: self.who(view, &by),
                 takes: None,
                 gives: Some(Takes {
                     what,
-                    member: Some((*who, self.who(who))),
+                    member: Some((*who, self.who(view, who))),
                     roles,
                     ..Takes::default()
                 }),
@@ -2413,15 +2553,15 @@ impl Engine {
                 text,
             }
         };
-        self.may_give().into_iter().map(open).collect()
+        self.may_give(view).into_iter().map(open).collect()
     }
 
     /// Every message moderators deleted, as the log held here says, by
     /// channel and id: but for numbers that a failover may have given to
     /// another message since.
-    pub fn deleted_by_log(&self) -> Vec<(Id, u64)> {
-        let failovers = self.failovers();
-        let deleted = self.log.iter().filter_map(|entry| {
+    pub fn deleted_by_log(&self, view: &DivergenceView<'_>) -> Vec<(Id, u64)> {
+        let failovers = self.failovers(view);
+        let deleted = view.log().iter().filter_map(|entry| {
             let entry = decode_entry(entry)?;
             let (channel, id) = deleted_by(entry.change.as_ref()?)?;
             let u = &self.unsettled;
@@ -2432,10 +2572,10 @@ impl Engine {
     }
 
     /// What the number of `gone` names now.
-    fn place_of(&self, gone: &Gone) -> Place {
+    pub(super) fn place_of(&self, view: &DivergenceView<'_>, gone: &Gone) -> Place {
         let (u, id) = (&self.unsettled, gone.id);
         let stay = gone.stay.clone().unwrap_or_default();
-        if stay == self.here() {
+        if stay == self.here(view) {
             return Place::Stands;
         }
         if let Some(at) = u.at(&stay) {
@@ -2443,8 +2583,8 @@ impl Engine {
             return u.place(gone.channel, at, id, of.map(Name::Ref));
         }
         // Heard of once all was settled.
-        let known = follow(&self.moves(), &stay).is_some();
-        if known && u.stands_since(&self.failovers(), stay.since, id) {
+        let known = follow(&self.moves(view), &stay).is_some();
+        if known && u.stands_since(&self.failovers(view), stay.since, id) {
             Place::Stands
         } else {
             Place::Unknown
@@ -2454,7 +2594,7 @@ impl Engine {
     /// Settles those deletions in `channel`: a message the hub has is hidden
     /// here and deleted again, one it lacks is hidden and deleted should its
     /// sender's app send it again.
-    fn settle_deletions(&mut self, channel: Id) {
+    pub(super) fn settle_deletions(&mut self, host: &mut DivergenceHost<'_>, channel: Id) {
         let (these, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.unsettled.to_delete)
             .into_iter()
             .partition(|g| g.channel == channel);
@@ -2462,12 +2602,12 @@ impl Engine {
         let gone = std::mem::take(&mut self.unsettled.gone);
         let (back, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(|g| {
             let of = <[u8; 16]>::try_from(g.message_ref.as_slice());
-            self.may_be_back(g, channel)
-                && of.is_ok_and(|of| self.number_here(channel, of).is_some())
+            self.may_be_back(&host.view(), g, channel)
+                && of.is_ok_and(|of| self.number_here(&host.view(), channel, of).is_some())
         });
         self.unsettled.gone = gone;
         let these = these.into_iter().chain(back);
-        let here = self.here();
+        let here = self.here(&host.view());
         // What a hub before lacked, this one may have. One that opens goes by
         // what it is ([`Engine::is_gone`]).
         let u = &self.unsettled;
@@ -2478,46 +2618,46 @@ impl Engine {
         let before = u.gone.iter().filter(|g| g.channel == channel && g.held);
         let mut before = before.filter(|g| !g.again && g.stay.as_ref() != Some(&here));
         if before.any(|g| closed(&g.id)) {
-            self.tell_lost_here(Some(channel), DELETION_UNSURE);
+            self.tell_lost_here(host, Some(channel), DELETION_UNSURE);
         }
         self.unsettled.doubted.clear();
         let mut others = Vec::new();
         for mut gone in these {
             let (id, stay) = (gone.id, gone.stay.clone().unwrap_or_default());
             let known = <[u8; 16]>::try_from(gone.message_ref.as_slice()).ok();
-            let of = known.or_else(|| self.reference_at(channel, id, &stay));
+            let of = known.or_else(|| self.reference_at(&host.view(), channel, id, &stay));
             gone.message_ref = of.map_or_else(Vec::new, |of| of.to_vec());
             if !gone.held {
-                others.push(self.doubt_deletion(gone, of));
+                others.push(self.doubt_deletion(host, gone, of));
                 continue;
             }
             // A thread's root takes its replies with it.
-            let mut sent = std::mem::take(&mut self.sent);
+            let mut sent = std::mem::take(host.sent_mut());
             sent.retain(|t| {
                 let there = t.channel == channel && t.stay() == stay;
                 let named = t.id == id || t.text.thread.is_some_and(|r| r.id == id);
-                let same = t.channel == channel && of == Some(self.reference_of(&t.text));
+                let same = t.channel == channel && of == Some(host.reference_of(&t.text));
                 !(there && named || same && t.stay() != here)
             });
-            self.sent = sent;
+            *host.sent_mut() = sent;
             if let Some(of) = of {
-                let me = self.identity();
-                self.drop_queued(channel, |t| {
+                let me = host.identity();
+                host.drop_queued(self, channel, |t| {
                     t.deletes.is_empty() && message_ref(&me, &t.send_id) == of
                 });
-                let sent = self.sent.iter().find(|t| {
-                    t.channel == channel && t.stay() == here && self.reference_of(&t.text) == of
+                let sent = host.sent().iter().find(|t| {
+                    t.channel == channel && t.stay() == here && host.reference_of(&t.text) == of
                 });
                 // This device's own, sent again before this was known.
-                let sent = sent.filter(|_| self.deleted_here(&gone));
+                let sent = sent.filter(|_| self.deleted_here(&host.view(), &gone));
                 if let Some((id, thread)) = sent.map(|t| (t.id, t.text.thread)) {
-                    let now = self.now_ms;
-                    self.delete_message(channel, &[(id, of)], thread, Signing::Never, now);
+                    let now = host.now_ms();
+                    host.delete_message(self, channel, &[(id, of)], thread, Signing::Never, now);
                     continue;
                 }
             }
-            let there = of.and_then(|of| self.number_here(channel, of));
-            let place = there.map_or_else(|| self.place_of(&gone), |_| Place::Stands);
+            let there = of.and_then(|of| self.number_here(&host.view(), channel, of));
+            let place = there.map_or_else(|| self.place_of(&host.view(), &gone), |_| Place::Stands);
             match place {
                 Place::Stands => {
                     let id = there.unwrap_or(id);
@@ -2527,9 +2667,9 @@ impl Engine {
                     {
                         gone.message_ref = of.to_vec();
                     }
-                    let may = self.may_delete(channel);
-                    if !self.deleted_here(&gone) {
-                        self.marks_still_there(&gone, id);
+                    let may = self.may_delete(&host.view(), channel);
+                    if !self.deleted_here(&host.view(), &gone) {
+                        self.marks_still_there(host, &gone, id);
                         if may {
                             // It has to be seen to be deleted again.
                             let gone = Gone {
@@ -2542,9 +2682,9 @@ impl Engine {
                             continue;
                         }
                     }
-                    self.events.push(Event::MessageDeleted { channel, id });
+                    host.event(Event::MessageDeleted { channel, id });
                     if !may {
-                        self.tell_lost_here(Some(channel), DELETION_LOST);
+                        self.tell_lost_here(host, Some(channel), DELETION_LOST);
                     }
                     self.unsettled.gone.push(Gone {
                         id,
@@ -2556,16 +2696,18 @@ impl Engine {
                 Place::Lost if of.is_some() => self.unsettled.gone.push(gone),
                 Place::Lost => {
                     if gone.untold {
-                        self.tell_lost_here(Some(channel), DELETION_TOO_LATE);
-                    } else if !self.deleted_here(&gone) {
+                        self.tell_lost_here(host, Some(channel), DELETION_TOO_LATE);
+                    } else if !self.deleted_here(&host.view(), &gone) {
                         others.push((gone, Place::Lost));
                     }
                 }
                 Place::Unknown => {
-                    if self.may_delete(channel) && !self.deleted_here(&gone) {
+                    if self.may_delete(&host.view(), channel)
+                        && !self.deleted_here(&host.view(), &gone)
+                    {
                         others.push((gone.clone(), Place::Unknown));
                     } else {
-                        self.tell_lost_here(Some(channel), DELETION_UNSURE);
+                        self.tell_lost_here(host, Some(channel), DELETION_UNSURE);
                     }
                     if of.is_some() {
                         self.unsettled.gone.push(gone);
@@ -2573,26 +2715,31 @@ impl Engine {
                 }
             }
         }
-        let me = self.identity();
+        let me = host.identity();
         trim_gone(&mut self.unsettled.gone, &me);
-        self.tell_of_deletions(channel, &others);
-        self.delete_again();
+        self.tell_of_deletions(host, channel, &others);
+        self.delete_again(host);
     }
 
     /// Another member's log held that a moderator deleted a message, `gone`
     /// with ref `of`, which this device never saw: it deletes and hides
     /// nothing for that. What this device sent and the hub lacks is given back
     /// rather than sent again. Gives what is to be told of it.
-    fn doubt_deletion(&mut self, gone: Gone, of: Option<[u8; 16]>) -> (Gone, Place) {
+    pub(super) fn doubt_deletion(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        gone: Gone,
+        of: Option<[u8; 16]>,
+    ) -> (Gone, Place) {
         let channel = gone.channel;
-        let sent = self.sent.iter().filter(|t| t.channel == channel);
+        let sent = host.sent().iter().filter(|t| t.channel == channel);
         let sent = sent.filter(|t| {
             let there = Some(t.stay()) == gone.stay;
             let named = t.id == gone.id || t.text.thread.is_some_and(|r| r.id == gone.id);
-            there && named || of == Some(self.reference_of(&t.text))
+            there && named || of == Some(host.reference_of(&t.text))
         });
         let mut doubted: Vec<[u8; 16]> = sent.map(|t| t.text.send_id).collect();
-        let queued = self.channels.get(&channel).into_iter();
+        let queued = host.channels().get(&channel).into_iter();
         doubted.extend(
             queued
                 .flat_map(|ch| &ch.outbox)
@@ -2600,23 +2747,23 @@ impl Engine {
                     Outgoing::Text(t) if t.deletes.is_empty() => Some(t),
                     _ => None,
                 })
-                .filter(|t| of == Some(self.reference_of(t)))
+                .filter(|t| of == Some(host.reference_of(t)))
                 .map(|t| t.send_id),
         );
         let doubted = doubted.into_iter().map(|id| (id, MAY_BE_DELETED));
         self.unsettled.doubted.extend(doubted);
-        let there = of.and_then(|of| self.number_here(channel, of));
-        let place = there.map_or_else(|| self.place_of(&gone), |_| Place::Stands);
+        let there = of.and_then(|of| self.number_here(&host.view(), channel, of));
+        let place = there.map_or_else(|| self.place_of(&host.view(), &gone), |_| Place::Stands);
         let gone = match place {
             Place::Stands => Gone {
                 id: there.unwrap_or(gone.id),
-                stay: Some(self.here()),
+                stay: Some(self.here(&host.view())),
                 ..gone
             },
             _ => gone,
         };
         if place == Place::Stands {
-            self.marks_still_there(&gone, gone.id);
+            self.marks_still_there(host, &gone, gone.id);
         }
         if of.is_some() {
             // Its sender's app may send it again.
@@ -2627,15 +2774,20 @@ impl Engine {
 
     /// Tells whoever may delete messages of `channel` once of what `others`
     /// deleted there, and what became of those messages.
-    fn tell_of_deletions(&mut self, channel: Id, others: &[(Gone, Place)]) {
+    pub(super) fn tell_of_deletions(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        others: &[(Gone, Place)],
+    ) {
         // One known by its ref is marked should it come.
         let quiet = |(g, place): &&(Gone, Place)| *place != Place::Lost || g.message_ref.is_empty();
         let others: Vec<_> = others.iter().filter(quiet).collect();
-        if others.is_empty() || !self.may_delete(channel) {
+        if others.is_empty() || !self.may_delete(&host.view(), channel) {
             return;
         }
         let all: Vec<&Gone> = others.iter().map(|(g, _)| g).collect();
-        let who = self.names_of(&all);
+        let who = self.names_of(&host.view(), &all);
         let n = all.len();
         let count = |of: Place| others.iter().filter(|(_, place)| *place == of).count();
         let these = |k: usize| match k {
@@ -2675,15 +2827,15 @@ impl Engine {
             1 => " Delete it again if it should go.",
             _ => " Delete them again if they should go.",
         };
-        self.tell_lost_here(Some(channel), said);
+        self.tell_lost_here(host, Some(channel), said);
     }
 
     /// Who deleted `all`.
-    fn names_of(&self, all: &[&Gone]) -> String {
+    pub(super) fn names_of(&self, view: &DivergenceView<'_>, all: &[&Gone]) -> String {
         let mut who: Vec<String> = Vec::new();
         for gone in all {
             let by = PublicKey::from_bytes(&gone.by).ok();
-            let name = by.map_or_else(|| "A moderator".to_owned(), |by| self.who(&by));
+            let name = by.map_or_else(|| "A moderator".to_owned(), |by| self.who(view, &by));
             if !who.contains(&name) {
                 who.push(name);
             }
@@ -2698,20 +2850,25 @@ impl Engine {
 
     /// The hub has the message of `gone`, which somebody else had deleted, as
     /// `id`: see [`Engine::still_there`].
-    fn marks_still_there(&mut self, gone: &Gone, id: u64) {
-        let here = self.here();
+    pub(super) fn marks_still_there(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        gone: &Gone,
+        id: u64,
+    ) {
+        let here = self.here(&host.view());
         let mut gone = Gone {
             id,
             stay: Some(here.clone()),
             ..gone.clone()
         };
         if gone.message_ref.is_empty() {
-            let known = self.reference_at(gone.channel, id, &here);
+            let known = self.reference_at(&host.view(), gone.channel, id, &here);
             gone.message_ref = known.map_or_else(Vec::new, |of| of.to_vec());
         }
         let named = |g: &Gone| !g.message_ref.is_empty() && g.message_ref == gone.message_ref;
         let same = |g: &Gone| (g.channel, g.id, &g.stay) == (gone.channel, id, &gone.stay);
-        let me = self.identity();
+        let me = host.identity();
         let all = &mut self.unsettled.still_there;
         let is_it = |g: &Gone| g.channel == gone.channel && (named(g) || same(g));
         // What this device's own log held counts before another's word.
@@ -2730,17 +2887,17 @@ impl Engine {
         }
         all.push(gone);
         trim_gone(all, &me);
-        self.keep(Keep::State);
-        self.events.push(Event::CommunityChanged);
+        host.keep(self, Keep::State);
+        host.event(Event::CommunityChanged);
     }
 
     /// Messages that others deleted just before the server failed, and that
     /// are there again: for whoever may delete them, until they are deleted
     /// or let be. Shown at the message, so that nobody takes it for a new one.
-    pub fn still_there(&self) -> Vec<StillThere> {
-        let here = Some(self.here());
+    pub fn still_there(&self, view: &DivergenceView<'_>) -> Vec<StillThere> {
+        let here = Some(self.here(view));
         let all = self.unsettled.still_there.iter();
-        all.filter(|g| self.may_delete(g.channel))
+        all.filter(|g| self.may_delete(view, g.channel))
             .map(|g| StillThere {
                 id: name_of_gone(g),
                 channel: g.channel,
@@ -2755,12 +2912,12 @@ impl Engine {
     /// Ways in that others closed just before the server failed, and that
     /// stand open since, and what they had no right to take away here: for
     /// whoever may take it away, until it is, or is let be.
-    pub fn left_open(&self) -> Vec<LeftOpen> {
-        let mut given = self.given_open();
+    pub fn left_open(&self, view: &DivergenceView<'_>) -> Vec<LeftOpen> {
+        let mut given = self.given_open(view);
         if self.unsettled.left_open.is_empty() {
             return given;
         }
-        let Some(c) = self.community.as_ref() else {
+        let Some(c) = view.community_field().as_ref() else {
             return Vec::new();
         };
         let all = self.unsettled.left_open.iter();
@@ -2769,33 +2926,33 @@ impl Engine {
             let by = PublicKey::from_bytes(&entry.author).ok()?;
             let change = entry.change?;
             let way = way_in(&change).unwrap_or(WayIn::Taken);
-            let again = takes_again(c, &entry_hash(signed), &change, &by, self.now)?;
-            self.takes(&mut c.clone(), &again).then_some(())?;
-            let own = self.their_app(c, &again, &by);
+            let again = takes_again(c, &entry_hash(signed), &change, &by, view.now())?;
+            self.takes(view, &mut c.clone(), &again).then_some(())?;
+            let own = self.their_app(view, c, &again, &by);
             let let_in_again = way == WayIn::Taken && c.outweighed(&change);
-            let takes = (way == WayIn::Taken).then(|| self.what_it_takes(c, &again));
+            let takes = (way == WayIn::Taken).then(|| self.what_it_takes(view, c, &again));
             let member = takes.as_ref().and_then(|takes| takes.member.as_ref());
             let text = match way {
                 WayIn::Taken => {
-                    let did = self.what_it_did(&c.as_now(&change))?;
+                    let did = self.what_it_did(view, &c.as_now(&change))?;
                     let why = match member.filter(|_| let_in_again) {
                         Some((_, who)) => format!("{who} was let in again since"),
                         None => "no longer had the right to".to_owned(),
                     };
-                    let by = first(&self.who(&by));
+                    let by = first(&self.who(view, &by));
                     format!("{by} {did} just before the old server failed, but {why}.")
                 }
-                _ => self.was_lost(&change, &by, own)?,
+                _ => self.was_lost(view, &change, &by, own)?,
             };
             Some(LeftOpen {
                 id: entry_hash(signed)[..8].to_vec(),
                 way,
                 by: c.now_known_as(&by),
-                by_name: self.who(&by),
+                by_name: self.who(view, &by),
                 takes,
                 gives: None,
                 let_in_again,
-                text: self.in_words_of_what_happened(text),
+                text: self.in_words_of_what_happened(view, text),
             })
         });
         let mut all: Vec<LeftOpen> = taken.collect();
@@ -2804,13 +2961,18 @@ impl Engine {
     }
 
     /// What `again` takes, in parts.
-    fn what_it_takes(&self, c: &Community, again: &Change) -> Takes {
+    pub(super) fn what_it_takes(
+        &self,
+        view: &DivergenceView<'_>,
+        c: &Community,
+        again: &Change,
+    ) -> Takes {
         use pb::set_overwrite::{Subject, Target};
-        let shown = self.shown_community();
+        let shown = view.shown_community();
         let shown = shown.as_ref().map_or(c, |shown| shown);
         let member = |key: &[u8]| {
             let key = PublicKey::from_bytes(key).ok()?;
-            Some((key, self.who(&key)))
+            Some((key, self.who(view, &key)))
         };
         let role = |id: Id| Some((id, shown.roles.get(&id)?.name.clone()));
         let mut takes = Takes::default();
@@ -2886,10 +3048,16 @@ impl Engine {
 
     /// Whether `by`'s own app makes `change` again by itself: not where they
     /// are gone, or may not any more.
-    fn their_app(&self, c: &Community, change: &Change, by: &PublicKey) -> &'static str {
+    pub(super) fn their_app(
+        &self,
+        view: &DivergenceView<'_>,
+        c: &Community,
+        change: &Change,
+        by: &PublicKey,
+    ) -> &'static str {
         // A leave goes again as one, whoever may remove members.
         let leaves = matches!(change, Change::Kick(k) if k.member == by.as_bytes());
-        match c.is_member(by) && (leaves || c.takes_from(by, change, self.next_time(c))) {
+        match c.is_member(by) && (leaves || c.takes_from(by, change, view.next_time(c))) {
             true => "Their own app does it again once it is back.",
             false => "",
         }
@@ -2898,27 +3066,27 @@ impl Engine {
     /// The person has done again what [`Engine::left_open`] names `id`: only
     /// what it took away, whatever else that change did. As
     /// [`Engine::change`].
-    pub fn take_again(&mut self, id: &[u8], now_ms: u64) -> bool {
-        let Some(c) = &self.community else {
+    pub fn take_again(&mut self, host: &mut DivergenceHost<'_>, id: &[u8], now_ms: u64) -> bool {
+        let Some(c) = &host.community_field() else {
             return false;
         };
         let mut all = self.unsettled.left_open.iter();
         let Some(signed) = all.find(|signed| entry_hash(signed)[..8] == *id) else {
-            let mut given = self.may_give().into_iter();
+            let mut given = self.may_give(&host.view()).into_iter();
             let change = given.find(|(of, ..)| of == id).and_then(|given| given.3);
-            return change.is_some_and(|change| self.change(change, now_ms));
+            return change.is_some_and(|change| host.changed(self, change, now_ms));
         };
         let entry = decode_entry(signed);
         let again = entry.and_then(|entry| {
             let by = PublicKey::from_bytes(&entry.author).ok()?;
-            takes_again(c, &entry_hash(signed), &entry.change?, &by, self.now)
+            takes_again(c, &entry_hash(signed), &entry.change?, &by, host.now())
         });
-        again.is_some_and(|again| self.change(again, now_ms))
+        again.is_some_and(|again| host.changed(self, again, now_ms))
     }
 
     /// The person leaves what [`Engine::left_open`] or
     /// [`Engine::still_there`] names `id` as it is.
-    pub fn let_be(&mut self, id: &[u8]) {
+    pub fn let_be(&mut self, host: &mut DivergenceHost<'_>, id: &[u8]) {
         let given = self.given_before.iter().flatten();
         let given = given.map(|(signed, _)| given_id(signed));
         let given: Vec<_> = given.filter(|of| of == id).collect();
@@ -2927,31 +3095,36 @@ impl Engine {
         u.left_open.retain(|signed| entry_hash(signed)[..8] != *id);
         u.still_there.retain(|g| name_of_gone(g) != id);
         // Nor is it marked again should it come once more.
-        let me = self.keys.identity.public();
+        let me = host.identity();
         let mine = |g: &Gone| g.held && g.by == me.as_bytes();
         u.gone
             .retain(|g| g.id == 0 || mine(g) || name_of_gone(g) != id);
-        self.keep(Keep::State);
-        self.events.push(Event::CommunityChanged);
+        host.keep(self, Keep::State);
+        host.event(Event::CommunityChanged);
     }
 
     /// `change` by `by` landed: what it settles of those isn't shown again,
     /// should it be undone later.
-    pub(crate) fn settles_what_was_left(&mut self, change: &Change, by: &PublicKey) {
+    pub(crate) fn settles_what_was_left(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        change: &Change,
+        by: &PublicKey,
+    ) {
         let u = &self.unsettled;
         if u.left_open.is_empty() && u.still_there.is_empty() && u.for_rights.is_empty() {
             return;
         }
-        if gives_rights(change) && !self.fetching_entries() {
-            self.looks_again_with_rights();
+        if gives_rights(change) && !host.fetching_entries() {
+            self.looks_again_with_rights(host);
         }
-        let here = Some(self.here());
+        let here = Some(self.here(&host.view()));
         let u = &mut self.unsettled;
         if let Some((channel, id)) = deleted_by(change) {
             u.still_there
                 .retain(|g| (g.channel, g.id, &g.stay) != (channel, id, &here));
         }
-        let c = self.community.as_ref();
+        let c = host.community_field().as_ref();
         u.left_open.retain(|signed| {
             let Some(entry) = decode_entry(signed) else {
                 return false;
@@ -2960,7 +3133,7 @@ impl Engine {
             let (Some(author), Some(lost), Some(c)) = (author, entry.change, c) else {
                 return false;
             };
-            let again = takes_again(c, &entry_hash(signed), &lost, &author, self.now);
+            let again = takes_again(c, &entry_hash(signed), &lost, &author, host.now());
             let (lost, author) = (c.as_now(&lost), c.now_known_as(&author));
             again.is_some() && !undoes(change, by, &lost, &author)
         });
@@ -2968,7 +3141,7 @@ impl Engine {
 
     /// What this member had no right to make again is looked at anew: they
     /// may have it now.
-    fn looks_again_with_rights(&mut self) {
+    pub(super) fn looks_again_with_rights(&mut self, host: &mut DivergenceHost<'_>) {
         let entries = std::mem::take(&mut self.unsettled.for_rights);
         if entries.is_empty() {
             return;
@@ -2977,19 +3150,19 @@ impl Engine {
         let these: BTreeSet<Vec<u8>> = entries.iter().map(named).collect();
         self.unsettled.told.retain(|hash| !these.contains(hash));
         self.lost_carried.extend(entries);
-        self.make_lost_changes_again();
+        self.make_lost_changes_again(host);
     }
 
-    fn may_delete(&self, channel: Id) -> bool {
-        let me = self.identity();
-        self.community.as_ref().is_some_and(|c| {
-            c.channel_permissions(&me, channel, self.now)
+    pub(super) fn may_delete(&self, view: &DivergenceView<'_>, channel: Id) -> bool {
+        let me = view.identity();
+        view.community_field().as_ref().is_some_and(|c| {
+            c.channel_permissions(&me, channel, view.now())
                 .contains(Permissions::MANAGE_MESSAGES)
         })
     }
 
     /// Submits those deletions, until the log shows them.
-    fn delete_again(&mut self) {
+    pub(super) fn delete_again(&mut self, host: &mut DivergenceHost<'_>) {
         let again: Vec<_> = {
             let gone = self.unsettled.gone.iter().filter(|g| g.again);
             gone.map(|g| (g.channel, g.id, g.message_ref.as_slice().try_into().ok()))
@@ -3000,9 +3173,9 @@ impl Engine {
                 channel,
                 message_id: id.to_be_bytes().to_vec(),
             });
-            let asked = self.changes().iter().chain(self.submitted());
-            if self.may_delete(channel) && !{ asked }.any(|a| a.change == change) {
-                self.changes_mut().push_back(Asked {
+            let asked = host.changes().iter().chain(host.submitted());
+            if self.may_delete(&host.view(), channel) && !{ asked }.any(|a| a.change == change) {
+                host.changes_mut().push_back(Asked {
                     of,
                     ..change.into()
                 });
@@ -3014,37 +3187,37 @@ impl Engine {
 
     /// The log is as new as the hub's, and says in which stay this device is:
     /// the hub may be the one it was at before a failover, come back.
-    pub(crate) fn settling_starts(&mut self) {
-        if self.is_reading() || self.fetching_entries() || self.moved_away().is_some() {
+    pub(crate) fn settling_starts(&mut self, host: &mut DivergenceHost<'_>) {
+        if host.is_reading() || host.fetching_entries() || host.moved_away() {
             return;
         }
-        let since = self.log_stay().since;
+        let since = self.log_stay(&host.view()).since;
         if *self.stay.get_or_insert(since) != since {
-            self.moved_from(&self.here());
+            self.moved_from(host, &self.here(&host.view()));
         }
-        self.hear_what_the_hub_says();
+        self.hear_what_the_hub_says(host);
         let unread = self.unsettled.channels.iter();
         let unread = unread.filter(|(_, s)| matches!(s, Settling::Unread(_)));
         if self.unsettled.left.is_empty() {
             // The hub before counts after all, and all its numbers.
             for channel in unread.map(|(&id, _)| id).collect::<Vec<_>>() {
-                self.settle_deletions(channel);
-                self.tell_copied(channel, Some(ALL), false);
+                self.settle_deletions(host, channel);
+                self.tell_copied(host, channel, Some(ALL), false);
             }
         }
-        self.delete_again();
-        self.make_lost_changes_again();
-        self.looks_again_with_rights();
-        self.settle_taken_over();
+        self.delete_again(host);
+        self.make_lost_changes_again(host);
+        self.looks_again_with_rights(host);
+        self.settle_taken_over(host);
     }
 
     /// How far the copies went since each hub was left, where the one that
     /// counts says so of every failover since.
-    fn hear_what_the_hub_says(&mut self) {
+    pub(super) fn hear_what_the_hub_says(&mut self, host: &mut DivergenceHost<'_>) {
         if self.unsettled.left.is_empty() {
             return;
         }
-        let failovers = self.failovers();
+        let failovers = self.failovers(&host.view());
         let u = &mut self.unsettled;
         for l in &mut u.left {
             let since = failovers.iter().filter(|&&from| from >= l.way.from);
@@ -3059,38 +3232,48 @@ impl Engine {
 
     /// The newest page of `channel` was read, all there is (`whole`) or not,
     /// or can't be (`refused`).
-    pub(crate) fn newest_was_read(&mut self, channel: Id, refused: bool, whole: bool) {
-        self.channels.entry(channel).or_default().whole = Some(whole);
+    pub(crate) fn newest_was_read(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        refused: bool,
+        whole: bool,
+    ) {
+        host.channels_mut().entry(channel).or_default().whole = Some(whole);
         if let Some(reading) = self.unsettled.unread(channel) {
             (reading.begun, reading.refused) = (true, refused);
             (reading.whole, reading.asking) = (whole, reading.asking && !refused);
-            self.settle_taken_over();
+            self.settle_taken_over(host);
         }
-        self.make_lost_changes_again();
-        self.submit_next();
+        self.make_lost_changes_again(host);
+        host.submit_next(self);
     }
 
     /// The numbers in question in `channel`: the stay that gave each, and what
     /// it names there; and whether each is looked up wherever it lies, since a
     /// copy may lack one below its newest. What is too old to go again isn't.
-    fn numbers_in_question(&self, channel: Id) -> Vec<(usize, u64, Option<Name>, bool)> {
+    pub(super) fn numbers_in_question(
+        &self,
+        view: &DivergenceView<'_>,
+        channel: Id,
+    ) -> Vec<(usize, u64, Option<Name>, bool)> {
         let u = &self.unsettled;
         let mut all = Vec::new();
         let named = |at: usize, text: &Queued, always: bool| {
             let named = named_by(text).into_iter();
             named.map(move |(id, name)| (at, id, Some(name), always))
         };
-        for t in self.sent.iter().filter(|t| t.channel == channel) {
+        for t in view.sent().iter().filter(|t| t.channel == channel) {
             if let Some(at) = u.at(&t.stay()) {
-                let new = self.is_recent(t);
-                all.push((at, t.id, Some(Name::Ref(self.reference_of(&t.text))), new));
+                let new = self.is_recent(view, t);
+                all.push((at, t.id, Some(Name::Ref(view.reference_of(&t.text))), new));
                 let edit = Some(t.text.edited_in).filter(|&edit| edit != 0);
                 all.extend(edit.map(|edit| (at, edit, None, new)));
                 all.extend(named(at, &t.text, new));
             }
         }
         let waiting = u.waiting_of();
-        let queued = self.channels.get(&channel).into_iter();
+        let queued = view.channels().get(&channel).into_iter();
         for o in queued.flat_map(|ch| &ch.outbox) {
             if let Outgoing::Text(t) = o
                 && let Some(&at) = waiting.get(&t.send_id)
@@ -3105,13 +3288,13 @@ impl Engine {
         }
         // A hub before lacked these; this one may have them again.
         let last = u.left.len().checked_sub(1);
-        for g in u.gone.iter().filter(|g| self.may_be_back(g, channel)) {
+        for g in u.gone.iter().filter(|g| self.may_be_back(view, g, channel)) {
             let of = <[u8; 16]>::try_from(g.message_ref.as_slice()).ok();
             all.extend(last.map(|at| (at, g.id, of.map(Name::Ref), true)));
         }
         // A reply this member deleted is seen by nobody here who doesn't open
         // its thread.
-        let me = self.identity();
+        let me = view.identity();
         let own = |d: &&DeletedByAuthor| d.channel == channel && d.by == me.as_bytes();
         for d in self.deleted_lately.iter().filter(own) {
             let of = <[u8; 16]>::try_from(d.message_ref.as_slice()).ok();
@@ -3128,25 +3311,25 @@ impl Engine {
     }
 
     /// Whether the text `t` is new enough to go again by itself.
-    fn is_recent(&self, t: &SentText) -> bool {
-        t.taken_at == 0 || self.now.saturating_sub(t.taken_at) <= SENDS_AGAIN_SECONDS
+    pub(super) fn is_recent(&self, view: &DivergenceView<'_>, t: &SentText) -> bool {
+        t.taken_at == 0 || view.now().saturating_sub(t.taken_at) <= SENDS_AGAIN_SECONDS
     }
 
     /// What is still to be looked at in `channel` before it is settled.
-    fn next_question(&self, channel: Id) -> Option<Ask> {
+    pub(super) fn next_question(&self, view: &DivergenceView<'_>, channel: Id) -> Option<Ask> {
         let u = &self.unsettled;
         let Some(Settling::Unread(reading)) = u.channels.get(&channel) else {
             return None;
         };
         let asked = |ask: Ask| reading.backs.get(&ask).is_some_and(|back| back.over);
         if reading.blocks.len() < BLOCKS {
-            let numbers = self.numbers_in_question(channel).into_iter();
+            let numbers = self.numbers_in_question(view, channel).into_iter();
             let open = numbers.filter(|&(at, id, _, always)| {
                 let looked = reading.rows.contains_key(&id) || reading.looked_up(id);
                 !looked && (always || id > u.left[at].through())
             });
             // This device's own first, should there be too many.
-            let own = |id: u64| self.sent.iter().any(|t| t.id == id);
+            let own = |id: u64| view.sent().iter().any(|t| t.id == id);
             if let Some((_, id)) = open.map(|(_, id, ..)| (own(id), id)).max() {
                 return Some(Ask::Block(id - id % BLOCK));
             }
@@ -3157,15 +3340,15 @@ impl Engine {
             return Some(Ask::Copied);
         }
         // Later changes of what a lost or waiting one changes.
-        let lost = self.sent.iter().filter(|t| t.channel == channel);
+        let lost = view.sent().iter().filter(|t| t.channel == channel);
         let lost = lost.filter_map(|t| {
             let at = u.at(&t.stay())?;
-            let name = Name::Ref(self.reference_of(&t.text));
+            let name = Name::Ref(view.reference_of(&t.text));
             let stands = u.place(channel, at, t.id, Some(name)) == Place::Stands;
             (!stands).then_some((at, &t.text))
         });
         let waiting = u.waiting_of();
-        let queued = self.channels.get(&channel).into_iter();
+        let queued = view.channels().get(&channel).into_iter();
         let queued = queued.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
             Outgoing::Text(t) => Some((*waiting.get(&t.send_id)?, t)),
             _ => None,
@@ -3185,7 +3368,7 @@ impl Engine {
         since.map(Ask::Since)
     }
 
-    fn look(&mut self, channel: Id, ask: Ask) {
+    pub(super) fn look(&mut self, host: &mut DivergenceHost<'_>, channel: Id, ask: Ask) {
         let Some(reading) = self.unsettled.unread(channel) else {
             return;
         };
@@ -3211,22 +3394,29 @@ impl Engine {
             Ask::Copied => {}
         }
         let pending = Pending::Numbers { channel, ask };
-        self.request(pending, Request::GetHistory(history));
+        host.request(self, pending, Request::GetHistory(history));
     }
 
     /// The answer to [`Engine::look`], only for what the record needs: the
     /// app hears of these messages as it reads the channel.
-    pub(crate) fn numbers_looked_at(&mut self, channel: Id, ask: Ask, page: &[pb::StoredMessage]) {
-        let slot = self
-            .slot_of(channel)
-            .and_then(|slot| self.slots.get_mut(&slot));
-        let mut group = slot.and_then(|s| s.group.as_mut());
-        let me = self.keys.identity.public();
+    pub(crate) fn numbers_looked_at(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        ask: Ask,
+        page: &[pb::StoredMessage],
+    ) {
+        let me = host.identity();
         for m in page.iter().filter(|m| m.deleted_hash.is_empty()) {
-            let group = group.as_mut();
-            let opened = group.and_then(|g| g.open_history(&m.envelope, m.epoch).ok());
-            let opened = opened.filter(|o| o.channel == channel);
-            self.unsettled.read(m, opened.as_ref(), &me, &self.log);
+            let opened = {
+                let slot = host
+                    .slot_of(channel)
+                    .and_then(|slot| host.slots_mut().get_mut(&slot));
+                let group = slot.and_then(|s| s.group.as_mut());
+                let opened = group.and_then(|g| g.open_history(&m.envelope, m.epoch).ok());
+                opened.filter(|o| o.channel == channel)
+            };
+            self.unsettled.read(m, opened.as_ref(), &me, host.log());
         }
         let last = self.unsettled.left.iter().map(|l| l.way.signed_at).max();
         let there = match self.unsettled.channels.get(&channel) {
@@ -3241,7 +3431,7 @@ impl Engine {
         let found = match ask {
             Ask::Block(first) => {
                 reading.blocks.insert(first);
-                return self.settle_taken_over();
+                return self.settle_taken_over(host);
             }
             Ask::Copied => there,
             Ask::Since(_) => {
@@ -3255,12 +3445,18 @@ impl Engine {
         let more = !found && page.len() >= BACK_PAGE as usize;
         back.cut = more && back.pages >= PAGES;
         back.over = !more || back.cut;
-        self.settle_taken_over();
+        self.settle_taken_over(host);
     }
 
     // -- Settling -------------------------------------------------------------
 
-    fn tell_copied(&mut self, channel: Id, id: Option<u64>, refused: bool) {
+    pub(super) fn tell_copied(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        id: Option<u64>,
+        refused: bool,
+    ) {
         match id {
             Some(id) => {
                 let told = Settling::Told(id);
@@ -3270,7 +3466,7 @@ impl Engine {
                 self.unsettled.channels.remove(&channel);
             }
         }
-        self.events.push(Event::CopiedThrough {
+        host.event(Event::CopiedThrough {
             channel,
             id,
             refused,
@@ -3280,14 +3476,14 @@ impl Engine {
     /// Goes on with what is to be looked at, and settles what is known. Where
     /// the hub doesn't say how far its copy went, any channel may show that it
     /// went further, so they are settled together once all are that can be.
-    pub(crate) fn settle_taken_over(&mut self) {
-        if !self.signed_in() || self.fetching_entries() || self.is_reading() {
+    pub(crate) fn settle_taken_over(&mut self, host: &mut DivergenceHost<'_>) {
+        if !host.signed_in() || host.fetching_entries() || host.is_reading() {
             return;
         }
-        if self.moved_away().is_some() {
+        if host.moved_away() {
             return;
         }
-        self.settle_late_deletions();
+        self.settle_late_deletions(host);
         if self.unsettled.left.is_empty() {
             return;
         }
@@ -3296,9 +3492,9 @@ impl Engine {
         let unread = self.unsettled.channels.iter();
         let unread = unread.filter(|(_, s)| matches!(s, Settling::Unread(_)));
         for channel in unread.map(|(&channel, _)| channel).collect::<Vec<_>>() {
-            let ch = self.channels.get(&channel);
+            let ch = host.channels().get(&channel);
             let (ready, deletions) = ch.map_or((false, false), |c| (c.ready, c.asking_deletions));
-            let reads = self.reads_texts(channel);
+            let reads = host.reads_texts(channel);
             let Some(reading) = self.unsettled.unread(channel) else {
                 continue;
             };
@@ -3308,10 +3504,10 @@ impl Engine {
                 (busy, waits) = (busy || ready, waits || !ready);
             } else if reading.asking || deletions {
                 busy = true;
-            } else if let Some(ask) = self.next_question(channel) {
-                self.look(channel, ask);
+            } else if let Some(ask) = self.next_question(&host.view(), channel) {
+                self.look(host, channel, ask);
                 busy = true;
-            } else if self.is_unsure(channel) {
+            } else if self.is_unsure(&host.view(), channel) {
                 unsure.push(channel);
             } else {
                 done.push(channel);
@@ -3322,8 +3518,9 @@ impl Engine {
         }
         if (waits || !unsure.is_empty()) && !self.unsettled.waited {
             // Keys may still come.
-            let until = self.now_ms + NOT_READY_MS;
-            self.unsettled.waited = self.now_ms >= *self.unsettled.wait_until.get_or_insert(until);
+            let until = host.now_ms() + NOT_READY_MS;
+            self.unsettled.waited =
+                host.now_ms() >= *self.unsettled.wait_until.get_or_insert(until);
         }
         if self.unsettled.waited {
             self.unsettled.wait_until = None;
@@ -3335,16 +3532,16 @@ impl Engine {
             return;
         }
         for channel in done {
-            self.settle_channel(channel);
+            self.settle_channel(host, channel);
         }
-        self.settled();
-        self.make_lost_changes_again();
-        self.keep(Keep::State);
-        self.submit_next();
+        self.settled(host);
+        self.make_lost_changes_again(host);
+        host.keep(self, Keep::State);
+        host.submit_next(self);
     }
 
     /// Whether a key still to come may tell more of what is in question.
-    fn is_unsure(&self, channel: Id) -> bool {
+    pub(super) fn is_unsure(&self, view: &DivergenceView<'_>, channel: Id) -> bool {
         let u = &self.unsettled;
         let Some(Settling::Unread(reading)) = u.channels.get(&channel) else {
             return false;
@@ -3355,40 +3552,40 @@ impl Engine {
                 .get(&id)
                 .is_some_and(|row| row.opened.is_none())
         };
-        let numbers = self.numbers_in_question(channel).into_iter();
+        let numbers = self.numbers_in_question(view, channel).into_iter();
         { numbers }.any(|(at, id, name, _)| {
             let place = u.place(channel, at, id, name);
             (place == Place::Unknown && closed(id)) || (place == Place::Lost && reading.hides(id))
         })
     }
 
-    pub(crate) fn settling_tick(&mut self) {
-        let due = |at: u64| self.now_ms >= at;
+    pub(crate) fn settling_tick(&mut self, host: &mut DivergenceHost<'_>) {
+        let due = |at: u64| host.now_ms() >= at;
         if self.unsettled.wait_until.is_some_and(due) {
             // Whatever it finds, the wait is over: one left standing would
             // have the app called without end.
             (self.unsettled.wait_until, self.unsettled.waited) = (None, true);
-            self.settle_taken_over();
+            self.settle_taken_over(host);
         }
     }
 
     /// Deletions another member carried over after their channel was settled.
-    fn settle_late_deletions(&mut self) {
+    pub(super) fn settle_late_deletions(&mut self, host: &mut DivergenceHost<'_>) {
         let late = self.unsettled.to_delete.iter().map(|g| g.channel);
         let late: BTreeSet<Id> = late.filter(|c| !self.unsettled.holds(*c)).collect();
         if late.is_empty() {
             return;
         }
         for channel in late {
-            self.settle_deletions(channel);
+            self.settle_deletions(host, channel);
         }
-        self.keep(Keep::State);
-        self.submit_next();
+        host.keep(self, Keep::State);
+        host.submit_next(self);
     }
 
     /// Nothing is left to look at: the hubs before are done with.
-    fn settled(&mut self) {
-        let failovers = self.failovers();
+    pub(super) fn settled(&mut self, host: &mut DivergenceHost<'_>) {
+        let failovers = self.failovers(&host.view());
         let u = &mut self.unsettled;
         if (u.channels.values()).any(|s| matches!(s, Settling::Unread(_))) {
             return;
@@ -3414,7 +3611,7 @@ impl Engine {
     /// meant to be gone by now stays gone; what may have been deleted since,
     /// or can't go again as it was, is given back to the person, as is what
     /// waits for a message the hub lacks or that can't be told from another.
-    fn settle_channel(&mut self, channel: Id) {
+    pub(super) fn settle_channel(&mut self, host: &mut DivergenceHost<'_>, channel: Id) {
         // Deletions by number alone, which what this device sent may be.
         let unnamed = self.unsettled.to_delete.iter();
         let unnamed = unnamed.filter(|g| g.channel == channel && g.message_ref.is_empty());
@@ -3429,31 +3626,31 @@ impl Engine {
             }
         });
         let unnamed = unnamed.collect();
-        self.settle_deletions(channel);
+        self.settle_deletions(host, channel);
         // Its messages were meant to be gone.
-        if self.was_deleted(channel) {
-            self.sent.retain(|t| t.channel != channel);
+        if self.was_deleted(&host.view(), channel) {
+            host.sent_mut().retain(|t| t.channel != channel);
         } else {
-            let (own, any) = self.deletion_was_lost(channel);
+            let (own, any) = self.deletion_was_lost(&host.view(), channel);
             let before = |t: &SentText, at: Option<u64>| {
                 t.channel == channel && t.taken_at != 0 && Some(t.taken_at) <= at
             };
-            self.sent.retain(|t| !before(t, own));
-            let doubted = self.sent.iter().filter(|t| before(t, any));
+            host.sent_mut().retain(|t| !before(t, own));
+            let doubted = host.sent().iter().filter(|t| before(t, any));
             let doubted = doubted.map(|t| (t.text.send_id, CHANNEL_WAS_DELETED));
             self.unsettled.doubted.extend(doubted.collect::<Vec<_>>());
         }
-        self.only_last_changes(channel);
-        let dropped = self.what_the_hub_lacks(channel, unnamed);
-        self.numbers_go_on(channel);
+        self.only_last_changes(host, channel);
+        let dropped = self.what_the_hub_lacks(host, channel, unnamed);
+        self.numbers_go_on(host, channel);
         let mut told = Told::default();
-        let again = self.sends_again(channel, dropped, &mut told);
-        self.sort_outbox(channel, again, &mut told);
+        let again = self.sends_again(host, channel, dropped, &mut told);
+        self.sort_outbox(host, channel, again, &mut told);
         if told.quote {
-            self.tell_lost_here(Some(channel), QUOTE_LOST);
+            self.tell_lost_here(host, Some(channel), QUOTE_LOST);
         }
         if told.reactions {
-            self.tell_lost_here(Some(channel), REACTIONS_LOST);
+            self.tell_lost_here(host, Some(channel), REACTIONS_LOST);
         }
         let reading = self.unsettled.unread(channel);
         let refused = reading.as_ref().is_some_and(|r| r.refused);
@@ -3461,50 +3658,55 @@ impl Engine {
         let cut = back.is_some_and(|back| back.cut);
         // Others' messages here may have been copied further than those of the
         // channels that could be read.
-        let unknown = refused || cut || !self.reads_texts(channel);
+        let unknown = refused || cut || !host.reads_texts(channel);
         let shown = self.unsettled.shown_through().filter(|_| !unknown);
         let shared = shown.or(self.unsettled.said_through());
-        self.tell_copied(channel, shared, refused);
-        self.sync_channel(channel);
+        self.tell_copied(host, channel, shared, refused);
+        host.sync_channel(self, channel);
     }
 
     /// Lets go of this device's edits and reactions that a later one of its
     /// own of the same message took the place of.
-    fn only_last_changes(&mut self, channel: Id) {
-        let waiting = self.channels.get(&channel).into_iter();
+    pub(super) fn only_last_changes(&mut self, host: &mut DivergenceHost<'_>, channel: Id) {
+        let waiting = host.channels().get(&channel).into_iter();
         let waiting = waiting.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
             Outgoing::Text(t) => names(&t.content),
             _ => None,
         });
         let mut later: BTreeSet<Named> = waiting.collect();
         let mut last = Vec::new();
-        for t in std::mem::take(&mut self.sent).into_iter().rev() {
+        for t in std::mem::take(host.sent_mut()).into_iter().rev() {
             let named = names(&t.text.content).filter(|_| t.channel == channel);
             if named.is_none_or(|named| later.insert(named)) {
                 last.push(t);
             }
         }
-        self.sent = last.into_iter().rev().collect();
+        *host.sent_mut() = last.into_iter().rev().collect();
     }
 
     /// Takes this device's texts that the hub lacks from the noted ones, and
     /// has the others go by the hub's name. `deleted`: numbers a moderator
     /// deleted by what a failover lost.
-    fn what_the_hub_lacks(&mut self, channel: Id, mut deleted: Vec<Deleted>) -> Vec<Dropped> {
-        let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
+    pub(super) fn what_the_hub_lacks(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        mut deleted: Vec<Deleted>,
+    ) -> Vec<Dropped> {
+        let (hub, space) = (host.hub_name().to_owned(), host.hub_space());
         let since = self.stay.unwrap_or(0);
-        let closed = !self.reads_texts(channel);
+        let closed = !host.reads_texts(channel);
         let (mut dropped, mut kept) = (Vec::new(), VecDeque::new());
-        let lost = self.own_texts_lost(channel);
+        let lost = self.own_texts_lost(&host.view(), channel);
         let mut unknown_words = Vec::new();
-        for mut t in std::mem::take(&mut self.sent) {
+        for mut t in std::mem::take(host.sent_mut()) {
             let u = &self.unsettled;
             let at = u.at(&t.stay()).filter(|_| t.channel == channel);
             let (Some(at), Some(Settling::Unread(reading))) = (at, u.channels.get(&channel)) else {
                 kept.push_back(t);
                 continue;
             };
-            let name = Name::Ref(self.reference_of(&t.text));
+            let name = Name::Ref(host.reference_of(&t.text));
             let looked = reading.looked_up(t.id) || reading.rows.contains_key(&t.id);
             // The copy of a server that failed 15 minutes later or more held
             // what is older, where nothing can be looked up.
@@ -3525,7 +3727,7 @@ impl Engine {
                 unknown_words.push(t);
             } else if stands
                 && !long_ago
-                && self.names_a_lost_one(channel, at, &t.text, reading, &lost)
+                && self.names_a_lost_one(&host.view(), channel, at, &t.text, reading, &lost)
             {
                 // It is of nothing here. Under its send id the hub has it.
                 dropped.push(Dropped {
@@ -3552,16 +3754,16 @@ impl Engine {
                 });
             }
         }
-        self.sent = kept;
+        *host.sent_mut() = kept;
         for t in unknown_words {
-            self.sent_long_before(&t);
+            self.sent_long_before(host, &t);
         }
         if dropped.is_empty() {
             return dropped;
         }
         // A copy may have had one, and a moderator deleted it there.
-        let moves = self.moves();
-        let logged = self.log.iter().filter_map(decode_entry).filter_map(|e| {
+        let moves = self.moves(&host.view());
+        let logged = host.log().iter().filter_map(decode_entry).filter_map(|e| {
             let (of, id) = deleted_by(e.change.as_ref()?)?;
             (of == channel).then(|| Deleted {
                 id,
@@ -3574,7 +3776,7 @@ impl Engine {
         deleted.extend(logged);
         dropped.retain_mut(|d| {
             let left = &self.unsettled.left[d.hub];
-            let of = self.reference_of(&d.text.text);
+            let of = host.reference_of(&d.text.text);
             let mut gone = false;
             for deletion in deleted.iter().filter(|x| x.id == d.text.id) {
                 let (after, held) = (deletion.after, deletion.held);
@@ -3586,7 +3788,7 @@ impl Engine {
                 }
                 let there = match own {
                     true => Some(of),
-                    false => self.reference_at(channel, deletion.id, &deletion.stay),
+                    false => self.reference_at(&host.view(), channel, deletion.id, &deletion.stay),
                 };
                 match there {
                     Some(there) if there != of => {}
@@ -3605,10 +3807,14 @@ impl Engine {
     }
 
     /// The refs of this device's texts in `channel` that the hub lacks.
-    fn own_texts_lost(&self, channel: Id) -> BTreeSet<[u8; 16]> {
-        let own = self.sent.iter().filter(|t| t.channel == channel);
+    pub(super) fn own_texts_lost(
+        &self,
+        view: &DivergenceView<'_>,
+        channel: Id,
+    ) -> BTreeSet<[u8; 16]> {
+        let own = view.sent().iter().filter(|t| t.channel == channel);
         let lost = own.filter_map(|t| {
-            let (at, of) = (self.unsettled.at(&t.stay())?, self.reference_of(&t.text));
+            let (at, of) = (self.unsettled.at(&t.stay())?, view.reference_of(&t.text));
             let place = self.unsettled.place(channel, at, t.id, Some(Name::Ref(of)));
             (place == Place::Lost).then_some(of)
         });
@@ -3618,8 +3824,9 @@ impl Engine {
     /// Whether `text`, which the hub has, is a change of a message or an answer
     /// in a thread that has lost its number there: nobody sees it so. `lost`:
     /// this device's own that go again.
-    fn names_a_lost_one(
+    pub(super) fn names_a_lost_one(
         &self,
+        view: &DivergenceView<'_>,
         channel: Id,
         at: usize,
         text: &Queued,
@@ -3631,8 +3838,8 @@ impl Engine {
             return false;
         }
         // Not there, it may as well be older than what is kept.
-        let kept = self
-            .community
+        let kept = view
+            .community_field()
             .as_ref()
             .is_some_and(|c| c.retention_days == 0);
         let kept = kept && text.lasting.after == 0;
@@ -3652,9 +3859,9 @@ impl Engine {
 
     /// Has the deletions heard and the texts noted by number alone go by the
     /// hub's name, and says how many of those it lacks.
-    fn numbers_go_on(&mut self, channel: Id) {
-        let here = Some(self.here());
-        let me = self.identity();
+    pub(super) fn numbers_go_on(&mut self, host: &mut DivergenceHost<'_>, channel: Id) {
+        let here = Some(self.here(&host.view()));
+        let me = host.identity();
         let (mut there, mut unsure) = (Vec::new(), false);
         let u = &mut self.unsettled;
         for mut d in std::mem::take(&mut self.deleted_lately) {
@@ -3708,12 +3915,12 @@ impl Engine {
         }
         self.sent_before.retain(|b| !b.ids.is_empty());
         if unsure {
-            self.tell_lost_here(Some(channel), OWN_DELETION_UNSURE);
+            self.tell_lost_here(host, Some(channel), OWN_DELETION_UNSURE);
         }
         // Deleted on one of this member's devices, and the hub doesn't know.
         for named in there {
-            let now = self.now_ms;
-            self.delete_message(channel, &[named], None, Signing::Never, now);
+            let now = host.now_ms();
+            host.delete_message(self, channel, &[named], None, Signing::Never, now);
         }
         let what = |n: usize| match n {
             1 => "a message or change".to_owned(),
@@ -3721,14 +3928,14 @@ impl Engine {
         };
         if lost > 0 {
             let what = what(lost);
-            self.tell_lost_here(
+            self.tell_lost_here(host,
                 Some(channel),
                 format!("The server that took over doesn't have {what} you sent before the other one failed. This device no longer has the text to send again."),
             );
         }
         if unknown > 0 {
             let what = what(unknown);
-            self.tell_lost_here(
+            self.tell_lost_here(host,
                 Some(channel),
                 format!("It can't be told here whether the server that took over has {what} you sent before the other one failed. Look whether anything is missing."),
             );
@@ -3736,16 +3943,17 @@ impl Engine {
     }
 
     /// Of `dropped`, what goes again; the rest is over or given back.
-    fn sends_again(
+    pub(super) fn sends_again(
         &mut self,
+        host: &mut DivergenceHost<'_>,
         channel: Id,
         mut dropped: Vec<Dropped>,
         told: &mut Told,
     ) -> Vec<Queued> {
-        let me = self.identity().to_vec();
+        let me = host.identity().to_vec();
         // A text whose deletion waits, or was lost with it, stays gone.
         let named = |t: &Queued| t.deletes.iter().map(|(_, of)| *of).collect::<Vec<_>>();
-        let queued = self.channels.get(&channel).into_iter();
+        let queued = host.channels().get(&channel).into_iter();
         let queued = queued.flat_map(|ch| &ch.outbox).filter_map(|o| match o {
             Outgoing::Text(t) => Some(t),
             _ => None,
@@ -3758,10 +3966,16 @@ impl Engine {
         let gone = self.unsettled.gone.iter();
         let gone = gone.filter(|g| g.id != 0 && g.held || g.id == 0 && g.by == me);
         deleted.extend(gone.filter_map(|g| <[u8; 16]>::try_from(&g.message_ref[..]).ok()));
-        let days = self.community.as_ref().map_or(0, |c| c.retention_days);
-        let head = self.community.as_ref().map_or(0, |c| c.head_sequence);
+        let days = host
+            .community_field()
+            .as_ref()
+            .map_or(0, |c| c.retention_days);
+        let head = host
+            .community_field()
+            .as_ref()
+            .map_or(0, |c| c.head_sequence);
         let mut again: Vec<Queued> = Vec::new();
-        self.edits_go_along(channel, &mut dropped, &waiting);
+        self.edits_go_along(host, channel, &mut dropped, &waiting);
         for Dropped {
             text: t,
             hub,
@@ -3774,36 +3988,36 @@ impl Engine {
             let began = text.began(t.taken_at);
             let until = began.saturating_add(text.lasting.after.into());
             let timed = text.lasting.after != 0;
-            let over = (timed && began != 0 && self.now >= until)
-                || (days != 0 && t.taken_at != 0 && self.now >= kept);
-            if over || deleted.contains(&self.reference_of(&text)) {
+            let over = (timed && began != 0 && host.now() >= until)
+                || (days != 0 && t.taken_at != 0 && host.now() >= kept);
+            if over || deleted.contains(&host.reference_of(&text)) {
                 continue;
             }
             if waiting.contains(&text.send_id) {
                 continue;
             }
-            let old = !self.is_recent(&t);
+            let old = !self.is_recent(&host.view(), &t);
             let deletes = !text.deletes.is_empty();
             let doubted = self.unsettled.doubted.get(&text.send_id).copied();
             let doubtful = doubtful || doubted.is_some();
             let why = doubted.unwrap_or(if doubtful { UNSURE } else { LOST });
             let changes = names(&text.content).is_some();
-            match self.repoint(channel, hub, Some(t.id), &mut text, told) {
+            match self.repoint(&host.view(), channel, hub, Some(t.id), &mut text, told) {
                 Goes::Yes if changes => {
                     let why = if doubtful { UNSURE } else { EDIT_LOST };
-                    self.not_again(channel, &text, why, told);
+                    self.not_again(host, channel, &text, why, told);
                     continue;
                 }
                 Goes::Yes => {}
                 Goes::Over(there) => {
                     if let Some(id) = there {
-                        self.note_sent_at(channel, id, &text, t.taken_at);
+                        host.note_sent_at(self, channel, id, &text, t.taken_at);
                     }
                     continue;
                 }
                 Goes::No(why) => {
-                    if !self.reacts_to_a_deleted_one(channel, &text) {
-                        self.not_again(channel, &text, why, told);
+                    if !self.reacts_to_a_deleted_one(&host.view(), channel, &text) {
+                        self.not_again(host, channel, &text, why, told);
                     }
                     continue;
                 }
@@ -3812,7 +4026,7 @@ impl Engine {
                 continue;
             }
             if (old || doubtful) && !deletes {
-                self.unsent(channel, &text, why);
+                host.unsent(self, channel, &text, why);
                 continue;
             }
             let first = [t.text.queued_at, t.taken_at];
@@ -3824,20 +4038,20 @@ impl Engine {
                 // Its files went with the server.
                 let files = !body.attachments.is_empty();
                 if body.body.is_empty() && files {
-                    self.unsent(channel, &text, LOST);
+                    host.unsent(self, channel, &text, LOST);
                     continue;
                 }
                 body.attachments.clear();
                 if timed {
                     // It keeps the time it began with.
                     text.lasting.since = began.max(1);
-                    if text.stays(self.now).is_none() {
-                        self.unsent(channel, &text, TIME_LEFT);
+                    if text.stays(host.now()).is_none() {
+                        host.unsent(self, channel, &text, TIME_LEFT);
                         continue;
                     }
                 }
                 if files {
-                    self.tell_lost_here(Some(channel), FILES_LOST);
+                    self.tell_lost_here(host, Some(channel), FILES_LOST);
                 }
             }
             if anew {
@@ -3851,7 +4065,7 @@ impl Engine {
             text.tried_at = head;
             text.pay = crate::Pay::first(text.signing);
             let stay = self.unsettled.left[hub].stay.clone();
-            self.knows_number(channel, t.id, text.send_id, stay);
+            self.knows_number(host, channel, t.id, text.send_id, stay);
             again.push(text);
         }
         again
@@ -3860,8 +4074,9 @@ impl Engine {
     /// A text of `dropped` says what this device's edits made of it, lost with
     /// it or waiting still, whether it goes again or is given back. Not one
     /// that is `waiting` itself.
-    fn edits_go_along(
+    pub(super) fn edits_go_along(
         &mut self,
+        host: &mut DivergenceHost<'_>,
         channel: Id,
         dropped: &mut Vec<Dropped>,
         waiting: &BTreeSet<[u8; 16]>,
@@ -3876,27 +4091,28 @@ impl Engine {
         }
         *dropped = rest;
         for d in edits {
-            if !self.edit_goes_along(dropped, &d.text.text, waiting) {
+            if !self.edit_goes_along(&host.view(), dropped, &d.text.text, waiting) {
                 dropped.push(d);
             }
         }
-        let ch = self.channels.entry(channel).or_default();
+        let ch = host.channels_mut().entry(channel).or_default();
         for o in std::mem::take(&mut ch.outbox) {
             if let Outgoing::Text(text) = &o
                 && known.contains_key(&text.send_id)
-                && self.edit_goes_along(dropped, text, waiting)
+                && self.edit_goes_along(&host.view(), dropped, text, waiting)
             {
-                self.done_with(channel, text);
+                host.done_with(self, channel, text);
                 continue;
             }
-            let ch = self.channels.entry(channel).or_default();
+            let ch = host.channels_mut().entry(channel).or_default();
             ch.outbox.push_back(o);
         }
     }
 
     /// Whether `asked` is an edit of a text in `texts`, which now says so.
-    fn edit_goes_along(
+    pub(super) fn edit_goes_along(
         &self,
+        view: &DivergenceView<'_>,
         texts: &mut [Dropped],
         asked: &Queued,
         waiting: &BTreeSet<[u8; 16]>,
@@ -3905,7 +4121,7 @@ impl Engine {
             return false;
         };
         let mut texts = texts.iter_mut().map(|d| &mut d.text.text);
-        let said = texts.find(|t| self.reference_of(t) == of && !waiting.contains(&t.send_id));
+        let said = texts.find(|t| view.reference_of(t) == of && !waiting.contains(&t.send_id));
         let (Some(said), Some(pb::content::Kind::Edit(edit))) = (said, &asked.content.kind) else {
             return false;
         };
@@ -3919,31 +4135,50 @@ impl Engine {
     /// Whether `text` is a reaction to a message of this member's that they
     /// deleted, and that isn't there. Another's word for one of theirs shows
     /// nothing while the message isn't there to tell whose it was.
-    fn reacts_to_a_deleted_one(&self, channel: Id, text: &Queued) -> bool {
+    pub(super) fn reacts_to_a_deleted_one(
+        &self,
+        view: &DivergenceView<'_>,
+        channel: Id,
+        text: &Queued,
+    ) -> bool {
         let Some((of, emoji)) = names(&text.content) else {
             return false;
         };
-        let me = self.identity();
+        let me = view.identity();
         let lately = self.deleted_lately.iter().map(|d| (&d.by, &d.message_ref));
         let gone = self.unsettled.gone.iter().filter(|g| g.id == 0);
         let said = lately.chain(gone.map(|g| (&g.by, &g.message_ref)));
         let mut said = said.filter(|(by, _)| *by == me.as_bytes()).map(|(_, r)| r);
-        !emoji.is_empty() && said.any(|r| *r == of) && self.number_here(channel, of).is_none()
+        !emoji.is_empty() && said.any(|r| *r == of) && self.number_here(view, channel, of).is_none()
     }
 
     /// `text` doesn't go again: it is given back, or if it is a reaction,
     /// told of with the others.
-    fn not_again(&mut self, channel: Id, text: &Queued, why: &str, told: &mut Told) {
+    pub(super) fn not_again(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        text: &Queued,
+        why: &str,
+        told: &mut Told,
+    ) {
         if let Some(pb::content::Kind::Reaction(_)) = &text.content.kind {
             told.reactions = true;
         } else {
-            self.unsent(channel, text, why);
+            host.unsent(self, channel, text, why);
         }
     }
 
     /// Keeps in mind which of this device's texts had number `id` in `stay`,
     /// though it is no longer among those sent there.
-    fn knows_number(&mut self, channel: Id, id: u64, send_id: [u8; 16], stay: Stay) {
+    pub(super) fn knows_number(
+        &mut self,
+        _host: &mut DivergenceHost<'_>,
+        channel: Id,
+        id: u64,
+        send_id: [u8; 16],
+        stay: Stay,
+    ) {
         self.unsettled.again.push_back(SentAgain {
             channel,
             id,
@@ -3958,20 +4193,26 @@ impl Engine {
     /// A moderator deletes message `id` of `channel`: where it is this
     /// device's own, the deletion may be lost to a failover and the text come
     /// again from another of the member's devices.
-    pub(crate) fn own_one_goes(&mut self, channel: Id, id: u64) {
-        let stay = self.log_stay();
-        let mut sent = self.sent.iter();
+    pub(crate) fn own_one_goes(&mut self, host: &mut DivergenceHost<'_>, channel: Id, id: u64) {
+        let stay = self.log_stay(&host.view());
+        let mut sent = host.sent().iter();
         let own = sent.find(|t| t.channel == channel && t.id == id && t.stay() == stay);
         if let Some(send_id) = own.map(|t| t.text.send_id) {
-            self.knows_number(channel, id, send_id, stay);
+            self.knows_number(host, channel, id, send_id, stay);
         }
     }
 
     /// Puts `again` before what waits in `channel`, and has what was queued
     /// at a hub before go to the messages it was for, or gives it back.
-    fn sort_outbox(&mut self, channel: Id, again: Vec<Queued>, told: &mut Told) {
+    pub(super) fn sort_outbox(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        again: Vec<Queued>,
+        told: &mut Told,
+    ) {
         let known = self.unsettled.waiting_of();
-        let waiting = self.channels.entry(channel).or_default();
+        let waiting = host.channels_mut().entry(channel).or_default();
         let waiting = std::mem::take(&mut waiting.outbox);
         // One that asks for keys may be with the server, and stays first.
         let (mut first, mut outbox) = (VecDeque::new(), VecDeque::new());
@@ -3994,25 +4235,25 @@ impl Engine {
             };
             text.relay = None;
             if let Some(why) = self.unsettled.doubted.get(&text.send_id) {
-                self.give_up_text(channel, &text, *why);
+                host.give_up_text(self, channel, &text, *why);
                 continue;
             }
-            match self.repoint(channel, hub, None, &mut text, told) {
+            match self.repoint(&host.view(), channel, hub, None, &mut text, told) {
                 Goes::Yes => outbox.push_back(Outgoing::Text(text)),
                 Goes::Over(there) => {
                     if let Some(id) = there {
-                        self.note_sent_at(channel, id, &text, self.now);
+                        host.note_sent_at(self, channel, id, &text, host.now());
                     }
-                    self.done_with(channel, &text);
+                    host.done_with(self, channel, &text);
                 }
                 Goes::No(why) if text.relay.is_none() => {
-                    self.give_up(channel, &text);
-                    self.not_again(channel, &text, why, told);
+                    host.give_up(self, channel, &text);
+                    self.not_again(host, channel, &text, why, told);
                 }
-                Goes::No(_) => self.give_up(channel, &text),
+                Goes::No(_) => host.give_up(self, channel, &text),
             }
         }
-        let ch = self.channels.entry(channel).or_default();
+        let ch = host.channels_mut().entry(channel).or_default();
         first.extend(again.into_iter().map(Outgoing::Text));
         first.append(&mut outbox);
         first.append(&mut ch.outbox);
@@ -4022,8 +4263,9 @@ impl Engine {
     /// Has `text`, made at the hub `at`, name only messages the hub that
     /// counts now is known to hold. A reply goes without the message it
     /// answers. `sent_as`: the number the hub `at` gave it, if it did.
-    fn repoint(
+    pub(super) fn repoint(
         &self,
+        view: &DivergenceView<'_>,
         channel: Id,
         at: usize,
         sent_as: Option<u64>,
@@ -4098,7 +4340,7 @@ impl Engine {
             return Goes::Yes;
         };
         if let Some((id, row)) = reading.latest(text) {
-            let own = row.is(Name::Ref(self.reference_of(text))) == Some(true);
+            let own = row.is(Name::Ref(view.reference_of(text))) == Some(true);
             let says = row.says.as_ref();
             if own || says.is_some_and(|says| says_the_same(says, &text.content)) {
                 // Whichever device sent that one: the next hub may lack it.
@@ -4117,37 +4359,47 @@ impl Engine {
     }
 
     /// The person is told that `text`, an edit or a reaction, was lost.
-    pub(crate) fn change_was_lost(&mut self, channel: Id, text: &Queued) {
+    pub(crate) fn change_was_lost(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Id,
+        text: &Queued,
+    ) {
         let mut told = Told::default();
-        self.not_again(channel, text, EDIT_LOST, &mut told);
+        self.not_again(host, channel, text, EDIT_LOST, &mut told);
         if told.reactions {
-            self.tell_lost_here(Some(channel), REACTIONS_LOST);
+            self.tell_lost_here(host, Some(channel), REACTIONS_LOST);
         }
     }
 
     /// Whether a moderator may have deleted `text`, which a server took
     /// without this device hearing of it: under a number not known here, and
     /// the server the conversation moved to since doesn't know that it had it.
-    pub(crate) fn deleted_unanswered(&self, channel: Id, text: &Queued) -> bool {
+    pub(crate) fn deleted_unanswered(
+        &self,
+        view: &DivergenceView<'_>,
+        channel: Id,
+        text: &Queued,
+    ) -> bool {
         let tried = text.tried_at;
-        let moved = self.community.as_ref().and_then(|c| c.hub_moved_at);
+        let moved = view.community_field().as_ref().and_then(|c| c.hub_moved_at);
         let is_text = matches!(text.content.kind, Some(pb::content::Kind::Text(_)));
         if !text.tried || tried == 0 || !is_text || moved.is_none_or(|at| at <= tried) {
             return false;
         }
-        let since = self
-            .log
+        let since = view
+            .log()
             .iter()
             .skip(usize::try_from(tried).unwrap_or(usize::MAX));
         let mut deleted = since
             .filter_map(decode_entry)
             .filter(|e| e.sequence > tried);
-        let (moves, of) = (self.moves(), self.reference_of(text));
+        let (moves, of) = (self.moves(view), view.reference_of(text));
         // One seen here is none of those whose names aren't known.
-        let seen = self.number_here(channel, of).is_some();
+        let seen = self.number_here(view, channel, of).is_some();
         deleted.any(|e| match e.change.as_ref().and_then(deleted_by) {
             Some((there, id)) if there == channel => {
-                let named = self.reference_at(channel, id, &numbered_at(&moves, e.sequence));
+                let named = self.reference_at(view, channel, id, &numbered_at(&moves, e.sequence));
                 named.map_or(!seen, |named| named == of)
             }
             _ => false,
@@ -4155,7 +4407,7 @@ impl Engine {
     }
 
     /// Notes the number of a text that `Engine::sent` has no more room for.
-    pub(crate) fn sent_long_before(&mut self, t: &SentText) {
+    pub(crate) fn sent_long_before(&mut self, _host: &mut DivergenceHost<'_>, t: &SentText) {
         let stay = Some(t.stay());
         let of = |b: &&mut SentBefore| b.channel == t.channel && b.stay == stay;
         match self.sent_before.iter_mut().find(of) {
@@ -4190,16 +4442,16 @@ impl Engine {
     /// their own word, and they may have lost the right to it since. Their
     /// apps make it again; whoever may do it too is told what it was, and
     /// decides. Of what another member carried over only they are told.
-    pub(crate) fn make_lost_changes_again(&mut self) {
+    pub(crate) fn make_lost_changes_again(&mut self, host: &mut DivergenceHost<'_>) {
         let held = std::mem::take(&mut self.lost_before).into_iter();
         let carried = std::mem::take(&mut self.lost_carried).into_iter();
         let lost = held.map(|e| (e, true)).chain(carried.map(|e| (e, false)));
         let lost: Vec<(Signed, bool)> = lost.collect();
-        self.names_in_lost(lost.iter().map(|(signed, _)| signed));
-        let Some(mut c) = self.community.clone().filter(|_| !lost.is_empty()) else {
+        host.names_in_lost(self, lost.iter().map(|(signed, _)| signed));
+        let Some(mut c) = host.community_field().clone().filter(|_| !lost.is_empty()) else {
             return;
         };
-        let moves = self.moves();
+        let moves = self.moves(&host.view());
         let open = |signed: &Signed| {
             let (entry, author) = moose_core::community::open_entry(signed).ok()?;
             Some((entry.sequence, entry.created_at, entry.change?, author))
@@ -4217,12 +4469,12 @@ impl Engine {
             .collect();
         lost.sort_by_key(|((at, made, ..), ..)| (*made, *at));
         // Decided anew below, by what was written there meanwhile.
-        self.changes_mut()
+        host.changes_mut()
             .retain(|a| a.made.is_some() || !matches!(a.change, Change::DeleteChannel(_)));
         let first = lost.iter().map(|((at, ..), ..)| *at).min().unwrap_or(0);
         let first = usize::try_from(first).unwrap_or(usize::MAX);
-        let since: Vec<_> = self.log.iter().skip(first).filter_map(open).collect();
-        let me = self.identity();
+        let since: Vec<_> = host.log().iter().skip(first).filter_map(open).collect();
+        let me = host.identity();
         let (mut over, mut left_out, mut rights) = (false, false, false);
         let (mut told, mut left_open, mut for_rights) = (Vec::new(), Vec::new(), Vec::new());
         for (i, ((at, made, change, author), signed, held)) in lost.iter().enumerate() {
@@ -4245,12 +4497,12 @@ impl Engine {
             let mine = *held && *author == me;
             let again = match change {
                 Change::DeleteChannel(d) if mine => {
-                    self.deletes_channel_again(&c, d.channel, *made)
+                    self.deletes_channel_again(&host.view(), &c, d.channel, *made)
                 }
                 Change::DeleteChannel(d) if !c.channels.contains_key(&d.channel) => Again::Over,
                 Change::DeleteChannel(_) => Again::Make(change.clone()),
                 Change::ReplicaSet(r) => copies_again(&c, r, &changes),
-                _ => match taken_away(&c, change, author, self.now) {
+                _ => match taken_away(&c, change, author, host.now()) {
                     Some(Change::Kick(_)) if mine && matches!(change, Change::Leave(_)) => {
                         Again::Make(change.clone())
                     }
@@ -4263,19 +4515,19 @@ impl Engine {
             };
             // Passed over by the log itself, which no joining since decides.
             let recent = moves.iter().rev().find(|m| m.failover && m.to.since <= *at);
-            let recent =
-                recent.is_some_and(|m| self.now < m.signed_at.saturating_add(CARRIED_TOLD_SECONDS));
+            let recent = recent
+                .is_some_and(|m| host.now() < m.signed_at.saturating_add(CARRIED_TOLD_SECONDS));
             let passed_over = !*held && !goes_by_hand(signed);
             let joins = |later: &Change| matches!(later, Change::Join(_));
             let undone =
                 { later.iter() }.any(|later| ends(later) && !(passed_over && joins(&later.2)));
             if passed_over && !undone {
                 self.unsettled.told.push_back(hash);
-                let takes = || takes_again(&c, &entry_hash(signed), change, author, self.now);
+                let takes = || takes_again(&c, &entry_hash(signed), change, author, host.now());
                 match change {
                     _ if !recent => {}
                     Change::Unban(_) | Change::Join(_) => {
-                        told.extend(self.stays_out(&c, change, author));
+                        told.extend(self.stays_out(&host.view(), &c, change, author));
                     }
                     _ if takes().is_some() => {
                         left_open.push(signed.clone());
@@ -4290,10 +4542,12 @@ impl Engine {
                     over |= *held;
                     Again::Over
                 }
-                Again::Make(change) if mine => match self.takes(&mut c, &change) {
+                Again::Make(change) if mine => match self.takes(&host.view(), &mut c, &change) {
                     true => Again::Make(change),
                     false => match change {
-                        Change::DeleteChannel(d) => Again::Tell(self.channel_is_back(d.channel)),
+                        Change::DeleteChannel(d) => {
+                            Again::Tell(self.channel_is_back(&host.view(), d.channel))
+                        }
                         _ => {
                             left_out = true;
                             Again::Over
@@ -4304,20 +4558,22 @@ impl Engine {
             };
             if mine && matches!(again, Again::Make(_) | Again::Waits) {
                 self.lost_before.push(signed.clone());
-                let asked = self.changes().iter().chain(self.submitted());
+                let asked = host.changes().iter().chain(host.submitted());
                 if let Again::Make(again) = again
                     && !{ asked }.any(|a| a.change == again)
                 {
-                    self.changes_mut().push_back(again.into());
+                    host.changes_mut().push_back(again.into());
                 }
                 continue;
             }
             // Said once, as nothing of it is left to make here.
             self.unsettled.told.push_back(hash);
-            let may = |change: &Change| self.takes(&mut c.clone(), change);
+            let may = |change: &Change| self.takes(&host.view(), &mut c.clone(), change);
             let mut lacks_right = false;
             match again {
-                Again::Tell(what) if *held || recent && self.may_manage(&c) => told.push(what),
+                Again::Tell(what) if *held || recent && self.may_manage(&host.view(), &c) => {
+                    told.push(what)
+                }
                 Again::Tell(_) => lacks_right = true,
                 Again::Make(again) => {
                     let may = may(&again);
@@ -4329,8 +4585,8 @@ impl Engine {
                             left_open.push(signed.clone());
                         }
                     } else if may {
-                        let own = self.their_app(&c, &again, author);
-                        told.extend(self.was_lost(change, author, own));
+                        let own = self.their_app(&host.view(), &c, &again, author);
+                        told.extend(self.was_lost(&host.view(), change, author, own));
                     } else {
                         lacks_right = true;
                     }
@@ -4342,8 +4598,8 @@ impl Engine {
             }
             let mut said = false;
             if let Change::SetCommunity(s) = change {
-                let settings = settings_lost(&c, s, &changes, &self.who(author));
-                if *held || self.may_manage(&c) {
+                let settings = settings_lost(&c, s, &changes, &self.who(&host.view(), author));
+                if *held || self.may_manage(&host.view(), &c) {
                     said = !settings.is_empty();
                     told.extend(settings);
                 } else {
@@ -4352,7 +4608,7 @@ impl Engine {
             }
             if !holds_rights(&c, change, author) {
                 match may(change)
-                    .then(|| self.was_lost(change, author, ""))
+                    .then(|| self.was_lost(&host.view(), change, author, ""))
                     .flatten()
                 {
                     Some(what) => told.push(what),
@@ -4372,7 +4628,7 @@ impl Engine {
         if !left_open.is_empty() {
             self.unsettled.left_open.append(&mut left_open);
             trim_open(&mut self.unsettled.left_open, &me);
-            self.events.push(Event::CommunityChanged);
+            host.event(Event::CommunityChanged);
         }
         while self.unsettled.told.len() > TOLD_KEPT {
             self.unsettled.told.pop_front();
@@ -4384,44 +4640,54 @@ impl Engine {
             (told.len() > TOLD_AT_ONCE, MORE_LOST),
         ];
         for (_, what) in all.into_iter().filter(|(told, _)| *told) {
-            self.tell_lost_here(None, what);
+            self.tell_lost_here(host, None, what);
         }
         for what in told.into_iter().take(TOLD_AT_ONCE) {
-            self.tell_lost_here(None, what);
+            self.tell_lost_here(host, None, what);
         }
-        self.keep(Keep::State);
+        host.keep(self, Keep::State);
     }
 
     /// What was lost to a failover: the app keeps each until it was read, as
     /// many come at once and none comes twice.
-    fn tell_lost_here(&mut self, channel: Option<Id>, message: impl Into<String>) {
+    pub(super) fn tell_lost_here(
+        &mut self,
+        host: &mut DivergenceHost<'_>,
+        channel: Option<Id>,
+        message: impl Into<String>,
+    ) {
         let mut message = message.into();
         let shown = channel.and_then(|id| {
-            let c = self.shown_community().filter(|c| !c.is_conversation())?;
+            let c = host.shown_community().filter(|c| !c.is_conversation())?;
             Some(c.channels.get(&id)?.name.clone())
         });
         if let Some(name) = shown {
             message = format!("In {name}: {message}");
         }
-        let message = self.in_words_of_what_happened(message);
-        self.events.push(Event::ChangeLost { message });
+        let message = self.in_words_of_what_happened(&host.view(), message);
+        host.event(Event::ChangeLost { message });
     }
 
     /// Whether `c` takes `change` by this member next, which it then holds.
-    pub(crate) fn takes(&self, c: &mut Community, change: &Change) -> bool {
+    pub(crate) fn takes(
+        &self,
+        view: &DivergenceView<'_>,
+        c: &mut Community,
+        change: &Change,
+    ) -> bool {
         let entry = moose_core::community::sign_entry(
-            &self.keys.identity,
+            view.signing_key(),
             c.head_sequence + 1,
             Some(c.head_hash),
-            self.next_time(c),
+            view.next_time(c),
             change.clone(),
         );
         let taken = c.check_new(&entry);
         taken.and_then(|()| c.apply(&entry).map(|_| ())).is_ok()
     }
 
-    fn may_manage(&self, c: &Community) -> bool {
-        let mine = c.base_permissions(&self.identity());
+    pub(super) fn may_manage(&self, view: &DivergenceView<'_>, c: &Community) -> bool {
+        let mine = c.base_permissions(&view.identity());
         mine.contains(Permissions::MANAGE_SERVER)
     }
 
@@ -4430,11 +4696,12 @@ impl Engine {
     /// said to those who may let them in.
     pub(crate) fn stays_out(
         &self,
+        view: &DivergenceView<'_>,
         c: &Community,
         change: &Change,
         author: &PublicKey,
     ) -> Option<String> {
-        let mine = c.base_permissions(&self.identity());
+        let mine = c.base_permissions(&view.identity());
         let (who, may) = match &c.as_now(change) {
             Change::Join(_) => (c.now_known_as(author), Permissions::KICK_MEMBERS),
             Change::Unban(u) => (
@@ -4446,31 +4713,36 @@ impl Engine {
         (mine.contains(may) && !c.is_member(&who)).then(|| {
             format!(
                 "{} had been let in again just before the server failed, which doesn't count here. Invite them if they should be here.",
-                first(&self.who(&who))
+                first(&self.who(view, &who))
             )
         })
     }
 
     /// What people call `member` here, with the word that says so where it isn't
     /// certain who they are.
-    pub(crate) fn who(&self, member: &PublicKey) -> String {
-        match self.shown_community() {
-            Some(c) => self.who_in(&c, member),
-            None if *member == self.identity() => "You".to_owned(),
+    pub(crate) fn who(&self, view: &DivergenceView<'_>, member: &PublicKey) -> String {
+        match view.shown_community() {
+            Some(c) => self.who_in(view, &c, member),
+            None if *member == view.identity() => "You".to_owned(),
             None => GONE.to_owned(),
         }
     }
 
     /// The same, of the record `shown`, its names opened: a nickname, or else what
     /// they are called ([`Engine::called`]).
-    pub(crate) fn who_in(&self, shown: &Community, member: &PublicKey) -> String {
-        if *member == self.identity() {
+    pub(crate) fn who_in(
+        &self,
+        view: &DivergenceView<'_>,
+        shown: &Community,
+        member: &PublicKey,
+    ) -> String {
+        if *member == view.identity() {
             return "You".to_owned();
         }
         let here = shown.members.get(member);
         let nickname = here.map(|m| m.nickname.as_str());
         let nickname = nickname.filter(|n| !matches!(*n, "" | PLACEHOLDER | OTHER_PLACEHOLDER));
-        let called = self.called_in(Some(shown), member);
+        let called = view.called_in(Some(shown), member);
         let name = nickname.map(str::to_owned).or(called.name);
         let address = moose_core::member::address(member);
         let mark = address.name().get(2..8).unwrap_or_default();
@@ -4485,12 +4757,18 @@ impl Engine {
 
     /// Says that the lost `change` by `author` isn't so any more, by what it
     /// was; `then`: what comes of it by itself. None where it has no name.
-    fn was_lost(&self, change: &Change, author: &PublicKey, then: &str) -> Option<String> {
-        let did = self.what_it_did(change)?;
-        let who = first(&self.who(author));
+    pub(super) fn was_lost(
+        &self,
+        view: &DivergenceView<'_>,
+        change: &Change,
+        author: &PublicKey,
+        then: &str,
+    ) -> Option<String> {
+        let did = self.what_it_did(view, change)?;
+        let who = first(&self.who(view, author));
         let then = match then {
             "" => String::new(),
-            _ if *author == self.identity() => String::new(),
+            _ if *author == view.identity() => String::new(),
             then => format!(" {then}"),
         };
         Some(format!(
@@ -4500,8 +4778,12 @@ impl Engine {
 
     /// What is said of a failover, where the log holds none: the server went
     /// back to an older state, and the person went on with it.
-    fn in_words_of_what_happened(&self, said: String) -> String {
-        if self.moves().iter().any(|m| m.failover) {
+    pub(super) fn in_words_of_what_happened(
+        &self,
+        view: &DivergenceView<'_>,
+        said: String,
+    ) -> String {
+        if self.moves(view).iter().any(|m| m.failover) {
             return said;
         }
         let now = IN_WORDS_OF_A_RESTORE.iter();
@@ -4512,16 +4794,21 @@ impl Engine {
 
     /// What `change` did, in words that follow whoever made it. None where it
     /// has no name.
-    fn what_it_did(&self, change: &Change) -> Option<String> {
-        self.what_it_did_in(&self.shown_community()?, change)
+    pub(super) fn what_it_did(&self, view: &DivergenceView<'_>, change: &Change) -> Option<String> {
+        self.what_it_did_in(view, &view.shown_community()?, change)
     }
 
     /// The same, by the names in the record `c`.
-    fn what_it_did_in(&self, c: &Community, change: &Change) -> Option<String> {
+    pub(super) fn what_it_did_in(
+        &self,
+        view: &DivergenceView<'_>,
+        c: &Community,
+        change: &Change,
+    ) -> Option<String> {
         use pb::set_overwrite::{Subject, Target};
         let of = |key: &[u8]| {
             let key = PublicKey::from_bytes(key).ok();
-            key.map_or_else(|| "somebody".to_owned(), |key| self.who_in(c, &key))
+            key.map_or_else(|| "somebody".to_owned(), |key| self.who_in(view, c, &key))
         };
         let channel = |id: Id| {
             let name = c.channels.get(&id).map(|c| c.name.as_str());
@@ -4543,7 +4830,10 @@ impl Engine {
             Change::RevokeInvite(i) => {
                 let hash = <[u8; 32]>::try_from(i.code_hash.as_slice()).ok();
                 let invite = hash.and_then(|hash| c.invites.get(&hash))?;
-                format!("ended an invite made by {}", self.who(&invite.creator))
+                format!(
+                    "ended an invite made by {}",
+                    self.who(view, &invite.creator)
+                )
             }
             Change::DeleteWebhook(w) => format!("deleted {}", webhook(w.webhook)),
             Change::RotateWebhook(w) => format!(
@@ -4590,7 +4880,13 @@ impl Engine {
     /// This member's lost deletion of `channel`, made at `made`: made again only where all
     /// there is was read, and nothing of it is newer, since that would go with
     /// it.
-    fn deletes_channel_again(&self, c: &Community, channel: Id, made: u64) -> Again {
+    pub(super) fn deletes_channel_again(
+        &self,
+        view: &DivergenceView<'_>,
+        c: &Community,
+        channel: Id,
+        made: u64,
+    ) -> Again {
         let Some(there) = c.channels.get(&channel) else {
             return Again::Over;
         };
@@ -4598,11 +4894,11 @@ impl Engine {
         if there.kind != ChannelKind::Text {
             return Again::Make(again);
         }
-        let back = || Again::Tell(self.channel_is_back(channel));
-        if !self.reads_texts(channel) {
+        let back = || Again::Tell(self.channel_is_back(view, channel));
+        if !view.reads_texts(channel) {
             return back();
         }
-        let ch = self.channels.get(&channel);
+        let ch = view.channels().get(&channel);
         let Some((ch, whole)) = ch.and_then(|ch| Some((ch, ch.whole?))) else {
             return Again::Waits;
         };
@@ -4616,8 +4912,8 @@ impl Engine {
         }
     }
 
-    fn channel_is_back(&self, channel: Id) -> String {
-        let c = self.shown_community();
+    pub(super) fn channel_is_back(&self, view: &DivergenceView<'_>, channel: Id) -> String {
+        let c = view.shown_community();
         let name = c.and_then(|c| Some(c.channels.get(&channel)?.name.clone()));
         format!(
             "The channel {} was deleted just before the server failed, and is there again. Something may have been written there since, so it isn't deleted again by itself. Delete it if it should go.",
@@ -4680,10 +4976,11 @@ mod tests {
     use moose_proto::v1::server_frame::Frame;
 
     use super::*;
+    use crate::Engine;
+    use crate::divergence::restored::Restored;
     use crate::is_failover;
     use crate::messages::timer::Lasting;
     use crate::names_keys::{Read, channel};
-    use crate::restored::Restored;
     use crate::{Pending, Reply};
 
     const HOUR: u64 = 3_600;
@@ -4817,7 +5114,7 @@ mod tests {
                 first: (self.first)
                     .unwrap_or(copied + if self.gap == 0 { 1 << 24 } else { self.gap }),
             });
-            r.e.unsettled.hub_says(&says.collect::<Vec<_>>());
+            r.e.divergence.unsettled.hub_says(&says.collect::<Vec<_>>());
             r.e.set_signed_in(true);
             r.e.set_member(true);
             r.e.set_fetching_entries(false);
@@ -4869,7 +5166,7 @@ mod tests {
                     r.e.queued_requests()
                         .iter()
                         .any(|(_, _, q)| matches!(q, Request::GetHistory(_)));
-                let next = match r.e.unsettled.wakeup() {
+                let next = match r.e.divergence.unsettled.wakeup() {
                     _ if answered || waits => r.e.now_ms + 200,
                     // For keys to come.
                     Some(until) => until,
@@ -4931,7 +5228,7 @@ mod tests {
         r.e.sent.push_back(SentText {
             hub: r.e.hub_name().to_owned(),
             space: r.e.hub_space(),
-            since: r.e.stay.unwrap_or(0),
+            since: r.e.divergence.stay.unwrap_or(0),
             id,
             channel: r.channel,
             text,
@@ -5256,7 +5553,7 @@ mod tests {
         r.e.move_to("b.example", 7).unwrap();
         r.e.settling_starts();
         assert!(!r.e.take().1.contains(&Event::ReadAnew));
-        assert!(!r.e.unsettled.holds(channel) && r.e.unsettled_channels().is_empty());
+        assert!(!r.e.divergence.unsettled.holds(channel) && r.e.unsettled_channels().is_empty());
         let ch = &r.e.channels[&channel];
         assert!(ch.seen.contains(&9) && ch.outbox.is_empty());
         let t = &r.e.sent[0];
@@ -5281,7 +5578,7 @@ mod tests {
                 hub.read(&mut r);
                 r.e.copied_through_kept(r.channel);
             }
-            assert!(r.e.unsettled.left.is_empty());
+            assert!(r.e.divergence.unsettled.left.is_empty());
             let mut counts = [0; 2];
             for n in &mut counts {
                 let before = crate::DECODED.get();
@@ -5395,7 +5692,11 @@ mod tests {
         // Closed before it was carried, and again before the log had it.
         for _ in 0..2 {
             restarts(&mut r);
-            assert_eq!(r.e.lost_branch.len(), 1, "the removal is still to come");
+            assert_eq!(
+                r.e.divergence.lost_branch.len(),
+                1,
+                "the removal is still to come"
+            );
             Hub::default().read(&mut r);
             let carries = |c: &Change| matches!(c, Change::LostBranch(_));
             assert_eq!(asked(&r).iter().filter(|c| carries(c)).count(), 1);
@@ -5405,7 +5706,7 @@ mod tests {
         r.write(&by, carried.unwrap().clone(), None);
         r.e.clear_changes_and_submitted();
         r.e.caught_up();
-        assert!(r.e.lost_branch.is_empty() && !r.log().is_member(&eve.public()));
+        assert!(r.e.divergence.lost_branch.is_empty() && !r.log().is_member(&eve.public()));
     }
 
     /// The first failover's losses weren't carried when the next one came,
@@ -5437,7 +5738,7 @@ mod tests {
         r.write(&by, kick, None);
         r.e.clear_changes_and_submitted();
         r.e.caught_up();
-        assert!(r.e.lost_before.is_empty() && asked(&r).is_empty());
+        assert!(r.e.divergence.lost_before.is_empty() && asked(&r).is_empty());
     }
 
     #[test]
@@ -5833,7 +6134,11 @@ mod tests {
         let ours = failover(&by, &copied, "chat.example", now);
         assert!(e.failover_wins(&copied, &ours).is_ok());
         assert!(e.took_over_a_shorter_log(&ours));
-        assert_eq!(e.lost_branch.len(), 1, "the removal is carried over");
+        assert_eq!(
+            e.divergence.lost_branch.len(),
+            1,
+            "the removal is carried over"
+        );
     }
 
     #[test]
@@ -5937,7 +6242,7 @@ mod tests {
         r.e.fetch_entries();
         assert!(r.e.fetching_entries());
         r.e.event(Some(pb::event::Event::EntryAppended(theirs)));
-        assert!(r.e.restoring.split.is_some());
+        assert!(r.e.divergence.restoring.split.is_some());
     }
 
     #[test]
@@ -6223,12 +6528,12 @@ mod tests {
             assert_eq!(asked(&r).contains(&lost), again, "{case}");
             let said = told(&events).contains(&REMOVAL_OVER);
             assert_eq!(said, !again, "{case}");
-            assert_eq!(r.e.lost_before.is_empty(), !again, "{case}");
+            assert_eq!(r.e.divergence.lost_before.is_empty(), !again, "{case}");
             if again {
                 r.write(&by, lost, None);
                 r.e.clear_changes_and_submitted();
                 r.e.caught_up();
-                assert!(r.e.lost_before.is_empty() && asked(&r).is_empty());
+                assert!(r.e.divergence.lost_before.is_empty() && asked(&r).is_empty());
             }
         }
     }
@@ -6312,7 +6617,9 @@ mod tests {
             r.e.caught_up();
             let made = |c: &Change| !matches!(c, Change::LostBranch(_));
             assert!(!asked(&r).iter().any(made));
-            assert!(r.e.lost_before.is_empty() && r.e.lost_carried.is_empty());
+            assert!(
+                r.e.divergence.lost_before.is_empty() && r.e.divergence.lost_carried.is_empty()
+            );
         }
     }
 
@@ -6850,7 +7157,7 @@ mod tests {
         );
         theirs.apply(&meanwhile).unwrap();
         r.e.found_to_differ();
-        r.e.restoring.split = None;
+        r.e.divergence.restoring.split = None;
         r.e.reads_on(after, vec![meanwhile]);
         let is = r.e.went_on().expect("it is asked");
         assert_eq!(is.missing.len(), 1, "{is:?}");
@@ -6924,7 +7231,7 @@ mod tests {
             let mut events = hub.read(&mut r);
             assert!(!asked(&r).contains(&deletion), "{case}: not known yet");
             if case == "no key" {
-                assert!(said(&events).is_empty() && !r.e.lost_before.is_empty());
+                assert!(said(&events).is_empty() && !r.e.divergence.lost_before.is_empty());
                 continue;
             }
             events.append(&mut hub.reads(&mut r, &[first, plans]));
@@ -6933,7 +7240,7 @@ mod tests {
             let said = said(&events);
             assert_eq!(said.len(), usize::from(!again), "{case} {said:?}");
             assert!(said.iter().all(|s| s.contains("old plans")), "{said:?}");
-            assert_eq!(r.e.lost_before.is_empty(), !again);
+            assert_eq!(r.e.divergence.lost_before.is_empty(), !again);
             // It was meant to be gone.
             assert!(r.e.sent.iter().all(|t| t.channel != plans));
             assert!(given_back(&events).is_empty());
@@ -7000,7 +7307,7 @@ mod tests {
                 r.write(&by, again, None);
                 Hub::default().read(&mut r);
                 let carries = |c: &Change| matches!(c, Change::LostBranch(_));
-                assert!(r.e.lost_before.is_empty() && asked(&r).iter().all(carries));
+                assert!(r.e.divergence.lost_before.is_empty() && asked(&r).iter().all(carries));
             }
         }
     }
@@ -7068,7 +7375,7 @@ mod tests {
             r.e.pump();
             r.answer(|p| matches!(p, Pending::Submit(_)), Reply::Error(later));
             assert_eq!(said(&r.e.take().1), told);
-            assert!(!carries(&r) && !r.e.lost_branch.is_empty());
+            assert!(!carries(&r) && !r.e.divergence.lost_branch.is_empty());
             let other = self::channel("other");
             r.e.changes_mut().push_back(other.clone().into());
             r.e.submit_next();
@@ -7076,7 +7383,7 @@ mod tests {
             r.e.clear_changes_and_submitted();
             r.e.set_submitting(false);
             r.e.clear_pending_requests();
-            let at = r.e.carries_at.unwrap();
+            let at = r.e.divergence.carries_at.unwrap();
             assert!(r.e.next_wakeup().unwrap() <= at);
             r.e.tick(at - 1);
             assert!(!carries(&r));
@@ -7286,7 +7593,7 @@ mod tests {
                 ..Default::default()
             });
             let lost = loses(&mut r, &eve, std::slice::from_ref(&kick));
-            (r.e.lost_branch, r.e.lost_before) = Default::default();
+            (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
             r.write(&by, gets(&eves, &[]), None);
             r.e.take();
             let carried = Change::LostBranch(pb::LostBranch { entries: lost });
@@ -7323,7 +7630,7 @@ mod tests {
     fn passed_over_of(r: &mut Read, by: &SigningKey, all: Vec<Change>) -> Vec<Signed> {
         let role = r.log().members[&by.public()].roles.clone();
         let lost = loses(r, by, &all);
-        (r.e.lost_branch, r.e.lost_before) = Default::default();
+        (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
         let owner = r.owner_key();
         r.write(&owner, PeopleRun::roles(by, &[]), None);
         let entries = lost.clone();
@@ -7374,7 +7681,7 @@ mod tests {
             let old = r.e.hub_name().to_owned();
             let moved = failover_to(B, &owner, &base, &old, r.e.now);
             assert!(r.e.took_over_a_shorter_log(&moved));
-            (r.e.lost_branch, r.e.lost_before) = Default::default();
+            (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
             r.write(&owner, PeopleRun::roles(&admin, &[]), None);
             for (part, left) in lost.chunks(1).zip([1, 0]) {
                 let entries = part.to_vec();
@@ -7435,7 +7742,7 @@ mod tests {
                 let old = r.e.hub_name().to_owned();
                 let moved = failover_to(to, &owner, base, &old, r.e.now);
                 assert!(r.e.took_over_a_shorter_log(&moved));
-                (r.e.lost_branch, r.e.lost_before) = Default::default();
+                (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
             };
             let carries = |entries: &[Signed]| {
                 Change::LostBranch(pb::LostBranch {
@@ -7474,7 +7781,7 @@ mod tests {
             assert_eq!(gives.what, what);
             assert!(nth == 2 || open[0].text.contains(" though you had "));
             // Looked for anew, as when the app starts, it is the same.
-            r.e.given_before = None;
+            r.e.divergence.given_before = None;
             r.e.looks_for_given();
             assert_eq!(r.e.left_open(), open);
             assert_eq!(r.e.take_again(&open[0].id, r.e.now_ms), nth < 2);
@@ -7597,7 +7904,10 @@ mod tests {
         let old = run.r.e.hub_name().to_owned();
         let moved = failover_to(B, &owner, &base, &old, now);
         assert!(run.r.e.took_over_a_shorter_log(&moved));
-        (run.r.e.lost_branch, run.r.e.lost_before) = Default::default();
+        (
+            run.r.e.divergence.lost_branch,
+            run.r.e.divergence.lost_before,
+        ) = Default::default();
         run.r.write(&owner, PeopleRun::roles(&admin, &[]), None);
         if also_here {
             let code = b"other".to_vec();
@@ -7688,8 +7998,8 @@ mod tests {
                 ..Default::default()
             });
             let lost = passed_over_of(r, &admin, vec![kick]);
-            r.e.unsettled.left_open.clear();
-            r.e.unsettled.told.clear();
+            r.e.divergence.unsettled.left_open.clear();
+            r.e.divergence.unsettled.told.clear();
             r.e.now += days * 86_400;
             let passed = lost.clone();
             r.e.lost_were_carried(&lost, &passed);
@@ -7724,7 +8034,7 @@ mod tests {
         let old = r.e.hub_name().to_owned();
         let moved = failover_to(C, &owner, &base, &old, now);
         assert!(r.e.took_over_a_shorter_log(&moved));
-        (r.e.lost_branch, r.e.lost_before) = Default::default();
+        (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
         let carries = Change::LostBranch(pb::LostBranch { entries: first });
         let kick = Change::Kick(pb::Kick {
             member: run.people[1].public().to_vec(),
@@ -7864,8 +8174,8 @@ mod tests {
         hub.takes(&mut r, 90, text("there"), now - HOUR);
         hub.takes(&mut r, 200, text("new"), now - 30);
         hub.read(&mut r);
-        assert_eq!(r.e.unsettled.said[&entry], 150);
-        let copied = &r.e.unsettled.ends;
+        assert_eq!(r.e.divergence.unsettled.said[&entry], 150);
+        let copied = &r.e.divergence.unsettled.ends;
         assert!(copied.values().all(|&end| end < 151), "{copied:?}");
     }
 
@@ -7896,7 +8206,7 @@ mod tests {
         r.answer(|p| matches!(p, Pending::Submit(_)), Reply::Error(never));
         assert_eq!(said(&r.e.take().1), ["never"]);
         assert_eq!(asked(&r), [kick]);
-        assert!(r.e.lost_branch.is_empty());
+        assert!(r.e.divergence.lost_branch.is_empty());
         r.e.carry_lost_branch();
         assert_eq!(asked(&r).len(), 1);
     }
@@ -7912,7 +8222,7 @@ mod tests {
             });
             let lost = loses(&mut r, &eve, std::slice::from_ref(&rotate));
             if !held {
-                (r.e.lost_branch, r.e.lost_before) = Default::default();
+                (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
                 r.e.lost_were_carried(&lost, &[]);
             }
             let events = Hub::default().read(&mut r);
@@ -7994,7 +8304,9 @@ mod tests {
             } else {
                 assert_eq!(asked, [], "{case}");
             }
-            assert!(r.e.lost_before.is_empty() && r.e.lost_carried.is_empty());
+            assert!(
+                r.e.divergence.lost_before.is_empty() && r.e.divergence.lost_carried.is_empty()
+            );
         }
     }
 
@@ -8055,7 +8367,8 @@ mod tests {
         let of = r.e.reference_at(channel, 95, &r.e.here());
         assert!(of.is_some());
         assert!(
-            !r.e.unsettled
+            !r.e.divergence
+                .unsettled
                 .gone
                 .iter()
                 .any(|g| g.message_ref == of.unwrap())
@@ -8552,7 +8865,7 @@ mod tests {
         hub.rows.get_mut(&2_000).unwrap().thread = 80;
         opens(&mut hub, &mut r);
         for settled in [false, true] {
-            assert_eq!(r.e.unsettled.to_delete.is_empty(), settled);
+            assert_eq!(r.e.divergence.unsettled.to_delete.is_empty(), settled);
             let there: Vec<_> = r.e.still_there().iter().map(|s| s.message).collect();
             assert_eq!(there, [Some(2_000)], "{settled}");
             hub.read(&mut r);
@@ -9310,7 +9623,7 @@ mod tests {
             r.e.copied_through_kept(r.channel);
             r.e.copied_through_kept(other);
             assert!(r.e.unsettled_channels().is_empty());
-            assert!(r.e.unsettled.left.is_empty() && r.e.sent.is_empty());
+            assert!(r.e.divergence.unsettled.left.is_empty() && r.e.sent.is_empty());
         }
     }
 
@@ -9425,9 +9738,9 @@ mod tests {
                 first: 1 << 24,
             };
             hub.signs_in(&mut r);
-            r.e.unsettled.hub_says(&[says]);
+            r.e.divergence.unsettled.hub_says(&[says]);
             r.e.settling_starts();
-            assert!(r.e.unsettled.said_through().is_none());
+            assert!(r.e.divergence.unsettled.said_through().is_none());
             r.e.channels.entry(r.channel).or_default().ready = true;
             r.e.ask_newest(r.channel);
             let events = hub.answers(&mut r);
@@ -9454,7 +9767,7 @@ mod tests {
         r.e.move_to(HOME.0, HOME.1).unwrap();
         assert!(!r.e.signed_in());
         r.e.settling_starts();
-        assert!(r.e.unsettled.holds(r.channel) && copied(&r.e.take().1).is_empty());
+        assert!(r.e.divergence.unsettled.holds(r.channel) && copied(&r.e.take().1).is_empty());
         r.e.open_space(now * 1_000);
         let opens = r.requests().into_iter();
         assert!({ opens }.any(|(_, q)| matches!(q, Request::OpenSpace(_))));
@@ -9529,7 +9842,7 @@ mod tests {
         r.e.take();
         r.answer(|p| matches!(p, Pending::Submit(_)), not_found());
         assert_eq!(asked(&r), []);
-        assert!(r.e.unsettled.gone.iter().all(|g| !g.again));
+        assert!(r.e.divergence.unsettled.gone.iter().all(|g| !g.again));
         let events = r.e.take().1;
         assert!(events.contains(&Event::MessageDeleted { channel, id: 95 }));
         assert!(said(&events).is_empty() && given_back(&events).is_empty());
@@ -9702,8 +10015,8 @@ mod tests {
             hub.live(&mut r, 90);
             let lost = loses(&mut r, &eve, std::slice::from_ref(&deletion));
             if !held {
-                (r.e.lost_branch, r.e.lost_before) = Default::default();
-                r.e.unsettled.to_delete.clear();
+                (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
+                r.e.divergence.unsettled.to_delete.clear();
                 r.e.lost_were_carried(&lost, &[]);
             }
             r.e.take();
@@ -10178,8 +10491,8 @@ mod tests {
                 hub.read(&mut r);
                 let lost = loses(&mut r, &eve, &[deletes(90, channel), deletes(91, channel)]);
                 if !held {
-                    (r.e.lost_branch, r.e.lost_before) = Default::default();
-                    r.e.unsettled.to_delete.clear();
+                    (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
+                    r.e.divergence.unsettled.to_delete.clear();
                     r.e.lost_were_carried(&lost, &[]);
                 }
                 hub.rows.clear();
@@ -10227,8 +10540,8 @@ mod tests {
             let all: Vec<Change> = (100..140).map(|id| deletes(id, channel)).collect();
             let lost = loses(&mut r, &eve, &all);
             if !held {
-                (r.e.lost_branch, r.e.lost_before) = Default::default();
-                r.e.unsettled.to_delete.clear();
+                (r.e.divergence.lost_branch, r.e.divergence.lost_before) = Default::default();
+                r.e.divergence.unsettled.to_delete.clear();
                 r.e.lost_were_carried(&lost, &[]);
             }
             r.e.take();
@@ -10389,7 +10702,7 @@ mod tests {
         for (who, change, count) in lost {
             let (base, from) = (r.log().clone(), r.e.log.len());
             r.write(who, change.clone(), None);
-            r.e.unsettled.left_open = r.e.log.split_off(from);
+            r.e.divergence.unsettled.left_open = r.e.log.split_off(from);
             r.e.community = Some(base);
             let open = r.e.left_open();
             assert_eq!(open.len(), count, "{change:?} {open:?}");
@@ -10469,18 +10782,18 @@ mod tests {
             r.e.set_signed_in(true);
             r.e.set_fetching_entries(false);
             let at = r.e.now_ms + 1_000;
-            r.e.unsettled.wait_until = Some(at);
+            r.e.divergence.unsettled.wait_until = Some(at);
             match how {
                 0 => r.e.set_fetching_entries(true),
                 1 => r.e.set_reading(Some(("b.example".into(), 7))),
-                2 => r.e.unsettled.left.clear(),
+                2 => r.e.divergence.unsettled.left.clear(),
                 _ => {
-                    let reading = r.e.unsettled.unread(channel).unwrap();
+                    let reading = r.e.divergence.unsettled.unread(channel).unwrap();
                     (reading.begun, reading.asking) = (true, true);
                 }
             }
             r.e.tick(at);
-            assert_eq!(r.e.unsettled.wakeup(), None, "{how}");
+            assert_eq!(r.e.divergence.unsettled.wakeup(), None, "{how}");
         }
     }
 
@@ -10683,7 +10996,7 @@ mod tests {
             let e = &self.other.e;
             let there = e.log.len() == self.r.e.log.len()
                 && e.moved_away().is_none()
-                && e.stay.unwrap_or(0) == e.log_stay().since;
+                && e.divergence.stay.unwrap_or(0) == e.log_stay().since;
             if there && self.any(3) != 0 {
                 self.other.e.set_time(self.r.e.now_ms);
                 self.hub.live(&mut self.other, id);
@@ -11187,7 +11500,7 @@ mod tests {
 
         fn is_here(&self) -> bool {
             let e = &self.r.e;
-            e.moved_away().is_none() && e.stay.unwrap_or(0) == e.log_stay().since
+            e.moved_away().is_none() && e.divergence.stay.unwrap_or(0) == e.log_stay().since
         }
 
         /// The admin says that what they make up now was lost to the latest
@@ -11325,7 +11638,7 @@ mod tests {
             }
             self.r.e.clear_changes_and_submitted();
             for channel in self.channels {
-                if self.r.e.unsettled.holds(channel) {
+                if self.r.e.divergence.unsettled.holds(channel) {
                     continue;
                 }
                 let ch = self.r.e.channels.entry(channel).or_default();
@@ -11843,7 +12156,10 @@ mod tests {
             let moved = failover_to(C, &owner, &base, &old, now);
             assert!(self.r.e.took_over_a_shorter_log(&moved));
             // Another's app does it.
-            (self.r.e.lost_branch, self.r.e.lost_before) = Default::default();
+            (
+                self.r.e.divergence.lost_branch,
+                self.r.e.divergence.lost_before,
+            ) = Default::default();
             let part = self.any(lost.len() + 1);
             if part > 0 {
                 let entries = lost[..part].to_vec();
@@ -11852,7 +12168,7 @@ mod tests {
             self.story.push(format!("before: {part} carried"));
             self.reads();
             self.said.clear();
-            self.r.e.unsettled.left_open.clear();
+            self.r.e.divergence.unsettled.left_open.clear();
             lost
         }
 

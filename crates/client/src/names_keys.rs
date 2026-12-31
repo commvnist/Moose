@@ -1275,7 +1275,7 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
         }),
         ("another log", false, |r| r.e.found_to_differ()),
         ("a side of a split to carry", false, |r| {
-            r.e.lost_branch.push(Signed::default());
+            r.e.push_lost_branch(Signed::default());
         }),
     ];
     for (what, may, make) in cases {

@@ -4,8 +4,8 @@ use moose_core::keys::SigningKey;
 
 use super::*;
 use crate::behind::tests::{binds, people, reads, says_as, shown};
+use crate::divergence::taken_over::GONE;
 use crate::names_keys::Read;
-use crate::taken_over::GONE;
 
 /// Whoever `key` is, as they sign it: any name goes, also under a member key.
 fn document(key: &SigningKey, name: &str, address: &str, version: u64) -> Signed {
