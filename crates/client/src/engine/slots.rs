@@ -5,14 +5,14 @@ use crate::*;
 impl Engine {
     /// Syncs the text channels' `group` an event names, or the group of
     /// `channel` where it names none (per-channel mode).
-    pub(crate) fn sync_group(&mut self, group: Id, channel: Id) {
+    pub(super) fn sync_group(&mut self, group: Id, channel: Id) {
         if let Some(slot) = self.named_slot(group, channel) {
             self.sync_slot(slot);
         }
     }
 
     /// The slot of the group an event names, as [`Engine::sync_group`].
-    pub(crate) fn named_slot(&self, group: Id, channel: Id) -> Option<Id> {
+    pub(super) fn named_slot(&self, group: Id, channel: Id) -> Option<Id> {
         if self.shared() && group != 0 {
             Some(group)
         } else {
@@ -124,7 +124,7 @@ impl Engine {
 
     /// The `group` a request about the slot names: 0 (the channel's own)
     /// in per-channel mode.
-    pub(crate) fn request_group(&self, slot: Id) -> u64 {
+    pub(super) fn request_group(&self, slot: Id) -> u64 {
         if self.shared() { slot } else { 0 }
     }
 

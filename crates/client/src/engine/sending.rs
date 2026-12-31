@@ -456,7 +456,7 @@ impl Engine {
     }
 
     /// Whether the oldest item queued in `channel` is with the server.
-    pub(crate) fn with_server(&self, channel: Id) -> bool {
+    pub(super) fn with_server(&self, channel: Id) -> bool {
         self.pending_requests()
             .any(|p| matches!(p, Pending::Send { channel: c, .. } if *c == channel))
     }
@@ -566,7 +566,7 @@ impl Engine {
     /// `named` picks goes out any more. One with the server now stays in
     /// the queue for its answer, saying nothing should it go again. Answers
     /// whether the server may keep one no deletion waiting here names.
-    pub(crate) fn drop_edits(&mut self, channel: Id, named: impl Fn(&Queued) -> bool) -> bool {
+    pub(super) fn drop_edits(&mut self, channel: Id, named: impl Fn(&Queued) -> bool) -> bool {
         let named = |t: &Queued| t.edits().is_some() && named(t);
         // Nor should a split that dropped one have it sent again.
         self.messages
@@ -822,7 +822,7 @@ impl Engine {
     /// commits reach it as they are ordered, and the server refuses a text
     /// sealed for a group that moved, which is then sealed again after a
     /// sync. The group still follows the log before anything is sealed.
-    pub(crate) fn send_waiting(&mut self, channel: Id) {
+    pub(super) fn send_waiting(&mut self, channel: Id) {
         let Some(slot) = self.slot_of(channel) else {
             return;
         };

@@ -248,7 +248,7 @@ impl Engine {
     /// while this device is away. Each comes with the entry that took it out
     /// since, if one did. Only channels this device has read ever since that
     /// point: what it stopped reading in between, it gets no keys of.
-    pub(crate) fn lacks(&self, slot: Id) -> Vec<(Id, Option<u64>)> {
+    pub(super) fn lacks(&self, slot: Id) -> Vec<(Id, Option<u64>)> {
         let Some(s) = self.groups.slots.get(&slot).filter(|_| self.shared()) else {
             return Vec::new();
         };
@@ -316,7 +316,7 @@ impl Engine {
     /// with the keys it held, and one that moved out since gives its keys up
     /// to there. A segment is taken only for a channel the log places in
     /// the group: the server can delay a channel, never move it.
-    pub(crate) fn place(&mut self, slot: Id, segments: &[pb::Segment]) {
+    pub(super) fn place(&mut self, slot: Id, segments: &[pb::Segment]) {
         let channels = self.slot_channels(slot);
         let lacks = self.lacks(slot);
         let Some(group) = self
@@ -427,7 +427,7 @@ impl Engine {
     /// out of it ([`Group::leave`]): to the group that carries the channel
     /// now, else kept for it, as those held when it left were. The channels
     /// in use that got some, for [`Engine::keys_came`].
-    pub(crate) fn hand_on_left(&mut self, slot: Id) -> Vec<Id> {
+    pub(super) fn hand_on_left(&mut self, slot: Id) -> Vec<Id> {
         let mut came = Vec::new();
         let group = self
             .groups

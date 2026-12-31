@@ -340,7 +340,7 @@ impl Engine {
     /// until it is made, and a claim may be one of somebody who never makes
     /// it. Two who compute it cost less than that.
     /// `own`: one of this member's devices is to be added.
-    pub(crate) fn my_turn(&mut self, slot: Id, claim: bool, own: bool) -> Turn {
+    pub(super) fn my_turn(&mut self, slot: Id, claim: bool, own: bool) -> Turn {
         // A replica takes no commit, whatever is queued for the hub, and a
         // hub with another log none built on this one.
         if self.sending(slot) && !self.is_reading() && !self.log_differs() {
@@ -433,7 +433,7 @@ impl Engine {
     /// A group started here at group epoch `at` under `head`: one carrying
     /// the channel it is named by in per-channel mode, else one carrying no
     /// channel until the server's segments say where each starts.
-    pub(crate) fn new_group(
+    pub(super) fn new_group(
         &self,
         slot: Id,
         at: u64,
@@ -478,7 +478,7 @@ impl Engine {
     }
 
     /// Gives `group` the keys kept for the channels it carries.
-    pub(crate) fn takes_kept_keys(&mut self, group: &mut Group) {
+    pub(super) fn takes_kept_keys(&mut self, group: &mut Group) {
         for channel in group.channels() {
             let ch = self.groups.channels.entry(channel).or_default();
             group.adopt_channel_keys(channel, std::mem::take(&mut ch.kept_keys));

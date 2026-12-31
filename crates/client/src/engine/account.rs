@@ -308,7 +308,7 @@ impl Engine {
         self.submit(entry, String::new());
     }
 
-    pub(crate) fn sign_founding(&self, found: Change) -> Signed {
+    pub(super) fn sign_founding(&self, found: Change) -> Signed {
         let commitment = self.own_commitment();
         sign_entry_with(
             &self.keys.identity,
@@ -344,7 +344,7 @@ impl Engine {
     /// A founding change naming a new names key, which seals a
     /// conversation's name (a community's stays plain for its invite
     /// page); the key is kept, so the setup after it is sealed too.
-    pub(crate) fn found_change(&mut self, mut found: pb::Found) -> Change {
+    pub(super) fn found_change(&mut self, mut found: pb::Found) -> Change {
         let named = <core_names::KeyId>::try_from(found.names_key_id.as_slice())
             .ok()
             .and_then(|id| core_names::recover(&self.keys.identity, &id));
@@ -523,7 +523,7 @@ impl Engine {
     }
 
     /// The version of this device's own document.
-    pub(crate) fn document_version(&self) -> u64 {
+    pub(super) fn document_version(&self) -> u64 {
         moose_core::identity::verify_document(&self.keys.document).map_or(0, |d| d.version)
     }
 

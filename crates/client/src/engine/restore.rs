@@ -136,7 +136,7 @@ impl Engine {
     /// a group back), or 0 if it reads a channel it holds no group for (a
     /// welcome there may name any head since it was listed) or holds no
     /// group at all.
-    pub(crate) fn replay_from(&self) -> u64 {
+    pub(super) fn replay_from(&self) -> u64 {
         let device = self.device.device_key();
         let text = |channel: &Id| {
             self.community

@@ -152,7 +152,7 @@ impl Engine {
     /// Opens a message as it arrives. One the group can't open yet waits
     /// for the group to catch up, once (`wait`), and on while another look
     /// at the group's commits is due; after that it is dropped.
-    pub(crate) fn arrived(&mut self, m: pb::StoredMessage, wait: bool) {
+    pub(super) fn arrived(&mut self, m: pb::StoredMessage, wait: bool) {
         let channel = m.channel;
         if !self.has_room_for(channel) {
             return;
@@ -518,7 +518,7 @@ impl Engine {
     /// Older messages of `channel` may open now, by keys its group took in; a
     /// later page of keys, if any is still missing or wrong, is asked for
     /// from there.
-    pub(crate) fn keys_came(&mut self, channel: Id) {
+    pub(super) fn keys_came(&mut self, channel: Id) {
         let slot = self
             .slot_of(channel)
             .and_then(|slot| self.groups.slots.get(&slot));
