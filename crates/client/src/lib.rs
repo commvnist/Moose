@@ -5254,1227 +5254,139 @@ impl Engine {
     }
 
     fn answered(&mut self, pending: Pending, reply: Reply) -> Result<(), ClientError> {
-        match (pending, reply) {
-            (Pending::Call(pending), reply) => {
-                use call::{CallReply, PendingCall};
-                let reply = match (pending, reply) {
-                    (PendingCall::Token { channel }, Reply::VoiceToken(token)) => {
-                        CallReply::Token { channel, token }
-                    }
-                    (PendingCall::Token { channel }, Reply::CallTicket(issued)) => {
-                        CallReply::Ticket {
-                            channel,
-                            via: issued.via,
-                            ticket: issued.ticket.ok_or(ClientError::Malformed)?,
-                        }
-                    }
-                    (PendingCall::Keys { channel }, Reply::CallKeysSent(sent)) => {
-                        CallReply::Keys { channel, sent }
-                    }
-                    (PendingCall::Presence, Reply::Ok(_)) | (PendingCall::Gone, _) => return Ok(()),
-                    _ => return Err(ClientError::Malformed),
-                };
-                self.call_reply(reply);
-            }
-            (Pending::Auth, Reply::Ready(ready)) => self.ready(ready),
-            (Pending::MoveSpace { from, space }, Reply::MoveState(m)) => {
-                let stage = match pb::move_state::State::try_from(m.state) {
-                    Ok(pb::move_state::State::Ready) => MoveStage::Ready,
-                    Ok(pb::move_state::State::Moved) => MoveStage::Moved,
-                    _ => MoveStage::Copying,
-                };
-                self.events.push(Event::MoveProgress {
-                    from,
-                    space,
-                    stage,
-                    to: m.space,
-                })
-            }
-            (Pending::KeepReplica { from, space }, Reply::ReplicaState(r)) => {
-                let stage = match pb::replica_state::State::try_from(r.state) {
-                    Ok(pb::replica_state::State::Ready) => MoveStage::Ready,
-                    Ok(pb::replica_state::State::Hub) => MoveStage::Moved,
-                    _ => MoveStage::Copying,
-                };
-                self.events.push(Event::ReplicaProgress {
-                    from,
-                    space,
-                    stage,
-                    to: r.space,
-                })
-            }
-            (Pending::GatherReports { since }, Reply::GatheredReports(g)) => {
-                self.ask_copy_head(since, g.reports);
-            }
-            (Pending::CopyHead { since, reports }, Reply::Head(head)) => {
-                self.sign_failover(since, reports, Some(&head));
-            }
-            (Pending::Split, Reply::Entries(e)) => self.split_read(Some(e)),
-            (Pending::LeaveReport, Reply::Ok(_)) => {}
-            (Pending::KeepOpen, _) => {}
-            (Pending::TokensOverdue(asked), _) => self.tokens_unanswered(asked),
-            (Pending::CreateSpace, Reply::SpaceCreated(created)) => {
-                self.events.push(Event::SpaceCreated {
-                    space: created.space,
-                })
-            }
-            (Pending::Head, Reply::Head(head)) => self.admit_at(head),
-            (Pending::Entries, Reply::Entries(e)) => self.entries(e),
-            (Pending::Submit(entry), Reply::EntryAccepted(_)) => {
-                self.set_submitting(false);
-                self.set_retried(false);
-                self.set_joins_waited(0);
-                self.set_races(0);
-                self.clear_offered();
-                self.news();
-                let plain = self.submitted_mut().take().map(|asked| asked.change);
-                self.change_landed(&entry);
-                if self.took_over_a_shorter_log(&entry) {
-                    return Ok(());
-                }
-                let changed = self.take_entry(&entry);
-                self.named_names_key(&entry, plain.as_ref());
-                self.after_entry(changed);
-            }
-            (Pending::Relay(entry), Reply::EntryAccepted(_)) => self.relayed(&entry),
-            (Pending::GiveBack, Reply::EntryAccepted(_)) => self.given_back(),
-            (Pending::LostJoin, Reply::Entries(e)) => self.join_found(e),
-            (Pending::OwnKeysHead, Reply::Head(head)) => self.give_own_keys(&head),
-            (Pending::OwnKeys, Reply::EntryAccepted(_)) => self.look_for_join(),
-            (Pending::Attestations, Reply::Attestations(a)) => self.stored_attestations(a),
-            (Pending::Presence, Reply::Online(o)) => {
-                // The server answers between events on this connection:
-                // those before the answer are in it, later ones follow it.
-                self.online = o
-                    .identities
-                    .iter()
-                    .filter_map(|k| PublicKey::from_bytes(k).ok())
-                    .collect();
-                self.presence_known = true;
-                self.online_changed();
-                self.events.push(Event::CommunityChanged);
-            }
-            (
-                Pending::Statuses {
-                    after,
-                    through,
-                    held,
-                },
-                Reply::Statuses(s),
-            ) => self.statuses_read(after, through, held, s),
-            (Pending::Status { sealed, hidden }, Reply::StatusKept(kept)) => {
-                self.status_kept(sealed, hidden, kept);
-            }
-            (Pending::Idle, Reply::Ok(_)) => {}
-            (Pending::Voice, Reply::Voice(v)) => {
-                // As for presence: events before the answer are in it.
-                self.voice.clear();
-                // A call that went on while away keeps its start; one that
-                // ended is forgotten, and one begun meanwhile isn't dated.
-                let mut started = std::mem::take(&mut self.call_started);
-                for room in v.rooms {
-                    self.voice_changed(room, false);
-                }
-                started.retain(|channel, _| self.voice.contains_key(channel));
-                self.call_started = started;
-                self.voice_known = true;
-                self.events.push(Event::CommunityChanged);
-            }
-            (Pending::Attest(signed), Reply::Ok(_)) => self.attested(&signed),
-            (Pending::Publish, Reply::Ok(_)) => self.newest_set_held(),
-            (Pending::PublishIdentity, Reply::Ok(_)) => {}
-            (Pending::Commits { slot, searching }, Reply::Commits(commits)) => {
-                let moved = false;
-                self.commits(slot, searching, CommitsPage { commits, moved })?;
-            }
-            (
-                Pending::Welcome {
-                    slot,
-                    candidate,
-                    rest,
-                },
-                Reply::Welcome(w),
-            ) => {
-                self.welcome(slot, candidate, rest, &w.welcome, &w.tree)?;
-            }
-            (Pending::Claim { slot, device }, Reply::KeyPackage(p)) => {
-                self.claimed(slot, device, p.package)?;
-            }
-            (Pending::Claims { slot, devices }, Reply::KeyPackages(p)) => {
-                let mut packages = p.packages.into_iter();
-                for device in devices {
-                    let package = packages.next().unwrap_or_default();
-                    if package.is_empty() {
-                        self.found_unclaimable(device, true);
-                    }
-                    self.claimed(slot, device, package)?;
-                }
-            }
-            (Pending::Commit { slot }, Reply::CommitAccepted(_)) => {
-                let s = self.slots.entry(slot).or_default();
-                if let Some(group) = &mut s.group {
-                    group.merge_own_commit(&self.device)?;
-                }
-                if let Some(previous) = s.previous.take() {
-                    previous.delete(&self.device)?;
-                }
-                s.sent_commit = None;
-                let started = std::mem::take(&mut s.unordered);
-                self.own_change_ordered(slot, started);
-                self.added_anew(slot);
-                self.change_taken(slot);
-                self.moved_on(slot);
-                self.keep(Keep::Now);
-                if started && self.is_bounded(slot) && self.sending(slot) {
-                    // What waits goes at once: a member who ends each new
-                    // group has heard of this one by now.
-                    self.slots.entry(slot).or_default().again = false;
-                    self.follow_log(slot)?;
-                    self.sync_slot(slot);
-                } else {
-                    self.slots.entry(slot).or_default().busy = false;
-                    self.sync_slot(slot);
-                }
-            }
-            (
-                Pending::Send {
-                    channel,
-                    slot,
-                    hash,
-                    paid,
-                    repeat,
-                    names_key,
-                    send_id,
-                    ..
-                },
-                Reply::MessageAccepted(a),
-            ) => {
-                let sealed = !paid.is_empty();
-                let s = self.slots.entry(slot).or_default();
-                (s.busy, s.left, s.moving) = (false, 0, 0);
-                if self.answered_before(channel, &send_id) {
-                    self.sync_slot(slot);
-                    return Ok(());
-                }
-                self.news();
-                self.moved_on(slot);
-                self.server_clock.heard(a.server_time, self.now);
-                if sealed
-                    && let Some(Outgoing::Text(text)) =
-                        self.channels.get(&channel).and_then(|ch| ch.outbox.front())
-                {
-                    let send_id = text.send_id;
-                    self.sealed_accepted(&send_id);
-                }
-                // Slow mode counts what the server knows this member sent:
-                // texts, which go signed in where it is on, and deletions.
-                if self.channels.get(&channel).is_some_and(
-                    |ch| matches!(ch.outbox.front(), Some(Outgoing::Text(t)) if t.deletes.is_empty() || !sealed),
-                ) {
-                    self.sent_at(channel, a.server_time);
-                }
-                let ch = self.channels.entry(channel).or_default();
-                let sent = ch.outbox.pop_front();
-                if let Some(Outgoing::Control(content)) = &sent {
-                    self.said(channel, content, (a.id, a.server_time));
-                }
-                if let Some(id) = names_key {
-                    self.told_names_key(slot, id);
-                }
-                // One named since that was sealed is still to be told.
-                self.tell_in(slot);
-                if let Some(Outgoing::Text(text)) = &sent {
-                    self.done_with(channel, text);
-                    self.wrote(channel, text);
-                    for file in text.files() {
-                        self.secret_done(&file.blob);
-                    }
-                    if !a.deleted.contains(&a.id) {
-                        self.name_in_deletion(channel, text, a.id, sealed, !repeat);
-                    }
-                }
-                let ch = self.channels.entry(channel).or_default();
-                if let Some(Outgoing::Pins(content)) = &sent
-                    && ch.seen.insert(a.id)
-                    && let Some(pb::content::Kind::Pins(list)) = &content.kind
-                {
-                    let me = self.keys.identity.public();
-                    self.pins_seen(channel, a.id, me, list);
-                }
-                if let Some(Outgoing::Text(queued)) = &sent
-                    && let Some(&(id, _)) = queued.deletes.first()
-                {
-                    let left = queued.deletes.iter().any(|(id, _)| !a.deleted.contains(id));
-                    if left {
-                        self.events.push(Event::DeletionKept { channel, id });
-                    }
-                    let deletes = queued.deletes.clone();
-                    self.forget_sent(channel, &deletes[0].1);
-                    let me = self.identity();
-                    for &(id, of) in deletes.iter().filter(|(id, _)| a.deleted.contains(id)) {
-                        self.heard_deletion(channel, a.id, (id, of), &me);
-                    }
-                    self.own_deleted(channel, |id| deletes.iter().any(|(of, _)| *of == id));
-                }
-                if let Some(Outgoing::Text(queued)) = &sent
-                    && queued.deletes.is_empty()
-                    && self.channels[&channel].seen.contains(&a.id)
-                {
-                    let reference = self.reference_of(queued);
-                    self.events.push(Event::Stored { channel, reference });
-                }
-                // Stored by an earlier try, whose answer didn't arrive, and
-                // deleted since: never sent again, and shown no more.
-                let deleted = a.deleted.contains(&a.id);
-                if let Some(Outgoing::Text(queued)) = &sent
-                    && !deleted
-                {
-                    self.note_sent(channel, a.id, queued);
-                    if repeat {
-                        self.was_there(channel, a.id, queued);
-                    }
-                }
-                let ch = self.channels.entry(channel).or_default();
-                if let Some(Outgoing::Text(queued)) = sent
-                    && !ch.seen.contains(&a.id)
-                {
-                    // Shown from here only where this try is what's
-                    // stored: an earlier one has another envelope, and
-                    // perhaps other uploads of the same files.
-                    if !repeat || deleted {
-                        ch.seen.insert(a.id);
-                    }
-                    if repeat && !deleted {
-                        ch.late.insert(a.id);
-                        self.ask_late(channel);
-                    } else if let Some(shown) = rich::shown(&queued.content) {
-                        let at = Sent {
-                            channel,
-                            id: a.id,
-                            sender: self.keys.identity.public(),
-                            device: self.keys.device.public(),
-                            sent_at: self.now,
-                            server_time: a.server_time,
-                            disappears_after: queued.stays(self.now).unwrap_or(0),
-                            nonce: queued.send_id.to_vec(),
-                            hash,
-                        };
-                        let mut message = Message::new(at, shown, false);
-                        message.server_knows = !sealed;
-                        if matches!(message.kind, rich::Kind::Text) {
-                            message.profile_key = self.profile_key.clone();
-                            message.thread = queued.thread();
-                            message.title = queued.title().to_owned();
-                            if let Some(pb::content::Kind::Text(t)) = &queued.content.kind {
-                                let me = self.identity();
-                                message.webhook =
-                                    self.webhook_shown(channel, &me, t, a.server_time);
-                                message.webhook_gone =
-                                    t.webhook.is_some() && message.webhook.is_none();
-                                message.command.clone_from(&t.command);
-                                message.first_sent_at = t.first_sent_at;
-                            }
-                        }
-                        self.seen_from(&message.sender);
-                        self.events.push(Event::Message(Box::new(message)));
-                    }
-                    if deleted {
-                        // Shown first, so the app's copy waiting to be sent
-                        // goes with it.
-                        self.events
-                            .push(Event::MessageDeleted { channel, id: a.id });
-                    }
-                    if queued.relay.is_some() {
-                        self.relayed_one();
-                    }
-                }
-                self.sync_slot(slot);
-            }
-            (Pending::WebhookPosts, Reply::WebhookPosts(p)) => self.take_posts(p.posts),
-            (Pending::Tokens, Reply::SendTokens(t)) => self.tokens_came(t),
-            (Pending::HostState | Pending::AskHost, Reply::HostState(h)) => {
-                self.events.push(Event::HostState(h));
-            }
-            (Pending::LogAhead, Reply::Entries(e)) => self.looked_ahead(e),
-            (Pending::LeftSegments { slot, channel, .. }, Reply::Segments(mut list)) => {
-                list.segments.retain(|s| s.channel == channel);
-                self.place(slot, &list.segments);
-                self.hand_on_left(slot);
-                self.settled_before_switch();
-            }
-            (Pending::Segments { slot, page, .. }, Reply::Segments(list)) => {
-                if let Some(s) = self.slots.get_mut(&slot) {
-                    s.segments_failed = 0;
-                }
-                self.segments(slot, &list.segments, page)?;
-            }
-            (Pending::Lease { slot, head }, Reply::CommitLease(_)) => {
-                // Synced again from the start: the group and log may have
-                // moved while the claim was under way.
-                let s = self.slots.entry(slot).or_default();
-                s.lease = Some(head);
-                s.again = true;
-                self.idle(slot);
-            }
-            (Pending::RestartLease { slot }, Reply::CommitLease(lease)) => {
-                self.restart_claimed(slot, &lease);
-            }
-            (Pending::Groups, Reply::Groups(groups)) => self.named(groups),
-            (Pending::Upload { handle, .. }, Reply::UploadReady(u)) => {
-                self.uploaded(&u.blob, u.attach_secret.clone());
-                self.events.push(Event::UploadReady {
-                    handle,
-                    blob: u.blob,
-                    token: u.token,
-                    attach_secret: u.attach_secret,
-                });
-            }
-            (Pending::RemoveUpload, Reply::Ok(_)) => {}
-            (Pending::SetWake | Pending::AddAnew, Reply::Ok(_)) => {}
-            (Pending::ReportKey, Reply::Ok(_)) => {}
-            (Pending::Reports, Reply::Reports(r)) => self.reports(r.reports),
-            (Pending::CloseReport, Reply::Ok(_)) => self.fetch_reports(true),
-            (Pending::ReportMessage(filing), Reply::Messages(m)) => {
-                self.report_message(filing, m.messages);
-            }
-            (Pending::ReportKeys(filing, sealed), Reply::ReportKeys(k)) => {
-                self.report_to(filing, sealed, k.keys);
-            }
-            (
-                Pending::Report {
-                    channel,
-                    message,
-                    reached,
-                    moderators,
-                },
-                Reply::Ok(_),
-            ) => self.events.push(Event::Reported {
-                channel,
-                message,
-                reached,
-                moderators,
-            }),
-            (Pending::History { channel, back }, Reply::Messages(m)) => match back {
-                Some(back) => self.read_back(channel, m, back),
-                None => {
-                    self.history(channel, m.messages);
-                }
-            },
-            (Pending::Posts { channel, before }, Reply::Messages(m)) => {
-                self.posts_page(channel, before, m);
-            }
-            (
-                Pending::Thread {
-                    channel,
-                    root,
-                    before,
-                },
-                Reply::Messages(m),
-            ) => self.thread_page(channel, root, before, m.messages),
-            (Pending::Numbers { channel, ask }, Reply::Messages(m)) => {
-                self.numbers_looked_at(channel, ask, &m.messages);
-            }
-            (Pending::ControlRows { channel }, Reply::Messages(m)) => {
-                let ch = self.channels.entry(channel).or_default();
-                let more = m.messages.len() >= BACK_PAGE as usize;
-                ch.groups.stays_rows_read(&m.messages, more);
-                self.read_page(channel, m.messages);
-            }
-            (
-                Pending::Deletions {
-                    channel,
-                    after,
-                    stuck,
-                    from,
-                },
-                Reply::Messages(m),
-            ) => self.deletions(channel, m.messages, after, stuck, from),
-            (Pending::PinLists { channel, page }, Reply::Messages(m)) => {
-                // A full page with none that counts: read further back.
-                let full = m.messages.len() >= PIN_PAGE as usize;
-                let oldest = m.messages.iter().map(|m| m.id).min();
-                let read = self.history(channel, m.messages);
-                let (counted, unopened) = (read.pins_counted, read.unopened);
-                if counted || unopened {
-                    // Shown, or older than the list shown; or a list this
-                    // device can't open yet, read again once a keyring
-                    // opens it.
-                } else if full
-                    && page < PIN_PAGES
-                    && let Some(before) = oldest
-                {
-                    self.ask_pins(channel, before, page + 1);
-                } else {
-                    // Read back as far as lists are read, and none counts:
-                    // the channel pins nothing yet.
-                    let ch = self.channels.entry(channel).or_default();
-                    if ch.pins.is_none() {
-                        ch.pins = Some((0, Vec::new()));
-                        self.events.push(Event::Pins {
-                            channel,
-                            pins: Vec::new(),
-                            by: None,
-                            id: 0,
-                        });
-                    }
-                }
-            }
-            (
-                Pending::KeyringClaim {
-                    channel,
-                    message,
-                    answer,
-                    ..
-                },
-                Reply::Ok(_),
-            ) => {
-                let ch = self.channels.entry(channel).or_default();
-                ch.groups.late_answers_drop_request(message);
-                ch.outbox.push_back(Outgoing::Control(*answer));
-                self.sync_channel(channel);
-            }
-            _ => return Err(ClientError::Malformed),
+        match &pending {
+            Pending::Call(..) => call_reply(self, pending, reply),
+            Pending::Auth
+            | Pending::MoveSpace { .. }
+            | Pending::KeepReplica { .. }
+            | Pending::GatherReports { .. }
+            | Pending::CopyHead { .. }
+            | Pending::LeaveReport
+            | Pending::KeepOpen
+            | Pending::CreateSpace
+            | Pending::Head
+            | Pending::Publish
+            | Pending::PublishIdentity
+            | Pending::HostState
+            | Pending::AskHost
+            | Pending::LogAhead
+            | Pending::LeftSegments { .. }
+            | Pending::SetWake => session_reply(self, pending, reply),
+            Pending::Split
+            | Pending::GiveBack
+            | Pending::LostJoin
+            | Pending::OwnKeysHead
+            | Pending::OwnKeys => divergence_reply(self, pending, reply),
+            Pending::TokensOverdue(..)
+            | Pending::Send { .. }
+            | Pending::Tokens
+            | Pending::Upload { .. }
+            | Pending::RemoveUpload => outbox_reply(self, pending, reply),
+            Pending::Entries
+            | Pending::Submit(..)
+            | Pending::Relay(..)
+            | Pending::Attestations
+            | Pending::Attest(..) => history_reply(self, pending, reply),
+            Pending::Presence
+            | Pending::Statuses { .. }
+            | Pending::Status { .. }
+            | Pending::Idle
+            | Pending::Voice => presence_reply(self, pending, reply),
+            Pending::Commits { .. }
+            | Pending::Welcome { .. }
+            | Pending::Claim { .. }
+            | Pending::Claims { .. }
+            | Pending::Commit { .. }
+            | Pending::Segments { .. }
+            | Pending::Lease { .. }
+            | Pending::RestartLease { .. }
+            | Pending::Groups
+            | Pending::AddAnew
+            | Pending::KeyringClaim { .. } => groups_reply(self, pending, reply),
+            Pending::WebhookPosts
+            | Pending::ReportKey
+            | Pending::Reports
+            | Pending::CloseReport
+            | Pending::ReportMessage(..)
+            | Pending::ReportKeys(..)
+            | Pending::Report { .. }
+            | Pending::History { .. }
+            | Pending::Posts { .. }
+            | Pending::Thread { .. }
+            | Pending::Numbers { .. }
+            | Pending::ControlRows { .. }
+            | Pending::Deletions { .. }
+            | Pending::PinLists { .. } => messages_reply(self, pending, reply),
+            _ => Err(ClientError::Malformed),
         }
-        Ok(())
     }
 
     fn failed(&mut self, pending: Pending, e: pb::Error) -> Result<(), ClientError> {
-        let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
-        match pending {
-            // Taken as the whole commit's before reaching here.
-            Pending::CommitPart { .. } => {}
-            // Removed since it signed in, by a change it didn't hear of or
-            // couldn't follow: no server gives it that one any more.
+        match &pending {
+            Pending::CommitPart { .. }
+            | Pending::AddAnew
+            | Pending::Commits { .. }
+            | Pending::Welcome { .. }
+            | Pending::KeyringClaim { .. }
+            | Pending::Claim { .. }
+            | Pending::Claims { .. }
+            | Pending::Commit { .. }
+            | Pending::Segments { .. }
+            | Pending::Lease { .. }
+            | Pending::RestartLease { .. }
+            | Pending::Groups => groups_refuse(self, pending, e),
             Pending::Entries
-                if code == ErrorCode::NotAMember
-                    && self.member()
-                    && self.community.is_some()
-                    && !self.join_lost() =>
-            {
-                self.set_fetching_entries(false);
-                self.no_longer_member();
-            }
-            Pending::Entries => {
-                self.set_fetching_entries(false);
-                self.fail(None, e.message);
-                self.entries_failed_for_catch_up();
-                self.giving_look_failed();
-                self.attestations_failed();
-            }
-            Pending::CreateSpace => self.events.push(Event::SpaceRefused { message: e.message }),
-            Pending::MoveSpace { .. } => self.events.push(Event::MoveRefused {
-                message: e.message,
-                again: false,
-            }),
-            Pending::KeepReplica { from, space } => self.events.push(Event::ReplicaRefused {
-                from,
-                space,
-                message: e.message,
-            }),
-            // A server that gathers none (an older version, say): the
-            // failover carries this member's report alone.
-            Pending::GatherReports { since } => self.ask_copy_head(since, Vec::new()),
-            Pending::CopyHead { since, reports } => self.sign_failover(since, reports, None),
-            Pending::Split if matches!(code, ErrorCode::NotAMember | ErrorCode::Banned) => {
-                self.split_kept_from_me();
-            }
-            Pending::Split => self.split_read(None),
-            // Left again with the next round; a failover elsewhere then
-            // counts this member's report only if it was left before.
-            Pending::LeaveReport => {}
-            // The next one is sent a minute later.
-            Pending::KeepOpen => {}
-            Pending::TokensOverdue(asked) => self.tokens_unanswered(asked),
-            // The home or the hub refused the relay: the app reaches the
-            // hub another way.
-            Pending::Auth if self.relaying() => self.relay_ended(e.message),
-            // Being moved here: opened once its move lands.
-            Pending::Auth if code == ErrorCode::SpaceMoving => {
-                let at = self.now_ms + MOVING_RETRY_MS;
-                let tries = self.moving_tries().saturating_add(1);
-                self.set_moving_tries(tries);
-                if tries == LEFT_TRIES {
-                    self.fail(None, STILL_MOVING);
-                }
-                self.queue_request_at(at, Pending::Auth, Request::OpenSpace(pb::OpenSpace {}));
-            }
-            Pending::Submit(entry) if matches!(open_change(&entry), Some(Change::HubMove(_))) => {
-                self.set_submitting(false);
-                self.set_retried(false);
-                self.fail_over_again(&entry);
-                self.events.push(Event::MoveRefused {
-                    message: e.message,
-                    again: code == ErrorCode::SpaceMoving || code == ErrorCode::StaleHead,
-                });
-                self.submit_next();
-            }
-            Pending::Upload { handle, sealed } => {
-                if !sealed.is_some_and(|upload| self.sealed_upload_refused(*upload, code)) {
-                    self.events.push(Event::UploadRefused {
-                        handle,
-                        message: e.message,
-                    });
-                }
-            }
-            // The sweep deletes it either way.
-            Pending::RemoveUpload => {}
-            // Asked again later, also of an older server, which may be a
-            // newer one by then.
-            Pending::AddAnew => {}
-            // A server that doesn't take it (an older one) gives this
-            // device no wakes until it connects again.
-            Pending::SetWake => self.events.push(Event::WakeRefused {
-                message: e.message,
-                again: matches!(code, ErrorCode::SpaceMoved | ErrorCode::SpaceMoving),
-            }),
-            // Sent again on the next connection.
-            Pending::ReportKey => {}
-            Pending::Reports | Pending::CloseReport => self.fail(None, e.message),
-            Pending::ReportMessage(moderation::Filing { channel, .. })
-            | Pending::ReportKeys(moderation::Filing { channel, .. }, _)
-            | Pending::Report { channel, .. } => self.fail(Some(channel), e.message),
-            // Asked again at the next post's notice or sign-in.
-            Pending::WebhookPosts => self.asking_posts = false,
-            Pending::Auth if code == ErrorCode::DeviceRevoked => {
-                self.set_fetching_entries(false);
-                // What leaves it out, for the app to look into.
-                if let Some(document) = e.newest_document {
-                    self.offer_document(document);
-                }
-                self.events.push(Event::DeviceRevoked);
-                self.fail(None, e.message);
-            }
-            // A community moved before this device joined it: joined at
-            // its hub instead, with the same invite.
-            Pending::Head | Pending::Submit(_)
-                if code == ErrorCode::SpaceMoved
-                    && !self.member()
-                    && !e.moved_domain.is_empty() =>
-            {
-                self.set_submitting(false);
-                self.events.push(Event::JoinMoved {
-                    domain: e.moved_domain,
-                    space: e.moved_space,
-                });
-            }
-            Pending::Auth | Pending::Head | Pending::Publish => {
-                if matches!(pending, Pending::Publish) {
-                    // Nobody can let this device in without them: they go
-                    // again once it is in step the next time.
-                    self.clear_published();
-                    self.set_packages_dated(None);
-                }
-                self.set_fetching_entries(false);
-                self.fail(None, e.message);
-            }
-            Pending::Submit(entry) => {
-                self.set_submitting(false);
-                if matches!(
-                    open_change(&entry),
-                    Some(
-                        Change::Found(_)
-                            | Change::Join(_)
-                            | Change::UpdateIdentity(_)
-                            | Change::RotateIdentity(_)
-                    )
-                ) {
-                    // The key packages it carried were never stored.
-                    self.clear_published();
-                }
-                // An identity update meeting another entry is caught up
-                // and tried again for as long as entries keep landing first
-                // (devices of one identity race to list each other); once
-                // the log holds its document, it is dropped (submit_next).
-                // A join is signed again on the new head in the same way.
-                let tries = match open_change(&entry) {
-                    Some(Change::UpdateIdentity(_)) if self.member() => IDENTITY_RACES,
-                    Some(Change::Join(_) | Change::RotateIdentity(_)) if !self.member() => {
-                        ADMISSION_RACES
-                    }
-                    _ => 0,
-                };
-                // The log may end at a change dated later than this device's
-                // clock says, which only its members know.
-                let early = code == ErrorCode::EntryRefused
-                    && tries == ADMISSION_RACES
-                    && !self.replace_joins_late(true);
-                // Nor may that be late enough, for some seconds.
-                let still_early = !early
-                    && code == ErrorCode::EntryRefused
-                    && tries == ADMISSION_RACES
-                    && e.message
-                        .contains(&EntryError::TimeWentBackwards.to_string());
-                if still_early && self.joins_waited() < JOINS_AGAIN {
-                    self.set_joins_waited(self.joins_waited() + 1);
-                    self.clear_submitted();
-                    self.queue_request_at(
-                        self.now_ms + JOINS_AGAIN_MS,
-                        Pending::Head,
-                        Request::GetHead(self.head_request()),
-                    );
-                    return Ok(());
-                }
-                self.set_joins_waited(0);
-                let racing = early || code == ErrorCode::StaleHead && self.races() < tries;
-                self.set_races(if racing { self.races() + 1 } else { 0 });
-                let submitted = self.submitted_mut().take();
-                if let Some(Change::LostBranch(lost)) = open_change(&entry) {
-                    let mut lost_at = lost.entries.iter().filter_map(decode_entry);
-                    let ahead = lost_at.any(|e| e.created_at > self.now);
-                    if code == ErrorCode::RateLimited || ahead && code == ErrorCode::NotPermitted {
-                        self.carries_later(lost, ahead.then_some(e.message));
-                        return Ok(());
-                    }
-                    if code == ErrorCode::NotPermitted {
-                        self.carries_never(e.message);
-                        return Ok(());
-                    }
-                }
-                let submitted = match submitted {
-                    // Another entry has its place: the log says what became
-                    // of a person's change.
-                    Some(asked) if asked.made.is_some() && code == ErrorCode::StaleHead => {
-                        self.unanswered_refused(&entry, asked);
-                        return Ok(());
-                    }
-                    other => other,
-                };
-                let deletes = open_change(&entry)
-                    .as_ref()
-                    .and_then(taken_over::deleted_by);
-                if let (ErrorCode::NotFound, Some((channel, id))) = (code, deletes) {
-                    self.set_retried(false);
-                    self.nothing_to_delete(channel, id);
-                    self.submit_next();
-                    return Ok(());
-                }
-                let ends_tokens = |a: &Asked| only_renews(&a.change);
-                if submitted.as_ref().is_some_and(ends_tokens) {
-                    // Nobody asked for it, so nobody is told.
-                    self.renewing_over();
-                    self.set_retried(false);
-                    if code == ErrorCode::StaleHead {
-                        self.fetch_entries();
-                    } else {
-                        self.submit_next();
-                    }
-                    return Ok(());
-                }
-                if submitted.as_ref().is_some_and(|a| only_binds(&a.change)) {
-                    self.set_retried(false);
-                    if code == ErrorCode::StaleHead {
-                        // Another entry landed first.
-                        self.plan_binding();
-                        self.fetch_entries();
-                    } else {
-                        self.binding_refused();
-                        self.submit_next();
-                    }
-                    return Ok(());
-                }
-                let renews = |a: &Asked| self.renews_names_key(&a.change);
-                if submitted.as_ref().is_some_and(renews) {
-                    if self.names_roots_empty() {
-                        self.not_named_anew(code == ErrorCode::StaleHead);
-                        return Ok(());
-                    }
-                    // Another entry landed first, or this server takes none
-                    // like it: nobody asked for it, so nobody is told.
-                    self.set_retried(false);
-                    if code == ErrorCode::StaleHead {
-                        self.fetch_entries();
-                    } else {
-                        self.submit_next();
-                    }
-                    return Ok(());
-                }
-                let submitted = submitted.or_else(|| open_change(&entry).map(Asked::from));
-                let refused = submitted.clone();
-                // A server that shows it as taken isn't sent another.
-                let made = submitted.as_ref().is_some_and(|a| a.made.is_some());
-                let seen = made && self.is_in_the_log(&entry);
-                let change =
-                    submitted.filter(|_| self.member() && !seen && (!self.retried() || racing));
-                if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) =
-                    (change, code)
-                {
-                    // Perhaps another entry landed first: catch up, then
-                    // sign it once more on top of the new head.
-                    self.signs_anew(&entry, change);
-                    self.fetch_entries();
-                } else if racing {
-                    // Another entry landed between the head and the join.
-                    self.request(Pending::Head, Request::GetHead(self.head_request()));
-                } else {
-                    let again = self.take_retried();
-                    if self.member() {
-                        if let Some((channel, id)) = deletes.filter(|_| refuses_for_good(code))
-                            && self.stays_undeleted(channel, id)
-                        {
-                            self.events.push(Event::DeletionRefused {
-                                channel,
-                                id,
-                                message: e.message,
-                                ask: false,
-                            });
-                            self.submit_next();
-                            return Ok(());
-                        }
-                        let anew = code == ErrorCode::Clock && !again && !seen;
-                        self.change_refused_for_good(&entry, refused, anew, e.message);
-                        return Ok(());
-                    }
-                    self.clear_changes();
-                    let admission = matches!(
-                        open_change(&entry),
-                        Some(Change::Join(_) | Change::Found(_) | Change::RotateIdentity(_))
-                    );
-                    if admission {
-                        let rotating =
-                            matches!(open_change(&entry), Some(Change::RotateIdentity(_)));
-                        let message = if code == ErrorCode::StaleHead && rotating {
-                            "Many changes reached this server at once. Try changing keys again."
-                                .into()
-                        } else if code == ErrorCode::StaleHead {
-                            // The server's own text promises a retry.
-                            "Many changes reached this server at once. Try joining again.".into()
-                        } else {
-                            e.message
-                        };
-                        self.events.push(Event::AdmissionRefused { message });
-                    } else {
-                        self.fail(None, e.message);
-                    }
-                }
-            }
-            Pending::Commits { slot, .. } => {
-                self.idle(slot);
-                self.group_refused(slot, code, e.message);
-            }
-            // The slot isn't busy with it: another step may be under way.
-            // Of a channel closed to this member the log tells.
-            Pending::History { channel, back } => {
-                if code != ErrorCode::NotPermitted || self.can_read(channel) {
-                    self.fail(Some(channel), e.message);
-                }
-                if back.is_some() {
-                    self.newest_was_read(channel, true, false);
-                }
-            }
-            Pending::Posts { channel, before } => self.events.push(Event::PostsRead {
-                channel,
-                before,
-                next: None,
-                posts: Vec::new(),
-            }),
-            Pending::Thread {
-                channel,
-                root,
-                before,
-            } => self.events.push(Event::ThreadRead {
-                channel,
-                root,
-                before,
-                next: None,
-                ids: Vec::new(),
-                had: Vec::new(),
-            }),
-            Pending::Numbers { channel, .. } => self.newest_was_read(channel, true, false),
-            // Asked for again on the next connection.
-            Pending::PinLists { .. } | Pending::ControlRows { .. } => {}
-            Pending::Deletions { channel, from, .. } => {
-                if from.is_none() {
-                    self.deletions_answered(channel);
-                }
-            }
-            Pending::Welcome {
-                slot,
-                candidate,
-                rest,
-            } => {
-                if code == ErrorCode::NotFound {
-                    let s = self.slots.entry(slot).or_default();
-                    s.no_welcome.insert((candidate.group, candidate.epoch));
-                }
-                self.try_welcomes(slot, rest);
-            }
-            Pending::Relay(entry) => self.relay_refused(&entry, code),
-            Pending::GiveBack => self.give_back_refused(code),
-            Pending::LostJoin => self.join_still_lost(),
-            Pending::OwnKeysHead | Pending::OwnKeys => self.look_for_join(),
-            // Asked again on the next connection; a refused attestation is
-            // made again at the next hourly one or on reconnecting.
-            Pending::Attestations => self.attestations_failed(),
-            // Made again in an hour.
-            Pending::Attest(_) => {}
-            // Shown as offline until the next connection asks again.
-            Pending::Presence => {}
-            // Not this server's owner, or a server that doesn't tell.
-            Pending::HostState => {}
-            Pending::AskHost => self.fail(None, e.message),
-            Pending::Statuses { .. } => self.statuses_refused(code),
-            Pending::Status { .. } => self.status_refused(code),
-            // Told again when it changes, or on the next connection.
-            Pending::Idle => {}
-            // Shown as empty until the next connection asks again.
-            Pending::Voice => {}
-            // Each server also takes the document at sign-in and from the
-            // log's entries; a refused push loses nothing.
-            Pending::PublishIdentity => {}
-            // Another reader answers it (ALREADY_DONE), or the request is
-            // gone: nothing for this device to do, unless the request was
-            // asked again and the claim may be held by a member it names.
-            Pending::KeyringClaim {
-                channel,
-                message,
-                asker,
-                answer,
-                unclaimed,
-            } => {
-                let ch = self.channels.entry(channel).or_default();
-                let taken = code == ErrorCode::AlreadyDone;
-                if taken && unclaimed {
-                    ch.groups.late_answers_drop_request(message);
-                    ch.outbox.push_back(Outgoing::Control(*answer));
-                    self.sync_channel(channel);
-                } else {
-                    if taken {
-                        ch.groups.late_answers_refused(message, self.now_ms);
-                    } else {
-                        ch.groups.late_answers_drop_request(message);
-                    }
-                    self.groups.answered_take_back(&asker, channel);
-                }
-            }
-            Pending::Claim { slot, device } => {
-                self.found_unclaimable(device, code == ErrorCode::NotFound);
-                self.claimed(slot, device, Vec::new())?;
-            }
-            // Refused for what it asks, so one by one they would be too: all
-            // are asked for together again.
-            Pending::Claims { slot, .. } => {
-                if let Some(s) = self.slots.get_mut(&slot) {
-                    s.claims.clear();
-                }
-                if self.slots.get(&slot).is_some_and(|s| s.unordered) {
-                    self.drop_unordered(slot)?;
-                }
-                let s = self.slots.entry(slot).or_default();
-                s.turn_at = Some(self.now_ms + CLAIMS_AGAIN_MS);
-                self.idle(slot);
-            }
-            Pending::Call(call::PendingCall::Presence | call::PendingCall::Gone) => {}
-            Pending::Call(call::PendingCall::Token { channel }) => {
-                self.call_reply(call::CallReply::JoinRefused { channel, error: e })
-            }
-            Pending::Call(call::PendingCall::Keys { channel }) => {
-                self.call_reply(call::CallReply::KeysRefused { channel, error: e })
-            }
-            // It may have been ordered all the same: the group's commits say,
-            // as after a lost connection.
-            Pending::Commit { slot }
-                if matches!(code, ErrorCode::Internal | ErrorCode::Unavailable) =>
-            {
-                self.slots.entry(slot).or_default().busy = false;
-                self.refused_as_behind(slot);
-            }
-            Pending::Commit { slot } => {
-                let s = self.slots.entry(slot).or_default();
-                s.sent_commit = None;
-                let head = s.group.as_ref().and_then(Group::head);
-                let follows = head.filter(|_| !s.unordered).map(|h| h.sequence);
-                if let Some(group) = &mut s.group {
-                    group.discard_own_commit(&self.device)?;
-                    self.keep(Keep::Now);
-                }
-                let s = self.slots.entry(slot).or_default();
-                if s.unordered {
-                    // Another commit was ordered first.
-                    self.drop_unordered(slot)?;
-                }
-                self.slots.entry(slot).or_default().busy = false;
-                match code {
-                    ErrorCode::StaleEpoch | ErrorCode::StaleHead => {
-                        if code == ErrorCode::StaleHead {
-                            self.fetch_entries();
-                        }
-                        self.refused_as_behind(slot);
-                    }
-                    ErrorCode::RateLimited => {
-                        let at = self.now_ms + u64::from(e.wait_ms).min(NOT_BEFORE_MOST_MS);
-                        // One that followed an entry is told to wait once that
-                        // allowance is used up as well.
-                        let newest = self.slot_newest(slot);
-                        let until = if follows.is_some_and(|head| head < newest) {
-                            u64::MAX
-                        } else {
-                            newest
-                        };
-                        let s = self.slots.entry(slot).or_default();
-                        s.not_before = Some((at, until));
-                        s.turn_at = Some(at);
-                        self.idle(slot);
-                    }
-                    // Looked at again once the move is through.
-                    ErrorCode::SpaceMoving | ErrorCode::SpaceMoved => self.offer_later(slot),
-                    _ => {
-                        self.idle(slot);
-                        self.fail(Some(self.lead(slot)), e.message);
-                    }
-                }
-            }
-            Pending::Tokens => self.tokens_refused(code),
-            Pending::Send { channel, slot, .. } if self.slowed(&pending, &e) => {
-                let s = self.slots.entry(slot).or_default();
-                (s.busy, s.left) = (false, 0);
-                self.held_by_slow_mode(channel, e.slow_mode_seconds.into());
-                let ch = self.channels.entry(channel).or_default();
-                if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
-                    self.give_back_slowed(channel, &text, e.message);
-                }
-                self.sync_slot(slot);
-            }
-            Pending::Send {
-                channel,
-                slot,
-                paid,
-                repeat,
-                send_id,
-                ..
-            } => {
-                if self.answered_before(channel, &send_id) {
-                    self.idle(slot);
-                    return Ok(());
-                }
-                if let Some(content) = self.take_telling(channel) {
-                    // Made anew for each try.
-                    let moving = matches!(code, ErrorCode::SpaceMoving | ErrorCode::SpaceMoved);
-                    let behind = matches!(code, ErrorCode::StaleEpoch | ErrorCode::GroupBehind);
-                    self.unsaid(channel, &content, moving || behind);
-                    self.slots.entry(slot).or_default().busy = false;
-                    match () {
-                        () if behind => self.refused_as_behind(slot),
-                        () if moving => self.offer_later(slot),
-                        () => self.sync_slot(slot),
-                    }
-                    return Ok(());
-                }
-                // This try isn't stored; one before it may be.
-                if let Some(Outgoing::Text(text)) = self
-                    .channels
-                    .get_mut(&channel)
-                    .and_then(|ch| ch.outbox.front_mut())
-                {
-                    text.tried = repeat;
-                }
-                // Tokens that went stale, or a message the server takes
-                // only signed in: the text stays queued and goes again.
-                let deletion = matches!(
-                    self.channels.get(&channel).and_then(|ch| ch.outbox.front()),
-                    Some(Outgoing::Text(t)) if !t.deletes.is_empty()
-                );
-                let again = !paid.is_empty()
-                    && if deletion {
-                        self.sealed_deletion_refused(channel, code)
-                    } else {
-                        self.sealed_refused(channel, &paid, code)
-                    };
-                let s = self.slots.entry(slot).or_default();
-                s.busy = false;
-                if again || matches!(code, ErrorCode::StaleEpoch | ErrorCode::GroupBehind) {
-                    // It would go again, but where to?
-                    self.give_up_unreadable();
-                }
-                let front = self.channels.get(&channel).and_then(|ch| ch.outbox.front());
-                let keys = matches!(front, Some(Outgoing::Control(_)));
-                let refused = !again && code == ErrorCode::NotPermitted;
-                let unlisted = !self.log_lists_this_device() && self.reads_texts(channel);
-                let asks = refused && !unlisted && self.asks_the_log(channel, &send_id);
-                let s = self.slots.entry(slot).or_default();
-                match code {
-                    _ if again => {
-                        s.again = true;
-                        self.sync_slot(slot);
-                    }
-                    // The group moved or must follow the log first; the
-                    // text stays queued and is sealed again.
-                    ErrorCode::StaleEpoch | ErrorCode::GroupBehind => {
-                        self.refused_as_behind(slot);
-                    }
-                    // Still on its way here.
-                    ErrorCode::SpaceMoving => self.offer_later(slot),
-                    // Somebody waits for these keys, or to be given them.
-                    ErrorCode::Internal | ErrorCode::Unavailable if keys && s.left < KEYS_TRIES => {
-                        s.left += 1;
-                        s.turn_at = Some(self.now_ms + MOVING_RETRY_MS);
-                        self.idle(slot);
-                    }
-                    ErrorCode::SpaceMoved if s.left < LEFT_TRIES => {
-                        s.left += 1;
-                        self.offer_later(slot);
-                    }
-                    // Refused for this device alone, which the log doesn't
-                    // list for now: it goes once the log does.
-                    ErrorCode::NotPermitted if unlisted => {
-                        self.idle(slot);
-                        self.look_unlisted();
-                    }
-                    // The log may say why, and not have come yet: it decides
-                    // whether the text waits or is given back.
-                    ErrorCode::NotPermitted if asks => {
-                        self.idle(slot);
-                        self.fetch_entries();
-                    }
-                    _ => {
-                        s.left = 0;
-                        let ch = self.channels.entry(channel).or_default();
-                        match ch.outbox.front() {
-                            Some(Outgoing::Text(t))
-                                if code == ErrorCode::NotFound && !t.deletes.is_empty() =>
-                            {
-                                if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
-                                    self.nothing_deleted(channel, &text);
-                                }
-                            }
-                            Some(Outgoing::Text(_)) => {
-                                if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
-                                    self.give_up_text(channel, &text, e.message);
-                                    if e.files_missing
-                                        && let Some(Event::Failed {
-                                            unsent: Some(unsent),
-                                            ..
-                                        }) = self.events.last_mut()
-                                    {
-                                        unsent.files_missing = true;
-                                    }
-                                    if let Some(&(id, _)) = text.deletes.first()
-                                        && refuses_for_good(code)
-                                    {
-                                        self.stays_undeleted(channel, id);
-                                    }
-                                    if text.relay.is_some() {
-                                        self.relayed_one();
-                                    }
-                                }
-                            }
-                            Some(Outgoing::Pins(_)) => {
-                                ch.outbox.pop_front();
-                                self.fail(Some(channel), e.message);
-                            }
-                            // A refused keyring message is dropped, as
-                            // before: the texts behind it still go.
-                            Some(Outgoing::Control(content)) => {
-                                let content = content.clone();
-                                ch.outbox.pop_front();
-                                self.unsaid(channel, &content, false);
-                            }
-                            Some(Outgoing::NamesKey) => {
-                                ch.outbox.pop_front();
-                                self.names_key_untold(slot);
-                            }
-                            None => {}
-                        }
-                        self.sync_slot(slot);
-                    }
-                }
-            }
-            Pending::LogAhead => self.settled_before_switch(),
-            Pending::LeftSegments {
-                slot,
-                channel,
-                tries,
-            } => {
-                let failed = matches!(code, ErrorCode::Internal | ErrorCode::Unavailable);
-                match SEGMENTS_FAILED_WAITS_MS.get(tries).filter(|_| failed) {
-                    Some(wait) => self.queue_request_at(
-                        self.now_ms + wait,
-                        Pending::LeftSegments {
-                            slot,
-                            channel,
-                            tries: tries + 1,
-                        },
-                        Request::GetSegments(pb::GetSegments { channel, group: 0 }),
-                    ),
-                    None => self.settled_before_switch(),
-                }
-            }
-            // The server failed at it: asked again a few times, as following
-            // the group without an answer loses the keys it would bring.
-            Pending::Segments { slot, of, page }
-                if matches!(code, ErrorCode::Internal | ErrorCode::Unavailable)
-                    && self
-                        .slots
-                        .get(&slot)
-                        .is_some_and(|s| s.segments_failed < SEGMENTS_FAILED_WAITS_MS.len()) =>
-            {
-                let (channel, group) = of.map_or_else(|| (self.lead(slot), slot), |c| (c, 0));
-                let s = self.slots.get_mut(&slot).expect("checked above");
-                let at = self.now_ms + SEGMENTS_FAILED_WAITS_MS[s.segments_failed];
-                s.segments_failed += 1;
-                self.queue_request_at(
-                    at,
-                    Pending::Segments { slot, of, page },
-                    Request::GetSegments(pb::GetSegments { channel, group }),
-                );
-            }
-            // The group is followed all the same, without the keys the answer
-            // would have brought.
-            Pending::Segments { slot, of, page } => {
-                let waiting = of.is_some() || page.is_some();
-                if of.is_none() {
-                    self.group_refused(slot, code, e.message);
-                }
-                if waiting {
-                    self.after_segments(slot, page)?;
-                } else {
-                    self.idle(slot);
-                }
-            }
-            Pending::Lease { slot, head } => match code {
-                // Another device holds the change, or made it: the sync
-                // fetches a commit made, and the claim is tried for again.
-                ErrorCode::AlreadyDone => {
-                    let until = self.now_ms + LEASE_AGAIN_MS;
-                    let s = self.slots.entry(slot).or_default();
-                    s.lease_held_until = Some(until);
-                    s.again = true;
-                    self.idle(slot);
-                }
-                // Newer entries came while the claim was under way. The server
-                // takes the change this device had its turn for all the same:
-                // it is made without the claim, or whoever joins would wait
-                // for as long as others keep joining.
-                ErrorCode::StaleHead => {
-                    let s = self.slots.entry(slot).or_default();
-                    s.lease = Some(head);
-                    s.again = true;
-                    self.idle(slot);
-                    self.fetch_entries();
-                }
-                _ => {
-                    self.idle(slot);
-                    self.group_refused(slot, code, e.message);
-                }
-            },
-            // A server from before such claims, or nothing to claim any
-            // more: the group is looked at again, and the server orders
-            // one start of it whoever claims.
-            Pending::RestartLease { slot } => {
-                self.restart_claimed(slot, &pb::CommitLease::default())
-            }
-            // Entries wait meanwhile: asked again after a pause that
-            // doubles with each refusal (a process behind another's head
-            // refuses a sequence past its own).
-            Pending::Groups => {
-                if self.group_names.refused(self.now_ms) {
-                    self.fail(
-                        None,
-                        format!("This server hasn't said how this community's encryption is grouped, so nothing new shows yet ({}). Trying again.", e.message),
-                    );
-                }
-            }
+            | Pending::Submit(..)
+            | Pending::Relay(..)
+            | Pending::Attestations
+            | Pending::Attest(..) => history_refuse(self, pending, e),
+            Pending::CreateSpace
+            | Pending::MoveSpace { .. }
+            | Pending::KeepReplica { .. }
+            | Pending::GatherReports { .. }
+            | Pending::CopyHead { .. }
+            | Pending::LeaveReport
+            | Pending::KeepOpen
+            | Pending::Auth
+            | Pending::SetWake
+            | Pending::Head
+            | Pending::Publish
+            | Pending::HostState
+            | Pending::AskHost
+            | Pending::PublishIdentity
+            | Pending::LogAhead
+            | Pending::LeftSegments { .. } => session_refuse(self, pending, e),
+            Pending::Split
+            | Pending::GiveBack
+            | Pending::LostJoin
+            | Pending::OwnKeysHead
+            | Pending::OwnKeys => divergence_refuse(self, pending, e),
+            Pending::TokensOverdue(..)
+            | Pending::Upload { .. }
+            | Pending::RemoveUpload
+            | Pending::Tokens
+            | Pending::Send { .. } => outbox_refuse(self, pending, e),
+            Pending::ReportKey
+            | Pending::Reports
+            | Pending::CloseReport
+            | Pending::ReportMessage(..)
+            | Pending::ReportKeys(..)
+            | Pending::Report { .. }
+            | Pending::WebhookPosts
+            | Pending::History { .. }
+            | Pending::Posts { .. }
+            | Pending::Thread { .. }
+            | Pending::Numbers { .. }
+            | Pending::PinLists { .. }
+            | Pending::ControlRows { .. }
+            | Pending::Deletions { .. } => messages_refuse(self, pending, e),
+            Pending::Presence
+            | Pending::Statuses { .. }
+            | Pending::Status { .. }
+            | Pending::Idle
+            | Pending::Voice => presence_refuse(self, pending, e),
+            Pending::Call(..) => call_refuse(self, pending, e),
         }
-        Ok(())
     }
 
     /// When the next change to `c` is dated. Whoever made the last one may
@@ -11311,6 +10223,1353 @@ impl Engine {
         &mut self.unclaimable
     }
 }
+
+// __engine_replies_begin__
+fn call_reply(engine: &mut Engine, pending: Pending, reply: Reply) -> Result<(), ClientError> {
+    match (pending, reply) {
+        (Pending::Call(pending), reply) => {
+            use call::{CallReply, PendingCall};
+            let reply = match (pending, reply) {
+                (PendingCall::Token { channel }, Reply::VoiceToken(token)) => {
+                    CallReply::Token { channel, token }
+                }
+                (PendingCall::Token { channel }, Reply::CallTicket(issued)) => CallReply::Ticket {
+                    channel,
+                    via: issued.via,
+                    ticket: issued.ticket.ok_or(ClientError::Malformed)?,
+                },
+                (PendingCall::Keys { channel }, Reply::CallKeysSent(sent)) => {
+                    CallReply::Keys { channel, sent }
+                }
+                (PendingCall::Presence, Reply::Ok(_)) | (PendingCall::Gone, _) => return Ok(()),
+                _ => return Err(ClientError::Malformed),
+            };
+            engine.call_reply(reply);
+        }
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn call_refuse(engine: &mut Engine, pending: Pending, e: pb::Error) -> Result<(), ClientError> {
+    match pending {
+        Pending::Call(call::PendingCall::Presence | call::PendingCall::Gone) => {}
+        Pending::Call(call::PendingCall::Token { channel }) => {
+            engine.call_reply(call::CallReply::JoinRefused { channel, error: e })
+        }
+        Pending::Call(call::PendingCall::Keys { channel }) => {
+            engine.call_reply(call::CallReply::KeysRefused { channel, error: e })
+        }
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn divergence_reply(
+    engine: &mut Engine,
+    pending: Pending,
+    reply: Reply,
+) -> Result<(), ClientError> {
+    match (pending, reply) {
+        (Pending::Split, Reply::Entries(e)) => engine.split_read(Some(e)),
+        (Pending::GiveBack, Reply::EntryAccepted(_)) => engine.given_back(),
+        (Pending::LostJoin, Reply::Entries(e)) => engine.join_found(e),
+        (Pending::OwnKeysHead, Reply::Head(head)) => engine.give_own_keys(&head),
+        (Pending::OwnKeys, Reply::EntryAccepted(_)) => engine.look_for_join(),
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn divergence_refuse(
+    engine: &mut Engine,
+    pending: Pending,
+    e: pb::Error,
+) -> Result<(), ClientError> {
+    let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
+    match pending {
+        Pending::Split if matches!(code, ErrorCode::NotAMember | ErrorCode::Banned) => {
+            engine.split_kept_from_me();
+        }
+        Pending::Split => engine.split_read(None),
+        Pending::GiveBack => engine.give_back_refused(code),
+        Pending::LostJoin => engine.join_still_lost(),
+        Pending::OwnKeysHead | Pending::OwnKeys => engine.look_for_join(),
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn groups_reply(engine: &mut Engine, pending: Pending, reply: Reply) -> Result<(), ClientError> {
+    match (pending, reply) {
+        (Pending::Commits { slot, searching }, Reply::Commits(commits)) => {
+            let moved = false;
+            engine.commits(slot, searching, CommitsPage { commits, moved })?;
+        }
+        (
+            Pending::Welcome {
+                slot,
+                candidate,
+                rest,
+            },
+            Reply::Welcome(w),
+        ) => {
+            engine.welcome(slot, candidate, rest, &w.welcome, &w.tree)?;
+        }
+        (Pending::Claim { slot, device }, Reply::KeyPackage(p)) => {
+            engine.claimed(slot, device, p.package)?;
+        }
+        (Pending::Claims { slot, devices }, Reply::KeyPackages(p)) => {
+            let mut packages = p.packages.into_iter();
+            for device in devices {
+                let package = packages.next().unwrap_or_default();
+                if package.is_empty() {
+                    engine.found_unclaimable(device, true);
+                }
+                engine.claimed(slot, device, package)?;
+            }
+        }
+        (Pending::Commit { slot }, Reply::CommitAccepted(_)) => {
+            let s = engine.slots.entry(slot).or_default();
+            if let Some(group) = &mut s.group {
+                group.merge_own_commit(&engine.device)?;
+            }
+            if let Some(previous) = s.previous.take() {
+                previous.delete(&engine.device)?;
+            }
+            s.sent_commit = None;
+            let started = std::mem::take(&mut s.unordered);
+            engine.own_change_ordered(slot, started);
+            engine.added_anew(slot);
+            engine.change_taken(slot);
+            engine.moved_on(slot);
+            engine.keep(Keep::Now);
+            if started && engine.is_bounded(slot) && engine.sending(slot) {
+                // What waits goes at once: a member who ends each new
+                // group has heard of this one by now.
+                engine.slots.entry(slot).or_default().again = false;
+                engine.follow_log(slot)?;
+                engine.sync_slot(slot);
+            } else {
+                engine.slots.entry(slot).or_default().busy = false;
+                engine.sync_slot(slot);
+            }
+        }
+        (Pending::Segments { slot, page, .. }, Reply::Segments(list)) => {
+            if let Some(s) = engine.slots.get_mut(&slot) {
+                s.segments_failed = 0;
+            }
+            engine.segments(slot, &list.segments, page)?;
+        }
+        (Pending::Lease { slot, head }, Reply::CommitLease(_)) => {
+            // Synced again from the start: the group and log may have
+            // moved while the claim was under way.
+            let s = engine.slots.entry(slot).or_default();
+            s.lease = Some(head);
+            s.again = true;
+            engine.idle(slot);
+        }
+        (Pending::RestartLease { slot }, Reply::CommitLease(lease)) => {
+            engine.restart_claimed(slot, &lease);
+        }
+        (Pending::Groups, Reply::Groups(groups)) => engine.named(groups),
+        (Pending::AddAnew, Reply::Ok(_)) => {}
+        (
+            Pending::KeyringClaim {
+                channel,
+                message,
+                answer,
+                ..
+            },
+            Reply::Ok(_),
+        ) => {
+            let ch = engine.channels.entry(channel).or_default();
+            ch.groups.late_answers_drop_request(message);
+            ch.outbox.push_back(Outgoing::Control(*answer));
+            engine.sync_channel(channel);
+        }
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn groups_refuse(engine: &mut Engine, pending: Pending, e: pb::Error) -> Result<(), ClientError> {
+    let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
+    match pending {
+        Pending::CommitPart { .. } => {}
+        // Asked again later, also of an older server, which may be a
+        // newer one by then.
+        Pending::AddAnew => {}
+        Pending::Commits { slot, .. } => {
+            engine.idle(slot);
+            engine.group_refused(slot, code, e.message);
+        }
+        Pending::Welcome {
+            slot,
+            candidate,
+            rest,
+        } => {
+            if code == ErrorCode::NotFound {
+                let s = engine.slots.entry(slot).or_default();
+                s.no_welcome.insert((candidate.group, candidate.epoch));
+            }
+            engine.try_welcomes(slot, rest);
+        }
+        // Another reader answers it (ALREADY_DONE), or the request is
+        // gone: nothing for this device to do, unless the request was
+        // asked again and the claim may be held by a member it names.
+        Pending::KeyringClaim {
+            channel,
+            message,
+            asker,
+            answer,
+            unclaimed,
+        } => {
+            let ch = engine.channels.entry(channel).or_default();
+            let taken = code == ErrorCode::AlreadyDone;
+            if taken && unclaimed {
+                ch.groups.late_answers_drop_request(message);
+                ch.outbox.push_back(Outgoing::Control(*answer));
+                engine.sync_channel(channel);
+            } else {
+                if taken {
+                    ch.groups.late_answers_refused(message, engine.now_ms);
+                } else {
+                    ch.groups.late_answers_drop_request(message);
+                }
+                engine.groups.answered_take_back(&asker, channel);
+            }
+        }
+        Pending::Claim { slot, device } => {
+            engine.found_unclaimable(device, code == ErrorCode::NotFound);
+            engine.claimed(slot, device, Vec::new())?;
+        }
+        // Refused for what it asks, so one by one they would be too: all
+        // are asked for together again.
+        Pending::Claims { slot, .. } => {
+            if let Some(s) = engine.slots.get_mut(&slot) {
+                s.claims.clear();
+            }
+            if engine.slots.get(&slot).is_some_and(|s| s.unordered) {
+                engine.drop_unordered(slot)?;
+            }
+            let s = engine.slots.entry(slot).or_default();
+            s.turn_at = Some(engine.now_ms + CLAIMS_AGAIN_MS);
+            engine.idle(slot);
+        }
+        // It may have been ordered all the same: the group's commits say,
+        // as after a lost connection.
+        Pending::Commit { slot }
+            if matches!(code, ErrorCode::Internal | ErrorCode::Unavailable) =>
+        {
+            engine.slots.entry(slot).or_default().busy = false;
+            engine.refused_as_behind(slot);
+        }
+        Pending::Commit { slot } => {
+            let s = engine.slots.entry(slot).or_default();
+            s.sent_commit = None;
+            let head = s.group.as_ref().and_then(Group::head);
+            let follows = head.filter(|_| !s.unordered).map(|h| h.sequence);
+            if let Some(group) = &mut s.group {
+                group.discard_own_commit(&engine.device)?;
+                engine.keep(Keep::Now);
+            }
+            let s = engine.slots.entry(slot).or_default();
+            if s.unordered {
+                // Another commit was ordered first.
+                engine.drop_unordered(slot)?;
+            }
+            engine.slots.entry(slot).or_default().busy = false;
+            match code {
+                ErrorCode::StaleEpoch | ErrorCode::StaleHead => {
+                    if code == ErrorCode::StaleHead {
+                        engine.fetch_entries();
+                    }
+                    engine.refused_as_behind(slot);
+                }
+                ErrorCode::RateLimited => {
+                    let at = engine.now_ms + u64::from(e.wait_ms).min(NOT_BEFORE_MOST_MS);
+                    // One that followed an entry is told to wait once that
+                    // allowance is used up as well.
+                    let newest = engine.slot_newest(slot);
+                    let until = if follows.is_some_and(|head| head < newest) {
+                        u64::MAX
+                    } else {
+                        newest
+                    };
+                    let s = engine.slots.entry(slot).or_default();
+                    s.not_before = Some((at, until));
+                    s.turn_at = Some(at);
+                    engine.idle(slot);
+                }
+                // Looked at again once the move is through.
+                ErrorCode::SpaceMoving | ErrorCode::SpaceMoved => engine.offer_later(slot),
+                _ => {
+                    engine.idle(slot);
+                    engine.fail(Some(engine.lead(slot)), e.message);
+                }
+            }
+        }
+        // The server failed at it: asked again a few times, as following
+        // the group without an answer loses the keys it would bring.
+        Pending::Segments { slot, of, page }
+            if matches!(code, ErrorCode::Internal | ErrorCode::Unavailable)
+                && engine
+                    .slots
+                    .get(&slot)
+                    .is_some_and(|s| s.segments_failed < SEGMENTS_FAILED_WAITS_MS.len()) =>
+        {
+            let (channel, group) = of.map_or_else(|| (engine.lead(slot), slot), |c| (c, 0));
+            let s = engine.slots.get_mut(&slot).expect("checked above");
+            let at = engine.now_ms + SEGMENTS_FAILED_WAITS_MS[s.segments_failed];
+            s.segments_failed += 1;
+            engine.queue_request_at(
+                at,
+                Pending::Segments { slot, of, page },
+                Request::GetSegments(pb::GetSegments { channel, group }),
+            );
+        }
+        // The group is followed all the same, without the keys the answer
+        // would have brought.
+        Pending::Segments { slot, of, page } => {
+            let waiting = of.is_some() || page.is_some();
+            if of.is_none() {
+                engine.group_refused(slot, code, e.message);
+            }
+            if waiting {
+                engine.after_segments(slot, page)?;
+            } else {
+                engine.idle(slot);
+            }
+        }
+        Pending::Lease { slot, head } => match code {
+            // Another device holds the change, or made it: the sync
+            // fetches a commit made, and the claim is tried for again.
+            ErrorCode::AlreadyDone => {
+                let until = engine.now_ms + LEASE_AGAIN_MS;
+                let s = engine.slots.entry(slot).or_default();
+                s.lease_held_until = Some(until);
+                s.again = true;
+                engine.idle(slot);
+            }
+            // Newer entries came while the claim was under way. The server
+            // takes the change this device had its turn for all the same:
+            // it is made without the claim, or whoever joins would wait
+            // for as long as others keep joining.
+            ErrorCode::StaleHead => {
+                let s = engine.slots.entry(slot).or_default();
+                s.lease = Some(head);
+                s.again = true;
+                engine.idle(slot);
+                engine.fetch_entries();
+            }
+            _ => {
+                engine.idle(slot);
+                engine.group_refused(slot, code, e.message);
+            }
+        },
+        // A server from before such claims, or nothing to claim any
+        // more: the group is looked at again, and the server orders
+        // one start of it whoever claims.
+        Pending::RestartLease { slot } => engine.restart_claimed(slot, &pb::CommitLease::default()),
+        // Entries wait meanwhile: asked again after a pause that
+        // doubles with each refusal (a process behind another's head
+        // refuses a sequence past its own).
+        Pending::Groups => {
+            if engine.group_names.refused(engine.now_ms) {
+                engine.fail(
+                                None,
+                                format!("This server hasn't said how this community's encryption is grouped, so nothing new shows yet ({}). Trying again.", e.message),
+                            );
+            }
+        }
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn history_reply(engine: &mut Engine, pending: Pending, reply: Reply) -> Result<(), ClientError> {
+    match (pending, reply) {
+        (Pending::Entries, Reply::Entries(e)) => engine.entries(e),
+        (Pending::Submit(entry), Reply::EntryAccepted(_)) => {
+            engine.set_submitting(false);
+            engine.set_retried(false);
+            engine.set_joins_waited(0);
+            engine.set_races(0);
+            engine.clear_offered();
+            engine.news();
+            let plain = engine.submitted_mut().take().map(|asked| asked.change);
+            engine.change_landed(&entry);
+            if engine.took_over_a_shorter_log(&entry) {
+                return Ok(());
+            }
+            let changed = engine.take_entry(&entry);
+            engine.named_names_key(&entry, plain.as_ref());
+            engine.after_entry(changed);
+        }
+        (Pending::Relay(entry), Reply::EntryAccepted(_)) => engine.relayed(&entry),
+        (Pending::Attestations, Reply::Attestations(a)) => engine.stored_attestations(a),
+        (Pending::Attest(signed), Reply::Ok(_)) => engine.attested(&signed),
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn history_refuse(engine: &mut Engine, pending: Pending, e: pb::Error) -> Result<(), ClientError> {
+    let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
+    match pending {
+        // Removed since it signed in, by a change it didn't hear of or
+        // couldn't follow: no server gives it that one any more.
+        Pending::Entries
+            if code == ErrorCode::NotAMember
+                && engine.member()
+                && engine.community.is_some()
+                && !engine.join_lost() =>
+        {
+            engine.set_fetching_entries(false);
+            engine.no_longer_member();
+        }
+        Pending::Entries => {
+            engine.set_fetching_entries(false);
+            engine.fail(None, e.message);
+            engine.entries_failed_for_catch_up();
+            engine.giving_look_failed();
+            engine.attestations_failed();
+        }
+        Pending::Submit(entry) if matches!(open_change(&entry), Some(Change::HubMove(_))) => {
+            engine.set_submitting(false);
+            engine.set_retried(false);
+            engine.fail_over_again(&entry);
+            engine.events.push(Event::MoveRefused {
+                message: e.message,
+                again: code == ErrorCode::SpaceMoving || code == ErrorCode::StaleHead,
+            });
+            engine.submit_next();
+        }
+        // A community moved before this device joined it: joined at
+        // its hub instead, with the same invite.
+        Pending::Submit(_)
+            if code == ErrorCode::SpaceMoved && !engine.member() && !e.moved_domain.is_empty() =>
+        {
+            engine.set_submitting(false);
+            engine.events.push(Event::JoinMoved {
+                domain: e.moved_domain,
+                space: e.moved_space,
+            });
+        }
+        Pending::Submit(entry) => {
+            engine.set_submitting(false);
+            if matches!(
+                open_change(&entry),
+                Some(
+                    Change::Found(_)
+                        | Change::Join(_)
+                        | Change::UpdateIdentity(_)
+                        | Change::RotateIdentity(_)
+                )
+            ) {
+                // The key packages it carried were never stored.
+                engine.clear_published();
+            }
+            // An identity update meeting another entry is caught up
+            // and tried again for as long as entries keep landing first
+            // (devices of one identity race to list each other); once
+            // the log holds its document, it is dropped (submit_next).
+            // A join is signed again on the new head in the same way.
+            let tries = match open_change(&entry) {
+                Some(Change::UpdateIdentity(_)) if engine.member() => IDENTITY_RACES,
+                Some(Change::Join(_) | Change::RotateIdentity(_)) if !engine.member() => {
+                    ADMISSION_RACES
+                }
+                _ => 0,
+            };
+            // The log may end at a change dated later than this device's
+            // clock says, which only its members know.
+            let early = code == ErrorCode::EntryRefused
+                && tries == ADMISSION_RACES
+                && !engine.replace_joins_late(true);
+            // Nor may that be late enough, for some seconds.
+            let still_early = !early
+                && code == ErrorCode::EntryRefused
+                && tries == ADMISSION_RACES
+                && e.message
+                    .contains(&EntryError::TimeWentBackwards.to_string());
+            if still_early && engine.joins_waited() < JOINS_AGAIN {
+                engine.set_joins_waited(engine.joins_waited() + 1);
+                engine.clear_submitted();
+                engine.queue_request_at(
+                    engine.now_ms + JOINS_AGAIN_MS,
+                    Pending::Head,
+                    Request::GetHead(engine.head_request()),
+                );
+                return Ok(());
+            }
+            engine.set_joins_waited(0);
+            let racing = early || code == ErrorCode::StaleHead && engine.races() < tries;
+            engine.set_races(if racing { engine.races() + 1 } else { 0 });
+            let submitted = engine.submitted_mut().take();
+            if let Some(Change::LostBranch(lost)) = open_change(&entry) {
+                let mut lost_at = lost.entries.iter().filter_map(decode_entry);
+                let ahead = lost_at.any(|e| e.created_at > engine.now);
+                if code == ErrorCode::RateLimited || ahead && code == ErrorCode::NotPermitted {
+                    engine.carries_later(lost, ahead.then_some(e.message));
+                    return Ok(());
+                }
+                if code == ErrorCode::NotPermitted {
+                    engine.carries_never(e.message);
+                    return Ok(());
+                }
+            }
+            let submitted = match submitted {
+                // Another entry has its place: the log says what became
+                // of a person's change.
+                Some(asked) if asked.made.is_some() && code == ErrorCode::StaleHead => {
+                    engine.unanswered_refused(&entry, asked);
+                    return Ok(());
+                }
+                other => other,
+            };
+            let deletes = open_change(&entry)
+                .as_ref()
+                .and_then(taken_over::deleted_by);
+            if let (ErrorCode::NotFound, Some((channel, id))) = (code, deletes) {
+                engine.set_retried(false);
+                engine.nothing_to_delete(channel, id);
+                engine.submit_next();
+                return Ok(());
+            }
+            let ends_tokens = |a: &Asked| only_renews(&a.change);
+            if submitted.as_ref().is_some_and(ends_tokens) {
+                // Nobody asked for it, so nobody is told.
+                engine.renewing_over();
+                engine.set_retried(false);
+                if code == ErrorCode::StaleHead {
+                    engine.fetch_entries();
+                } else {
+                    engine.submit_next();
+                }
+                return Ok(());
+            }
+            if submitted.as_ref().is_some_and(|a| only_binds(&a.change)) {
+                engine.set_retried(false);
+                if code == ErrorCode::StaleHead {
+                    // Another entry landed first.
+                    engine.plan_binding();
+                    engine.fetch_entries();
+                } else {
+                    engine.binding_refused();
+                    engine.submit_next();
+                }
+                return Ok(());
+            }
+            let renews = |a: &Asked| engine.renews_names_key(&a.change);
+            if submitted.as_ref().is_some_and(renews) {
+                if engine.names_roots_empty() {
+                    engine.not_named_anew(code == ErrorCode::StaleHead);
+                    return Ok(());
+                }
+                // Another entry landed first, or this server takes none
+                // like it: nobody asked for it, so nobody is told.
+                engine.set_retried(false);
+                if code == ErrorCode::StaleHead {
+                    engine.fetch_entries();
+                } else {
+                    engine.submit_next();
+                }
+                return Ok(());
+            }
+            let submitted = submitted.or_else(|| open_change(&entry).map(Asked::from));
+            let refused = submitted.clone();
+            // A server that shows it as taken isn't sent another.
+            let made = submitted.as_ref().is_some_and(|a| a.made.is_some());
+            let seen = made && engine.is_in_the_log(&entry);
+            let change =
+                submitted.filter(|_| engine.member() && !seen && (!engine.retried() || racing));
+            if let (Some(change), ErrorCode::EntryRefused | ErrorCode::StaleHead) = (change, code) {
+                // Perhaps another entry landed first: catch up, then
+                // sign it once more on top of the new head.
+                engine.signs_anew(&entry, change);
+                engine.fetch_entries();
+            } else if racing {
+                // Another entry landed between the head and the join.
+                engine.request(Pending::Head, Request::GetHead(engine.head_request()));
+            } else {
+                let again = engine.take_retried();
+                if engine.member() {
+                    if let Some((channel, id)) = deletes.filter(|_| refuses_for_good(code))
+                        && engine.stays_undeleted(channel, id)
+                    {
+                        engine.events.push(Event::DeletionRefused {
+                            channel,
+                            id,
+                            message: e.message,
+                            ask: false,
+                        });
+                        engine.submit_next();
+                        return Ok(());
+                    }
+                    let anew = code == ErrorCode::Clock && !again && !seen;
+                    engine.change_refused_for_good(&entry, refused, anew, e.message);
+                    return Ok(());
+                }
+                engine.clear_changes();
+                let admission = matches!(
+                    open_change(&entry),
+                    Some(Change::Join(_) | Change::Found(_) | Change::RotateIdentity(_))
+                );
+                if admission {
+                    let rotating = matches!(open_change(&entry), Some(Change::RotateIdentity(_)));
+                    let message = if code == ErrorCode::StaleHead && rotating {
+                        "Many changes reached this server at once. Try changing keys again.".into()
+                    } else if code == ErrorCode::StaleHead {
+                        // The server's own text promises a retry.
+                        "Many changes reached this server at once. Try joining again.".into()
+                    } else {
+                        e.message
+                    };
+                    engine.events.push(Event::AdmissionRefused { message });
+                } else {
+                    engine.fail(None, e.message);
+                }
+            }
+        }
+        Pending::Relay(entry) => engine.relay_refused(&entry, code),
+        // Asked again on the next connection; a refused attestation is
+        // made again at the next hourly one or on reconnecting.
+        Pending::Attestations => engine.attestations_failed(),
+        // Made again in an hour.
+        Pending::Attest(_) => {}
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn messages_reply(engine: &mut Engine, pending: Pending, reply: Reply) -> Result<(), ClientError> {
+    match (pending, reply) {
+        (Pending::WebhookPosts, Reply::WebhookPosts(p)) => engine.take_posts(p.posts),
+        (Pending::ReportKey, Reply::Ok(_)) => {}
+        (Pending::Reports, Reply::Reports(r)) => engine.reports(r.reports),
+        (Pending::CloseReport, Reply::Ok(_)) => engine.fetch_reports(true),
+        (Pending::ReportMessage(filing), Reply::Messages(m)) => {
+            engine.report_message(filing, m.messages);
+        }
+        (Pending::ReportKeys(filing, sealed), Reply::ReportKeys(k)) => {
+            engine.report_to(filing, sealed, k.keys);
+        }
+        (
+            Pending::Report {
+                channel,
+                message,
+                reached,
+                moderators,
+            },
+            Reply::Ok(_),
+        ) => engine.events.push(Event::Reported {
+            channel,
+            message,
+            reached,
+            moderators,
+        }),
+        (Pending::History { channel, back }, Reply::Messages(m)) => match back {
+            Some(back) => engine.read_back(channel, m, back),
+            None => {
+                engine.history(channel, m.messages);
+            }
+        },
+        (Pending::Posts { channel, before }, Reply::Messages(m)) => {
+            engine.posts_page(channel, before, m);
+        }
+        (
+            Pending::Thread {
+                channel,
+                root,
+                before,
+            },
+            Reply::Messages(m),
+        ) => engine.thread_page(channel, root, before, m.messages),
+        (Pending::Numbers { channel, ask }, Reply::Messages(m)) => {
+            engine.numbers_looked_at(channel, ask, &m.messages);
+        }
+        (Pending::ControlRows { channel }, Reply::Messages(m)) => {
+            let ch = engine.channels.entry(channel).or_default();
+            let more = m.messages.len() >= BACK_PAGE as usize;
+            ch.groups.stays_rows_read(&m.messages, more);
+            engine.read_page(channel, m.messages);
+        }
+        (
+            Pending::Deletions {
+                channel,
+                after,
+                stuck,
+                from,
+            },
+            Reply::Messages(m),
+        ) => engine.deletions(channel, m.messages, after, stuck, from),
+        (Pending::PinLists { channel, page }, Reply::Messages(m)) => {
+            // A full page with none that counts: read further back.
+            let full = m.messages.len() >= PIN_PAGE as usize;
+            let oldest = m.messages.iter().map(|m| m.id).min();
+            let read = engine.history(channel, m.messages);
+            let (counted, unopened) = (read.pins_counted, read.unopened);
+            if counted || unopened {
+                // Shown, or older than the list shown; or a list this
+                // device can't open yet, read again once a keyring
+                // opens it.
+            } else if full
+                && page < PIN_PAGES
+                && let Some(before) = oldest
+            {
+                engine.ask_pins(channel, before, page + 1);
+            } else {
+                // Read back as far as lists are read, and none counts:
+                // the channel pins nothing yet.
+                let ch = engine.channels.entry(channel).or_default();
+                if ch.pins.is_none() {
+                    ch.pins = Some((0, Vec::new()));
+                    engine.events.push(Event::Pins {
+                        channel,
+                        pins: Vec::new(),
+                        by: None,
+                        id: 0,
+                    });
+                }
+            }
+        }
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn messages_refuse(engine: &mut Engine, pending: Pending, e: pb::Error) -> Result<(), ClientError> {
+    let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
+    match pending {
+        // Sent again on the next connection.
+        Pending::ReportKey => {}
+        Pending::Reports | Pending::CloseReport => engine.fail(None, e.message),
+        Pending::ReportMessage(moderation::Filing { channel, .. })
+        | Pending::ReportKeys(moderation::Filing { channel, .. }, _)
+        | Pending::Report { channel, .. } => engine.fail(Some(channel), e.message),
+        // Asked again at the next post's notice or sign-in.
+        Pending::WebhookPosts => engine.asking_posts = false,
+        // The slot isn't busy with it: another step may be under way.
+        // Of a channel closed to this member the log tells.
+        Pending::History { channel, back } => {
+            if code != ErrorCode::NotPermitted || engine.can_read(channel) {
+                engine.fail(Some(channel), e.message);
+            }
+            if back.is_some() {
+                engine.newest_was_read(channel, true, false);
+            }
+        }
+        Pending::Posts { channel, before } => engine.events.push(Event::PostsRead {
+            channel,
+            before,
+            next: None,
+            posts: Vec::new(),
+        }),
+        Pending::Thread {
+            channel,
+            root,
+            before,
+        } => engine.events.push(Event::ThreadRead {
+            channel,
+            root,
+            before,
+            next: None,
+            ids: Vec::new(),
+            had: Vec::new(),
+        }),
+        Pending::Numbers { channel, .. } => engine.newest_was_read(channel, true, false),
+        // Asked for again on the next connection.
+        Pending::PinLists { .. } | Pending::ControlRows { .. } => {}
+        Pending::Deletions { channel, from, .. } => {
+            if from.is_none() {
+                engine.deletions_answered(channel);
+            }
+        }
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn outbox_reply(engine: &mut Engine, pending: Pending, reply: Reply) -> Result<(), ClientError> {
+    match (pending, reply) {
+        (Pending::TokensOverdue(asked), _) => engine.tokens_unanswered(asked),
+        (
+            Pending::Send {
+                channel,
+                slot,
+                hash,
+                paid,
+                repeat,
+                names_key,
+                send_id,
+                ..
+            },
+            Reply::MessageAccepted(a),
+        ) => {
+            let sealed = !paid.is_empty();
+            let s = engine.slots.entry(slot).or_default();
+            (s.busy, s.left, s.moving) = (false, 0, 0);
+            if engine.answered_before(channel, &send_id) {
+                engine.sync_slot(slot);
+                return Ok(());
+            }
+            engine.news();
+            engine.moved_on(slot);
+            engine.server_clock.heard(a.server_time, engine.now);
+            if sealed
+                && let Some(Outgoing::Text(text)) = engine
+                    .channels
+                    .get(&channel)
+                    .and_then(|ch| ch.outbox.front())
+            {
+                let send_id = text.send_id;
+                engine.sealed_accepted(&send_id);
+            }
+            // Slow mode counts what the server knows this member sent:
+            // texts, which go signed in where it is on, and deletions.
+            if engine.channels.get(&channel).is_some_and(
+                            |ch| matches!(ch.outbox.front(), Some(Outgoing::Text(t)) if t.deletes.is_empty() || !sealed),
+                        ) {
+                            engine.sent_at(channel, a.server_time);
+                        }
+            let ch = engine.channels.entry(channel).or_default();
+            let sent = ch.outbox.pop_front();
+            if let Some(Outgoing::Control(content)) = &sent {
+                engine.said(channel, content, (a.id, a.server_time));
+            }
+            if let Some(id) = names_key {
+                engine.told_names_key(slot, id);
+            }
+            // One named since that was sealed is still to be told.
+            engine.tell_in(slot);
+            if let Some(Outgoing::Text(text)) = &sent {
+                engine.done_with(channel, text);
+                engine.wrote(channel, text);
+                for file in text.files() {
+                    engine.secret_done(&file.blob);
+                }
+                if !a.deleted.contains(&a.id) {
+                    engine.name_in_deletion(channel, text, a.id, sealed, !repeat);
+                }
+            }
+            let ch = engine.channels.entry(channel).or_default();
+            if let Some(Outgoing::Pins(content)) = &sent
+                && ch.seen.insert(a.id)
+                && let Some(pb::content::Kind::Pins(list)) = &content.kind
+            {
+                let me = engine.keys.identity.public();
+                engine.pins_seen(channel, a.id, me, list);
+            }
+            if let Some(Outgoing::Text(queued)) = &sent
+                && let Some(&(id, _)) = queued.deletes.first()
+            {
+                let left = queued.deletes.iter().any(|(id, _)| !a.deleted.contains(id));
+                if left {
+                    engine.events.push(Event::DeletionKept { channel, id });
+                }
+                let deletes = queued.deletes.clone();
+                engine.forget_sent(channel, &deletes[0].1);
+                let me = engine.identity();
+                for &(id, of) in deletes.iter().filter(|(id, _)| a.deleted.contains(id)) {
+                    engine.heard_deletion(channel, a.id, (id, of), &me);
+                }
+                engine.own_deleted(channel, |id| deletes.iter().any(|(of, _)| *of == id));
+            }
+            if let Some(Outgoing::Text(queued)) = &sent
+                && queued.deletes.is_empty()
+                && engine.channels[&channel].seen.contains(&a.id)
+            {
+                let reference = engine.reference_of(queued);
+                engine.events.push(Event::Stored { channel, reference });
+            }
+            // Stored by an earlier try, whose answer didn't arrive, and
+            // deleted since: never sent again, and shown no more.
+            let deleted = a.deleted.contains(&a.id);
+            if let Some(Outgoing::Text(queued)) = &sent
+                && !deleted
+            {
+                engine.note_sent(channel, a.id, queued);
+                if repeat {
+                    engine.was_there(channel, a.id, queued);
+                }
+            }
+            let ch = engine.channels.entry(channel).or_default();
+            if let Some(Outgoing::Text(queued)) = sent
+                && !ch.seen.contains(&a.id)
+            {
+                // Shown from here only where this try is what's
+                // stored: an earlier one has another envelope, and
+                // perhaps other uploads of the same files.
+                if !repeat || deleted {
+                    ch.seen.insert(a.id);
+                }
+                if repeat && !deleted {
+                    ch.late.insert(a.id);
+                    engine.ask_late(channel);
+                } else if let Some(shown) = rich::shown(&queued.content) {
+                    let at = Sent {
+                        channel,
+                        id: a.id,
+                        sender: engine.keys.identity.public(),
+                        device: engine.keys.device.public(),
+                        sent_at: engine.now,
+                        server_time: a.server_time,
+                        disappears_after: queued.stays(engine.now).unwrap_or(0),
+                        nonce: queued.send_id.to_vec(),
+                        hash,
+                    };
+                    let mut message = Message::new(at, shown, false);
+                    message.server_knows = !sealed;
+                    if matches!(message.kind, rich::Kind::Text) {
+                        message.profile_key = engine.profile_key.clone();
+                        message.thread = queued.thread();
+                        message.title = queued.title().to_owned();
+                        if let Some(pb::content::Kind::Text(t)) = &queued.content.kind {
+                            let me = engine.identity();
+                            message.webhook = engine.webhook_shown(channel, &me, t, a.server_time);
+                            message.webhook_gone = t.webhook.is_some() && message.webhook.is_none();
+                            message.command.clone_from(&t.command);
+                            message.first_sent_at = t.first_sent_at;
+                        }
+                    }
+                    engine.seen_from(&message.sender);
+                    engine.events.push(Event::Message(Box::new(message)));
+                }
+                if deleted {
+                    // Shown first, so the app's copy waiting to be sent
+                    // goes with it.
+                    engine
+                        .events
+                        .push(Event::MessageDeleted { channel, id: a.id });
+                }
+                if queued.relay.is_some() {
+                    engine.relayed_one();
+                }
+            }
+            engine.sync_slot(slot);
+        }
+        (Pending::Tokens, Reply::SendTokens(t)) => engine.tokens_came(t),
+        (Pending::Upload { handle, .. }, Reply::UploadReady(u)) => {
+            engine.uploaded(&u.blob, u.attach_secret.clone());
+            engine.events.push(Event::UploadReady {
+                handle,
+                blob: u.blob,
+                token: u.token,
+                attach_secret: u.attach_secret,
+            });
+        }
+        (Pending::RemoveUpload, Reply::Ok(_)) => {}
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn outbox_refuse(engine: &mut Engine, pending: Pending, e: pb::Error) -> Result<(), ClientError> {
+    let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
+    match pending {
+        Pending::TokensOverdue(asked) => engine.tokens_unanswered(asked),
+        Pending::Upload { handle, sealed } => {
+            if !sealed.is_some_and(|upload| engine.sealed_upload_refused(*upload, code)) {
+                engine.events.push(Event::UploadRefused {
+                    handle,
+                    message: e.message,
+                });
+            }
+        }
+        // The sweep deletes it either way.
+        Pending::RemoveUpload => {}
+        Pending::Tokens => engine.tokens_refused(code),
+        Pending::Send { channel, slot, .. } if engine.slowed(&pending, &e) => {
+            let s = engine.slots.entry(slot).or_default();
+            (s.busy, s.left) = (false, 0);
+            engine.held_by_slow_mode(channel, e.slow_mode_seconds.into());
+            let ch = engine.channels.entry(channel).or_default();
+            if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
+                engine.give_back_slowed(channel, &text, e.message);
+            }
+            engine.sync_slot(slot);
+        }
+        Pending::Send {
+            channel,
+            slot,
+            paid,
+            repeat,
+            send_id,
+            ..
+        } => {
+            if engine.answered_before(channel, &send_id) {
+                engine.idle(slot);
+                return Ok(());
+            }
+            if let Some(content) = engine.take_telling(channel) {
+                // Made anew for each try.
+                let moving = matches!(code, ErrorCode::SpaceMoving | ErrorCode::SpaceMoved);
+                let behind = matches!(code, ErrorCode::StaleEpoch | ErrorCode::GroupBehind);
+                engine.unsaid(channel, &content, moving || behind);
+                engine.slots.entry(slot).or_default().busy = false;
+                match () {
+                    () if behind => engine.refused_as_behind(slot),
+                    () if moving => engine.offer_later(slot),
+                    () => engine.sync_slot(slot),
+                }
+                return Ok(());
+            }
+            // This try isn't stored; one before it may be.
+            if let Some(Outgoing::Text(text)) = engine
+                .channels
+                .get_mut(&channel)
+                .and_then(|ch| ch.outbox.front_mut())
+            {
+                text.tried = repeat;
+            }
+            // Tokens that went stale, or a message the server takes
+            // only signed in: the text stays queued and goes again.
+            let deletion = matches!(
+                engine.channels.get(&channel).and_then(|ch| ch.outbox.front()),
+                Some(Outgoing::Text(t)) if !t.deletes.is_empty()
+            );
+            let again = !paid.is_empty()
+                && if deletion {
+                    engine.sealed_deletion_refused(channel, code)
+                } else {
+                    engine.sealed_refused(channel, &paid, code)
+                };
+            let s = engine.slots.entry(slot).or_default();
+            s.busy = false;
+            if again || matches!(code, ErrorCode::StaleEpoch | ErrorCode::GroupBehind) {
+                // It would go again, but where to?
+                engine.give_up_unreadable();
+            }
+            let front = engine
+                .channels
+                .get(&channel)
+                .and_then(|ch| ch.outbox.front());
+            let keys = matches!(front, Some(Outgoing::Control(_)));
+            let refused = !again && code == ErrorCode::NotPermitted;
+            let unlisted = !engine.log_lists_this_device() && engine.reads_texts(channel);
+            let asks = refused && !unlisted && engine.asks_the_log(channel, &send_id);
+            let s = engine.slots.entry(slot).or_default();
+            match code {
+                _ if again => {
+                    s.again = true;
+                    engine.sync_slot(slot);
+                }
+                // The group moved or must follow the log first; the
+                // text stays queued and is sealed again.
+                ErrorCode::StaleEpoch | ErrorCode::GroupBehind => {
+                    engine.refused_as_behind(slot);
+                }
+                // Still on its way here.
+                ErrorCode::SpaceMoving => engine.offer_later(slot),
+                // Somebody waits for these keys, or to be given them.
+                ErrorCode::Internal | ErrorCode::Unavailable if keys && s.left < KEYS_TRIES => {
+                    s.left += 1;
+                    s.turn_at = Some(engine.now_ms + MOVING_RETRY_MS);
+                    engine.idle(slot);
+                }
+                ErrorCode::SpaceMoved if s.left < LEFT_TRIES => {
+                    s.left += 1;
+                    engine.offer_later(slot);
+                }
+                // Refused for this device alone, which the log doesn't
+                // list for now: it goes once the log does.
+                ErrorCode::NotPermitted if unlisted => {
+                    engine.idle(slot);
+                    engine.look_unlisted();
+                }
+                // The log may say why, and not have come yet: it decides
+                // whether the text waits or is given back.
+                ErrorCode::NotPermitted if asks => {
+                    engine.idle(slot);
+                    engine.fetch_entries();
+                }
+                _ => {
+                    s.left = 0;
+                    let ch = engine.channels.entry(channel).or_default();
+                    match ch.outbox.front() {
+                        Some(Outgoing::Text(t))
+                            if code == ErrorCode::NotFound && !t.deletes.is_empty() =>
+                        {
+                            if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
+                                engine.nothing_deleted(channel, &text);
+                            }
+                        }
+                        Some(Outgoing::Text(_)) => {
+                            if let Some(Outgoing::Text(text)) = ch.outbox.pop_front() {
+                                engine.give_up_text(channel, &text, e.message);
+                                if e.files_missing
+                                    && let Some(Event::Failed {
+                                        unsent: Some(unsent),
+                                        ..
+                                    }) = engine.events.last_mut()
+                                {
+                                    unsent.files_missing = true;
+                                }
+                                if let Some(&(id, _)) = text.deletes.first()
+                                    && refuses_for_good(code)
+                                {
+                                    engine.stays_undeleted(channel, id);
+                                }
+                                if text.relay.is_some() {
+                                    engine.relayed_one();
+                                }
+                            }
+                        }
+                        Some(Outgoing::Pins(_)) => {
+                            ch.outbox.pop_front();
+                            engine.fail(Some(channel), e.message);
+                        }
+                        // A refused keyring message is dropped, as
+                        // before: the texts behind it still go.
+                        Some(Outgoing::Control(content)) => {
+                            let content = content.clone();
+                            ch.outbox.pop_front();
+                            engine.unsaid(channel, &content, false);
+                        }
+                        Some(Outgoing::NamesKey) => {
+                            ch.outbox.pop_front();
+                            engine.names_key_untold(slot);
+                        }
+                        None => {}
+                    }
+                    engine.sync_slot(slot);
+                }
+            }
+        }
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn presence_reply(engine: &mut Engine, pending: Pending, reply: Reply) -> Result<(), ClientError> {
+    match (pending, reply) {
+        (Pending::Presence, Reply::Online(o)) => {
+            // The server answers between events on this connection:
+            // those before the answer are in it, later ones follow it.
+            engine.online = o
+                .identities
+                .iter()
+                .filter_map(|k| PublicKey::from_bytes(k).ok())
+                .collect();
+            engine.presence_known = true;
+            engine.online_changed();
+            engine.events.push(Event::CommunityChanged);
+        }
+        (
+            Pending::Statuses {
+                after,
+                through,
+                held,
+            },
+            Reply::Statuses(s),
+        ) => engine.statuses_read(after, through, held, s),
+        (Pending::Status { sealed, hidden }, Reply::StatusKept(kept)) => {
+            engine.status_kept(sealed, hidden, kept);
+        }
+        (Pending::Idle, Reply::Ok(_)) => {}
+        (Pending::Voice, Reply::Voice(v)) => {
+            // As for presence: events before the answer are in it.
+            engine.voice.clear();
+            // A call that went on while away keeps its start; one that
+            // ended is forgotten, and one begun meanwhile isn't dated.
+            let mut started = std::mem::take(&mut engine.call_started);
+            for room in v.rooms {
+                engine.voice_changed(room, false);
+            }
+            started.retain(|channel, _| engine.voice.contains_key(channel));
+            engine.call_started = started;
+            engine.voice_known = true;
+            engine.events.push(Event::CommunityChanged);
+        }
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn presence_refuse(engine: &mut Engine, pending: Pending, e: pb::Error) -> Result<(), ClientError> {
+    let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
+    match pending {
+        // Shown as offline until the next connection asks again.
+        Pending::Presence => {}
+        Pending::Statuses { .. } => engine.statuses_refused(code),
+        Pending::Status { .. } => engine.status_refused(code),
+        // Told again when it changes, or on the next connection.
+        Pending::Idle => {}
+        // Shown as empty until the next connection asks again.
+        Pending::Voice => {}
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn session_reply(engine: &mut Engine, pending: Pending, reply: Reply) -> Result<(), ClientError> {
+    match (pending, reply) {
+        (Pending::Auth, Reply::Ready(ready)) => engine.ready(ready),
+        (Pending::MoveSpace { from, space }, Reply::MoveState(m)) => {
+            let stage = match pb::move_state::State::try_from(m.state) {
+                Ok(pb::move_state::State::Ready) => MoveStage::Ready,
+                Ok(pb::move_state::State::Moved) => MoveStage::Moved,
+                _ => MoveStage::Copying,
+            };
+            engine.events.push(Event::MoveProgress {
+                from,
+                space,
+                stage,
+                to: m.space,
+            })
+        }
+        (Pending::KeepReplica { from, space }, Reply::ReplicaState(r)) => {
+            let stage = match pb::replica_state::State::try_from(r.state) {
+                Ok(pb::replica_state::State::Ready) => MoveStage::Ready,
+                Ok(pb::replica_state::State::Hub) => MoveStage::Moved,
+                _ => MoveStage::Copying,
+            };
+            engine.events.push(Event::ReplicaProgress {
+                from,
+                space,
+                stage,
+                to: r.space,
+            })
+        }
+        (Pending::GatherReports { since }, Reply::GatheredReports(g)) => {
+            engine.ask_copy_head(since, g.reports);
+        }
+        (Pending::CopyHead { since, reports }, Reply::Head(head)) => {
+            engine.sign_failover(since, reports, Some(&head));
+        }
+        (Pending::LeaveReport, Reply::Ok(_)) => {}
+        (Pending::KeepOpen, _) => {}
+        (Pending::CreateSpace, Reply::SpaceCreated(created)) => {
+            engine.events.push(Event::SpaceCreated {
+                space: created.space,
+            })
+        }
+        (Pending::Head, Reply::Head(head)) => engine.admit_at(head),
+        (Pending::Publish, Reply::Ok(_)) => engine.newest_set_held(),
+        (Pending::PublishIdentity, Reply::Ok(_)) => {}
+        (Pending::HostState | Pending::AskHost, Reply::HostState(h)) => {
+            engine.events.push(Event::HostState(h));
+        }
+        (Pending::LogAhead, Reply::Entries(e)) => engine.looked_ahead(e),
+        (Pending::LeftSegments { slot, channel, .. }, Reply::Segments(mut list)) => {
+            list.segments.retain(|s| s.channel == channel);
+            engine.place(slot, &list.segments);
+            engine.hand_on_left(slot);
+            engine.settled_before_switch();
+        }
+        (Pending::SetWake, Reply::Ok(_)) => {}
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+fn session_refuse(engine: &mut Engine, pending: Pending, e: pb::Error) -> Result<(), ClientError> {
+    let code = ErrorCode::try_from(e.code).unwrap_or(ErrorCode::Unspecified);
+    match pending {
+        Pending::CreateSpace => engine
+            .events
+            .push(Event::SpaceRefused { message: e.message }),
+        Pending::MoveSpace { .. } => engine.events.push(Event::MoveRefused {
+            message: e.message,
+            again: false,
+        }),
+        Pending::KeepReplica { from, space } => engine.events.push(Event::ReplicaRefused {
+            from,
+            space,
+            message: e.message,
+        }),
+        // A server that gathers none (an older version, say): the
+        // failover carries this member's report alone.
+        Pending::GatherReports { since } => engine.ask_copy_head(since, Vec::new()),
+        Pending::CopyHead { since, reports } => engine.sign_failover(since, reports, None),
+        // Left again with the next round; a failover elsewhere then
+        // counts this member's report only if it was left before.
+        Pending::LeaveReport => {}
+        // The next one is sent a minute later.
+        Pending::KeepOpen => {}
+        // The home or the hub refused the relay: the app reaches the
+        // hub another way.
+        Pending::Auth if engine.relaying() => engine.relay_ended(e.message),
+        // Being moved here: opened once its move lands.
+        Pending::Auth if code == ErrorCode::SpaceMoving => {
+            let at = engine.now_ms + MOVING_RETRY_MS;
+            let tries = engine.moving_tries().saturating_add(1);
+            engine.set_moving_tries(tries);
+            if tries == LEFT_TRIES {
+                engine.fail(None, STILL_MOVING);
+            }
+            engine.queue_request_at(at, Pending::Auth, Request::OpenSpace(pb::OpenSpace {}));
+        }
+        // A server that doesn't take it (an older one) gives this
+        // device no wakes until it connects again.
+        Pending::SetWake => engine.events.push(Event::WakeRefused {
+            message: e.message,
+            again: matches!(code, ErrorCode::SpaceMoved | ErrorCode::SpaceMoving),
+        }),
+        Pending::Auth if code == ErrorCode::DeviceRevoked => {
+            engine.set_fetching_entries(false);
+            // What leaves it out, for the app to look into.
+            if let Some(document) = e.newest_document {
+                engine.offer_document(document);
+            }
+            engine.events.push(Event::DeviceRevoked);
+            engine.fail(None, e.message);
+        }
+        // A community moved before this device joined it: joined at
+        // its hub instead, with the same invite.
+        Pending::Head
+            if code == ErrorCode::SpaceMoved && !engine.member() && !e.moved_domain.is_empty() =>
+        {
+            engine.set_submitting(false);
+            engine.events.push(Event::JoinMoved {
+                domain: e.moved_domain,
+                space: e.moved_space,
+            });
+        }
+        Pending::Auth | Pending::Head | Pending::Publish => {
+            if matches!(pending, Pending::Publish) {
+                // Nobody can let this device in without them: they go
+                // again once it is in step the next time.
+                engine.clear_published();
+                engine.set_packages_dated(None);
+            }
+            engine.set_fetching_entries(false);
+            engine.fail(None, e.message);
+        }
+        // Not this server's owner, or a server that doesn't tell.
+        Pending::HostState => {}
+        Pending::AskHost => engine.fail(None, e.message),
+        // Each server also takes the document at sign-in and from the
+        // log's entries; a refused push loses nothing.
+        Pending::PublishIdentity => {}
+        Pending::LogAhead => engine.settled_before_switch(),
+        Pending::LeftSegments {
+            slot,
+            channel,
+            tries,
+        } => {
+            let failed = matches!(code, ErrorCode::Internal | ErrorCode::Unavailable);
+            match SEGMENTS_FAILED_WAITS_MS.get(tries).filter(|_| failed) {
+                Some(wait) => engine.queue_request_at(
+                    engine.now_ms + wait,
+                    Pending::LeftSegments {
+                        slot,
+                        channel,
+                        tries: tries + 1,
+                    },
+                    Request::GetSegments(pb::GetSegments { channel, group: 0 }),
+                ),
+                None => engine.settled_before_switch(),
+            }
+        }
+        _ => return Err(ClientError::Malformed),
+    }
+    Ok(())
+}
+
+// __engine_replies_end__
 
 #[cfg(test)]
 mod cut_short;
