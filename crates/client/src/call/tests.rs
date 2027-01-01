@@ -1,6 +1,7 @@
 use super::*;
 use crate::engine::tests::engine;
 use crate::groups::opened::tests::{member, private, sight};
+use moose_core::call_keys::{self, Party, Place};
 use moose_core::community::invite_code_hash;
 use moose_core::keys::SigningKey;
 
@@ -96,6 +97,12 @@ fn sign_in(r: &mut crate::names::names_keys::Read, now: u64) -> Vec<(u64, Reques
 
 fn add_caller(r: &mut crate::names::names_keys::Read) -> (SigningKey, PublicKey) {
     let other = engine();
+    let who = add_member(r, &other);
+    (who, other.device().device_key())
+}
+
+/// Makes `other`'s identity a member, and returns its key.
+fn add_member(r: &mut crate::names::names_keys::Read, other: &Engine) -> SigningKey {
     let who = SigningKey::from_seed(&other.keys().identity.to_seed());
     let by = r.owner_key();
     let code = who.public().to_vec();
@@ -116,7 +123,100 @@ fn add_caller(r: &mut crate::names::names_keys::Read) -> (SigningKey, PublicKey)
         }),
         None,
     );
-    (who, other.device().device_key())
+    who
+}
+
+#[test]
+fn a_step_tells_the_app_then_fetches_the_log_then_sends_keys() {
+    let mut r = crate::names::names_keys::Read::owned();
+    let channel = voice(&mut r);
+    let (_, peer) = add_caller(&mut r);
+    let other = engine();
+    let who = add_member(&mut r, &other);
+    let second = other.device().device_key();
+    let me = Party {
+        identity: r.e.identity(),
+        device: r.e.device().device_key(),
+    };
+    let now = r.e.now_ms();
+    r.e.join_call(channel, "", now);
+    r.e.call_room(channel, &[me.device, peer], now);
+    let sends = |q: &Request| matches!(q, Request::SendCallKeys(k) if k.channel == channel);
+    let sent = request_id(&mut r, sends);
+    reply(
+        &mut r.e,
+        sent,
+        Reply::CallKeysSent(pb::CallKeysSent::default()),
+        now,
+    );
+    r.e.call_room(channel, &[me.device], now + 1);
+    // The second device holds an entry that this one lacks.
+    let place = Place {
+        community: moose_core::community::entry_hash(&r.e.log()[0]),
+        channel,
+    };
+    let asker = Party {
+        identity: who.public(),
+        device: second,
+    };
+    let head = (r.log().head_sequence + 1, [1; 32]);
+    let asked = call_keys::ask(&other.keys().device, place, (asker, [2; 16]), me, now, head);
+    let message = pb::CallKeyMessage {
+        ask: Some(asked.signed),
+        ..Default::default()
+    };
+    let from = pb::CallKeysFrom {
+        channel,
+        identity: asker.identity.to_vec(),
+        device: asker.device.to_vec(),
+        message: message.encode_to_vec(),
+    };
+    receive(
+        &mut r.e,
+        Frame::Event(pb::Event {
+            event: Some(pb::event::Event::CallKeys(from)),
+        }),
+        now + 2,
+    );
+    // A longer gap would count as sleep, which starts the grace anew.
+    for at in [now + 4_000, now + 8_000] {
+        r.e.call_room(channel, &[me.device], at);
+    }
+    let _ = r.e.take();
+    // The first is gone for good, the second is there: one step does all.
+    r.e.call_room(channel, &[me.device, second], now + 1 + keys::LEFT_GRACE_MS);
+    let (frames, events) = r.e.take();
+    let [
+        Event::CallKeys { puts, .. },
+        Event::CallPeople {
+            me: mine, people, ..
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    let slots: Vec<_> = puts.iter().map(|p| (p.device, u64::from(p.slot))).collect();
+    let scrubbed: Vec<_> = (0..call_keys::SLOTS).map(|slot| (peer, slot)).collect();
+    assert_eq!(slots, scrubbed);
+    let person = keys::Person {
+        device: second,
+        identity: Some(who.public()),
+        shut_out: false,
+        unheard: false,
+        unhearing: false,
+    };
+    assert_eq!((*mine, &people[..]), (me.identity, &[person][..]));
+    let asked: Vec<Request> = (frames.iter())
+        .map(|f| pb::ClientFrame::decode(f.as_slice()).unwrap())
+        .filter_map(|f| f.request)
+        .collect();
+    let [Request::GetEntries(entries), Request::SendCallKeys(keys)] = &asked[..] else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(entries.after, r.log().head_sequence);
+    assert_eq!(keys.channel, channel);
+    let to: Vec<_> = keys.to.iter().map(|to| to.device.clone()).collect();
+    assert_eq!(to, [second.to_vec()]);
 }
 
 #[test]
