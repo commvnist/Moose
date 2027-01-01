@@ -2,6 +2,7 @@
 //! step with them.
 
 use crate::groups::commit::{CommitWith, Made};
+use crate::groups::page::{Beyond, Sent, Verdict};
 use crate::groups::place::Looking;
 use crate::*;
 
@@ -34,32 +35,20 @@ impl Engine {
             commits: page,
             mut moved,
         } = page;
-        let s = self.groups.slots.entry(slot).or_default();
-        s.seen = (page.start, page.epoch);
-        let has_group = s.group.is_some();
-        if !has_group {
+        self.groups.page_came(slot, &page);
+        if self.groups.group_of(slot).is_none() {
             if page.epoch == 0 {
                 return self.start_group(slot);
             }
             let reading = self.is_reading();
-            let s = self.groups.slots.entry(slot).or_default();
-            s.outside.group_head = Some(page.head_sequence);
-            // A replica is only behind its hub.
-            let was_out = s.out_at.is_some();
-            s.out_at = s.out_at.filter(|at| reading || at.stands(&page));
-            let elsewhere = was_out && s.out_at.is_none();
+            let elsewhere = self.groups.out_of_group(slot, &page, reading);
             // A name formed again: the group the server keeps under it is
             // the one that ended before the log formed this one, which no
             // commit carries yet.
-            if self.groups.slots[&slot]
-                .started_at
-                .is_some_and(|at| page.head_sequence < at)
-                && self.may_commit(slot)
-            {
+            if self.groups.formed_after(slot, page.head_sequence) && self.may_commit(slot) {
                 return self.restart_group(slot, page.epoch);
             }
-            let s = self.groups.slots.get_mut(&slot).expect("present");
-            if let Some(seek) = s.seek.take().filter(|_| !elsewhere) {
+            if let Some(seek) = self.groups.take_seek(slot).filter(|_| !elsewhere) {
                 return self.looked_at(slot, seek, &page);
             }
             if !searching && (elsewhere || page.epoch > WELCOME_SEARCH) {
@@ -76,7 +65,7 @@ impl Engine {
             // At once: what is sealed in it opens for nobody here.
             self.doubt_group(slot);
             self.let_go(slot)?;
-            self.groups.slots.entry(slot).or_default().out_at = None;
+            self.groups.forget_out_at(slot);
             self.try_welcomes(slot, Vec::new());
             return Ok(());
         }
@@ -91,8 +80,7 @@ impl Engine {
             .map_or(0, |c| c.head_sequence);
         let mut ask = None;
         for commit in &page.commits {
-            let s = &self.groups.slots[&slot];
-            let group = s.group.as_ref().expect("checked above");
+            let group = self.groups.group_of(slot).expect("checked above");
             if commit.epoch < group.epoch() {
                 continue;
             }
@@ -102,36 +90,25 @@ impl Engine {
             if ask.is_some() {
                 break;
             }
-            if let Some(sent) = self.groups.slots[&slot].sent_commit.clone() {
-                // The answer to this device's commit was lost with a
-                // connection: it either landed here or lost to this one.
-                let s = self.groups.slots.get_mut(&slot).expect("present");
-                s.sent_commit = None;
-                let unordered = std::mem::take(&mut s.unordered);
-                let group = s.group.as_mut().expect("checked above");
-                if sent == commit.commit {
-                    group.merge_own_commit(&self.device)?;
+            let sent =
+                self.groups
+                    .settle_sent(&self.device, &mut self.out, slot, &commit.commit)?;
+            match sent {
+                Some(Sent::Merged { started }) => {
                     moved = true;
-                    self.own_change_ordered(slot, unordered);
+                    self.own_change_ordered(slot, started);
                     self.added_anew(slot);
                     came.extend(self.hand_on_left(slot));
                     self.keep(Keep::Now);
                     continue;
                 }
-                group.discard_own_commit(&self.device)?;
-                self.keep(Keep::Now);
-                if unordered {
-                    self.drop_unordered(slot)?;
-                    self.groups.slots.get_mut(&slot).expect("present").again = true;
+                Some(Sent::Dropped) => {
                     self.idle(slot);
                     return Ok(());
                 }
+                None => {}
             }
-            let start = self.groups.slots[&slot]
-                .group
-                .as_ref()
-                .expect("checked above")
-                .start();
+            let start = self.groups.group_of(slot).expect("checked above").start();
             if replaces(slot, commit) && commit.epoch != start {
                 return self.group_replaced(slot, commit, &page);
             }
@@ -143,47 +120,23 @@ impl Engine {
                 let now = self.out.clock.now_ms;
                 let fetching = self.fetching_entries();
                 let hiding = self.history.hiding();
-                let s = self.groups.slots.get_mut(&slot).expect("present");
-                let (fetches, due) = match s.beyond {
-                    Some((h, n, at)) if h == commit.head_sequence => (n, at),
-                    _ => (0, now),
-                };
-                if now < due {
-                    s.turn_at = Some(due);
-                } else if fetching {
-                    s.turn_at = Some(now + catch_up::RETRY_MS);
-                } else if fetches < BEYOND_FETCHES {
-                    let next = now + catch_up::RETRY_MS * 3u64.pow(fetches);
-                    s.beyond = Some((commit.head_sequence, fetches + 1, next));
-                    s.turn_at = Some(next);
-                    self.fetch_entries();
-                } else if !hiding {
-                    self.hiding_found();
+                let head = commit.head_sequence;
+                match self.groups.awaits_entries(slot, head, now, fetching) {
+                    Beyond::Wait => {}
+                    Beyond::Fetch => self.fetch_entries(),
+                    Beyond::GaveUp if !hiding => self.hiding_found(),
+                    Beyond::GaveUp => {}
                 }
                 self.idle(slot);
                 return Ok(());
             }
-            // Taken out while the commit is judged, which reads the log.
-            let mut group = self
-                .groups
-                .slots
-                .get_mut(&slot)
-                .and_then(|s| s.group.take())
-                .expect("checked above");
-            let before = group.head().map_or(0, |h| h.sequence);
-            let mut wrong_by = None;
-            let readers = |h: Head| {
-                self.slot_readers_at(slot, h.sequence)
-                    .ok_or(EncryptionError::UnknownHead)
-            };
-            let result =
-                (self.device).judge_commit(&mut group, &commit.commit, readers, &mut wrong_by);
-            // Reading a commit uses up the secret it was sealed with, also
-            // where it is refused.
-            self.keep(Keep::Now);
-            let s = self.groups.slots.get_mut(&slot).expect("present");
-            s.group = Some(group);
-            let by = match result {
+            let (groups, around, out) = self.groups_parts();
+            let Verdict {
+                before,
+                wrong_by,
+                by,
+            } = groups.judge(&around, out, slot, commit);
+            let by = match by {
                 Ok(by) => by,
                 Err(e) => {
                     // Of a server that failed: both sides' groups went on, and
@@ -197,7 +150,7 @@ impl Engine {
                         // Lacking keys, as in a group an earlier version
                         // joined, it can't read some that are as they should
                         // be, nor by a wrong clock.
-                        let group = self.groups.slots[&slot].group.as_ref();
+                        let group = self.groups.group_of(slot);
                         let sure = group.is_some_and(|g| self.device.holds_its_keys(g))
                             && self.is_their_doing(&e);
                         self.note_broken(slot, by, before, commit.epoch, sure);
@@ -225,16 +178,13 @@ impl Engine {
                     // It opens nothing more here: out of the group, it asks
                     // to be added anew.
                     self.let_go(slot)?;
-                    self.groups.slots.entry(slot).or_default().out_at = Some(OutAt::of(commit));
+                    self.groups.out_since(slot, commit);
                     let seek = Seek::new(commit.epoch, self.log_head(), false);
                     return self.looked_at(slot, seek, &page);
                 }
             };
             moved = true;
-            s.beyond = None;
-            s.refusals = 0;
-            if let Some(group) = s.group.take_if(|g| !g.is_active()) {
-                s.out_at = Some(OutAt::of(commit));
+            if let Some(group) = self.groups.took_commit(slot, commit) {
                 // Removed from the group: it can't be read until re-added,
                 // and a welcome back to the same group id needs the old
                 // one gone from the store.
@@ -263,10 +213,7 @@ impl Engine {
             self.request(Pending::Segments { slot, of, page }, request);
             return Ok(());
         }
-        let epoch = self.groups.slots[&slot]
-            .group
-            .as_ref()
-            .map_or(0, Group::epoch);
+        let epoch = self.groups.group_of(slot).map_or(0, Group::epoch);
         if page.epoch > epoch && moved {
             self.get_next_commits(slot);
             return Ok(());
@@ -292,11 +239,7 @@ impl Engine {
             .community
             .as_ref()
             .map_or(0, |c| c.head_sequence);
-        let first = self
-            .groups
-            .slots
-            .get_mut(&slot)
-            .is_none_or(|s| s.refused_at.replace(head) != Some(head));
+        let first = self.groups.first_refusal(slot, head);
         if first && self.behind_on_groups(code) {
             self.fetch_entries();
         } else {
@@ -334,20 +277,9 @@ impl Engine {
             self.idle(slot);
             return Ok(());
         };
-        let mut group = self.new_group(slot, at, readers.head)?;
-        let s = self.groups.slots.get_mut(&slot).expect("synced slot");
-        let previous = s.group.take().expect("a group to replace");
-        if self.layout.shared() {
-            for c in previous.carried() {
-                let epoch = c.channel_start + at.saturating_sub(c.group_start);
-                group.carry(c.channel, epoch + 1, at + 1, c.keys);
-            }
-        } else {
-            group.adopt_keys(previous.epoch_keys());
-        }
-        s.previous = Some(previous);
-        s.group = Some(group);
-        s.unordered = true;
+        let group = self.new_group(slot, at, readers.head)?;
+        let shared = self.shared();
+        self.groups.replace_with(slot, group, at, shared);
         self.follow_log(slot)
     }
 
@@ -366,9 +298,7 @@ impl Engine {
         };
         let mut group = self.new_group(slot, at, readers.head)?;
         self.groups.takes_kept_keys(&mut group);
-        let s = self.groups.slots.get_mut(&slot).expect("synced slot");
-        s.group = Some(group);
-        s.unordered = true;
+        self.groups.start_with(slot, group);
         self.follow_log(slot)
     }
 
@@ -393,11 +323,7 @@ impl Engine {
     /// is none. Nobody should find a new group where they had a place.
     pub(crate) fn look_through(&mut self, slot: Id, starts: bool) {
         let log = self.log_head();
-        let s = self.groups.slots.entry(slot).or_default();
-        let from = s.out_at.map_or(s.seen.0, |at| at.epoch);
-        let looked = s.looked.filter(|l| l.log == log && l.from <= from);
-        let from = looked.map_or(from, |l| l.until.max(from));
-        s.seek = Some(Seek::new(from, log, starts));
+        let from = self.groups.begin_look(slot, log, starts);
         self.get_commits(slot, from, 0, false);
     }
 
@@ -416,7 +342,7 @@ impl Engine {
         seek.found = found;
         seek.next = page.start.max(last.epoch + 1);
         let next = seek.next;
-        self.groups.slots.entry(slot).or_default().seek = Some(seek);
+        self.groups.look_on(slot, seek);
         self.get_commits(slot, next, 0, false);
     }
 
@@ -459,9 +385,7 @@ impl Engine {
         // Not only its first: where the server was put back to before all of
         // the group's changes, this device has the keys of what was read then.
         self.groups.takes_kept_keys(&mut group);
-        let s = self.groups.slots.entry(slot).or_default();
-        s.group = Some(group);
-        s.unordered = true;
+        self.groups.start_with(slot, group);
         self.follow_log(slot)
     }
 

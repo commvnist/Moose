@@ -105,11 +105,6 @@ impl Engine {
         self.groups.found_unclaimable(device, none, now);
     }
 
-    /// [`Groups::drop_unordered`].
-    pub(crate) fn drop_unordered(&mut self, slot: Id) -> Result<(), ClientError> {
-        self.groups.drop_unordered(&self.device, slot)
-    }
-
     /// [`Groups::lacks`].
     pub(crate) fn lacks(&self, slot: Id) -> Vec<(Id, Option<u64>)> {
         self.groups.lacks(&self.groups_around(), slot)

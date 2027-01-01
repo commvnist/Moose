@@ -37,12 +37,14 @@ mod look;
 pub(crate) mod missing_keys;
 pub(crate) mod notes;
 pub(crate) mod opened;
+pub(crate) mod page;
 pub(crate) mod place;
 mod segments;
 pub(crate) mod slot;
-mod steps;
+pub(crate) mod steps;
 pub(crate) mod told_keys;
 mod turns;
+mod welcomes;
 
 /// What groups may see of the engine. Made anew each time it is lent: nothing
 /// in it changes while a method of the groups runs, as that calls nobody.

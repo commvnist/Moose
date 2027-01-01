@@ -4,8 +4,70 @@
 use moose_core::community::Id;
 
 use super::Groups;
+use crate::WELCOME_SEARCH;
+
+/// The commits a step of a slot goes on by.
+#[must_use]
+pub(crate) enum NextCommits {
+    /// Those from `epoch` on, at most `limit` (0 for all).
+    From { epoch: u64, limit: u32 },
+    /// A look for the way in, from where this device came to be out.
+    Look,
+}
 
 impl Groups {
+    /// Begins a step of the slot at `now` (ms); not while one runs, or while
+    /// it waits to try again, which is noted.
+    #[must_use]
+    pub(crate) fn begins_step(&mut self, slot: Id, now: u64) -> bool {
+        let s = self.slots.entry(slot).or_default();
+        if s.busy {
+            s.again = true;
+            return false;
+        }
+        if s.retry_at.is_some_and(|at| now < at) {
+            s.turn_at = s.retry_at;
+            return false;
+        }
+        s.retry_at = None;
+        s.busy = true;
+        s.again = false;
+        true
+    }
+
+    /// Where this device's step of the slot goes on. In no group it looks for
+    /// a welcome.
+    pub(crate) fn next_commits(&mut self, slot: Id) -> NextCommits {
+        let s = self.slots.entry(slot).or_default();
+        s.seek = None;
+        if let Some(group) = &s.group {
+            let epoch = group.epoch();
+            NextCommits::From { epoch, limit: 0 }
+        } else if s.out_at.is_some() {
+            NextCommits::Look
+        } else {
+            // Once it was looked through before, from the group that stands.
+            let (start, epoch) = s.seen;
+            let from = if epoch.saturating_sub(start) <= WELCOME_SEARCH {
+                start
+            } else {
+                0
+            };
+            NextCommits::From {
+                epoch: from,
+                limit: WELCOME_SEARCH as u32,
+            }
+        }
+    }
+
+    /// The slot's step ended; whether another sync was asked for meanwhile.
+    #[must_use]
+    pub(crate) fn step_done(&mut self, slot: Id) -> bool {
+        let s = self.slots.entry(slot).or_default();
+        s.busy = false;
+        s.again
+    }
+
     /// The slot's step ended.
     pub(crate) fn step_over(&mut self, slot: Id) {
         self.slots.entry(slot).or_default().busy = false;

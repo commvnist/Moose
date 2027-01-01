@@ -7,16 +7,8 @@ use crate::*;
 
 impl Engine {
     pub(crate) fn try_welcomes(&mut self, slot: Id, mut candidates: Vec<Candidate>) {
-        let out_at = self.groups.slots.get(&slot).and_then(|s| s.out_at);
-        candidates.retain(|c| out_at.is_none_or(|at| c.epoch >= at.epoch));
-        if let Some(s) = self.groups.slots.get(&slot) {
-            let head = self.replay.community.as_ref().map(Head::of);
-            candidates.retain(|c| {
-                let welcome = (c.group.clone(), c.epoch);
-                let early = s.early.get(&welcome).map(|e| e.tried);
-                !s.no_welcome.contains(&welcome) && (early.is_none() || early != head)
-            });
-        }
+        let head = self.replay.community.as_ref().map(Head::of);
+        self.groups.worth_trying(slot, &mut candidates, head);
         let Some(candidate) = candidates.pop() else {
             return self.outside(slot);
         };
@@ -82,13 +74,7 @@ impl Engine {
             Ok(mut group) => {
                 self.groups.takes_kept_keys(&mut group);
                 let told = group.take_names_keys();
-                let s = self.groups.slots.entry(slot).or_default();
-                s.group = Some(group);
-                s.alone_with = AloneWith::of(&candidate);
-                s.early.clear();
-                s.unordered = false;
-                s.busy = false;
-                s.traced.clear();
+                self.groups.joined(slot, group, &candidate);
                 self.outside_ended(slot);
                 for channel in self.groups.slot_carries(slot) {
                     self.stands_in_another(slot, channel);
@@ -102,11 +88,7 @@ impl Engine {
             Err(e) => {
                 let head = self.replay.community.as_ref().map(Head::of);
                 if let Some(tried) = head.filter(|_| e == EncryptionError::UnknownHead) {
-                    let early = &mut self.groups.slots.entry(slot).or_default().early;
-                    early.retain(|_, e| e.tried == tried || e.logged > tried.sequence);
-                    let logged = candidate.logged;
-                    let welcome = (candidate.group, candidate.epoch);
-                    early.insert(welcome, Early { tried, logged });
+                    self.groups.came_early(slot, candidate, tried);
                 }
                 self.try_welcomes(slot, rest);
             }
@@ -229,11 +211,7 @@ impl Engine {
         slot: Id,
         page: Option<Box<CommitsPage>>,
     ) -> Result<(), ClientError> {
-        let held = self
-            .groups
-            .slots
-            .get(&slot)
-            .is_some_and(|s| s.group.is_some());
+        let held = self.groups.group_of(slot).is_some();
         match page {
             // A group that ended meanwhile reads nothing more.
             _ if !held => {
@@ -265,7 +243,7 @@ impl Engine {
         }
         self.inside(slot);
         let open: Vec<Id> = {
-            let group = self.groups.slots.get(&slot).and_then(|s| s.group.as_ref());
+            let group = self.groups.group_of(slot);
             self.slot_channels(slot)
                 .into_iter()
                 .filter(|&c| group.is_some_and(|g| g.channel_epoch(c).is_some()))

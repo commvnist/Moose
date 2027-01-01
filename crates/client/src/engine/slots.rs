@@ -1,5 +1,6 @@
 //! Which group each channel is in, who reads it, and keeping it in step.
 
+use crate::groups::steps::NextCommits;
 use crate::*;
 
 impl Engine {
@@ -131,40 +132,19 @@ impl Engine {
             self.tell_unlisted(&channels);
             return;
         }
-        let s = self.groups.slots.entry(slot).or_default();
-        if s.busy {
-            s.again = true;
+        let now = self.out.clock.now_ms;
+        if !self.groups.begins_step(slot, now) {
             return;
         }
-        if s.retry_at.is_some_and(|at| self.out.clock.now_ms < at) {
-            s.turn_at = s.retry_at;
-            return;
-        }
-        s.retry_at = None;
-        s.busy = true;
-        s.again = false;
         self.get_next_commits(slot);
     }
 
     /// Fetches the commits this device goes on by. In no group it looks for a
     /// welcome, from where it came to be out.
     pub(super) fn get_next_commits(&mut self, slot: Id) {
-        let s = self.groups.slots.entry(slot).or_default();
-        s.seek = None;
-        if let Some(group) = &s.group {
-            let from = group.epoch();
-            self.get_commits(slot, from, 0, false);
-        } else if s.out_at.is_some() {
-            self.look_through(slot, false);
-        } else {
-            // Once it was looked through before, from the group that stands.
-            let (start, epoch) = s.seen;
-            let from = if epoch.saturating_sub(start) <= WELCOME_SEARCH {
-                start
-            } else {
-                0
-            };
-            self.get_commits(slot, from, WELCOME_SEARCH as u32, false);
+        match self.groups.next_commits(slot) {
+            NextCommits::From { epoch, limit } => self.get_commits(slot, epoch, limit, false),
+            NextCommits::Look => self.look_through(slot, false),
         }
     }
 
@@ -191,9 +171,7 @@ impl Engine {
 
     /// The step ended: runs another sync if one was asked for meanwhile.
     pub(crate) fn idle(&mut self, slot: Id) {
-        let s = self.groups.slots.entry(slot).or_default();
-        s.busy = false;
-        if s.again {
+        if self.groups.step_done(slot) {
             self.sync_slot(slot);
         }
     }

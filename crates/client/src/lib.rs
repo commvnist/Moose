@@ -53,7 +53,9 @@ pub use divergence::restored::Restored;
 use divergence::taken_over;
 pub use divergence::taken_over::{LeftOpen, StillThere, Takes, Taking, WayIn};
 pub use groups::opened::{HOLDS_OPENED, Opening};
-use groups::place::{AloneWith, OutAt, Seek};
+#[cfg(test)]
+use groups::place::OutAt;
+use groups::place::Seek;
 pub use groups::place::{Awaits, Place};
 use groups::{apart, missing_keys, saved_keys, told_keys};
 use history::catch_up;

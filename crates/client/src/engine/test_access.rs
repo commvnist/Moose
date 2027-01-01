@@ -472,6 +472,11 @@ impl Engine {
         self.groups.may_be_claimed(device, self.out.clock.now_ms)
     }
 
+    /// [`crate::groups::Groups::drop_unordered`].
+    pub(crate) fn drop_unordered(&mut self, slot: Id) -> Result<(), ClientError> {
+        self.groups.drop_unordered(&self.device, slot)
+    }
+
     pub(crate) fn clear_inflight_requests(&mut self) {
         self.out.requests.clear_inflight_requests();
     }
