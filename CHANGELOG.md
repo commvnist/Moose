@@ -15,7 +15,8 @@ doesn't exist.
   several, and one that changes how a post is listed as five. A new member may
   send 5 messages with mentions an hour beyond the first few. A text over the
   limit waits and goes by itself. Bots, webhooks and conversations have no such
-  limit. The server learns nothing new from it about who writes.
+  limit. Counting tells the server nothing about who writes, but it sees who
+  sent a text that is over the limit.
 
 ### Fixed
 
