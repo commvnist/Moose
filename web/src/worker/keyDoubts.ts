@@ -9,11 +9,12 @@ import { domainOf } from "../shared/links";
 import type { View } from "../shared/protocol";
 import { present } from "../shared/standing";
 import { Problem } from "../problem";
+// The types apart: the tests' stand-in engine builds itself from the names
+// that worker modules import from the engine.
 import { compare_keys } from "../wasm/moose_wasm.js";
 import type { Session } from "../wasm/moose_wasm.js";
-import type { Found } from "./people";
 import { hub as up } from "./hub";
-import { blocked, shownFriends, title } from "./people";
+import { type Found, blocked, shownFriends, title } from "./people";
 import { allConns, allSpaces, findSpace, me, saved } from "./state";
 
 /// What the checks ask of worker.ts.

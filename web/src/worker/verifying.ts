@@ -10,6 +10,8 @@ import type { Contacts, KeyChange, View } from "../shared/protocol";
 import { present } from "../shared/standing";
 import type { Saved, VerifiedEntry } from "../shared/store";
 import { Problem } from "../problem";
+// The types apart: the tests' stand-in engine builds itself from the names
+// that worker modules import from the engine.
 import { mark_entry } from "../wasm/moose_wasm.js";
 import type { Session } from "../wasm/moose_wasm.js";
 import { blockedChanged, describeBlocked } from "./blocking";

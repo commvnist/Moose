@@ -224,19 +224,6 @@ import {
   type HandedOver,
 } from "./shared/store";
 import { legible } from "./legible";
-import type {
-  ArrivedMessage,
-  Conn,
-  EngineEvent,
-  Keeper,
-  MoveAnswer,
-  OpenThread,
-  ReplicaAnswer,
-  Space,
-  Unsent,
-  UnsentEdit,
-  Unsettled,
-} from "./worker/conn";
 import { join } from "./worker/hub";
 import { b64, b64OfHex, hexOf, unb64 } from "./shared/bytes";
 import {
@@ -266,7 +253,10 @@ import {
   spaceOf,
   store,
 } from "./worker/state";
-import { engineOf, hubOf, onItsOwn, readOnly } from "./worker/conn";
+import {
+  type ArrivedMessage, type Conn, type EngineEvent, type Keeper, type MoveAnswer, type OpenThread, type ReplicaAnswer, type Space,
+  type Unsent, type UnsentEdit, type Unsettled, engineOf, hubOf, onItsOwn, readOnly,
+} from "./worker/conn";
 import { CALL_SERVER_TIMEOUT_MS, timeServer } from "./worker/probe";
 import { present } from "./shared/standing";
 import { mayTime, PLACEMENT_TICK_MS, placementCandidates, startPlacing } from "./worker/placing";
