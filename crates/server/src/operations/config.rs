@@ -302,6 +302,10 @@ pub struct Config {
     /// it is given up (a minute): one that keeps sending is waited for,
     /// however long it takes. Not read from the environment.
     pub copy_file_idle: std::time::Duration,
+    /// How long a file being copied may hold its places at a time (10
+    /// minutes): one still coming then gives them back, and goes on once it
+    /// has them again. Not read from the environment.
+    pub copy_file_turn: std::time::Duration,
 }
 
 /// The network a server is in.
@@ -459,6 +463,7 @@ impl Config {
             move_wait: std::time::Duration::from_secs(600),
             move_answer_window: std::time::Duration::from_secs(120),
             copy_file_idle: std::time::Duration::from_secs(60),
+            copy_file_turn: std::time::Duration::from_secs(600),
             livekit,
             door,
             door_before,

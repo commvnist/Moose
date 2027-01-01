@@ -1302,13 +1302,21 @@ pub async fn pull_bytes(
     Ok(answer.body)
 }
 
-/// How long one file's answer may take in all.
-const FILE_LASTING: Duration = Duration::from_secs(24 * 3600);
+/// What one turn of [`pull_to_file`] brought.
+pub struct Turned {
+    pub brought: u64,
+    /// Whether the file is all here.
+    pub whole: bool,
+}
 
 /// Brings the file at `path` of `domain`, `size` bytes, to `to`, writing it
-/// as it comes. What is there already is gone on with, and stays where the
-/// answer is cut off; only a server that sends nothing for
-/// `Config::copy_file_idle` is given up, however long the file takes.
+/// as it comes, for at most `turn`: whoever holds a place while it runs holds
+/// it no longer, however slowly the file comes. What is there already is gone
+/// on with, and stays where the answer is cut off. A turn that ended with more
+/// of the file here than it began with is no failure, and the next goes on
+/// from there; a server that sends nothing for `Config::copy_file_idle`, or
+/// nothing more in a whole turn, is given up.
+#[allow(clippy::too_many_arguments)]
 pub async fn pull_to_file(
     app: &App,
     domain: &Host,
@@ -1317,8 +1325,10 @@ pub async fn pull_to_file(
     grant: Option<&pb::Signed>,
     to: &FilePath,
     size: u64,
-) -> Result<(), PullError> {
+    turn: Duration,
+) -> Result<Turned, PullError> {
     let idle = app.config.copy_file_idle;
+    let ends = tokio::time::Instant::now() + turn;
     let here = |e: std::io::Error| {
         tracing::warn!(error = %e, "a file being copied couldn't be written");
         PullError::Unreachable("a file couldn't be written here".into())
@@ -1329,11 +1339,15 @@ pub async fn pull_to_file(
         Err(e) => return Err(here(e)),
     };
     if at == size {
-        return Ok(());
+        return Ok(Turned {
+            brought: 0,
+            whole: true,
+        });
     }
     if at > size {
         at = 0;
     }
+    let before = at;
     let signature = sign(app, domain, "GET", path, &[], now_seconds());
     let grant = grant.map(|g| B64.encode(g.encode_to_vec()));
     let mut response = app
@@ -1344,8 +1358,9 @@ pub async fn pull_to_file(
             (&signature, give),
             grant.as_deref(),
             at,
-            idle,
-            FILE_LASTING,
+            idle.min(turn),
+            // Past the turn, which ends it first.
+            turn + idle,
         )
         .await
         .map_err(PullError::Unreachable)?;
@@ -1390,11 +1405,18 @@ pub async fn pull_to_file(
         options.append(true);
     }
     let mut file = options.open(to).await.map_err(here)?;
+    // Whether the turn's time ended what was still coming.
     let ended = loop {
-        let chunk = match tokio::time::timeout(idle, response.chunk()).await {
+        let now = tokio::time::Instant::now();
+        if now >= ends && at < size {
+            break Ok(true);
+        }
+        let silent = now + idle;
+        let chunk = match tokio::time::timeout_at(silent.min(ends), response.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
-            Ok(Ok(None)) => break Ok(()),
+            Ok(Ok(None)) => break Ok(false),
             Ok(Err(e)) => break Err(PullError::Unreachable(crate::servers::said(e))),
+            Err(_) if ends <= silent => break Ok(true),
             Err(_) => {
                 break Err(PullError::Unreachable(format!(
                     "it sent nothing for {idle:?}"
@@ -1413,11 +1435,19 @@ pub async fn pull_to_file(
     };
     // What came is there for the next try.
     file.flush().await.map_err(here)?;
-    ended?;
-    if at < size {
+    let cut = ended?;
+    let brought = at.saturating_sub(before);
+    let whole = at == size;
+    if !whole && !cut {
         return Err(PullError::Unreachable("it sent only part of a file".into()));
     }
-    Ok(())
+    // One that starts over each time never gets further.
+    if !whole && at <= before {
+        return Err(PullError::Unreachable(
+            "it brought no more of a file in a turn".into(),
+        ));
+    }
+    Ok(Turned { brought, whole })
 }
 
 #[cfg(test)]

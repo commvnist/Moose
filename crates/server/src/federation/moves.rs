@@ -403,7 +403,9 @@ const FILE_PLACES: u32 = 4;
 /// Answers read at once for copies their moves name, which land without a
 /// copy place: apart from everything else, so only other landings are ever
 /// before one. From hubs that used up a visit before, fewer, and apart from
-/// the rest. Files have their own: one takes as long as its bytes keep coming.
+/// the rest. Files have their own, each held for one turn
+/// (`Config::copy_file_turn`): a file still coming then queues again, so hubs
+/// that trickle stop no other landing's files for longer.
 const LANDING_PULLS: usize = 16;
 const LANDING_PULLS_FROM_SLOW: usize = 8;
 const LANDING_FILES: usize = 4;
@@ -558,6 +560,11 @@ impl Pace {
 pub(crate) struct Visit {
     pace: Pace,
     waited: std::sync::Mutex<Duration>,
+    /// How long turns of files that went on kept it waiting: the hub is slow
+    /// by that too, but is still asked.
+    dawdled: std::sync::Mutex<Duration>,
+    /// Whether a file's turn ended: no more files are fetched in this visit.
+    cut: AtomicBool,
     answered: AtomicBool,
     /// The one file a hub's replicas fetch at a time, and the one those
     /// charged to an account do.
@@ -573,6 +580,8 @@ impl Visit {
         Arc::new(Self {
             pace,
             waited: std::sync::Mutex::default(),
+            dawdled: std::sync::Mutex::default(),
+            cut: AtomicBool::new(false),
             answered: AtomicBool::new(false),
             files,
             landing: None,
@@ -585,6 +594,8 @@ impl Visit {
         Arc::new(Self {
             pace: Pace::Landing,
             waited: std::sync::Mutex::default(),
+            dawdled: std::sync::Mutex::default(),
+            cut: AtomicBool::new(false),
             answered: AtomicBool::new(false),
             files: Vec::new(),
             landing: Some(pulls.landings.from(hub)),
@@ -622,7 +633,26 @@ impl Visit {
 
     /// How long the hub kept this visit waiting so far.
     pub fn waited(&self) -> Duration {
+        self.held_against() + *self.dawdled.lock().expect("visit lock")
+    }
+
+    /// What of that bounds what else it is asked.
+    fn held_against(&self) -> Duration {
         *self.waited.lock().expect("visit lock")
+    }
+
+    /// Notes that a file's turn ended with the file still coming: what it
+    /// took since `held_against` was `before` doesn't end the visit.
+    fn went_on(&self, before: Duration) {
+        let mut waited = self.waited.lock().expect("visit lock");
+        *self.dawdled.lock().expect("visit lock") += waited.saturating_sub(before);
+        *waited = before;
+        self.cut.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a file's turn ended in this visit.
+    pub(crate) fn went_on_here(&self) -> bool {
+        self.cut.load(Ordering::Relaxed)
     }
 
     /// Whether the hub answered anything.
@@ -632,13 +662,14 @@ impl Visit {
 
     /// Whether the hub's time is up.
     fn over(&self) -> bool {
-        self.waited() >= self.pace.within()
+        self.held_against() >= self.pace.within()
     }
 
     /// Runs `pulled` once `places` of `pulls` are free, unless the hub's time
     /// is up; `link` is the slowest link's bytes a second, `size` tells the
     /// bytes of its answer. A new hub's answer is cut off as its time ends:
-    /// the next visit, to it as a slow one, gives it longer.
+    /// the next visit, to it as a slow one, gives it longer. A file's turn is
+    /// cut by what fetches it ([`fetch_file`]).
     async fn pull<T>(
         &self,
         (pulls, link): (&Pulls, u64),
@@ -664,7 +695,7 @@ impl Visit {
             Pace::New | Pace::Slow => Some(pulls.slow.acquire_many(places).await),
         };
         let began = Instant::now();
-        let answer = if self.pace == Pace::New {
+        let answer = if self.pace == Pace::New && places != FILE_PLACES {
             let left = self.pace.within().saturating_sub(self.waited());
             tokio::time::timeout(left, pulled)
                 .await
@@ -1134,7 +1165,7 @@ async fn refused_lately(app: &App, from: &Host, space: u64, seconds: i32) -> Res
 /// be read or judged.
 fn unread(e: Copying) -> Failure {
     match e {
-        e @ (Copying::Unreachable(_) | Copying::Later(_)) => {
+        e @ (Copying::Unreachable(_) | Copying::Later(_) | Copying::Turn) => {
             tracing::warn!(error = %e, "a conversation's hub couldn't be read for a copy");
             refused(
                 ErrorCode::Unavailable,
@@ -1582,6 +1613,10 @@ pub(crate) enum Copying {
     /// this long.
     #[error("too much was asked of it for now; it gives more in {0:?}")]
     Later(Duration),
+    /// A file's turn ended with the file still coming: it goes on at once,
+    /// once it has its places again. No failure.
+    #[error("a file of it is still coming")]
+    Turn,
     /// The old hub refused, or what it sent doesn't replay: the copy is
     /// dropped.
     #[error("{0}")]
@@ -1862,6 +1897,14 @@ async fn run(app: Arc<App>, source: Source, mut place: Option<CopyPlace>, mut co
         let source = source.again();
         let refusal = match copy(&app, &source, &mut place, &mut complete, &mut named).await {
             Ok(()) => return,
+            // Goes on at once, after those that wait for its place.
+            Err(Copying::Turn) => {
+                unreachable_since = None;
+                if others_wait(&app) {
+                    place = None;
+                }
+                continue;
+            }
             Err(e) if e.passes() || (named && e.is_the_hubs()) => {
                 let visit = source.visit.as_ref().expect("set above");
                 let slow = visit.answered() && visit.over();
@@ -2399,6 +2442,11 @@ pub(crate) async fn land_named(
     let mut unreachable_since: Option<Instant> = None;
     loop {
         let e = match finish_in_turn(app, source, copied, checked).await {
+            Err(Copying::Turn) => {
+                unreachable_since = None;
+                progress(app, source, copied).await?;
+                continue;
+            }
             Err(e) if e.passes() || e.is_the_hubs() => e,
             ended => return ended,
         };
@@ -2435,7 +2483,9 @@ pub(crate) async fn finish(
     pass(app, source, copied).await?;
     let newest = copied.messages_after;
     fill_gaps(app, source, copied, &mut checked, newest).await?;
-    fetch_lacked(app, source, copied).await?;
+    if let Some(Lack::Turn) = fetch_lacked(app, source, copied).await? {
+        return Err(Copying::Turn);
+    }
     land(app, source, &copied.state, true).await?;
     if copied.lacks {
         tracing::error!(
@@ -3359,7 +3409,7 @@ async fn store_messages(
     match fetch_missing(app, source, Some(copied), after, page.through).await? {
         // A replica's later messages are worth keeping without a file.
         Some(why) if source.replica => {
-            if !copied.lacks {
+            if !copied.lacks && !matches!(why, Lack::Turn) {
                 tracing::warn!(
                     ?why,
                     space = source.id,
@@ -3719,6 +3769,9 @@ pub(crate) enum Lack {
     /// Too much was asked of its hub for now: what the copy lacks is asked
     /// for again after this long.
     Later(Duration),
+    /// A file's turn ended with more of it here: it goes on once it has its
+    /// places again.
+    Turn,
 }
 
 /// How long a hub that was asked for too much is left alone where it names
@@ -3740,6 +3793,7 @@ impl Lack {
             Lack::Here(reason) => Copying::TooLarge(reason),
             Lack::There(why) => Copying::Unreachable(why),
             Lack::Later(wait) => Copying::Later(wait),
+            Lack::Turn => Copying::Turn,
         }
     }
 }
@@ -3758,6 +3812,7 @@ pub(crate) async fn fetch_missing(
     // Once the move names this server, its old hub deletes what it has: only
     // the cap holds then.
     let named = copied.as_deref().is_none_or(Copied::named);
+    let closed = copied.as_deref().is_some_and(Copied::named);
     let listed = list_releases(app, source, copied.as_deref_mut(), after, through).await?;
     if let Some(Lack::Later(_)) = listed {
         return Ok(listed);
@@ -3770,11 +3825,11 @@ pub(crate) async fn fetch_missing(
         };
         after = last.message;
         for blob in &missing {
-            let fetched = fetch_file(app, source, blob, named);
+            let fetched = fetch_file(app, source, blob, named, closed);
             let fetched = keeping(app, source, copied.as_deref(), fetched).await??;
             if let Some(why) = fetched {
                 tracing::debug!(?why, from = %source.from, space = source.id, message = blob.message, "a copied message still lacks one of its files");
-                if let Lack::Later(_) = why {
+                if let Lack::Later(_) | Lack::Turn = why {
                     return Ok(Some(why));
                 }
                 lack = Some(why);
@@ -3980,14 +4035,20 @@ async fn all_listed(app: &App, source: &Source, message: u64) -> Result<(), sqlx
     Ok(())
 }
 
-/// Fetches one file a copy lacks; why it still does, if so. `named` says
-/// whether the conversation's move names this server.
+/// Fetches one file a copy lacks, for one turn; why it still lacks it, if
+/// so. `named` says whether the conversation's move names this server, and
+/// `closed` whether it is kept closed meanwhile.
 async fn fetch_file(
     app: &App,
     source: &Source,
     blob: &pb::PeerBlob,
     named: bool,
+    closed: bool,
 ) -> Result<Option<Lack>, Copying> {
+    // A turn ended in this visit: what is left waits for the next.
+    if source.visit.as_ref().is_some_and(|v| v.went_on_here()) {
+        return Ok(Some(Lack::Turn));
+    }
     if blob.size > app.media.max_copied() {
         return Ok(Some(Lack::Here(FILE_TOO_LARGE)));
     }
@@ -4008,6 +4069,11 @@ async fn fetch_file(
     let hex: String = blob.id.iter().map(|b| format!("{b:02x}")).collect();
     let path = source.path(&format!("blobs/{hex}"));
     let part = app.media.copy_part(&blob.id, i(source.id));
+    let turn = match &source.visit {
+        // A hub that hasn't answered yet is given less.
+        Some(visit) if visit.pace == Pace::New => app.config.copy_file_turn.min(SLOW_AFTER),
+        _ => app.config.copy_file_turn,
+    };
     let pulled = peer::pull_to_file(
         app,
         &source.from,
@@ -4016,6 +4082,7 @@ async fn fetch_file(
         source.grant.as_ref(),
         &part,
         blob.size,
+        turn,
     );
     let pulled = match &source.visit {
         Some(visit) => {
@@ -4023,13 +4090,29 @@ async fn fetch_file(
             for one in &visit.files {
                 files.push(one.acquire().await);
             }
-            let size = usize::try_from(blob.size).unwrap_or(usize::MAX);
-            visit.pull(of(app), FILE_PLACES, pulled, |()| size).await
+            let brought = |t: &peer::Turned| usize::try_from(t.brought).unwrap_or(usize::MAX);
+            let before = visit.held_against();
+            let pulled = visit.pull(of(app), FILE_PLACES, pulled, brought).await;
+            if pulled.as_ref().is_ok_and(|t| !t.whole) {
+                visit.went_on(before);
+            }
+            pulled
         }
         None => pulled.await,
     };
     match pulled {
-        Ok(()) => {}
+        Ok(turned) if turned.whole => {}
+        // Its places are free here. A conversation kept closed by it still
+        // lands without it once its hub fell a visit's time behind.
+        Ok(_) => {
+            let behind = |v: &Arc<Visit>| v.waited() >= v.pace.within();
+            let behind = closed && source.visit.as_ref().is_some_and(behind);
+            return Ok(Some(if behind {
+                Lack::There("a file takes its old server too long".into())
+            } else {
+                Lack::Turn
+            }));
+        }
         Err(PullError::Refused { code, .. }) if code == "NOT_FOUND" => {
             tracing::info!(
                 space = source.id,
@@ -4095,35 +4178,62 @@ async fn given_way(
 /// lacked, and one that moved what was sent just before it and found no
 /// room. Their old hub keeps them for a week after it learns of the move.
 /// Each space once an hour, by one process; where the old server was asked
-/// for too much for now, again once the others had their turn.
+/// for too much for now, again once the others had their turn. One whose file
+/// is still coming after its turn goes on after the others', claimed still.
 pub async fn fetch_lacking(app: &App) -> Result<(), ServerError> {
     let mut ids = app.media.hosted_lacking().await?;
-    for _ in 0..FETCH_ROUNDS {
-        let (mut later, mut wait) = (Vec::new(), LATER);
-        for id in ids {
-            if let Some(named) = fetch_hosted(app, id).await? {
-                later.push(id);
-                wait = wait.max(named.min(MAX_LATER));
+    let (mut going_on, mut later, mut wait) = (Vec::new(), Vec::new(), LATER);
+    let mut rounds = 0;
+    loop {
+        for id in std::mem::take(&mut ids) {
+            if !going_on.is_empty() {
+                sqlx::query("UPDATE spaces SET progress_at = now() WHERE id = ANY($1)")
+                    .bind(&going_on)
+                    .execute(&app.pool)
+                    .await?;
+            }
+            let claimed = going_on.contains(&id);
+            let again = fetch_hosted(app, id, claimed).await?;
+            going_on.retain(|held| *held != id);
+            match again {
+                Some(Again::AtOnce) => going_on.push(id),
+                Some(Again::After(named)) => {
+                    later.push(id);
+                    wait = wait.max(named.min(MAX_LATER));
+                }
+                None => {}
             }
         }
-        if later.is_empty() {
-            break;
+        // Each turn brought more of a file, so this ends.
+        if !going_on.is_empty() {
+            ids = going_on.clone();
+            continue;
+        }
+        rounds += 1;
+        if later.is_empty() || rounds == FETCH_ROUNDS {
+            return Ok(());
         }
         tokio::time::sleep(wait).await;
-        ids = later;
+        (ids, wait) = (std::mem::take(&mut later), LATER);
     }
-    Ok(())
 }
 
-/// [`fetch_lacking`] for space `id`; how long its old server wants to be
-/// left alone before it gives more, if it does.
-async fn fetch_hosted(app: &App, id: i64) -> Result<Option<Duration>, ServerError> {
+/// When [`fetch_lacking`] asks for a space again in this hour.
+enum Again {
+    AtOnce,
+    After(Duration),
+}
+
+/// [`fetch_lacking`] for space `id`, which this process claimed before where
+/// `ours` says so.
+async fn fetch_hosted(app: &App, id: i64, ours: bool) -> Result<Option<Again>, ServerError> {
     let claimed: Option<(String, i64)> = sqlx::query_as(
         "UPDATE spaces SET progress_at = now() WHERE id = $1 AND landed AND moved_from IS NOT NULL
-           AND (progress_at IS NULL OR progress_at < now() - interval '50 minutes')
+           AND ($2 OR progress_at IS NULL OR progress_at < now() - interval '50 minutes')
          RETURNING moved_from, moved_space",
     )
     .bind(id)
+    .bind(ours)
     .fetch_optional(&app.pool)
     .await?;
     let Some((from, space)) = claimed else {
@@ -4153,8 +4263,9 @@ async fn fetch_hosted(app: &App, id: i64) -> Result<Option<Duration>, ServerErro
                 .bind(id)
                 .execute(&app.pool)
                 .await?;
-            return Ok(Some(wait));
+            return Ok(Some(Again::After(wait)));
         }
+        Ok(Some(Lack::Turn)) | Err(Copying::Turn) => return Ok(Some(Again::AtOnce)),
         Ok(Some(why)) => {
             tracing::warn!(
                 ?why,

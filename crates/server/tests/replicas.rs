@@ -1871,6 +1871,114 @@ async fn a_silent_hub_is_given_up() {
     assert!(ranges[1..].iter().any(goes_on), "{ranges:?}");
 }
 
+/// A message carrying a file of `len` bytes, its id all `tag`, appears in
+/// `channel` of `space` on `server`; the file's bytes.
+async fn post_file(
+    server: &TestServer,
+    (space, channel): (u64, u64),
+    tag: u8,
+    len: usize,
+) -> Vec<u8> {
+    let bytes: Vec<u8> = (0..len).map(|n| (n % 251) as u8).collect();
+    let name = format!("{tag:02x}").repeat(16);
+    std::fs::write(server.app.config.media_dir.join(name), &bytes).unwrap();
+    // At once, so that no follower reads the message without its file.
+    let mut tx = server.pool.begin().await.unwrap();
+    let message: i64 = sqlx::query_scalar(
+        "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control)
+         VALUES ($1, $2, '\\x01', 1, '\\x02', 1700000000, false) RETURNING id",
+    )
+    .bind(space as i64)
+    .bind(channel as i64)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO blobs (id, space, channel, uploader, size, token_hash, token_expires,
+                            read_hash, complete, message, attached_at, created_at)
+         VALUES ($1, $2, $3, '\\x01', $4, '\\x00', 0, $5, true, $6, 1700000001, 1700000000)",
+    )
+    .bind([tag; 16].as_slice())
+    .bind(space as i64)
+    .bind(channel as i64)
+    .bind(len as i64)
+    .bind([tag; 32].as_slice())
+    .bind(message)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE media_usage SET bytes = bytes + $1")
+        .bind(len as i64)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    bytes
+}
+
+/// Whether `server` holds the whole file whose id is all `tag`.
+async fn holds(server: &TestServer, tag: u8) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM blobs WHERE id = $1 AND complete)")
+        .bind([tag; 16].as_slice())
+        .fetch_one(&server.pool)
+        .await
+        .unwrap()
+}
+
+/// Bob's copies of conversations on a and c are charged to him, and a file of
+/// one of them is fetched at a time: a's trickles, and c's doesn't wait for
+/// the whole of it.
+#[tokio::test]
+async fn a_hub_that_trickles_gives_its_place_to_others() {
+    let way = Recorder::start().await;
+    let all = servers_each(&[A, B, C], |i, _, c| {
+        c.recount_every = Duration::from_secs(1);
+        c.copy_file_turn = Duration::from_secs(2);
+        if i == 1 {
+            way.between(c, A);
+        }
+    })
+    .await;
+    let (a, b, c) = (&all[0], &all[1], &all[2]);
+    let on_a = conversation(a, pb::SpaceKind::Group).await;
+    let mut on_c = conversation(c, pb::SpaceKind::Group).await;
+    join_by_invite(
+        c,
+        &mut on_c.at_a_alice,
+        &on_c.alice,
+        &on_a.bob,
+        "bob@b.example",
+    )
+    .await;
+    let mut at_b_bob = at_home(b, &on_a.bob, "bob@b.example").await;
+    until_kept(&mut at_b_bob, A, on_a.space, &on_a.root).await;
+    until_kept(&mut at_b_bob, C, on_c.space, &on_c.root).await;
+
+    let slow = Arc::new(AtomicBool::new(true));
+    let still = slow.clone();
+    // Five seconds for whatever is left, however little that is.
+    way.meddle(move |path| {
+        (path.contains("/blobs/") && still.load(Ordering::SeqCst))
+            .then_some(Meant::Slowly(10, Duration::from_millis(500)))
+    });
+    let trickled = post_file(a, (on_a.space, on_a.channel), 7, 60_000).await;
+    until("a's file asked for", || async {
+        !way.ranges("/blobs/").is_empty()
+    })
+    .await;
+    post_file(c, (on_c.space, on_c.channel), 9, 1_000).await;
+    until("c's file", || holds(b, 9)).await;
+    assert!(!holds(b, 7).await, "c's file waited for the whole of a's");
+
+    slow.store(false, Ordering::SeqCst);
+    until("a's file", || holds(b, 7)).await;
+    assert_eq!(std::fs::read(file_of(b)).unwrap(), trickled);
+    // Each turn went on from the one before.
+    let ranges = way.ranges("/blobs/");
+    assert!(ranges.len() >= 2, "{ranges:?}");
+    assert!(ranges[1..].iter().all(goes_on), "{ranges:?}");
+}
+
 #[tokio::test]
 async fn a_hub_that_sends_more_than_it_listed_leaves_no_file() {
     let way = Recorder::start().await;

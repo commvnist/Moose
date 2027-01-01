@@ -1089,6 +1089,7 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
                 + match lack {
                     Some(Lack::There(_)) => every,
                     Some(Lack::Later(wait)) => wait.max(Duration::from_secs(1)).min(every),
+                    Some(Lack::Turn) => Duration::ZERO,
                     // Many take long to go through, even for nothing.
                     _ => FETCH_EVERY.min(every).max(began.elapsed() * 20),
                 };
@@ -1096,6 +1097,10 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
         Ok::<_, Copying>(())
     };
     let pulled = pulled.await;
+    // A file's turn ended: its places are free, and it goes on the next time.
+    if f.source.visit.as_ref().is_some_and(|v| v.went_on_here()) {
+        f.fetch_at = Instant::now();
+    }
     let read = pulled.is_ok();
     match pulled {
         Ok(()) => {
@@ -1103,6 +1108,7 @@ async fn step(app: &Arc<App>, landing: &Landing, mut f: Followed) -> Option<Foll
             f.retry_at = None;
         }
         Err(Copying::Stopped) => return None,
+        Err(Copying::Turn) => {}
         Err(Copying::TooLarge(reason)) => {
             tracing::warn!(
                 reason,
