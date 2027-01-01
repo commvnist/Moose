@@ -463,6 +463,9 @@ async function look(page: Page, name: string) {
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${name} at ${width}`).toBe(true);
   }
   await page.setViewportSize({ width: 1280, height: 720 });
+  // The list puts what is read back in its place before the next frame is painted. Until then,
+  // which a busy machine makes long, its rows lie where the new size alone puts them.
+  await settled(page);
 }
 
 const TAKES = { member: { id: "cc", name: "Cara" }, roles: [], place: null, permissions: 0, until: 0 };
