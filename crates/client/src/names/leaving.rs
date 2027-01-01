@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 
 use moose_core::community::Community;
+use moose_core::keys::PublicKey;
 use moose_core::names::{self, KeyId};
 use moose_core::permissions::Permissions;
 use moose_proto::v1::Signed;
@@ -32,7 +33,7 @@ const APART_SECONDS: u64 = 600;
 impl Names {
     /// Draws when to name a new key, if one is due that this app may name.
     pub(crate) fn plan_names_key(&mut self, host: &mut NamesHost<'_>) {
-        self.look_for_names_key(host);
+        self.look_for_names_key(&host.view().around());
         let c = host.community();
         if !c.is_some_and(|c| c.names_key_due || self.names_keys_parted(&host.view(), c)) {
             self.names_key_put_off_by.clear();
@@ -95,7 +96,7 @@ impl Names {
         let Some(newest) = c.names_key_newest.filter(|_| roots.len() > 1) else {
             return false;
         };
-        if self.names_keys.get(&newest).is_some() || self.newest_never_came(view) {
+        if self.names_keys.get(&newest).is_some() || self.newest_never_came(&view.around()) {
             return true;
         }
         let mut linked: BTreeSet<KeyId> = [newest].into();
@@ -126,7 +127,7 @@ impl Names {
     }
 
     pub(crate) fn names_key_due_tick(&mut self, host: &mut NamesHost<'_>) {
-        if self.names_key_due_at.is_none() && self.newest_never_came(&host.view()) {
+        if self.names_key_due_at.is_none() && self.newest_never_came(&host.view().around()) {
             self.plan_names_key(host);
         }
         if !self
@@ -161,9 +162,9 @@ impl Names {
 
     /// Whether `change` is one `names_key_due_tick` made: the only
     /// one queued with its name sealed.
-    pub(crate) fn renews_names_key(&self, view: &NamesView<'_>, change: &Change) -> bool {
+    pub(crate) fn renews_names_key(&self, me: PublicKey, change: &Change) -> bool {
         matches!(change, Change::SetNickname(n)
-            if n.member == view.identity().as_bytes() && !n.sealed_nickname.is_empty())
+            if n.member == me.as_bytes() && !n.sealed_nickname.is_empty())
     }
 
     /// The change that names a key on top of `c` and shows nobody another

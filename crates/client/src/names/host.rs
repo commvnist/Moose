@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, VecDeque};
 
 use moose_core::community::Community;
 use moose_core::keys::PublicKey;
-use moose_proto::v1::{Signed, community_entry::Change};
+use moose_proto::v1::Signed;
 
 use super::{Around, Names};
 use crate::requests::unanswered::Asked;
-use crate::{Channel, Engine, Event, Id, Keep, Keys, Pending, Slot};
+use crate::{Channel, Engine, Id, Keep, Keys, Slot};
 
 /// Engine's synchronous inputs and effects for the names state: names keys
 /// held, made and told, the leaving schedule, lost-key state, member profiles
@@ -44,16 +44,8 @@ impl<'a> NamesHost<'a> {
         self.engine.out.clock.now_ms
     }
 
-    pub(super) fn clock_ms(&self) -> u64 {
-        self.engine.clock_ms()
-    }
-
     pub(super) fn identity(&self) -> PublicKey {
         self.engine.identity()
-    }
-
-    pub(super) fn device_key(&self) -> PublicKey {
-        self.engine.device.device_key()
     }
 
     pub(super) fn keys(&self) -> &Keys {
@@ -90,20 +82,12 @@ impl<'a> NamesHost<'a> {
         self.engine.is_reading()
     }
 
-    pub(super) fn fetching_entries(&self) -> bool {
-        self.engine.fetching_entries()
-    }
-
     pub(super) fn submitting(&self) -> bool {
         self.engine.submitting()
     }
 
     pub(super) fn appears_offline(&self) -> Option<bool> {
         self.engine.appears_offline()
-    }
-
-    pub(super) fn text_channel_ids(&self) -> Vec<Id> {
-        self.engine.text_channel_ids()
     }
 
     pub(super) fn slot_of(&self, channel: Id) -> Option<Id> {
@@ -126,24 +110,8 @@ impl<'a> NamesHost<'a> {
         self.engine.changes_mut()
     }
 
-    pub(super) fn retried(&self) -> bool {
-        self.engine.retried()
-    }
-
-    pub(super) fn set_retried(&mut self, retried: bool) {
-        self.engine.set_retried(retried);
-    }
-
-    pub(super) fn event(&mut self, event: Event) {
-        self.engine.out.tell(event);
-    }
-
     pub(super) fn keep(&mut self, what: Keep) {
         self.engine.keep(what);
-    }
-
-    pub(super) fn fail(&mut self, channel: Option<Id>, message: impl Into<String>) {
-        self.engine.fail(channel, message);
     }
 
     pub(super) fn reopen_statuses(&mut self) {
@@ -158,47 +126,8 @@ impl<'a> NamesHost<'a> {
         self.with_state(state, |engine| engine.submit_next());
     }
 
-    pub(super) fn pump(&mut self, state: &mut Names) {
-        self.with_state(state, |engine| engine.pump());
-    }
-
-    pub(super) fn fetch_entries(&mut self, state: &mut Names) {
-        self.with_state(state, |engine| engine.fetch_entries());
-    }
-
-    pub(super) fn set_time(&mut self, state: &mut Names, now_ms: u64) {
-        self.with_state(state, |engine| engine.set_time(now_ms));
-    }
-
     pub(super) fn sync_slot(&mut self, state: &mut Names, slot: Id) {
         self.with_state(state, |engine| engine.sync_slot(slot));
-    }
-
-    pub(super) fn queue_change(
-        &mut self,
-        state: &mut Names,
-        change: Change,
-        of: Option<[u8; 16]>,
-        now_ms: u64,
-        anew: bool,
-    ) -> bool {
-        self.with_state(state, |engine| {
-            engine.queue_change(change, of, now_ms, anew)
-        })
-    }
-
-    pub(super) fn ask_for_keyring(
-        &mut self,
-        state: &mut Names,
-        channel: Id,
-        below: Option<u64>,
-        epochs: &[u64],
-        not_from: &[PublicKey],
-        for_names: bool,
-    ) {
-        self.with_state(state, |engine| {
-            engine.ask_for_keyring(channel, below, epochs, not_from, for_names);
-        });
     }
 }
 
@@ -207,7 +136,7 @@ impl<'a> NamesHost<'a> {
 pub(crate) struct NamesView<'a>(&'a Engine);
 
 impl<'a> NamesView<'a> {
-    pub(super) fn new(engine: &'a Engine) -> Self {
+    pub(crate) fn new(engine: &'a Engine) -> Self {
         Self(engine)
     }
 
@@ -224,16 +153,8 @@ impl<'a> NamesView<'a> {
         self.0.out.clock.now_ms
     }
 
-    pub(super) fn clock_ms(&self) -> u64 {
-        self.0.clock_ms()
-    }
-
     pub(super) fn identity(&self) -> PublicKey {
         self.0.identity()
-    }
-
-    pub(super) fn device_key(&self) -> PublicKey {
-        self.0.device.device_key()
     }
 
     pub(super) fn keys(&self) -> &Keys {
@@ -252,10 +173,6 @@ impl<'a> NamesView<'a> {
         &self.0.groups.slots
     }
 
-    pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.messages.channels
-    }
-
     pub(super) fn signed_in(&self) -> bool {
         self.0.signed_in()
     }
@@ -272,24 +189,8 @@ impl<'a> NamesView<'a> {
         self.0.fetching_entries()
     }
 
-    pub(super) fn giving_back(&self) -> bool {
-        self.0.giving_back()
-    }
-
     pub(super) fn log_differs(&self) -> bool {
         self.0.log_differs()
-    }
-
-    pub(super) fn lost_branch_empty(&self) -> bool {
-        self.0.lost_branch_empty()
-    }
-
-    pub(super) fn offered_branch_empty(&self) -> bool {
-        self.0.offered_branch_empty()
-    }
-
-    pub(super) fn heads_settled(&self) -> bool {
-        self.0.heads_settled()
     }
 
     pub(super) fn submitting(&self) -> bool {
@@ -320,27 +221,11 @@ impl<'a> NamesView<'a> {
         self.0.lead(slot)
     }
 
-    pub(super) fn reads_history(&self, channel: Id) -> bool {
-        self.0.reads_history(channel)
-    }
-
-    pub(super) fn may_send(&self, channel: Id) -> bool {
-        self.0.may_send(channel)
-    }
-
     pub(super) fn may_commit(&self, slot: Id) -> bool {
         self.0.may_commit(slot)
     }
 
     pub(super) fn changes(&self) -> &VecDeque<Asked> {
         self.0.changes()
-    }
-
-    pub(super) fn submitted(&self) -> Option<&Asked> {
-        self.0.submitted()
-    }
-
-    pub(super) fn pending_request(&self, such: impl Fn(&Pending) -> bool) -> bool {
-        self.0.pending_requests().any(such)
     }
 }

@@ -5,15 +5,15 @@
 //! name a new key on top of none, and write the names again under it:
 //!
 //! - by any change that writes a name, where nobody is left who could hold
-//!   the older one and send it ([`Engine::names_lost`]);
-//! - by saying so, whoever else is there ([`Engine::change_anew`]).
+//!   the older one and send it ([`crate::Engine::names_lost`]);
+//! - by saying so, whoever else is there ([`crate::Engine::change_anew`]).
 //!
 //! Any other member who may change their own nickname may do so too, once
 //! three days went by in which no message brought a key
-//! ([`Engine::name_anew`]): so a group whose key nobody holds, or a
+//! ([`crate::Engine::name_anew`]): so a group whose key nobody holds, or a
 //! conversation of two, gets its names back. The entry writes that member's
 //! nickname again, which every release follows, and everyone is shown who
-//! named the key ([`Engine::named_anew`]).
+//! named the key ([`crate::Engine::named_anew`]).
 //!
 //! The first is taken as sure only where the log, which its members signed,
 //! has this account as its only member, with this device alone, and each
@@ -26,7 +26,7 @@
 //!
 //! A member may name a key and tell nobody. The log's newest is then one no
 //! device ever gets, and after a while each goes on as if it weren't there:
-//! [`Engine::newest_never_came`].
+//! `newest_never_came`.
 
 use moose_core::community::Community;
 use moose_core::identity::{self, Document};
@@ -36,11 +36,11 @@ use moose_core::permissions::Permissions;
 use moose_proto::v1 as pb;
 use moose_proto::v1::community_entry::Change;
 
-use super::Names;
-use super::host::{NamesHost, NamesView};
 use super::telling::TELL_EVERY_MS;
+use super::{Around, Names, Standing, ToSubmit};
+use crate::out::Out;
 use crate::random_below;
-use crate::{CarriedNamesKeys, Id, Keep, Pending};
+use crate::{CarriedNamesKeys, Id, Keep};
 
 /// How long a member who manages nothing waits for a message from someone
 /// who can read the names: over a weekend. Naming anew takes nothing from
@@ -126,6 +126,21 @@ impl NamesAsk {
     }
 }
 
+/// The request for the newest names key that the engine is to make.
+#[must_use = "the request has to be made"]
+pub(crate) struct Ask {
+    pub(crate) channel: Id,
+    /// Whose answer it doesn't wait for.
+    pub(crate) not_from: Option<PublicKey>,
+}
+
+/// What is left to the engine after a refused naming.
+#[must_use = "the log is to be read, or the next change sent"]
+pub(crate) enum Refused {
+    Fetch,
+    SubmitNext,
+}
+
 const OR_ANEW: &str = "The names here can't be read on this device. A message from someone who can read them brings them back, or you can name everything anew.";
 const NOT_YET: &str = "The names here can't be read on this device yet. Try again once it is connected and has read the newest messages.";
 /// Said once such an entry was refused twice.
@@ -136,46 +151,39 @@ impl Names {
     /// Whether names here can't be opened any more by anyone, and this
     /// person may write them again: true until this device holds every names
     /// key the log names, or someone else comes.
-    pub(crate) fn names_lost(&self, view: &NamesView<'_>) -> bool {
-        let Some(c) = view.community() else {
+    pub(crate) fn names_lost(&self, around: &Around<'_>, standing: Standing) -> bool {
+        let Some(c) = around.community() else {
             return false;
         };
-        let lacks = |id| self.names_keys.get(id).is_none();
-        c.names_ids.iter().any(lacks) && self.manages(view, c) && self.is_alone(view, c)
+        self.lacks_any(c) && Self::manages(around.me(), c) && Self::is_alone(around, c, standing)
     }
 
     /// Whether `change_anew` would name a new key: this device
     /// holds none that the log names, though it is in step and has read the
     /// newest messages, and its member manages the community. Someone else
     /// may hold one.
-    pub(crate) fn may_name_anew(&self, view: &NamesView<'_>) -> bool {
-        let Some(c) = view.community() else {
+    pub(crate) fn may_name_anew(&self, around: &Around<'_>, standing: Standing) -> bool {
+        let Some(c) = around.community() else {
             return false;
         };
         c.names_key_newest.is_some()
             && self.names_keys.roots().is_empty()
-            && self.manages(view, c)
-            && self.has_read_all(view)
-    }
-
-    /// Whether this device is in step and has read the newest messages.
-    fn has_read_all(&self, view: &NamesView<'_>) -> bool {
-        let channels = view.text_channel_ids();
-        self.log_is_settled(view) && channels.iter().all(|&ch| self.has_read(view, ch))
+            && Self::manages(around.me(), c)
+            && standing.read_all
     }
 
     /// From when on this member may name the names anew though they manage
     /// nothing here (`name_anew`), Unix ms: nobody who can read
     /// them came in all that time, nor did anyone name a key, who tells it.
     /// None where they never may, or needn't.
-    pub(crate) fn may_name_anew_at(&self, view: &NamesView<'_>) -> Option<u64> {
-        let c = view.community()?;
+    pub(crate) fn may_name_anew_at(&self, around: &Around<'_>, standing: Standing) -> Option<u64> {
+        let c = around.community()?;
         let may = c.names_key_newest.is_some()
             && self.names_keys.roots().is_empty()
-            && !self.manages(view, c)
-            && c.base_permissions(&view.identity())
+            && !Self::manages(around.me(), c)
+            && c.base_permissions(&around.me())
                 .contains(Permissions::CHANGE_NICKNAME)
-            && self.has_read_all(view);
+            && standing.read_all;
         let since = self.names_lacked_since.filter(|_| may)?;
         let due = since.saturating_add(NAMED_ANEW_AFTER_MS);
         // One named before that never came. The first named about then may
@@ -187,15 +195,20 @@ impl Names {
     }
 
     /// Notes from when on this device lacks every key of the names here.
-    pub(crate) fn note_names_lacked(&mut self, host: &mut NamesHost<'_>) {
+    pub(crate) fn note_names_lacked(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        standing: Standing,
+    ) {
         let named = |c: &Community| c.names_key_newest.is_some();
-        let lacks = host.member()
+        let lacks = around.session.member()
             && self.names_keys.roots().is_empty()
-            && host.community().is_some_and(named);
+            && around.community().is_some_and(named);
         if lacks && self.names_lacked_since.is_none() {
-            if self.has_read_all(&host.view()) {
-                self.names_lacked_since = Some(host.clock_ms());
-                host.keep(Keep::Soon);
+            if standing.read_all {
+                self.names_lacked_since = Some(around.clock.given_ms());
+                out.keep(Keep::Soon);
             }
         } else if !lacks {
             self.names_lacked_since = None;
@@ -205,12 +218,12 @@ impl Names {
     /// Plans to ask for the newest names key where this device lacks it:
     /// whoever let it in may have lacked it too, or have an app of 0.10.0,
     /// which tells it in messages alone.
-    pub(crate) fn plan_names_ask(&mut self, host: &mut NamesHost<'_>) {
-        let Some(id) = self.newest_names_key_lacked(&host.view()) else {
+    pub(crate) fn plan_names_ask(&mut self, around: &Around<'_>) {
+        let Some(id) = self.newest_names_key_lacked(around) else {
             self.names_ask = None;
             return;
         };
-        if !host.signed_in() || !host.member() {
+        if !around.session.signed_in() || !around.session.member() {
             return;
         }
         let blank = self.names_keys.roots().is_empty();
@@ -218,22 +231,21 @@ impl Names {
         if self.names_ask.as_ref().is_some_and(same) {
             return;
         }
-        let now = host.now_ms();
+        let now = around.clock.now_ms;
         let (from, apart) = if blank {
             (now, NAMES_ASK_APART_MS.0)
         } else {
-            let c = host.community();
+            let c = around.community();
             let step = c.and_then(|c| c.names_steps.get(&names::check_of(&id)));
             let named = step.map_or(0, |s| s.at);
-            let me = c.and_then(|c| c.members.get(&host.identity()));
+            let me = c.and_then(|c| c.members.get(&around.me()));
             if me.is_some_and(|m| m.joined_at > named) {
                 // It came with the welcome, or whoever let them in lacked it.
                 (now, NAMES_ASK_APART_MS.0)
             } else {
-                let named = host
-                    .with_state(self, |engine| {
-                        engine.waits_until(named.saturating_mul(1000))
-                    })
+                let named = around
+                    .clock
+                    .waits_until(named.saturating_mul(1000))
                     .min(now);
                 (now.max(named + NAMES_TOLD_MS), NAMES_ASK_APART_MS.1)
             }
@@ -248,12 +260,12 @@ impl Names {
     }
 
     /// Whether the log's newest names key is here, with since when it isn't.
-    pub(crate) fn look_for_names_key(&mut self, host: &mut NamesHost<'_>) {
-        let (now, held) = (host.now_ms(), &self.names_keys);
+    pub(crate) fn look_for_names_key(&mut self, around: &Around<'_>) {
+        let (now, held) = (around.clock.now_ms, &self.names_keys);
         self.names_waited.retain(|id, since| {
             held.get(id).is_none() && now < *since + KEY_WAIT_MS + KEPT_KEY_COUNTS_MS
         });
-        let Some(id) = self.newest_names_key_lacked(&host.view()) else {
+        let Some(id) = self.newest_names_key_lacked(around) else {
             self.newest_missing = None;
             return;
         };
@@ -265,17 +277,17 @@ impl Names {
         // before may be who it was named for; but no longer for one of a
         // member who names one after another and tells nobody.
         let before = self.newest_missing.take();
-        let before = before.filter(|_| self.is_of_who_keeps_keys(&host.view(), &id));
+        let before = before.filter(|_| self.is_of_who_keeps_keys(around, &id));
         let since = before.map_or(now, |m| m.since);
         self.newest_missing = Some(Missing { id, since });
     }
 
     /// Whether the log's newest names key is one this device lacks and need
     /// not expect any more: what its entry says it opens may be made up.
-    pub(crate) fn newest_never_came(&self, view: &NamesView<'_>) -> bool {
-        self.newest_missing
-            .as_ref()
-            .is_some_and(|m| view.now_ms() >= m.until() || self.is_of_who_keeps_keys(view, &m.id))
+    pub(crate) fn newest_never_came(&self, around: &Around<'_>) -> bool {
+        self.newest_missing.as_ref().is_some_and(|m| {
+            around.clock.now_ms >= m.until() || self.is_of_who_keeps_keys(around, &m.id)
+        })
     }
 
     /// A connection is there again: only then does the wait for a names key
@@ -295,12 +307,12 @@ impl Names {
     /// Whether the member who named `id` named another that never came here,
     /// though this device waited for it for as long as one has to come. Two
     /// named while it was away say nothing.
-    fn is_of_who_keeps_keys(&self, view: &NamesView<'_>, id: &KeyId) -> bool {
-        let Some(c) = view.community() else {
+    fn is_of_who_keeps_keys(&self, around: &Around<'_>, id: &KeyId) -> bool {
+        let Some(c) = around.community() else {
             return false;
         };
         let by = |id: &KeyId| c.names_steps.get(&names::check_of(id)).map(|s| s.by);
-        let (Some(member), now) = (by(id), view.now_ms()) else {
+        let (Some(member), now) = (by(id), around.clock.now_ms) else {
             return false;
         };
         self.names_waited.iter().any(|(waited, since)| {
@@ -312,25 +324,25 @@ impl Names {
         })
     }
 
-    fn newest_names_key_lacked(&self, view: &NamesView<'_>) -> Option<KeyId> {
-        let newest = view.community()?.names_key_newest?;
+    fn newest_names_key_lacked(&self, around: &Around<'_>) -> Option<KeyId> {
+        let newest = around.community()?.names_key_newest?;
         self.names_keys.get(&newest).is_none().then_some(newest)
     }
 
-    /// Asks for the newest names key once it is time. It asks as for older
-    /// keys of a channel, as every message carries the names keys, so the
-    /// answer does.
-    pub(crate) fn ask_for_names(&mut self, host: &mut NamesHost<'_>) {
-        self.plan_names_ask(host);
-        let now = host.now_ms();
-        let due = |a: &&mut NamesAsk| a.wakeup().is_some_and(|at| now >= at);
-        if self.names_ask.as_mut().filter(due).is_none() {
-            return;
-        }
-        let may =
-            host.signed_in() && host.member() && !host.is_reading() && !host.fetching_entries();
-        let mut channels = host.text_channel_ids().into_iter();
-        let channel = channels.find(|&ch| may && self.may_answer(&host.view(), ch));
+    /// Whether the time to ask for the newest names key has come.
+    pub(crate) fn names_ask_due(&self, now: u64) -> bool {
+        let due = |a: &&NamesAsk| a.wakeup().is_some_and(|at| now >= at);
+        self.names_ask.as_ref().filter(due).is_some()
+    }
+
+    /// The ask that is due is made in `channel`, which has somebody who can
+    /// answer, or put off a little where none has.
+    pub(crate) fn asks_in(
+        &mut self,
+        channel: Option<Id>,
+        device: PublicKey,
+        now: u64,
+    ) -> Option<Ask> {
         let first = self
             .names_ask
             .as_ref()
@@ -339,16 +351,15 @@ impl Names {
             if let Some(ask) = &mut self.names_ask {
                 ask.at = now + NAMES_ASK_AFTER_MS;
             }
-            return;
+            return None;
         };
         // One that names somebody is answered by others too, should whoever
         // takes it on lack the key; this device's own is no member's.
-        let me = host.device_key();
-        let not_from: &[PublicKey] = if first { &[] } else { &[me] };
+        let not_from = (!first).then_some(device);
         if let Some(ask) = &mut self.names_ask {
             ask.was_asked(now);
         }
-        host.ask_for_keyring(self, channel, None, &[], not_from, true);
+        Some(Ask { channel, not_from })
     }
 
     /// Another device asks for the newest names key by a message that carried
@@ -360,16 +371,15 @@ impl Names {
     /// than the other's do. Else each member would, every time one asks.
     pub(crate) fn leaves_names_ask(
         &mut self,
-        host: &mut NamesHost<'_>,
+        around: &Around<'_>,
         held: &CarriedNamesKeys,
         just_now: bool,
     ) -> bool {
-        self.look_for_names_key(host);
+        self.look_for_names_key(around);
         let lacks = self.newest_missing.is_some();
-        let has_more =
-            self.newest_never_came(&host.view()) && self.opens_more_than(&host.view(), held);
-        self.plan_names_ask(host);
-        let now = host.now_ms();
+        let has_more = self.newest_never_came(around) && self.opens_more_than(around, held);
+        self.plan_names_ask(around);
+        let now = around.clock.now_ms;
         if let Some(ask) = self.names_ask.as_mut().filter(|_| just_now) {
             ask.heard_asking(held.from, now);
         }
@@ -378,86 +388,89 @@ impl Names {
 
     /// Whether an answer of this device's would carry a names key that those
     /// of `held` don't open.
-    fn opens_more_than(&self, view: &NamesView<'_>, held: &CarriedNamesKeys) -> bool {
-        let Some(c) = view.community() else {
+    fn opens_more_than(&self, around: &Around<'_>, held: &CarriedNamesKeys) -> bool {
+        let Some(c) = around.community() else {
             return false;
         };
         let theirs = NamesKeys::of(c, [held.first, held.newest].into_iter().flatten());
-        let carried = [self.first_names_key(view), self.newest_names_key_held(view)];
+        let carried = [
+            self.first_names_key(Some(c)),
+            self.newest_names_key_held(Some(c)),
+        ];
         carried.into_iter().flatten().any(|key| !theirs.holds(&key))
-    }
-
-    /// Whether another device in `channel`'s group could answer this one.
-    fn may_answer(&self, view: &NamesView<'_>, channel: Id) -> bool {
-        let group = view
-            .slot_of(channel)
-            .and_then(|slot| view.slots().get(&slot));
-        let others = (group.and_then(|s| s.group.as_ref()))
-            .is_some_and(|g| g.members().len() > 1 && g.channel_epoch(channel).is_some());
-        others && view.reads_history(channel) && view.may_send(channel)
     }
 
     /// Names a new key for the names here, by a change this member may make
     /// already and that changes nothing else, so that new names can be read
-    /// and written again. False, changing nothing, before
+    /// and written again. Nothing is queued before
     /// `may_name_anew_at`.
-    pub(crate) fn name_anew(&mut self, host: &mut NamesHost<'_>, now_ms: u64) -> bool {
-        host.set_time(self, now_ms);
+    pub(crate) fn name_anew(
+        &mut self,
+        around: &Around<'_>,
+        out: &mut Out,
+        standing: Standing,
+        now_ms: u64,
+    ) -> ToSubmit {
         if self
-            .may_name_anew_at(&host.view())
+            .may_name_anew_at(around, standing)
             .is_none_or(|at| now_ms < at)
         {
-            return false;
+            return ToSubmit::Nothing;
         }
-        let change = host
+        let change = around
             .community()
-            .and_then(|c| self.nickname_anew(&host.view(), c));
-        let Some(change) = change.filter(|_| !self.names_go_anew(&host.view())) else {
-            return false;
+            .and_then(|c| self.nickname_anew(around, standing, c));
+        let Some(change) = change.filter(|_| !self.names_go_anew(around, out)) else {
+            return ToSubmit::Nothing;
         };
-        host.changes_mut().push_back(change.into());
-        host.submit_next(self);
-        host.pump(self);
-        true
+        out.requests.changes_mut().push_back(change.into());
+        ToSubmit::Change
     }
 
     /// The server refused such an entry, or another came first: the same
     /// goes once more where it still may, and then its member is told.
-    pub(crate) fn not_named_anew(&mut self, host: &mut NamesHost<'_>, stale: bool) {
-        if stale && !host.retried() {
-            host.set_retried(true);
-            let me = host.identity().to_vec();
+    pub(crate) fn not_named_anew(me: PublicKey, out: &mut Out, stale: bool) -> Refused {
+        if stale && !out.requests.retried() {
+            out.requests.set_retried(true);
             let again = Change::SetNickname(pb::SetNickname {
-                member: me,
+                member: me.to_vec(),
                 nickname: names::PLACEHOLDER.to_owned(),
                 sealed_nickname: vec![0],
             });
             // Written as the log has it by then (`nickname_anew`).
-            host.changes_mut().push_front(again.into());
-            host.fetch_entries(self);
-            return;
+            out.requests.changes_mut().push_front(again.into());
+            return Refused::Fetch;
         }
-        host.set_retried(false);
-        host.fail(None, NOT_NAMED);
-        host.submit_next(self);
+        out.requests.set_retried(false);
+        out.fail(None, NOT_NAMED);
+        Refused::SubmitNext
     }
 
     /// Whether such a change is on its way.
-    fn names_go_anew(&self, view: &NamesView<'_>) -> bool {
-        let waiting = view.changes().iter().chain(view.submitted());
+    fn names_go_anew(&self, around: &Around<'_>, out: &Out) -> bool {
+        let waiting = out
+            .requests
+            .changes()
+            .iter()
+            .chain(out.requests.submitted());
         waiting
             .into_iter()
-            .any(|a| self.renews_names_key(view, &a.change))
+            .any(|a| self.renews_names_key(around.me(), &a.change))
     }
 
     /// This member's own nickname written again, for the entry that names a
     /// key on top of none and shows nobody another name: sealed as it is, or
     /// as `[0]`, to be sealed under that key. None once that isn't theirs to
     /// do.
-    pub(crate) fn nickname_anew(&self, view: &NamesView<'_>, c: &Community) -> Option<Change> {
-        self.may_name_anew_at(view)
-            .filter(|&at| view.clock_ms() >= at)?;
-        let me = view.identity();
+    pub(crate) fn nickname_anew(
+        &self,
+        around: &Around<'_>,
+        standing: Standing,
+        c: &Community,
+    ) -> Option<Change> {
+        self.may_name_anew_at(around, standing)
+            .filter(|&at| around.clock.given_ms() >= at)?;
+        let me = around.me();
         let member = c.members.get(&me)?;
         let sealed_nickname = match member.sealed_nickname.as_slice() {
             [] => vec![0],
@@ -472,8 +485,8 @@ impl Names {
 
     /// Who last named a names key that opens none of those before it, and
     /// when, Unix seconds: older names stay closed to whoever lacks theirs.
-    pub(crate) fn named_anew(&self, view: &NamesView<'_>) -> Option<(PublicKey, u64)> {
-        let c = view.community()?;
+    pub(crate) fn named_anew(&self, c: Option<&Community>) -> Option<(PublicKey, u64)> {
+        let c = c?;
         let first = c.names_ids.first();
         let anew = c.names_steps.values();
         let anew = anew.filter(|s| s.older.is_empty() && first != Some(&s.id));
@@ -481,113 +494,45 @@ impl Names {
         Some((last.by, last.at))
     }
 
-    /// As `change`, by someone who said that names are to be
-    /// written anew though others may still open those there are: where this
-    /// device holds no names key (`may_name_anew`), a change that
-    /// writes a name names one. Where it holds one by the time the change
-    /// goes out, that seals the name as ever.
-    pub(crate) fn change_anew(
-        &mut self,
-        host: &mut NamesHost<'_>,
-        change: Change,
-        now_ms: u64,
-    ) -> bool {
-        host.queue_change(self, change, None, now_ms, true)
-    }
-
     /// Whether `change` may name a key on top of none.
-    pub(crate) fn may_start_over(&self, view: &NamesView<'_>, change: &Change) -> bool {
-        self.names_lost(view) || (self.anew.contains(change) && self.may_name_anew(view))
+    pub(crate) fn may_start_over(
+        &self,
+        around: &Around<'_>,
+        standing: Standing,
+        change: &Change,
+    ) -> bool {
+        self.names_lost(around, standing)
+            || (self.anew.contains(change) && self.may_name_anew(around, standing))
     }
 
     /// Why a change that writes a name is refused where this device holds no
     /// names key, and what helps.
-    pub(crate) fn no_names_key(&self, view: &NamesView<'_>) -> &'static str {
-        let manages = view.community().is_some_and(|c| self.manages(view, c));
-        match (manages, self.may_name_anew(view)) {
+    pub(crate) fn no_names_key(&self, around: &Around<'_>, standing: Standing) -> &'static str {
+        let manages = around
+            .community()
+            .is_some_and(|c| Self::manages(around.me(), c));
+        match (manages, self.may_name_anew(around, standing)) {
             (_, true) => OR_ANEW,
             (true, false) => NOT_YET,
             (false, false) => BY_MESSAGE,
         }
     }
 
-    fn manages(&self, view: &NamesView<'_>, c: &Community) -> bool {
-        let me = view.identity();
+    pub(super) fn manages(me: PublicKey, c: &Community) -> bool {
         c.kind == pb::SpaceKind::Community
             && c.is_member(&me)
             && c.base_permissions(&me).contains(Permissions::MANAGE_SERVER)
     }
 
-    fn is_alone(&self, view: &NamesView<'_>, c: &Community) -> bool {
-        let me = view.identity();
+    /// Whether this account is the only member, with this device alone, and
+    /// the engine found the same of every text channel's group.
+    fn is_alone(around: &Around<'_>, c: &Community, standing: Standing) -> bool {
+        let me = around.me();
         let log = c.members.keys().eq([&me])
-            && c.members[&me]
-                .identity
-                .document()
-                .is_only(view.device_key());
+            && c.members[&me].identity.document().is_only(around.device());
         // One listed since, which the log doesn't hold yet, counts too.
-        let own = identity::verify_document(&view.keys().document);
-        log && own.is_ok_and(|d| d.is_only(view.device_key()))
-            && self.log_is_settled(view)
-            && crate::names::telling::text_channels(c).all(|ch| self.reads_alone(view, ch))
-    }
-
-    /// Nothing says that this device's log is behind, or another than the
-    /// one others follow.
-    fn log_is_settled(&self, view: &NamesView<'_>) -> bool {
-        view.signed_in()
-            && view.member()
-            && !view.is_reading()
-            && !view.fetching_entries()
-            && !view.giving_back()
-            && !view.log_differs()
-            && view.lost_branch_empty()
-            && view.offered_branch_empty()
-            && view.heads_settled()
-    }
-
-    /// Whether this device has read what was last written in `channel`.
-    fn has_read(&self, view: &NamesView<'_>, channel: Id) -> bool {
-        let slot = view
-            .slot_of(channel)
-            .and_then(|slot| view.slots().get(&slot));
-        let (Some(s), Some(ch)) = (slot, view.channels().get(&channel)) else {
-            return false;
-        };
-        s.group.as_ref().is_some_and(|g| g.is_active())
-            && !s.unordered
-            && s.beyond.is_none()
-            && ch.ready
-            && ch.newest_read
-            && ch.early.is_empty()
-            && !self.asked(
-                view,
-                |p| matches!(p, Pending::ControlRows { channel: of } if *of == channel),
-            )
-    }
-
-    /// Whether, besides, the group that carries `channel` holds this device
-    /// alone.
-    fn reads_alone(&self, view: &NamesView<'_>, channel: Id) -> bool {
-        let Some(slot) = view.slot_of(channel) else {
-            return false;
-        };
-        let group = view.slots().get(&slot).and_then(|s| s.group.as_ref());
-        self.has_read(view, channel)
-            && group.is_some_and(|g| {
-                g.members() == [(view.identity(), view.device_key())]
-                    && g.head()
-                        .is_some_and(|h| h.sequence >= view.slot_newest(slot))
-            })
-            && !self.asked(view, |p| {
-                // An answer about segments may have commits waiting for it.
-                matches!(p, Pending::Commits { slot: of, .. } | Pending::Segments { slot: of, .. } if *of == slot)
-            })
-    }
-
-    /// Whether the server still owes an answer to such a request.
-    fn asked(&self, view: &NamesView<'_>, such: impl Fn(&Pending) -> bool) -> bool {
-        view.pending_request(such)
+        let own = identity::verify_document(around.document);
+        log && own.is_ok_and(|d| d.is_only(around.device())) && standing.alone
     }
 }
 

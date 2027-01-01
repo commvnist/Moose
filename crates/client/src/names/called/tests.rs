@@ -1,11 +1,16 @@
 use moose_core::community::{invite_code_hash, sign_card};
 use moose_core::identity::{DocumentContent, RecoveryKey, sign_document, sign_rotation};
 use moose_core::keys::SigningKey;
+use moose_e2ee::encryption::{GroupMode, ReaderTracker};
 
 use super::*;
 use crate::divergence::taken_over::GONE;
+use crate::history::Replay;
+use crate::layout::{Layout, Seen};
 use crate::names::behind::tests::{binds, people, reads, says_as, shown};
 use crate::names::names_keys::Read;
+use crate::out::Clock;
+use crate::session::Session;
 
 /// Whoever `key` is, as they sign it: any name goes, also under a member key.
 fn document(key: &SigningKey, name: &str, address: &str, version: u64) -> Signed {
@@ -257,10 +262,26 @@ fn the_name_and_nickname_the_log_last_gave_stay_with_whoever_left() {
 fn what_a_member_is_called_takes_only_the_log_and_who_is_here() {
     let built = moose_core::community::benchmark_log(3, 10).unwrap();
     let names = Names::default();
+    let replay = Replay {
+        log: built.log.clone(),
+        community: Some(built.state.clone()),
+        tracker: ReaderTracker::with_history(),
+        log_moved: false,
+    };
+    let layout = Layout::new(GroupMode::PerChannel);
+    let session = Session::default();
+    let document = Signed::default();
     let around = Around {
-        me: built.newcomer.public(),
-        community: Some(&built.state),
-        log: &built.log,
+        document: &document,
+        session: &session,
+        seen: Seen {
+            layout: &layout,
+            replay: &replay,
+            me: built.newcomer.public(),
+            device: built.newcomer.public(),
+            now: 0,
+        },
+        clock: Clock::default(),
     };
     let owner = built.owner.public();
     let here = &built.state.members[&owner];

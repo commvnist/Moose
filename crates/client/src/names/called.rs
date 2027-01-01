@@ -178,7 +178,7 @@ impl Names {
     /// What `member` is called, wherever they are: here, gone, or under another
     /// key since.
     pub(crate) fn called(&self, around: &Around<'_>, member: &PublicKey) -> Called {
-        self.called_in(around, around.community, member)
+        self.called_in(around, around.community(), member)
     }
 
     /// The same, by the record `c` of who is here.
@@ -223,7 +223,7 @@ impl Names {
     /// Whether `member` is a key made for this community, whose name is in what
     /// they wrote and not in the log. So is one that only what they wrote shows.
     pub(crate) fn is_member_key(&self, around: &Around<'_>, member: &PublicKey) -> bool {
-        let c = around.community;
+        let c = around.community();
         let here = c.and_then(|c| c.members.get(member));
         let said = self.in_logs(around, member, |last| last.member_key);
         here.is_some_and(|m| is_member_address(&m.identity.document().address))
@@ -235,7 +235,7 @@ impl Names {
     /// Whether `member` takes part under their identity, behind which nobody
     /// else can stand.
     pub(crate) fn is_identity(&self, around: &Around<'_>, member: &PublicKey) -> bool {
-        self.log_name(around, around.community, member).is_some()
+        self.log_name(around, around.community(), member).is_some()
     }
 
     /// What the log last said of `member`, also once they left, or one that lost
@@ -256,7 +256,7 @@ impl Names {
         what: impl Fn(&Last) -> T,
     ) -> [Option<T>; 2] {
         let mut names = self.log_names.borrow_mut();
-        names.read_on(around.log);
+        names.read_on(around.log());
         [names.of.get(member), names.lost.get(member)].map(|last| last.map(&what))
     }
 

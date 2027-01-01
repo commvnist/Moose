@@ -26,6 +26,11 @@ impl Clock {
         self.now.max(c.head_time)
     }
 
+    /// The clock as last given, Unix ms.
+    pub(crate) fn given_ms(self) -> u64 {
+        self.now_ms - self.set_back_ms
+    }
+
     /// When the clock says `at` (Unix ms), as waits count (`now_ms`).
     pub(crate) fn waits_until(self, at: u64) -> u64 {
         at.saturating_add(self.set_back_ms)

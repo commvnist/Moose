@@ -263,7 +263,7 @@ impl Names {
     }
 
     fn bound_by<'a>(&self, around: &Around<'a>, member: &PublicKey) -> Option<&'a Commitment> {
-        around.community?.bound.get(member)
+        around.community()?.bound.get(member)
     }
 
     fn lost_by(&self, member: &PublicKey) -> &[Commitment] {
@@ -277,7 +277,7 @@ impl Names {
     /// Whether `profile` is the one this device sends. Who its member is needs
     /// no proof here.
     fn is_own(&self, around: &Around<'_>, member: &PublicKey, profile: &Profile) -> bool {
-        *member == around.me
+        *member == around.me()
             && member::open_profile(&self.own_profile, member)
                 .is_ok_and(|own| own.identity_key == profile.identity_key)
     }
@@ -359,7 +359,7 @@ impl Names {
     /// The name of whoever stood behind the last key that `member` had before
     /// the one it has, where this device knows it.
     fn stood_before(&self, around: &Around<'_>, member: &PublicKey) -> Option<&str> {
-        let member = around.community?.members.get(member)?;
+        let member = around.community()?.members.get(member)?;
         let keys = member.identity.key_history().into_iter().rev();
         keys.skip_while(|key| *key == member.identity.current_key())
             .find_map(|key| self.name_behind(around, &key))

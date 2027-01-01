@@ -114,7 +114,7 @@ impl Engine {
 
     /// The clock as last given, Unix ms.
     pub(crate) fn clock_ms(&self) -> u64 {
-        self.out.clock.now_ms - self.out.clock.set_back_ms
+        self.out.clock.given_ms()
     }
 
     /// When the clock says `at` (Unix ms), as waits count (`now_ms`).
