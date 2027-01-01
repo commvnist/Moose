@@ -18,7 +18,6 @@ import { allConns, allSpaces, findSpace, me, saved } from "./state";
 
 /// What the checks ask of worker.ts.
 interface Doors {
-  published: (domain: string, what: "rotation", name: string) => Promise<Response | null>;
   answerOf: (address: string, fresh?: boolean) => Promise<Found>;
   noteFriend: (identity: string, fields: Pick<Pin, "held">) => void;
   keepChoice: () => unknown;
@@ -34,7 +33,7 @@ export function startKeyChecks(from: Doors) {
     compare: (held, seen, statements, none) =>
       JSON.parse(compare_keys(JSON.stringify(held), JSON.stringify(seen), JSON.stringify(statements), JSON.stringify(none))) as Compared,
     async statement(domain, key) {
-      const response = await from.published(domain, "rotation", key);
+      const response = await up.published(domain, "rotation", key);
       if (response && (response.status === 204 || response.status === 404)) return null;
       if (!response?.ok) throw new Error(`${domain} doesn't say what replaced a key`);
       return b64(new Uint8Array(await response.arrayBuffer()));

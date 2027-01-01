@@ -19,6 +19,7 @@ export interface Hub {
   returnCommunity: (c: Conn, s: Space) => void;
   readFrom: (hub: Conn, s: Space, copy: { host: string; space: string }) => void;
   unrelay: (home: Conn, s: Space, failed: boolean) => void;
+  published: (domain: string, what: "id" | "profile" | "rotation", name: string, fresh?: boolean) => Promise<Response | null>;
 }
 
 const early = (name: keyof Hub) => (): never => {
@@ -39,6 +40,7 @@ export const hub: Hub = {
   returnCommunity: early("returnCommunity"),
   readFrom: early("readFrom"),
   unrelay: early("unrelay"),
+  published: early("published"),
 };
 
 let joined = false;

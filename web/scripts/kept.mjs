@@ -46,7 +46,8 @@ const KEPT = {
   "crates/crypto/src/keys.rs": [`"moose-verify:1:"`],
   "crates/proto/src/lib.rs": [`moose.v1`],
   "web/src/worker/placing.ts": [`/.well-known/moose/load`],
-  "web/src/worker.ts": ["server", "id/", "profile/", "rotation/"]
+  "web/src/worker/profiles.ts": [`/.well-known/moose/profile/`],
+  "web/src/worker.ts": ["server", "id/", "rotation/"]
     .map((path) => `/.well-known/moose/${path}`)
     // Between two tabs.
     .concat(`"moose-lock"`, `"moose-key-store"`, `"moose-recovery"`, `"moose-recovery-copy"`)
