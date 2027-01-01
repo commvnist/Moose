@@ -5473,6 +5473,33 @@ mod tests {
         assert!(!r.e.relays_posts());
     }
 
+    /// A file that waits for tokens keeps its handle, so the next file asked
+    /// for may not get the same one: the app tells them apart by it.
+    #[test]
+    fn a_waiting_file_s_handle_is_not_given_out_again_after_giving_way() {
+        let mut r = Read::owned();
+        let by = r.owner_key();
+        r.e.set_sealed_sending(true);
+        let (ch, now) = (r.channel, r.e.now_ms());
+        let waiting = r.e.create_upload(ch, 10, vec![1; 32], now);
+        let side = pb::Superseded {
+            entries: vec![r.signed(&by, channel("theirs"), None)],
+            ..Default::default()
+        };
+        assert!(r.e.give_way(side));
+        let next = r.e.create_upload(ch, 10, vec![2; 32], now);
+        r.e.take();
+        r.e.disconnected();
+        let refused: Vec<u64> = (r.e.take().1.into_iter())
+            .filter_map(|e| match e {
+                Event::UploadRefused { handle, .. } => Some(handle),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refused, [waiting, next]);
+        assert_ne!(waiting, next);
+    }
+
     #[test]
     fn a_lost_text_goes_again_unless_it_was_deleted_is_over_or_from_long_ago() {
         let mut r = with_copies();

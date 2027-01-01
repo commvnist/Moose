@@ -95,9 +95,11 @@ impl Outbox {
     }
 
     /// Built anew, it is used as `before` was: what the app set of sealed
-    /// sending goes on.
+    /// sending goes on. The files that wait keep their handles, so these
+    /// count on too.
     pub(crate) fn goes_on_as(&mut self, before: &mut Self) {
         self.sealing = std::mem::take(&mut before.sealing);
+        self.uploads = self.uploads.max(before.uploads);
     }
 
     /// Gives way to `saved`, restored from the state. Of a channel `saved` has

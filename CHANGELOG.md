@@ -22,6 +22,9 @@ doesn't exist.
   other change.
 - **Two takeovers at once no longer leave a conversation that no server takes
   messages for.**
+- **A file waiting to be uploaded is no longer mixed up with the next one you
+  attach** when a conversation or community goes on at another server in
+  between.
 
 ## [0.18.0] - 2026-12-28
 
