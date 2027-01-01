@@ -1,7 +1,7 @@
 //! The engine's part in messages: what it lends them, the order of what they
 //! do together with other modules, and what the app asks of moderation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Opened;
@@ -14,7 +14,7 @@ use crate::messages::own_changes::{self, Compared, Late};
 use crate::messages::{Around, Messages};
 use crate::out::{Clock, Out};
 use crate::session::Session;
-use crate::{Engine, Id, Keys, Queued};
+use crate::{Engine, Id, Keys, Lasting, Outgoing, Queued};
 
 /// What messages may see, of the parts of the engine that are lent to them.
 fn around<'a>(
@@ -34,6 +34,7 @@ fn around<'a>(
             device,
             now: clock.now,
         },
+        clock,
     }
 }
 
@@ -239,5 +240,63 @@ impl Engine {
         if let Compared::Lost(text) = compared {
             self.change_was_lost(m.channel, &text);
         }
+    }
+
+    /// Asks for webhook posts this device may relay.
+    pub(crate) fn ask_posts(&mut self) {
+        let (messages, around, out) = self.messages_parts();
+        messages.posts.ask(&around, out);
+    }
+
+    /// Queues the posts given to relay (each is this device's to send for
+    /// a minute): those of webhooks this member may relay, in their own
+    /// channel, and not queued already.
+    pub(crate) fn take_posts(&mut self, posts: Vec<pb::WebhookPost>) {
+        let given = self.messages.posts.came(posts.len(), self.out.clock.now_ms);
+        let me = self.identity();
+        let since = self.stay_since().unwrap_or(0);
+        let mut touched = BTreeSet::new();
+        for post in posts.into_iter().take(given) {
+            let Some(community) = &self.replay.community else {
+                break;
+            };
+            let ours = community
+                .webhooks
+                .get(&post.webhook)
+                .is_some_and(|w| w.channel == post.channel)
+                && self.opening(post.channel).is_none()
+                && !self.waits_for_owner(post.channel)
+                && community.may_relay(&me, post.webhook, self.out.clock.now);
+            if !ours {
+                continue;
+            }
+            let queued = self.outbox.in_channel(post.channel).any(
+                |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
+            );
+            if !queued {
+                let relayed = Outgoing::Text(Queued {
+                    lasting: Lasting::text(community.message_timer),
+                    ..Queued::relaying(&post, since)
+                });
+                self.outbox.push(post.channel, relayed);
+                touched.insert(post.channel);
+            }
+        }
+        for channel in touched {
+            self.sync_channel(channel);
+        }
+        let (messages, around, out) = self.messages_parts();
+        messages.posts.ask_again(&around, out);
+    }
+
+    /// A relayed post was sent or given up: once none is left queued after
+    /// a full page, the next page is asked for.
+    pub(crate) fn relayed_one(&mut self) {
+        let left = self
+            .outbox
+            .all()
+            .any(|(_, o)| matches!(o, Outgoing::Text(t) if t.relay.is_some()));
+        let (messages, around, out) = self.messages_parts();
+        messages.posts.relayed_one(left, &around, out);
     }
 }

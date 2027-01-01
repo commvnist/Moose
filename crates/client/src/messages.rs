@@ -14,16 +14,19 @@ use std::collections::{BTreeMap, VecDeque};
 use moose_proto::v1 as pb;
 
 use crate::layout::Seen;
+use crate::out::Clock;
 use crate::session::Session;
 use crate::{Id, SentText};
 use channel::ChannelMessages;
 pub(crate) use channel::{FirstOpening, OPENED_KEPT, first_opening};
 use moderation::Moderation;
+use posts::Posts;
 
 pub(crate) mod channel;
 pub mod mentions;
 pub mod moderation;
 pub(crate) mod own_changes;
+pub(crate) mod posts;
 mod replies;
 pub mod rich;
 #[cfg(test)]
@@ -34,6 +37,7 @@ pub mod timer;
 pub(crate) struct Around<'a> {
     pub(crate) session: &'a Session,
     pub(crate) seen: Seen<'a>,
+    pub(crate) clock: Clock,
 }
 
 /// The messages work that spans several of the engine's states: what this
@@ -50,19 +54,8 @@ pub(crate) struct Messages {
     /// deletions it heard of: it asks for all of them in each channel it
     /// has no record for.
     pub(crate) deletions_missed: bool,
-    /// Webhook posts are being asked for; another ask waits for the answer.
-    pub(crate) asking_posts: bool,
-    /// To be asked for once the log is read, which says what this member may
-    /// relay.
-    pub(crate) posts_wait_for_log: bool,
-    /// Until when the posts relayed so far last ([`POST_MS`] each), and when
-    /// the next are asked for where that is too far off.
-    pub(crate) posts_until: u64,
-    pub(crate) posts_at: Option<u64>,
-    pub(crate) posts_again: bool,
-    /// The last answer was a full page: more are asked for once its posts
-    /// are sent.
-    pub(crate) posts_more: bool,
+    /// The asking for webhook posts.
+    pub(crate) posts: Posts,
     /// This device's texts hubs took lately, newest last, at most
     /// `SENT_KEPT`: sent again if a split drops them.
     pub(crate) sent: VecDeque<SentText>,

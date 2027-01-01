@@ -163,7 +163,7 @@ impl<'a> DivergenceHost<'a> {
     }
 
     pub(super) fn set_posts_wait_for_log(&mut self) {
-        self.0.messages.posts_wait_for_log = true;
+        self.0.messages.posts.wait_for_log();
     }
 
     pub(super) fn text_channel_ids(&self) -> Vec<Id> {

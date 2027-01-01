@@ -21,7 +21,7 @@ impl Engine {
             .chain(self.statuses_wakeup())
             .chain(self.calls.calls_wakeup(self.out.clock.now_ms))
             .chain(self.layout.retry_at())
-            .chain(self.messages.posts_at)
+            .chain(self.messages.posts.due_at())
             .chain(self.session.unlisted_due_at())
             .chain(self.telling_wakeup())
             .chain(self.names_key_due_wakeup())
@@ -52,7 +52,8 @@ impl Engine {
         self.history.asking_tick(&mut self.out);
         if self
             .messages
-            .posts_at
+            .posts
+            .due_at()
             .is_some_and(|at| self.out.clock.now_ms >= at)
         {
             self.ask_posts();

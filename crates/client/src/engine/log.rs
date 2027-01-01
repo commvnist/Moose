@@ -418,7 +418,7 @@ impl Engine {
             self.publish_report_key();
         }
         self.fetch_reports(false);
-        if self.signed_in() && std::mem::take(&mut self.messages.posts_wait_for_log) {
+        if self.signed_in() && self.messages.posts.take_wait_for_log() {
             self.ask_posts();
         }
         self.names_caught_up(unnamed);

@@ -1,5 +1,5 @@
-//! Reading what the server keeps: history, deletions, pins and webhook
-//! posts, and opening what comes back.
+//! Reading what the server keeps: history, deletions and pins, and opening
+//! what comes back.
 
 use crate::*;
 
@@ -409,100 +409,6 @@ impl Engine {
             .as_ref()?
             .relayed(channel, sender, webhook, at)
             .then_some(webhook)
-    }
-
-    /// Asks for webhook posts this device may relay.
-    pub(crate) fn ask_posts(&mut self) {
-        // Where nothing can be asked now, what changes that asks.
-        self.messages.posts_at = None;
-        if !self.relays_posts()
-            || !self.member()
-            || !self.signed_in()
-            || (self.replay.community.as_ref()).is_none_or(Community::is_conversation)
-            || self.is_reading()
-        {
-            return;
-        }
-        if self.messages.asking_posts {
-            self.messages.posts_again = true;
-            return;
-        }
-        if self.messages.posts_until > self.out.clock.now_ms + 2 * POSTS_AT_ONCE * POST_MS {
-            // The clock was set back.
-            self.messages.posts_until = self.out.clock.now_ms;
-        }
-        let at = self
-            .messages
-            .posts_until
-            .saturating_sub(POSTS_AT_ONCE * POST_MS);
-        self.messages.posts_at = (at > self.out.clock.now_ms).then_some(at);
-        if self.messages.posts_at.is_some() {
-            return;
-        }
-        self.messages.asking_posts = true;
-        self.request(
-            Pending::WebhookPosts,
-            Request::GetWebhookPosts(pb::GetWebhookPosts {}),
-        );
-    }
-
-    /// Queues the posts given to relay (each is this device's to send for
-    /// a minute): those of webhooks this member may relay, in their own
-    /// channel, and not queued already.
-    pub(crate) fn take_posts(&mut self, posts: Vec<pb::WebhookPost>) {
-        self.messages.asking_posts = false;
-        self.messages.posts_more = posts.len() >= WEBHOOK_POSTS_PAGE;
-        let me = self.identity();
-        let given = posts.len().min(WEBHOOK_POSTS_PAGE);
-        self.messages.posts_until =
-            self.messages.posts_until.max(self.out.clock.now_ms) + given as u64 * POST_MS;
-        let since = self.stay_since().unwrap_or(0);
-        let mut touched = BTreeSet::new();
-        for post in posts.into_iter().take(given) {
-            let Some(community) = &self.replay.community else {
-                break;
-            };
-            let ours = community
-                .webhooks
-                .get(&post.webhook)
-                .is_some_and(|w| w.channel == post.channel)
-                && self.opening(post.channel).is_none()
-                && !self.waits_for_owner(post.channel)
-                && community.may_relay(&me, post.webhook, self.out.clock.now);
-            if !ours {
-                continue;
-            }
-            let queued = self.outbox.in_channel(post.channel).any(
-                |o| matches!(o, Outgoing::Text(t) if t.relay.is_some_and(|(_, id)| id == post.id)),
-            );
-            if !queued {
-                let relayed = Outgoing::Text(Queued {
-                    lasting: Lasting::text(community.message_timer),
-                    ..Queued::relaying(&post, since)
-                });
-                self.outbox.push(post.channel, relayed);
-                touched.insert(post.channel);
-            }
-        }
-        for channel in touched {
-            self.sync_channel(channel);
-        }
-        if std::mem::take(&mut self.messages.posts_again) {
-            self.ask_posts();
-        }
-    }
-
-    /// A relayed post was sent or given up: once none is left queued after
-    /// a full page, the next page is asked for.
-    pub(crate) fn relayed_one(&mut self) {
-        let left = self
-            .outbox
-            .all()
-            .any(|(_, o)| matches!(o, Outgoing::Text(t) if t.relay.is_some()));
-        if self.messages.posts_more && !left {
-            self.messages.posts_more = false;
-            self.ask_posts();
-        }
     }
 
     /// Asks for `channel`'s newest page, and further back while what came

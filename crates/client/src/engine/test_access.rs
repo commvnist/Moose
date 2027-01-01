@@ -360,15 +360,15 @@ impl Engine {
     }
 
     pub(crate) fn posts_at(&self) -> Option<u64> {
-        self.messages.posts_at
+        self.messages.posts.due_at()
     }
 
     pub(crate) fn set_posts_until(&mut self, until: u64) {
-        self.messages.posts_until = until;
+        self.messages.posts.set_until(until);
     }
 
     pub(crate) fn set_asking_posts(&mut self, asking: bool) {
-        self.messages.asking_posts = asking;
+        self.messages.posts.set_asking(asking);
     }
 
     pub(crate) fn set_deletions_missed(&mut self, missed: bool) {
