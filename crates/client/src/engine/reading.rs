@@ -1,7 +1,7 @@
 //! Reading what the server keeps: history, deletions and pins, and opening
 //! what comes back.
 
-use crate::messages::deletions::ask_deletions_after;
+use crate::messages::deletions::{self, Answered, Waited};
 use crate::messages::pages::{self, ReadBack};
 use crate::*;
 
@@ -138,66 +138,31 @@ impl Engine {
         stuck: u8,
         from: Option<u64>,
     ) {
-        // Only those were asked for, whatever the server adds.
-        page.retain(|m| m.deletion);
-        let last = page.iter().map(|m| m.id).max();
-        // Not after one that brings nothing past `after`: a server that
-        // gives the same page again would be asked without end.
-        let full = page.len() >= DELETIONS_PAGE as usize && last > Some(after);
+        let asked = deletions::deletions_page(&mut page, after);
         let unopened = self.read_page(channel, page).unopened;
-        let asked_stuck = stuck;
-        let stuck = match stuck {
-            0 => u8::from(unopened),
-            DELETIONS_STUCK_PAGES => 0,
-            pages => pages + 1,
-        };
-        let ch = self.messages.channels.entry(channel).or_default();
-        if let Some(from) = from {
-            match last {
-                Some(last) if full && last < ch.deletions_from => {
-                    ask_deletions_after(&mut self.out, channel, last, stuck, Some(from));
-                }
-                _ if stuck == 0 => {
-                    ch.deletions_from = ch.deletions_from.min(from);
-                    self.keep(Keep::Soon);
-                }
-                // Asked for again when an older message next is.
-                _ => {}
-            }
-            return;
-        }
-        // Asked for before this device had to hear older ones again
-        // (`hear_deletions_again`), whose answers are still to come and
-        // give these too. One read past what doesn't open is ahead as well.
-        if asked_stuck == 0 && ch.heard_deletions.is_some_and(|heard| after > heard) {
-            return;
-        }
-        if stuck == 0 {
-            ch.heard_deletions = ch.heard_deletions.max(last);
-            if last.is_some() {
-                self.keep(Keep::Soon);
-            }
-        }
-        let ch = self.messages.channels.entry(channel).or_default();
-        match last {
-            Some(last) if full => ask_deletions_after(&mut self.out, channel, last, stuck, None),
-            _ => {
-                ch.deletions_caught_up = stuck == 0;
-                self.deletions_answered(channel);
-            }
+        match self.messages.deletions_read(
+            channel,
+            asked,
+            after,
+            stuck,
+            from,
+            unopened,
+            &mut self.out,
+        ) {
+            Answered::All => self.deletions_answered(channel),
+            Answered::NotThis => {}
         }
     }
 
     /// No more deletions are to come of those asked for: an edit that
     /// waited for them goes.
     pub(crate) fn deletions_answered(&mut self, channel: Id) {
-        let ch = self.messages.channels.entry(channel).or_default();
-        let waited = std::mem::take(&mut ch.asking_deletions);
+        let waited = self.messages.no_more_deletions(channel);
         let edit = matches!(
             self.outbox.front(channel),
             Some(Outgoing::Text(t)) if t.edits().is_some()
         );
-        if waited && edit {
+        if waited == Waited::ForThem && edit {
             self.send_waiting(channel);
         }
         self.settle_taken_over();

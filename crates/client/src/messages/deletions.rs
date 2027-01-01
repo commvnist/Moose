@@ -5,9 +5,117 @@ use moose_proto::v1::{self as pb, client_frame::Request};
 
 use super::Messages;
 use crate::out::Out;
-use crate::{DELETIONS_OVERLAP, DELETIONS_PAGE, Id, Keep, Pending};
+use crate::{DELETIONS_OVERLAP, DELETIONS_PAGE, DELETIONS_STUCK_PAGES, Id, Keep, Pending};
+
+/// A page of deletions, before it is read.
+#[must_use]
+pub(crate) struct DeletionsPage {
+    /// Its newest message.
+    last: Option<u64>,
+    /// More may follow.
+    full: bool,
+}
+
+/// Whether those asked for have all come.
+#[must_use]
+pub(crate) enum Answered {
+    /// The last of them came: what waited for them goes.
+    All,
+    /// Nothing more follows from this page.
+    NotThis,
+}
+
+/// Whether the deletions that came last were waited for.
+#[must_use]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Waited {
+    ForThem,
+    No,
+}
+
+/// Looks at `page`, the deletions after message `after`, which isn't read
+/// yet.
+pub(crate) fn deletions_page(page: &mut Vec<pb::StoredMessage>, after: u64) -> DeletionsPage {
+    // Only those were asked for, whatever the server adds.
+    page.retain(|m| m.deletion);
+    let last = page.iter().map(|m| m.id).max();
+    // Not after one that brings nothing past `after`: a server that
+    // gives the same page again would be asked without end.
+    let full = page.len() >= DELETIONS_PAGE as usize && last > Some(after);
+    DeletionsPage { last, full }
+}
 
 impl Messages {
+    /// `page` of the deletions in `channel` after message `after` was read,
+    /// some of it `unopened`: asks for the next after a full one that went
+    /// further, and notes up to where they are heard.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn deletions_read(
+        &mut self,
+        channel: Id,
+        page: DeletionsPage,
+        after: u64,
+        stuck: u8,
+        from: Option<u64>,
+        unopened: bool,
+        out: &mut Out,
+    ) -> Answered {
+        let DeletionsPage { last, full } = page;
+        let asked_stuck = stuck;
+        let stuck = match stuck {
+            0 => u8::from(unopened),
+            DELETIONS_STUCK_PAGES => 0,
+            pages => pages + 1,
+        };
+        let ch = self.channels.entry(channel).or_default();
+        if let Some(from) = from {
+            match last {
+                Some(last) if full && last < ch.deletions_from => {
+                    ask_deletions_after(out, channel, last, stuck, Some(from));
+                }
+                _ if stuck == 0 => {
+                    ch.deletions_from = ch.deletions_from.min(from);
+                    out.keep(Keep::Soon);
+                }
+                // Asked for again when an older message next is.
+                _ => {}
+            }
+            return Answered::NotThis;
+        }
+        // Asked for before this device had to hear older ones again
+        // (`hear_deletions_again`), whose answers are still to come and
+        // give these too. One read past what doesn't open is ahead as well.
+        if asked_stuck == 0 && ch.heard_deletions.is_some_and(|heard| after > heard) {
+            return Answered::NotThis;
+        }
+        if stuck == 0 {
+            ch.heard_deletions = ch.heard_deletions.max(last);
+            if last.is_some() {
+                out.keep(Keep::Soon);
+            }
+        }
+        match last {
+            Some(last) if full => {
+                ask_deletions_after(out, channel, last, stuck, None);
+                Answered::NotThis
+            }
+            _ => {
+                ch.deletions_caught_up = stuck == 0;
+                Answered::All
+            }
+        }
+    }
+
+    /// No more deletions are to come of those asked for in `channel`.
+    pub(crate) fn no_more_deletions(&mut self, channel: Id) -> Waited {
+        let ch = self.channels.entry(channel).or_default();
+        if std::mem::take(&mut ch.asking_deletions) {
+            Waited::ForThem
+        } else {
+            Waited::No
+        }
+    }
+
     /// Asks for the deletions in `channel`, in any thread, since the last
     /// this device heard of: what it keeps of older messages, or of a
     /// thread it hasn't opened, is deleted too.
@@ -60,13 +168,7 @@ impl Messages {
 }
 
 /// Asks for a page of deletions in `channel` after message `after`.
-pub(crate) fn ask_deletions_after(
-    out: &mut Out,
-    channel: Id,
-    after: u64,
-    stuck: u8,
-    from: Option<u64>,
-) {
+fn ask_deletions_after(out: &mut Out, channel: Id, after: u64, stuck: u8, from: Option<u64>) {
     out.ask(
         Pending::Deletions {
             channel,
