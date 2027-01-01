@@ -46,7 +46,6 @@ pub struct Engine {
     names: crate::names::Names,
     /// Who is online, their statuses, and the round trips they shared.
     presence: crate::presence::Presence,
-    pub(crate) moderation: moderation::Moderation,
     /// The outbox: sealed sending, token renewal, and slow mode.
     outbox: crate::outbox::Outbox,
     /// Which group each channel is in.
@@ -85,7 +84,6 @@ impl Engine {
             divergence: Default::default(),
             names: Default::default(),
             presence: Default::default(),
-            moderation: Default::default(),
             outbox: Default::default(),
             layout: Layout::new(GroupMode::PerChannel),
             messages: Default::default(),

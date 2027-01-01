@@ -64,6 +64,8 @@ pub(crate) struct Messages {
     /// This device's texts hubs took lately, newest last, at most
     /// `SENT_KEPT`: sent again if a split drops them.
     pub(crate) sent: VecDeque<SentText>,
+    /// What this connection asked of reports.
+    pub(crate) moderation: Moderation,
 }
 
 impl Messages {
@@ -151,9 +153,9 @@ impl Engine {
         &mut self,
         f: impl FnOnce(&mut Moderation, &mut MessagesHost<'_>) -> T,
     ) -> T {
-        let mut moderation = std::mem::take(&mut self.moderation);
+        let mut moderation = std::mem::take(&mut self.messages.moderation);
         let result = f(&mut moderation, &mut MessagesHost::new(self));
-        self.moderation = moderation;
+        self.messages.moderation = moderation;
         result
     }
 
@@ -163,14 +165,16 @@ impl Engine {
     /// text resent after a lost answer may already be stored, and the
     /// server takes that one again by its send id before judging slow mode.
     pub(crate) fn automod_refusal(&self, channel: Id, text: &str) -> Option<String> {
-        self.moderation
+        self.messages
+            .moderation
             .automod_refusal(&MessagesView::new(self), channel, text)
     }
 
     /// The automod rule a text from `sender` in `channel` matches, if any:
     /// such a text is hidden until someone chooses to show it.
     pub fn automod_hold(&self, sender: &PublicKey, channel: Id, text: &str) -> Option<String> {
-        self.moderation
+        self.messages
+            .moderation
             .automod_hold(&MessagesView::new(self), sender, channel, text)
     }
 
@@ -184,8 +188,13 @@ impl Engine {
         title: &str,
         body: &str,
     ) -> Option<String> {
-        self.moderation
-            .automod_hold_post(&MessagesView::new(self), sender, channel, title, body)
+        self.messages.moderation.automod_hold_post(
+            &MessagesView::new(self),
+            sender,
+            channel,
+            title,
+            body,
+        )
     }
 
     /// Publishes this device's report key, once per connection.
@@ -195,7 +204,7 @@ impl Engine {
 
     /// Whether this member holds Manage Messages in any channel now.
     pub fn moderates(&self) -> bool {
-        self.moderation.moderates(&MessagesView::new(self))
+        self.messages.moderation.moderates(&MessagesView::new(self))
     }
 
     /// Asks for the open reports this device holds a copy of, once per

@@ -37,7 +37,7 @@ impl Engine {
         self.names.names_disconnected(self.out.clock.now_ms);
         self.session.clear_door();
         self.calls.voice_disconnected();
-        self.moderation.disconnected();
+        self.messages.moderation.disconnected();
         self.outbox.sealing_disconnected();
         self.set_submitting(false);
         self.set_retried(false);
