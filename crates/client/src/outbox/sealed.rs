@@ -139,6 +139,10 @@ const UPLOAD_REFUSALS: u8 = 2;
 /// nothing new, and a member could name any number.
 const MAX_OTHER_KEYS_TOLD: usize = 8;
 
+/// How long after signed sending ends here a server may still ask for it,
+/// its clock and this device's view of it differing (seconds).
+const ENDED_GRACE_SECONDS: u64 = 5 * 60;
+
 /// How a text goes out.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TextPlan {
@@ -240,8 +244,15 @@ pub(crate) struct Sealing {
     /// and period: what they would pay for goes signed in until either
     /// changes.
     unpaid: BTreeSet<(Id, Class)>,
-    /// Channels whose server takes texts only signed in now.
-    signed_only: BTreeSet<Id>,
+    /// Channels whose server takes texts only signed in now, and until when,
+    /// by its clock.
+    signed_only: BTreeMap<Id, u64>,
+    /// Channels where it asked for that, until a text goes that way: then
+    /// the log shows whether somebody there turned it on.
+    asked_who: BTreeSet<Id>,
+    /// The person was told that it asks by itself: once for each server
+    /// and run.
+    asked_told: bool,
     /// Sealed requests for the app to post: request id and frame.
     out: VecDeque<(u64, Vec<u8>)>,
     /// Tries of each sealed request the app couldn't post, by send id.
@@ -328,9 +339,10 @@ impl Outbox {
     /// Whether texts in `channel` may go sealed now, tokens aside.
     pub(crate) fn seals_in(&self, around: &Around<'_>, channel: Id) -> bool {
         self.seals_deletions(around, channel)
-            && !self.sealing.signed_only.contains(&channel)
+            && !self.held_signed(around, channel)
             && around
                 .community()
+                .filter(|c| !c.signed_now(channel, server_now(around)))
                 .and_then(|c| c.channels.get(&channel))
                 .is_some_and(|ch| ch.slowmode_seconds == 0)
     }
@@ -1017,7 +1029,8 @@ impl Outbox {
                 true
             }
             ErrorCode::SendSignedIn => {
-                self.sealing.signed_only.insert(channel);
+                self.sealing.signed_only.insert(channel, u64::MAX);
+                self.sealing.asked_who.insert(channel);
                 true
             }
             // Tokens that don't pay (spent, or not for this): sent signed
@@ -1118,6 +1131,35 @@ impl Outbox {
         self.sealing.left.clear();
         self.sealing.out.clear();
         self.sealing.signed_only.clear();
+        self.sealing.asked_who.clear();
+    }
+
+    /// Whether the server's word still keeps texts in `channel` signed in.
+    fn held_signed(&self, around: &Around<'_>, channel: Id) -> bool {
+        let held = self.sealing.signed_only.get(&channel);
+        held.is_some_and(|&until| server_now(around) < until)
+    }
+
+    /// The server took a text signed in, in `channel`. Where it had refused
+    /// one sent sealed, the log has arrived by now: slow mode or signed
+    /// sending there explains it, and one that just ended does for a while
+    /// yet. Otherwise the server asked by itself, and the person is told.
+    pub(crate) fn signed_taken(&mut self, around: &Around<'_>, out: &mut Out, channel: Id) {
+        if !self.sealing.asked_who.remove(&channel) {
+            return;
+        }
+        let Some(c) = around.community().and_then(|c| c.channels.get(&channel)) else {
+            return;
+        };
+        let now = server_now(around);
+        let ended = c.signed_until.saturating_add(ENDED_GRACE_SECONDS);
+        if c.slowmode_seconds > 0 || c.signed_until > now {
+            self.sealing.signed_only.remove(&channel);
+        } else if c.signed_until != 0 && ended > now {
+            self.sealing.signed_only.insert(channel, ended);
+        } else if !std::mem::replace(&mut self.sealing.asked_told, true) {
+            out.tell(Event::Notice(Notice::AsksWhoSends));
+        }
     }
 
     /// The community went on at another server, whose tokens and token key
@@ -1144,6 +1186,11 @@ impl Outbox {
 }
 
 use moose_proto::Message as _;
+
+/// The time by the server's clock, which signed sending ends by.
+fn server_now(around: &Around<'_>) -> u64 {
+    around.session.server_clock().at(around.clock.now)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1245,6 +1292,100 @@ mod tests {
         assert!(sent.headline);
         let takes = tokens::tokens_for_message(sent.envelope.len(), true);
         assert_eq!(sent.payment.map(|p| p.tokens.len()), Some(takes));
+    }
+
+    /// Sends `text` sealed, and has the server take it only signed in.
+    fn refused_as_sealed(r: &mut Read, text: &str) {
+        let (ch, head) = (r.channel, r.log().head_sequence);
+        r.e.queue_text(ch, Queued::text(text));
+        assert!(r.send_queued(head).is_none(), "it goes sealed");
+        assert_eq!(r.e.take_sealed().len(), 1);
+        let refusal = pb::Error {
+            code: ErrorCode::SendSignedIn.into(),
+            ..Default::default()
+        };
+        let sends = |p: &Pending| matches!(p, Pending::Send { .. });
+        r.answer(sends, Reply::Error(refusal));
+    }
+
+    /// Takes the text that waits as message `id`, sent signed in: how often
+    /// the person is told that the server asks who sends.
+    fn taken_signed(r: &mut Read, id: u64) -> usize {
+        let head = r.log().head_sequence;
+        assert!(r.send_queued(head).is_some(), "it goes signed in");
+        r.accept(id, r.e.now());
+        let (_, events) = r.e.take();
+        let told = |e: &&Event| matches!(e, Event::Notice(Notice::AsksWhoSends));
+        events.iter().filter(told).count()
+    }
+
+    fn signed_sending(r: &mut Read, until: u64) {
+        let by = r.owner_key();
+        let channel = r.channel;
+        let edit = pb::EditChannel {
+            channel,
+            signed_until: Some(until),
+            ..Default::default()
+        };
+        r.write(&by, Change::EditChannel(edit), None);
+    }
+
+    #[test]
+    fn a_server_that_asks_by_itself_is_named() {
+        let key = TokenKey::generate();
+        let (mut r, hour) = sender(1800);
+        let (ch, rights) = (r.channel, r.log().rights);
+        assert_eq!(r.e.sealed_plan(ch), None);
+        answer(&mut r, &key, hour, rights);
+
+        refused_as_sealed(&mut r, "one");
+        assert_eq!(taken_signed(&mut r, 100), 1);
+        assert_eq!(r.e.sealed_plan(ch), Some(false), "it keeps to that");
+        // Once in a run, over connections too.
+        r.e.outbox_mut().sealing_disconnected();
+        refused_as_sealed(&mut r, "two");
+        assert_eq!(taken_signed(&mut r, 101), 0);
+    }
+
+    /// The refusal may come before the entry that explains it, and after
+    /// signed sending ended by this device's view of the server's clock.
+    #[test]
+    fn a_server_that_asks_as_the_log_does_is_not_named() {
+        let key = TokenKey::generate();
+        for ends_in in [3600, 10] {
+            let (mut r, hour) = sender(1800);
+            let (ch, rights) = (r.channel, r.log().rights);
+            assert_eq!(r.e.sealed_plan(ch), None);
+            answer(&mut r, &key, hour, rights);
+            let until = r.e.now() + ends_in;
+            let (head, now) = (r.log().head_sequence, r.e.now_ms());
+            r.e.queue_text(ch, Queued::text("one"));
+            assert!(r.send_queued(head).is_none(), "it goes sealed");
+            r.e.take_sealed();
+            signed_sending(&mut r, until);
+            r.e.set_time(now + 20_000);
+            let refusal = pb::Error {
+                code: ErrorCode::SendSignedIn.into(),
+                ..Default::default()
+            };
+            let sends = |p: &Pending| matches!(p, Pending::Send { .. });
+            r.answer(sends, Reply::Error(refusal));
+            assert_eq!(taken_signed(&mut r, 100), 0, "ends in {ends_in}");
+        }
+    }
+
+    /// While signed sending is on, by the server's clock, texts don't go
+    /// sealed and no tokens are asked for them; after, they do again.
+    #[test]
+    fn signed_sending_in_the_log_keeps_texts_signed_in_until_it_ends() {
+        let (mut r, _) = sender(1800);
+        let ch = r.channel;
+        let now = r.e.now();
+        signed_sending(&mut r, now + 60);
+        assert_eq!(r.e.sealed_plan(ch), Some(false));
+        // The server's clock is what it ends by.
+        r.e.hear_server_clock(now + 120, now);
+        assert_ne!(r.e.sealed_plan(ch), Some(false));
     }
 
     /// Answers the fetch under way with tokens for `period`.

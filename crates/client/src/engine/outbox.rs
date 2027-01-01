@@ -407,6 +407,10 @@ impl Engine {
                     }
                 }
                 self.messages.know(channel);
+                if !sealed && matches!(&sent, Some(Outgoing::Text(t)) if t.deletes.is_empty()) {
+                    let (outbox, around, out) = self.outbox_parts();
+                    outbox.signed_taken(&around, out, channel);
+                }
                 if let Some(Outgoing::Pins(content)) = &sent
                     && self.messages.see(channel, a.id)
                     && let Some(pb::content::Kind::Pins(list)) = &content.kind

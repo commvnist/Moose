@@ -765,6 +765,10 @@ pub enum Notice {
     /// apart by their keys (decision record 0006): "This server may be
     /// tracking who sends."
     TrackingSenders,
+    /// The server took a text only signed in, where nobody in the community
+    /// asked it to: "This server asked to see who sends here, and nobody in
+    /// the community turned that on."
+    AsksWhoSends,
     /// The message was sent with a community state neither the server nor
     /// its sender could show: "Sent with an invalid community state."
     InvalidState { channel: Id, id: u64 },

@@ -184,6 +184,15 @@ pub fn offer(c: &Community, action: &Value) -> Result<Change, JsError> {
     Ok(Change::SetCommunity(offer))
 }
 
+/// The channel and the hours of a `signedSending` action.
+pub fn signed_sending(action: &Value) -> Result<(u64, u64), JsError> {
+    let hours = number(action, "hours")?;
+    if ![0, 1, 8, 24].contains(&hours) {
+        return Err(bad("hours"));
+    }
+    Ok((number(action, "channel")?, hours))
+}
+
 /// The change an app action asks for. Actions: `{kind: "createCategory",
 /// name}`, `{kind: "createChannel", name, voice?, forum?, library?,
 /// category?}`, `{kind:

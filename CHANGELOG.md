@@ -37,7 +37,11 @@ doesn't exist.
   send 5 messages with mentions an hour beyond the first few. A text over the
   limit waits and goes by itself. Bots, webhooks and conversations have no such
   limit. Counting tells the server nothing about who writes, but it sees who
-  sent a text that is over the limit.
+  sent a text that is over the limit. It keeps that for 7 days, then forgets
+  it, and copies on other servers never get it. The same holds for any other
+  text an app sends signed in where neither slow mode nor a library asks who
+  sent it; before, the server kept the sender for good. Servers need the update
+  for this.
 
 ### Fixed
 

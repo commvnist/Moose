@@ -162,7 +162,10 @@ Who writes in a community is hidden from its server (record 0006). That stays th
 
 **Signed sending for a while.** Somebody with Manage messages can require it in one channel for 1, 8 or 24 hours. Texts there then go over the signed-in connection, as in slow mode. Messages that can't be opened then have a sender the moderators can act on.
 
-- **The server learns who writes in that channel, when, for that time alone.** It doesn't learn what they write, nor who wrote anything before. It forgets who sent a message 7 days later, and other servers are never told.
+- **The server learns who writes in that channel, when, for that time alone.** It doesn't learn what they write, nor who wrote anything before. It forgets who sent a message 7 days later, and other servers are never told. Whoever runs it can have noted the sender meanwhile, and can often tell more by the time and the network address, as for any message.
+- The same 7 days holds for every other text an app sends signed in to a channel with neither slow mode nor a library: one over the limit, or one the server gave no token for. Before, the server kept that sender for good. Slow mode, libraries, pins, bots and webhook posts keep it as before.
+- While it is on the server takes sealed only deletions of one's own, and gives out no tokens for texts there. A text sent sealed and refused goes signed in, and is stored once.
+- A takeover, or a server that goes onward, doesn't turn it on again: it is off until somebody asks.
 - Everybody in the channel sees that it is on, until when, and who turned it on. A message already waiting asks before it goes.
 - Only a member's signed entry turns it on. A server can't, and an app that is asked for it without one says so.
 - What the server says about a sender is its word alone, and the app puts it that way.

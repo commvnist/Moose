@@ -4,6 +4,7 @@
 
 use crate::requests::unanswered::{Around, ForGood, Settled};
 use crate::*;
+use moose_core::community::MAX_SIGNED_SECONDS;
 
 impl Engine {
     /// Signs `change` as this member and submits it once the changes
@@ -31,6 +32,29 @@ impl Engine {
             message_id: id.to_be_bytes().to_vec(),
         });
         self.queue_change(change, of, now_ms, false)
+    }
+
+    /// Has texts in `channel` go signed in for `hours` from now, or ends
+    /// that with 0 ([`Community::signed_now`]).
+    ///
+    /// [`Community::signed_now`]: moose_core::community::Community::signed_now
+    pub fn signed_sending(&mut self, channel: Id, hours: u64, now_ms: u64) -> bool {
+        let now = now_ms / 1000;
+        let server = self.session.server_clock().at(now);
+        let head = self.community().map_or(0, |c| c.head_time);
+        // By the server's clock, which it ends by, but never more than the
+        // log takes after the entry's own time.
+        let most = now.max(head).saturating_add(MAX_SIGNED_SECONDS);
+        let until = match hours {
+            0 => 0,
+            hours => server.saturating_add(hours.saturating_mul(3600)).min(most),
+        };
+        let change = Change::EditChannel(pb::EditChannel {
+            channel,
+            signed_until: Some(until),
+            ..Default::default()
+        });
+        self.queue_change(change, None, now_ms, false)
     }
 
     /// [`Engine::change`], or with `anew` [`Engine::change_anew`].

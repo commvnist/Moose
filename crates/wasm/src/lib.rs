@@ -2666,6 +2666,14 @@ impl Session {
     /// (`mayNameAnew` in the view): only where the person said so.
     pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
         let action: Value = serde_json::from_str(action).map_err(err)?;
+        // `{kind: "signedSending", channel, hours: 0 | 1 | 8 | 24}`: texts
+        // there go signed in for so long, or no more.
+        if action["kind"] == "signedSending" {
+            let (channel, hours) = manage::signed_sending(&action)?;
+            self.changing()
+                .signed_sending(channel, hours, now_ms as u64);
+            return Ok(());
+        }
         let change = match (action["kind"].as_str(), self.engine.community()) {
             // `{kind: "approve", member}`: lets a member held back by the
             // approval level take part.
@@ -4041,6 +4049,9 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Notice(Notice::TrackingSenders) => {
             json!({"type": "notice", "notice": "trackingSenders"})
+        }
+        Event::Notice(Notice::AsksWhoSends) => {
+            json!({"type": "notice", "notice": "asksWhoSends"})
         }
         Event::Notice(Notice::InvalidState { channel, id }) => {
             json!({"type": "notice", "notice": "invalidState", "channel": channel, "id": id})

@@ -463,6 +463,16 @@ machines they can run at once.
   network address, whoever runs a server can often tell the sender of the
   others too.
 
+  A moderator can also have one channel's texts sent signed in for 1, 8 or 24
+  hours, when somebody misuses it: the server then sees who writes there for
+  that time, not what, and nothing written before. The app sends a text signed
+  in also when it is over its limit or the server gives it no other way. Of
+  such a text, sent with signed sending on or not, the server keeps who sent
+  it for 7 days and then forgets it, and copies on other servers never get it.
+  Channels with slow mode and libraries keep it as before. Whoever runs the
+  server can have noted it meanwhile, and what time and network address tell
+  stays as above.
+
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't
   keep it: the stored message, the copies other servers hold and new

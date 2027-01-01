@@ -416,6 +416,7 @@ export type EngineEvent =
   | { type: "reported"; channel: number; id: number; reached: number; moderators: number }
   | { type: "notice"; notice: "hidingChanges" }
   | { type: "notice"; notice: "trackingSenders" }
+  | { type: "notice"; notice: "asksWhoSends" }
   | { type: "notice"; notice: "invalidState"; channel: number; id: number }
   | { type: "notice"; notice: "equivocated"; identity: string }
   | { type: "notice"; notice: "trust"; trust: "fine" | "warn" | "paused" }
