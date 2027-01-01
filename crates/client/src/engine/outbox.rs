@@ -413,9 +413,9 @@ impl Engine {
                         );
                     }
                 }
-                let ch = self.messages.channels.entry(channel).or_default();
+                self.messages.know(channel);
                 if let Some(Outgoing::Pins(content)) = &sent
-                    && ch.seen.insert(a.id)
+                    && self.messages.see(channel, a.id)
                     && let Some(pb::content::Kind::Pins(list)) = &content.kind
                 {
                     let me = self.keys.identity.public();
@@ -438,7 +438,7 @@ impl Engine {
                 }
                 if let Some(Outgoing::Text(queued)) = &sent
                     && queued.deletes.is_empty()
-                    && self.messages.channels[&channel].seen.contains(&a.id)
+                    && self.messages.has_seen(channel, a.id)
                 {
                     let reference = self.reference_of(queued);
                     self.out.tell(Event::Stored { channel, reference });
@@ -454,18 +454,18 @@ impl Engine {
                         self.was_there(channel, a.id, queued);
                     }
                 }
-                let ch = self.messages.channels.entry(channel).or_default();
+                let mut ch = self.messages.reading(channel);
                 if let Some(Outgoing::Text(queued)) = sent
-                    && !ch.seen.contains(&a.id)
+                    && !ch.seen(a.id)
                 {
                     // Shown from here only where this try is what's
                     // stored: an earlier one has another envelope, and
                     // perhaps other uploads of the same files.
                     if !repeat || deleted {
-                        ch.seen.insert(a.id);
+                        ch.see(a.id);
                     }
                     if repeat && !deleted {
-                        ch.late.insert(a.id);
+                        ch.read_late(a.id);
                         self.messages.ask_late(channel, &mut self.out);
                     } else if let Some(shown) = rich::shown(&queued.content) {
                         let at = Sent {

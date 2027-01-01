@@ -1796,11 +1796,10 @@ fn a_text_taken_over_that_had_arrived_before_is_said_to_be_stored() {
         done: false,
     };
     // The other engine sent it, and this one was given it.
-    r.e.messages
-        .channels
+    r.e.channels_mut()
         .entry(channel)
         .or_default()
-        .seen
+        .seen_mut()
         .insert(5);
     assert!(r.e.take_over(&since.encode_to_vec(), now).unwrap());
     assert!(r.send_queued(r.log().head_sequence).is_some());
@@ -2158,14 +2157,14 @@ fn a_failover_the_old_hub_refused_is_undone_only_by_the_failovers_own_server() {
     // at b. What it heard deleted there doesn't count at the hub, whose
     // own messages have the same numbers.
     let ch = e.channels_mut().entry(1).or_default();
-    (ch.heard_deletions, ch.deletions_from) = (Some(9_000), 8_000);
+    ch.set_heard(Some(9_000), 8_000);
     let ch = e.channels_mut().entry(2).or_default();
-    (ch.heard_deletions, ch.deletions_from) = (Some(5), 3);
+    ch.set_heard(Some(5), 3);
     e.receive(&told(&moved, 7), T0).unwrap();
     let heard = [1, 2].map(|c| {
         (
-            e.channels()[&c].heard_deletions,
-            e.channels()[&c].deletions_from,
+            e.channels()[&c].heard_deletions(),
+            e.channels()[&c].deletions_from(),
         )
     });
     assert_eq!(heard, [(Some(0), 0); 2]);
@@ -3409,7 +3408,7 @@ fn a_text_that_cannot_be_opened_yet_is_not_given_up() {
             ..Default::default()
         }
     };
-    let early = |e: &Engine| e.channels()[&channel].early.len();
+    let early = |e: &Engine| e.channels()[&channel].early().len();
 
     // The group gets there with the commits that follow.
     e.arrived(text(1, 6), true);
@@ -3474,21 +3473,21 @@ fn a_device_updated_from_an_older_version_asks_for_every_deletion_whatever_it_op
 fn deletions_already_heard_are_asked_for_again_from_a_message_that_came_back() {
     let mut e = engine();
     let ch = e.channels_mut().entry(1).or_default();
-    (ch.heard_deletions, ch.deletions_from) = (Some(9_000), 8_000);
+    ch.set_heard(Some(9_000), 8_000);
     // Not connected: they are asked for as the channel is next read.
     e.hear_deletions_again(1, 5_000);
     assert_eq!(deletions_asked(&mut e), []);
     let ch = e.channels_mut().entry(1).or_default();
     assert_eq!(
-        (ch.heard_deletions, ch.deletions_from),
+        (ch.heard_deletions(), ch.deletions_from()),
         (Some(5_000), 5_000)
     );
-    ch.ready = true;
+    ch.set_ready(true);
     e.hear_deletions_again(1, 6_000);
     assert_eq!(deletions_asked(&mut e), [(5_000 - DELETIONS_OVERLAP, 0)]);
     // A channel that never heard of any asks from there too.
     e.hear_deletions_again(2, 70);
-    assert_eq!(e.channels()[&2].heard_deletions, Some(70));
+    assert_eq!(e.channels()[&2].heard_deletions(), Some(70));
 }
 
 #[test]
@@ -3503,7 +3502,8 @@ fn deletions_asked_for_before_older_ones_are_heard_again_do_not_stand_for_those(
     r.e.slots_mut().entry(channel).or_default().group = Some(group);
     let e = &mut r.e;
     let ch = e.channels_mut().entry(channel).or_default();
-    (ch.heard_deletions, ch.deletions_from, ch.ready) = (Some(9_000), 8_000, true);
+    ch.set_heard(Some(9_000), 8_000);
+    ch.set_ready(true);
     e.ask_deletions(channel);
     e.hear_deletions_again(channel, 5_000);
     let asked = [9_000, 5_000].map(|heard| (heard - DELETIONS_OVERLAP, 0));
@@ -3515,11 +3515,11 @@ fn deletions_asked_for_before_older_ones_are_heard_again_do_not_stand_for_those(
         ..Default::default()
     };
     let ch = e.channels_mut().entry(channel).or_default();
-    ch.seen.extend([6_000, 9_500]);
+    ch.seen_mut().extend([6_000, 9_500]);
     e.deletions(channel, vec![one(9_500)], asked[0].0, 0, None);
     let heard = |e: &Engine| {
         let ch = &e.channels()[&channel];
-        (ch.heard_deletions, ch.deletions_caught_up)
+        (ch.heard_deletions(), ch.deletions_caught_up())
     };
     assert_eq!(heard(e), (Some(5_000), false));
     // The connection drops before the second is: it is asked for again.
@@ -3535,7 +3535,10 @@ fn deletions_asked_for_before_older_ones_are_heard_again_do_not_stand_for_those(
 fn a_server_that_gives_the_same_deletions_again_is_not_asked_without_end() {
     let mut e = engine();
     for from in [None, Some(50)] {
-        e.channels_mut().entry(1).or_default().deletions_from = 9_000;
+        e.channels_mut()
+            .entry(1)
+            .or_default()
+            .set_deletions_from(9_000);
         e.deletions(1, deletions_after(100), 100, 0, from);
         assert_eq!(deletions_asked(&mut e), [(200, 1)]);
         e.deletions(1, deletions_after(100), 200, 1, from);
@@ -3548,13 +3551,16 @@ fn deletions_nobody_can_open_are_given_up_after_ten_more_pages() {
     let mut e = engine();
     let (mut after, mut stuck) = (0, 0);
     for page in 1..=11 {
-        assert_eq!(e.channels_mut().entry(1).or_default().heard_deletions, None);
+        assert_eq!(
+            e.channels_mut().entry(1).or_default().heard_deletions(),
+            None
+        );
         e.deletions(1, deletions_after(after), after, stuck, None);
         let asked = deletions_asked(&mut e);
         assert_eq!(asked.len(), 1, "after page {page}");
         (after, stuck) = asked[0];
     }
-    assert_eq!(e.channels()[&1].heard_deletions, Some(1_100));
+    assert_eq!(e.channels()[&1].heard_deletions(), Some(1_100));
 }
 
 /// Each request goes within one `pump`: what was queued, then what is due by

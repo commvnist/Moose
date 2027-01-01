@@ -82,9 +82,7 @@ impl Engine {
         self.look_outside();
         // One that is due isn't sent again after a split that dropped it.
         let (clock, now) = (*self.session.server_clock(), self.out.clock.now);
-        self.messages
-            .sent
-            .retain(|t| !clock.is_due(t.text.kept_from(t.taken_at), t.text.lasting.after, now));
+        self.messages.forget_due_sent(clock, now);
         let now_ms = self.out.clock.now_ms;
         let turns: Vec<Id> = self
             .groups

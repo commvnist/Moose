@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const SRC = fileURLToPath(new URL("../crates/client/src/", import.meta.url));
 /// Modules of crates/client/src that have been converted. A name is added when
 /// its module is.
-const CONVERTED = ["requests", "presence", "call", "session", "history", "layout", "names", "outbox"];
+const CONVERTED = ["requests", "presence", "call", "session", "history", "layout", "names", "outbox", "messages"];
 
 const blank = (text) => text.replace(/[^\n]/g, " ");
 

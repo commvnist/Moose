@@ -1,7 +1,7 @@
 //! Following the log with the groups: welcomes, placing, and who is
 //! claimed, handed on or returned.
 
-use crate::messages::pins;
+use crate::messages::{Readied, pins};
 use crate::*;
 
 impl Engine {
@@ -454,11 +454,7 @@ impl Engine {
                 group.adopt_channel_keys(channel, keys.clone());
                 handed = true;
             }
-            let ready = self
-                .messages
-                .channels
-                .get(&channel)
-                .is_some_and(|ch| ch.ready);
+            let ready = self.messages.ready(channel);
             let ch = self.groups.channels.entry(channel).or_default();
             if handed {
                 if ready {
@@ -491,17 +487,13 @@ impl Engine {
         };
         for channel in open {
             self.groups.channels.entry(channel).or_default();
-            let ch = self.messages.channels.entry(channel).or_default();
-            if !ch.ready {
-                (ch.ready, ch.newest_read, ch.whole) = (true, false, None);
-                self.out.tell(Event::ChannelReady { channel });
+            if let Readied::Now = self.messages.make_ready(channel, &mut self.out) {
                 self.ask_newest(channel);
                 pins::ask_pins(&mut self.out, channel, 0, 1);
                 self.forget_old_packages();
                 self.ask_deletions(channel);
             }
-            let early =
-                std::mem::take(&mut self.messages.channels.entry(channel).or_default().early);
+            let early = self.messages.take_early(channel);
             for m in early {
                 self.arrived(m, false);
             }

@@ -119,11 +119,11 @@ impl Engine {
     }
 
     pub(crate) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.messages.channels
+        self.messages.lent_channels()
     }
 
     pub(crate) fn channels_mut(&mut self) -> &mut BTreeMap<Id, Channel> {
-        &mut self.messages.channels
+        self.messages.lent_channels_mut()
     }
 
     pub(crate) fn slots(&self) -> &BTreeMap<Id, Slot> {
@@ -171,11 +171,11 @@ impl Engine {
     }
 
     pub(crate) fn sent(&self) -> &VecDeque<SentText> {
-        &self.messages.sent
+        self.messages.lent_sent()
     }
 
     pub(crate) fn sent_mut(&mut self) -> &mut VecDeque<SentText> {
-        &mut self.messages.sent
+        self.messages.lent_sent_mut()
     }
 
     pub(crate) fn server_clock_mut(&mut self) -> &mut ServerClock {
@@ -389,7 +389,7 @@ impl Engine {
     }
 
     pub(crate) fn set_deletions_missed(&mut self, missed: bool) {
-        self.messages.deletions_missed = missed;
+        self.messages.set_deletions_missed(missed);
     }
 
     pub(crate) fn queued_since(&self) -> &Vec<pb::QueuedSince> {

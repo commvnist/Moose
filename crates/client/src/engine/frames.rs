@@ -60,11 +60,7 @@ impl Engine {
             slot.retry_at = None;
         }
         self.outside_paused();
-        for channel in self.messages.channels.values_mut() {
-            channel.ready = false;
-            channel.deletions_caught_up = false;
-            channel.asking_deletions = false;
-        }
+        self.messages.channels_disconnected();
         self.outbox.queues_disconnected();
         for channel in self.groups.channels.values_mut() {
             // Keyring requests and answers belong to this connection's

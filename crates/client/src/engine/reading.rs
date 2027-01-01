@@ -40,7 +40,7 @@ impl Engine {
                     .collect(),
             })),
         };
-        self.messages.channels.entry(channel).or_default();
+        self.messages.know(channel);
         self.outbox.push(channel, Outgoing::Pins(content));
         self.sync_channel(channel);
         self.pump();
@@ -670,7 +670,7 @@ impl Engine {
         let me = self.identity();
         let named =
             |send_id: &[u8; 16]| moose_e2ee::encryption::message_ref(&me, send_id) == *reference;
-        self.messages.sent.retain(|t| !named(&t.text.send_id));
+        self.messages.forget_sent_text(&me, reference);
         self.drop_queued(channel, |t| named(&t.send_id));
         let edits = |t: &Queued| t.edits().is_some_and(|(_, of)| of == *reference);
         let left = self.drop_edits(channel, edits);

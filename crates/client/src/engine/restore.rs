@@ -15,7 +15,7 @@ impl Engine {
             .keys()
             .copied()
             .chain(self.outbox.channels())
-            .chain(self.messages.channels.keys().copied())
+            .chain(self.messages.known())
             .collect();
         let groups = channel_ids
             .into_iter()
@@ -90,7 +90,6 @@ impl Engine {
             names_at: if names.is_empty() { 0 } else { names_at },
             names,
             measurements: self.presence.measured.saved(),
-            deletions_kept: !self.messages.deletions_missed,
             deletions_whole: true,
             introduced: self.presence.statuses.introduced(),
             statuses_seen: self.presence.statuses.statuses_seen(),
@@ -98,27 +97,6 @@ impl Engine {
             changes_landed: self.out.requests.changes_landed_saved(),
             groups_noted: self.noted_saved(),
             channel_stays,
-            sent: self
-                .messages
-                .sent
-                .iter()
-                .map(|t| pb::SentText {
-                    hub: t.hub.clone(),
-                    space: t.space,
-                    id: t.id,
-                    channel: t.channel,
-                    text: Some(t.text.saved()),
-                    taken_at: t.taken_at,
-                    since: Some(t.since),
-                    earlier: { t.earlier.iter() }
-                        .map(|(edited_in, words)| pb::EarlierWords {
-                            edited_in: *edited_in,
-                            words: Some(words.clone()),
-                        })
-                        .collect(),
-                    unread: t.unread,
-                })
-                .collect(),
             ..Default::default()
         };
         let community = self.replay.community.as_ref();
@@ -261,28 +239,13 @@ impl Engine {
             .restore_changes_landed(std::mem::take(&mut state.changes_landed));
         engine.presence.measured =
             presence::Measured::restore(std::mem::take(&mut state.measurements), 0);
-        engine.messages.sent = std::mem::take(&mut state.sent)
-            .into_iter()
-            .filter_map(|t| {
-                let text = t.text?;
-                let send_id = text.send_id.clone().try_into().ok()?;
-                Some(SentText {
-                    hub: t.hub,
-                    space: t.space,
-                    since: t.since.unwrap_or(taken_over::UNNAMED),
-                    id: t.id,
-                    channel: t.channel,
-                    text: Queued::restored(text, send_id),
-                    taken_at: t.taken_at,
-                    earlier: { t.earlier.into_iter() }
-                        .filter_map(|e| Some((e.edited_in, e.words?)))
-                        .collect(),
-                    unread: t.unread,
-                })
-            })
-            .collect();
+        engine
+            .messages
+            .restore_sent(std::mem::take(&mut state.sent));
         engine.clear_pending_requests();
-        engine.messages.deletions_missed = !(state.deletions_kept && state.deletions_whole);
+        engine
+            .messages
+            .restore_deletions_kept(state.deletions_kept && state.deletions_whole);
         let me = engine.identity();
         engine.set_member(
             engine
@@ -302,14 +265,14 @@ impl Engine {
         // A channel the state lists starts from what was saved of it, not
         // from what the replay above did to it; the others keep that.
         for g in &state.groups {
-            engine.messages.channels.remove(&g.channel);
+            engine.messages.forget(g.channel);
             engine.outbox.remove_channel(g.channel);
         }
         engine.messages.restore_saved(&state);
         for g in &state.groups {
-            engine.messages.channels.entry(g.channel).or_default();
+            engine.messages.know(g.channel);
         }
-        let shown: Vec<Id> = engine.messages.channels.keys().copied().collect();
+        let shown: Vec<Id> = engine.messages.known().collect();
         for channel in shown {
             engine.groups.channels.entry(channel).or_default();
         }

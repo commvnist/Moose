@@ -3,7 +3,7 @@
 //! the server answers to the requests of messages, reports and posts, with
 //! its refusals.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use moose_core::keys::PublicKey;
 use moose_e2ee::encryption::Opened;
@@ -11,6 +11,7 @@ use moose_proto::v1 as pb;
 
 use crate::history::Replay;
 use crate::layout::{Layout, Seen};
+use crate::messages::channel::ChannelMessages;
 use crate::messages::moderation::{self, Filing};
 use crate::messages::own_changes::{self, Compared, Late};
 use crate::messages::{Around, Messages, pages};
@@ -67,6 +68,33 @@ impl Engine {
             self.out.clock,
         );
         (&mut self.messages, around, &mut self.out)
+    }
+
+    /// Each channel's messages, for the Hosts of groups and divergence,
+    /// which are handed the whole engine until Phase 3 of the modularization
+    /// converts those two modules. Nothing else reads them this way, and it
+    /// goes with them; the same holds for the three below and for
+    /// [`Engine::hosts_posts_wait_for_log`].
+    pub(crate) fn hosts_channels(&self) -> &BTreeMap<Id, ChannelMessages> {
+        self.messages.lent_channels()
+    }
+
+    pub(crate) fn hosts_channels_mut(&mut self) -> &mut BTreeMap<Id, ChannelMessages> {
+        self.messages.lent_channels_mut()
+    }
+
+    pub(crate) fn hosts_sent(&self) -> &VecDeque<SentText> {
+        self.messages.lent_sent()
+    }
+
+    pub(crate) fn hosts_sent_mut(&mut self) -> &mut VecDeque<SentText> {
+        self.messages.lent_sent_mut()
+    }
+
+    /// Has webhook posts asked for once the log is read, for divergence's
+    /// Host.
+    pub(crate) fn hosts_posts_wait_for_log(&mut self) {
+        self.messages.posts.wait_for_log();
     }
 
     /// Why `text` may not be sent in `channel` under the automod rules

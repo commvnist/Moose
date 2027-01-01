@@ -185,3 +185,76 @@ fn ask_deletions_after(out: &mut Out, channel: Id, after: u64, stuck: u8, from: 
         }),
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The questions for deletions that wait: after which message, and
+    /// from which older one.
+    fn asked(out: &mut Out) -> Vec<(u64, Option<u64>)> {
+        let queued = out.requests.take_queued_requests().into_iter();
+        queued
+            .filter_map(|(_, pending, _)| match pending {
+                Pending::Deletions { after, from, .. } => Some((after, from)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn heard(messages: &Messages) -> (Option<u64>, u64, bool) {
+        let ch = &messages.channels[&1];
+        (
+            ch.heard_deletions,
+            ch.deletions_from,
+            ch.deletions_caught_up,
+        )
+    }
+
+    fn page(id: u64, after: u64) -> DeletionsPage {
+        let mut page = vec![pb::StoredMessage {
+            id,
+            deletion: true,
+            ..Default::default()
+        }];
+        deletions_page(&mut page, after)
+    }
+
+    /// Nothing is noted as heard that wasn't: not past what doesn't open,
+    /// and not by an answer to what was asked before older ones had to be
+    /// heard again.
+    #[test]
+    fn deletions_are_noted_as_heard_only_where_they_were() {
+        let (mut messages, mut out) = (Messages::default(), Out::default());
+        messages.ask_older_deletions(1, 9_000, &mut out);
+        assert_eq!(asked(&mut out), [(8_000, None)]);
+        assert!(messages.asking_deletions(1));
+        messages.ask_older_deletions(1, 5_000, &mut out);
+        assert_eq!(asked(&mut out), [(5_000, Some(5_000))]);
+        messages.ask_older_deletions(1, 9_500, &mut out);
+        assert_eq!(asked(&mut out), []);
+
+        // One that doesn't open: it is asked for again.
+        let read = page(6_000, 5_000);
+        let answered = messages.deletions_read(1, read, 5_000, 0, Some(5_000), true, &mut out);
+        assert!(matches!(answered, Answered::NotThis));
+        assert_eq!(heard(&messages), (Some(9_000), 9_000, false));
+
+        messages.hear_deletions_again(1, 2_000, &mut out);
+        assert_eq!(asked(&mut out), []);
+        assert_eq!(heard(&messages), (Some(2_000), 2_000, false));
+        let read = page(9_900, 8_000);
+        let answered = messages.deletions_read(1, read, 8_000, 0, None, false, &mut out);
+        assert!(matches!(answered, Answered::NotThis));
+        assert_eq!(heard(&messages), (Some(2_000), 2_000, false));
+
+        messages.ask_deletions(1, &mut out);
+        assert_eq!(asked(&mut out), [(1_000, None)]);
+        let read = page(9_900, 1_000);
+        let answered = messages.deletions_read(1, read, 1_000, 0, None, false, &mut out);
+        assert!(matches!(answered, Answered::All));
+        assert_eq!(heard(&messages), (Some(9_900), 2_000, true));
+        assert!(messages.no_more_deletions(1) == Waited::ForThem);
+        assert!(messages.no_more_deletions(1) == Waited::No);
+    }
+}

@@ -233,7 +233,7 @@ impl Engine {
     /// Marks each channel of the slot not ready: its group is gone.
     pub(crate) fn unready(&mut self, slot: Id) {
         for channel in self.slot_channels(slot) {
-            self.messages.channels.entry(channel).or_default().ready = false;
+            self.messages.unready(channel);
         }
     }
 

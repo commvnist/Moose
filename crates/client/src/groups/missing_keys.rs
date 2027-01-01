@@ -1068,7 +1068,7 @@ mod tests {
         let request = e.device().seal(&group, ask, None, 1).unwrap();
         let request = group.open(&request).unwrap();
         e.set_signed_in(true);
-        e.messages.channels.entry(7).or_default().ready = true;
+        e.channels_mut().entry(7).or_default().set_ready(true);
         let ch = e.groups.keys_mut(7);
         let late = &mut ch.groups.late_answers;
         late.keep(3, &request, 9);

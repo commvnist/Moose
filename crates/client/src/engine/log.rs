@@ -346,13 +346,10 @@ impl Engine {
     pub(crate) fn note_sent_at(&mut self, channel: Id, id: u64, text: &Queued, taken_at: u64) {
         let (hub, space) = (self.hub_name().to_owned(), self.hub_space());
         let since = self.stay_since().unwrap_or(0);
-        let noted = |t: &SentText| (t.channel, t.id, t.since) == (channel, id, since);
-        if self.messages.sent.iter().any(noted) {
+        if self.messages.noted(channel, id, since) {
             return;
         }
-        if self.messages.sent.len() >= SENT_KEPT
-            && let Some(before) = self.messages.sent.pop_front()
-        {
+        if let Some(before) = self.messages.make_room_for_sent() {
             self.sent_long_before(&before);
         }
         let mut text = text.clone();
@@ -360,7 +357,7 @@ impl Engine {
             // The hub's says so, or it was given back.
             (text.edit, text.edited_in) = (None, 0);
         }
-        self.messages.sent.push_back(SentText {
+        self.messages.note_sent(SentText {
             hub,
             space,
             since,
@@ -583,13 +580,7 @@ impl Engine {
             self.own_one_goes(channel, id);
             // Nor does the hub of a failover get it again.
             let there = self.log_stay();
-            self.messages.sent.retain(|t| {
-                t.channel != channel
-                    || t.stay() != there
-                    || (t.id != id
-                        && taken_over::target(&t.text.content) != Some(id)
-                        && t.text.thread.is_none_or(|t| t.id != id))
-            });
+            self.messages.forget_sent_deleted(channel, &there, id);
             self.deletion_landed(channel, id);
             if let Some(ch) = self.groups.channels.get_mut(&channel) {
                 ch.groups.missing_done_with(id);
@@ -686,11 +677,7 @@ impl Engine {
             return false;
         }
         let text = matches!(self.outbox.front(channel), Some(Outgoing::Text(_)));
-        let ch = self.messages.channels.entry(channel).or_default();
-        let first = ch.refused.as_deref() != Some(send_id);
-        if text && first {
-            ch.refused = Some(send_id.to_vec());
-        }
+        let first = self.messages.note_refused(channel, send_id, text);
         text && (first || fetching)
     }
 
@@ -787,7 +774,7 @@ impl Engine {
                     let keys = group.leave(channel, sequence).unwrap_or_default();
                     let ch = self.groups.channels.entry(channel).or_default();
                     ch.kept_keys.extend(keys);
-                    self.messages.channels.entry(channel).or_default().ready = false;
+                    self.messages.unready(channel);
                 }
                 // One this device reads no more is followed no further.
                 let leaving: Vec<Id> = group.leaving().map(|l| l.channel).collect();
@@ -874,9 +861,7 @@ impl Engine {
                 self.keep(Keep::Now);
             }
         }
-        for ch in self.messages.channels.values_mut() {
-            ch.ready = false;
-        }
+        self.messages.unready_all();
         let log = std::mem::take(&mut self.replay.log);
         let events = self.out.events_waiting();
         self.replay.community = None;

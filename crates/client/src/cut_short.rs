@@ -23,7 +23,7 @@ fn history_refused_while_a_text_is_out_sends_nothing_twice() {
             .unwrap();
     let s = r.e.slots_mut().entry(slot).or_default();
     (s.group, s.busy, s.again) = (Some(group), true, false);
-    r.e.channels_mut().entry(slot).or_default().ready = true;
+    r.e.channels_mut().entry(slot).or_default().set_ready(true);
     r.e.send_text(slot, "one", now);
     r.e.send_text(slot, "two", now);
     r.e.clear_queued_requests();
@@ -60,7 +60,7 @@ fn a_text_the_server_refuses_while_the_conversation_moves_isnt_given_back() {
                 .unwrap();
         let s = r.e.slots_mut().entry(slot).or_default();
         (s.group, s.busy, s.again) = (Some(group), false, false);
-        r.e.channels_mut().entry(slot).or_default().ready = true;
+        r.e.channels_mut().entry(slot).or_default().set_ready(true);
         r.e.clear_queued_requests();
         r.e.clear_inflight_requests();
         r.e.events_mut().clear();
@@ -501,7 +501,10 @@ fn a_message_the_server_no_longer_has_waits_for_no_key() {
 fn what_waits_for_a_key_is_looked_for_though_none_is_asked_for() {
     let mut r = Read::owned();
     let (general, now) = (r.channel, r.e.now_ms());
-    r.e.messages.channels.entry(general).or_default().ready = true;
+    r.e.channels_mut()
+        .entry(general)
+        .or_default()
+        .set_ready(true);
     r.e.groups
         .keys_mut(general)
         .groups
@@ -693,7 +696,7 @@ fn messages_that_came_late_are_asked_for_together_and_once() {
         r.e.channels_mut()
             .entry(general)
             .or_default()
-            .late
+            .late_mut()
             .extend(late);
         r.e.ask_late(general);
         r.e.pump();
@@ -732,7 +735,7 @@ fn a_message_that_came_late_is_asked_for_though_a_failover_looks_at_its_number()
         r.e.channels_mut()
             .entry(channel)
             .or_default()
-            .late
+            .late_mut()
             .insert(120);
         r.e.ask_late(channel);
         r.e.pump();

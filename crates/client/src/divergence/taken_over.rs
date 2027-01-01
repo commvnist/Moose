@@ -1455,7 +1455,7 @@ impl Divergence {
         for opening in host
             .channels_mut()
             .values_mut()
-            .flat_map(|c| c.opened.values_mut())
+            .flat_map(|c| c.openings_mut())
         {
             if opening.last >= split {
                 let both = opening.since < split;
@@ -1491,7 +1491,7 @@ impl Divergence {
         for opening in host
             .channels_mut()
             .values_mut()
-            .flat_map(|c| c.opened.values_mut())
+            .flat_map(|c| c.openings_mut())
         {
             for since in [&mut opening.since, &mut opening.last] {
                 *since = moved.get(since).copied().unwrap_or(*since);
@@ -1683,7 +1683,7 @@ impl Divergence {
         id: u64,
         since: u64,
     ) -> Option<[u8; 16]> {
-        let mut opened = view.channels().get(&channel)?.opened.values();
+        let mut opened = view.channels().get(&channel)?.openings();
         let then = |o: &&crate::FirstOpening| [o.since, o.last].contains(&since);
         opened
             .find(|o| o.id == id && then(o))
@@ -1704,7 +1704,7 @@ impl Divergence {
             return Some(id);
         }
         let here = self.stay.unwrap_or(0);
-        let mut opened = view.channels().get(&channel)?.opened.values();
+        let mut opened = view.channels().get(&channel)?.openings();
         opened
             .find(|o| o.reference == Some(of) && o.last == here)
             .map(|o| o.id)
@@ -1730,11 +1730,11 @@ impl Divergence {
             let seen = host
                 .channels()
                 .get(&channel)
-                .and_then(|ch| ch.seen.iter().max());
+                .and_then(|ch| ch.newest_seen());
             let sent = host.sent().iter().filter(|t| t.channel == channel);
             let sent = sent.map(|t| t.id).max();
             let reading = Reading {
-                newest: known.max(seen.copied().unwrap_or(0)).max(sent.unwrap_or(0)),
+                newest: known.max(seen.unwrap_or(0)).max(sent.unwrap_or(0)),
                 ..Default::default()
             };
             let unread = Settling::Unread(Box::new(reading));
@@ -1761,17 +1761,7 @@ impl Divergence {
     /// The numbers the old hub gave mean other messages now, or none.
     pub(super) fn forget_numbers(&mut self, host: &mut DivergenceHost<'_>) {
         for ch in host.channels_mut().values_mut() {
-            ch.seen.clear();
-            ch.early.clear();
-            ch.late.clear();
-            ch.empty = None;
-            ch.pins = None;
-            // One in step already begins anew.
-            (ch.ready, ch.newest_read, ch.whole) = (false, false, None);
-            (ch.asking_deletions, ch.deletions_caught_up) = (false, false);
-            if let Some(heard) = &mut ch.heard_deletions {
-                (*heard, ch.deletions_from) = (0, 0);
-            }
+            ch.forget_numbers();
         }
         for ch in host.key_states_mut().values_mut() {
             ch.groups.forget_missing();
@@ -3237,7 +3227,10 @@ impl Divergence {
         refused: bool,
         whole: bool,
     ) {
-        host.channels_mut().entry(channel).or_default().whole = Some(whole);
+        host.channels_mut()
+            .entry(channel)
+            .or_default()
+            .set_whole(whole);
         if let Some(reading) = self.unsettled.unread(channel) {
             (reading.begun, reading.refused) = (true, refused);
             (reading.whole, reading.asking) = (whole, reading.asking && !refused);
@@ -3491,7 +3484,8 @@ impl Divergence {
         let unread = unread.filter(|(_, s)| matches!(s, Settling::Unread(_)));
         for channel in unread.map(|(&channel, _)| channel).collect::<Vec<_>>() {
             let ch = host.channels().get(&channel);
-            let (ready, deletions) = ch.map_or((false, false), |c| (c.ready, c.asking_deletions));
+            let (ready, deletions) =
+                ch.map_or((false, false), |c| (c.ready(), c.asking_deletions()));
             let reads = host.reads_texts(channel);
             let Some(reading) = self.unsettled.unread(channel) else {
                 continue;
@@ -4895,7 +4889,7 @@ impl Divergence {
             return back();
         }
         let ch = view.channels().get(&channel);
-        let Some((ch, whole)) = ch.and_then(|ch| Some((ch, ch.whole?))) else {
+        let Some((ch, whole)) = ch.and_then(|ch| Some((ch, ch.whole()?))) else {
             return Again::Waits;
         };
         if self.unsettled.holds(channel) {
@@ -4905,7 +4899,7 @@ impl Divergence {
             .queues()
             .get(&channel)
             .is_some_and(|q| q.iter().any(|o| matches!(o, Outgoing::Text(_))));
-        match whole && !writes && ch.written_at <= made {
+        match whole && !writes && ch.written_at() <= made {
             true => Again::Make(again),
             false => back(),
         }
@@ -5138,7 +5132,10 @@ mod tests {
             self.signs_in(r);
             for &channel in channels {
                 has_a_group(r, channel);
-                r.e.channels_mut().entry(channel).or_default().ready = true;
+                r.e.channels_mut()
+                    .entry(channel)
+                    .or_default()
+                    .set_ready(true);
                 r.e.ask_newest(channel);
             }
             self.answers(r)
@@ -5582,7 +5579,7 @@ mod tests {
         r.e.channels_mut()
             .entry(channel)
             .or_default()
-            .seen
+            .seen_mut()
             .insert(9);
         let base = r.log().head_sequence;
         let moved = Change::HubMove(pb::HubMove {
@@ -5599,8 +5596,7 @@ mod tests {
         assert!(!r.e.take().1.contains(&Event::ReadAnew));
         assert!(!r.e.divergence.unsettled.holds(channel) && r.e.unsettled_channels().is_empty());
         assert!(
-            r.e.messages.channels[&channel].seen.contains(&9)
-                && r.e.outbox().queue(channel).is_empty()
+            r.e.channels()[&channel].seen().contains(&9) && r.e.outbox().queue(channel).is_empty()
         );
         let t = &r.e.sent()[0];
         assert_eq!((t.id, t.hub.as_str(), t.space), (9, "b.example", 7));
@@ -6065,7 +6061,11 @@ mod tests {
         let (channel, now) = (r.channel, r.e.now());
         r.e.send_text(channel, "seen", now * 1_000);
         r.send_queued(1).unwrap();
-        r.e.channels_mut().get_mut(&channel).unwrap().seen.insert(9);
+        r.e.channels_mut()
+            .get_mut(&channel)
+            .unwrap()
+            .seen_mut()
+            .insert(9);
         r.accept(9, now);
         assert_eq!(r.e.sent().iter().map(|t| t.id).collect::<Vec<_>>(), [9]);
     }
@@ -8433,7 +8433,8 @@ mod tests {
             let queued = Queued::text("waits");
             let id = queued.send_id;
             let ch = r.e.channels_mut().entry(channel).or_default();
-            (ch.ready, ch.newest_read) = (true, true);
+            ch.set_ready(true);
+            ch.set_newest_read(true);
             let mut hub = Hub::default();
             hub.takes_as(&mut r, 95, text("waits"), now, id);
             hub.read(&mut r);
@@ -8904,7 +8905,10 @@ mod tests {
         hub.takes_as(&mut r, 90, text("rude"), now - 60, send_id);
         hub.rows.get_mut(&90).unwrap().thread = 80;
         let opens = |hub: &mut Hub, r: &mut Read| {
-            r.e.channels_mut().entry(channel).or_default().ready = true;
+            r.e.channels_mut()
+                .entry(channel)
+                .or_default()
+                .set_ready(true);
             r.e.load_thread(channel, 80, 0);
             hub.answers(r);
         };
@@ -9796,7 +9800,10 @@ mod tests {
             r.e.divergence.unsettled.hub_says(&[says]);
             r.e.settling_starts();
             assert!(r.e.divergence.unsettled.said_through().is_none());
-            r.e.channels_mut().entry(r.channel).or_default().ready = true;
+            r.e.channels_mut()
+                .entry(r.channel)
+                .or_default()
+                .set_ready(true);
             r.e.ask_newest(r.channel);
             let events = hub.answers(&mut r);
             assert_eq!(copied(&events), [(r.channel, Some(90))]);
@@ -11061,7 +11068,7 @@ mod tests {
                 self.others.extend(self.other.e.take().1);
                 let of = self.ids[&id];
                 let said = &self.all[&of];
-                let opened = self.other.e.channels()[&said.channel].seen.contains(&id);
+                let opened = self.other.e.channels()[&said.channel].seen().contains(&id);
                 if opened && !said.closed {
                     self.knows[self.which ^ 1].insert(of);
                 }

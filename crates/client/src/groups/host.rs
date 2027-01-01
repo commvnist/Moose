@@ -27,9 +27,9 @@ impl<'a> GroupsHost<'a> {
 
     /// The channels whose group follows the log.
     pub(super) fn ready_channels(&self) -> BTreeSet<Id> {
-        let channels = self.0.messages.channels.iter();
+        let channels = self.0.hosts_channels().iter();
         channels
-            .filter(|(_, c)| c.ready)
+            .filter(|(_, c)| c.ready())
             .map(|(&id, _)| id)
             .collect()
     }
@@ -37,10 +37,9 @@ impl<'a> GroupsHost<'a> {
     /// Whether the channel's group follows the log.
     pub(super) fn ready(&self, channel: Id) -> bool {
         self.0
-            .messages
-            .channels
+            .hosts_channels()
             .get(&channel)
-            .is_some_and(|c| c.ready)
+            .is_some_and(|c| c.ready())
     }
 
     pub(super) fn new(engine: &'a mut Engine) -> Self {
@@ -274,10 +273,9 @@ impl<'a> GroupsView<'a> {
     /// Whether the channel's group follows the log.
     pub(super) fn ready(&self, channel: Id) -> bool {
         self.0
-            .messages
-            .channels
+            .hosts_channels()
             .get(&channel)
-            .is_some_and(|c| c.ready)
+            .is_some_and(|c| c.ready())
     }
 
     pub(super) fn new(engine: &'a Engine) -> Self {

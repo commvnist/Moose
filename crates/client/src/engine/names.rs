@@ -105,15 +105,13 @@ impl Engine {
         let slot = self
             .slot_of(channel)
             .and_then(|slot| self.groups.slots.get(&slot));
-        let (Some(s), Some(ch)) = (slot, self.messages.channels.get(&channel)) else {
+        let Some(s) = slot else {
             return false;
         };
         s.group.as_ref().is_some_and(|g| g.is_active())
             && !s.unordered
             && s.beyond.is_none()
-            && ch.ready
-            && ch.newest_read
-            && ch.early.is_empty()
+            && self.messages.read_to_the_end(channel)
             && !self.asked(|p| matches!(p, Pending::ControlRows { channel: of } if *of == channel))
     }
 

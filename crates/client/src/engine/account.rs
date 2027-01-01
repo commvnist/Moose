@@ -50,7 +50,7 @@ impl Engine {
         let content = pb::Content {
             kind: Some(pb::content::Kind::Measurements(m)),
         };
-        self.messages.channels.entry(channel).or_default();
+        self.messages.know(channel);
         self.outbox.push(channel, Outgoing::Control(content));
         self.sync_channel(channel);
         self.pump();
@@ -175,7 +175,7 @@ impl Engine {
             if ch.kept_keys.is_empty() {
                 ch.inherited = true;
                 // So may the messages kept under them be.
-                self.messages.deletions_missed = true;
+                self.messages.deletions_may_be_missed();
             }
             ch.kept_keys.extend(keys);
         }
@@ -483,7 +483,7 @@ impl Engine {
     /// [`SETS_KEPT`] stay, and older ones go only once the server holds the
     /// newest set and this device is in step in every channel it reads.
     pub(super) fn forget_old_packages(&mut self) {
-        let in_step = |id| self.messages.channels.get(id).is_some_and(|ch| ch.ready);
+        let in_step = |&id: &Id| self.messages.ready(id);
         if self.session.old_packages() && self.text_channel_ids().iter().all(in_step) {
             self.session.set_old_packages(false);
             self.forget_packages(SETS_KEPT);

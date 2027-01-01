@@ -21,11 +21,7 @@ impl Engine {
                 .take_next(self.out.clock.now_ms, |channel| {
                     // The person looks at it, or an edit waits for its messages.
                     self.open_channel == Some(channel)
-                        || (self
-                            .messages
-                            .channels
-                            .get(&channel)
-                            .is_some_and(|ch| ch.asking_deletions)
+                        || (self.messages.asking_deletions(channel)
                             && matches!(
                                 self.outbox.front(channel),
                                 Some(Outgoing::Text(t)) if t.edits().is_some()

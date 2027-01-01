@@ -137,16 +137,14 @@ impl Engine {
                 .is_some_and(|c| c.channels.contains_key(id))
         };
         let kept = |id: &Id| {
-            self.messages.channels.contains_key(id)
+            self.messages.knows(*id)
                 || self.groups.channels.contains_key(id)
                 || self.outbox.has_queue(*id)
         };
         let unknown: BTreeSet<Id> = self
             .messages
-            .channels
-            .keys()
-            .chain(self.groups.channels.keys())
-            .copied()
+            .known()
+            .chain(self.groups.channels.keys().copied())
             .chain(self.outbox.channels())
             .filter(|id| !known(id))
             .collect();

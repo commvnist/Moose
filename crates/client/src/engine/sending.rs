@@ -23,7 +23,7 @@ impl Engine {
             .as_slice()
             .try_into()
             .map_err(|_| ClientError::Malformed)?;
-        let was_sent = || self.messages.sent.iter().any(|t| t.text.send_id == send_id);
+        let was_sent = || self.messages.sent_with(send_id);
         self.outbox
             .queue_again(saved.channel, text, send_id, saved.done, was_sent);
         Ok(())
@@ -43,7 +43,7 @@ impl Engine {
             .as_slice()
             .try_into()
             .map_err(|_| ClientError::Malformed)?;
-        if saved.done || self.messages.sent.iter().any(|t| t.text.send_id == send_id) {
+        if saved.done || self.messages.sent_with(send_id) {
             return Ok(false);
         }
         let held = |o: &Outgoing| matches!(o, Outgoing::Text(t) if t.send_id == send_id);
@@ -471,9 +471,7 @@ impl Engine {
     pub(super) fn drop_edits(&mut self, channel: Id, named: impl Fn(&Queued) -> bool) -> bool {
         let named = |t: &Queued| t.edits().is_some() && named(t);
         // Nor should a split that dropped one have it sent again.
-        self.messages
-            .sent
-            .retain(|t| t.channel != channel || !named(&t.text));
+        self.messages.forget_sent_edits(channel, &named);
         let recalled = self.recall(channel, named);
         let Silenced { left, waited_for } =
             self.outbox.silence_edits(&mut self.out, channel, named);
@@ -592,7 +590,7 @@ impl Engine {
         }
         self.outbox
             .keep_queued(&mut self.out, channel, text.saved());
-        self.messages.channels.entry(channel).or_default();
+        self.messages.know(channel);
         self.outbox.push(channel, Outgoing::Text(text));
         if self.waits_for_owner(channel) {
             // The person is asked, now that something waits.
@@ -620,11 +618,7 @@ impl Engine {
         };
         let in_step = self.signed_in()
             && self.member()
-            && self
-                .messages
-                .channels
-                .get(&channel)
-                .is_some_and(|ch| ch.ready)
+            && self.messages.ready(channel)
             && self
                 .groups
                 .slots
@@ -883,11 +877,7 @@ impl Engine {
             self.idle(slot);
             return Ok(());
         };
-        let asking = self
-            .messages
-            .channels
-            .get(&channel)
-            .is_some_and(|ch| ch.asking_deletions);
+        let asking = self.messages.asking_deletions(channel);
         if asking
             && matches!(
                 self.outbox.front(channel),

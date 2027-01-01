@@ -75,11 +75,11 @@ impl<'a> DivergenceHost<'a> {
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.messages.channels
+        self.0.hosts_channels()
     }
 
     pub(super) fn channels_mut(&mut self) -> &mut BTreeMap<Id, Channel> {
-        &mut self.0.messages.channels
+        self.0.hosts_channels_mut()
     }
 
     pub(super) fn slots_mut(&mut self) -> &mut BTreeMap<Id, Slot> {
@@ -87,11 +87,11 @@ impl<'a> DivergenceHost<'a> {
     }
 
     pub(super) fn sent(&self) -> &VecDeque<SentText> {
-        &self.0.messages.sent
+        self.0.hosts_sent()
     }
 
     pub(super) fn sent_mut(&mut self) -> &mut VecDeque<SentText> {
-        &mut self.0.messages.sent
+        self.0.hosts_sent_mut()
     }
 
     pub(super) fn shown_community(&self) -> Option<Community> {
@@ -163,7 +163,7 @@ impl<'a> DivergenceHost<'a> {
     }
 
     pub(super) fn set_posts_wait_for_log(&mut self) {
-        self.0.messages.posts.wait_for_log();
+        self.0.hosts_posts_wait_for_log();
     }
 
     pub(super) fn text_channel_ids(&self) -> Vec<Id> {
@@ -369,7 +369,7 @@ impl<'a> DivergenceView<'a> {
     }
 
     pub(super) fn channels(&self) -> &BTreeMap<Id, Channel> {
-        &self.0.messages.channels
+        self.0.hosts_channels()
     }
 
     pub(super) fn slots(&self) -> &BTreeMap<Id, Slot> {
@@ -377,7 +377,7 @@ impl<'a> DivergenceView<'a> {
     }
 
     pub(super) fn sent(&self) -> &VecDeque<SentText> {
-        &self.0.messages.sent
+        self.0.hosts_sent()
     }
 
     pub(super) fn names_keys(&self) -> &NamesKeys {

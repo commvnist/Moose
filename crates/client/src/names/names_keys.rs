@@ -403,7 +403,7 @@ fn rows_that_show_nothing_cost_no_pages_or_only_once() {
     rows.extend((61..=4_860).map(|id| (id, true)));
     // One that leaves them out: the page, and the newest of them apart.
     assert_eq!(history(&mut r, &rows, true), 2);
-    assert_eq!(r.e.channels()[&r.channel].empty, None);
+    assert_eq!(r.e.channels()[&r.channel].empty_rows(), None);
 
     // One from before.
     assert_eq!(history(&mut r, &rows, false), BACK_PAGES as usize);
@@ -415,7 +415,10 @@ fn rows_that_show_nothing_cost_no_pages_or_only_once() {
         r.e.set_time(T0 * 1_000);
     };
     let down_to = 4_860 - 50 - 39 * 100 + 1;
-    assert_eq!(r.e.channels()[&r.channel].empty, Some((4_861, down_to)));
+    assert_eq!(
+        r.e.channels()[&r.channel].empty_rows(),
+        Some((4_861, down_to))
+    );
     restart(&mut r);
     // It goes on from there, to what there is to show.
     rows.push((4_861, false));
@@ -426,12 +429,12 @@ fn rows_that_show_nothing_cost_no_pages_or_only_once() {
     assert!(history(&mut r, &rows, false) <= 3);
 
     // Nor again where something written there still waits.
-    let (noted, now) = (r.e.channels()[&r.channel].empty, r.e.now_ms());
+    let (noted, now) = (r.e.channels()[&r.channel].empty_rows(), r.e.now_ms());
     r.e.set_signed_in(false);
     r.e.send_text(r.channel, "hello", now);
     restart(&mut r);
     assert!(!r.e.outbox().queue(r.channel).is_empty());
-    assert_eq!(r.e.channels()[&r.channel].empty, noted);
+    assert_eq!(r.e.channels()[&r.channel].empty_rows(), noted);
 }
 
 /// A device whose key package can't be used is asked for one now and then,
@@ -485,7 +488,7 @@ fn rows_read_without_a_group_are_read_again_once_there_is_one() {
     rows.extend((301..=700).map(|id| (id, true)));
     for filters in [false, true] {
         assert_eq!(history(&mut r, &rows, filters), 1);
-        assert_eq!(r.e.channels()[&r.channel].empty, None);
+        assert_eq!(r.e.channels()[&r.channel].empty_rows(), None);
     }
     let state = pb::ClientState::decode(r.e.snapshot().as_slice()).unwrap();
     assert_eq!(state.empty_rows, []);
@@ -493,7 +496,7 @@ fn rows_read_without_a_group_are_read_again_once_there_is_one() {
     r.e.slots_mut().get_mut(&r.channel).unwrap().group = Some(group);
     // The page, those that show nothing, and the texts below them.
     assert_eq!(history(&mut r, &rows, false), 5);
-    assert_eq!(r.e.channels()[&r.channel].empty, Some((701, 351)));
+    assert_eq!(r.e.channels()[&r.channel].empty_rows(), Some((701, 351)));
 }
 
 /// What of a text this device can't show may be shown later.
@@ -520,7 +523,7 @@ fn texts_that_show_nothing_yet_are_not_noted_as_nothing() {
             };
             r.e.read_back(channel, page, Back::default());
         }
-        let noted = r.e.channels()[&channel].empty.is_some();
+        let noted = r.e.channels()[&channel].empty_rows().is_some();
         assert_eq!(noted, control);
     }
 }
@@ -1163,7 +1166,8 @@ fn lost() -> Read {
     let group = r.e.device().create_group(r.channel, 0, alone).unwrap();
     r.e.slots_mut().entry(r.channel).or_default().group = Some(group);
     let ch = r.e.channels_mut().entry(r.channel).or_default();
-    (ch.ready, ch.newest_read) = (true, true);
+    ch.set_ready(true);
+    ch.set_newest_read(true);
     r.e.set_names_keys(NamesKeys::default());
     // In place of the first, which it never had.
     r.e.device_mut().carry_names_key([0; 32]);
@@ -1256,17 +1260,23 @@ fn names_are_given_up_only_where_nobody_else_can_hold_their_key() {
             r.e.request(pending, Request::GetCommits(asked));
         }),
         ("a channel not ready", false, |r| {
-            r.e.channels_mut().get_mut(&r.channel).unwrap().ready = false;
+            r.e.channels_mut()
+                .get_mut(&r.channel)
+                .unwrap()
+                .set_ready(false);
         }),
         ("history to come", false, |r| {
-            r.e.channels_mut().get_mut(&r.channel).unwrap().newest_read = false;
+            r.e.channels_mut()
+                .get_mut(&r.channel)
+                .unwrap()
+                .set_newest_read(false);
         }),
         ("keys told to come", false, |r| {
             r.e.ask_control_rows(r.channel)
         }),
         ("a message to open", false, |r| {
             let ch = r.e.channels_mut().get_mut(&r.channel).unwrap();
-            ch.early.push(pb::StoredMessage::default());
+            ch.early_mut().push(pb::StoredMessage::default());
         }),
         ("a channel nothing is known of", false, |r| {
             let owner = r.owner_key();
@@ -1377,17 +1387,23 @@ fn nobody_may_name_anew_by_waiting_while_this_device_may_be_behind() {
             r.e.slots_mut().get_mut(&r.channel).unwrap().beyond = Some((99, 0, 0));
         }),
         ("a channel not ready", false, |r| {
-            r.e.channels_mut().get_mut(&r.channel).unwrap().ready = false;
+            r.e.channels_mut()
+                .get_mut(&r.channel)
+                .unwrap()
+                .set_ready(false);
         }),
         ("history to come", false, |r| {
-            r.e.channels_mut().get_mut(&r.channel).unwrap().newest_read = false;
+            r.e.channels_mut()
+                .get_mut(&r.channel)
+                .unwrap()
+                .set_newest_read(false);
         }),
         ("keys told to come", false, |r| {
             r.e.ask_control_rows(r.channel)
         }),
         ("a message to open", false, |r| {
             let ch = r.e.channels_mut().get_mut(&r.channel).unwrap();
-            ch.early.push(pb::StoredMessage::default());
+            ch.early_mut().push(pb::StoredMessage::default());
         }),
         ("a channel nothing is known of", false, |r| {
             let owner = r.owner_key();
@@ -1488,7 +1504,8 @@ fn what_was_said_of_one_change_holds_for_no_later_one() {
     r.e.disconnected();
     r.e.set_signed_in(true);
     let ch = r.e.channels_mut().get_mut(&r.channel).unwrap();
-    (ch.ready, ch.newest_read) = (true, true);
+    ch.set_ready(true);
+    ch.set_newest_read(true);
     r.e.slots_mut().get_mut(&r.channel).unwrap().unordered = false;
     assert!(r.e.may_name_anew());
     assert!(!r.e.change(change, now));
@@ -1551,7 +1568,10 @@ pub(crate) fn two_devices(e: &Engine, version: u64) -> Signed {
 #[test]
 fn a_page_of_history_must_come_before_names_are_given_up() {
     let mut r = lost();
-    r.e.channels_mut().get_mut(&r.channel).unwrap().ready = false;
+    r.e.channels_mut()
+        .get_mut(&r.channel)
+        .unwrap()
+        .set_ready(false);
     r.e.in_step(r.channel).unwrap();
     assert!(!r.e.names_lost());
     history(&mut r, &[(1, true)], true);
