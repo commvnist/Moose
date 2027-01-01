@@ -1170,8 +1170,8 @@ mod tests {
     use moose_proto::v1::server_frame::Frame;
 
     use super::*;
-    use crate::Engine;
     use crate::names::names_keys::Read;
+    use crate::{Engine, Intent};
 
     /// What a server does with statuses, for devices that are connected.
     #[derive(Clone, Default)]
@@ -1367,6 +1367,48 @@ mod tests {
         twin.e.set_time(now);
         twin.requests();
         twin
+    }
+
+    /// The rules alone, with no engine: they need only what is lent to them.
+    #[test]
+    fn until_the_app_says_nobody_is_shown_and_what_was_kept_only_hides() {
+        let device = SigningKey::generate();
+        let session = Session::new("chat.example", Intent::SignIn);
+        let names = Names::default();
+        // Before signing in.
+        let around = Around {
+            me: device.public(),
+            device: &device,
+            session: &session,
+            community: None,
+            names: &names,
+            clock: Clock::default(),
+        };
+        let mut statuses = Statuses::default();
+        statuses.use_statuses();
+        let (now, later) = (5_000, 5_000 + UNDECIDED_MS);
+        statuses.statuses_ready(now, false, true, false);
+        assert_eq!(statuses.appears_offline(now), None);
+        assert_eq!(statuses.statuses_undecided_until(now), Some(later));
+        assert_eq!(statuses.appears_offline(later), Some(false));
+        // Kept from before, or read then: that they are shown says nothing.
+        for from in [Source::Kept, Source::Read] {
+            statuses.set_status(&around, Wish::default(), from);
+            assert_eq!(statuses.appears_offline(now), None);
+            assert_eq!(statuses.hidden_said(), pb::Hidden::NotKnown);
+        }
+        // That they appear offline counts.
+        let hidden = Wish {
+            hidden: true,
+            ..Wish::default()
+        };
+        statuses.set_status(&around, hidden, Source::Kept);
+        assert_eq!(statuses.appears_offline(now), Some(true));
+        assert_eq!(statuses.hidden_said(), pb::Hidden::Yes);
+        // It goes with the connection.
+        statuses.disconnected();
+        assert_eq!(statuses.appears_offline(now), Some(false));
+        assert_eq!(statuses.hidden_said(), pb::Hidden::NotKnown);
     }
 
     #[test]
