@@ -7,7 +7,8 @@ mod common;
 
 use common::*;
 use moose_core::permissions::Permissions;
-use moose_core::report::report_key;
+use moose_core::report::{MAX_COPY_BYTES, report_key};
+use moose_server::gateway::MAX_FRAME_BYTES;
 
 // -- Helpers ----------------------------------------------------------------
 
@@ -462,6 +463,60 @@ async fn a_member_files_at_most_ten_reports_an_hour_and_reports_go_after_thirty_
         .await
         .unwrap();
     assert!(owner_client.reports().await.is_empty());
+}
+
+/// A listing of reports with copies of the largest size fits in a frame: the
+/// newest open ones are in it, and older ones come as those are closed.
+#[tokio::test]
+async fn a_list_of_large_reports_fits_in_a_frame_and_the_rest_come_as_it_shrinks() {
+    let (server, owner, mut owner_client) = founded().await;
+    let (channel, _alice, mut alice_client, epoch) =
+        shared_channel(&server, &owner, &mut owner_client, 0).await;
+    let message = alice_client
+        .send_text(channel, epoch, vec![1; 32], false, vec![])
+        .await
+        .unwrap()
+        .id;
+    // Stored at once, past what one member may file in an hour.
+    sqlx::query(
+        "WITH filed AS (
+             INSERT INTO reports (space, channel, message, created_at, closed_at, closed_by)
+             SELECT 0, $1, $2, $3, CASE WHEN n <= 60 THEN $3::bigint END,
+                    CASE WHEN n <= 60 THEN $4::bytea END
+             FROM generate_series(1, 270) n ORDER BY n
+             RETURNING id)
+         INSERT INTO report_copies (space, report, device, sealed)
+         SELECT 0, id, $5, $6 FROM filed",
+    )
+    .bind(channel as i64)
+    .bind(message as i64)
+    .bind(now() as i64)
+    .bind(owner.id().to_vec())
+    .bind(owner.device.public().to_vec())
+    .bind(vec![9u8; MAX_COPY_BYTES])
+    .execute(&server.pool)
+    .await
+    .unwrap();
+    let open: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM reports WHERE closed_at IS NULL ORDER BY id DESC")
+            .fetch_all(&server.pool)
+            .await
+            .unwrap();
+    let listed = async |client: &mut Client| {
+        let all = Request::GetReports(pb::GetReports { closed: true });
+        let Reply::Reports(r) = client.request(all).await.unwrap() else {
+            panic!("no reports");
+        };
+        assert!(r.encoded_len() < MAX_FRAME_BYTES, "{}", r.encoded_len());
+        r.reports.iter().map(|r| r.id as i64).collect::<Vec<_>>()
+    };
+    let fit = (10 << 20) / MAX_COPY_BYTES;
+    assert_eq!(listed(&mut owner_client).await, open[..fit]);
+    for id in &open[..3] {
+        let close = Request::CloseReport(pb::CloseReport { id: *id as u64 });
+        owner_client.ok(close).await.unwrap();
+    }
+    assert_eq!(listed(&mut owner_client).await, open[3..fit + 3]);
 }
 
 // -- A sender's own deletion -------------------------------------------------

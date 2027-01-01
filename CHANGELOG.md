@@ -49,6 +49,9 @@ doesn't exist.
 - **A removed member's takeover no longer stands where the other side had
   removed them,** when two servers take over at once: a server taking over now
   tells the others what it did since.
+- **A long list of reports no longer fails to load.** With many reports of long
+  messages it was too large to send. The newest open ones are now listed, and
+  older ones follow as those are closed.
 
 ## [0.18.0] - 2026-12-28
 
