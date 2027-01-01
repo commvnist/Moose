@@ -31,7 +31,8 @@ and Caddy (for HTTPS).
   direct messages, groups and mentions. They also come with the app closed:
   on the website through the browser, in the Android app over its own
   connection to your server. The desktop app shows them only while it runs. The push that wakes
-  a device carries no message.
+  a device carries no message. The level of each channel, mutes and the threads
+  you chose to follow hold with the app closed too.
 - **Deleting.** Your own messages go from the server and, as they connect,
   from everyone's devices; what someone kept elsewhere stays theirs.
 - **Moderation.** Invite links with an optional expiry and use limit, kick,
@@ -436,8 +437,12 @@ machines they can run at once.
   sees which messages share a thread and how many replies each has, and
   when a pin list changes and who sent it. It doesn't see which messages a
   list pins, though a device fetching a pinned message older than the page
-  it loaded shows the server that message's id. LiveKit sees who is in
-  which call.
+  it loaded shows the server that message's id. Where notifications with the
+  app closed are on, a community's server is also told which channels a
+  device chose a level for or muted, and which threads it follows or turned
+  off by choice. Of threads followed only because you wrote in them it is told
+  nothing, but in a library, where it knows who publishes. Turned off, nothing
+  of it is sent, and the server forgets what it had. LiveKit sees who is in which call.
 - **When you speak in a call.** Neither the call server nor anyone watching
   the network can tell from your voice's packets when you speak, how loudly
   or what: your app sends as many of one size in silence as in speech, and
@@ -458,6 +463,16 @@ machines they can run at once.
   send without. By the time and the
   network address, whoever runs a server can often tell the sender of the
   others too.
+
+  A moderator can also have one channel's texts sent signed in for 1, 8 or 24
+  hours, when somebody misuses it: the server then sees who writes there for
+  that time, not what, and nothing written before. The app sends a text signed
+  in also when it is over its limit or the server gives it no other way. Of
+  such a text, sent with signed sending on or not, the server keeps who sent
+  it for 7 days and then forgets it, and copies on other servers never get it.
+  Channels with slow mode and libraries keep it as before. Whoever runs the
+  server can have noted it meanwhile, and what time and network address tell
+  stays as above.
 
   In direct and group conversations the server sees who sends each
   message as it arrives, and uses that to check that they may. It doesn't

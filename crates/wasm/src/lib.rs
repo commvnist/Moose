@@ -109,6 +109,46 @@ fn inherited_keys(keys: &Value) -> Result<Vec<HeldKey>, JsError> {
     }
 }
 
+fn wake_level(level: &str) -> Result<pb::WakeLevel, JsError> {
+    match level {
+        "all" => Ok(pb::WakeLevel::All),
+        "mentions" => Ok(pb::WakeLevel::Mentions),
+        "none" => Ok(pb::WakeLevel::None),
+        _ => Err(JsError::new("level is all, mentions or none")),
+    }
+}
+
+/// `{channels: [{channel, level}], threads: [{channel, thread, follow}]}`.
+fn wake_places(places: &str) -> Result<(Vec<pb::ChannelWake>, Vec<pb::ThreadWake>), JsError> {
+    let places: Value = serde_json::from_str(places).map_err(err)?;
+    let list = |name: &str| places[name].as_array().cloned().unwrap_or_default();
+    let number = |of: &Value, name: &str| {
+        of[name]
+            .as_u64()
+            .ok_or_else(|| JsError::new("a place has no number"))
+    };
+    let channels = list("channels")
+        .iter()
+        .map(|c| {
+            Ok(pb::ChannelWake {
+                channel: number(c, "channel")?,
+                level: wake_level(c["level"].as_str().unwrap_or_default())? as i32,
+            })
+        })
+        .collect::<Result<_, JsError>>()?;
+    let threads = list("threads")
+        .iter()
+        .map(|t| {
+            Ok(pb::ThreadWake {
+                channel: number(t, "channel")?,
+                thread: number(t, "thread")?,
+                follow: t["follow"].as_bool().unwrap_or_default(),
+            })
+        })
+        .collect::<Result<_, JsError>>()?;
+    Ok((channels, threads))
+}
+
 /// An intent as the app keeps it, as JSON (see [`Session::in_space`]),
 /// with the root it pins and the names key it offers, if any.
 type ParsedIntent = (Intent, Option<[u8; 32]>, Option<[u8; 32]>);
@@ -2000,16 +2040,19 @@ impl Session {
     /// Asks this space's server to wake this device through its home
     /// while it isn't connected: `token` base64url from the home's
     /// `POST /v1/push/tokens` (empty stops it), `level` "all",
-    /// "mentions" or "none".
-    pub fn set_wake(&mut self, token: &str, level: &str, now_ms: f64) -> Result<(), JsError> {
-        let level = match level {
-            "all" => pb::WakeLevel::All,
-            "mentions" => pb::WakeLevel::Mentions,
-            "none" => pb::WakeLevel::None,
-            _ => return Err(JsError::new("level is all, mentions or none")),
-        };
+    /// "mentions" or "none". `places` is the JSON `wakePlaces` gives: the
+    /// channels with a level of their own and the threads followed or not.
+    pub fn set_wake(
+        &mut self,
+        token: &str,
+        level: &str,
+        places: &str,
+        now_ms: f64,
+    ) -> Result<(), JsError> {
+        let level = wake_level(level)?;
+        let (channels, threads) = wake_places(places)?;
         self.changing()
-            .set_wake(unb64(token)?, level, now_ms as u64);
+            .set_wake(unb64(token)?, level, channels, threads, now_ms as u64);
         Ok(())
     }
 
@@ -2684,6 +2727,14 @@ impl Session {
     /// (`mayNameAnew` in the view): only where the person said so.
     pub fn act(&mut self, action: &str, now_ms: f64) -> Result<(), JsError> {
         let action: Value = serde_json::from_str(action).map_err(err)?;
+        // `{kind: "signedSending", channel, hours: 0 | 1 | 8 | 24}`: texts
+        // there go signed in for so long, or no more.
+        if action["kind"] == "signedSending" {
+            let (channel, hours) = manage::signed_sending(&action)?;
+            self.changing()
+                .signed_sending(channel, hours, now_ms as u64);
+            return Ok(());
+        }
         let change = match (action["kind"].as_str(), self.engine.community()) {
             // `{kind: "approve", member}`: lets a member held back by the
             // approval level take part.
@@ -4242,6 +4293,9 @@ fn event_json(event: &Event) -> Value {
         }
         Event::Notice(Notice::TrackingSenders) => {
             json!({"type": "notice", "notice": "trackingSenders"})
+        }
+        Event::Notice(Notice::AsksWhoSends) => {
+            json!({"type": "notice", "notice": "asksWhoSends"})
         }
         Event::Notice(Notice::InvalidState { channel, id }) => {
             json!({"type": "notice", "notice": "invalidState", "channel": channel, "id": id})

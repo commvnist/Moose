@@ -168,17 +168,29 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
     <Popover anchor={anchor} label={`Notifications of ${name}`} onClose={close} align={from.matches(".icon-button") ? "end" : "start"} className="place-menu">
       <h3>{name}</h3>
       {target.kind === "thread" ? (
-        <label className="toggle">
-          <input
-            type="checkbox"
-            checked={level ? level !== "none" : target.follows}
-            onChange={(e) => pick(e.target.checked ? "all" : "none")}
-          />
-          <span>
-            <strong>Notify me of replies</strong>
-            <small className="muted">On by itself in threads you start or write in.</small>
-          </span>
-        </label>
+        <>
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={level ? level !== "none" : target.follows}
+              onChange={(e) => pick(e.target.checked ? (target.follows ? null : "all") : "none")}
+            />
+            <span>
+              <strong>Notify me of replies</strong>
+              <small className="muted">On by itself in threads you start or write in.</small>
+            </span>
+          </label>
+          {/* Followed by itself, the server isn't told: it would learn who wrote here. */}
+          {target.follows && level !== "none" && screen.notify?.on && screen.notify.push?.on && (
+            <label className="toggle">
+              <input type="checkbox" checked={level !== null} onChange={(e) => pick(e.target.checked ? "all" : null)} />
+              <span>
+                <strong>Also while the app is closed</strong>
+                <small className="muted">The server is then told that you follow this thread, and may guess that you wrote in it.</small>
+              </span>
+            </label>
+          )}
+        </>
       ) : (
         <>
           {muted !== null ? (
@@ -232,11 +244,10 @@ function Panel({ target, from, screen }: { target: Target; from: HTMLElement; sc
           )}
           <p className="fine">
             Devices whose app is closed take this up when it is next opened.
-            {!platform.inPhoneApp && " Until a timed mute ends, what arrives while the app is closed is listed without a sound."}
+            {target.kind === "channel"
+              ? " A channel muted for a time stays quiet while the app is closed, also after that, until you open the app."
+              : !platform.inPhoneApp && " Until a timed mute ends, what arrives while the app is closed is listed without a sound."}
           </p>
-          {target.kind === "channel" && screen.notify?.on && screen.notify.push?.on && (
-            <p className="fine">While the app is closed, you are notified as in {target.community}.</p>
-          )}
         </>
       )}
       {!screen.notify?.on && (

@@ -3132,6 +3132,9 @@ function notice(
       screen.notice =
         "This server may be tracking who sends: it gave another member different keys for sending without signing in.";
       break;
+    case "asksWhoSends":
+      screen.notice = "This server asked to see who sends here, and nobody in the community turned that on.";
+      break;
     case "invalidState": {
       change(screen.messages[event.channel], event.id, { invalidState: true });
       break;

@@ -1,7 +1,8 @@
 //! Clears who sent what in direct and group conversations, and who sent the
 //! control messages of communities, where an earlier version stored it. This
 //! one stores it only where something still needs it
-//! ([`crate::delivery::keeps_sender`]).
+//! ([`crate::delivery::keeps_sender`]), and for a week with a community's
+//! text sent signed in where nothing else asked ([`forget_week_old`]).
 
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,9 @@ use sqlx::PgPool;
 
 use crate::App;
 use crate::error::ServerError;
+
+/// How long the sender of such a text is kept.
+pub const SENDER_SECONDS: u64 = 7 * 24 * 3600;
 
 /// The rows changed in one transaction, so that nobody waits for long.
 const BATCH: i64 = 5_000;
@@ -126,6 +130,40 @@ impl Looks {
     /// Whether the look found all cleared.
     pub fn found(&mut self, done: bool) {
         self.done = done;
+    }
+}
+
+/// Forgets the senders kept until `now`. Their send ids become those of
+/// messages stored with no sender, so that one sent again is still known and
+/// its sender deletes it by its tag.
+pub async fn forget_week_old(pool: &PgPool, now: u64) -> Result<(), ServerError> {
+    let now = i64::try_from(now).unwrap_or(i64::MAX);
+    loop {
+        let cleared = sqlx::query(concat!(
+            "WITH named AS MATERIALIZED (
+                 SELECT space, id, substring(",
+            key!(conversation),
+            " FOR 16) AS key
+                 FROM messages WHERE sender_until <= $1 LIMIT $2 FOR NO KEY UPDATE SKIP LOCKED),
+             keyed AS (
+                 SELECT space, id, key, key IS NOT NULL
+                        AND (row_number() OVER (PARTITION BY space, key ORDER BY id) > 1
+                             OR EXISTS (SELECT 1 FROM messages h WHERE h.space = n.space
+                                        AND h.sender_device = '' AND h.send_id = n.key))
+                        AS clashes
+                 FROM named n)
+             UPDATE messages m SET sender_device = '', sender_until = NULL,
+                    send_id = CASE WHEN NOT clashes THEN key END
+             FROM keyed k WHERE m.space = k.space AND m.id = k.id"
+        ))
+        .bind(now)
+        .bind(BATCH)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if cleared < BATCH as u64 {
+            return Ok(());
+        }
     }
 }
 

@@ -133,6 +133,11 @@ async fn entitled(
     if community.is_bot(&session.identity).await {
         return false;
     }
+    // Where texts go signed in, no token pays for one.
+    let texts = matches!(class, Class::Send | Class::SendFiles | Class::MentionAll);
+    if texts && community.signed_only(channel, now).await {
+        return false;
+    }
     match class {
         Class::Send => {
             app.delivery

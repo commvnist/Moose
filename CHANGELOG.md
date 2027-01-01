@@ -28,13 +28,23 @@ doesn't exist.
 
 ### Changed
 
+- **A channel's notification level, a mute and the threads you follow now count
+  while the app is closed too.** For that, where you have such notifications
+  on, the community's server is told which channels you chose a level for and
+  which threads you chose to follow or turned off. It isn't told which threads
+  you write in: to hear of replies there with the app closed, turn on **Also
+  while the app is closed** in the thread's notifications. Servers need the update for this.
 - **A member may send 600 texts an hour in a community, and a new one 200:**
   one who joined less than a day ago and has no role. A long text counts as
   several, and one that changes how a post is listed as five. A new member may
   send 5 messages with mentions an hour beyond the first few. A text over the
   limit waits and goes by itself. Bots, webhooks and conversations have no such
   limit. Counting tells the server nothing about who writes, but it sees who
-  sent a text that is over the limit.
+  sent a text that is over the limit. It keeps that for 7 days, then forgets
+  it, and copies on other servers never get it. The same holds for any other
+  text an app sends signed in where neither slow mode nor a library asks who
+  sent it; before, the server kept the sender for good. Servers need the update
+  for this.
 - **A file over 50 MB is saved straight to the disk**, without being held in
   memory first, with its progress shown and a button to cancel.
 - **A large file is uploaded piece by piece.** One cut off goes on where it

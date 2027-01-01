@@ -694,7 +694,8 @@ pub(crate) async fn delete_own(
             .map_err(ServerError::from)?;
         let files: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT id FROM blobs
-             WHERE space = $1 AND message = $2 AND uploader = '' AND token_expires <> 0",
+             WHERE space = $1 AND message = $2 AND uploader = '' AND token_expires <> 0
+               AND space IN (SELECT id FROM spaces WHERE kind <> 0)",
         )
         .bind(space)
         .bind(id)
@@ -3054,11 +3055,13 @@ impl Delivery {
                 Some(self.paid_deletion(tokens, community, m, now).await?)
             }
             Sender::Sealed(tokens) => {
+                // Signed sending takes sealed only deletions of one's own.
                 if m.pins
                     || m.webhook_post != 0
                     || (!m.control
                         && (community.slowmode_on(m.channel).await
                             || community.is_library(m.channel).await))
+                    || community.signed_on(m.channel, now).await
                 {
                     return Err(crate::sealed::signed_in_only().into());
                 }
@@ -3138,7 +3141,9 @@ impl Delivery {
         };
         match check(Class::Control).await {
             Err(Failure::Refused(e)) if e.code == ErrorCode::NotPermitted => {
-                if community.slowmode_on(m.channel).await || community.is_library(m.channel).await {
+                if community.signed_only(m.channel, now).await
+                    || community.is_library(m.channel).await
+                {
                     return Err(e.into());
                 }
                 check(Class::Send).await
@@ -3424,11 +3429,27 @@ impl Delivery {
             m.control
         };
         let stored_device = if nameless { &[] } else { sender_device };
+        // A community's text sent signed in, where nothing asks to see who
+        // sent it for longer, keeps its sender for a week. A deletion is
+        // stored as a text is. One with no tag keeps it: nothing else would
+        // show whose it is.
+        let sender_until = match sender {
+            Sender::Signed(session)
+                if !community.is_conversation()
+                    && !(m.control || m.pins || m.webhook_post != 0)
+                    && (m.delete_tag.len() == 32 || !m.deletes.is_empty())
+                    && !community.is_bot(&session.identity).await
+                    && !community.keeps_senders(m.channel).await =>
+            {
+                Some(i(now + senders::SENDER_SECONDS))
+            }
+            _ => None,
+        };
         let send_id =
             control_id(community, sender_device, m).or_else(|| stored_send_id(stored_device, m));
         let row: Option<(i64, String)> = sqlx::query_as(
-            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes, expires_at, headline)
-             VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $13, $14)
+            "INSERT INTO messages (space, channel, sender_device, epoch, envelope, server_time, control, send_id, thread, pins, delete_tag, deletes, expires_at, headline, sender_until)
+             VALUES ($7, $1, $2, $3, $4, $5, $6, $8, $9, $10, $11, $12, $13, $14, $15)
              ON CONFLICT (space, sender_device, send_id) WHERE send_id IS NOT NULL DO NOTHING
              RETURNING id, pg_current_xact_id()::text",
         )
@@ -3446,6 +3467,7 @@ impl Delivery {
         .bind(stored_deletes(&m.deletes))
         .bind(expires_at)
         .bind(m.headline)
+        .bind(sender_until)
         .fetch_optional(&mut *tx)
         .await
         .map_err(ServerError::from)?;
@@ -3473,6 +3495,7 @@ impl Delivery {
                 id,
                 now,
                 marks.as_ref(),
+                sender_until.is_some(),
             )
             .await?;
             if let Sender::Signed(session) = sender
