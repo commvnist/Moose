@@ -16,9 +16,10 @@ doesn't exist.
   Every file shows its SHA-256. A version can be withdrawn, with the
   withdrawal undone later, or deleted, and whoever made an item can change its
   name and description. Search finds items and versions, and you can follow an
-  item to hear of its new versions. Only the roles picked when the library is made, and
-  administrators, publish there. What you publish is sealed, but the server can
-  tell that you published.
+  item to hear of its new versions. Somebody else's version or item can be
+  reported to the moderators. Only the roles picked when the library is made,
+  and administrators, publish there. What you publish is sealed, but the server
+  can tell that you published.
 - **The title of a forum post can be changed** by whoever wrote it, as they edit
   the post. The list shows the new title to everyone, also to those who haven't
   opened the post, and search finds the post by it.

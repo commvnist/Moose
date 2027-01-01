@@ -46,6 +46,14 @@ export interface LibraryNote {
   unopened?: boolean;
 }
 
+/// What a report says of a library, read from the reported message by the
+/// engine: nothing that fetches or opens a file.
+export type ReportedNote =
+  | { item: ItemKind }
+  /// `item`: the root of its item's thread. `listed`: its files are named in
+  /// a file of their own, which a report doesn't open.
+  | { version: { item: number; number: number; files: NotedFile[]; listed: boolean } };
+
 export interface LibraryFile {
   name: string;
   size: number;

@@ -66,7 +66,7 @@ type Open =
   | { dialog: "search" }
   | { dialog: "reports" }
   | { dialog: "waiting" }
-  | { dialog: "report"; message: ChatMessage; name: string }
+  | { dialog: "report"; message: ChatMessage; name: string; what?: string }
   | null;
 
 /// Asks, then leaves the open community.
@@ -180,7 +180,7 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
   const owner = community.members.find((m) => m.id === screen.view?.me)?.owner ?? false;
   const mutedChannel = (id: number) => (screen.places[channelPlace(screen.host, id)]?.muted ?? null) !== null;
   const close = () => setOpen(null);
-  setOpenReport((message, name) => setOpen({ dialog: "report", message, name }));
+  setOpenReport((message, name, what) => setOpen({ dialog: "report", message, name, what }));
   const approves = community.verification === "approval" && can(community.permissions, P.timeoutMembers);
   const waiting = approves ? toLetIn : 0;
   const offeredBy = community.offeredTo === screen.view?.me ? community.members.find((m) => m.owner) : undefined;
@@ -488,12 +488,19 @@ export function Chat({ screen, onJoin }: { screen: Screen; onJoin: () => void })
             onClose={close}
           />
         )}
-        {open?.dialog === "report" && <ReportDialog message={open.message} name={open.name} onClose={close} />}
+        {open?.dialog === "report" && <ReportDialog message={open.message} name={open.name} what={open.what} onClose={close} />}
         {open?.dialog === "reports" && (
           <ReportsDialog
             screen={screen}
             community={community}
             onMember={(id) => setOpen({ dialog: "member", id })}
+            onOpen={(channel, root, message) => {
+              close();
+              showChannel(channel);
+              setThread({ channel, root });
+              if (message !== root) setFocus({ channel, id: message });
+              orSay(client.request({ op: "openThread", channel, root }));
+            }}
             onClose={close}
           />
         )}

@@ -67,6 +67,57 @@ pub enum Library {
     Edit(State),
 }
 
+/// What a report shows a moderator of a library's message, as its author
+/// signed it: nothing that fetches or opens a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReportedNote {
+    Item(pb::LibraryKind),
+    Version {
+        /// The root of its item's thread.
+        item: u64,
+        /// A document's version, from 1; 0 for a release.
+        number: u32,
+        files: Vec<ReportedFile>,
+        /// Its files are listed in a file of their own, which the report
+        /// doesn't open.
+        listed: bool,
+    },
+}
+
+/// A file as a report names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReportedFile {
+    pub name: String,
+    pub size: u64,
+    pub sha256: Vec<u8>,
+}
+
+/// What a report shows of `t`: an item or a version where it may stand,
+/// read within the same bounds as on the library's pages.
+pub(crate) fn reported(t: &pb::Text) -> Option<ReportedNote> {
+    match of_text(t).filter(|said| said.stands(t.thread != 0))? {
+        Library::Item(kind) => Some(ReportedNote::Item(kind)),
+        Library::Version { number, files, .. } => Some(ReportedNote::Version {
+            item: t.thread,
+            number,
+            listed: files.list.is_some() || files.unopened,
+            files: files
+                .files
+                .into_iter()
+                .filter_map(|f| {
+                    let a = f.file?;
+                    Some(ReportedFile {
+                        name: a.name,
+                        size: a.size,
+                        sha256: f.sha256,
+                    })
+                })
+                .collect(),
+        }),
+        _ => None,
+    }
+}
+
 impl Library {
     /// Whether it may stand where it was sent: an item at the top, versions
     /// and additions in its thread.
@@ -312,6 +363,67 @@ mod tests {
         let long = shown(&list(MAX_LIST as u64 + 1));
         assert!(long.unopened && long.list.is_none());
         assert!(check(&list(MAX_LIST as u64 + 1)).is_err());
+    }
+
+    #[test]
+    fn a_report_shows_a_versions_files_without_what_opens_them() {
+        let mut short = file("short");
+        short.sha256.pop();
+        let long = file(&"n".repeat(MAX_NAME + 1));
+        let mut t = inline(vec![file("a"), short, long, file("A"), file("b")]);
+        t.thread = 7;
+        t.library_version.as_mut().unwrap().number = 2;
+        let said = |name: &str| ReportedFile {
+            name: name.into(),
+            size: 5,
+            sha256: vec![4; 32],
+        };
+        assert_eq!(
+            reported(&t),
+            Some(ReportedNote::Version {
+                item: 7,
+                number: 2,
+                files: vec![said("a"), said("b")],
+                listed: false,
+            })
+        );
+        // No more than an app shows of any version.
+        t = inline((0..=MAX_FILES).map(|i| file(&i.to_string())).collect());
+        t.thread = 7;
+        assert!(matches!(
+            reported(&t),
+            Some(ReportedNote::Version { files, .. }) if files.len() == MAX_FILES
+        ));
+        // A list of its own is said to be there, and no more.
+        let mut listed = version(pb::LibraryFiles {
+            files: Vec::new(),
+            list: file("list").file,
+        });
+        listed.thread = 7;
+        assert!(matches!(
+            reported(&listed),
+            Some(ReportedNote::Version { files, listed: true, .. }) if files.is_empty()
+        ));
+        // A version outside a thread shows nowhere, so not in a report either.
+        listed.thread = 0;
+        assert_eq!(reported(&listed), None);
+    }
+
+    #[test]
+    fn a_report_shows_an_item_as_the_kind_it_is() {
+        let mut t = pb::Text {
+            library_item: Some(pb::LibraryItem {
+                kind: pb::LibraryKind::Document as i32,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            reported(&t),
+            Some(ReportedNote::Item(pb::LibraryKind::Document))
+        );
+        t.thread = 7;
+        assert_eq!(reported(&t), None);
+        assert_eq!(reported(&pb::Text::default()), None);
     }
 
     #[test]

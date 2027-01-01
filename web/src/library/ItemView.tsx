@@ -35,6 +35,7 @@ export function ItemView({
   first,
   onMore,
   onDelete,
+  onReport,
 }: {
   place: LibraryPlace;
   /// The server's host: where files live.
@@ -53,6 +54,9 @@ export function ItemView({
   onMore: () => void;
   /// Deletes the item, asked first; for one with no versions.
   onDelete: () => void;
+  /// Reports the message of the item or of a version (`what`, in words), which
+  /// someone else sent; unset where nothing is reported.
+  onReport?: (message: number, what: string) => void;
 }) {
   const { client, channel, me, online, ready } = place;
   const document = item.kind === "document";
@@ -123,6 +127,11 @@ export function ItemView({
             Edit
           </button>
         )}
+        {ready && onReport && item.by !== me && (
+          <button type="button" onClick={() => onReport(item.root, "item")} disabled={!online}>
+            Report…
+          </button>
+        )}
         {ready && !loading && item.versions.length === 0 && (item.by === me || moderates) && (
           <button type="button" onClick={onDelete} disabled={!online}>
             Delete item
@@ -150,6 +159,7 @@ export function ItemView({
               onAdd={() => setPublishing({ version: v })}
               onEdit={(withdraws) => setEditing({ message: v.message, withdraws })}
               onDelete={() => void remove(v)}
+              onReport={onReport && v.by !== me ? () => onReport(v.message, document ? `version ${v.number}` : `version ${v.name || "Unnamed"}`) : undefined}
             />
           </li>
         ))}
@@ -178,6 +188,7 @@ function VersionBlock({
   onAdd,
   onEdit,
   onDelete,
+  onReport,
 }: {
   place: LibraryPlace;
   where: string;
@@ -188,6 +199,7 @@ function VersionBlock({
   onAdd: () => void;
   onEdit: (withdraws: boolean) => void;
   onDelete: () => void;
+  onReport?: () => void;
 }) {
   const { client, channel, me, online, nameOf } = place;
   const mine = v.by === me;
@@ -271,6 +283,11 @@ function VersionBlock({
         {(mine || moderates) && (
           <button type="button" onClick={onDelete} disabled={!online}>
             Delete
+          </button>
+        )}
+        {onReport && (
+          <button type="button" onClick={onReport} disabled={!online}>
+            Report…
           </button>
         )}
       </div>

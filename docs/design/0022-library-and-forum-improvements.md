@@ -51,6 +51,7 @@ It comes first here because it decides what part 1 must do.
 - **Withdraw** keeps a version listed, with the reason, and offers its files only behind a warning. Its publisher can undo it, which makes the version count for "Latest" again. **Delete** removes it and its files for good. However many files it has, that is one deletion, or one log entry by a moderator.
 - **Files can be added** to a release later, such as a build that finished late. They come as an addition beside the version, whose own list never changes. A published file is never swapped: that takes a new version.
 - **Everyone who can see the channel can download.** Versions from before someone joined need Read message history, as with messages.
+- **Somebody else's version or item can be reported** to the moderators, as a message can, by the same people. The report shows what the reported message itself says, as its author signed it: for a version its number or name, notes and the names, sizes and SHA-256 of its files, and for an item its name and description. Changes made since, files added later, and files listed in a file of their own aren't in it; the item's page, which opens from the report, shows them. The moderator can delete a version from the report. An item is deleted from its page, once it has no versions.
 - **Each file shows** its size, who published it and its SHA-256, which can be copied.
 
 ### Who may do what

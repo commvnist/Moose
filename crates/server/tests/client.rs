@@ -17374,6 +17374,116 @@ async fn a_moderator_deletes_a_release_of_100_files_with_one_entry() {
     assert_eq!(left, 0);
 }
 
+/// A version as large as one message takes: sent signed in, its report fits
+/// what the server takes, and the moderator is shown it without its keys.
+#[tokio::test]
+async fn a_version_with_the_longest_list_is_reported_and_goes_when_deleted() {
+    use moose_client::library::{MAX_INLINE_LIST, ReportedFile, ReportedNote, write_list};
+    let (server, owner, owner_peer, general, library) = with_library(1_000).await;
+    let (server, _owner, mut owner_peer, mut bob_peer, _) =
+        bob_joins(server, owner, owner_peer, general).await;
+    alongside(&mut owner_peer, bob_peer.ready(library)).await;
+    let item = alongside(&mut owner_peer, bob_peer.library_item(library)).await;
+    let set = alongside(&mut owner_peer, bob_peer.opened_set(library, item.id)).await;
+    let up = alongside(
+        &mut owner_peer,
+        bob_peer.set_file(&server, library, &set, false, "a", b"x"),
+    )
+    .await;
+    // The server reads no list, so one file up stands for all it names.
+    let mut files = vec![up.clone()];
+    loop {
+        let mut next = up.clone();
+        next.file.as_mut().unwrap().name = format!("{:03}{}", files.len(), "n".repeat(240));
+        files.push(next);
+        if write_list(files.clone()).len() > MAX_INLINE_LIST {
+            files.pop();
+            break;
+        }
+    }
+    let notes = "é".repeat(4_000);
+    bob_peer.publish(
+        library,
+        &item,
+        set,
+        text_of(pb::Text {
+            title: "1.0".into(),
+            body: notes.clone(),
+            library_version: Some(pb::LibraryVersion {
+                files: Some(inline(files.clone())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    );
+    let version = alongside(&mut bob_peer, owner_peer.text(library, &notes)).await;
+    let signed_in: i32 =
+        sqlx::query_scalar("SELECT coalesce(length(sender_device), 0) FROM messages WHERE id = $1")
+            .bind(version.id as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert!(signed_in > 0);
+
+    let now = owner_peer.clock();
+    owner_peer
+        .engine
+        .report(library, version.id, pb::ReportReason::Harmful, "look", now);
+    alongside(
+        &mut bob_peer,
+        owner_peer.until(|e| matches!(e, Event::Reported { .. })),
+    )
+    .await;
+    let Event::Reports(reports) = owner_peer
+        .until(|e| matches!(e, Event::Reports(r) if !r.is_empty()))
+        .await
+    else {
+        unreachable!()
+    };
+    let [report] = reports.as_slice() else {
+        panic!("{reports:?}");
+    };
+    let shown = report.reported.as_ref().expect("a message that checks out");
+    assert_eq!(
+        (shown.title.as_str(), shown.text.as_str()),
+        ("1.0", &*notes)
+    );
+    let named = files
+        .iter()
+        .map(|f| ReportedFile {
+            name: f.file.as_ref().unwrap().name.clone(),
+            size: 1,
+            sha256: f.sha256.clone(),
+        })
+        .collect();
+    assert_eq!(
+        shown.library,
+        Some(ReportedNote::Version {
+            item: item.id,
+            number: 0,
+            files: named,
+            listed: false,
+        })
+    );
+
+    assert!(owner_peer.engine.delete_as_moderator(
+        library,
+        version.id,
+        Some(version.reference),
+        now_ms(),
+    ));
+    let gone = Event::MessageDeleted {
+        channel: library,
+        id: version.id,
+    };
+    alongside(&mut owner_peer, bob_peer.until(|e| *e == gone)).await;
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM reports")
+        .fetch_one(&server.pool)
+        .await
+        .unwrap();
+    assert_eq!(open, 0);
+}
+
 #[tokio::test]
 async fn a_member_who_joined_later_sees_the_newest_version_from_the_list() {
     let (server, _owner, mut owner_peer, general, library) = with_library(100).await;

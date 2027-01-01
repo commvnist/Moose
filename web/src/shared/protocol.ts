@@ -17,7 +17,7 @@ import type { BlockedEntry, ConversationEntry, FriendEntry, ListEntry, MemberEnt
 import type { FileInfo, PendingMessage, UploadChip, FilesRequest } from "./protocol/files";
 import type { SearchRequest } from "./protocol/search";
 import type { LibraryRequest } from "./protocol/library";
-import type { LibraryNote, Publication } from "./library";
+import type { LibraryNote, Publication, ReportedNote } from "./library";
 import type { NotifyState, PlaceChoice, NoticesRequest } from "./protocol/notices";
 
 export {
@@ -893,6 +893,8 @@ export interface Report {
   /// For a reported edit: the message it claims to change, by id and
   /// `ref`.
   edits: { id: number; ref: string } | null;
+  /// Of a library's item or version: what the message says of it.
+  library: ReportedNote | null;
   problem: string | null;
   /// When it was closed, Unix seconds, and by whom; null while open.
   closedAt: number | null;

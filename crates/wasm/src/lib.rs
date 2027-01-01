@@ -3680,6 +3680,35 @@ fn library_json(said: Option<&library::Library>) -> Value {
     }
 }
 
+/// What a report says of a library; null for nothing. Names, sizes and
+/// hashes alone: what opens a file stays out of reports.
+fn reported_library_json(said: Option<&library::ReportedNote>) -> Value {
+    match said {
+        None => Value::Null,
+        Some(library::ReportedNote::Item(kind)) => json!({
+            "item": match kind {
+                pb::LibraryKind::Document => "document",
+                _ => "releases",
+            },
+        }),
+        Some(library::ReportedNote::Version {
+            item,
+            number,
+            files,
+            listed,
+        }) => json!({"version": {
+            "item": item,
+            "number": number,
+            "files": files.iter().map(|f| json!({
+                "name": f.name,
+                "size": f.size,
+                "sha256": hex_of(&f.sha256),
+            })).collect::<Vec<_>>(),
+            "listed": listed,
+        }}),
+    }
+}
+
 /// The list of a release's files (a JSON array, each an attachment with its
 /// `sha256`), as it goes in the message or, where it is longer than one takes,
 /// in a file of the set.
@@ -4096,6 +4125,7 @@ fn event_json(event: &Event) -> Value {
                 "title": r.reported.as_ref().map(|m| m.title.clone()),
                 "text": r.reported.as_ref().map(|m| m.text.clone()),
                 "edits": r.reported.as_ref().and_then(|m| m.edits).map(|(id, r)| json!({"id": id, "ref": b64(&r)})),
+                "library": reported_library_json(r.reported.as_ref().and_then(|m| m.library.as_ref())),
                 "problem": r.problem,
                 "closedAt": r.closed.as_ref().map(|c| c.0),
                 "closedBy": r.closed.as_ref().and_then(|c| c.1).map(|k| hex(&k)),
@@ -4539,6 +4569,52 @@ mod tests {
         assert_eq!(qr_read(side, side + 1, &light), None);
         assert_eq!(qr_read(usize::MAX, 2, &light), None);
         assert_eq!(qr_read(0, 0, &[]), None);
+    }
+
+    /// The page is told what a reported version's files are, and nothing
+    /// that would fetch or open one.
+    #[test]
+    fn a_reports_library_files_come_without_their_keys() {
+        let said = library::ReportedNote::Version {
+            item: 7,
+            number: 0,
+            files: vec![library::ReportedFile {
+                name: "a.bin".into(),
+                size: 5,
+                sha256: vec![0xab; 32],
+            }],
+            listed: false,
+        };
+        let key = SigningKey::generate().public();
+        let report = moose_client::Report {
+            id: 1,
+            channel: 2,
+            message: 9,
+            created_at: 3,
+            reason: pb::ReportReason::Spam,
+            comment: String::new(),
+            reported: Some(moose_client::Reported {
+                sender: key,
+                device: key,
+                sent_at: 4,
+                title: "1.0".into(),
+                text: "notes".into(),
+                edits: None,
+                library: Some(said),
+            }),
+            problem: None,
+            closed: None,
+        };
+        let json = event_json(&Event::Reports(vec![report]));
+        assert_eq!(
+            json["reports"][0]["library"],
+            json!({"version": {
+                "item": 7,
+                "number": 0,
+                "files": [{"name": "a.bin", "size": 5, "sha256": "ab".repeat(32)}],
+                "listed": false,
+            }})
+        );
     }
 
     #[test]

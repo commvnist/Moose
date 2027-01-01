@@ -19,6 +19,7 @@ use moose_e2ee::encryption::Opened;
 use moose_proto::Message as _;
 use moose_proto::v1::{self as pb, client_frame::Request};
 
+use super::library::ReportedNote;
 use super::{Around, Messages};
 use crate::out::Out;
 use crate::{Event, Pending};
@@ -92,6 +93,8 @@ pub struct Reported {
     /// claims to change, which a moderator deletes with it only after
     /// checking it is the same sender's.
     pub edits: Option<(u64, [u8; 16])>,
+    /// Of a library's item or version: what it says of it.
+    pub library: Option<ReportedNote>,
 }
 
 /// What moderation reads: rules and roles by the log.
@@ -378,6 +381,16 @@ impl Around<'_> {
                                 .map(|r| (e.target, r)),
                             _ => None,
                         };
+                        // Only a library's messages are read as one.
+                        let library = match &checked.content.kind {
+                            Some(pb::content::Kind::Text(t))
+                                if c.and_then(|c| c.channels.get(&r.channel))
+                                    .is_some_and(|ch| ch.library) =>
+                            {
+                                super::library::reported(t)
+                            }
+                            _ => None,
+                        };
                         report.reported = Some(Reported {
                             sender: checked.identity,
                             device: checked.device,
@@ -385,6 +398,7 @@ impl Around<'_> {
                             title,
                             text,
                             edits,
+                            library,
                         });
                     }
                     Err(e) => report.problem = Some(e),

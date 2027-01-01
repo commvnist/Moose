@@ -656,6 +656,60 @@ test.describe.serial("a library's pages", () => {
     await downloads(erin, theirs, "draft.bin");
   });
 
+  test("a member reports a version and an item, and the moderator deals with both from the report", async ({ browser }) => {
+    const plugin = chosen("plugin.bin", 100);
+    await openLibrary(erin);
+    await newItem(erin, "Releases", "Plugins");
+    await release(erin, [plugin], "5.0", "does something odd");
+    await expect(versionOf(erin, "5.0").getByRole("button", { name: "Report…" })).toHaveCount(0);
+    const { page: rob } = await person(browser);
+    await enters(rob, invite, "Rob");
+    await openItem(rob, "Plugins");
+
+    const report = async (button: Locator, title: string) => {
+      await button.click({ timeout: 60_000 });
+      const dialog = rob.getByRole("dialog", { name: title });
+      await dialog.getByLabel("Anything moderators should know (optional)").fill("it wipes the disk");
+      await dialog.getByRole("button", { name: "Send report" }).click();
+      await expect(dialog).toHaveCount(0, { timeout: 30_000 });
+    };
+    await report(versionOf(rob, "5.0").getByRole("button", { name: "Report…" }), "Report version 5.0");
+
+    const reports = ada.getByRole("dialog", { name: "Reports" });
+    const open = () => ada.getByRole("button", { name: "Reports (1)" }).click({ timeout: 60_000 });
+    /// Closes the dialog and reads the reports anew, until none is open.
+    const gone = async () => {
+      await ada.getByRole("button", { name: /^Reports/ }).click();
+      await expect(reports.getByText("No open reports.")).toBeVisible({ timeout: 60_000 });
+      await reports.getByRole("button", { name: "Close", exact: true }).click();
+    };
+    await open();
+    for (const said of ["Release 5.0", "does something odd", "plugin.bin", createHash("sha256").update(plugin.buffer).digest("hex"), "it wipes the disk"]) {
+      await expect(reports).toContainText(said, { timeout: 60_000 });
+    }
+    await reports.getByRole("button", { name: "Open item" }).click();
+    await expect(ada.getByRole("heading", { name: "Plugins", level: 1 })).toBeVisible({ timeout: 30_000 });
+    await expect(versionOf(ada, "5.0")).toBeVisible({ timeout: 60_000 });
+    await open();
+    await reports.getByRole("button", { name: "Delete version" }).click();
+    await agree(ada);
+    await expect(versionOf(erin, "5.0")).toHaveCount(0, { timeout: 60_000 });
+    await reports.getByRole("button", { name: "Close", exact: true }).click();
+    await gone();
+
+    await report(rob.locator(".library-tools").getByRole("button", { name: "Report…" }), "Report item");
+    await open();
+    await expect(reports).toContainText("Plugins", { timeout: 60_000 });
+    await expect(reports).toContainText("An item with versions can't be deleted.");
+    await expect(reports.getByRole("button", { name: /^Delete/ })).toHaveCount(0);
+    await reports.getByRole("button", { name: "Open item" }).click();
+    await ada.getByRole("button", { name: "Delete item" }).click({ timeout: 60_000 });
+    await agree(ada);
+    await expect(ada.getByRole("button", { name: "Delete item" })).toHaveCount(0, { timeout: 60_000 });
+    await gone();
+    await rob.context().close();
+  });
+
   test("a library works by keyboard and at 360 px", async () => {
     await ada.setViewportSize({ width: 360, height: 700 });
     /// Comes to `to` by the Tab key, and presses Enter.

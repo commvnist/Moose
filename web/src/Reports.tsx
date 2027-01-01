@@ -8,6 +8,7 @@ import { full, time } from "./shared/dates";
 import { act, can, memberWith, type Community } from "./community";
 import { P } from "./shared/permissions";
 import { nameOf } from "./unnamed";
+import { ReportedLibrary, reportedName } from "./library/Reported";
 import { RemoveDialog, TimeoutDialog, deleting } from "./Moderate";
 import { ask } from "./ui/ask";
 import { Dialog } from "./ui/Dialog";
@@ -23,12 +24,13 @@ const REASONS: [ReportReason, string][] = [
 ];
 const reasonOf = (r: Report) => REASONS.find(([v]) => v === r.reason)?.[1] ?? "Something else";
 
-export function ReportDialog({ message, name, onClose }: { message: ChatMessage; name: string; onClose: () => void }) {
+export function ReportDialog({ message, name, what, onClose }: { message: ChatMessage; name: string; what?: string; onClose: () => void }) {
   const [reason, setReason] = useState<ReportReason>("spam");
   const [comment, setComment] = useState("");
   const [sending, setSending] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const form = useRef<HTMLFormElement>(null);
+  const noun = what ? (what === "item" ? "item" : "version") : "message";
   async function send() {
     setSending(true);
     setProblem(null);
@@ -42,7 +44,7 @@ export function ReportDialog({ message, name, onClose }: { message: ChatMessage;
     }
   }
   return (
-    <Dialog title="Report message" onClose={onClose}>
+    <Dialog title={`Report ${what ?? "message"}`} onClose={onClose}>
       <form
         ref={form}
         className="stack"
@@ -53,12 +55,16 @@ export function ReportDialog({ message, name, onClose }: { message: ChatMessage;
       >
         <blockquote className="reported">
           <strong>{name}</strong>
-          {message.title && <p className="report-title">{message.title}</p>}
-          <p>{message.text || "(files only)"}</p>
+          {message.title && (
+            <p className="report-title" dir="auto">
+              {message.title}
+            </p>
+          )}
+          <p dir="auto">{message.text || (what ? "" : "(files only)")}</p>
         </blockquote>
         <p className="muted">
-          Moderators will see this message and your reason, but not who reported it. If a moderator wrote it, they don't get
-          the report. Whoever runs this server sees that you reported something, but not what.
+          Moderators will see this {noun} and your reason, but not who reported it. If a moderator {what ? "made" : "wrote"} it,
+          they don't get the report. Whoever runs this server sees that you reported something, but not what.
         </p>
         <fieldset className="choice stack">
           <legend>Reason</legend>
@@ -106,11 +112,14 @@ export function ReportsDialog({
   screen,
   community,
   onMember,
+  onOpen,
   onClose,
 }: {
   screen: Screen;
   community: Community;
   onMember: (id: string) => void;
+  /// Shows a library's item, at the message `message` of it.
+  onOpen: (channel: number, root: number, message: number) => void;
   onClose: () => void;
 }) {
   const [failed, setFailed] = useState<string | null>(null);
@@ -145,6 +154,7 @@ export function ReportsDialog({
                 sender={memberWith(community, r.sender)}
                 edited={editedBy(r, screen)}
                 onMember={onMember}
+                onOpen={community.channels.some((c) => c.id === r.channel && c.library && c.canView) ? onOpen : undefined}
               />
             ))}
           </ul>
@@ -161,7 +171,8 @@ export function ReportsDialog({
                 return (
                   <li key={r.id}>
                     <p>
-                      <strong dir="auto">{senderOf(r, community)}</strong> <span dir="auto">{r.text || r.title || "(files only)"}</span>
+                      <strong dir="auto">{senderOf(r, community)}</strong>{" "}
+                      <span dir="auto">{r.library ? `${reportedName(r)}${"item" in r.library ? `: ${r.title}` : ""}` : r.text || r.title || "(files only)"}</span>
                     </p>
                     <small className="muted">
                       {reasonOf(r)} in #{channelOf(r)} · closed by {by ? nameOf(by) : (r.closedByName ?? "a moderator")},{" "}
@@ -188,6 +199,7 @@ function ReportItem({
   sender,
   edited,
   onMember,
+  onOpen,
 }: {
   screen: Screen;
   community: Community;
@@ -199,6 +211,8 @@ function ReportItem({
   /// The message a reported edit changes: deleted with it.
   edited: ChatMessage | null | undefined;
   onMember: (id: string) => void;
+  /// Set where the report's channel is a library this member views.
+  onOpen?: (channel: number, root: number, message: number) => void;
 }) {
   const p = community.permissions;
   const [timing, setTiming] = useState(false);
@@ -209,6 +223,17 @@ function ReportItem({
   const mayTimeout = other && can(p, P.timeoutMembers);
   const timedOut = sender && sender.timeoutUntil * 1000 > Date.now();
   const close = () => orSay(client.request({ op: "closeReport", id: report.id }));
+  const note = report.library;
+  // An item with versions can't be deleted, and they aren't all known here:
+  // its own page offers it once it has none.
+  const item = !!note && "item" in note;
+  const remove = async () => {
+    const version = note && !item ? reportedName(report) : null;
+    const asks = version ? { title: `Delete ${version}?`, about: "Its files go with it, for good. You can't undo this.", act: "Delete" } : deleting(who);
+    if (!(await ask(asks))) return;
+    void act(client, { kind: "deleteMessage", channel: report.channel, id: report.message, ref: refOf(report, screen) ?? undefined });
+    if (edited) void act(client, { kind: "deleteMessage", channel: report.channel, id: edited.id, ref: edited.ref });
+  };
   return (
     <li className="report">
       <p className="muted">
@@ -227,8 +252,14 @@ function ReportItem({
               <strong dir="auto">{who}</strong> <small className="muted">no longer here</small>
             </>
           )}
-          {report.title && <p className="report-title">{report.title}</p>}
-          <p dir="auto">{report.text || "(files only)"}</p>
+          {note ? (
+            <ReportedLibrary report={report} />
+          ) : (
+            <>
+              {report.title && <p className="report-title">{report.title}</p>}
+              <p dir="auto">{report.text || "(files only)"}</p>
+            </>
+          )}
         </blockquote>
       )}
       {edited !== undefined && (
@@ -239,19 +270,11 @@ function ReportItem({
         </p>
       )}
       {report.comment && <p dir="auto">“{report.comment}”</p>}
+      {item && <p className="muted">An item with versions can't be deleted. Open it to delete one that has none.</p>}
       {timedOut && <p className="muted">Timed out until {time(sender.timeoutUntil)}.</p>}
       <div className="actions">
-        {!report.problem && (
-          <button
-            onClick={async () => {
-              if (!(await ask(deleting(who)))) return;
-              void act(client, { kind: "deleteMessage", channel: report.channel, id: report.message, ref: refOf(report, screen) ?? undefined });
-              if (edited) void act(client, { kind: "deleteMessage", channel: report.channel, id: edited.id, ref: edited.ref });
-            }}
-          >
-            Delete message
-          </button>
-        )}
+        {note && onOpen && <button onClick={() => onOpen(report.channel, "version" in note ? note.version.item : report.message, report.message)}>Open item</button>}
+        {!report.problem && !item && <button onClick={() => void remove()}>{note ? "Delete version" : "Delete message"}</button>}
         {mayTimeout && !timedOut && <button onClick={() => setTiming(true)}>Time out…</button>}
         {mayRemove && <button onClick={() => setRemoving(sender)}>{can(p, P.kickMembers) ? "Remove…" : "Ban…"}</button>}
         <button onClick={() => close()}>Close report</button>

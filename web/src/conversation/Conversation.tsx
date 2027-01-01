@@ -385,6 +385,11 @@ export function Conversation({
     return itemsOf(shownAll, root?.sender ?? me ?? "", publishes).filter((i) => !blocked.has(i.by));
   }, [isLibrary, shownAll, root?.sender, me, channel.publishers, blocked]);
   const item = root && isLibrary ? items.find((i) => i.root === numberOf(root)) : undefined;
+  /// Reports an item's or a version's message, as one in a chat is.
+  const reportItem = (id: number, what: string) => {
+    const m = shownAll.find((s) => numberOf(s.message) === id)?.message;
+    if (m) reportMessage(m, label(members.get(m.sender)), what);
+  };
   const ready = screen.ready.includes(channel.id);
   const awaits = screen.awaits[channel.id];
   const settingUp = typeof awaits === "object"
@@ -523,7 +528,7 @@ export function Conversation({
   const asked = useRef<Focus | null>(null);
   useEffect(() => {
     // An item's page brings a match into view itself.
-    if (!focus || asked.current === focus || (messages.length === 0 && !forum && !isLibrary) || (isLibrary && root)) return;
+    if (!focus || asked.current === focus || (messages.length === 0 && !forum && !isLibrary) || (isLibrary && rootId !== null)) return;
     asked.current = focus;
     goTo(focus.id);
   }, [focus, messages]);
@@ -987,6 +992,7 @@ export function Conversation({
             first={!items.some((i) => i.versions.some((v) => v.by === me))}
             onMore={() => ask(lacks.older ? "earlier" : "later", { from: 0, to: 0 })}
             onDelete={() => orSay(root.sender === me ? takeBack(client, root, where, false) : deleteMessage(root, label(members.get(root.sender))))}
+            onReport={reportAs === undefined ? undefined : reportItem}
           />
         )
       ) : forum && community ? (
