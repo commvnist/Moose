@@ -19,6 +19,8 @@ pub(crate) mod telling;
 
 #[cfg(test)]
 pub(crate) mod names_keys;
+#[cfg(test)]
+mod order;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};

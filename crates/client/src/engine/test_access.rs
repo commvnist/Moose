@@ -257,6 +257,10 @@ impl Engine {
         self.names.set_names_key_looked(looked);
     }
 
+    pub(crate) fn newest_missing_until(&self) -> Option<u64> {
+        self.names.newest_missing_until()
+    }
+
     pub(crate) fn names_lacked_since(&self) -> Option<u64> {
         self.names.names_lacked_since()
     }
