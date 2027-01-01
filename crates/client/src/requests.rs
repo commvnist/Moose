@@ -123,6 +123,8 @@ impl Default for Requests {
 }
 
 impl Requests {
+    /// Adds to the rate allowance what the time gone by allows, once before
+    /// the requests that are due are taken ([`Requests::take_next`]).
     fn refill(&mut self, now_ms: u64) {
         let elapsed = now_ms.saturating_sub(self.refilled_ms) as f64 / 1000.0;
         self.tokens = (self.tokens + elapsed * REQUESTS_PER_SECOND).min(REQUEST_BURST);
@@ -241,15 +243,15 @@ impl Requests {
     /// same, so that whoever adds many people still sees messages. Reads of
     /// the channel the person looks at come before the others', as do those
     /// an edit waits for.
-    fn next_request(&self, view: &RequestsView<'_>) -> Option<usize> {
+    fn next_request(&self, now_ms: u64, wants_reads: impl Fn(Id) -> bool) -> Option<usize> {
         let uploading = self.uploading();
         let (mut other, mut wanted, mut read) = (None, None, None);
         for (i, (at, _, request)) in self.queue.iter().enumerate() {
-            if *at > view.now_ms() || (uploading && in_parts(request)) {
+            if *at > now_ms || (uploading && in_parts(request)) {
                 continue;
             }
             let first = match request {
-                Request::GetHistory(g) if self.wants_reads(view, g.channel) => &mut wanted,
+                Request::GetHistory(g) if wants_reads(g.channel) => &mut wanted,
                 Request::GetHistory(_) => &mut read,
                 _ => &mut other,
             };
@@ -266,16 +268,25 @@ impl Requests {
         }
     }
 
-    fn wants_reads(&self, view: &RequestsView<'_>, channel: Id) -> bool {
-        view.open_channel() == Some(channel)
-            || (view
-                .channels()
-                .get(&channel)
-                .is_some_and(|ch| ch.asking_deletions)
-                && matches!(
-                    view.queues().get(&channel).and_then(|q| q.front()),
-                    Some(crate::Outgoing::Text(t)) if t.edits().is_some()
-                ))
+    /// Takes the queued request that goes now ([`Requests::next_request`]),
+    /// if the rate allows one and one is due by `now_ms`. `wants_reads` says
+    /// of which channels the reads come before the others'.
+    fn take_next(
+        &mut self,
+        now_ms: u64,
+        wants_reads: impl Fn(Id) -> bool,
+    ) -> Option<(Pending, Request)> {
+        if self.tokens < 1.0 {
+            return None;
+        }
+        let i = self.next_request(now_ms, wants_reads)?;
+        let (_, pending, request) = self.queue.remove(i).expect("found above");
+        self.tokens -= 1.0;
+        self.since_read = match request {
+            Request::GetHistory(_) => 0,
+            _ => self.since_read.saturating_add(1),
+        };
+        Some((pending, request))
     }
 
     /// Sends queued requests as the rate allows ([`Engine::next_request`]).
@@ -285,16 +296,9 @@ impl Requests {
         host.start_uploads(self);
         debug_assert_eq!(self.reads_only, host.is_reading());
         self.refill(host.now_ms());
-        while self.tokens >= 1.0 {
-            let Some(i) = self.next_request(&host.view()) else {
-                return;
-            };
-            let (_, pending, request) = self.queue.remove(i).expect("found above");
-            self.tokens -= 1.0;
-            self.since_read = match request {
-                Request::GetHistory(_) => 0,
-                _ => self.since_read.saturating_add(1),
-            };
+        while let Some((pending, request)) =
+            self.take_next(host.now_ms(), |channel| wants_reads(&host.view(), channel))
+        {
             host.keep(kept_for(&request));
             if host.relaying() {
                 if goes_by_relay(&request) {
@@ -344,6 +348,20 @@ impl Requests {
             .map(|(not_before, _, _)| (*not_before).max(token_at))
             .min()
     }
+}
+
+/// Whether the reads of `channel`'s messages come before others': the person
+/// looks at it, or an edit waits for them.
+fn wants_reads(view: &RequestsView<'_>, channel: Id) -> bool {
+    view.open_channel() == Some(channel)
+        || (view
+            .channels()
+            .get(&channel)
+            .is_some_and(|ch| ch.asking_deletions)
+            && matches!(
+                view.queues().get(&channel).and_then(|q| q.front()),
+                Some(crate::Outgoing::Text(t)) if t.edits().is_some()
+            ))
 }
 
 /// Whether a request is too large for one frame and goes in parts:
@@ -818,5 +836,90 @@ impl Engine {
 
     pub(crate) fn restore_unanswered(&mut self, saved: Vec<pb::UnansweredChange>) {
         self.with_requests(|requests, _| requests.restore_unanswered(saved));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head() -> (Pending, Request) {
+        (Pending::Head, Request::GetHead(pb::GetHead::default()))
+    }
+
+    fn read(channel: Id) -> (Pending, Request) {
+        let history = pb::GetHistory {
+            channel,
+            ..Default::default()
+        };
+        (Pending::Head, Request::GetHistory(history))
+    }
+
+    fn queued(requests: impl IntoIterator<Item = (Pending, Request)>) -> Requests {
+        let mut queued = Requests::default();
+        for (pending, request) in requests {
+            queued.queue_at(0, pending, request);
+        }
+        queued
+    }
+
+    /// What goes now: each read's channel, and 0 for the rest.
+    fn taken(requests: &mut Requests, looked_at: Id) -> Vec<Id> {
+        let next = || {
+            let next = requests.take_next(0, |channel| channel == looked_at);
+            next.map(|(_, request)| match request {
+                Request::GetHistory(g) => g.channel,
+                _ => 0,
+            })
+        };
+        std::iter::from_fn(next).collect()
+    }
+
+    #[test]
+    fn no_more_goes_than_the_rate_allows() {
+        let burst = REQUEST_BURST as usize;
+        let mut requests = queued((0..burst + 2).map(|_| head()));
+        requests.refill(0);
+        assert_eq!(taken(&mut requests, 0).len(), burst);
+        // The time for one more.
+        requests.refill((1_000.0 / REQUESTS_PER_SECOND).ceil() as u64);
+        assert_eq!(taken(&mut requests, 0).len(), 1);
+        assert_eq!(requests.queue.len(), 1);
+    }
+
+    #[test]
+    fn an_upload_in_parts_holds_back_the_next_one_alone() {
+        let large = Request::SubmitCommit(pb::SubmitCommit {
+            welcome: vec![0; MAX_WHOLE_FRAME_BYTES],
+            ..Default::default()
+        });
+        let mut requests = queued([(Pending::Head, large), head()]);
+        let part = Pending::CommitPart {
+            whole: Box::new(head()),
+            bytes: Vec::new(),
+            index: 0,
+        };
+        let sent = Request::SubmitCommitPart(Default::default());
+        requests.requests.insert(1, (part, sent));
+        assert_eq!(taken(&mut requests, 0).len(), 1);
+        assert_eq!(requests.queue.len(), 1);
+        requests.requests.clear();
+        assert_eq!(taken(&mut requests, 0).len(), 1);
+    }
+
+    #[test]
+    fn reads_of_the_channel_looked_at_go_first() {
+        let mut requests = queued([read(1), read(2), read(3), read(2)]);
+        assert_eq!(taken(&mut requests, 2), [2, 2, 1, 3]);
+    }
+
+    #[test]
+    fn one_request_in_a_few_is_a_read_whatever_else_waits() {
+        let rest = (0..2 * READS_ONE_IN).map(|_| head());
+        let mut requests = queued([read(1), read(2)].into_iter().chain(rest));
+        let order = taken(&mut requests, 0);
+        let reads: Vec<usize> = (0..order.len()).filter(|&i| order[i] != 0).collect();
+        let one_in = READS_ONE_IN as usize;
+        assert_eq!(reads, [one_in - 1, 2 * one_in - 1]);
     }
 }
