@@ -322,6 +322,8 @@ export interface UnsentEdit {
   channel: number;
   target: number;
   targetRef: string;
+  /// A forum post's; empty for anything else.
+  title: string;
   text: string;
   sendId: string;
   /// Unix seconds; 0 where an older version queued it.

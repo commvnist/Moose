@@ -508,7 +508,7 @@ function Waiting({ place, p, online, held, unanswered, actions }: { place: objec
 }
 
 const Post = memo(function Post({
-  shown: { message: m, text, held, gone },
+  shown: { message: m, text, title, held, gone },
   replies,
   when,
   fresh,
@@ -546,7 +546,7 @@ const Post = memo(function Post({
         </>
       ) : (
         <>
-          <strong dir="auto">{m.title || beginning(text) || "Untitled post"}</strong>
+          <strong dir="auto">{title || beginning(text) || "Untitled post"}</strong>
           {held && <span className="muted snippet">Hidden from members by this server's rule "{held}".</span>}
           {text && (
             <span className="muted snippet" dir="auto">

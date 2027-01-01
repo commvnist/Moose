@@ -96,6 +96,32 @@ test("an edit leaves a forum post's title held by its rule", () => {
   expect(shown).toMatchObject({ text: "clean body", held: "words" });
 });
 
+test("a body edited after the title keeps the new title", () => {
+  const post = message(1, ALICE, "body", { title: "First" });
+  const edit = (id: number, text: string, more: Partial<ChatMessage>) => message(id, ALICE, text, { edit: { target: 1 }, targetRef: "r1", ...more });
+  const list = [post, edit(2, "body", { title: "Second" }), edit(3, "new body", { title: "Second" })];
+  expect(fold(list, BOB, true)[0]).toMatchObject({ title: "Second", text: "new body", edited: true });
+  // The newest counts alone: one that names no title leaves the first.
+  expect(fold([...list, edit(4, "newer", {})], BOB, true)[0]).toMatchObject({ title: "First", text: "newer" });
+  // Nor does an edit give a title to what had none.
+  expect(fold([message(1, ALICE, "chat"), edit(2, "chat!", { title: "Sneaky" })], BOB, true)[0].title).toBe("");
+});
+
+test("an edit by someone else changes no title", () => {
+  const list = [message(1, ALICE, "body", { title: "First" }), message(2, BOB, "body", { edit: { target: 1 }, targetRef: "r1", title: "Bob's" })];
+  expect(fold(list, ALICE, true)[0]).toMatchObject({ title: "First", edited: false });
+});
+
+test("a title automod forbids is hidden after an edit too", () => {
+  const edit = (title: string, held: string | null) => message(2, ALICE, "body", { edit: { target: 1 }, targetRef: "r1", title, held });
+  // The edit brings the title the rule forbids.
+  const clean = message(1, ALICE, "body", { title: "fine", held: null, titleHeld: null });
+  expect(fold([clean, edit("rude title", "words")], BOB, true)[0]).toMatchObject({ title: "rude title", held: "words" });
+  // Or takes it away.
+  const rude = message(1, ALICE, "body", { title: "rude title", held: "words", titleHeld: "words" });
+  expect(fold([rude, edit("fine", null)], BOB, true)[0]).toMatchObject({ title: "fine", held: null });
+});
+
 test("text is formatted without any of it becoming markup or a hidden link", () => {
   expect(parse("**bold _and italic_** `<b>code</b>`")).toEqual([
     { t: "p", lines: [[{ t: "strong", c: ["bold ", { t: "em", c: ["and italic"] }] }, " ", { t: "code", text: "<b>code</b>" }]] },

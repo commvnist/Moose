@@ -54,7 +54,7 @@ async function share() {
       return { all, total };
     },
     /// A worker's window over the forum, `server` answering for it.
-    reading: (server: ((before: number) => object | null) | null = () => ({ next: 0, posts: [] }), kept = true) => {
+    reading: (server: ((before: number) => object | null) | null = () => ({ next: 0, posts: [] }), kept = true, headlines: (roots: number[]) => void = () => {}) => {
       const list: { now: any[] } = { now: [] };
       const asked: number[] = [];
       /// What the page was told last.
@@ -75,6 +75,7 @@ async function share() {
         changed: (span: any) => (told.now = span),
         ask: async (before: number) => (asked.push(before), server?.(before) ?? null),
         fetch: () => {},
+        headlines,
       });
       const moved = (m: any) => Math.max(m.serverTime, m.lastReplyAt ?? 0);
       return {
@@ -1402,4 +1403,46 @@ test("replies that come of the server while one is gone to stay in the list", as
     return { first, to, gap: w.span.gap, lacks: lacks() };
   });
   expect(seen).toEqual({ first: 1050, to: 20, gap: null, lacks: 0 });
+});
+
+test("a new member sees the edited title without opening the post", async ({ tab }) => {
+  const page = await tab();
+  const seen = await page.evaluate(async () => {
+    const { fold } = await import("/src/shared/rich.ts" as string);
+    // Nothing is kept here yet: the post and its newer title come of the server.
+    const asked: number[][] = [];
+    const w: any = is.reading(
+      () => {
+        w.add(is.post(1));
+        return { next: 0, posts: [{ id: 1, at: 10, replies: 0, lastReplyAt: 0, lastReply: 0 }] };
+      },
+      true,
+      (roots: number[]) => {
+        asked.push(roots);
+        w.add(is.post(2, { title: "New title", text: "post 1", edit: { target: 1 }, targetRef: "ref1" }));
+      },
+    );
+    await w.r.count();
+    await w.r.up();
+    const shown = fold(w.list(), "b", true).map((s: any) => [s.message.id, s.title]);
+    const once = asked.length;
+    // Again once connected anew, as it may have changed meanwhile.
+    w.r.connected();
+    await w.r.up();
+    return { shown, once, asked };
+  });
+  expect(seen).toEqual({ shown: [[1, "New title"]], once: 1, asked: [[1], [1]] });
+});
+
+test("an edited title is found by search, the old one isn't", async ({ tab }) => {
+  const page = await tab();
+  const found = await page.evaluate(async () => {
+    is.keep(is.post(1, { title: "Bicycles", text: "for sale" }));
+    await is.written();
+    is.keep(is.post(2, { title: "Tandems", text: "for sale", edit: { target: 1 }, targetRef: "ref1" }));
+    await is.written();
+    const finds = async (word: string) => (await is.history.search([{ ...is.place, channels: [1] }], word, 9, () => true)).hits.map((h: any) => [h.id, h.title]);
+    return [await finds("tandems"), await finds("bicycles")];
+  });
+  expect(found).toEqual([[[1, "Tandems"]], []]);
 });

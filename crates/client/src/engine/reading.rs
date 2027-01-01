@@ -626,9 +626,6 @@ impl Engine {
                     hash: t.thread_hash.as_slice().try_into().ok()?,
                 }),
             };
-            if message.thread.is_none() && self.is_forum(m.channel) {
-                message.title = t.title.chars().take(MAX_TITLE).collect();
-            }
             message.webhook = self.webhook_shown(m.channel, &o.identity, t, m.server_time);
             message.webhook_gone = t.webhook.is_some() && message.webhook.is_none();
             message.command.clone_from(&t.command);
@@ -636,6 +633,10 @@ impl Engine {
             if t.first_sent_at < o.sent_at {
                 message.first_sent_at = t.first_sent_at;
             }
+        }
+        // Only a forum's posts and the edits of them have titles.
+        if !self.is_forum(m.channel) || message.thread.is_some() {
+            message.title.clear();
         }
         Some(message)
     }

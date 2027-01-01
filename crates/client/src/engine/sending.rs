@@ -211,6 +211,9 @@ impl Engine {
             t.thread_hash = thread.map_or_else(Vec::new, |t| t.hash.to_vec());
             t.title = t.title.trim().to_owned();
         }
+        if let Some(pb::content::Kind::Edit(e)) = &mut queued.content.kind {
+            e.title = e.title.trim().to_owned();
+        }
         let reference = self.reference_of(&queued);
         // Still on its way: that try goes on.
         if self.is_queued(&queued.send_id) {

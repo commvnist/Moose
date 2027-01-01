@@ -2226,6 +2226,7 @@ impl Session {
             }),
             Some("edit") => pb::content::Kind::Edit(pb::Edit {
                 target: target()?,
+                title: m["title"].as_str().unwrap_or_default().to_owned(),
                 body: text(),
                 emoji: emoji_of(&m["emoji"])?,
                 previews: previews_of(&m["previews"])?,
@@ -3478,6 +3479,7 @@ fn edit_json(u: &UnsentEdit) -> Value {
         "channel": u.channel,
         "target": e.target,
         "targetRef": b64(&e.target_ref),
+        "title": e.title,
         "text": e.body,
         "sendId": b64(&u.send_id),
         "queuedAt": u.queued_at,

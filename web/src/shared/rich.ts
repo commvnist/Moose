@@ -26,6 +26,8 @@ export interface Shown {
   /// The message whose text is shown: its newest edit, else `message`.
   current: ChatMessage;
   text: string;
+  /// A post's title as last edited; empty for anything else.
+  title: string;
   emoji: CustomEmoji[];
   previews: LinkPreview[];
   edited: boolean;
@@ -71,7 +73,6 @@ export function isSentAgain(a: ChatMessage, b: ChatMessage): boolean {
   const [old, now] = a.id < b.id ? [a, b] : [b, a];
   const carried = (m: ChatMessage) =>
     JSON.stringify([
-      m.title ?? "",
       !!m.thread,
       m.webhook ?? null,
       !!m.deleted,
@@ -83,6 +84,8 @@ export function isSentAgain(a: ChatMessage, b: ChatMessage): boolean {
   const drawn = (m: ChatMessage) => JSON.stringify([m.emoji ?? [], m.previews ?? []]);
   // With what is left of its time: never more.
   if (carried(old) !== carried(now) || (now.disappearsAfter ?? 0) > (old.disappearsAfter ?? 0)) return false;
+  // A title too may be the one the earlier was edited to.
+  if ((now.title ?? "") !== (old.title ?? "") && now.title !== (old as { shown?: { title?: string } }).shown?.title) return false;
   return (old.text === now.text && drawn(old) === drawn(now)) || (old as { shown?: { text: string } }).shown?.text === now.text;
 }
 
@@ -155,20 +158,25 @@ export function shownOf(m: ChatMessage, around: Around): Shown | null {
   const gone = (x: ChatMessage) => !!x.deleted || (!!x.deleting && online);
   if (gone(m)) {
     if (m.hidden || m.thread || !around.hasReplies(m.id)) return null;
-    return { message: m, current: m, text: "", emoji: [], previews: [], edited: false, held: null, reactions: [], gone: true };
+    return { message: m, current: m, text: "", title: "", emoji: [], previews: [], edited: false, held: null, reactions: [], gone: true };
   }
   const now = around.edit(m) ?? m;
   // One's own edit shows before it is sent, as a message does.
   const says = m.saving ?? now;
+  // Only what has a title can be given another, and an edit that names none
+  // leaves the first.
+  const edited = m.title ? says !== m && says.title : undefined;
   const shown: Shown = {
     message: m,
     current: now,
     text: says.text,
+    title: edited || (m.title ?? ""),
     emoji: says.emoji ?? [],
     previews: says.previews ?? [],
     edited: says !== m,
-    // An edit changes only the body: a forum post's title stays judged.
-    held: now.held ?? (now !== m ? m.titleHeld : null) ?? null,
+    // An edit is judged with the title it names; without one, the first
+    // title stays judged.
+    held: now.held ?? (now !== m && !(m.title && now.title) ? m.titleHeld : null) ?? null,
     reactions: reacted(m, around),
     gone: false,
   };

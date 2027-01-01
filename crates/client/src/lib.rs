@@ -820,7 +820,8 @@ pub struct Message {
     /// The thread its sender put it in, as sealed: the app shows it there
     /// only under a root whose `hash` is this one's.
     pub thread: Option<ThreadRef>,
-    /// A forum post's title, as sealed; empty for none.
+    /// A forum post's title, or on an edit of one the new title, as sealed;
+    /// empty for none.
     pub title: String,
     /// The SHA-256 of its envelope, which replies and pin lists name it by.
     pub hash: [u8; 32],
@@ -987,7 +988,7 @@ impl Message {
             call: shown.call,
             history,
             thread: None,
-            title: String::new(),
+            title: shown.title,
             first_sent_at: 0,
             hash: at.hash,
             replies: 0,
@@ -1495,10 +1496,12 @@ impl Queued {
         self.thread
     }
 
-    /// A forum post's title; empty for anything else.
+    /// A forum post's title, or the one an edit gives it; empty for anything
+    /// else.
     fn title(&self) -> &str {
         match &self.content.kind {
             Some(pb::content::Kind::Text(t)) => &t.title,
+            Some(pb::content::Kind::Edit(e)) => &e.title,
             _ => "",
         }
     }

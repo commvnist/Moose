@@ -634,9 +634,14 @@ export function Conversation({
   }
 
   /// Its editor stays open, with the words, until the edit is taken.
-  async function saveEdit(m: Shown, text: string, previews: LinkPreview[]) {
+  async function saveEdit(m: Shown, text: string, previews: LinkPreview[], title?: string) {
     const ref = m.message.ref;
-    if (ref && text !== m.text) {
+    // A post's edit always names its title and goes in the post's own thread,
+    // where the server counts it as no reply.
+    const post = !!channel.forum && !m.message.thread;
+    const thread = m.message.thread ?? (post && m.message.hash ? { id: m.message.id, hash: m.message.hash } : null);
+    const retitled = post ? (title ?? m.title) : "";
+    if (ref && (text !== m.text || (post && retitled !== m.title))) {
       // Emoji the message already carried stay usable in its new text.
       const custom = library();
       const usable = [...m.emoji.filter((e) => !custom.some((c) => c.name === e.name)), ...custom];
@@ -648,7 +653,8 @@ export function Conversation({
         text,
         emoji: named(text, usable),
         previews,
-        ...(m.message.thread ? { thread: m.message.thread } : {}),
+        ...(thread ? { thread } : {}),
+        ...(retitled ? { title: retitled } : {}),
       });
     } else if (m.message.unsaved) dropEdit(m.message);
   }
@@ -819,7 +825,7 @@ export function Conversation({
                     <ThreadIcon size={20} />
                   </span>
                   <span className="channel-name">
-                    {blocked.has(root.sender) && root.webhook == null ? "Blocked post" : messages[0]?.held && !channel.canManageMessages ? "Hidden post" : root.title || "Thread"}
+                    {blocked.has(root.sender) && root.webhook == null ? "Blocked post" : messages[0]?.held && !channel.canManageMessages ? "Hidden post" : messages[0]?.title || root.title || "Thread"}
                   </span>
                 </h1>
                 <p className="muted">in #{channel.name}</p>

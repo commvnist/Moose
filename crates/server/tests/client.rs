@@ -10930,6 +10930,66 @@ async fn an_edited_post_is_known_from_the_list_alone() {
 }
 
 #[tokio::test]
+async fn an_edited_title_over_100_characters_is_refused_before_it_goes() {
+    let (server, _owner, mut owner_peer, general) = set_up().await;
+    assert!(owner_peer.engine.change(
+        Change::CreateChannel(pb::CreateChannel {
+            name: "ideas".into(),
+            forum: true,
+            ..Default::default()
+        }),
+        now_ms(),
+    ));
+    let forum = owner_peer
+        .until(|e| matches!(e, Event::ChannelReady { channel } if *channel != general))
+        .await;
+    let Event::ChannelReady { channel: forum } = forum else {
+        unreachable!()
+    };
+    owner_peer
+        .engine
+        .send_placed(forum, None, "Dark mode", "please", vec![], now_ms());
+    let post = owner_peer.text(forum, "please").await;
+    let retitled = |title: String, body: &str| pb::Content {
+        kind: Some(pb::content::Kind::Edit(pb::Edit {
+            target: post.id,
+            title,
+            body: body.into(),
+            target_ref: post.reference.to_vec(),
+            ..Default::default()
+        })),
+    };
+    let thread = Some(root_of(&post));
+    owner_peer.engine.send_content(
+        forum,
+        retitled("a".repeat(101), "too long"),
+        thread,
+        now_ms(),
+    );
+    owner_peer
+        .until(|e| matches!(e, Event::EditRefused { edit, .. } if edit.edit.body == "too long"))
+        .await;
+    // A hundred, the spaces around them not counted, is taken.
+    let longest = "b".repeat(100);
+    owner_peer.engine.send_content(
+        forum,
+        retitled(format!("  {longest}  "), "as long as may be"),
+        thread,
+        now_ms(),
+    );
+    let edit = owner_peer.text(forum, "as long as may be").await;
+    assert_eq!(edit.title, longest);
+    // The refused one never reached the server.
+    let stored: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE channel = $1 AND headline")
+            .bind(forum as i64)
+            .fetch_one(&server.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, 1);
+}
+
+#[tokio::test]
 async fn a_server_without_the_thread_index_still_shows_replies_in_their_thread_and_the_pins() {
     let (server, _owner, mut owner_peer, general) = set_up().await;
     owner_peer.double.no_thread_index = true;

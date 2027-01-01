@@ -41,6 +41,25 @@ export interface ForumShelf extends Omit<Shelf, "history"> {
   ask(before: number): Promise<Answer | null>;
   /// Has the server give message `id`, which arrives.
   fetch(id: number): void;
+  /// Has the server give what changed posts `roots` show in the list, which
+  /// arrives; nothing where it can't be asked now.
+  headlines(roots: number[]): void;
+}
+
+/// What a window asks of its server by message: `session` is null where it
+/// can't be asked. What wasn't asked is asked once the channel is ready
+/// (`ForumReading.connected`).
+export function forumAsks(channel: number, session: () => { load_messages(channel: number, ids: string): void; load_headlines(channel: number, roots: string): void } | null, flush: () => void): Pick<ForumShelf, "fetch" | "headlines"> {
+  const ask = (send: (to: NonNullable<ReturnType<typeof session>>) => void) => {
+    const to = session();
+    if (!to) return;
+    send(to);
+    flush();
+  };
+  return {
+    fetch: (id) => ask((to) => to.load_messages(channel, JSON.stringify([id]))),
+    headlines: (roots) => ask((to) => to.load_headlines(channel, JSON.stringify(roots))),
+  };
 }
 
 export const lastWritten = (m: Pick<ChatMessage, "serverTime" | "lastReplyAt">) => Math.max(m.serverTime, m.lastReplyAt ?? 0);
@@ -71,6 +90,8 @@ export class ForumReading {
   /// for one by one.
   private known = new Set<number>();
   private fetched = new Set<number>();
+  /// The posts whose headlines were asked for on this connection.
+  private headlined = new Set<number>();
   /// The post of each reply that arrived.
   private posted = new Map<number, number>();
   /// Posts to be looked at again.
@@ -179,6 +200,7 @@ export class ForumReading {
     this.given.close();
     this.anew = true;
     this.fetched.clear();
+    this.headlined.clear();
     if (this.until === undefined) return;
     this.state = null;
     this.tell();
@@ -195,6 +217,18 @@ export class ForumReading {
 
   private tell() {
     this.shelf.changed(this.span());
+    this.headline();
+  }
+
+  /// A post loads without its thread, where a newer title lies: asked for once
+  /// for each post listed.
+  private headline() {
+    const roots = this.posts()
+      .map((m) => m.id)
+      .filter((id) => !this.headlined.has(id));
+    if (roots.length === 0) return;
+    for (const id of roots) this.headlined.add(id);
+    this.shelf.headlines(roots);
   }
 
   private posts(): ChatMessage[] {

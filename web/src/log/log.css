@@ -859,6 +859,11 @@ div.replied {
   margin-block: var(--space-2);
 }
 
+.edit-box .edit-title {
+  inline-size: 100%;
+  margin-block-end: var(--space-4);
+}
+
 .edit-box textarea {
   resize: none;
   field-sizing: content;

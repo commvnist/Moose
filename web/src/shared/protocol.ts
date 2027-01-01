@@ -270,6 +270,9 @@ export type Request =
       emoji?: CustomEmoji[];
       previews?: LinkPreview[];
       thread?: ThreadRef;
+      /// A forum post's title, changed or not: every edit of a post names it,
+      /// in the post's own thread.
+      title?: string;
     }
   /// Forgets this member's edit of message `id` that wasn't taken
   /// (`ChatMessage.unsaved`).
@@ -1305,7 +1308,7 @@ export interface ChatMessage {
   /// The thread it replies in, as its sealed text names it; null for a
   /// top-level message.
   thread?: ThreadRef | null;
-  /// A forum post's title.
+  /// A forum post's title, or on an edit of one the title it gives.
   title?: string;
   /// Its envelope's hash, base64url: what a reply or pin names it by.
   hash?: string;
@@ -1366,10 +1369,10 @@ export interface ChatMessage {
   /// This member's deletion of it waits to be sent.
   deleting?: boolean;
   /// This member's edit of it that waits to be sent, shown in its place.
-  saving?: { text: string; emoji: CustomEmoji[]; previews: LinkPreview[] };
+  saving?: { text: string; title?: string; emoji: CustomEmoji[]; previews: LinkPreview[] };
   /// This member's edit of it that wasn't taken, and why: its editor stands
   /// open with these words until they are saved or given up.
-  unsaved?: { text: string; why: string };
+  unsaved?: { text: string; title?: string; why: string };
   /// The server knows who sent it: this device sent it signed in.
   known?: boolean;
   /// A webhook's post its sender relayed: shown under the webhook's name.

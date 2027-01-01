@@ -358,7 +358,7 @@ function reading(of: number): Reading | ForumReading {
   let r = readings.get(of);
   if (!r) {
     const shelf = shelfOf(of);
-    r = FORUM && of === 1 ? new ForumReading({ ...shelf, ask: (before) => askPosts(before), fetch: () => {} }) : new Reading(shelf, shelf.list()[0]?.id ?? 1);
+    r = FORUM && of === 1 ? new ForumReading({ ...shelf, ask: (before) => askPosts(before), fetch: () => {}, headlines: () => {} }) : new Reading(shelf, shelf.list()[0]?.id ?? 1);
     readings.set(of, r);
   }
   return r;

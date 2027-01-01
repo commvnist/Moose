@@ -25,7 +25,7 @@ import { emojiMap, Markdown, Previews, Reactions, RepliedTo } from "../MessagePa
 import { Queued } from "./Queued";
 import type { ChatMessage, CustomEmoji, LinkPreview, PendingMessage } from "../shared/protocol";
 import type { Shown } from "../shared/rich";
-import { leftBegan, leftEdit } from "../drafts";
+import { leftBegan, leftEdit, leftTitle } from "../drafts";
 import { Avatar } from "../ui/Avatar";
 import { CopyButton, useCopy } from "../ui/Copy";
 import { EditBox } from "./EditBox";
@@ -51,10 +51,10 @@ export interface RowActions {
   /// `byItself`: the person closed nothing, so the focus stays with the log.
   stopEdit(key: string, byItself?: boolean): void;
   /// What is in the row's editor, null while that is what the message says.
-  typed(key: string, text: string | null, message: ChatMessage, began: number): void;
+  typed(key: string, text: string | null, message: ChatMessage, began: number, title?: string): void;
   /// Gives up an edit that wasn't taken.
   dropEdit(m: ChatMessage): void;
-  saveEdit(m: Shown, text: string, previews: LinkPreview[]): Promise<void>;
+  saveEdit(m: Shown, text: string, previews: LinkPreview[], title?: string): Promise<void>;
   pin(m: ChatMessage): void;
   report(m: Shown, name: string): void;
   remove(m: Shown, name: string, how: Removal): void;
@@ -269,10 +269,11 @@ export const MessageRow = memo(function MessageRow(props: RowProps) {
             <EditBox
               shown={shown}
               asked={editing}
-              left={leftEdit(where, message, shown.text)}
+              left={leftEdit(where, message, shown.text, shown.title)}
+              leftTitle={leftTitle(where, message)}
               began={leftBegan(where, message)}
-              onTyped={(text, began) => actions.typed(k, text, message, began)}
-              onSave={(text, previews) => actions.saveEdit(shown, text, previews)}
+              onTyped={(text, began, title) => actions.typed(k, text, message, began, title)}
+              onSave={(text, previews, title) => actions.saveEdit(shown, text, previews, title)}
               onDone={() => actions.stopEdit(k)}
               onCancel={() => {
                 if (message.unsaved) actions.dropEdit(message);

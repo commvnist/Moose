@@ -5,7 +5,7 @@ import type { Shown } from "../shared/rich";
 import { saying } from "../drafts";
 import { useMentions } from "../mentions";
 import { useLinkPreviews } from "../previews";
-import type { LinkPreview } from "../shared/protocol";
+import { MAX_TITLE, type LinkPreview } from "../shared/protocol";
 import { FormEnd } from "../ui/FormEnd";
 import { Notice, say } from "../ui/Notice";
 import { useMentionOptions } from "./writing";
@@ -17,11 +17,13 @@ import { tooLong, TooLong } from "./TooLong";
 /// said as that was begun (drafts.ts `saying`); one that says something else by
 /// now shows it, as saving replaces it.
 /// `asked`: the person opened it; `onDone`: the edit was taken; `onTyped`: what
-/// is in the field, null while that is what the message says.
+/// is in the field, null while that is what the message says. A forum post's
+/// title is edited with it: `leftTitle` is what was left of that.
 export function EditBox({
   shown,
   asked,
   left,
+  leftTitle,
   began,
   onTyped,
   onSave,
@@ -31,16 +33,21 @@ export function EditBox({
   shown: Shown;
   asked: boolean;
   left: string | undefined;
+  leftTitle: string | undefined;
   began: number | undefined;
-  onTyped: (text: string | null, began: number) => void;
-  onSave: (text: string, previews: LinkPreview[]) => Promise<void>;
+  onTyped: (text: string | null, began: number, title?: string) => void;
+  onSave: (text: string, previews: LinkPreview[], title?: string) => Promise<void>;
   onDone: () => void;
   onCancel: () => void;
 }) {
   const { unsaved } = shown.message;
   const options = useMentionOptions();
   const [draft, setDraft] = useState("");
-  const [from] = useState(() => (left === undefined ? undefined : began) ?? saying(shown.text));
+  const titled = !!shown.title;
+  const [title, setTitle] = useState(() => leftTitle ?? unsaved?.title ?? shown.title);
+  /// What the message says, title and all.
+  const says = titled ? `${shown.title}\n${shown.text}` : shown.text;
+  const [from] = useState(() => (left === undefined ? undefined : began) ?? saying(says));
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const mentions = useMentions(draft, setDraft, options);
@@ -64,18 +71,21 @@ export function EditBox({
     box.current?.setSelectionRange(draft.length, draft.length);
   }, [draft]);
   useEffect(() => {
-    // Not before the message's words are in it.
-    if (!placed.current) return;
+    // Not before the message's words are in it, where it has any.
+    if (!placed.current && shown.text) return;
     const text = mentions.sent(draft.trim());
-    onTyped(text && text !== shown.text.trim() ? text : null, from);
-  }, [draft]);
+    const named = titled && title.trim() && title.trim() !== shown.title ? title.trim() : undefined;
+    onTyped(named || (text && text !== shown.text.trim()) ? text : null, from, named);
+  }, [draft, title]);
   const over = tooLong(draft);
+  // A post of files alone needs no text.
+  const empty = (!draft.trim() && !(titled && shown.message.attachments.length > 0)) || (titled && !title.trim());
   const save = () => {
     const text = draft.trim();
-    if (!text || saving || over > 0) return;
+    if (empty || saving || over > 0) return;
     setSaving(true);
     setProblem(null);
-    onSave(mentions.sent(text), previewsFor(text))
+    onSave(mentions.sent(text), previewsFor(text), titled ? title.trim() : undefined)
       // Closed meanwhile, the person may be anywhere else by now.
       .then(() => {
         if (box.current || document.activeElement === document.body) onDone();
@@ -87,7 +97,7 @@ export function EditBox({
       })
       .finally(() => setSaving(false));
   };
-  const changed = !saving && saying(shown.text) !== from && shown.text.trim() !== mentions.sent(draft.trim());
+  const changed = !saving && saying(says) !== from && (shown.text.trim() !== mentions.sent(draft.trim()) || (titled && shown.title !== title.trim()));
   return (
     <form
       className="edit-box"
@@ -97,6 +107,23 @@ export function EditBox({
         save();
       }}
     >
+      {titled && (
+        <input
+          className="edit-title"
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              onCancel();
+            }
+          }}
+          aria-label="Post title"
+          maxLength={MAX_TITLE}
+          dir="auto"
+        />
+      )}
       <MentionPicker mentions={mentions} id="edit" input={box} />
       <textarea
         ref={box}
@@ -128,14 +155,14 @@ export function EditBox({
       {changed && (
         <Notice kind="warning">
           This message was changed since you began. Saving replaces what it says now:{" "}
-          <span className="says-now" dir="auto">{mentions.named(shown.text)}</span>
+          <span className="says-now" dir="auto">{titled && <strong>{shown.title} </strong>}{mentions.named(shown.text)}</span>
         </Notice>
       )}
       <TooLong by={over} />
       {problem && <Notice kind="error">{problem}</Notice>}
       <div className="row-end">
         <span className="muted edit-keys">Enter saves, Esc cancels</span>
-        <FormEnd action="Save" disabled={!draft.trim() || saving || over > 0} onCancel={onCancel} />
+        <FormEnd action="Save" disabled={empty || saving || over > 0} onCancel={onCancel} />
       </div>
     </form>
   );

@@ -34,6 +34,8 @@ import { allConns, history } from "./state";
 /// a key change too.
 export interface KeptEdit {
   text: string;
+  /// A forum post's.
+  title?: string;
   ref: string;
   sent?: string;
   sendId?: string;

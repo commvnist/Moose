@@ -8,6 +8,12 @@ doesn't exist.
 
 ## [Unreleased]
 
+### Added
+
+- **The title of a forum post can be changed** by whoever wrote it, as they edit
+  the post. The list shows the new title to everyone, also to those who haven't
+  opened the post, and search finds the post by it.
+
 ### Changed
 
 - **A member may send 600 texts an hour in a community, and a new one 200:**

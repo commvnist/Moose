@@ -963,7 +963,7 @@ export class History {
       const stored = await readAll<Row>(this.db, MESSAGES, IDBKeyRange.only(k));
       const target = same?.message ?? (await openRows(this.key, stored, this.older))[0];
       if (!target || !edits(message, target)) continue;
-      const shown = { text: message.text, by: message.id };
+      const shown = { text: message.text, by: message.id, ...(message.title ? { title: message.title } : {}) };
       if (same) same.message = { ...same.message, shown };
       else batch.push({ from: undefined, row: { k, t: filedAt(target.serverTime) }, message: { ...target, shown } });
     }

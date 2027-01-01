@@ -120,7 +120,7 @@ document.addEventListener("visibilitychange", () => {
 const EDITING = "\u0000editing ";
 /// Those whose editor went as their channel was left or the app closed, by the
 /// same key: they are there again when the person comes back.
-const leftEdits = new Map<string, { ref: string | undefined; text: string; began: number | undefined; here: boolean }>();
+const leftEdits = new Map<string, { ref: string | undefined; text: string; title?: string; began: number | undefined; here: boolean }>();
 type Edited = Pick<ChatMessage, "id" | "channel" | "sender" | "ref" | "disappearsAfter">;
 const editAt = (where: string, { channel, id }: Pick<Edited, "channel" | "id">) => `${where}\u0000${channel}${EDITING}${id}`;
 
@@ -139,27 +139,33 @@ export function saying(text: string): number {
 /// begun.
 export const leftBegan = (where: string, m: Edited) => leftEdits.get(editAt(where, m))?.began;
 
-/// What was written for `m`, which says `says`. A number can come to name
-/// another message, whose words these never become.
-export function leftEdit(where: string, m: Edited, says: string): string | undefined {
+/// What was written for `m`, which says `says`, a forum post titled `titled`.
+/// A number can come to name another message, whose words these never become.
+export function leftEdit(where: string, m: Edited, says: string, titled = ""): string | undefined {
   const left = leftEdits.get(editAt(where, m));
-  return left && left.ref === m.ref && !m.disappearsAfter && left.text !== says ? left.text : undefined;
+  return left && left.ref === m.ref && !m.disappearsAfter && (left.text !== says || (!!left.title && left.title !== titled)) ? left.text : undefined;
+}
+
+/// The title that was written for `m`, where that was changed.
+export function leftTitle(where: string, m: Edited): string | undefined {
+  const left = leftEdits.get(editAt(where, m));
+  return left && left.ref === m.ref && !m.disappearsAfter ? left.title : undefined;
 }
 
 /// Keeps `text`, what is written for `m` as its editor stands open, on the
 /// device; null, or one that disappears, is forgotten there. `began`: what
 /// `m` said then, as `saying` has it.
-export function writeEdit(where: string, m: Edited, text: string | null, began?: number) {
-  keepDraft(editAt(where, m), text === null || m.disappearsAfter ? { text: "" } : { text, replyTo: { id: m.id, sender: m.sender, ref: m.ref }, began });
+export function writeEdit(where: string, m: Edited, text: string | null, began?: number, title?: string) {
+  keepDraft(editAt(where, m), text === null || m.disappearsAfter ? { text: "" } : { text, ...(title ? { title } : {}), replyTo: { id: m.id, sender: m.sender, ref: m.ref }, began });
 }
 
 /// Keeps `text` for when the person comes back to `m`; null forgets it.
-export function leaveEdit(where: string, m: Edited, text: string | null, began?: number) {
-  writeEdit(where, m, text, began);
+export function leaveEdit(where: string, m: Edited, text: string | null, began?: number, title?: string) {
+  writeEdit(where, m, text, began, title);
   const at = editAt(where, m);
   if (text === null || m.disappearsAfter) {
     if (!leftEdits.delete(at)) return;
-  } else leftEdits.set(at, { ref: m.ref, text, began, here: true });
+  } else leftEdits.set(at, { ref: m.ref, text, title, began, here: true });
   told();
 }
 
@@ -202,7 +208,7 @@ export const useLeft = () =>
 
 /// The words left under `key`, as they are now.
 export function wordsLeft(key: string): string {
-  const { title, text } = leftEdits.get(key) ? { title: "", text: leftEdits.get(key)!.text } : (drafts.get(key) ?? { text: "" });
+  const { title, text } = leftEdits.get(key) ?? drafts.get(key) ?? { text: "" };
   return [title, text].filter(Boolean).join("\n");
 }
 
@@ -219,7 +225,7 @@ client.onDrafts((kept) => {
     drafts.set(key, draft);
     some = true;
     if (!key.includes(EDITING) || !draft.replyTo) continue;
-    leftEdits.set(key, { ref: draft.replyTo.ref, text: draft.text, began: draft.began, here: false });
+    leftEdits.set(key, { ref: draft.replyTo.ref, text: draft.text, title: draft.title, began: draft.began, here: false });
   }
   if (some) told();
 });

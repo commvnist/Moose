@@ -57,6 +57,9 @@ pub struct Shown {
     pub kind: Kind,
     /// The text, or an edit's new text; empty for a reaction.
     pub text: String,
+    /// A post's title, as its text or an edit of it names it, bounded; empty
+    /// for none, and in an edit then the first one stands.
+    pub title: String,
     pub attachments: Vec<pb::Attachment>,
     /// The server id of the message replied to.
     pub reply_to: Option<u64>,
@@ -83,6 +86,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
         pb::content::Kind::Text(t) => Some(Shown {
             kind: Kind::Text,
             text: t.body.clone(),
+            title: titled(&t.title),
             attachments: t
                 .attachments
                 .iter()
@@ -104,6 +108,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
         pb::content::Kind::Edit(e) if e.deleted => Some(Shown {
             kind: Kind::Deletion { target: e.target },
             text: String::new(),
+            title: String::new(),
             attachments: Vec::new(),
             reply_to: None,
             target_ref: Some(reference(&e.target_ref)?),
@@ -115,6 +120,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
         pb::content::Kind::Edit(e) => Some(Shown {
             kind: Kind::Edit { target: e.target },
             text: e.body.clone(),
+            title: titled(&e.title),
             attachments: Vec::new(),
             reply_to: None,
             target_ref: Some(reference(&e.target_ref)?),
@@ -130,6 +136,7 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
                 remove: r.remove,
             },
             text: String::new(),
+            title: String::new(),
             attachments: Vec::new(),
             reply_to: None,
             target_ref: reference(&r.target_ref),
@@ -140,6 +147,12 @@ pub fn shown(content: &pb::Content) -> Option<Shown> {
         }),
         _ => None,
     }
+}
+
+/// A title that another app sent, as it may be shown: trimmed, and no longer
+/// than one may be.
+pub(crate) fn titled(title: &str) -> String {
+    title.trim().chars().take(crate::MAX_TITLE).collect()
 }
 
 /// Whether `content`, sent in the thread message `thread` roots (`library`:
@@ -171,8 +184,12 @@ pub fn check(content: &pb::Content) -> Result<(), &'static str> {
             check_previews(&t.previews, &t.body)
         }
         Some(pb::content::Kind::Edit(e)) => {
-            if e.body.trim().is_empty() {
+            // A post of files alone has no text, and may still be retitled.
+            if e.body.trim().is_empty() && e.title.is_empty() {
                 return Err("An edited message needs some text.");
+            }
+            if e.title.chars().count() > crate::MAX_TITLE {
+                return Err("Give the post a title of up to 100 characters.");
             }
             if e.target_ref.len() != 16 {
                 return Err("That edit names no message.");
@@ -497,6 +514,21 @@ mod tests {
         );
         assert!(check(&edit("fixed")).is_ok());
         assert!(check(&edit("  ")).is_err());
+        let retitled = |title: &str| {
+            content(pb::content::Kind::Edit(pb::Edit {
+                target: 9,
+                title: title.into(),
+                target_ref: vec![3; 16],
+                ..Default::default()
+            }))
+        };
+        assert!(check(&retitled("Dark mode")).is_ok());
+        assert!(check(&retitled(&"a".repeat(crate::MAX_TITLE + 1))).is_err());
+        let long = format!("  {}  ", "é".repeat(crate::MAX_TITLE + 1));
+        assert_eq!(
+            shown(&retitled(&long)).unwrap().title,
+            "é".repeat(crate::MAX_TITLE)
+        );
         let control = content(pb::content::Kind::EntriesRequest(
             pb::EntriesRequest::default(),
         ));
