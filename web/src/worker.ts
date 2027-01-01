@@ -99,7 +99,6 @@ import type {
   Admission,
   CallNote,
   Push,
-  Badge,
   ChatMessage,
   Draft,
   CustomEmoji,
@@ -160,7 +159,7 @@ import { SEALED_PLACEHOLDERS, checkedAs, claimedName, hasUnread, lacksNames, sho
 import { oneLess, replyCounts, takesNaming } from "./shared/threads";
 import { highest, indexOf, lacksAll, listingOf, lostFrom, olderIn, VaultSync, wholeVault, type Listing, type VaultDevice, type VaultItem, type VaultSeen } from "./shared/vault";
 import { blockedPeople } from "./blocked";
-import { channelPlace, isMuted, nextEnd, threadPlace, type PlaceEntry } from "./shared/levels";
+import { nextEnd, threadPlace, type PlaceEntry } from "./shared/levels";
 import { type FriendLink, communityKey, domainOf, friendLink, hostNaming, originOf, parseCommunityKey, parseFriendLink, parseHost, serverName, splitDoor, typedUrl } from "./shared/links";
 import { type HeldKey } from "./shared/keyChecks";
 import {
@@ -172,7 +171,10 @@ import {
   Leftover,
   StaleKey,
   isFull,
-  OPENS_NOT, READS_EMPTY, saysDamage, storageFailed,
+  OPENS_NOT,
+  READS_EMPTY,
+  saysDamage,
+  storageFailed,
   wasAborted,
   Store,
   WrongUnlock,
@@ -202,7 +204,6 @@ import {
   type Proof,
   type Remote,
   type Leaves,
-  type ReadMarks,
   type Saved,
   type SavedServer,
   type SavedSpace,
@@ -280,7 +281,6 @@ import {
   hubOf,
   onItsOwn,
   readOnly,
-  serverNow,
   keptAs,
   awaitsMuch,
   sentOn,
@@ -332,6 +332,7 @@ import { ONE_AT_A_TIME } from "./shared/turns";
 import { ShutOut, anyDoorOf, doorOf, doubt, enter, fetch, isHidden, isRefused, leadingTo, linkFor, look, offer, otherWays, reach, shutOut, spare, takeWays, waysOf } from "./shared/ways";
 import { account, Unknown, lookUp, documentAt, answerOf, knownHeld, confirmed, unconfirmed, unanswered, confirmedNow, verified, confirmedVersion, HOME_TIMEOUT_MS, LOOK_BACK_MS, ACCOUNT_TIMEOUT_MS, begun, limitOf, allow, refusal, forgetContact, noteFriend, setFriend } from "./worker/friends";
 import { MOVE_TIMEOUT_MS, ASK_TIMEOUT_MS, unreached, moveWaits, moveWaitsFor, notMoved, within, otherHomes, followMove, joinSpaceAt, giveWay, moveConversation } from "./worker/moving";
+import { viewing, readTimer, marksOf, markSeen, badges, conversationBadge, startReading, setViewing, setReadTimer } from "./worker/reading";
 
 // Before anything else runs: what features call upwards.
 join({ tellFriends, syncInbox, viewOf: (session) => viewsSvc.viewOf(session), keepChoice, syncVault, settleStatuses: () => statuses.settle(), wakeAnew: (key, s) => notices.wake(key, s, true), api, admissionBody, published, authed, persist, push, after, afterSpace, flush, lookAnew, startSpace, callHolds, connAt, connFor, close, returnCommunity: (c, s) => returnCommunity(c, s, start), readFrom, unrelay });
@@ -3740,15 +3741,6 @@ function takesNumber(where: string, k: Keeper & { screen: { loaded?: Screen["loa
   return had;
 }
 
-/// Whether `m` counts as read while its channel is unsettled: from before by
-/// the mark from before (`last`, or `since`), what came since only as the
-/// person read it here.
-function isReadAnew(where: string, anew: Unsettled, last: number | undefined, since: number, m: ChatMessage): boolean {
-  if (anew.fresh.get(m.channel)?.has(m.id) && !anew.had.has(`${m.channel}:${m.id}`)) return m.id <= (saved!.anew![where].read[m.channel] ?? -1);
-  // By the number it had, though another has that now.
-  return last === undefined ? m.serverTime <= since : numberOf(m) <= last;
-}
-
 /// Up to which message `channel` was read, null where it never was shown.
 function readUpTo(where: string | null, k: Keeper | null | undefined, channel: number): number | null {
   if (where === null) return null;
@@ -6207,138 +6199,6 @@ function forgetLeft(c: Conn) {
   }
 }
 
-// -- Read and unread -------------------------------------------------------------
-
-/// What the page shows and whether it is seen, as it last said.
-let viewing: { place: string | null; channel: number | null; visible: boolean } = {
-  place: null,
-  channel: null,
-  visible: false,
-};
-/// Read marks moved since they were last saved: saved a little later, so
-/// a busy channel shown doesn't save the account at every message.
-let readTimer: ReturnType<typeof setTimeout> | null = null;
-
-function readSoon() {
-  readTimer ??= setTimeout(() => {
-    readTimer = null;
-    void persist();
-  }, 2000);
-}
-
-/// Places first counted before the server's time was known, by this device's
-/// clock alone: put right once it is.
-const unclocked = new Set<string>();
-
-function marksOf(place: string, k: Keeper): ReadMarks | null {
-  if (!saved) return null;
-  saved.read ??= {};
-  const ahead = k.screen.view?.serverAhead ?? null;
-  let marks = saved.read[place];
-  if (!marks) {
-    marks = saved.read[place] = { since: Math.floor(serverNow(k)), channels: {} };
-    // Counted anew by the server's time, it needs no putting right.
-    if (ahead === null) unclocked.add(place);
-    else unclocked.delete(place);
-    readSoon();
-  } else if (ahead !== null && unclocked.delete(place)) {
-    marks.since += Math.floor(ahead);
-    readSoon();
-  }
-  return marks;
-}
-
-/// Marks read what the page shows while it is seen: the channel shown on
-/// the server shown, or every channel of the conversation shown.
-function markSeen() {
-  if (!viewing.visible || !viewing.place) return;
-  const place = atHome ? selected : active;
-  if (place !== viewing.place) return;
-  const k = atHome ? findSpace(place) : conns.get(place);
-  const marks = k && marksOf(place, k);
-  if (!k || !marks) return;
-  const channels = atHome ? Object.keys(k.screen.messages).map(Number) : viewing.channel === null ? [] : [viewing.channel];
-  for (const channel of channels) {
-    const anew = unsettledIn(place, k, channel);
-    if (anew) {
-      // How far the person read of what came since; the mark itself waits.
-      const { read } = saved!.anew![place];
-      const last = Math.max(...(anew.fresh.get(channel) ?? []));
-      if (last > (read[channel] ?? -1)) {
-        read[channel] = last;
-        readSoon();
-      }
-      continue;
-    }
-    const newest = k.screen.messages[channel]?.at(-1)?.id;
-    if (newest !== undefined && (marks.channels[channel] ?? -1) < newest) {
-      marks.channels[channel] = newest;
-      readSoon();
-    }
-  }
-}
-
-/// The unread messages of a community or conversation by channel, and
-/// in all. A message is unread when another member sent it after the
-/// channel's read mark, or, in a channel never shown, after the place was
-/// first counted: one that arrives with history after a time offline
-/// counts as much as one that arrives live.
-function badges(place: string, k: Keeper): { channels: Record<number, Badge>; count: number; mentions: number } {
-  const out = { channels: {} as Record<number, Badge>, count: 0, mentions: 0 };
-  const me = k.screen.view?.me;
-  const marks = me ? marksOf(place, k) : null;
-  if (!me || !marks) return out;
-  const session = k.screen.view?.community ? sessionIn(k) : null;
-  const now = Date.now();
-  // A conversation's own mute is shown on its row (`conversationBadge`).
-  const all = conns.has(place) && isMuted(notices.placesNow().get(place), now);
-  for (const [key, list] of Object.entries(k.screen.messages)) {
-    const channel = Number(key);
-    const last = marks.channels[channel];
-    const anew = unsettledIn(place, k, channel);
-    const muted = all || isMuted(notices.placesNow().get(channelPlace(place, channel)), now);
-    if (session) {
-      list.forEach((m, i) => {
-        if (m.mention !== undefined) return;
-        const mention = m.sender !== me && session.mentions_me(channel, m.sender, m.text, Date.now());
-        list[i] = { ...m, mention };
-        if (judged.has(m)) judged.add(list[i]);
-      });
-    }
-    let badge: Badge | null = null;
-    for (let i = list.length - 1; i >= 0; i--) {
-      const m = list[i];
-      // Read before it was sent again.
-      if (m.was?.read) continue;
-      if (anew) {
-        if (isReadAnew(place, anew, last, marks.since, m)) continue;
-      } else if (last === undefined ? m.serverTime <= marks.since : m.id <= last) break;
-      // Reactions and edits change messages already counted; a call
-      // declined was told to its caller as it happened.
-      if (m.sender === me || m.reaction || m.edit || m.deleted || m.call === "declined" || blocked().has(m.sender)) continue;
-      badge ??= out.channels[channel] = { count: 0, mentions: 0, ...(muted ? { muted } : {}) };
-      badge.count += 1;
-      if (m.mention || (m.thread && !muted && notices.follows(place, k, channel, m.thread))) badge.mentions += 1;
-    }
-    if (badge) {
-      if (!muted) out.count += badge.count;
-      out.mentions += badge.mentions;
-    }
-  }
-  return out;
-}
-
-function conversationBadge(
-  key: string,
-  space: Space | null,
-): Pick<HomeScreen["conversations"][number], "unread" | "count" | "mentions" | "muted" | "heard"> {
-  const muted = isMuted(notices.placesNow().get(key), Date.now());
-  if (!space) return { unread: false, count: 0, mentions: 0, muted, heard: false };
-  const b = badges(key, space);
-  const unread = b.count > 0 && !(atHome && selected === key);
-  return { unread, count: b.count, mentions: b.mentions, muted, heard: !muted && notices.levelOf(key, true) === "all" };
-}
-
 // -- Notifications ---------------------------------------------------------------
 
 /// The notices service: place levels, unread/mention sources, push wakes and
@@ -6347,6 +6207,7 @@ const notices = new NoticesService({
   dnd: () => statuses.isDnd(),
   authed,
 });
+startReading({ notices, unsettledIn });
 
 /// Names on `c`'s screen those its messages are from or name, and whoever
 /// opened a channel to others, who are no longer members, as its log and
@@ -16358,7 +16219,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       if (request.place !== null && request.channel !== null && (left.place !== request.place || left.channel !== request.channel)) {
         openedAt.set(`${request.place}#${request.channel}`, readUpTo(request.place, placeKnown(request.place), request.channel));
       }
-      viewing = { place: request.place, channel: request.channel, visible: request.visible };
+      setViewing({ place: request.place, channel: request.channel, visible: request.visible });
       if (left.place !== viewing.place || left.channel !== viewing.channel) {
         if (left.place !== null && left.place !== viewing.place) tellOpen(left.place, null);
         if (viewing.place !== null) tellOpen(viewing.place, viewing.channel);
@@ -16375,7 +16236,7 @@ async function serve(request: Request, on?: string): Promise<unknown> {
       // What the person just opened is saved read at once.
       if (readTimer) {
         clearTimeout(readTimer);
-        readTimer = null;
+        setReadTimer(null);
         await persist();
       }
       return null;
